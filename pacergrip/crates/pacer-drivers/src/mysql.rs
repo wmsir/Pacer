@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -7,13 +7,13 @@ use futures_util::TryStreamExt;
 use serde_json::Value as JsonValue;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode};
 use sqlx::pool::PoolConnection;
-use sqlx::{Column, Executor, MySql, MySqlConnection, Row, TypeInfo, ValueRef};
+use sqlx::{Column, Connection, Executor, MySql, MySqlConnection, Row, TypeInfo, ValueRef};
 use tokio::sync::{mpsc, Mutex};
 
 use pacer_core::{
-    CapabilityFlags, ColumnMeta, CoreError, CoreResult, DatabaseMeta, DbBackend, DirectConfig,
-    ExplainResult, ForeignKeyMeta, IndexMeta, ObjectSearchHit, PingMetrics, QueryChunk, QueryReq,
-    QuerySummary, RoutineMeta, TableMeta, TransactionStatus,
+    CapabilityFlags, ColumnMeta, CoreError, CoreResult, DatabaseMeta, DbBackend, DbScriptSession,
+    DirectConfig, ExplainResult, ForeignKeyMeta, IndexMeta, ObjectSearchHit, PingMetrics,
+    QueryChunk, QueryReq, QuerySummary, RoutineMeta, TableMeta, TransactionStatus,
 };
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
@@ -32,19 +32,68 @@ struct MySqlTxSession {
 
 struct MySqlTxRunGuard<'a> {
     state: &'a StdMutex<MySqlTxSession>,
+    conn: Option<PoolConnection<MySql>>,
     restore_in_tx: bool,
     disarmed: bool,
 }
 
 impl<'a> Drop for MySqlTxRunGuard<'a> {
     fn drop(&mut self) {
-        if !self.disarmed && self.restore_in_tx {
-            if let Ok(mut g) = self.state.lock() {
-                g.in_transaction = false;
-                g.pending_statements = 0;
-                g.conn = None;
+        if !self.disarmed {
+            if self.restore_in_tx {
+                if let Ok(mut g) = self.state.lock() {
+                    g.in_transaction = false;
+                    g.pending_statements = 0;
+                    g.conn = None;
+                }
+            }
+            if let Some(conn) = self.conn.take() {
+                if self.restore_in_tx {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = conn.close().await;
+                        });
+                    } else {
+                        let _ = conn.detach();
+                    }
+                }
             }
         }
+    }
+}
+
+struct MySqlScriptSession {
+    conn: PoolConnection<MySql>,
+    read_only: bool,
+    engine_type: pacer_core::DbEngineType,
+    running_conn_ids: Arc<StdMutex<HashMap<String, u64>>>,
+    registered_qid: Option<String>,
+}
+
+impl Drop for MySqlScriptSession {
+    fn drop(&mut self) {
+        if let Some(ref qid) = self.registered_qid {
+            if let Ok(mut guard) = self.running_conn_ids.lock() {
+                guard.remove(qid);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl DbScriptSession for MySqlScriptSession {
+    async fn execute_statement(&mut self, sql: &str) -> CoreResult<()> {
+        let analysis = analyze_sql(sql, &self.engine_type);
+        if self.read_only && !matches!(analysis.overall_kind, SqlAccessKind::ReadOnly) {
+            return Err(CoreError::PermissionDenied(
+                "Connection is marked read-only; DML/DDL execution blocked".to_string(),
+            ));
+        }
+        self.conn
+            .execute(sql)
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -66,13 +115,15 @@ impl<'a> Drop for RunningQueryIdGuard<'a> {
 /// Native MySQL / MariaDB / TiDB / OceanBase backend powered by `sqlx`.
 pub struct MySqlBackend {
     pool: MySqlPool,
+    connect_opts: MySqlConnectOptions,
+    single_session_mode: bool,
     default_db: Option<String>,
     read_only: bool,
     engine_label: String,
     engine_type: pacer_core::DbEngineType,
     tx: StdMutex<MySqlTxSession>,
     tx_op: Mutex<()>,
-    running_conn_ids: StdMutex<HashMap<String, u64>>,
+    running_conn_ids: Arc<StdMutex<HashMap<String, u64>>>,
     _ssh_tunnel: Option<SshTunnelHandle>,
 }
 
@@ -143,7 +194,18 @@ impl MySqlBackend {
 
         let (max_conns, idle_timeout, test_before_acquire) =
             resolve_pool_limits(config.options.as_ref());
-        let init_stmts = build_connection_init_stmts(config.options.as_ref(), Some("SET time_zone = "));
+        let single_session_mode = config
+            .options
+            .as_ref()
+            .is_some_and(|o| o.single_session_mode);
+        let init_stmts = build_connection_init_stmts(
+            config.options.as_ref(),
+            Some("SET time_zone = "),
+            &config.db_type,
+            config.read_only,
+        )?;
+        let enforce_read_only = config.read_only;
+        let connect_opts = opts.clone();
         let mut pool_opts = MySqlPoolOptions::new()
             .max_connections(max_conns)
             .acquire_timeout(Duration::from_secs(15))
@@ -151,13 +213,24 @@ impl MySqlBackend {
         if let Some(idle) = idle_timeout {
             pool_opts = pool_opts.idle_timeout(Some(idle));
         }
-        if !init_stmts.is_empty() {
+        if !init_stmts.is_empty() || enforce_read_only {
             let stmts = init_stmts.clone();
             pool_opts = pool_opts.after_connect(move |conn, _meta| {
                 let stmts = stmts.clone();
                 Box::pin(async move {
                     for stmt in &stmts {
                         let _ = conn.execute(stmt.as_str()).await;
+                    }
+                    if enforce_read_only {
+                        if let Err(err1) = conn.execute("SET SESSION TRANSACTION READ ONLY").await {
+                            if let Err(err2) =
+                                conn.execute("SET SESSION transaction_read_only = 1").await
+                            {
+                                return Err(sqlx::Error::Protocol(format!(
+                                    "Failed to enforce MySQL read-only session: {err1}; fallback failed: {err2}"
+                                )));
+                            }
+                        }
                     }
                     Ok(())
                 })
@@ -177,6 +250,8 @@ impl MySqlBackend {
 
         Ok(Self {
             pool,
+            connect_opts,
+            single_session_mode,
             default_db: config.database.clone(),
             read_only: config.read_only,
             engine_label: config.db_type.as_pacer_db_type().to_string(),
@@ -188,7 +263,7 @@ impl MySqlBackend {
                 pending_statements: 0,
             }),
             tx_op: Mutex::new(()),
-            running_conn_ids: StdMutex::new(HashMap::new()),
+            running_conn_ids: Arc::new(StdMutex::new(HashMap::new())),
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -721,9 +796,16 @@ impl DbBackend for MySqlBackend {
             }
             TxStatementKind::Commit => {
                 if in_tx {
-                    conn.execute("COMMIT")
-                        .await
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    if let Err(e) = conn.execute("COMMIT").await {
+                        let _ = conn.execute("ROLLBACK").await;
+                        let _ = conn.close().await;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        return Err(CoreError::ExecutionFailed(e.to_string()));
+                    }
                 }
                 if let Ok(mut g) = self.tx.lock() {
                     g.in_transaction = false;
@@ -746,9 +828,15 @@ impl DbBackend for MySqlBackend {
             }
             TxStatementKind::Rollback => {
                 if in_tx {
-                    conn.execute("ROLLBACK")
-                        .await
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    if let Err(e) = conn.execute("ROLLBACK").await {
+                        let _ = conn.close().await;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        return Err(CoreError::ExecutionFailed(e.to_string()));
+                    }
                 }
                 if let Ok(mut g) = self.tx.lock() {
                     g.in_transaction = false;
@@ -779,48 +867,75 @@ impl DbBackend for MySqlBackend {
                         g.in_transaction = true;
                     }
                 }
-                let registered_qid = register_mysql_running_id(
-                    &mut conn,
-                    &self.running_conn_ids,
-                    req.query_id.as_deref(),
-                )
-                .await;
+                let mut run_guard = MySqlTxRunGuard {
+                    state: &self.tx,
+                    conn: Some(conn),
+                    restore_in_tx: in_tx,
+                    disarmed: false,
+                };
+                let registered_qid = {
+                    let c = run_guard.conn.as_mut().expect("tx conn present");
+                    register_mysql_running_id(c, &self.running_conn_ids, req.query_id.as_deref())
+                        .await
+                };
                 let _id_guard = RunningQueryIdGuard {
                     map: &self.running_conn_ids,
                     query_id: registered_qid,
                 };
-                let mut run_guard = MySqlTxRunGuard {
-                    state: &self.tx,
-                    restore_in_tx: in_tx,
-                    disarmed: false,
+                let exec_res = {
+                    let c = run_guard.conn.as_mut().expect("tx conn present");
+                    exec_mysql_on_conn(
+                        c,
+                        &req.sql,
+                        &db_label,
+                        req.limit,
+                        is_read_only,
+                        &self.engine_label,
+                        &tx,
+                        started,
+                    )
+                    .await
                 };
-                let (summary, stopped_early) = exec_mysql_on_conn(
-                    &mut conn,
-                    &req.sql,
-                    &db_label,
-                    req.limit,
-                    is_read_only,
-                    &self.engine_label,
-                    &tx,
-                    started,
-                )
-                .await?;
-                run_guard.disarmed = true;
-                if let Ok(mut g) = self.tx.lock() {
-                    manual_mode = g.manual_mode;
-                    g.in_transaction = in_tx;
-                    if in_tx && !is_read_only {
-                        g.pending_statements = g.pending_statements.saturating_add(1);
-                    }
-                    if in_tx || manual_mode {
-                        g.conn = Some(conn);
+                match exec_res {
+                    Ok((summary, stopped_early)) => {
+                        run_guard.disarmed = true;
+                        let conn = run_guard.conn.take().expect("tx conn present");
+                        if stopped_early && !in_tx {
+                            let _ = conn.close().await;
+                            return Ok(summary);
+                        }
+                        if let Ok(mut g) = self.tx.lock() {
+                            manual_mode = g.manual_mode;
+                            g.in_transaction = in_tx;
+                            if in_tx && !is_read_only {
+                                g.pending_statements = g.pending_statements.saturating_add(1);
+                            }
+                            if in_tx || manual_mode {
+                                g.conn = Some(conn);
+                                return Ok(summary);
+                            }
+                        }
+                        if stopped_early {
+                            let _ = conn.close().await;
+                        }
                         return Ok(summary);
                     }
+                    Err(err) => {
+                        run_guard.disarmed = true;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        if let Some(mut dirty_conn) = run_guard.conn.take() {
+                            if in_tx {
+                                let _ = dirty_conn.execute("ROLLBACK").await;
+                            }
+                            let _ = dirty_conn.close().await;
+                        }
+                        return Err(err);
+                    }
                 }
-                if stopped_early {
-                    let _ = conn.close().await;
-                }
-                return Ok(summary);
             }
         }
     }
@@ -836,13 +951,34 @@ impl DbBackend for MySqlBackend {
         let Some(conn_id) = target_id else {
             return Ok(false);
         };
-        let mut kill_conn = tokio::time::timeout(Duration::from_secs(3), self.pool.acquire())
-            .await
-            .map_err(|_| CoreError::Transport("Timed out acquiring MySQL kill connection".to_string()))?
-            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
         let kill_sql = format!("KILL QUERY {conn_id}");
-        let res = kill_conn.execute(kill_sql.as_str()).await;
-        Ok(res.is_ok())
+        if !self.single_session_mode {
+            if let Some(mut kill_conn) = self.pool.try_acquire() {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    kill_conn.execute(kill_sql.as_str()),
+                )
+                .await;
+                return Ok(matches!(res, Ok(Ok(_))));
+            }
+        }
+        // Out-of-band connection avoids single-session / exhausted-pool cancel deadlock.
+        let mut oob_conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            MySqlConnection::connect_with(&self.connect_opts),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Transport("Timed out opening out-of-band MySQL kill connection".to_string())
+        })?
+        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            oob_conn.execute(kill_sql.as_str()),
+        )
+        .await;
+        let _ = oob_conn.close().await;
+        Ok(matches!(res, Ok(Ok(_))))
     }
 
     async fn explain(&self, db: &str, sql: &str) -> CoreResult<ExplainResult> {
@@ -909,8 +1045,8 @@ impl DbBackend for MySqlBackend {
             }
         };
         if let Some(mut conn) = conn_opt {
-            if in_tx {
-                let _ = conn.execute("ROLLBACK").await;
+            if in_tx && conn.execute("ROLLBACK").await.is_err() {
+                let _ = conn.close().await;
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
@@ -932,16 +1068,22 @@ impl DbBackend for MySqlBackend {
             let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
             (g.in_transaction, g.conn.take())
         };
+        let mut commit_err = None;
         if in_tx {
             if let Some(mut conn) = conn_opt {
-                conn.execute("COMMIT")
-                    .await
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                if let Err(e) = conn.execute("COMMIT").await {
+                    let _ = conn.execute("ROLLBACK").await;
+                    let _ = conn.close().await;
+                    commit_err = Some(CoreError::ExecutionFailed(e.to_string()));
+                }
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
         g.in_transaction = false;
         g.pending_statements = 0;
+        if let Some(err) = commit_err {
+            return Err(err);
+        }
         Ok(TransactionStatus {
             supported: true,
             manual_mode: g.manual_mode,
@@ -956,22 +1098,65 @@ impl DbBackend for MySqlBackend {
             let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
             (g.in_transaction, g.conn.take())
         };
+        let mut rb_err = None;
         if in_tx {
             if let Some(mut conn) = conn_opt {
-                conn.execute("ROLLBACK")
-                    .await
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                if let Err(e) = conn.execute("ROLLBACK").await {
+                    let _ = conn.close().await;
+                    rb_err = Some(CoreError::ExecutionFailed(e.to_string()));
+                }
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
         g.in_transaction = false;
         g.pending_statements = 0;
+        if let Some(err) = rb_err {
+            return Err(err);
+        }
         Ok(TransactionStatus {
             supported: true,
             manual_mode: g.manual_mode,
             in_transaction: false,
             pending_statements: 0,
         })
+    }
+
+    async fn open_script_session(
+        &self,
+        db: Option<&str>,
+        query_id: Option<&str>,
+    ) -> CoreResult<Option<Box<dyn DbScriptSession>>> {
+        let (manual_mode, in_tx) = {
+            let g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
+            (g.manual_mode, g.in_transaction)
+        };
+        if manual_mode || in_tx {
+            return Ok(None);
+        }
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        let active_db = db
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.default_db.clone())
+            .filter(|s| !s.is_empty());
+        if let Some(ref db_name) = active_db {
+            let use_sql = format!("USE `{}`", db_name.replace('`', "``"));
+            let _ = conn.execute(use_sql.as_str()).await;
+        }
+        let registered_qid =
+            register_mysql_running_id(&mut conn, &self.running_conn_ids, query_id).await;
+        Ok(Some(Box::new(MySqlScriptSession {
+            conn,
+            read_only: self.read_only,
+            engine_type: self.engine_type.clone(),
+            running_conn_ids: Arc::clone(&self.running_conn_ids),
+            registered_qid,
+        })))
     }
 
     fn capabilities(&self) -> CapabilityFlags {
@@ -1172,8 +1357,12 @@ fn resolve_mysql_ssl_mode(config: &DirectConfig) -> Option<MySqlSslMode> {
             return Some(MySqlSslMode::Disabled);
         }
         if let Some(ref mode) = ssl.mode {
-            return parse_mysql_ssl_mode_str(mode);
+            if let Some(parsed) = parse_mysql_ssl_mode_str(mode) {
+                return Some(parsed);
+            }
         }
+        // R9: When TLS is enabled without an explicit downgrade mode, require strict verification.
+        return Some(MySqlSslMode::VerifyIdentity);
     }
     for key in ["sslMode", "ssl-mode", "sslmode"] {
         if let Some(val) = config.driver_properties.get(key) {
@@ -1191,7 +1380,7 @@ fn resolve_mysql_ssl_mode(config: &DirectConfig) -> Option<MySqlSslMode> {
             return Some(MySqlSslMode::Disabled);
         }
         if use_ssl.eq_ignore_ascii_case("true") || use_ssl == "1" {
-            return Some(MySqlSslMode::Required);
+            return Some(MySqlSslMode::VerifyIdentity);
         }
     }
     None
@@ -1289,5 +1478,57 @@ fn decode_mysql_cell(row: &MySqlRow, idx: usize) -> JsonValue {
                     .map(|b| JsonValue::String(String::from_utf8_lossy(&b).into_owned()))
                     .unwrap_or(JsonValue::Null)
             }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_r9_mysql_ssl_enabled_defaults_to_strict_verification() {
+        let cfg = |enabled: bool, mode: Option<&str>| DirectConfig {
+            db_type: pacer_core::DbEngineType::MySql,
+            host: Some("db.internal".to_string()),
+            port: Some(3306),
+            database: None,
+            jdbc_url: "jdbc:mysql://db.internal:3306".to_string(),
+            driver_ref: None,
+            driver_class: None,
+            username: Some("root".to_string()),
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: Some(pacer_core::SslConfig {
+                enabled,
+                mode: mode.map(ToString::to_string),
+                ..Default::default()
+            }),
+            read_only: false,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: None,
+            auth_type: None,
+            password_save_mode: None,
+            socket_path: None,
+            has_saved_password: false,
+        };
+
+        assert!(matches!(
+            resolve_mysql_ssl_mode(&cfg(true, None)),
+            Some(MySqlSslMode::VerifyIdentity)
+        ));
+        assert!(matches!(
+            resolve_mysql_ssl_mode(&cfg(true, Some(""))),
+            Some(MySqlSslMode::VerifyIdentity)
+        ));
+        assert!(matches!(
+            resolve_mysql_ssl_mode(&cfg(true, Some("verify_ca"))),
+            Some(MySqlSslMode::VerifyCa)
+        ));
+        assert!(matches!(
+            resolve_mysql_ssl_mode(&cfg(false, None)),
+            Some(MySqlSslMode::Disabled)
+        ));
     }
 }

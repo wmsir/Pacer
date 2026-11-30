@@ -8,15 +8,14 @@ import com.wmdb.model.SqlTicket;
 import com.wmdb.model.SqlTicketDetail;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.SqlQueryService;
+import com.wmdb.service.StorageService;
 import com.wmdb.service.TicketService;
 import io.minio.GetPresignedObjectUrlArgs;
-import io.minio.MinioClient;
 import io.minio.http.Method;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -43,23 +42,14 @@ public class TicketController {
     private final TicketService ticketService;
     private final SqlQueryService sqlQueryService;
     private final PrivilegeGuard privilegeGuard;
+    private final StorageService storageService;
 
-    @Value("${wmdb.minio.endpoint:http://localhost:9000}")
-    private String endpoint;
-
-    @Value("${wmdb.minio.access-key:minioadmin}")
-    private String accessKey;
-
-    @Value("${wmdb.minio.secret-key:minioadmin}")
-    private String secretKey;
-
-    @Value("${wmdb.minio.bucket:wmdb-sql-bucket}")
-    private String bucketName;
-
-    public TicketController(TicketService ticketService, SqlQueryService sqlQueryService, PrivilegeGuard privilegeGuard) {
+    public TicketController(TicketService ticketService, SqlQueryService sqlQueryService,
+                            PrivilegeGuard privilegeGuard, StorageService storageService) {
         this.ticketService = ticketService;
         this.sqlQueryService = sqlQueryService;
         this.privilegeGuard = privilegeGuard;
+        this.storageService = storageService;
     }
 
     /**
@@ -91,7 +81,8 @@ public class TicketController {
                                        @RequestParam(value = "dbName", required = false) String dbName,
                                        @RequestParam(value = "sqlText", required = false) String sqlText,
                                        @RequestParam(value = "file", required = false) MultipartFile file) {
-        DryRunResult result = ticketService.dryRun(instanceId, dbName, sqlText, file);
+        String currentPrincipal = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        DryRunResult result = ticketService.dryRun(currentPrincipal, instanceId, dbName, sqlText, file);
         return Result.success(result);
     }
 
@@ -274,15 +265,11 @@ public class TicketController {
             throw new BusinessException("A0404", "此工单没有附件");
         }
 
-        MinioClient minioClient = MinioClient.builder()
-                .endpoint(endpoint)
-                .credentials(accessKey, secretKey)
-                .build();
-
-        String url = minioClient.getPresignedObjectUrl(
+        // S13: 复用 StorageService 单例 MinioClient，避免逐请求重建泄漏 OkHttp 连接池
+        String url = storageService.getMinioClient().getPresignedObjectUrl(
                 GetPresignedObjectUrlArgs.builder()
                         .method(Method.GET)
-                        .bucket(bucketName)
+                        .bucket(storageService.getBucketName())
                         .object(objectKey)
                         .expiry(5, TimeUnit.MINUTES)
                         .build());
@@ -393,7 +380,8 @@ public class TicketController {
     @Operation(summary = "查询工单操作日志", description = "返回工单全生命周期各节点的操作记录（操作人、操作时间、节点名称、备注）")
     @GetMapping("/{id}/logs")
     public Result<List<com.wmdb.model.TicketOperationLog>> getTicketLogs(@PathVariable("id") Long id) {
-        List<com.wmdb.model.TicketOperationLog> logs = ticketService.getTicketLogs(id);
+        String currentPrincipal = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        List<com.wmdb.model.TicketOperationLog> logs = ticketService.getTicketLogs(id, currentPrincipal);
         return Result.success(logs);
     }
 

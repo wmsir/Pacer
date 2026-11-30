@@ -1,64 +1,152 @@
 package com.wmdb.security;
 
+import com.wmdb.config.TenantContextHolder;
+import com.wmdb.utils.BoundedTtlCache;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Locale;
+
 /**
- * OpenAPI 鉴权拦截器
+ * OpenAPI 强签名鉴权拦截器
  * <p>
- * 实现基于 AK/SK 的接口签名校验机制。
+ * 1. 从配置映射 (wmdb.openapi.clients.*) 查找已授权客户端 AK -> SK 与租户，未知 Key 一律拒绝；
+ * 2. 对规范载荷 (METHOD\nPATH\nQUERY\nTIMESTAMP\nNONCE) 计算 HMAC-SHA256；
+ * 3. 校验 5 分钟时间窗口 + 有界 TTL Nonce 防重放缓存；
+ * 4. 使用 MessageDigest.isEqual 恒定时间比对签名，并将客户端租户与主体绑定至请求上下文。
  * </p>
- *
- * @author wm
  */
 @Component
+@RequiredArgsConstructor
 public class OpenApiInterceptor implements HandlerInterceptor {
+
+    public static final String ATTR_CLIENT_KEY = "OPENAPI_CLIENT_KEY";
+    public static final String ATTR_TENANT_ID = "OPENAPI_TENANT_ID";
+    public static final String ATTR_PRINCIPAL = "OPENAPI_PRINCIPAL";
+
+    private static final long MAX_CLOCK_SKEW_MILLIS = 5L * 60 * 1000;
+    private static final long NONCE_TTL_MILLIS = 6L * 60 * 1000;
+    private static final int MAX_NONCE_CACHE_SIZE = 50_000;
+
+    private final OpenApiProperties openApiProperties;
+    private final BoundedTtlCache<String, Boolean> nonceReplayCache =
+            new BoundedTtlCache<>(MAX_NONCE_CACHE_SIZE, NONCE_TTL_MILLIS);
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
         String accessKey = request.getHeader("X-Access-Key");
         String signature = request.getHeader("X-Signature");
         String timestamp = request.getHeader("X-Timestamp");
+        String nonce = request.getHeader("X-Nonce");
 
-        if (accessKey == null || signature == null || timestamp == null) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write("{\"code\":\"A0220\", \"message\":\"OpenAPI 缺少认证信息\"}");
+        if (isBlank(accessKey) || isBlank(signature) || isBlank(timestamp) || isBlank(nonce)) {
+            writeUnauthorized(response, "OpenAPI 缺少认证信息（需提供 X-Access-Key、X-Signature、X-Timestamp、X-Nonce）");
             return false;
         }
 
-        // 简单的防重放攻击（5分钟内有效）
+        String trimmedAk = accessKey.trim();
+        String trimmedNonce = nonce.trim();
+        if (trimmedNonce.length() < 8 || trimmedNonce.length() > 128) {
+            writeUnauthorized(response, "OpenAPI Nonce 格式非法");
+            return false;
+        }
+
         long reqTime;
         try {
-            reqTime = Long.parseLong(timestamp);
+            reqTime = Long.parseLong(timestamp.trim());
         } catch (NumberFormatException e) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            return false;
-        }
-        if (Math.abs(System.currentTimeMillis() - reqTime) > 5 * 60 * 1000) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write("{\"code\":\"A0220\", \"message\":\"请求已过期\"}");
+            writeUnauthorized(response, "OpenAPI 时间戳格式非法");
             return false;
         }
 
-        // 生产环境应从数据库或缓存根据 accessKey 获取 secretKey
-        // 为了演示安全机制，这里固定使用一个基于环境配置或默认值的 SK
-        String secretKey = "wmdb-secret-key-for-" + accessKey;
-
-        // 采用 HmacSHA256 签名，避免使用不安全的 MD5
-        String payloadToSign = accessKey + timestamp;
-        String expectedSign = cn.hutool.crypto.SecureUtil.hmacSha256(secretKey).digestHex(payloadToSign);
-
-        if (!expectedSign.equalsIgnoreCase(signature)) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write("{\"code\":\"A0220\", \"message\":\"OpenAPI 签名验证失败\"}");
+        if (Math.abs(System.currentTimeMillis() - reqTime) > MAX_CLOCK_SKEW_MILLIS) {
+            writeUnauthorized(response, "OpenAPI 请求已过期（超过 5 分钟时间窗）");
             return false;
         }
 
+        OpenApiProperties.ClientConfig client = openApiProperties != null && openApiProperties.getClients() != null
+                ? openApiProperties.getClients().get(trimmedAk)
+                : null;
+        if (client == null || !client.isEnabled() || isBlank(client.getSecretKey())) {
+            writeUnauthorized(response, "无效或未授权的 OpenAPI AccessKey");
+            return false;
+        }
+
+        String canonicalPayload = buildCanonicalPayload(
+                request.getMethod(),
+                request.getRequestURI(),
+                request.getQueryString(),
+                timestamp.trim(),
+                trimmedNonce
+        );
+        String expectedSign = hmacSha256Hex(client.getSecretKey().trim(), canonicalPayload);
+
+        byte[] expectedBytes = expectedSign.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+        byte[] providedBytes = signature.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+        if (!MessageDigest.isEqual(expectedBytes, providedBytes)) {
+            writeUnauthorized(response, "OpenAPI 签名验证失败");
+            return false;
+        }
+
+        // 防重放校验（仅在签名合法后登记 Nonce，防止未认证刷满缓存）
+        String replayKey = trimmedAk + ":" + trimmedNonce;
+        if (!nonceReplayCache.putIfAbsent(replayKey, Boolean.TRUE, NONCE_TTL_MILLIS)) {
+            writeUnauthorized(response, "OpenAPI 检测到重放请求 (Nonce 已使用)");
+            return false;
+        }
+
+        String tenantId = !isBlank(client.getTenantId()) ? client.getTenantId().trim() : "1";
+        String principal = !isBlank(client.getPrincipal()) ? client.getPrincipal().trim() : trimmedAk;
+
+        request.setAttribute(ATTR_CLIENT_KEY, trimmedAk);
+        request.setAttribute(ATTR_TENANT_ID, tenantId);
+        request.setAttribute(ATTR_PRINCIPAL, principal);
+        TenantContextHolder.setTenantId(tenantId);
         return true;
+    }
+
+    @Override
+    public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
+        TenantContextHolder.clear();
+    }
+
+    public static String buildCanonicalPayload(String method, String path, String query, String timestamp, String nonce) {
+        String m = method != null ? method.trim().toUpperCase(Locale.ROOT) : "GET";
+        String p = path != null ? path.trim() : "";
+        String q = query != null ? query : "";
+        return m + "\n" + p + "\n" + q + "\n" + timestamp + "\n" + nonce;
+    }
+
+    public static String hmacSha256Hex(String secretKey, String payload) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secretKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] digest = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("HMAC-SHA256 computation failed", e);
+        }
+    }
+
+    private static void writeUnauthorized(HttpServletResponse response, String message) throws Exception {
+        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        response.setContentType("application/json;charset=UTF-8");
+        response.getWriter().write("{\"code\":\"A0220\", \"message\":\"" + message + "\"}");
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.trim().isEmpty();
     }
 }

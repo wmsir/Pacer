@@ -91,6 +91,7 @@ import {
   buildRedisCountCommand,
   buildRedisInspectCommand,
   buildTruncateTableSql,
+  compileFilterMatcher,
   convertSelectionToSqlIn,
   countLines,
   escapeSqlAsCodeString,
@@ -109,7 +110,6 @@ import {
   isRedisEngineKey,
   isViewTableType,
   isWriteOrDdlStatement,
-  matchesFilterPattern,
   minifySqlText,
   parseMarkdownSegments,
   quoteIdentifier,
@@ -1137,12 +1137,27 @@ function updateTabContent(next: string) {
   updateTabContentByTarget(activeTab.value, next);
 }
 
+const byteSizeTimers = new Map<string, number>();
+
+function scheduleTabByteSizeUpdate(tab: EditorTab) {
+  const tabId = tab.id;
+  const prev = byteSizeTimers.get(tabId);
+  if (prev !== undefined) window.clearTimeout(prev);
+  const timer = window.setTimeout(() => {
+    byteSizeTimers.delete(tabId);
+    const currentTab = tabs.value.find((t) => t.id === tabId);
+    if (currentTab) {
+      currentTab.byteSize = estimateUtf8Bytes(currentTab.content);
+    }
+  }, 250);
+  byteSizeTimers.set(tabId, timer);
+}
+
 function updateTabContentByTarget(tab: EditorTab | null | undefined, next: string) {
   if (!tab) return;
   tab.content = next;
-  tab.byteSize = estimateUtf8Bytes(next);
-  tab.cursor.lineCount = countLines(next);
   tab.cursor.charCount = next.length;
+  scheduleTabByteSizeUpdate(tab);
   if (errorDiagnosticByTab[tab.id]) {
     errorDiagnosticByTab[tab.id] = null;
   }
@@ -1167,8 +1182,9 @@ function handleCursorChange(telemetry: EditorCursorTelemetry) {
   }
 }
 
-// Debounced live AST analysis
+// Debounced live AST analysis with monotonic request sequence guard
 let astTimer: number | null = null;
+let astInspectSeq = 0;
 function scheduleAstInspect() {
   if (astTimer !== null) window.clearTimeout(astTimer);
   astTimer = window.setTimeout(() => {
@@ -1178,7 +1194,12 @@ function scheduleAstInspect() {
 
 async function refreshAstInspection() {
   const tab = activeTab.value;
-  if (!tab) return;
+  const reqSeq = ++astInspectSeq;
+  if (!tab) {
+    astAnalysis.value = null;
+    return;
+  }
+  const targetTabId = tab.id;
   let sqlCandidate = tab.cursor.selectedText.trim();
   if (!sqlCandidate) {
     if (tab.fileKind === 'markdown') {
@@ -1193,7 +1214,9 @@ async function refreshAstInspection() {
     return;
   }
   try {
-    astAnalysis.value = await analyzeSql(sqlCandidate, activeEngineKey.value);
+    const res = await analyzeSql(sqlCandidate, activeEngineKey.value);
+    if (reqSeq !== astInspectSeq || activeTab.value?.id !== targetTabId) return;
+    astAnalysis.value = res;
   } catch {
     // Keep last valid analysis on transient syntax state while typing
   }
@@ -1434,16 +1457,26 @@ function looksLikeConnectionFailure(msg: string): boolean {
   );
 }
 
+const dbLoadSeqByProfile = new Map<string, number>();
+const tableLoadSeqByKey = new Map<string, number>();
+const tableMetaLoadSeqByKey = new Map<string, number>();
+
 async function loadDatabasesForProfile(profile: ConnectionProfile, autoSelectFirst = false) {
+  const reqSeq = (dbLoadSeqByProfile.get(profile.id) ?? 0) + 1;
+  dbLoadSeqByProfile.set(profile.id, reqSeq);
   setConnHealth(profile.id, 'testing', '正在加载数据库列表...');
   try {
     const rawDbs = await listDatabases(profile.id);
+    if (dbLoadSeqByProfile.get(profile.id) !== reqSeq) return;
     setConnHealth(profile.id, 'ok', `已加载 ${rawDbs.length} 个数据库`);
     rawDatabasesByProfile[profile.id] = rawDbs;
     const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
     const preferredDb = (cfg.database ?? profile.fingerprint.database ?? '').trim();
     const dbs = cfg.schemaPattern?.trim()
-      ? rawDbs.filter((d) => matchesFilterPattern(d.name, cfg.schemaPattern, preferredDb))
+      ? (() => {
+          const matcher = compileFilterMatcher(cfg.schemaPattern, preferredDb);
+          return rawDbs.filter((d) => matcher(d.name));
+        })()
       : rawDbs;
     databasesByProfile[profile.id] = dbs;
     expandedProfiles[profile.id] = true;
@@ -1466,6 +1499,7 @@ async function loadDatabasesForProfile(profile: ConnectionProfile, autoSelectFir
       }
     }
   } catch (err) {
+    if (dbLoadSeqByProfile.get(profile.id) !== reqSeq) return;
     const msg = String(err);
     setConnHealth(profile.id, 'error', msg);
     if (msg.toLowerCase().includes('password') || msg.includes('密码') || msg.includes('denied')) {
@@ -1488,17 +1522,24 @@ async function loadDatabasesForProfile(profile: ConnectionProfile, autoSelectFir
 
 async function loadTablesForDb(profile: ConnectionProfile, dbName: string) {
   const key = `${profile.id}:${dbName}`;
+  const reqSeq = (tableLoadSeqByKey.get(key) ?? 0) + 1;
+  tableLoadSeqByKey.set(key, reqSeq);
   try {
     const rawTables = await listTables(profile.id, dbName);
+    if (tableLoadSeqByKey.get(key) !== reqSeq) return;
     const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
     const tables = cfg.objectFilter?.trim()
-      ? rawTables.filter((t) => matchesFilterPattern(t.name, cfg.objectFilter))
+      ? (() => {
+          const matcher = compileFilterMatcher(cfg.objectFilter);
+          return rawTables.filter((t) => matcher(t.name));
+        })()
       : rawTables;
     tablesByKey[key] = tables;
     expandedDatabases[key] = true;
     if (!isRedisProfile(profile)) {
       listRoutines(profile.id, dbName)
         .then((rts) => {
+          if (tableLoadSeqByKey.get(key) !== reqSeq) return;
           setBoundedCacheEntry(routinesByKey, key, rts);
         })
         .catch(() => {});
@@ -1513,10 +1554,12 @@ async function loadTablesForDb(profile: ConnectionProfile, dbName: string) {
         const workerCount = Math.min(2, toPrefetch.length);
         const runPrefetchWorker = async () => {
           while (cursor < toPrefetch.length) {
+            if (tableLoadSeqByKey.get(key) !== reqSeq) return;
             const tbl = toPrefetch[cursor];
             cursor += 1;
             try {
               const cols = await listColumns(profile.id, dbName, tbl.name);
+              if (tableLoadSeqByKey.get(key) !== reqSeq) return;
               setBoundedCacheEntry(columnsByKey, `${profile.id}:${dbName}:${tbl.name}`, cols);
             } catch {
               // Silent background prefetch failure
@@ -1527,6 +1570,7 @@ async function loadTablesForDb(profile: ConnectionProfile, dbName: string) {
       }
     }
   } catch (err) {
+    if (tableLoadSeqByKey.get(key) !== reqSeq) return;
     setStatus(`加载表列表失败 (${dbName}): ${String(err)}`, true);
   }
 }
@@ -1553,13 +1597,20 @@ async function ensureDbTablesMeta(
   const key = `${profile.id}:${dbName}`;
   const cached = tablesByKey[key];
   if (cached && cached.length > 0) return cached;
+  const reqSeq = (tableLoadSeqByKey.get(key) ?? 0) + 1;
+  tableLoadSeqByKey.set(key, reqSeq);
   try {
     const rawTables = await listTables(profile.id, dbName);
     const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
     const filtered = cfg.objectFilter?.trim()
-      ? rawTables.filter((t) => matchesFilterPattern(t.name, cfg.objectFilter))
+      ? (() => {
+          const matcher = compileFilterMatcher(cfg.objectFilter);
+          return rawTables.filter((t) => matcher(t.name));
+        })()
       : rawTables;
-    tablesByKey[key] = filtered;
+    if (tableLoadSeqByKey.get(key) === reqSeq) {
+      tablesByKey[key] = filtered;
+    }
     return filtered;
   } catch {
     return cached ?? [];
@@ -1786,6 +1837,8 @@ async function toggleDatabaseNode(profile: ConnectionProfile, dbName: string) {
 
 async function loadTableMetadata(profile: ConnectionProfile, dbName: string, tableName: string) {
   const key = `${profile.id}:${dbName}:${tableName}`;
+  const reqSeq = (tableMetaLoadSeqByKey.get(key) ?? 0) + 1;
+  tableMetaLoadSeqByKey.set(key, reqSeq);
   const isRedis = isRedisProfile(profile);
   try {
     const [cols, idxs, fks] = await Promise.all([
@@ -1795,10 +1848,12 @@ async function loadTableMetadata(profile: ConnectionProfile, dbName: string, tab
         ? Promise.resolve([] as ForeignKeyMeta[])
         : listForeignKeys(profile.id, dbName, tableName).catch(() => [] as ForeignKeyMeta[]),
     ]);
+    if (tableMetaLoadSeqByKey.get(key) !== reqSeq) return;
     setBoundedCacheEntry(columnsByKey, key, cols);
     setBoundedCacheEntry(indexesByKey, key, idxs);
     setBoundedCacheEntry(foreignKeysByKey, key, fks);
   } catch (err) {
+    if (tableMetaLoadSeqByKey.get(key) !== reqSeq) return;
     setStatus(`读取表元数据失败 (${tableName}): ${String(err)}`, true);
   }
 }
@@ -4747,12 +4802,24 @@ function createNewConsoleTab(initialSql = '', profileId?: string, dbName?: strin
   }
 }
 
+function cleanupTabMaps(tabId: string) {
+  delete errorDiagnosticByTab[tabId];
+  delete lastSavedScratchContent[tabId];
+  delete consoleScratchPaths[tabId];
+  const pendingTimer = byteSizeTimers.get(tabId);
+  if (pendingTimer !== undefined) {
+    window.clearTimeout(pendingTimer);
+    byteSizeTimers.delete(tabId);
+  }
+}
+
 function pushClosedTabs(list: EditorTab[]) {
   if (list.length === 0) return;
   for (let i = list.length - 1; i >= 0; i--) {
     const item = list[i];
     if (item.profileId) selectedProfileId.value = item.profileId;
     if (item.dbName) selectedDbName.value = item.dbName;
+    cleanupTabMaps(item.id);
     closedTabsStack.value.unshift({ ...item });
   }
   if (closedTabsStack.value.length > 30) {
@@ -6116,6 +6183,10 @@ onBeforeUnmount(() => {
     window.clearTimeout(mdHighlightTimer);
     mdHighlightTimer = null;
   }
+  for (const timer of byteSizeTimers.values()) {
+    window.clearTimeout(timer);
+  }
+  byteSizeTimers.clear();
   window.removeEventListener('keydown', onGlobalKeydown, { capture: true });
   window.removeEventListener('keyup', onGlobalKeyup);
   window.removeEventListener('click', onGlobalClick);

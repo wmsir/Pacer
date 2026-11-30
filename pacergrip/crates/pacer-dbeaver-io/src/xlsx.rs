@@ -357,6 +357,9 @@ const MAX_XLSX_META_XML_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_XLSX_DATA_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_XLSX_SHARED_STRINGS: usize = 200_000;
 const MAX_XLSX_COLS_PER_ROW: usize = 1_024;
+pub const MAX_XLSX_PREVIEW_ROWS: usize = 50_000;
+const MAX_XLSX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_XLSX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Reads an `.xlsx` workbook in pure Rust and returns worksheet names plus a bounded row preview.
 pub fn read_xlsx_sheet_preview(
@@ -364,6 +367,14 @@ pub fn read_xlsx_sheet_preview(
     sheet_name: Option<&str>,
     max_rows: usize,
 ) -> CoreResult<XlsxSheetPreview> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_XLSX_FILE_BYTES {
+        let mb = meta.len() as f64 / (1024.0 * 1024.0);
+        return Err(CoreError::InvalidConfig(format!(
+            "Excel 文件体积过大 ({mb:.1} MB，超过 50 MB 安全上限)"
+        )));
+    }
+    let clamped_max_rows = max_rows.clamp(1, MAX_XLSX_PREVIEW_ROWS);
     let file = File::open(path)?;
     let mut archive = ZipArchive::new(BufReader::new(file))
         .map_err(|e| CoreError::ParseError(format!("打开 Excel 文件失败: {e}")))?;
@@ -390,7 +401,7 @@ pub fn read_xlsx_sheet_preview(
 
     let shared_strings = parse_shared_strings(&mut archive);
     let (headers, rows, total_rows, truncated) =
-        parse_worksheet_rows(&mut archive, &target_entry, &shared_strings, max_rows.max(1))?;
+        parse_worksheet_rows(&mut archive, &target_entry, &shared_strings, clamped_max_rows)?;
 
     Ok(XlsxSheetPreview {
         sheet_names,
@@ -496,6 +507,7 @@ fn parse_shared_strings<R: std::io::Read + Seek>(archive: &mut ZipArchive<R>) ->
     let mut in_si = false;
     let mut in_t = false;
     let mut cur = String::new();
+    let mut total_bytes = 0usize;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -515,6 +527,11 @@ fn parse_shared_strings<R: std::io::Read + Seek>(archive: &mut ZipArchive<R>) ->
                     if out.len() >= MAX_XLSX_SHARED_STRINGS {
                         break;
                     }
+                    let next_total = total_bytes.saturating_add(cur.len());
+                    if next_total > MAX_XLSX_DECODED_BYTES {
+                        break;
+                    }
+                    total_bytes = next_total;
                     out.push(std::mem::take(&mut cur));
                     in_si = false;
                 }
@@ -522,11 +539,22 @@ fn parse_shared_strings<R: std::io::Read + Seek>(archive: &mut ZipArchive<R>) ->
             },
             Ok(Event::Text(ref e)) if in_si && in_t => {
                 if let Ok(txt) = e.unescape() {
+                    if total_bytes.saturating_add(cur.len()).saturating_add(txt.len())
+                        > MAX_XLSX_DECODED_BYTES
+                    {
+                        break;
+                    }
                     cur.push_str(&txt);
                 }
             }
             Ok(Event::CData(ref e)) if in_si && in_t => {
-                cur.push_str(&String::from_utf8_lossy(e.as_ref()));
+                let txt = String::from_utf8_lossy(e.as_ref());
+                if total_bytes.saturating_add(cur.len()).saturating_add(txt.len())
+                    > MAX_XLSX_DECODED_BYTES
+                {
+                    break;
+                }
+                cur.push_str(&txt);
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -572,8 +600,11 @@ fn parse_worksheet_rows<R: std::io::Read + Seek>(
     let mut headers: Vec<String> = Vec::new();
     let mut data_rows: Vec<Vec<String>> = Vec::new();
     let mut total_data_rows = 0usize;
+    let mut decoded_bytes = 0usize;
+    let mut hit_byte_cap = false;
 
     let mut in_row = false;
+    let mut row_has_value = false;
     let mut current_row: Vec<String> = Vec::new();
     let mut in_cell = false;
     let mut cell_type = String::new();
@@ -582,10 +613,12 @@ fn parse_worksheet_rows<R: std::io::Read + Seek>(
     let mut capture_text = false;
 
     loop {
+        let collecting_row = headers.is_empty() || data_rows.len() < max_rows;
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
                 b"row" => {
                     in_row = true;
+                    row_has_value = false;
                     current_row.clear();
                 }
                 b"c" if in_row => {
@@ -601,57 +634,109 @@ fn parse_worksheet_rows<R: std::io::Read + Seek>(
                 _ => {}
             },
             Ok(Event::Empty(ref e)) if in_row && e.local_name().as_ref() == b"c" => {
-                let col_idx = xml_attr_str(e, &[b"r"])
-                    .and_then(|r| excel_col_ref_to_index(&r))
-                    .unwrap_or(current_row.len());
-                if col_idx < MAX_XLSX_COLS_PER_ROW && col_idx >= current_row.len() {
-                    current_row.resize(col_idx + 1, String::new());
+                if collecting_row {
+                    let col_idx = xml_attr_str(e, &[b"r"])
+                        .and_then(|r| excel_col_ref_to_index(&r))
+                        .unwrap_or(current_row.len());
+                    if col_idx < MAX_XLSX_COLS_PER_ROW && col_idx >= current_row.len() {
+                        current_row.resize(col_idx + 1, String::new());
+                    }
                 }
             }
             Ok(Event::Text(ref e)) if in_cell && capture_text => {
                 if let Ok(txt) = e.unescape() {
-                    cell_val.push_str(&txt);
+                    if !txt.is_empty() {
+                        row_has_value = true;
+                    }
+                    if collecting_row {
+                        if decoded_bytes
+                            .saturating_add(cell_val.len())
+                            .saturating_add(txt.len())
+                            > MAX_XLSX_DECODED_BYTES
+                        {
+                            hit_byte_cap = true;
+                            break;
+                        }
+                        cell_val.push_str(&txt);
+                    }
                 }
             }
             Ok(Event::CData(ref e)) if in_cell && capture_text => {
-                cell_val.push_str(&String::from_utf8_lossy(e.as_ref()));
+                let txt = String::from_utf8_lossy(e.as_ref());
+                if !txt.is_empty() {
+                    row_has_value = true;
+                }
+                if collecting_row {
+                    if decoded_bytes
+                        .saturating_add(cell_val.len())
+                        .saturating_add(txt.len())
+                        > MAX_XLSX_DECODED_BYTES
+                    {
+                        hit_byte_cap = true;
+                        break;
+                    }
+                    cell_val.push_str(&txt);
+                }
             }
             Ok(Event::End(ref e)) => match e.local_name().as_ref() {
                 b"v" | b"t" => {
                     capture_text = false;
                 }
                 b"c" if in_cell => {
-                    let resolved = match cell_type.as_str() {
-                        "s" => cell_val
-                            .trim()
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|idx| shared_strings.get(idx))
-                            .cloned()
-                            .unwrap_or_default(),
-                        "b" => {
-                            if cell_val.trim() == "1" {
-                                "true".to_string()
-                            } else {
-                                "false".to_string()
+                    if collecting_row {
+                        let resolved = match cell_type.as_str() {
+                            "s" => {
+                                let shared = cell_val
+                                    .trim()
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|idx| shared_strings.get(idx));
+                                if let Some(s) = shared {
+                                    // Guard against shared-string amplification OOM before cloning.
+                                    if decoded_bytes.saturating_add(s.len())
+                                        > MAX_XLSX_DECODED_BYTES
+                                    {
+                                        hit_byte_cap = true;
+                                        break;
+                                    }
+                                    s.clone()
+                                } else {
+                                    String::new()
+                                }
                             }
+                            "b" => {
+                                if cell_val.trim() == "1" {
+                                    "true".to_string()
+                                } else {
+                                    "false".to_string()
+                                }
+                            }
+                            _ => std::mem::take(&mut cell_val),
+                        };
+                        let next_bytes = decoded_bytes.saturating_add(resolved.len());
+                        if next_bytes > MAX_XLSX_DECODED_BYTES {
+                            hit_byte_cap = true;
+                            break;
                         }
-                        _ => std::mem::take(&mut cell_val),
-                    };
-                    let idx = cell_col.unwrap_or(current_row.len());
-                    if idx < MAX_XLSX_COLS_PER_ROW {
-                        if idx >= current_row.len() {
-                            current_row.resize(idx + 1, String::new());
+                        decoded_bytes = next_bytes;
+                        if !resolved.is_empty() {
+                            row_has_value = true;
                         }
-                        current_row[idx] = resolved;
+                        let idx = cell_col.unwrap_or(current_row.len());
+                        if idx < MAX_XLSX_COLS_PER_ROW {
+                            if idx >= current_row.len() {
+                                current_row.resize(idx + 1, String::new());
+                            }
+                            current_row[idx] = resolved;
+                        }
                     }
                     in_cell = false;
                     capture_text = false;
                 }
                 b"row" if in_row => {
                     in_row = false;
-                    let all_empty = current_row.iter().all(|s| s.is_empty());
                     if headers.is_empty() {
+                        let all_empty = current_row.iter().all(|s| s.is_empty());
                         if !all_empty {
                             headers = std::mem::take(&mut current_row);
                             for (i, h) in headers.iter_mut().enumerate() {
@@ -660,20 +745,25 @@ fn parse_worksheet_rows<R: std::io::Read + Seek>(
                                 }
                             }
                         }
-                    } else if !all_empty {
-                        total_data_rows += 1;
-                        if data_rows.len() < max_rows {
-                            if current_row.len() < headers.len() {
-                                current_row.resize(headers.len(), String::new());
-                            } else if current_row.len() > headers.len() {
-                                let extra = current_row.len() - headers.len();
-                                let start_idx = headers.len();
-                                for j in 0..extra {
-                                    headers.push(format!("col_{}", start_idx + j + 1));
+                    } else if collecting_row {
+                        let all_empty = current_row.iter().all(|s| s.is_empty());
+                        if !all_empty {
+                            total_data_rows += 1;
+                            if data_rows.len() < max_rows {
+                                if current_row.len() < headers.len() {
+                                    current_row.resize(headers.len(), String::new());
+                                } else if current_row.len() > headers.len() {
+                                    let extra = current_row.len() - headers.len();
+                                    let start_idx = headers.len();
+                                    for j in 0..extra {
+                                        headers.push(format!("col_{}", start_idx + j + 1));
+                                    }
                                 }
+                                data_rows.push(std::mem::take(&mut current_row));
                             }
-                            data_rows.push(std::mem::take(&mut current_row));
                         }
+                    } else if row_has_value {
+                        total_data_rows += 1;
                     }
                 }
                 _ => {}
@@ -690,7 +780,7 @@ fn parse_worksheet_rows<R: std::io::Read + Seek>(
             row.resize(headers.len(), String::new());
         }
     }
-    let truncated = total_data_rows > max_rows;
+    let truncated = total_data_rows > max_rows || hit_byte_cap;
     Ok((headers, data_rows, total_data_rows, truncated))
 }
 
@@ -1128,6 +1218,72 @@ mod tests {
             normalize_xl_entry("worksheets/sheet2.xml").unwrap(),
             "xl/worksheets/sheet2.xml"
         );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_r10_xlsx_shared_string_amplification_capped() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pacergrip_xlsx_amp_{}.xlsx",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        // One 512 KB shared string referenced 80 times (~40 MB > 32 MB decoded cap).
+        let big_str = "A".repeat(512 * 1024);
+        let shared_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">
+  <si><t>{big_str}</t></si>
+</sst>"#
+        );
+        let mut sheet_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="inlineStr"><is><t>payload</t></is></c></row>
+"#,
+        );
+        for r in 2..=82 {
+            sheet_xml.push_str(&format!(
+                r#"  <row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+            ));
+            sheet_xml.push('\n');
+        }
+        sheet_xml.push_str("</sheetData></worksheet>");
+
+        {
+            let file = File::create(&tmp).unwrap();
+            let mut zw = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let wb_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Bomb" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+            for (name, body) in [
+                ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+                ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
+                ("xl/workbook.xml", wb_xml.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS_XML.as_bytes()),
+                ("xl/sharedStrings.xml", shared_xml.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(body).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let preview = read_xlsx_sheet_preview(&tmp, None, 1_000_000).unwrap();
+        assert!(preview.truncated);
+        let total_decoded: usize = preview
+            .rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(String::len)
+            .sum();
+        assert!(total_decoded <= MAX_XLSX_DECODED_BYTES);
+        assert!(preview.rows.len() < 80);
 
         let _ = std::fs::remove_file(&tmp);
     }

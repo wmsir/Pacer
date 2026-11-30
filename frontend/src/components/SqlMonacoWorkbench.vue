@@ -286,6 +286,11 @@ let insertTooltipWidget: monaco.editor.IContentWidget | null = null
 let themeObserver: MutationObserver | null = null
 let colorSchemeMediaQuery: MediaQueryList | null = null
 let parsedInsertStmts: InsertStatementInfo[] = []
+let syncingFromProp = false
+let lastEmittedValue = props.modelValue || ''
+let analysisDebounceTimer: ReturnType<typeof setTimeout> | null = null
+const ANALYSIS_DEBOUNCE_MS = 180
+const MAX_PAIRED_HIGHLIGHT_DECOS = 200
 const inlayHintsChangedEmitter = new monaco.Emitter<void>()
 
 const THEME_STORAGE_KEY = 'pacer.workbenchTheme'
@@ -352,30 +357,37 @@ const filteredRiskItems = computed(() => {
   return riskItems.value.filter(i => i.level === filterRiskLevel.value)
 })
 
-// 词法感知 SQL 语句统计与风险分析结果
-const sqlAnalysis = computed(() => analyzeSqlStatements(props.modelValue || ''))
+// 轻量行数计算（不分配 split 数组）
+const countLinesFast = (text: string): number => {
+  if (!text) return 1
+  let count = 1
+  let idx = text.indexOf('\n')
+  while (idx !== -1) {
+    count += 1
+    idx = text.indexOf('\n', idx + 1)
+  }
+  return count
+}
+
+// 共享单次语句分析统计结果（防抖更新，避免每次击键双跑 analyzeSqlStatements）
+const liveLineCount = ref(countLinesFast(props.modelValue || ''))
+const liveCharCount = ref((props.modelValue || '').length)
+const analyzedStmtCount = ref(0)
+const analyzedDmlCount = ref(0)
 
 // 统计信息
-const editorStats = computed(() => {
-  const text = props.modelValue || ''
-  const lines = text.split(/\r?\n/)
-  const lineCount = lines.length
-  const charCount = text.length
-  const { stmtCount, dmlCount } = sqlAnalysis.value
+const editorStats = computed(() => ({
+  lineCount: liveLineCount.value,
+  charCount: liveCharCount.value,
+  stmtCount: analyzedStmtCount.value,
+  dmlCount: analyzedDmlCount.value,
+  riskCount: riskItems.value.length
+}))
 
-  return {
-    lineCount,
-    charCount,
-    stmtCount,
-    dmlCount,
-    riskCount: riskItems.value.length
-  }
-})
-
-// 比对行
-const originalLines = computed(() => (props.modelValue || '').split('\n'))
-const modifiedText = computed(() => generateStandardizedSql(props.modelValue || ''))
-const modifiedLines = computed(() => modifiedText.value.split('\n'))
+// 比对行（仅在打开并排对比弹窗时计算，避免平时空跑 normalizeSql）
+const originalLines = computed(() => (diffDialogVisible.value ? (props.modelValue || '').split('\n') : []))
+const modifiedText = computed(() => (diffDialogVisible.value ? generateStandardizedSql(props.modelValue || '') : ''))
+const modifiedLines = computed(() => (diffDialogVisible.value ? modifiedText.value.split('\n') : []))
 
 const isLineDifferent = (idx: number) => {
   const orig = originalLines.value[idx] ?? ''
@@ -473,9 +485,11 @@ const mapRiskSeverity = (level: SqlRiskLevel): monaco.MarkerSeverity => {
   return monaco.MarkerSeverity.Info
 }
 
-// 静态 SQL 风险审查引擎（词法感知语句级规则，精确标定行列范围）
+// 静态 SQL 风险审查引擎（词法感知语句级规则，单次分析同时产出语句统计与风险项）
 const analyzeSqlRisks = (sql: string) => {
   if (!sql.trim()) {
+    analyzedStmtCount.value = 0
+    analyzedDmlCount.value = 0
     riskItems.value = []
     if (editorInstance) {
       const model = editorInstance.getModel()
@@ -484,8 +498,11 @@ const analyzeSqlRisks = (sql: string) => {
     return
   }
 
-  const { risks } = analyzeSqlStatements(sql)
-  const items: RiskItem[] = risks.map(item => ({
+  const analysis = analyzeSqlStatements(sql)
+  analyzedStmtCount.value = analysis.stmtCount
+  analyzedDmlCount.value = analysis.dmlCount
+
+  const items: RiskItem[] = analysis.risks.map(item => ({
     line: item.line,
     col: item.col,
     endLine: item.endLine,
@@ -674,7 +691,12 @@ const showSelectionInsertTooltip = (
     const first = pair.matchingValues[0]
     let preview = '(空)'
     if (first && !first.empty && first.to > first.from) {
-      const raw = model.getValue().slice(first.from, Math.min(first.to, first.from + 48)).replace(/\s+/g, ' ').trim()
+      const pStart = model.getPositionAt(first.from)
+      const pEnd = model.getPositionAt(Math.min(first.to, first.from + 48))
+      const raw = model
+        .getValueInRange(new monaco.Range(pStart.lineNumber, pStart.column, pEnd.lineNumber, pEnd.column))
+        .replace(/\s+/g, ' ')
+        .trim()
       preview = raw.length > 34 ? `${raw.slice(0, 33)}…` : raw
     }
     colEl.textContent = `对应值: ${preview}`
@@ -773,6 +795,7 @@ const refreshInsertPairHighlight = () => {
     })
   } else if (pair.activeSide === 'column') {
     for (const mv of pair.matchingValues) {
+      if (decos.length >= MAX_PAIRED_HIGHLIGHT_DECOS) break
       if (mv.empty || mv.to <= mv.from) continue
       const s = model.getPositionAt(mv.from)
       const e = model.getPositionAt(mv.to)
@@ -797,6 +820,27 @@ const refreshParsedInserts = (sqlText: string) => {
   parsedInsertStmts = parseInsertStatements(sqlText)
   inlayHintsChangedEmitter.fire()
   refreshInsertPairHighlight()
+}
+
+const runWorkbenchAnalysisNow = (sqlText: string) => {
+  if (analysisDebounceTimer) {
+    clearTimeout(analysisDebounceTimer)
+    analysisDebounceTimer = null
+  }
+  const m = editorInstance?.getModel()
+  liveLineCount.value = m ? m.getLineCount() : countLinesFast(sqlText)
+  liveCharCount.value = sqlText.length
+  analyzeSqlRisks(sqlText)
+  refreshParsedInserts(sqlText)
+  emit('stats-change', editorStats.value)
+}
+
+const scheduleWorkbenchAnalysis = (sqlText: string) => {
+  if (analysisDebounceTimer) clearTimeout(analysisDebounceTimer)
+  analysisDebounceTimer = setTimeout(() => {
+    analysisDebounceTimer = null
+    runWorkbenchAnalysisNow(sqlText)
+  }, ANALYSIS_DEBOUNCE_MS)
 }
 
 // 全屏切换
@@ -924,28 +968,38 @@ onMounted(() => {
     applyTheme()
 
     editorInstance.onDidChangeModelContent(() => {
-      const val = editorInstance?.getValue() || ''
+      if (syncingFromProp) return
+      const m = editorInstance?.getModel()
+      const val = m ? m.getValue() : ''
+      lastEmittedValue = val
+      liveLineCount.value = m ? m.getLineCount() : countLinesFast(val)
+      liveCharCount.value = val.length
       emit('update:modelValue', val)
-      analyzeSqlRisks(val)
-      refreshParsedInserts(val)
-      emit('stats-change', editorStats.value)
+      scheduleWorkbenchAnalysis(val)
     })
 
     editorInstance.onDidChangeCursorSelection(() => {
       refreshInsertPairHighlight()
     })
 
-    analyzeSqlRisks(props.modelValue || '')
-    refreshParsedInserts(props.modelValue || '')
-    emit('stats-change', editorStats.value)
+    runWorkbenchAnalysisNow(props.modelValue || '')
   })
 })
 
 watch(() => props.modelValue, (newVal) => {
-  if (editorInstance && editorInstance.getValue() !== newVal) {
-    editorInstance.setValue(newVal || '')
-    analyzeSqlRisks(newVal || '')
-    refreshParsedInserts(newVal || '')
+  const normalized = newVal || ''
+  if (normalized === lastEmittedValue) return
+  if (editorInstance && editorInstance.getValue() !== normalized) {
+    lastEmittedValue = normalized
+    syncingFromProp = true
+    try {
+      editorInstance.setValue(normalized)
+    } finally {
+      syncingFromProp = false
+    }
+    runWorkbenchAnalysisNow(normalized)
+  } else {
+    lastEmittedValue = normalized
   }
 })
 
@@ -960,6 +1014,10 @@ watch(() => props.height, () => {
 })
 
 onBeforeUnmount(() => {
+  if (analysisDebounceTimer) {
+    clearTimeout(analysisDebounceTimer)
+    analysisDebounceTimer = null
+  }
   window.removeEventListener('keydown', handleKeyDown)
   themeObserver?.disconnect()
   themeObserver = null

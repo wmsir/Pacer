@@ -27,9 +27,19 @@ public class UserProfileUpdateDTO {
     private String phone;
 
     /**
+     * 手机变更短信验证码（修改手机号时必填）
+     */
+    private String phoneCode;
+
+    /**
      * 邮箱
      */
     private String email;
+
+    /**
+     * 邮箱变更安全验证码（修改邮箱时必填）
+     */
+    private String emailCode;
 
     /**
      * 微信号

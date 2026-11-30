@@ -27,6 +27,7 @@ public class SysRoleController {
 
     @GetMapping("/list")
     public Result<List<SysRole>> listRoles() {
+        privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "AUDITOR");
         return Result.success(sysRoleService.listRoles());
     }
 
@@ -35,6 +36,7 @@ public class SysRoleController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "10") int size,
             @RequestParam(value = "keyword", required = false) String keyword) {
+        privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "AUDITOR");
         return Result.success(sysRoleService.pageRoles(page, size, keyword));
     }
 
@@ -58,6 +60,7 @@ public class SysRoleController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "10") int size,
             @RequestParam(value = "keyword", required = false) String keyword) {
+        privilegeGuard.requireAdmin();
         return Result.success(sysRoleService.getRoleUsers(roleCode, keyword, page, size));
     }
 
@@ -67,6 +70,7 @@ public class SysRoleController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "10") int size,
             @RequestParam(value = "keyword", required = false) String keyword) {
+        privilegeGuard.requireAdmin();
         return Result.success(sysRoleService.getCandidateUsersForRole(roleCode, keyword, page, size));
     }
 

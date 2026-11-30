@@ -60,6 +60,10 @@ let inlayDisposable: monaco.IDisposable | null = null
 let pairDecorations: monaco.editor.IEditorDecorationsCollection | null = null
 let parsedInserts: InsertStatementInfo[] = []
 let themeObserver: MutationObserver | null = null
+let syncingFromProp = false
+let lastEmittedValue = props.modelValue || ''
+let insertRefreshTimer: ReturnType<typeof setTimeout> | null = null
+const MAX_PAIRED_HIGHLIGHT_DECOS = 200
 const inlayEmitter = new monaco.Emitter<void>()
 
 let themesRegistered = false
@@ -146,6 +150,7 @@ const refreshInsertDecorations = () => {
     })
   } else if (pair.activeSide === 'column') {
     for (const mv of pair.matchingValues) {
+      if (decos.length >= MAX_PAIRED_HIGHLIGHT_DECOS) break
       if (mv.empty || mv.to <= mv.from) continue
       const s = model.getPositionAt(mv.from)
       const e = model.getPositionAt(mv.to)
@@ -159,10 +164,23 @@ const refreshInsertDecorations = () => {
 }
 
 const refreshInserts = (text: string) => {
+  if (insertRefreshTimer) {
+    clearTimeout(insertRefreshTimer)
+    insertRefreshTimer = null
+  }
   if (!props.enableInsertHints) return
   parsedInserts = parseInsertStatements(text)
   inlayEmitter.fire()
   refreshInsertDecorations()
+}
+
+const scheduleRefreshInserts = (text: string) => {
+  if (!props.enableInsertHints) return
+  if (insertRefreshTimer) clearTimeout(insertRefreshTimer)
+  insertRefreshTimer = setTimeout(() => {
+    insertRefreshTimer = null
+    refreshInserts(text)
+  }, 160)
 }
 
 const getSelectedOrCurrentStatement = (): { sql: string; isSelection: boolean } => {
@@ -271,9 +289,11 @@ onMounted(() => {
     })
 
     editor.onDidChangeModelContent(() => {
+      if (syncingFromProp) return
       const val = editor?.getValue() || ''
+      lastEmittedValue = val
       emit('update:modelValue', val)
-      refreshInserts(val)
+      scheduleRefreshInserts(val)
     })
 
     editor.onDidChangeCursorSelection(() => {
@@ -287,9 +307,19 @@ onMounted(() => {
 watch(
   () => props.modelValue,
   (next) => {
-    if (editor && editor.getValue() !== (next || '')) {
-      editor.setValue(next || '')
-      refreshInserts(next || '')
+    const normalized = next || ''
+    if (normalized === lastEmittedValue) return
+    if (editor && editor.getValue() !== normalized) {
+      lastEmittedValue = normalized
+      syncingFromProp = true
+      try {
+        editor.setValue(normalized)
+      } finally {
+        syncingFromProp = false
+      }
+      refreshInserts(normalized)
+    } else {
+      lastEmittedValue = normalized
     }
   },
 )
@@ -302,6 +332,10 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  if (insertRefreshTimer) {
+    clearTimeout(insertRefreshTimer)
+    insertRefreshTimer = null
+  }
   themeObserver?.disconnect()
   themeObserver = null
   completionDisposable?.dispose()

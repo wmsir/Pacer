@@ -14,8 +14,7 @@ import java.util.*;
 /**
  * 双模 JWT 令牌统一解析器（兼容传统 OneID HS256 与统一认证中心 RS256 JWKS）
  * <p>
- * 在单一位置完成黑名单拦截、alg=none 拒绝、验签、用户级吊销时间校验、账号禁用拦截，
- * 并将认证中心身份映射为本地 sys_user 标识。
+ * 严格按规范唯一不可变 username 反查本地 sys_user，杜绝多列 OR 标识碰撞越权。
  * </p>
  */
 @Slf4j
@@ -128,16 +127,18 @@ public class JwtTokenResolver {
         }
         subject = subject.trim();
 
-        SysUser sysUser = findSysUserByIdentifier(subject);
-        if (sysUser != null && sysUser.getStatus() != null && sysUser.getStatus() == 0) {
+        // 严格按规范唯一 username 精确查找，禁止多列 OR（phone/id_card）回退碰撞
+        SysUser sysUser = findSysUserByUsernameStrict(subject);
+        if (sysUser == null) {
+            return null;
+        }
+        if (sysUser.getStatus() != null && sysUser.getStatus() == 0) {
             return null;
         }
 
         Set<String> revocableIds = new LinkedHashSet<>();
-        revocableIds.add(subject);
-        if (sysUser != null) {
-            revocableIds.addAll(JwtBlacklistService.collectUserIdentifiers(sysUser));
-        }
+        revocableIds.add(sysUser.getUsername());
+        revocableIds.addAll(JwtBlacklistService.collectUserIdentifiers(sysUser));
 
         Long iatMs = null;
         Object iatMsObj = claims.get("iat_ms");
@@ -149,12 +150,12 @@ public class JwtTokenResolver {
         }
 
         String realName = claims.get("realName", String.class);
-        if ((realName == null || realName.trim().isEmpty()) && sysUser != null) {
+        if ((realName == null || realName.trim().isEmpty()) && sysUser.getRealName() != null) {
             realName = sysUser.getRealName();
         }
 
         return new ResolvedPrincipal(
-                subject,
+                sysUser.getUsername().trim(),
                 realName,
                 "HS256",
                 claims.getId(),
@@ -173,25 +174,27 @@ public class JwtTokenResolver {
                 return byId;
             }
         }
-        if (ac.getUsername() != null) {
+        if (ac.getUsername() != null && !ac.getUsername().trim().isEmpty()) {
             SysUser byUsername = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                    .eq("username", ac.getUsername())
+                    .eq("username", ac.getUsername().trim())
                     .last("LIMIT 1"));
             if (byUsername != null) {
                 return byUsername;
             }
         }
-        if (ac.getEmail() != null) {
+        if (ac.getEmail() != null && !ac.getEmail().trim().isEmpty()) {
             SysUser byEmail = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                    .eq("email", ac.getEmail())
+                    .eq("email", ac.getEmail().trim().toLowerCase())
+                    .eq("email_verified", 1)
                     .last("LIMIT 1"));
             if (byEmail != null) {
                 return byEmail;
             }
         }
-        if (ac.getPhone() != null) {
+        if (ac.getPhone() != null && !ac.getPhone().trim().isEmpty()) {
             SysUser byPhone = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                    .eq("phone", ac.getPhone())
+                    .eq("phone", ac.getPhone().trim())
+                    .eq("phone_verified", 1)
                     .last("LIMIT 1"));
             if (byPhone != null) {
                 return byPhone;
@@ -200,44 +203,24 @@ public class JwtTokenResolver {
         return null;
     }
 
-    private SysUser findSysUserByIdentifier(String identifier) {
-        if (identifier == null || identifier.trim().isEmpty()) {
+    private SysUser findSysUserByUsernameStrict(String username) {
+        if (username == null || username.trim().isEmpty()) {
             return null;
         }
-        String trimmed = identifier.trim();
-        SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                .eq("username", trimmed)
+        return sysUserMapper.selectOne(new QueryWrapper<SysUser>()
+                .eq("username", username.trim())
                 .last("LIMIT 1"));
-        if (user == null) {
-            user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                    .eq("phone", trimmed)
-                    .last("LIMIT 1"));
-        }
-        if (user == null && !"0".equals(trimmed)) {
-            user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                    .eq("id_card", trimmed)
-                    .last("LIMIT 1"));
-        }
-        return user;
     }
 
+    /**
+     * 规范主体标识：始终使用不可碰撞的 canonical username
+     */
     private static String pickCanonicalPrincipal(SysUser sysUser, AuthCenterClaims ac) {
-        if (sysUser != null) {
-            if (sysUser.getIdCard() != null && !sysUser.getIdCard().trim().isEmpty() && !"0".equals(sysUser.getIdCard().trim())) {
-                return sysUser.getIdCard().trim();
-            }
-            if (sysUser.getUsername() != null && !sysUser.getUsername().trim().isEmpty()) {
-                return sysUser.getUsername().trim();
-            }
-            if (sysUser.getPhone() != null && !sysUser.getPhone().trim().isEmpty()) {
-                return sysUser.getPhone().trim();
-            }
+        if (sysUser != null && sysUser.getUsername() != null && !sysUser.getUsername().trim().isEmpty()) {
+            return sysUser.getUsername().trim();
         }
-        if (ac.getUsername() != null && !ac.getUsername().isEmpty()) {
-            return ac.getUsername();
-        }
-        if (ac.getPhone() != null && !ac.getPhone().isEmpty()) {
-            return ac.getPhone();
+        if (ac.getUsername() != null && !ac.getUsername().trim().isEmpty()) {
+            return ac.getUsername().trim();
         }
         return ac.getSubject();
     }
@@ -247,23 +230,21 @@ public class JwtTokenResolver {
             return false;
         }
         SysUser user = resolved.getSysUser();
-        if (user != null) {
-            if (user.getStatus() != null && user.getStatus() == 0) {
-                return false;
-            }
-            if ("admin".equalsIgnoreCase(user.getUsername())) {
-                return true;
-            }
-            if (user.getRole() != null) {
-                for (String roleToken : user.getRole().split(",")) {
-                    if ("ADMIN".equalsIgnoreCase(roleToken.trim())) {
-                        return true;
-                    }
-                }
-            }
+        if (user == null) {
             return false;
         }
-        return "admin".equalsIgnoreCase(resolved.getPrincipal());
+        if (user.getStatus() != null && user.getStatus() == 0) {
+            return false;
+        }
+        if (user.getRole() != null) {
+            for (String roleToken : user.getRole().split("[,\\[\\]\\s\"']+")) {
+                String norm = roleToken.trim();
+                if ("ADMIN".equalsIgnoreCase(norm) || "SUPER_ADMIN".equalsIgnoreCase(norm)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void addNonBlank(Set<String> set, String value) {

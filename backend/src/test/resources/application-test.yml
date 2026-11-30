@@ -1,0 +1,10 @@
+# 单元测试与集成测试环境密钥配置（严禁用于生产）
+wmdb:
+  jwt:
+    secret: TestOnlyJwtSecretKeyAtLeast32BytesLongForUnitTests2026!
+  db:
+    aes-key: TestOnlyDbAesKeyForUnitTests2026!
+  security:
+    allow-dev-defaults: true
+  seed-test-data:
+    enabled: false

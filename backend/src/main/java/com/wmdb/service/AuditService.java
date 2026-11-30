@@ -37,7 +37,7 @@ public class AuditService {
      */
     public Map<String, Object> listAuditLogs(String keyword, String status, Long ticketId, Long minDuration, Long maxDuration, Integer page, Integer size) {
         int currentPage = (page != null && page > 0) ? page : 1;
-        int pageSize = (size != null && size > 0 && size <= 200) ? size : 20;
+        int pageSize = (size != null && size > 0) ? Math.min(size, 100) : 20;
 
         QueryWrapper<SqlAuditLog> qw = new QueryWrapper<>();
         if (ticketId != null) {
@@ -180,16 +180,14 @@ public class AuditService {
                 if (logs != null) {
                     for (SqlAuditLog l : logs) {
                         StringBuilder row = new StringBuilder();
-                        row.append(l.getId() != null ? l.getId() : "").append(",");
-                        row.append(l.getTicketId() != null ? l.getTicketId() : "").append(",");
-                        String sqlClean = l.getExecuteSql() != null ? l.getExecuteSql().replace("\"", "\"\"").replace("\n", " ").replace("\r", "") : "";
-                        row.append("\"").append(sqlClean).append("\",");
-                        row.append(l.getStatus() != null ? l.getStatus() : "").append(",");
-                        row.append(l.getCostTimeMs() != null ? l.getCostTimeMs() : 0).append(",");
-                        row.append(l.getPreviousHash() != null ? l.getPreviousHash() : "").append(",");
-                        row.append(l.getCurrentHash() != null ? l.getCurrentHash() : "").append(",");
-                        String errClean = l.getErrorTrace() != null ? l.getErrorTrace().replace("\"", "\"\"").replace("\n", " ").replace("\r", "") : "";
-                        row.append("\"").append(errClean).append("\"\n");
+                        row.append(sanitizeCsvCell(l.getId())).append(",");
+                        row.append(sanitizeCsvCell(l.getTicketId())).append(",");
+                        row.append(sanitizeCsvCell(l.getExecuteSql())).append(",");
+                        row.append(sanitizeCsvCell(l.getStatus())).append(",");
+                        row.append(sanitizeCsvCell(l.getCostTimeMs() != null ? l.getCostTimeMs() : 0)).append(",");
+                        row.append(sanitizeCsvCell(l.getPreviousHash())).append(",");
+                        row.append(sanitizeCsvCell(l.getCurrentHash())).append(",");
+                        row.append(sanitizeCsvCell(l.getErrorTrace())).append("\n");
 
                         out.write(row.toString().getBytes(StandardCharsets.UTF_8));
                     }
@@ -202,13 +200,46 @@ public class AuditService {
     }
 
     /**
+     * S9: CSV 单元格公式注入防护 + RFC-4180 安全转义
+     * 对以 =, +, -, @, \t, \r（含前导空白后）开头的内容加前导单引号 '，并规范双引号包裹。
+     */
+    public static String sanitizeCsvCell(Object rawValue) {
+        if (rawValue == null) {
+            return "\"\"";
+        }
+        String raw = String.valueOf(rawValue);
+        String singleLine = raw.replace("\r\n", " ").replace("\n", " ");
+        boolean dangerous = false;
+        if (!singleLine.isEmpty()) {
+            char first = singleLine.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r') {
+                dangerous = true;
+            } else {
+                String ltrimmed = singleLine.replaceFirst("^[\\t\\r ]+", "");
+                if (!ltrimmed.isEmpty()) {
+                    char firstNonWs = ltrimmed.charAt(0);
+                    if (firstNonWs == '=' || firstNonWs == '+' || firstNonWs == '-' || firstNonWs == '@') {
+                        dangerous = true;
+                    }
+                }
+            }
+        }
+        String cleaned = singleLine.replace("\r", " ");
+        if (dangerous) {
+            cleaned = "'" + cleaned;
+        }
+        String escaped = cleaned.replace("\"", "\"\"");
+        return "\"" + escaped + "\"";
+    }
+
+    /**
      * 多维度检索在线只读查询与 EXPLAIN 审计日志
      */
     public Map<String, Object> listQueryAuditLogs(String keyword, String opType, String dbName, String status,
                                                   String username, Long minDuration, Long maxDuration,
                                                   Integer page, Integer size) {
         int currentPage = (page != null && page > 0) ? page : 1;
-        int pageSize = (size != null && size > 0 && size <= 200) ? size : 20;
+        int pageSize = (size != null && size > 0) ? Math.min(size, 100) : 20;
 
         QueryWrapper<QueryAuditLog> qw = new QueryWrapper<>();
         if (opType != null && !opType.trim().isEmpty() && !"ALL".equalsIgnoreCase(opType)) {

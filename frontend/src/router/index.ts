@@ -235,12 +235,17 @@ router.beforeEach(async (to, _from, next) => {
     }
 
     // 基础放行路径（如个人中心、工单详情页）
-    if (to.path === '/dashboard' || to.path === '/user-profile' || to.path.startsWith('/ticket/') || to.path.startsWith('/instance/edit/')) {
+    if (to.path === '/dashboard' || to.path === '/user-profile' || to.path.startsWith('/ticket/')) {
       next()
       return
     }
 
-    if (!userStore.hasPermission(to.path)) {
+    const requiredPermissionPath =
+      to.path.startsWith('/instance/edit/') || to.path === '/instance/create'
+        ? '/instance-list'
+        : to.path
+
+    if (!userStore.hasPermission(requiredPermissionPath)) {
       ElMessage.warning({
         message: `您所属角色【${userStore.userRole}】无权访问【${String(to.name || to.path)}】页签功能`,
         grouping: true

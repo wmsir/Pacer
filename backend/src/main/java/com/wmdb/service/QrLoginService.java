@@ -7,30 +7,25 @@ import com.wmdb.model.QrLoginDTO;
 import com.wmdb.model.SysUser;
 import com.wmdb.model.SysUserDTO;
 import com.wmdb.security.JwtUtils;
+import com.wmdb.utils.BoundedTtlCache;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.Arrays;
-import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
- * 国内主流 APP 扫码登录业务服务
- * <p>
- * 支持企业微信 (WeCom)、钉钉 (DingTalk)、飞书 (Feishu) 与 统一企业 SSO 扫码集成，
- * 包含二维码生命周期管理（等待扫码 -> 已扫码 -> 确认授权 -> 签发 Token）及开放平台 Webhook 预留。
- * </p>
- *
- * @author wm
+ * 国内主流 APP 扫码登录业务服务（有界 TTL 缓存 + canonical username JWT）
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class QrLoginService {
+
+    private static final long QR_TTL_MILLIS = TimeUnit.MINUTES.toMillis(3);
 
     private final SysUserMapper sysUserMapper;
     private final UserDisplayNameService userDisplayNameService;
@@ -46,14 +41,13 @@ public class QrLoginService {
                 .anyMatch(p -> "dev".equalsIgnoreCase(p) || "local".equalsIgnoreCase(p));
     }
 
-    // 二维码内存会话缓存
-    private static final Map<String, QrSession> QR_CACHE = new ConcurrentHashMap<>();
+    private final BoundedTtlCache<String, QrSession> qrCache = new BoundedTtlCache<>(10_000, QR_TTL_MILLIS);
 
     private static class QrSession {
         String qrKey;
         String channel;
         String channelName;
-        String status; // WAITING, SCANNED, CONFIRMED, EXPIRED
+        String status;
         String statusMsg;
         long createTime;
         long expireTime;
@@ -61,9 +55,6 @@ public class QrLoginService {
         SysUserDTO user;
     }
 
-    /**
-     * 生成各平台扫码登录会话
-     */
     public QrLoginDTO generateQr(String channel) {
         if (channel == null || channel.trim().isEmpty()) {
             channel = "WECOM";
@@ -80,7 +71,7 @@ public class QrLoginService {
 
         String qrKey = "QR_" + UUID.randomUUID().toString().replace("-", "");
         long now = System.currentTimeMillis();
-        long expireAt = now + 3 * 60 * 1000L; // 3 分钟过期
+        long expireAt = now + QR_TTL_MILLIS;
 
         QrSession session = new QrSession();
         session.qrKey = qrKey;
@@ -91,9 +82,8 @@ public class QrLoginService {
         session.createTime = now;
         session.expireTime = expireAt;
 
-        QR_CACHE.put(qrKey, session);
+        qrCache.put(qrKey, session, QR_TTL_MILLIS);
 
-        // 模拟各企业开放平台二维码跳转/Schema 链接
         String qrUrl = switch (channel) {
             case "WECOM" -> "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?appid=ww_demo_enterprise&agentid=1000002&redirect_uri=http%3A%2F%2Fwmdb.local%2Fqr%2Fcallback&state=" + qrKey;
             case "DINGTALK" -> "https://login.dingtalk.com/oauth2/auth?redirect_uri=http%3A%2F%2Fwmdb.local%2Fqr%2Fcallback&response_type=code&client_id=ding_demo_app&scope=openid&state=" + qrKey;
@@ -113,11 +103,9 @@ public class QrLoginService {
                 .build();
     }
 
-    /**
-     * 轮询扫码状态
-     */
     public QrLoginDTO checkStatus(String qrKey) {
-        if (qrKey == null || !QR_CACHE.containsKey(qrKey)) {
+        QrSession session = qrKey != null ? qrCache.get(qrKey) : null;
+        if (session == null) {
             return QrLoginDTO.builder()
                     .qrKey(qrKey)
                     .status("EXPIRED")
@@ -126,7 +114,6 @@ public class QrLoginService {
                     .build();
         }
 
-        QrSession session = QR_CACHE.get(qrKey);
         long now = System.currentTimeMillis();
         if (now > session.expireTime) {
             session.status = "EXPIRED";
@@ -148,57 +135,47 @@ public class QrLoginService {
     }
 
     /**
-     * 模拟移动端扫码与确认授权（仅限 dev/local 开发测试环境）
+     * 模拟移动端扫码与确认授权（仅限 dev/local 开发测试环境，且需显式指定账号）
      */
     public QrLoginDTO mockScanAndConfirm(String qrKey, String account) {
         if (!isDevEnvironment()) {
             throw new BusinessException("A0301", "生产环境已禁用模拟扫码授权");
         }
-        if (qrKey == null || !QR_CACHE.containsKey(qrKey)) {
+        QrSession session = qrKey != null ? qrCache.get(qrKey) : null;
+        if (session == null) {
             throw new BusinessException("A0400", "二维码已过期或不存在");
         }
-
-        QrSession session = QR_CACHE.get(qrKey);
         if (System.currentTimeMillis() > session.expireTime) {
             session.status = "EXPIRED";
             session.statusMsg = "二维码已过期，请刷新";
             throw new BusinessException("A0400", "二维码已过期，请刷新");
         }
+        if (account == null || account.trim().isEmpty()) {
+            throw new BusinessException("A0400", "请显式指定用于本地模拟登录的用户名");
+        }
 
-        final String searchAccount = (account == null || account.trim().isEmpty()) ? "testadmin1" : account.trim();
-
-        // 查找用户
-        List<SysUser> userList = sysUserMapper.selectList(new QueryWrapper<SysUser>()
-                .and(w -> w.eq("username", searchAccount)
-                        .or().eq("id_card", searchAccount)
-                        .or().eq("phone", searchAccount))
+        String username = account.trim();
+        SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
+                .eq("username", username)
                 .last("LIMIT 1"));
-        SysUser user = (userList != null && !userList.isEmpty()) ? userList.get(0) : null;
-
         if (user == null) {
-            // 如果不存在，获取系统内任一可用用户
-            user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().last("LIMIT 1"));
+            throw new BusinessException("A0404", "未找到指定用户：" + username);
+        }
+        if (user.getStatus() != null && user.getStatus() == 0) {
+            throw new BusinessException("A0301", "账号已被冻结禁用");
         }
 
-        if (user == null) {
-            throw new BusinessException("A0400", "未找到可关联的扫码用户");
-        }
-
-        String identifier = user.getIdCard() != null ? user.getIdCard() : user.getUsername();
-        String realName = user.getRealName() != null ? user.getRealName() : user.getUsername();
-        String token = jwtUtils.generateToken(identifier, realName);
-
+        String canonicalUsername = user.getUsername().trim();
+        String realName = user.getRealName() != null ? user.getRealName() : canonicalUsername;
+        String token = jwtUtils.generateToken(canonicalUsername, realName);
         String displayName = userDisplayNameService.getDisplayName(user);
 
         SysUserDTO userDTO = SysUserDTO.builder()
                 .id(user.getId())
                 .tenantId(user.getTenantId())
-                .username(user.getUsername())
+                .username(canonicalUsername)
                 .realName(user.getRealName())
                 .displayName(displayName)
-                .idCard(user.getIdCard())
-                .phone(user.getPhone())
-                .email(user.getEmail())
                 .role(user.getRole())
                 .resourceGroup(user.getResourceGroup())
                 .status(user.getStatus())
@@ -209,25 +186,15 @@ public class QrLoginService {
         session.token = token;
         session.user = userDTO;
 
-        log.info("QR Login Confirmed via {}: user={}", session.channel, user.getUsername());
-
+        log.info("QR Login Confirmed via {}: user={}", session.channel, canonicalUsername);
         return checkStatus(qrKey);
     }
 
-    /**
-     * 开放平台 OAuth2 回调预留入口 (企业微信/钉钉/飞书)
-     */
     public String handleOAuthCallback(String channel, String authCode, String stateQrKey) {
         if (!isDevEnvironment()) {
             throw new BusinessException("A0301", "生产环境尚未启用开放平台回调登录，请使用统一认证通道");
         }
-        log.info("Received OAuth Callback from {}: code={}, state={}", channel, authCode, stateQrKey);
-        if (stateQrKey != null && QR_CACHE.containsKey(stateQrKey)) {
-            // 在实际开放平台对接中，此处调用各平台的 get_user_info_by_code API，
-            // 获取员工工号/手机号并匹配 sys_user
-            mockScanAndConfirm(stateQrKey, "testadmin1");
-            return "扫码授权成功，请返回原浏览器窗口";
-        }
-        return "无效的扫码会话";
+        log.info("Received OAuth Callback from {}: state={}", channel, stateQrKey);
+        return "开放平台回调需在 dev 环境通过 /mock-confirm 指定测试用户名完成授权";
     }
 }

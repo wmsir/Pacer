@@ -99,6 +99,17 @@ fn push_quoted_sql_string(out: &mut String, s: &str) {
     out.push('\'');
 }
 
+/// Sanitizes header/metadata text placed inside `-- ...` SQL dump comments so embedded
+/// newlines (`\r`/`\n`) or NUL bytes can never break out into executable SQL statements.
+pub fn sanitize_sql_comment_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\0' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 /// Builds the top header comment banner for an exported `.sql` dump file.
 pub fn build_sql_dump_header(
     db: &str,
@@ -112,18 +123,17 @@ pub fn build_sql_dump_header(
     } else {
         "Structure Only (仅结构)"
     };
+    let safe_engine = sanitize_sql_comment_value(engine.as_pacer_db_type());
+    let safe_db = sanitize_sql_comment_value(db);
+    let safe_ts = sanitize_sql_comment_value(generated_at);
     let mut out = String::new();
     out.push_str("-- ============================================================\n");
     out.push_str("-- Pacer Native SQL Dump\n");
-    out.push_str(&format!(
-        "-- Engine: {} | Schema: {}\n",
-        engine.as_pacer_db_type(),
-        db
-    ));
+    out.push_str(&format!("-- Engine: {safe_engine} | Schema: {safe_db}\n"));
     out.push_str(&format!(
         "-- Export Mode: {mode} | Tables: {table_count}\n"
     ));
-    out.push_str(&format!("-- Generated At: {generated_at}\n"));
+    out.push_str(&format!("-- Generated At: {safe_ts}\n"));
     out.push_str("-- ============================================================\n\n");
     if matches!(
         engine,
@@ -152,8 +162,9 @@ pub fn write_sql_dump_table_header<W: std::io::Write>(
     table: &str,
     ddl: &str,
 ) -> std::io::Result<()> {
+    let safe_table = sanitize_sql_comment_value(table);
     writeln!(writer, "-- ----------------------------")?;
-    writeln!(writer, "-- Table structure for {table}")?;
+    writeln!(writer, "-- Table structure for {safe_table}")?;
     writeln!(writer, "-- ----------------------------")?;
 
     let clean_ddl = ddl.trim();
@@ -183,8 +194,9 @@ pub fn write_sql_dump_insert_batch<W: std::io::Write>(
     }
 
     if include_banner {
+        let safe_table = sanitize_sql_comment_value(table);
         writeln!(writer, "-- ----------------------------")?;
-        writeln!(writer, "-- Records of {table}")?;
+        writeln!(writer, "-- Records of {safe_table}")?;
         writeln!(writer, "-- ----------------------------")?;
     }
 
@@ -239,8 +251,9 @@ pub fn format_sql_dump_table(
     let mut buf = Vec::with_capacity(512 + rows.len() * 64);
     let _ = write_sql_dump_table_header(&mut buf, table, ddl);
     if opts.include_data && !columns.is_empty() && !rows.is_empty() {
+        let safe_table = sanitize_sql_comment_value(table);
         let _ = writeln!(&mut buf, "-- ----------------------------");
-        let _ = writeln!(&mut buf, "-- Records of {table} ({} rows)", rows.len());
+        let _ = writeln!(&mut buf, "-- Records of {safe_table} ({} rows)", rows.len());
         let _ = writeln!(&mut buf, "-- ----------------------------");
         let _ = write_sql_dump_insert_batch(&mut buf, db, table, columns, rows, opts, false);
     }
@@ -399,5 +412,32 @@ mod tests {
         assert_eq!(text.matches("INSERT INTO `shop`.`orders`").count(), 2);
         assert!(text.contains("(1, 'one');"));
         assert!(text.contains("(2, 'two');"));
+    }
+
+    #[test]
+    fn test_r7_sql_dump_comments_sanitize_newlines() {
+        let header = build_sql_dump_header(
+            "prod\nDROP TABLE users;--",
+            &DbEngineType::PostgreSql,
+            true,
+            1,
+            "2026-11-30\r\nDELETE FROM audit;",
+        );
+        for line in header.lines().filter(|l| !l.is_empty()) {
+            assert!(
+                line.starts_with("--"),
+                "non-comment line injected into header: {line}"
+            );
+        }
+
+        let mut sink = Vec::new();
+        write_sql_dump_table_header(&mut sink, "orders\nDROP TABLE victims;", "").unwrap();
+        let out = String::from_utf8(sink).unwrap();
+        for line in out.lines().filter(|l| !l.is_empty()) {
+            assert!(
+                line.starts_with("--"),
+                "non-comment line injected into table header: {line}"
+            );
+        }
     }
 }

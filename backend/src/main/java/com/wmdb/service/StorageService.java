@@ -1,5 +1,6 @@
 package com.wmdb.service;
 
+import com.wmdb.exception.BusinessException;
 import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import org.springframework.beans.factory.annotation.Value;
@@ -10,6 +11,8 @@ import jakarta.annotation.PostConstruct;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -69,6 +72,51 @@ public class StorageService {
         return bucketName;
     }
 
+    private static final Set<String> ALLOWED_EXTENSIONS = Set.of(
+            ".sql", ".txt", ".json", ".csv", ".zip", ".bpmn", ".xml"
+    );
+
+    /**
+     * S9: 严格净化上传文件名：仅保留安全 basename，清除路径分隔符与 ..，并强制校验白名单扩展名
+     */
+    public static String sanitizeFilename(String originalFilename) {
+        if (originalFilename == null || originalFilename.trim().isEmpty()) {
+            return "upload.sql";
+        }
+        String name = originalFilename.trim();
+        // 剥离 Windows/Unix 路径前缀，仅保留 basename
+        int lastSlash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (lastSlash >= 0) {
+            name = name.substring(lastSlash + 1);
+        }
+        // 移除控制字符与空字节
+        name = name.replaceAll("[\\x00-\\x1F\\x7F]", "");
+        if (name.isEmpty() || name.contains("..")) {
+            throw new BusinessException("A0400", "非法文件名：不允许包含路径穿越字符");
+        }
+
+        int dotIdx = name.lastIndexOf('.');
+        if (dotIdx <= 0 || dotIdx == name.length() - 1) {
+            throw new BusinessException("A0400", "上传文件缺少有效扩展名，仅支持 .sql/.txt/.json/.csv/.zip/.bpmn/.xml");
+        }
+        String ext = name.substring(dotIdx).toLowerCase(Locale.ROOT);
+        if (!ALLOWED_EXTENSIONS.contains(ext)) {
+            throw new BusinessException("A0400", "不支持的文件扩展名 [" + ext + "]，仅允许 .sql/.txt/.json/.csv/.zip/.bpmn/.xml");
+        }
+
+        String stem = name.substring(0, dotIdx).replaceAll("[^A-Za-z0-9._-]", "_");
+        while (stem.contains("..")) {
+            stem = stem.replace("..", "_");
+        }
+        if (stem.isEmpty()) {
+            stem = "file";
+        }
+        if (stem.length() > 80) {
+            stem = stem.substring(0, 80);
+        }
+        return stem + ext;
+    }
+
     /**
      * 处理上传的 SQL 文件
      *
@@ -77,6 +125,7 @@ public class StorageService {
      * @throws Exception 上传或读取异常
      */
     public StorageResult processSqlFile(MultipartFile file) throws Exception {
+        String safeFilename = sanitizeFilename(file.getOriginalFilename());
         long size = file.getSize();
         StorageResult result = new StorageResult();
 
@@ -86,14 +135,14 @@ public class StorageService {
             result.setAstCheckText(content);
             result.setAttachmentOssKey(null);
         } else { // > 1MB
-            // Upload to MinIO
-            String objectKey = UUID.randomUUID().toString() + "-" + file.getOriginalFilename();
+            // Upload to MinIO with strictly sanitized object key
+            String objectKey = UUID.randomUUID().toString() + "-" + safeFilename;
             minioClient.putObject(
                     PutObjectArgs.builder()
                             .bucket(bucketName)
                             .object(objectKey)
                             .stream(file.getInputStream(), size, -1)
-                            .contentType(file.getContentType())
+                            .contentType("application/octet-stream")
                             .build()
             );
 

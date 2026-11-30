@@ -1,14 +1,27 @@
 package com.wmdb.service;
 
+import com.wmdb.exception.BusinessException;
 import com.wmdb.model.BpmnTemplateDTO;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.engine.RepositoryService;
 import org.flowable.engine.repository.Deployment;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NamedNodeMap;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * 工作流管理服务
@@ -329,6 +342,111 @@ public class WorkflowService {
                 .orElse(TEMPLATES.get(0));
     }
 
+    private static final Set<String> FORBIDDEN_BPMN_ELEMENTS = Set.of(
+            "scripttask", "script", "executionlistener", "tasklistener", "eventlistener"
+    );
+
+    private static final Set<String> FORBIDDEN_BPMN_ATTRIBUTES = Set.of(
+            "class", "delegateexpression", "expression", "scriptformat", "skipexpression"
+    );
+
+    /**
+     * S9: 校验 BPMN 2.0 XML，禁用 DOCTYPE/XXE 并彻底拦截可执行脚本、任意类反射、表达式与监听器执行
+     */
+    public static void validateBpmnXml(String bpmnXml) {
+        if (bpmnXml == null || bpmnXml.trim().isEmpty()) {
+            throw new BusinessException("A0400", "BPMN XML 内容不能为空");
+        }
+        if (bpmnXml.length() > 512 * 1024) {
+            throw new BusinessException("A0400", "BPMN XML 内容过大（上限 512KB）");
+        }
+
+        Document doc;
+        try {
+            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            factory.setNamespaceAware(true);
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            factory.setXIncludeAware(false);
+            factory.setExpandEntityReferences(false);
+            try {
+                factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+                factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+            } catch (IllegalArgumentException ignored) {
+            }
+            DocumentBuilder builder = factory.newDocumentBuilder();
+            doc = builder.parse(new InputSource(new StringReader(bpmnXml)));
+        } catch (Exception e) {
+            throw new BusinessException("A0403", "安全拦截：BPMN XML 解析失败或包含禁止的 DOCTYPE/外部实体声明");
+        }
+
+        NodeList allNodes = doc.getElementsByTagName("*");
+        for (int i = 0; i < allNodes.getLength(); i++) {
+            Node node = allNodes.item(i);
+            if (!(node instanceof Element elem)) {
+                continue;
+            }
+            String localName = elem.getLocalName() != null ? elem.getLocalName() : elem.getTagName();
+            String lowerElem = stripPrefix(localName).toLowerCase(Locale.ROOT);
+
+            if (FORBIDDEN_BPMN_ELEMENTS.contains(lowerElem)) {
+                throw new BusinessException("A0403", "安全拦截：BPMN 流程严禁包含高危可执行节点 <" + localName + ">");
+            }
+
+            NamedNodeMap attrs = elem.getAttributes();
+            if (attrs != null) {
+                for (int a = 0; a < attrs.getLength(); a++) {
+                    Node attr = attrs.item(a);
+                    String attrLocal = attr.getLocalName() != null ? attr.getLocalName() : attr.getNodeName();
+                    String lowerAttr = stripPrefix(attrLocal).toLowerCase(Locale.ROOT);
+                    String fullAttr = attr.getNodeName() != null ? attr.getNodeName().toLowerCase(Locale.ROOT) : "";
+
+                    if (FORBIDDEN_BPMN_ATTRIBUTES.contains(lowerAttr)
+                            || fullAttr.endsWith(":class")
+                            || fullAttr.endsWith(":delegateexpression")
+                            || fullAttr.endsWith(":expression")
+                            || fullAttr.endsWith(":scriptformat")) {
+                        throw new BusinessException("A0403", "安全拦截：BPMN 流程严禁使用可执行属性 [" + attr.getNodeName() + "]");
+                    }
+
+                    String attrVal = attr.getNodeValue();
+                    if (containsDangerousExpression(attrVal)) {
+                        throw new BusinessException("A0403", "安全拦截：BPMN 属性包含危险表达式调用");
+                    }
+                }
+            }
+
+            // 检查 conditionExpression 或文本节点内是否藏匿反射/命令执行表达式
+            if ("conditionexpression".equals(lowerElem) || "expression".equals(lowerElem) || "formalexpression".equals(lowerElem)) {
+                String text = elem.getTextContent();
+                if (containsDangerousExpression(text)) {
+                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式包含危险系统调用");
+                }
+            }
+        }
+    }
+
+    private static String stripPrefix(String name) {
+        if (name == null) return "";
+        int idx = name.indexOf(':');
+        return idx >= 0 ? name.substring(idx + 1) : name;
+    }
+
+    private static boolean containsDangerousExpression(String text) {
+        if (text == null || text.isEmpty()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        return lower.contains("java.lang.runtime")
+                || lower.contains("processbuilder")
+                || lower.contains("getruntime(")
+                || lower.contains("class.forname")
+                || lower.contains("getclass()")
+                || lower.contains("scriptenginemanager")
+                || lower.contains("javax.script")
+                || lower.contains("new java.");
+    }
+
     /**
      * 部署 BPMN XML 流程定义
      *
@@ -337,9 +455,7 @@ public class WorkflowService {
      * @return 部署 ID 或提示信息
      */
     public String deployBpmn(String processName, String bpmnXml) {
-        if (bpmnXml == null || bpmnXml.trim().isEmpty()) {
-            throw new RuntimeException("BPMN XML 内容不能为空");
-        }
+        validateBpmnXml(bpmnXml);
         String pName = (processName != null && !processName.trim().isEmpty()) ? processName.trim() : "标准审批流";
         String resourceName = pName + ".bpmn20.xml";
         String deployId = null;

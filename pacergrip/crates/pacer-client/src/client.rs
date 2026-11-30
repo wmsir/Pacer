@@ -3,11 +3,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::multipart::Form;
-use reqwest::{Client, Method, RequestBuilder};
+use reqwest::{redirect::Policy, Client, Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use url::{Host, Url};
 
 use pacer_core::{CoreError, CoreResult};
+
+const MAX_PACER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::types::{
     AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, DbSchemaDetailDto,
@@ -28,15 +31,25 @@ pub struct PacerClient {
 
 impl PacerClient {
     pub fn new(base_url: impl Into<String>) -> CoreResult<Self> {
-        let http = Client::builder()
+        let normalized_url = validate_base_url(&base_url.into())?;
+        let is_loopback = Url::parse(&normalized_url)
+            .ok()
+            .is_some_and(|u| is_loopback_url(&u));
+        let mut builder = Client::builder()
+            .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(8));
+        if is_loopback {
+            // Never send loopback/local Pacer traffic (and Bearer tokens) through system HTTP_PROXY.
+            builder = builder.no_proxy();
+        }
+        let http = builder
             .build()
             .map_err(|err| CoreError::Transport(format!("failed initializing HTTP client: {err}")))?;
 
         Ok(Self {
             http,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url: normalized_url,
             token: Arc::new(RwLock::new(None)),
             tenant_id: Arc::new(RwLock::new("1".to_string())),
         })
@@ -58,11 +71,12 @@ impl PacerClient {
 
     pub fn set_tenant_id(&self, tenant_id: impl Into<String>) {
         let val = tenant_id.into();
-        if val.trim().is_empty() {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
             return;
         }
         if let Ok(mut guard) = self.tenant_id.write() {
-            *guard = val;
+            *guard = trimmed.to_string();
         }
     }
 
@@ -100,10 +114,12 @@ impl PacerClient {
             .map_err(|err| CoreError::Transport(format!("HTTP request failed: {err}")))?;
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| CoreError::Transport(format!("failed reading response body: {err}")))?;
+        if status.is_redirection() {
+            return Err(CoreError::Transport(format!(
+                "安全限制：拒绝自动跟随 Pacer 服务端 HTTP 重定向 ({status})"
+            )));
+        }
+        let body = read_body_bounded(resp).await?;
 
         if status.as_u16() == 401 {
             return Err(CoreError::AuthRequired(extract_error_msg(&body)));
@@ -134,10 +150,12 @@ impl PacerClient {
             .map_err(|err| CoreError::Transport(format!("HTTP request failed: {err}")))?;
 
         let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| CoreError::Transport(format!("failed reading response body: {err}")))?;
+        if status.is_redirection() {
+            return Err(CoreError::Transport(format!(
+                "安全限制：拒绝自动跟随 Pacer 服务端 HTTP 重定向 ({status})"
+            )));
+        }
+        let body = read_body_bounded(resp).await?;
 
         if status.as_u16() == 401 {
             return Err(CoreError::AuthRequired(extract_error_msg(&body)));
@@ -251,7 +269,7 @@ impl PacerClient {
         id: i64,
         db_name: &str,
     ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
-        let encoded_db = encode_segment(db_name);
+        let encoded_db = validate_path_segment(db_name, "database name")?;
         self.send_json(self.prepare(
             Method::GET,
             &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables"),
@@ -265,8 +283,8 @@ impl PacerClient {
         db_name: &str,
         table_name: &str,
     ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
-        let encoded_db = encode_segment(db_name);
-        let encoded_table = encode_segment(table_name);
+        let encoded_db = validate_path_segment(db_name, "database name")?;
+        let encoded_table = validate_path_segment(table_name, "table name")?;
         self.send_json(self.prepare(
             Method::GET,
             &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables/{encoded_table}/columns"),
@@ -393,7 +411,8 @@ impl PacerClient {
     }
 
     pub async fn ticket_detail(&self, id: &str) -> CoreResult<serde_json::Value> {
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{id}/detail")))
+        let safe_id = validate_resource_id(id)?;
+        self.send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/detail")))
             .await
     }
 
@@ -402,14 +421,16 @@ impl PacerClient {
         struct UrlWrap {
             url: String,
         }
+        let safe_id = validate_resource_id(id)?;
         let res: UrlWrap = self
-            .send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{id}/download-url")))
+            .send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/download-url")))
             .await?;
         Ok(res.url)
     }
 
     pub async fn ticket_logs(&self, id: &str) -> CoreResult<Vec<TicketOperationLogDto>> {
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{id}/logs")))
+        let safe_id = validate_resource_id(id)?;
+        self.send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/logs")))
             .await
     }
 
@@ -418,8 +439,9 @@ impl PacerClient {
         id: &str,
         req: &ApprovalActionRequest,
     ) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
         self.send_json(
-            self.prepare(Method::POST, &format!("/api/v1/ticket/{id}/approve"))
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/approve"))
                 .json(req),
         )
         .await
@@ -430,6 +452,7 @@ impl PacerClient {
         id: &str,
         comment: Option<&str>,
     ) -> CoreResult<()> {
+        let safe_id = validate_resource_id(id)?;
         let body = ApprovalActionRequest {
             execution_mode: None,
             scheduled_time: None,
@@ -438,7 +461,7 @@ impl PacerClient {
             comment: comment.map(str::to_string),
         };
         self.send_empty(
-            self.prepare(Method::POST, &format!("/api/v1/ticket/{id}/reject"))
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/reject"))
                 .json(&body),
         )
         .await
@@ -449,15 +472,17 @@ impl PacerClient {
         id: &str,
         req: &DbaFeedbackRequest,
     ) -> CoreResult<()> {
+        let safe_id = validate_resource_id(id)?;
         self.send_empty(
-            self.prepare(Method::POST, &format!("/api/v1/ticket/{id}/feedback"))
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/feedback"))
                 .json(req),
         )
         .await
     }
 
     pub async fn execute_now(&self, id: &str) -> CoreResult<serde_json::Value> {
-        self.send_json(self.prepare(Method::POST, &format!("/api/v1/ticket/{id}/execute-now")))
+        let safe_id = validate_resource_id(id)?;
+        self.send_json(self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/execute-now")))
             .await
     }
 
@@ -550,8 +575,112 @@ impl PacerClient {
     }
 }
 
-fn encode_segment(raw: &str) -> String {
-    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+fn is_loopback_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn validate_base_url(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| CoreError::InvalidConfig(format!("无效的 Pacer 服务端 URL: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidConfig(
+            "安全限制：Pacer 服务端 URL 不允许嵌入账号密码".to_string(),
+        ));
+    }
+    if parsed.host().is_none() {
+        return Err(CoreError::InvalidConfig(
+            "Pacer 服务端 URL 缺少主机名".to_string(),
+        ));
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            if !is_loopback_url(&parsed) {
+                return Err(CoreError::InvalidConfig(
+                    "安全限制：非本机 Pacer 服务端必须使用 HTTPS 协议（仅 localhost/127.0.0.1/[::1] 允许 HTTP）"
+                        .to_string(),
+                ));
+            }
+        }
+        other => {
+            return Err(CoreError::InvalidConfig(format!(
+                "不支持的 Pacer 服务端协议: {other}"
+            )));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn read_body_bounded(mut resp: Response) -> CoreResult<String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_PACER_RESPONSE_BYTES as u64 {
+            return Err(CoreError::Transport(format!(
+                "Pacer 服务端响应体过大 ({cl} bytes，安全上限 {} MB)",
+                MAX_PACER_RESPONSE_BYTES / (1024 * 1024)
+            )));
+        }
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| CoreError::Transport(format!("failed reading response body: {err}")))?
+    {
+        if raw.len().saturating_add(chunk.len()) > MAX_PACER_RESPONSE_BYTES {
+            return Err(CoreError::Transport(format!(
+                "Pacer 服务端响应体超过 {} MB 安全上限",
+                MAX_PACER_RESPONSE_BYTES / (1024 * 1024)
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    String::from_utf8(raw)
+        .map_err(|err| CoreError::ParseError(format!("Pacer 响应非有效 UTF-8: {err}")))
+}
+
+/// Strictly validates a ticket/resource identifier to prevent URL path traversal (`../`) or query injection.
+fn validate_resource_id(id: &str) -> CoreResult<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed == "." || trimmed == ".." {
+        return Err(CoreError::InvalidConfig(format!("非法的资源标识 ID: '{id}'")));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "安全限制：资源标识 ID 包含非法字符: '{id}'"
+        )));
+    }
+    Ok(encode_path_segment(trimmed))
+}
+
+fn validate_path_segment(raw: &str, label: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('\0') {
+        return Err(CoreError::InvalidConfig(format!("非法的 {label}: '{raw}'")));
+    }
+    Ok(encode_path_segment(trimmed))
+}
+
+/// Percent-encodes a URL path segment strictly per RFC 3986 unreserved characters.
+fn encode_path_segment(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn extract_error_msg(body: &str) -> String {
@@ -559,4 +688,75 @@ fn extract_error_msg(body: &str) -> String {
         .ok()
         .and_then(|r| r.message)
         .unwrap_or_else(|| body.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_r8_base_url_https_and_loopback_policy() {
+        assert!(PacerClient::new("https://pacer.internal.example.com").is_ok());
+        assert!(PacerClient::new("http://localhost:8080").is_ok());
+        assert!(PacerClient::new("http://127.0.0.1:8080").is_ok());
+        assert!(PacerClient::new("http://[::1]:8080").is_ok());
+
+        // Plaintext HTTP to remote hosts and embedded credentials must be rejected.
+        assert!(PacerClient::new("http://pacer.internal.example.com").is_err());
+        assert!(PacerClient::new("http://10.0.0.5:8080").is_err());
+        assert!(PacerClient::new("https://user:pass@pacer.internal.example.com").is_err());
+        assert!(PacerClient::new("ftp://pacer.internal.example.com").is_err());
+    }
+
+    #[test]
+    fn test_r8_resource_id_validation_and_rfc3986_encoding() {
+        assert_eq!(validate_resource_id("12345").unwrap(), "12345");
+        assert_eq!(validate_resource_id("tkt_2026-01.a").unwrap(), "tkt_2026-01.a");
+        assert!(validate_resource_id("../admin").is_err());
+        assert!(validate_resource_id("1/../../users").is_err());
+        assert!(validate_resource_id("1?approve=true").is_err());
+        assert!(validate_resource_id("..").is_err());
+        assert!(validate_resource_id("").is_err());
+
+        assert_eq!(encode_path_segment("my db/a+b"), "my%20db%2Fa%2Bb");
+        assert!(validate_path_segment("..", "table").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_r8_disables_redirects_and_caps_response_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if req_text.contains("/redirect") || req_text.contains("/api/v1/ticket/list") {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    // Advertise >16 MB body to verify early rejection without OOM.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let client = PacerClient::new(format!("http://127.0.0.1:{}", addr.port())).unwrap();
+        let redir_err = client.list_tickets().await.unwrap_err();
+        assert!(redir_err.to_string().contains("重定向"));
+
+        let size_err = client.list_instances().await.unwrap_err();
+        assert!(size_err.to_string().contains("上限"));
+
+        server.abort();
+    }
 }

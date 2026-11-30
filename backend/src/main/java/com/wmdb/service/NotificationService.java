@@ -8,6 +8,7 @@ import com.wmdb.model.NotificationConfigDTO;
 import com.wmdb.model.SqlTicket;
 import com.wmdb.model.SysUser;
 import com.wmdb.model.TicketOperationLog;
+import com.wmdb.security.OutboundUrlValidator;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -41,6 +42,7 @@ public class NotificationService {
     private final SysUserMapper sysUserMapper;
     private final TicketOperationLogMapper ticketOperationLogMapper;
     private final NotificationConfigService notificationConfigService;
+    private final OutboundUrlValidator outboundUrlValidator;
 
     /**
      * 发送工单生命周期流转通知 (通用接口)
@@ -461,46 +463,45 @@ public class NotificationService {
         }
 
         String wsdlEndpoint = (wCfg != null && StringUtils.hasText(wCfg.getWsdlEndpoint()))
-                ? wCfg.getWsdlEndpoint()
-                : "http://9.0.17.52:8083/wechat-wbs/services/ExternalDeptMessageService?wsdl";
-        String sysId = (wCfg != null && StringUtils.hasText(wCfg.getSysId())) ? wCfg.getSysId() : "WMDB_SYSTEM";
-        String sysIdPass = (wCfg != null && StringUtils.hasText(wCfg.getSysIdPass())) ? wCfg.getSysIdPass() : "wmdb_pass_123";
+                ? wCfg.getWsdlEndpoint().trim()
+                : "";
+        if (wsdlEndpoint.isEmpty()) {
+            result.setSuccess(false);
+            result.setMessage("企业微信 WebService 地址未配置，已跳过推送");
+            return result;
+        }
+        String sysId = (wCfg != null && StringUtils.hasText(wCfg.getSysId())) ? wCfg.getSysId() : "";
+        String sysIdPass = (wCfg != null && StringUtils.hasText(wCfg.getSysIdPass())) ? wCfg.getSysIdPass() : "";
         String sysFlag = (wCfg != null && StringUtils.hasText(wCfg.getSysFlag())) ? wCfg.getSysFlag() : "1";
 
         String sysMessageId = UUID.randomUUID().toString().replace("-", "");
         String serviceUrl = wsdlEndpoint.replace("?wsdl", "").replace("?WSDL", "");
 
-        // 构造标准 SOAP 1.1 / 1.2 XML 请求载荷
-        String soapXml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
-                "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:ser=\"http://service.external.wechat.com/\">\n" +
-                "  <soapenv:Header/>\n" +
-                "  <soapenv:Body>\n" +
-                "    <ser:sendMarkdownMsg>\n" +
-                "      <arg0>\n" +
-                "        <sys_id>" + escapeXml(sysId) + "</sys_id>\n" +
-                "        <sys_id_pass>" + escapeXml(sysIdPass) + "</sys_id_pass>\n" +
-                "        <sys_flag>" + escapeXml(sysFlag) + "</sys_flag>\n" +
-                "        <msgType>markdown</msgType>\n" +
-                "        <userType>2</userType>\n" +
-                "        <content><![CDATA[" + msg + "]]></content>\n" +
-                "        <sys_message_id>" + sysMessageId + "</sys_message_id>\n" +
-                "        <userNum>" + escapeXml(erp.trim()) + "</userNum>\n" +
-                "      </arg0>\n" +
-                "    </ser:sendMarkdownMsg>\n" +
-                "  </soapenv:Body>\n" +
-                "</soapenv:Envelope>";
+        String ssrfErr = outboundUrlValidator.validate(serviceUrl, false);
+        if (ssrfErr != null) {
+            log.warn("[消息推送] 企业微信出口地址被安全拦截: {}", ssrfErr);
+            result.setSuccess(false);
+            result.setMessage("推送目标地址未通过出口安全校验");
+            return result;
+        }
 
-        log.info("[消息推送] 发起企微 WebService 推送: ERP={}, Endpoint={}", erp, serviceUrl);
+        // 构造标准 SOAP 1.1 / 1.2 XML 请求载荷（CDATA 安全转义 ]]>）
+        String soapXml = NotificationConfigService.buildWechatSoapXml(
+                sysId, sysIdPass, sysFlag, msg, sysMessageId, erp.trim()
+        );
+
+        log.info("[消息推送] 发起企微 WebService 推送: ERP={}", erp);
 
         HttpURLConnection conn = null;
         try {
             URL url = new URL(serviceUrl);
             conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setDoInput(true);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(8000);
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(3000);
             conn.setRequestProperty("Content-Type", "text/xml; charset=UTF-8");
             conn.setRequestProperty("SOAPAction", "\"\"");
 
@@ -510,37 +511,20 @@ public class NotificationService {
             }
 
             int responseCode = conn.getResponseCode();
-            InputStream is = (responseCode >= 200 && responseCode < 300) ? conn.getInputStream() : conn.getErrorStream();
-            StringBuilder respSb = new StringBuilder();
-            if (is != null) {
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        respSb.append(line);
-                    }
-                }
-            }
-
-            String responseText = respSb.toString();
-            log.info("[消息推送] WebService 响应码: {}, 结果: {}", responseCode, responseText);
+            log.info("[消息推送] WebService 响应码: {}", responseCode);
 
             if (responseCode == 200) {
                 result.setSuccess(true);
                 result.setMessage("推送成功");
-                result.setRawResponse(responseText);
             } else {
                 result.setSuccess(false);
                 result.setErrorCode(String.valueOf(responseCode));
-                if (responseCode == 500) {
-                    result.setMessage("服务端返回 500 错误: 请检查 ERP 账号 [" + erp + "] 是否在通讯录中有效存在，以及 sys_id 认证凭据是否正确。详情: " + responseText);
-                } else {
-                    result.setMessage("HTTP " + responseCode + " 推送失败: " + responseText);
-                }
+                result.setMessage("HTTP " + responseCode + " 推送失败，请检查企微通道配置与接收人 ERP 账号");
             }
         } catch (Exception e) {
-            log.error("[消息推送] 调用 WebService 异常: {}", e.getMessage(), e);
+            log.warn("[消息推送] 调用 WebService 异常: {}", e.getMessage());
             result.setSuccess(false);
-            result.setMessage("调用失败: " + e.getMessage());
+            result.setMessage("调用外部消息通道失败");
         } finally {
             if (conn != null) {
                 conn.disconnect();

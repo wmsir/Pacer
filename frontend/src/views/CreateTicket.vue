@@ -1190,10 +1190,24 @@ import {
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
+import { capSqlForStorage, getScopedSqlStorageKey } from '../utils/sqlCompletionCache'
 
 const userStore = useUserStore()
 const router = useRouter()
 const route = useRoute()
+
+const MAX_SQL_UPLOAD_BYTES = 5 * 1024 * 1024
+const MAX_ROUTE_PREVIEW_SQL_CHARS = 64 * 1024
+
+const pendingUiTimers = new Set<ReturnType<typeof setTimeout>>()
+const scheduleUiTimer = (fn: () => void, ms: number) => {
+  const handle = setTimeout(() => {
+    pendingUiTimers.delete(handle)
+    fn()
+  }, ms)
+  pendingUiTimers.add(handle)
+  return handle
+}
 interface InstanceItem {
   id: number
   name: string
@@ -1494,7 +1508,7 @@ const scrollToSection = (anchor: string) => {
 
 const collapseBasicAndGoSql = () => {
   isBasicInfoCollapsed.value = true
-  setTimeout(() => {
+  scheduleUiTimer(() => {
     scrollToSection('form-item-sql-workbench')
   }, 60)
 }
@@ -1851,6 +1865,15 @@ const handleRollbackFileChange = async (file: UploadFile) => {
   const raw = file.raw as File | undefined
   if (!raw) return
 
+  if (raw.size > MAX_SQL_UPLOAD_BYTES) {
+    ElMessage.error(
+      `回滚脚本附件超过 5 MB 限制（当前 ${(raw.size / (1024 * 1024)).toFixed(2)} MB），请拆分或压缩后重试`
+    )
+    suppressRollbackRemoveHandler = true
+    rollbackUploadRef.value?.handleRemove(file)
+    return
+  }
+
   const readable = isReadableTextSqlFile(raw)
   const shouldConfirm = !skipNextRollbackOverwriteConfirm && readable && hasManualRollbackText()
   skipNextRollbackOverwriteConfirm = false
@@ -2083,7 +2106,12 @@ const loadResourceGroups = async () => {
     })
 
     const allRealNames = allRgs.map((g: any) => g.groupName)
-    const isAdmin = userStore.userInfo?.role === 'ADMIN' || userStore.userInfo?.username === 'testadmin1'
+    const isAdmin =
+      userStore.isAdmin ||
+      String(userStore.userInfo?.role || '')
+        .toUpperCase()
+        .split(/[\s,]+/)
+        .some(r => r === 'ADMIN' || r === 'ROLE_ADMIN')
     const myGroups: string[] = (userStore.userInfo?.resourceGroups && userStore.userInfo.resourceGroups.length > 0)
       ? userStore.userInfo.resourceGroups
       : (currentUserResourceGroups.value.length > 0 ? currentUserResourceGroups.value : [])
@@ -2113,17 +2141,26 @@ const loadResourceGroups = async () => {
   }
 }
 
+let instancesLoadSeq = 0
+let dbLoadSeq = 0
+let routingPreviewSeq = 0
+let instanceDetailSeq = 0
+let cloneLoadSeq = 0
+
 // 加载实例列表
 const loadInstances = async () => {
+  const seq = ++instancesLoadSeq
   instancesLoading.value = true
   try {
     const res: any = await request.get('/v1/instance/list')
+    if (seq !== instancesLoadSeq) return
     instances.value = Array.isArray(res.data) ? res.data : []
     const matching = filteredInstances.value
     if (matching.length > 0) {
       const targetId = matching[0].id
       form.value.instanceId = targetId
       await loadDatabasesForInstance(targetId)
+      if (seq !== instancesLoadSeq) return
       await fetchRoutingPreview()
     } else {
       // 0 个实例时清空 instanceId 与 dbName
@@ -2133,32 +2170,40 @@ const loadInstances = async () => {
       routingPreview.value = null
     }
   } catch (err) {
+    if (seq !== instancesLoadSeq) return
     console.error('Failed to load instances', err)
   } finally {
-    instancesLoading.value = false
+    if (seq === instancesLoadSeq) {
+      instancesLoading.value = false
+    }
   }
 }
 
 // 加载数据库列表
 const loadDatabasesForInstance = async (instanceId: number | string) => {
   if (!instanceId) return
+  const seq = ++dbLoadSeq
   databasesLoading.value = true
 
   try {
-    const res: any = await request.get(`/v1/instance/${instanceId}/databases`)
+    const res: any = await request.get(`/v1/instance/${encodeURIComponent(String(instanceId))}/databases`)
+    if (seq !== dbLoadSeq || String(form.value.instanceId) !== String(instanceId)) return
     const dbs = Array.isArray(res.data) && res.data.length > 0 ? res.data : ['huiqitong_erp']
     availableDatabases.value = dbs
     if (!form.value.dbName || !dbs.includes(form.value.dbName)) {
       form.value.dbName = dbs[0]
     }
   } catch (err) {
+    if (seq !== dbLoadSeq || String(form.value.instanceId) !== String(instanceId)) return
     console.error('Failed to load databases', err)
     const inst = instances.value.find(i => String(i.id) === String(instanceId))
     const fallbackDb = inst?.databaseName || 'huiqitong_erp'
     availableDatabases.value = [fallbackDb]
     form.value.dbName = fallbackDb
   } finally {
-    databasesLoading.value = false
+    if (seq === dbLoadSeq) {
+      databasesLoading.value = false
+    }
   }
 }
 
@@ -2200,8 +2245,10 @@ const formatRoleText = (role?: string) => {
 }
 
 const fetchRoutingPreview = async () => {
+  const seq = ++routingPreviewSeq
   if (!form.value.instanceId) {
     routingPreview.value = null
+    routingLoading.value = false
     return
   }
   routingLoading.value = true
@@ -2222,24 +2269,34 @@ const fetchRoutingPreview = async () => {
       }
     }
 
+    const rawSql = form.value.sqlText || ''
+    const sqlSnippet =
+      rawSql.length > MAX_ROUTE_PREVIEW_SQL_CHARS
+        ? rawSql.slice(0, MAX_ROUTE_PREVIEW_SQL_CHARS)
+        : rawSql
+
     const estimatedRows = dryRunResult.value?.totalActualRows !== undefined
       ? dryRunResult.value.totalActualRows
-      : estimateDeclaredRowsFromSql(form.value.sqlText || '')
+      : estimateDeclaredRowsFromSql(sqlSnippet)
 
     const payload = {
       instanceId: form.value.instanceId,
       dbName: form.value.dbName,
       resourceGroup: form.value.resourceGroup,
       ticketType: effectiveType,
-      sqlSnippet: form.value.sqlText,
+      sqlSnippet,
       expectedRows: estimatedRows
     }
     const res: any = await request.post('/v1/workflow/template/preview-routing', payload)
+    if (seq !== routingPreviewSeq) return
     routingPreview.value = res.data
   } catch (e) {
+    if (seq !== routingPreviewSeq) return
     console.warn('Fetch workflow routing preview failed', e)
   } finally {
-    routingLoading.value = false
+    if (seq === routingPreviewSeq) {
+      routingLoading.value = false
+    }
   }
 }
 
@@ -2296,10 +2353,12 @@ const refreshInstancePermissions = async () => {
 }
 
 const handleInstanceChange = async (val: any) => {
+  const seq = ++instanceDetailSeq
   dryRunResult.value = null
   if (val) {
     try {
-      const res: any = await request.get(`/v1/instance/${val}`)
+      const res: any = await request.get(`/v1/instance/${encodeURIComponent(String(val))}`)
+      if (seq !== instanceDetailSeq) return
       if (res.data && res.data.id) {
         const idx = instances.value.findIndex(i => i.id === res.data.id)
         if (idx > -1) {
@@ -2308,7 +2367,9 @@ const handleInstanceChange = async (val: any) => {
       }
     } catch (ignored) {}
   }
+  if (seq !== instanceDetailSeq) return
   await loadDatabasesForInstance(val)
+  if (seq !== instanceDetailSeq) return
   await fetchRoutingPreview()
 }
 
@@ -2328,6 +2389,15 @@ const handleFileChange = async (file: UploadFile) => {
   if (file.status && file.status !== 'ready') return
   const raw = file.raw as File | undefined
   if (!raw) return
+
+  if (raw.size > MAX_SQL_UPLOAD_BYTES) {
+    ElMessage.error(
+      `上传的 SQL 文件超过 5 MB 上限（当前 ${(raw.size / (1024 * 1024)).toFixed(2)} MB），请拆分脚本后重新上传`
+    )
+    suppressSqlRemoveHandler = true
+    sqlUploadRef.value?.handleRemove(file)
+    return
+  }
 
   const shouldConfirm = !skipNextSqlOverwriteConfirm && hasManualSqlText()
   skipNextSqlOverwriteConfirm = false
@@ -2484,12 +2554,12 @@ const handleDryRun = async () => {
 const scrollToAndFocusField = (fieldKey: string, fieldName: string) => {
   ElMessage.warning(`【资源组配置约束】请填写必填项：${fieldName}`)
 
-  setTimeout(() => {
+  scheduleUiTimer(() => {
     const el = document.getElementById(`custom-field-${fieldKey}`)
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' })
       el.classList.add('field-highlight-pulse')
-      setTimeout(() => {
+      scheduleUiTimer(() => {
         el.classList.remove('field-highlight-pulse')
       }, 2200)
 
@@ -2504,12 +2574,12 @@ const scrollToAndFocusField = (fieldKey: string, fieldName: string) => {
 
 const scrollToElement = (elementId: string, message: string) => {
   ElMessage.warning(message)
-  setTimeout(() => {
+  scheduleUiTimer(() => {
     const el = document.getElementById(elementId)
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' })
       el.classList.add('field-highlight-pulse')
-      setTimeout(() => {
+      scheduleUiTimer(() => {
         el.classList.remove('field-highlight-pulse')
       }, 2200)
       const inputEl = el.querySelector('input, textarea') as HTMLInputElement | HTMLTextAreaElement
@@ -2714,8 +2784,9 @@ watch(
   }
 )
 
-// ==================== 本地草稿自动保存 / 恢复 & 离开保护 ====================
-const DRAFT_KEY = 'pacer.createTicket.draft'
+// ==================== 本地草稿自动保存 / 恢复 & 离开保护（按 tenantId:userId 隔离且限长 ≤ 32 KB） ====================
+const getDraftKey = () =>
+  getScopedSqlStorageKey('createTicket.draft', userStore.userInfo?.id ?? userStore.userInfo?.username)
 const ticketSubmitted = ref(false)
 const draftReady = ref(false)
 let draftSaveTimer: ReturnType<typeof setTimeout> | null = null
@@ -2739,31 +2810,35 @@ const clearDraft = () => {
     clearTimeout(draftSaveTimer)
     draftSaveTimer = null
   }
-  try { localStorage.removeItem(DRAFT_KEY) } catch {}
+  try {
+    localStorage.removeItem(getDraftKey())
+    localStorage.removeItem('pacer.createTicket.draft')
+  } catch {}
 }
 
 const draftHasContent = (d: CreateTicketDraft | null | undefined) =>
   Boolean(d && ((d.sqlText || '').trim() || (d.rollbackSqlText || '').trim() || (d.reason || '').trim()))
 
 const saveDraftNow = () => {
+  if (!userStore.token) return
   const draft: CreateTicketDraft = {
     resourceGroup: form.value.resourceGroup,
     instanceId: form.value.instanceId,
     dbName: form.value.dbName,
     type: form.value.type,
     sqlSubtype: form.value.sqlSubtype,
-    reason: form.value.reason,
-    sqlText: form.value.sqlText,
-    rollbackSqlText: form.value.rollbackSqlText,
+    reason: capSqlForStorage(form.value.reason || '', 4096),
+    sqlText: capSqlForStorage(form.value.sqlText || ''),
+    rollbackSqlText: capSqlForStorage(form.value.rollbackSqlText || ''),
     sqlInputMode: sqlInputMode.value,
     rollbackInputMode: rollbackInputMode.value,
     savedAt: Date.now()
   }
   try {
     if (draftHasContent(draft)) {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+      localStorage.setItem(getDraftKey(), JSON.stringify(draft))
     } else {
-      localStorage.removeItem(DRAFT_KEY)
+      localStorage.removeItem(getDraftKey())
     }
   } catch {}
 }
@@ -2774,9 +2849,19 @@ watch(
     form.value.reason, form.value.sqlText, form.value.rollbackSqlText, sqlInputMode.value, rollbackInputMode.value
   ],
   () => {
-    if (!draftReady.value || ticketSubmitted.value) return
+    if (!draftReady.value || ticketSubmitted.value || !userStore.token) return
     if (draftSaveTimer) clearTimeout(draftSaveTimer)
     draftSaveTimer = setTimeout(saveDraftNow, 800)
+  }
+)
+
+watch(
+  () => userStore.token,
+  (nextToken) => {
+    if (!nextToken && draftSaveTimer) {
+      clearTimeout(draftSaveTimer)
+      draftSaveTimer = null
+    }
   }
 )
 
@@ -2784,9 +2869,10 @@ const isFormEmptyForDraft = () =>
   !(form.value.sqlText || '').trim() && !(form.value.rollbackSqlText || '').trim() && !(form.value.reason || '').trim()
 
 const tryRestoreDraft = async () => {
+  if (!userStore.token) return
   let draft: CreateTicketDraft | null = null
   try {
-    const raw = localStorage.getItem(DRAFT_KEY)
+    const raw = localStorage.getItem(getDraftKey())
     draft = raw ? JSON.parse(raw) : null
   } catch {
     draft = null
@@ -2877,8 +2963,10 @@ const handleKeyDown = (e: KeyboardEvent) => {
 }
 
 const loadTicketForClone = async (ticketId: number | string) => {
+  const seq = ++cloneLoadSeq
   try {
-    const res: any = await request.get(`/v1/ticket/${ticketId}/detail`)
+    const res: any = await request.get(`/v1/ticket/${encodeURIComponent(String(ticketId))}/detail`)
+    if (seq !== cloneLoadSeq) return
     const data = res.data
     if (data && data.ticket) {
       cloneSourceTicket.value = {
@@ -2890,6 +2978,7 @@ const loadTicketForClone = async (ticketId: number | string) => {
       form.value.instanceId = data.ticket.instanceId
       if (data.ticket.instanceId) {
         await loadDatabasesForInstance(data.ticket.instanceId)
+        if (seq !== cloneLoadSeq) return
       }
       form.value.dbName = data.ticket.dbName || ''
       form.value.type = data.ticket.type || 'SQL_AUDIT'
@@ -2945,10 +3034,18 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown)
   window.removeEventListener('beforeunload', handleBeforeUnload)
+  if (sqlAnalysisTimer) {
+    clearTimeout(sqlAnalysisTimer)
+    sqlAnalysisTimer = null
+  }
+  for (const t of pendingUiTimers) {
+    clearTimeout(t)
+  }
+  pendingUiTimers.clear()
   if (draftSaveTimer) {
     clearTimeout(draftSaveTimer)
     draftSaveTimer = null
-    if (!ticketSubmitted.value) saveDraftNow()
+    if (!ticketSubmitted.value && userStore.token) saveDraftNow()
   }
 })
 </script>

@@ -3,70 +3,99 @@ package com.wmdb.security;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.util.Set;
 
 /**
  * JWT 工具类
  * <p>
  * 负责基于 HMAC 算法签发、解析和校验 JWT Token。
+ * 强制启动校验密钥长度与非生产硬编码禁止策略。
  * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
 @Component
 public class JwtUtils {
 
-    /**
-     * JWT 签名密钥
-     */
-    @Value("${wmdb.jwt.secret}")
+    private static final Set<String> FORBIDDEN_PROD_SECRETS = Set.of(
+            "PacerDefaultDevJwtSecretKeyMustBeAtLeast32BytesLong2026",
+            "DevOnlyLocalJwtSecretKeyDoNotUseInProduction2026!!",
+            "TestOnlyJwtSecretKeyAtLeast32BytesLongForUnitTests2026!"
+    );
+
+    private final Environment environment;
+
+    @Value("${wmdb.jwt.secret:}")
     private String secretString;
 
-    /**
-     * JWT 过期时间（毫秒）
-     */
-    @Value("${wmdb.jwt.expiration}")
+    @Value("${wmdb.jwt.expiration:7200000}")
     private long expirationTime;
+
+    @Value("${wmdb.security.allow-dev-defaults:false}")
+    private boolean allowDevDefaults;
 
     private SecretKey cachedSigningKey;
 
-    @jakarta.annotation.PostConstruct
-    public void validateSecret() {
-        if (secretString == null || secretString.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 32) {
-            throw new IllegalStateException("CRITICAL SECURITY VIOLATION: wmdb.jwt.secret must be provided via environment variable and must be at least 32 bytes in length!");
-        }
-        this.cachedSigningKey = Keys.hmacShaKeyFor(secretString.getBytes(StandardCharsets.UTF_8));
+    public JwtUtils(Environment environment) {
+        this.environment = environment;
     }
 
-    /**
-     * 获取用于签名的 Key
-     *
-     * @return SecretKey 实例
-     */
+    private boolean isDevOrTestProfile() {
+        if (allowDevDefaults) {
+            return true;
+        }
+        if (environment == null) {
+            return false;
+        }
+        for (String p : environment.getActiveProfiles()) {
+            if ("dev".equalsIgnoreCase(p) || "local".equalsIgnoreCase(p) || "test".equalsIgnoreCase(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @PostConstruct
+    public void validateSecret() {
+        String trimmed = secretString != null ? secretString.trim() : "";
+        if (trimmed.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalStateException(
+                    "CRITICAL SECURITY VIOLATION: wmdb.jwt.secret (WMDB_JWT_SECRET) must be provided via environment variable and must be at least 32 bytes in length!");
+        }
+        if (!isDevOrTestProfile() && FORBIDDEN_PROD_SECRETS.contains(trimmed)) {
+            throw new IllegalStateException(
+                    "CRITICAL SECURITY VIOLATION: wmdb.jwt.secret must not use a known default/dev key in production!");
+        }
+        this.cachedSigningKey = Keys.hmacShaKeyFor(trimmed.getBytes(StandardCharsets.UTF_8));
+    }
+
     private SecretKey getSigningKey() {
         if (cachedSigningKey == null) {
-            cachedSigningKey = Keys.hmacShaKeyFor(secretString.getBytes(StandardCharsets.UTF_8));
+            validateSecret();
         }
         return cachedSigningKey;
     }
 
     /**
-     * 生成 JWT Token
+     * 生成 JWT Token（sub 必须绑定规范唯一 username）
      *
-     * @param idCard 身份证号码（作为 Subject）
+     * @param username 规范唯一用户名（作为 Subject）
      * @param realName 真实姓名
      * @return 签发的 JWT 字符串
      */
-    public String generateToken(String idCard, String realName) {
+    public String generateToken(String username, String realName) {
+        if (username == null || username.trim().isEmpty()) {
+            throw new IllegalArgumentException("JWT subject (username) must not be empty");
+        }
         long nowMillis = System.currentTimeMillis();
         return Jwts.builder()
-                .subject(idCard)
+                .subject(username.trim())
                 .claim("realName", realName)
                 .claim("iat_ms", nowMillis)
                 .issuedAt(new Date(nowMillis))
@@ -75,19 +104,10 @@ public class JwtUtils {
                 .compact();
     }
 
-    /**
-     * 获取配置的 Token 有效期（毫秒）
-     */
     public long getExpirationTime() {
         return expirationTime;
     }
 
-    /**
-     * 提取 Token 中所有的 Claim
-     *
-     * @param token JWT 字符串
-     * @return Claims 对象
-     */
     public Claims extractAllClaims(String token) {
         return Jwts.parser()
                 .verifyWith(getSigningKey())
@@ -96,32 +116,14 @@ public class JwtUtils {
                 .getPayload();
     }
 
-    /**
-     * 提取 Token 中的身份证号码
-     *
-     * @param token JWT 字符串
-     * @return 身份证号码
-     */
     public String extractIdCard(String token) {
         return extractAllClaims(token).getSubject();
     }
 
-    /**
-     * 提取 Token 中的真实姓名
-     *
-     * @param token JWT 字符串
-     * @return 真实姓名
-     */
     public String extractRealName(String token) {
         return extractAllClaims(token).get("realName", String.class);
     }
 
-    /**
-     * 单次解析并校验 Token，无效或过期返回 null（避免过滤器重复验签）
-     *
-     * @param token JWT 字符串
-     * @return Claims 或 null
-     */
     public Claims parseClaimsIfValid(String token) {
         try {
             return extractAllClaims(token);
@@ -130,12 +132,6 @@ public class JwtUtils {
         }
     }
 
-    /**
-     * 验证 Token 是否合法且未过期
-     *
-     * @param token JWT 字符串
-     * @return 是否有效
-     */
     public boolean isTokenValid(String token) {
         return parseClaimsIfValid(token) != null;
     }

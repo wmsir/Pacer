@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Compartment,
   EditorSelection,
@@ -92,7 +92,6 @@ import {
   detectUpdateSetColumnTarget,
   extractHoverIdentifierAtPos,
   findActiveUpdatePair,
-  findStatementAtOffset,
   parseUpdateStatements,
   splitSqlStatementsWithRanges,
   type SqlErrorDiagnostic,
@@ -192,6 +191,91 @@ let view: EditorView | null = null;
 let syncingFromProp = false;
 let lastEmittedDoc = props.modelValue;
 let schemaReconfigureTimer: number | null = null;
+let cachedDocRef: EditorState['doc'] | null = null;
+let cachedDocText = '';
+
+const MAX_MARKDOWN_SCAN_CHARS = 1_000_000;
+const MAX_FALLBACK_COLUMN_COMPLETIONS = 500;
+const MAX_TABLE_COMPLETIONS = 1000;
+
+function getDocString(doc: EditorState['doc']): string {
+  if (doc === cachedDocRef) return cachedDocText;
+  cachedDocRef = doc;
+  cachedDocText = doc.toString();
+  return cachedDocText;
+}
+
+interface IndexedSchemaMetadata {
+  tableKeyByLower: Map<string, string>;
+  columnsByTable: Map<string, string[]>;
+  colMetaByTableLower: Map<string, Map<string, ColumnMeta>>;
+  tableCommentByKey: Map<string, string>;
+  tableKeys: string[];
+}
+
+const metadataIndex = computed<IndexedSchemaMetadata>(() => {
+  const schema = props.schemaMap ?? {};
+  const colMetaMap = props.columnMetaMap ?? {};
+  const tblComments = props.tableCommentMap ?? {};
+
+  const tableKeyByLower = new Map<string, string>();
+  const columnsByTable = new Map<string, string[]>();
+  const tableCommentByKey = new Map<string, string>();
+  const tableKeys = Object.keys(schema);
+
+  for (let i = 0; i < tableKeys.length; i += 1) {
+    const tbl = tableKeys[i];
+    const low = tbl.toLowerCase();
+    if (!tableKeyByLower.has(low)) tableKeyByLower.set(low, tbl);
+    columnsByTable.set(tbl, schema[tbl] ?? []);
+    const cmt = tblComments[tbl]?.trim();
+    if (cmt) tableCommentByKey.set(tbl, cmt);
+  }
+
+  const colMetaByTableLower = new Map<string, Map<string, ColumnMeta>>();
+  for (const [rawKey, cols] of Object.entries(colMetaMap)) {
+    if (!cols || cols.length === 0) continue;
+    const lowKey = rawKey.toLowerCase();
+    let colMap = colMetaByTableLower.get(lowKey);
+    if (!colMap) {
+      colMap = new Map<string, ColumnMeta>();
+      colMetaByTableLower.set(lowKey, colMap);
+    }
+    for (let i = 0; i < cols.length; i += 1) {
+      const c = cols[i];
+      const lowCol = c.name.toLowerCase();
+      if (!colMap.has(lowCol)) colMap.set(lowCol, c);
+    }
+  }
+
+  return {
+    tableKeyByLower,
+    columnsByTable,
+    colMetaByTableLower,
+    tableCommentByKey,
+    tableKeys,
+  };
+});
+
+function parseMarkdownBlocksForState(state: EditorState): MarkdownSqlBlock[] {
+  if (props.fileKind !== 'markdown') return [];
+  const docLen = state.doc.length;
+  if (docLen === 0 || docLen > MAX_MARKDOWN_SCAN_CHARS) return [];
+  return extractMarkdownSqlBlocksLocal(getDocString(state.doc));
+}
+
+const markdownBlocksField = StateField.define<MarkdownSqlBlock[]>({
+  create(state) {
+    return parseMarkdownBlocksForState(state);
+  },
+  update(prev, tr) {
+    const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+    if (tr.docChanged || forced) {
+      return parseMarkdownBlocksForState(tr.state);
+    }
+    return prev;
+  },
+});
 
 const langCompartment = new Compartment();
 const themeCompartment = new Compartment();
@@ -276,8 +360,7 @@ function buildMarkdownLensExtension() {
   const copyText = props.copyConsoleLabel || '控制台打开';
 
   const computeDecorations = (state: EditorState): DecorationSet => {
-    const text = state.doc.toString();
-    const blocks = extractMarkdownSqlBlocksLocal(text);
+    const blocks = state.field(markdownBlocksField, false) ?? parseMarkdownBlocksForState(state);
     const builder = new RangeSetBuilder<Decoration>();
     for (const blk of blocks) {
       if (blk.startLine >= 1 && blk.startLine <= state.doc.lines) {
@@ -301,7 +384,8 @@ function buildMarkdownLensExtension() {
       return computeDecorations(state);
     },
     update(decos, tr) {
-      if (tr.docChanged) {
+      const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+      if (tr.docChanged || forced) {
         return computeDecorations(tr.state);
       }
       return decos;
@@ -315,30 +399,15 @@ function lookupColumnMeta(
   schemaName: string | null,
   columnName: string | null,
 ): ColumnMeta | null {
-  if (!columnName || !props.columnMetaMap) return null;
-  const map = props.columnMetaMap;
-  const candidates = schemaName ? [`${schemaName}.${tableName}`, tableName] : [tableName];
-  let cols: ColumnMeta[] | undefined;
-  for (const cand of candidates) {
-    if (map[cand]?.length) {
-      cols = map[cand];
-      break;
-    }
-  }
-  if (!cols) {
-    const lowTable = tableName.toLowerCase();
-    const lowQual = schemaName ? `${schemaName}.${tableName}`.toLowerCase() : null;
-    for (const [k, v] of Object.entries(map)) {
-      const lk = k.toLowerCase();
-      if (lk === lowTable || (lowQual && lk === lowQual)) {
-        cols = v;
-        break;
-      }
-    }
-  }
-  if (!cols || cols.length === 0) return null;
+  if (!columnName) return null;
+  const idx = metadataIndex.value.colMetaByTableLower;
+  if (idx.size === 0) return null;
   const lowCol = columnName.toLowerCase();
-  return cols.find((c) => c.name.toLowerCase() === lowCol) ?? null;
+  if (schemaName) {
+    const qualHit = idx.get(`${schemaName}.${tableName}`.toLowerCase())?.get(lowCol);
+    if (qualHit) return qualHit;
+  }
+  return idx.get(tableName.toLowerCase())?.get(lowCol) ?? null;
 }
 
 function buildInsertCursorSummary(pair: ActiveInsertPair | null): InsertCursorSummary | null {
@@ -378,7 +447,7 @@ function parseInsertForState(state: EditorState): InsertStatementInfo[] {
   if (docLen <= MAX_FULL_PARSE_CHARS) {
     parsedInsertWindowFrom = 0;
     parsedInsertWindowTo = docLen;
-    return parseInsertStatements(state.doc.toString(), {
+    return parseInsertStatements(getDocString(state.doc), {
       engineKey: props.engineKey,
       schemaMap: props.schemaMap,
       fileKind: props.fileKind,
@@ -429,22 +498,93 @@ const insertStatementsField = StateField.define<InsertStatementInfo[]>({
   },
 });
 
-function parseStatementsForState(state: EditorState): SqlStatementRange[] {
-  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) return [];
-  return splitSqlStatementsWithRanges(state.doc.toString(), {
+interface SqlStatementsState {
+  statements: SqlStatementRange[];
+  byStartLine: Map<number, SqlStatementRange>;
+  activeStmt: SqlStatementRange | null;
+}
+
+function findActiveStatementBinary(
+  statements: SqlStatementRange[],
+  state: EditorState,
+  offset: number,
+): SqlStatementRange | null {
+  const len = statements.length;
+  if (len === 0) return null;
+
+  let lo = 0;
+  let hi = len - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (statements[mid].from <= offset) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  // 1. Direct containment (inclusive of end offset)
+  if (idx >= 0 && offset <= statements[idx].to) {
+    return statements[idx];
+  }
+
+  // 2. Same line as statement start/end via O(log N) rope lookup (no doc.toString())
+  const clamped = Math.max(0, Math.min(offset, state.doc.length));
+  const line = state.doc.lineAt(clamped);
+  if (idx >= 0 && statements[idx].to >= line.from && statements[idx].from <= line.to) {
+    return statements[idx];
+  }
+  if (idx + 1 < len && statements[idx + 1].from <= line.to && statements[idx + 1].to >= line.from) {
+    return statements[idx + 1];
+  }
+
+  // 3. Nearest preceding statement if cursor sits right after `;` in whitespace
+  return idx >= 0 ? statements[idx] : statements[0];
+}
+
+function parseStatementsState(state: EditorState): SqlStatementsState {
+  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) {
+    return { statements: [], byStartLine: new Map(), activeStmt: null };
+  }
+  const statements = splitSqlStatementsWithRanges(getDocString(state.doc), {
     engineKey: props.engineKey,
     fileKind: props.fileKind,
   });
+  const byStartLine = new Map<number, SqlStatementRange>();
+  for (let i = 0; i < statements.length; i += 1) {
+    const s = statements[i];
+    if (!byStartLine.has(s.startLine)) {
+      byStartLine.set(s.startLine, s);
+    }
+  }
+  const activeStmt = findActiveStatementBinary(statements, state, state.selection.main.head);
+  return { statements, byStartLine, activeStmt };
 }
 
-const sqlStatementsField = StateField.define<SqlStatementRange[]>({
+const sqlStatementsField = StateField.define<SqlStatementsState>({
   create(state) {
-    return parseStatementsForState(state);
+    return parseStatementsState(state);
   },
   update(prev, tr) {
     const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
     if (tr.docChanged || forced) {
-      return parseStatementsForState(tr.state);
+      return parseStatementsState(tr.state);
+    }
+    if (tr.selection && prev.statements.length > 0) {
+      const nextActive = findActiveStatementBinary(
+        prev.statements,
+        tr.state,
+        tr.state.selection.main.head,
+      );
+      if (nextActive !== prev.activeStmt) {
+        return {
+          statements: prev.statements,
+          byStartLine: prev.byStartLine,
+          activeStmt: nextActive,
+        };
+      }
     }
     return prev;
   },
@@ -452,7 +592,7 @@ const sqlStatementsField = StateField.define<SqlStatementRange[]>({
 
 function parseUpdateForState(state: EditorState): UpdateStatementInfo[] {
   if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) return [];
-  return parseUpdateStatements(state.doc.toString(), {
+  return parseUpdateStatements(getDocString(state.doc), {
     engineKey: props.engineKey,
     fileKind: props.fileKind,
   });
@@ -524,24 +664,26 @@ const runStatementGutter = gutter({
   class: 'cm-run-gutter',
   lineMarker(editorView, line) {
     if (props.fileKind === 'markdown') return null;
-    const stmts = editorView.state.field(sqlStatementsField, false);
-    if (!stmts || stmts.length === 0) return null;
+    const stmtsState = editorView.state.field(sqlStatementsField, false);
+    if (!stmtsState || stmtsState.statements.length === 0) return null;
     const lineNum = editorView.state.doc.lineAt(line.from).number;
-    const stmt = stmts.find((s) => s.startLine === lineNum);
+    const stmt = stmtsState.byStartLine.get(lineNum);
     if (!stmt) return null;
-    const activeStmt = findStatementAtOffset(
-      stmts,
-      editorView.state.selection.main.head,
-      editorView.state.doc.toString(),
-    );
-    return new RunStatementGutterMarker(stmt, activeStmt?.index === stmt.index);
+    return new RunStatementGutterMarker(stmt, stmtsState.activeStmt?.index === stmt.index);
   },
   lineMarkerChange(update) {
-    return (
+    if (
       update.docChanged ||
-      update.selectionSet ||
       update.transactions.some((tr) => tr.effects.some((e) => e.is(recomputeInsertHintsEffect)))
-    );
+    ) {
+      return true;
+    }
+    if (update.selectionSet) {
+      const prevIdx = update.startState.field(sqlStatementsField, false)?.activeStmt?.index ?? -1;
+      const nextIdx = update.state.field(sqlStatementsField, false)?.activeStmt?.index ?? -1;
+      return prevIdx !== nextIdx;
+    }
+    return false;
   },
   initialSpacer() {
     return runGutterSpacer;
@@ -550,13 +692,29 @@ const runStatementGutter = gutter({
 
 function resolveTableInSchema(name: string | null | undefined): string | null {
   if (!name) return null;
-  const schema = props.schemaMap ?? {};
-  if (schema[name] !== undefined) return name;
-  const low = name.toLowerCase();
-  for (const key of Object.keys(schema)) {
-    if (key.toLowerCase() === low) return key;
-  }
-  return null;
+  const idx = metadataIndex.value;
+  if (idx.columnsByTable.has(name)) return name;
+  return idx.tableKeyByLower.get(name.toLowerCase()) ?? null;
+}
+
+function extractHoverIdentWindowed(state: EditorState, pos: number) {
+  const docLen = state.doc.length;
+  const rawStart = Math.max(0, pos - 4096);
+  const winStart = rawStart > 0 ? state.doc.lineAt(rawStart).from : 0;
+  const winEnd = Math.min(docLen, pos + 1024);
+  const docWindow = state.sliceDoc(winStart, winEnd);
+  const relPos = pos - winStart;
+  const ident = extractHoverIdentifierAtPos(docWindow, relPos, props.engineKey);
+  if (!ident) return null;
+  return {
+    ident: {
+      ...ident,
+      from: ident.from + winStart,
+      to: ident.to + winStart,
+    },
+    docWindow,
+    relPos,
+  };
 }
 
 function buildSqlHoverTooltipExtension() {
@@ -593,16 +751,11 @@ function buildSqlHoverTooltipExtension() {
 
       if (!isCursorInSqlContext(state, pos)) return null;
       const schema = props.schemaMap ?? {};
-      if (Object.keys(schema).length === 0) return null;
+      if (metadataIndex.value.tableKeys.length === 0) return null;
 
-      const docText = state.doc.toString();
-      const ident = extractHoverIdentifierAtPos(docText, pos, props.engineKey);
-      if (!ident) return null;
-
-      const winStart = Math.max(0, pos - 4096);
-      const winEnd = Math.min(docLen, pos + 1024);
-      const docWindow = docText.slice(winStart, winEnd);
-      const relPos = pos - winStart;
+      const hoverCtx = extractHoverIdentWindowed(state, pos);
+      if (!hoverCtx) return null;
+      const { ident, docWindow, relPos } = hoverCtx;
       const { tables, aliases } = extractReferencedTablesInStatement(docWindow, relPos);
 
       const renderColumnCard = (tableName: string, meta: ColumnMeta) => {
@@ -770,18 +923,13 @@ const ctrlClickGotoTableHandler = EditorView.domEventHandlers({
     const pos = editorView.posAtCoords({ x: ev.clientX, y: ev.clientY });
     if (pos === null || !isCursorInSqlContext(editorView.state, pos)) return false;
 
-    const docText = editorView.state.doc.toString();
-    const ident = extractHoverIdentifierAtPos(docText, pos, props.engineKey);
-    if (!ident) return false;
+    const hoverCtx = extractHoverIdentWindowed(editorView.state, pos);
+    if (!hoverCtx) return false;
+    const { ident, docWindow, relPos } = hoverCtx;
 
     let resolved = resolveTableInSchema(ident.word);
     if (!resolved) {
-      const winStart = Math.max(0, pos - 4096);
-      const winEnd = Math.min(docText.length, pos + 1024);
-      const { aliases } = extractReferencedTablesInStatement(
-        docText.slice(winStart, winEnd),
-        pos - winStart,
-      );
+      const { aliases } = extractReferencedTablesInStatement(docWindow, relPos);
       resolved = resolveTableInSchema(aliases[ident.word.toLowerCase()]);
     }
     if (!resolved) return false;
@@ -863,7 +1011,8 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
   const state = editorView.state;
   const stmts = state.field(insertStatementsField, false) ?? [];
   const updateStmts = state.field(updateStatementsField, false) ?? [];
-  const sqlStmts = state.field(sqlStatementsField, false) ?? [];
+  const sqlStmtsState = state.field(sqlStatementsField, false);
+  const sqlStmts = sqlStmtsState?.statements ?? [];
 
   const sel = state.selection.main;
   const activePair = stmts.length > 0 ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
@@ -877,7 +1026,7 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
 
   // 0a. Active SQL statement line highlight (when document contains 2+ statements so Ctrl+Enter scope is unmistakable)
   if (sqlStmts.length >= 2) {
-    const activeStmt = findStatementAtOffset(sqlStmts, sel.head, state.doc.toString());
+    const activeStmt = sqlStmtsState?.activeStmt ?? null;
     if (activeStmt) {
       const sLine = Math.max(1, Math.min(activeStmt.startLine, state.doc.lines));
       const eLine = Math.max(sLine, Math.min(activeStmt.endLine, state.doc.lines));
@@ -1447,9 +1596,7 @@ function emitCursorTelemetry(state: EditorState) {
     : state.doc.lineAt(sel.to).number - state.doc.lineAt(sel.from).number + 1;
   const stmts = state.field(insertStatementsField, false);
   const activeInsertPair = stmts ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
-  const sqlStmts = state.field(sqlStatementsField, false) ?? [];
-  const activeStmt =
-    sqlStmts.length > 0 ? findStatementAtOffset(sqlStmts, sel.head, state.doc.toString()) : null;
+  const activeStmt = state.field(sqlStatementsField, false)?.activeStmt ?? null;
 
   emit('cursor-change', {
     line: lineInfo.number,
@@ -1523,8 +1670,9 @@ const COLUMN_PLACEHOLDER_RE = /^(column\d*|col\d*|col_name|columns|pk)$/i;
 
 function isCursorInSqlContext(state: EditorState, pos: number): boolean {
   if (props.fileKind !== 'markdown') return true;
+  const blocks = state.field(markdownBlocksField, false) ?? [];
+  if (blocks.length === 0) return false;
   const lineNum = state.doc.lineAt(pos).number;
-  const blocks = extractMarkdownSqlBlocksLocal(state.doc.toString());
   return blocks.some((b) => lineNum >= b.contentStartLine && lineNum <= b.contentEndLine);
 }
 
@@ -1613,10 +1761,33 @@ function columnCompletionDetail(table: string, col: string): { detail: string; i
   return { detail, info: infoLines.join('\n') };
 }
 
-function buildTableCompletions(schema: Record<string, string[]>, boostBase = 90): Completion[] {
-  return Object.keys(schema).map((tblName, idx) => {
-    const colCount = schema[tblName]?.length ?? 0;
-    const tblComment = props.tableCommentMap?.[tblName]?.trim() ?? '';
+function buildTableCompletions(
+  _schema: Record<string, string[]>,
+  boostBase = 90,
+  typedPrefix = '',
+): Completion[] {
+  const idx = metadataIndex.value;
+  let keys = idx.tableKeys;
+  if (keys.length > MAX_TABLE_COMPLETIONS) {
+    const lowPrefix = typedPrefix.toLowerCase();
+    if (lowPrefix) {
+      const starts: string[] = [];
+      const contains: string[] = [];
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        const lk = k.toLowerCase();
+        if (lk.startsWith(lowPrefix)) starts.push(k);
+        else if (lk.includes(lowPrefix)) contains.push(k);
+        if (starts.length >= MAX_TABLE_COMPLETIONS) break;
+      }
+      keys = starts.concat(contains).slice(0, MAX_TABLE_COMPLETIONS);
+    } else {
+      keys = keys.slice(0, MAX_TABLE_COMPLETIONS);
+    }
+  }
+  return keys.map((tblName, i) => {
+    const colCount = idx.columnsByTable.get(tblName)?.length ?? 0;
+    const tblComment = idx.tableCommentByKey.get(tblName) ?? '';
     const shortTblComment = tblComment.length > 24 ? `${tblComment.slice(0, 23)}…` : tblComment;
     const baseDetail =
       colCount > 0
@@ -1627,7 +1798,7 @@ function buildTableCompletions(schema: Record<string, string[]>, boostBase = 90)
       detail: shortTblComment ? `${shortTblComment}  ${baseDetail}` : baseDetail,
       info: tblComment ? `${tblName}\n${tblComment}` : undefined,
       type: 'class',
-      boost: Math.max(10, boostBase - Math.min(idx, 20) * 0.1),
+      boost: Math.max(10, boostBase - Math.min(i, 20) * 0.1),
       apply: (v, completion, from, to) =>
         applyIdentifierCompletion(v, completion, from, to, tblName, true),
     };
@@ -1635,29 +1806,27 @@ function buildTableCompletions(schema: Record<string, string[]>, boostBase = 90)
 }
 
 function buildColumnCompletionsForTables(
-  schema: Record<string, string[]>,
+  _schema: Record<string, string[]>,
   preferredTables: string[],
   boostBase = 85,
 ): Completion[] {
+  const idx = metadataIndex.value;
   const seen = new Set<string>();
   const options: Completion[] = [];
-  const schemaEntries = Object.entries(schema);
-  const findColsFor = (tblQuery: string) => {
-    const exact = schema[tblQuery];
-    if (exact) return { table: tblQuery, cols: exact };
-    const low = tblQuery.toLowerCase();
-    const match = schemaEntries.find(([k]) => k.toLowerCase() === low);
-    return match ? { table: match[0], cols: match[1] } : null;
-  };
 
   for (const tbl of preferredTables) {
-    const resolved = findColsFor(tbl);
-    if (!resolved) continue;
-    for (const col of resolved.cols) {
-      const key = `${resolved.table}.${col}`;
+    const canonical = idx.columnsByTable.has(tbl)
+      ? tbl
+      : idx.tableKeyByLower.get(tbl.toLowerCase());
+    if (!canonical) continue;
+    const cols = idx.columnsByTable.get(canonical);
+    if (!cols) continue;
+    for (let i = 0; i < cols.length; i += 1) {
+      const col = cols[i];
+      const key = `${canonical}.${col}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const d = columnCompletionDetail(resolved.table, col);
+      const d = columnCompletionDetail(canonical, col);
       options.push({
         label: col,
         detail: d.detail,
@@ -1671,10 +1840,15 @@ function buildColumnCompletionsForTables(
   }
 
   if (options.length === 0) {
-    for (const [tblName, cols] of schemaEntries) {
-      for (const col of cols) {
-        if (seen.has(`${tblName}.${col}`)) continue;
-        seen.add(`${tblName}.${col}`);
+    outer: for (let tIdx = 0; tIdx < idx.tableKeys.length; tIdx += 1) {
+      const tblName = idx.tableKeys[tIdx];
+      const cols = idx.columnsByTable.get(tblName);
+      if (!cols) continue;
+      for (let cIdx = 0; cIdx < cols.length; cIdx += 1) {
+        const col = cols[cIdx];
+        const key = `${tblName}.${col}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
         const d = columnCompletionDetail(tblName, col);
         options.push({
           label: col,
@@ -1685,6 +1859,9 @@ function buildColumnCompletionsForTables(
           apply: (v, completion, from, to) =>
             applyIdentifierCompletion(v, completion, from, to, col, false),
         });
+        if (options.length >= MAX_FALLBACK_COLUMN_COMPLETIONS) {
+          break outer;
+        }
       }
     }
   }
@@ -1694,7 +1871,7 @@ function buildColumnCompletionsForTables(
 function pacerSqlCompletionSource(context: CompletionContext): CompletionResult | null {
   if (!isCursorInSqlContext(context.state, context.pos)) return null;
   const schema = props.schemaMap ?? {};
-  const tableNames = Object.keys(schema);
+  const tableNames = metadataIndex.value.tableKeys;
   const sel = context.state.selection.main;
   const winStart = Math.max(0, context.pos - 4096);
   const winEnd = Math.min(context.state.doc.length, context.pos + 1024);
@@ -1763,7 +1940,7 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
     if (typedClean.length > 0 || context.explicit) {
       return {
         from: context.pos - typedRaw.length,
-        options: buildTableCompletions(schema, 85),
+        options: buildTableCompletions(schema, 85, typedClean),
         validFor: /^[`"']?[A-Za-z0-9_$]*$/,
       };
     }
@@ -1954,6 +2131,7 @@ onMounted(() => {
       langCompartment.of(buildLanguageExtension()),
       themeCompartment.of(buildThemeExtension()),
       readOnlyCompartment.of(EditorState.readOnly.of(Boolean(props.readOnly))),
+      markdownBlocksField,
       lensCompartment.of(buildMarkdownLensExtension()),
       fontCompartment.of(buildFontExtension()),
       wrapCompartment.of(buildWrapExtension()),
@@ -1966,7 +2144,7 @@ onMounted(() => {
       ctrlClickGotoTableHandler,
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !syncingFromProp) {
-          const nextText = update.state.doc.toString();
+          const nextText = getDocString(update.state.doc);
           lastEmittedDoc = nextText;
           emit('update:modelValue', nextText);
         }
@@ -1990,7 +2168,7 @@ watch(
   (next) => {
     if (!view) return;
     if (next === lastEmittedDoc) return;
-    const current = view.state.doc.toString();
+    const current = getDocString(view.state.doc);
     lastEmittedDoc = next;
     if (next !== current) {
       syncingFromProp = true;
@@ -2160,7 +2338,7 @@ function expandTemplate(tpl: SqlLiveTemplate) {
 
 function getStatements(): SqlStatementRange[] {
   if (!view) return [];
-  return view.state.field(sqlStatementsField, false) ?? [];
+  return view.state.field(sqlStatementsField, false)?.statements ?? [];
 }
 
 defineExpose({ jumpToLine, jumpToRange, insertText, focus, replaceSelection, expandTemplate, getStatements });
@@ -2170,6 +2348,8 @@ onBeforeUnmount(() => {
     window.clearTimeout(schemaReconfigureTimer);
     schemaReconfigureTimer = null;
   }
+  cachedDocRef = null;
+  cachedDocText = '';
   view?.destroy();
   view = null;
 });

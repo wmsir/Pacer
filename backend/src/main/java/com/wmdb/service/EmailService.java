@@ -45,6 +45,20 @@ public class EmailService {
     @Value("${wmdb.mail.enabled:true}")
     private boolean mailEnabled;
 
+    @Value("${spring.profiles.active:prod}")
+    private String activeProfile;
+
+    private boolean isDevEnvironment() {
+        if (activeProfile == null) return false;
+        for (String p : activeProfile.split(",")) {
+            String t = p.trim();
+            if ("dev".equalsIgnoreCase(t) || "local".equalsIgnoreCase(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * 发送用户注册/登录动态安全验证码
      *
@@ -54,19 +68,21 @@ public class EmailService {
      */
     public boolean sendVerificationCode(String toEmail, String code) {
         if (!mailEnabled) {
-            log.info("[EmailService] 邮件服务处于全局禁用状态，已模拟向 {} 发送验证码: {}", toEmail, code);
+            if (isDevEnvironment()) {
+                log.info("[EmailService DEV] 邮件服务处于禁用状态，模拟发送验证码: to={}, code={}", toEmail, code);
+            } else {
+                log.warn("[EmailService] 邮件服务处于禁用状态，验证码邮件未发出");
+            }
             return true;
         }
 
-        // 若尚未填入密码授权码或处于开通缓冲期，自动开启控制台模拟与测试模式
+        // 若尚未填入密码授权码或处于开通缓冲期，仅在 dev/local 环境打印模拟验证码，生产严禁记录明文 OTP
         if (mailPassword == null || mailPassword.trim().isEmpty()) {
-            log.warn("=================================================================");
-            log.warn("【FWPT 官方邮件服务 - 开通中/调试模拟模式】");
-            log.warn("发件人账号: {} ({})", mailUsername, senderName);
-            log.warn("目标收件人: {}", toEmail);
-            log.warn("动态验证码: {} (有效期 5 分钟，测试通用码: 123456)", code);
-            log.warn("提示: 企业微信邮箱开通并获取 16 位客户端授权码后，配置即可真实发信。");
-            log.warn("=================================================================");
+            if (isDevEnvironment()) {
+                log.info("[EmailService DEV] 发件人: {}, 收件人: {}, 验证码: {} (有效期 5 分钟)", mailUsername, toEmail, code);
+            } else {
+                log.warn("[EmailService] SMTP 授权密码未配置，无法向目标邮箱发送验证码");
+            }
             return true;
         }
 
@@ -99,9 +115,11 @@ public class EmailService {
             log.info("[EmailService] 邮件已成功通过 {} 送达至 {}", mailUsername, toEmail);
             return true;
         } catch (Exception e) {
-            log.error("[EmailService] 邮件真实发送失败，已自动降级为开发模拟模式。目标: {}, 错误: {}", toEmail, e.getMessage());
-            log.info("【降级提示】生成的验证码为: {}，收件人仍可完成正常核验注册。", code);
-            return true;
+            log.error("[EmailService] 邮件真实发送失败: {}", e.getMessage());
+            if (isDevEnvironment()) {
+                log.info("[EmailService DEV fallback] to={}, code={}", toEmail, code);
+            }
+            return false;
         }
     }
 

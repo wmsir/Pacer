@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
@@ -22,6 +22,10 @@ use crate::sqlite::adaptive_chunk_size;
 use crate::ssh_tunnel::{open_ssh_tunnel, SshTunnelHandle};
 use crate::{classify_tx_statement, i64_to_json, TxStatementKind};
 
+const SQLSERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SQLSERVER_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+const SQLSERVER_DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 struct SqlServerEndpoint {
     connect_host: String,
@@ -41,11 +45,15 @@ struct SqlServerTxState {
     pending_statements: u32,
 }
 
+struct SqlServerSession {
+    client: Client<Compat<TcpStream>>,
+    spid: Option<i32>,
+}
+
 /// Native async SQL Server (MSSQL) backend powered directly by `tiberius` over TDS 7.3+.
 pub struct SqlServerBackend {
     endpoint: SqlServerEndpoint,
-    client: Arc<Mutex<Client<Compat<TcpStream>>>>,
-    session_spid: Option<i32>,
+    client: Arc<Mutex<Option<SqlServerSession>>>,
     read_only: bool,
     tx_state: StdMutex<SqlServerTxState>,
     running_spids: StdMutex<HashMap<String, i32>>,
@@ -95,18 +103,28 @@ async fn connect_tiberius(
     }
 
     let addr = cfg.get_addr();
-    let tcp = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| CoreError::Transport(format!("SQL Server 连接超时 ({addr})")))?
-    .map_err(|e| CoreError::Transport(format!("SQL Server TCP 连接失败 ({addr}): {e}")))?;
+    let tcp = tokio::time::timeout(SQLSERVER_CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| CoreError::Transport(format!("SQL Server 连接超时 ({addr})")))?
+        .map_err(|e| CoreError::Transport(format!("SQL Server TCP 连接失败 ({addr}): {e}")))?;
     let _ = tcp.set_nodelay(true);
 
-    Client::connect(cfg, tcp.compat_write())
-        .await
-        .map_err(|e| CoreError::Transport(format!("SQL Server TDS 握手/认证失败: {e}")))
+    tokio::time::timeout(
+        SQLSERVER_CONNECT_TIMEOUT,
+        Client::connect(cfg, tcp.compat_write()),
+    )
+    .await
+    .map_err(|_| CoreError::Transport(format!("SQL Server TDS 握手/认证超时 ({addr})")))?
+    .map_err(|e| CoreError::Transport(format!("SQL Server TDS 握手/认证失败: {e}")))
+}
+
+async fn connect_tiberius_session(
+    ep: &SqlServerEndpoint,
+    db_override: Option<&str>,
+) -> CoreResult<SqlServerSession> {
+    let mut client = connect_tiberius(ep, db_override).await?;
+    let spid = fetch_scalar_i32(&mut client, "SELECT CAST(@@SPID AS INT) AS spid").await;
+    Ok(SqlServerSession { client, spid })
 }
 
 impl SqlServerBackend {
@@ -160,13 +178,11 @@ impl SqlServerBackend {
             ca_cert,
         };
 
-        let mut client = connect_tiberius(&endpoint, None).await?;
-        let session_spid = fetch_scalar_i32(&mut client, "SELECT CAST(@@SPID AS INT) AS spid").await;
+        let session = connect_tiberius_session(&endpoint, None).await?;
 
         let backend = Self {
             endpoint,
-            client: Arc::new(Mutex::new(client)),
-            session_spid,
+            client: Arc::new(Mutex::new(Some(session))),
             read_only: config.read_only,
             tx_state: StdMutex::new(SqlServerTxState::default()),
             running_spids: StdMutex::new(HashMap::new()),
@@ -175,14 +191,42 @@ impl SqlServerBackend {
         Ok(backend)
     }
 
-    async fn query_all_simple(&self, sql: &str) -> CoreResult<(Vec<String>, Vec<BTreeMap<String, Value>>)> {
+    /// Takes the active TDS session out of the mutex before awaiting I/O so future
+    /// cancellation drops a potentially desynced stream rather than returning it to the slot.
+    async fn take_or_connect_session(
+        &self,
+        guard: &mut Option<SqlServerSession>,
+    ) -> CoreResult<SqlServerSession> {
+        if let Some(sess) = guard.take() {
+            return Ok(sess);
+        }
+        if let Ok(mut tx_g) = self.tx_state.lock() {
+            tx_g.in_transaction = false;
+            tx_g.pending_statements = 0;
+        }
+        connect_tiberius_session(&self.endpoint, None).await
+    }
+
+    async fn query_all_simple(
+        &self,
+        sql: &str,
+    ) -> CoreResult<(Vec<String>, Vec<BTreeMap<String, Value>>)> {
         let mut guard = self.client.lock().await;
-        exec_tiberius_collect(&mut guard, sql, None).await
+        let mut session = self.take_or_connect_session(&mut guard).await?;
+        let (cols, rows, stopped_early) =
+            exec_tiberius_collect(&mut session.client, sql, None, SQLSERVER_METADATA_TIMEOUT)
+                .await?;
+        if !stopped_early {
+            *guard = Some(session);
+        }
+        Ok((cols, rows))
     }
 }
 
 async fn fetch_scalar_i32(client: &mut Client<Compat<TcpStream>>, sql: &str) -> Option<i32> {
-    let (_, rows) = exec_tiberius_collect(client, sql, Some(1)).await.ok()?;
+    let (_, rows, _) = exec_tiberius_collect(client, sql, Some(1), SQLSERVER_CONNECT_TIMEOUT)
+        .await
+        .ok()?;
     rows.first()
         .and_then(|r| r.values().next())
         .and_then(|v| v.as_i64())
@@ -193,16 +237,18 @@ async fn exec_tiberius_collect(
     client: &mut Client<Compat<TcpStream>>,
     sql: &str,
     limit: Option<usize>,
-) -> CoreResult<(Vec<String>, Vec<BTreeMap<String, Value>>)> {
-    let mut stream = client
-        .query(sql, &[])
+    timeout: Duration,
+) -> CoreResult<(Vec<String>, Vec<BTreeMap<String, Value>>, bool)> {
+    let mut stream = tokio::time::timeout(timeout, client.query(sql, &[]))
         .await
+        .map_err(|_| CoreError::Transport("SQL Server 查询超时".to_string()))?
         .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
     let mut columns = Vec::new();
     let mut rows = Vec::new();
-    while let Some(item) = stream
-        .try_next()
+    let mut stopped_early = false;
+    while let Some(item) = tokio::time::timeout(timeout, stream.try_next())
         .await
+        .map_err(|_| CoreError::Transport("SQL Server 读取结果流超时".to_string()))?
         .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?
     {
         match item {
@@ -216,19 +262,21 @@ async fn exec_tiberius_collect(
                     columns = row.columns().iter().map(|c| c.name().to_string()).collect();
                 }
                 if limit.is_some_and(|l| rows.len() >= l) {
-                    continue;
+                    stopped_early = true;
+                    break;
                 }
                 rows.push(tiberius_row_to_map(&row, &columns));
             }
         }
     }
-    Ok((columns, rows))
+    Ok((columns, rows, stopped_early))
 }
 
 fn tiberius_row_to_map(row: &tiberius::Row, cols: &[String]) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
+    let mut cells = row.cells();
     for (idx, col_name) in cols.iter().enumerate() {
-        let val = match row.cells().nth(idx) {
+        let val = match cells.next() {
             Some((_, col_data)) => match col_data {
                 ColumnData::DateTime(_)
                 | ColumnData::SmallDateTime(_)
@@ -693,7 +741,22 @@ impl DbBackend for SqlServerBackend {
             ));
         }
 
-        let _guard = if let (Some(ref qid), Some(spid)) = (&req.query_id, self.session_spid) {
+        let query_timeout = req
+            .timeout_sec
+            .map(|s| Duration::from_secs(u64::from(s.max(1))))
+            .unwrap_or(SQLSERVER_DEFAULT_QUERY_TIMEOUT);
+
+        let db_label = req
+            .database
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.endpoint.default_db.clone())
+            .unwrap_or_else(|| "master".to_string());
+
+        let mut guard = self.client.lock().await;
+        let mut session = self.take_or_connect_session(&mut guard).await?;
+
+        let _guard = if let (Some(ref qid), Some(spid)) = (&req.query_id, session.spid) {
             if let Ok(mut g) = self.running_spids.lock() {
                 g.insert(qid.clone(), spid);
             }
@@ -705,89 +768,111 @@ impl DbBackend for SqlServerBackend {
             None
         };
 
-        let db_label = req
-            .database
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.endpoint.default_db.clone())
-            .unwrap_or_else(|| "master".to_string());
-
-        let mut guard = self.client.lock().await;
         if let Some(ref db) = req.database {
             if !db.trim().is_empty() {
                 let use_sql = format!("USE {};", quote_tsql_ident(db.trim()));
-                let _ = guard.execute(use_sql.as_str(), &[]).await;
+                let _ = tokio::time::timeout(
+                    SQLSERVER_CONNECT_TIMEOUT,
+                    session.client.execute(use_sql.as_str(), &[]),
+                )
+                .await;
             }
         }
 
         let stmt_kind = classify_tx_statement(&req.sql);
-        if is_read_only && !matches!(stmt_kind, TxStatementKind::Begin | TxStatementKind::Commit | TxStatementKind::Rollback) {
+        if is_read_only
+            && !matches!(
+                stmt_kind,
+                TxStatementKind::Begin | TxStatementKind::Commit | TxStatementKind::Rollback
+            )
+        {
             let max_rows = req.limit.map(|l| l as usize).unwrap_or(usize::MAX);
-            let mut stream = guard
-                .query(req.sql.as_str(), &[])
-                .await
-                .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-
             let mut columns: Vec<String> = Vec::new();
             let mut batch: Vec<BTreeMap<String, Value>> = Vec::new();
             let mut chunk_size: usize = 500;
             let mut total_rows: usize = 0;
             let mut batch_index: usize = 0;
             let mut sent_header = false;
+            let mut stopped_early = false;
+            let mut receiver_closed = false;
 
-            while let Some(item) = stream
-                .try_next()
-                .await
-                .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?
             {
-                match item {
-                    QueryItem::Metadata(meta) => {
-                        if columns.is_empty() {
-                            columns = meta.columns().iter().map(|c| c.name().to_string()).collect();
-                            chunk_size = adaptive_chunk_size(columns.len());
+                let mut stream =
+                    tokio::time::timeout(query_timeout, session.client.query(req.sql.as_str(), &[]))
+                        .await
+                        .map_err(|_| CoreError::Transport("SQL Server 查询超时".to_string()))?
+                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+
+                while let Some(item) = tokio::time::timeout(query_timeout, stream.try_next())
+                    .await
+                    .map_err(|_| CoreError::Transport("SQL Server 读取结果流超时".to_string()))?
+                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?
+                {
+                    match item {
+                        QueryItem::Metadata(meta) => {
+                            if columns.is_empty() {
+                                columns =
+                                    meta.columns().iter().map(|c| c.name().to_string()).collect();
+                                chunk_size = adaptive_chunk_size(columns.len());
+                            }
                         }
-                    }
-                    QueryItem::Row(row) => {
-                        if columns.is_empty() {
-                            columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-                            chunk_size = adaptive_chunk_size(columns.len());
-                        }
-                        if total_rows >= max_rows {
-                            continue;
-                        }
-                        batch.push(tiberius_row_to_map(&row, &columns));
-                        total_rows += 1;
-                        if batch.len() >= chunk_size {
-                            let to_send = std::mem::take(&mut batch);
-                            let _ = tx
-                                .send(QueryChunk {
-                                    columns: if !sent_header {
-                                        sent_header = true;
-                                        columns.clone()
-                                    } else {
-                                        Vec::new()
-                                    },
-                                    rows: to_send,
-                                    batch_index,
-                                    is_last: false,
-                                    masked_columns: BTreeMap::new(),
-                                })
-                                .await;
-                            batch_index += 1;
+                        QueryItem::Row(row) => {
+                            if columns.is_empty() {
+                                columns =
+                                    row.columns().iter().map(|c| c.name().to_string()).collect();
+                                chunk_size = adaptive_chunk_size(columns.len());
+                            }
+                            if total_rows >= max_rows {
+                                stopped_early = true;
+                                break;
+                            }
+                            batch.push(tiberius_row_to_map(&row, &columns));
+                            total_rows += 1;
+                            if batch.len() >= chunk_size && total_rows < max_rows {
+                                let to_send = std::mem::take(&mut batch);
+                                if tx
+                                    .send(QueryChunk {
+                                        columns: if !sent_header {
+                                            sent_header = true;
+                                            columns.clone()
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        rows: to_send,
+                                        batch_index,
+                                        is_last: false,
+                                        masked_columns: BTreeMap::new(),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    receiver_closed = true;
+                                    stopped_early = true;
+                                    break;
+                                }
+                                batch_index += 1;
+                            }
                         }
                     }
                 }
             }
 
-            let _ = tx
-                .send(QueryChunk {
-                    columns: if !sent_header { columns } else { Vec::new() },
-                    rows: batch,
-                    batch_index,
-                    is_last: true,
-                    masked_columns: BTreeMap::new(),
-                })
-                .await;
+            // Return session to the slot only when the TDS stream finished cleanly.
+            if !stopped_early {
+                *guard = Some(session);
+            }
+
+            if !receiver_closed {
+                let _ = tx
+                    .send(QueryChunk {
+                        columns: if !sent_header { columns } else { Vec::new() },
+                        rows: batch,
+                        batch_index,
+                        is_last: true,
+                        masked_columns: BTreeMap::new(),
+                    })
+                    .await;
+            }
 
             return Ok(QuerySummary {
                 success: true,
@@ -804,11 +889,15 @@ impl DbBackend for SqlServerBackend {
         }
 
         // Write / transaction statement path
-        let exec_res = guard
-            .execute(req.sql.as_str(), &[])
-            .await
-            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        let exec_res = tokio::time::timeout(
+            query_timeout,
+            session.client.execute(req.sql.as_str(), &[]),
+        )
+        .await
+        .map_err(|_| CoreError::Transport("SQL Server 执行超时".to_string()))?
+        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
         let affected = exec_res.total();
+        *guard = Some(session);
 
         if let Ok(mut tx_g) = self.tx_state.lock() {
             match stmt_kind {
@@ -865,40 +954,73 @@ impl DbBackend for SqlServerBackend {
         };
         let mut aux = connect_tiberius(&self.endpoint, None).await?;
         let kill_sql = format!("KILL {spid_val}");
-        let res = aux.execute(kill_sql.as_str(), &[]).await;
-        Ok(res.is_ok())
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            aux.execute(kill_sql.as_str(), &[]),
+        )
+        .await;
+        Ok(matches!(res, Ok(Ok(_))))
     }
 
     async fn explain(&self, db: &str, sql: &str) -> CoreResult<ExplainResult> {
         crate::validate_explain_sql(sql, &DbEngineType::SqlServer, self.read_only)?;
         let started = Instant::now();
         let mut guard = self.client.lock().await;
+        let mut session = self.take_or_connect_session(&mut guard).await?;
         if !db.trim().is_empty() {
-            let _ = guard
-                .execute(format!("USE {};", quote_tsql_ident(db.trim())).as_str(), &[])
-                .await;
+            let _ = tokio::time::timeout(
+                SQLSERVER_CONNECT_TIMEOUT,
+                session
+                    .client
+                    .execute(format!("USE {};", quote_tsql_ident(db.trim())).as_str(), &[]),
+            )
+            .await;
         }
-        guard
-            .execute("SET SHOWPLAN_TEXT ON", &[])
-            .await
-            .map_err(|e| CoreError::ExecutionFailed(format!("启用 SQL Server SHOWPLAN_TEXT 失败: {e}")))?;
-        let res = exec_tiberius_collect(&mut guard, sql, None).await;
-        let _ = guard.execute("SET SHOWPLAN_TEXT OFF", &[]).await;
+        tokio::time::timeout(
+            SQLSERVER_METADATA_TIMEOUT,
+            session.client.execute("SET SHOWPLAN_TEXT ON", &[]),
+        )
+        .await
+        .map_err(|_| CoreError::Transport("启用 SQL Server SHOWPLAN_TEXT 超时".to_string()))?
+        .map_err(|e| {
+            CoreError::ExecutionFailed(format!("启用 SQL Server SHOWPLAN_TEXT 失败: {e}"))
+        })?;
+        let res = exec_tiberius_collect(
+            &mut session.client,
+            sql,
+            None,
+            SQLSERVER_METADATA_TIMEOUT,
+        )
+        .await;
+        let showplan_off_ok = tokio::time::timeout(
+            SQLSERVER_CONNECT_TIMEOUT,
+            session.client.execute("SET SHOWPLAN_TEXT OFF", &[]),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
         match res {
-            Ok((columns, rows)) => Ok(ExplainResult {
-                success: true,
-                columns,
-                rows,
-                duration_ms: started.elapsed().as_millis() as u64,
-                error_message: None,
-            }),
-            Err(err) => Ok(ExplainResult {
-                success: false,
-                columns: Vec::new(),
-                rows: Vec::new(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                error_message: Some(err.to_string()),
-            }),
+            Ok((columns, rows, stopped_early)) => {
+                if !stopped_early && showplan_off_ok {
+                    *guard = Some(session);
+                }
+                Ok(ExplainResult {
+                    success: true,
+                    columns,
+                    rows,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error_message: None,
+                })
+            }
+            Err(err) => {
+                // Drop session on error so a stuck SHOWPLAN_TEXT ON or desynced stream isn't reused.
+                Ok(ExplainResult {
+                    success: false,
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error_message: Some(err.to_string()),
+                })
+            }
         }
     }
 
@@ -919,9 +1041,18 @@ impl DbBackend for SqlServerBackend {
         if !enabled {
             return self.commit_transaction().await;
         }
-        let mut guard = self.client.lock().await;
-        let _ = guard.execute("BEGIN TRANSACTION", &[]).await;
-        drop(guard);
+        {
+            let mut guard = self.client.lock().await;
+            let mut session = self.take_or_connect_session(&mut guard).await?;
+            tokio::time::timeout(
+                SQLSERVER_CONNECT_TIMEOUT,
+                session.client.execute("BEGIN TRANSACTION", &[]),
+            )
+            .await
+            .map_err(|_| CoreError::Transport("开启 SQL Server 事务超时".to_string()))?
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+            *guard = Some(session);
+        }
         let mut g = self
             .tx_state
             .lock()
@@ -937,9 +1068,21 @@ impl DbBackend for SqlServerBackend {
     }
 
     async fn commit_transaction(&self) -> CoreResult<TransactionStatus> {
-        let mut guard = self.client.lock().await;
-        let _ = guard.execute("IF @@TRANCOUNT > 0 COMMIT TRANSACTION", &[]).await;
-        drop(guard);
+        {
+            let mut guard = self.client.lock().await;
+            if let Some(mut session) = guard.take() {
+                let res = tokio::time::timeout(
+                    SQLSERVER_CONNECT_TIMEOUT,
+                    session
+                        .client
+                        .execute("IF @@TRANCOUNT > 0 COMMIT TRANSACTION", &[]),
+                )
+                .await;
+                if matches!(res, Ok(Ok(_))) {
+                    *guard = Some(session);
+                }
+            }
+        }
         let mut g = self
             .tx_state
             .lock()
@@ -958,7 +1101,18 @@ impl DbBackend for SqlServerBackend {
     async fn rollback_transaction(&self) -> CoreResult<TransactionStatus> {
         {
             let mut guard = self.client.lock().await;
-            let _ = guard.execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]).await;
+            if let Some(mut session) = guard.take() {
+                let res = tokio::time::timeout(
+                    SQLSERVER_CONNECT_TIMEOUT,
+                    session
+                        .client
+                        .execute("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", &[]),
+                )
+                .await;
+                if matches!(res, Ok(Ok(_))) {
+                    *guard = Some(session);
+                }
+            }
         }
         let manual = {
             let mut g = self
@@ -972,7 +1126,17 @@ impl DbBackend for SqlServerBackend {
         if manual {
             {
                 let mut guard2 = self.client.lock().await;
-                let _ = guard2.execute("BEGIN TRANSACTION", &[]).await;
+                let mut session2 = self.take_or_connect_session(&mut guard2).await?;
+                if matches!(
+                    tokio::time::timeout(
+                        SQLSERVER_CONNECT_TIMEOUT,
+                        session2.client.execute("BEGIN TRANSACTION", &[]),
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    *guard2 = Some(session2);
+                }
             }
             let mut g2 = self
                 .tx_state

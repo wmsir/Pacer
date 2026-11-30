@@ -1,67 +1,60 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.SysRoleMapper;
+import com.wmdb.mapper.SysUserMapper;
+import com.wmdb.model.PageResultDTO;
 import com.wmdb.model.SysRole;
+import com.wmdb.model.SysUser;
+import com.wmdb.model.SysUserDTO;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * 角色与页签功能权限管理服务
- *
- * @author wm
- * @date 2023-10-25
+ * <p>
+ * 1. 彻底移除 testadmin1 硬编码角色归属后门，严格依赖 RBAC role 字段；
+ * 2. 数据库物理分页 (selectPage + size<=100) 与参数化正则匹配，消除全表拉取内存分页；
+ * 3. 复用 Spring 单例 ObjectMapper 与批量消歧，消除 N+1 查询；
+ * 4. 角色成员/候选人返回脱敏用户摘要 DTO。
+ * </p>
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class SysRoleService {
 
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final Pattern SAFE_ROLE_CODE = Pattern.compile("^[A-Za-z0-9_-]{1,50}$");
+    private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
+
     private final SysRoleMapper sysRoleMapper;
-    private final com.wmdb.mapper.SysUserMapper sysUserMapper;
+    private final SysUserMapper sysUserMapper;
     private final UserDisplayNameService userDisplayNameService;
     private final JdbcTemplate jdbcTemplate;
+    private final ObjectMapper objectMapper;
 
     public static final String PERM_ALL = "[\"*\"]";
-
     public static final String PERM_DBA = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/data-masking\",\"/audit-dashboard\",\"/instance-list\",\"/instance-sessions\",\"/instance-databases\",\"/instance-accounts\",\"/instance-params\",\"/resource-group-list\",\"/workflow-designer\"]";
-
     public static final String PERM_DEV_LEAD = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/data-masking\",\"/audit-dashboard\",\"/resource-group-list\",\"/workflow-designer\"]";
-
     public static final String PERM_DEV = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/audit-dashboard\"]";
-
     public static final String PERM_AUDITOR = "[\"/dashboard\",\"/ticket-list\",\"/ai-sql-review\",\"/data-masking\",\"/audit-dashboard\",\"/license\",\"/settings\"]";
 
-    /**
-     * 系统启动初始化默认预置角色及页签权限
-     */
     @PostConstruct
     public void initDefaultRoles() {
         try {
-            // 确保 permissions 字段存在
-            try {
-                jdbcTemplate.execute("ALTER TABLE sys_role ADD COLUMN permissions TEXT");
-                log.info("Added permissions column to sys_role table successfully.");
-            } catch (Exception ignored) {
-                // Column already exists
-            }
-
-            // 确保 sys_user 的 role 字段为 VARCHAR(1000) 支持多角色存储
-            try {
-                jdbcTemplate.execute("ALTER TABLE sys_user MODIFY COLUMN role VARCHAR(1000)");
-                log.info("Modified role column to VARCHAR(1000) on sys_user successfully.");
-            } catch (Exception ignored) {}
+            try { jdbcTemplate.execute("ALTER TABLE sys_role ADD COLUMN permissions TEXT"); } catch (Exception ignored) {}
+            try { jdbcTemplate.execute("ALTER TABLE sys_user MODIFY COLUMN role VARCHAR(1000)"); } catch (Exception ignored) {}
 
             insertOrUpdateRole("ADMIN", "超级管理员", "拥有平台最高特权，具备全量功能页签、系统配置、租户管理与全权审批", PERM_ALL);
             insertOrUpdateRole("DBA", "核心数据库管理员", "负责数据库实例纳管、会话与账号管理、高危工单终审与 BPMN 流程编排", PERM_DBA);
@@ -70,8 +63,6 @@ public class SysRoleService {
             insertOrUpdateRole("AUDITOR", "安全合规审计员", "负责安全大盘监控、数据动态脱敏配置、审计日志核查与合规报表查看", PERM_AUDITOR);
             insertOrUpdateRole("OPS", "业务系统运维", "负责系统日常运维、实例监控调度与基础设施巡检", PERM_DEV_LEAD);
             insertOrUpdateRole("SECURITY", "数据安全官", "负责全平台敏感数据资产保护、动态脱敏算法与最高安全合规管控", PERM_AUDITOR);
-
-            log.info("Initialized system roles (7 roles) and default tab permissions successfully.");
         } catch (Exception e) {
             log.warn("初始化默认角色及页签权限异常: {}", e.getMessage());
         }
@@ -117,32 +108,29 @@ public class SysRoleService {
         return list;
     }
 
-    public com.wmdb.model.PageResultDTO<SysRole> pageRoles(int page, int size, String keyword) {
+    public PageResultDTO<SysRole> pageRoles(int page, int size, String keyword) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
         QueryWrapper<SysRole> qw = new QueryWrapper<>();
         if (keyword != null && !keyword.trim().isEmpty()) {
             String kw = keyword.trim();
             String roleAlias = mapRoleAlias(kw);
             qw.and(w -> {
-                w.like("role_name", kw)
-                        .or().like("role_code", kw)
-                        .or().like("description", kw);
-                if (roleAlias != null) {
-                    w.or().like("role_code", roleAlias);
-                }
+                w.like("role_name", kw).or().like("role_code", kw).or().like("description", kw);
+                if (roleAlias != null) w.or().like("role_code", roleAlias);
             });
         }
         qw.orderByAsc("id");
-        com.baomidou.mybatisplus.extension.plugins.pagination.Page<SysRole> mpPage =
-                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(page > 0 ? page : 1, size > 0 ? size : 10);
+        Page<SysRole> mpPage = new Page<>(safePage, safeSize);
         sysRoleMapper.selectPage(mpPage, qw);
         enrichRoleMembers(mpPage.getRecords());
-        return com.wmdb.model.PageResultDTO.from(mpPage);
+        return PageResultDTO.from(mpPage);
     }
 
     private String mapRoleAlias(String kw) {
         if (kw == null) return null;
         String lower = kw.toLowerCase().trim();
-        if (lower.contains("研发") || lower.contains("开发人员") || lower.contains("工程师") || lower.contains("研发工程师")) return "DEV";
+        if (lower.contains("研发") || lower.contains("开发人员") || lower.contains("工程师")) return "DEV";
         if (lower.contains("组长") || lower.contains("主管") || lower.contains("dev_lead")) return "DEV_LEAD";
         if (lower.contains("管理员") || lower.contains("超管") || lower.contains("admin")) return "ADMIN";
         if (lower.contains("dba") || lower.contains("数据库管理员") || lower.contains("架构师")) return "DBA";
@@ -152,30 +140,36 @@ public class SysRoleService {
         return null;
     }
 
+    /**
+     * S12/S13: 仅投影轻量列并按上限加载，本地一次聚合统计成员，消除全表实体加载与 N+1 查询
+     */
     private void enrichRoleMembers(List<SysRole> roles) {
         if (roles == null || roles.isEmpty()) return;
-        List<com.wmdb.model.SysUser> users = sysUserMapper.selectList(new QueryWrapper<com.wmdb.model.SysUser>().eq("status", "1"));
-        for (SysRole role : roles) {
-            String code = role.getRoleCode();
-            List<String> memberNames = new ArrayList<>();
-            if (users != null) {
-                for (com.wmdb.model.SysUser u : users) {
-                    List<String> uRoles = userDisplayNameService.parseRoles(u.getRole());
-                    boolean matched = uRoles.contains(code);
-                    if (!matched && "ADMIN".equalsIgnoreCase(code)) {
-                        matched = "admin".equalsIgnoreCase(u.getUsername()) || "testadmin1".equalsIgnoreCase(u.getUsername());
-                    }
-                    if (matched) {
-                        String displayName = userDisplayNameService.getDisplayName(u);
-                        String label = (u.getUsername() != null && !u.getUsername().equalsIgnoreCase(displayName))
-                                ? displayName + " (" + u.getUsername() + ")"
-                                : displayName;
-                        if (!memberNames.contains(label)) {
-                            memberNames.add(label);
-                        }
+        List<SysUser> users = sysUserMapper.selectList(new QueryWrapper<SysUser>()
+                .select("id", "username", "real_name", "role")
+                .eq("status", 1)
+                .last("LIMIT 500"));
+
+        Map<String, List<String>> membersByRole = new HashMap<>();
+        if (users != null) {
+            for (SysUser u : users) {
+                List<String> uRoles = userDisplayNameService.parseRoles(u.getRole());
+                String displayName = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
+                        ? u.getRealName().trim() : (u.getUsername() != null ? u.getUsername() : "未知用户");
+                String label = (u.getUsername() != null && !u.getUsername().equalsIgnoreCase(displayName))
+                        ? displayName + " (" + u.getUsername() + ")"
+                        : displayName;
+                for (String rc : uRoles) {
+                    List<String> bucket = membersByRole.computeIfAbsent(rc.toUpperCase(Locale.ROOT), k -> new ArrayList<>());
+                    if (!bucket.contains(label)) {
+                        bucket.add(label);
                     }
                 }
             }
+        }
+        for (SysRole role : roles) {
+            String code = role.getRoleCode() != null ? role.getRoleCode().toUpperCase(Locale.ROOT) : "";
+            List<String> memberNames = membersByRole.getOrDefault(code, Collections.emptyList());
             role.setMemberNames(memberNames);
             role.setMemberCount(memberNames.size());
         }
@@ -201,228 +195,151 @@ public class SysRoleService {
 
     public String getDefaultPermissionsForCode(String roleCode) {
         if (roleCode == null) return PERM_DEV;
-        switch (roleCode.toUpperCase()) {
-            case "ADMIN":
-                return PERM_ALL;
-            case "DBA":
-                return PERM_DBA;
-            case "DEV_LEAD":
-            case "LEAD":
-                return PERM_DEV_LEAD;
-            case "AUDITOR":
-                return PERM_AUDITOR;
-            case "DEV":
-            default:
-                return PERM_DEV;
-        }
+        return switch (roleCode.toUpperCase(Locale.ROOT)) {
+            case "ADMIN", "SUPER_ADMIN" -> PERM_ALL;
+            case "DBA" -> PERM_DBA;
+            case "DEV_LEAD", "LEAD" -> PERM_DEV_LEAD;
+            case "AUDITOR" -> PERM_AUDITOR;
+            default -> PERM_DEV;
+        };
     }
 
-    /**
-     * 根据角色编码查询已授权的页签路由路径列表
-     */
     public List<String> getPermissionsByRole(String roleCode) {
-        if ("ADMIN".equalsIgnoreCase(roleCode)) {
+        if ("ADMIN".equalsIgnoreCase(roleCode) || "SUPER_ADMIN".equalsIgnoreCase(roleCode)) {
             return List.of("*");
         }
         SysRole role = sysRoleMapper.selectOne(new QueryWrapper<SysRole>().eq("role_code", roleCode));
         String permJson = (role != null && role.getPermissions() != null && !role.getPermissions().trim().isEmpty())
                 ? role.getPermissions()
                 : getDefaultPermissionsForCode(roleCode);
-
         try {
-            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            return mapper.readValue(permJson, new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
+            return objectMapper.readValue(permJson, STRING_LIST_TYPE);
         } catch (Exception e) {
             return List.of("/dashboard", "/ticket-list", "/ticket-create", "/data-query");
         }
     }
 
-    /**
-     * 获取指定角色的成员用户列表（带同名消歧与分页、搜索）
-     */
-    public com.wmdb.model.PageResultDTO<com.wmdb.model.SysUserDTO> getRoleUsers(String roleCode, String keyword, int page, int size) {
-        List<com.wmdb.model.SysUser> allUsers = sysUserMapper.selectList(new QueryWrapper<com.wmdb.model.SysUser>().orderByDesc("id"));
-        String kw = keyword != null ? keyword.trim().toLowerCase() : null;
-
-        List<com.wmdb.model.SysUser> matchedUsers = allUsers.stream().filter(u -> {
-            List<String> uRoles = userDisplayNameService.parseRoles(u.getRole());
-            boolean matched = uRoles.contains(roleCode);
-            if (!matched && "ADMIN".equalsIgnoreCase(roleCode)) {
-                matched = "admin".equalsIgnoreCase(u.getUsername()) || "testadmin1".equalsIgnoreCase(u.getUsername());
-            }
-            if (!matched) return false;
-
-            if (kw != null && !kw.isEmpty()) {
-                boolean kwMatch = (u.getUsername() != null && u.getUsername().toLowerCase().contains(kw))
-                        || (u.getRealName() != null && u.getRealName().toLowerCase().contains(kw))
-                        || (u.getPhone() != null && u.getPhone().contains(kw))
-                        || (u.getIdCard() != null && u.getIdCard().contains(kw))
-                        || (u.getResourceGroup() != null && u.getResourceGroup().toLowerCase().contains(kw))
-                        || (u.getDepartment() != null && u.getDepartment().toLowerCase().contains(kw));
-                if (!kwMatch) return false;
-            }
-            return true;
-        }).collect(Collectors.toList());
-
-        int total = matchedUsers.size();
-        int pageIndex = page > 0 ? page : 1;
-        int pageSize = size > 0 ? size : 10;
-        int fromIndex = Math.min((pageIndex - 1) * pageSize, total);
-        int toIndex = Math.min(fromIndex + pageSize, total);
-        List<com.wmdb.model.SysUser> pageSubList = matchedUsers.subList(fromIndex, toIndex);
-
-        List<com.wmdb.model.SysUserDTO> dtos = userDisplayNameService.formatUserList(pageSubList);
-        return com.wmdb.model.PageResultDTO.of(dtos, (long) total, (long) pageIndex, (long) pageSize);
+    private String validateRoleCode(String roleCode) {
+        if (roleCode == null || !SAFE_ROLE_CODE.matcher(roleCode.trim()).matches()) {
+            throw new BusinessException("A0400", "非法角色编码格式");
+        }
+        return roleCode.trim().toUpperCase(Locale.ROOT);
     }
 
     /**
-     * 获取可分配到指定角色的候选用户列表（排除已属于该角色的用户）
+     * S6/S12: 数据库物理分页查询指定角色成员，返回脱敏用户摘要 DTO
      */
-    public com.wmdb.model.PageResultDTO<com.wmdb.model.SysUserDTO> getCandidateUsersForRole(String roleCode, String keyword, int page, int size) {
-        List<com.wmdb.model.SysUser> allUsers = sysUserMapper.selectList(new QueryWrapper<com.wmdb.model.SysUser>().orderByDesc("id"));
-        String kw = keyword != null ? keyword.trim().toLowerCase() : null;
+    public PageResultDTO<SysUserDTO> getRoleUsers(String roleCode, String keyword, int page, int size) {
+        String safeCode = validateRoleCode(roleCode);
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
 
-        List<com.wmdb.model.SysUser> candidateUsers = allUsers.stream().filter(u -> {
-            List<String> uRoles = userDisplayNameService.parseRoles(u.getRole());
-            boolean hasRole = uRoles.contains(roleCode);
-            if (!hasRole && "ADMIN".equalsIgnoreCase(roleCode)) {
-                hasRole = "admin".equalsIgnoreCase(u.getUsername()) || "testadmin1".equalsIgnoreCase(u.getUsername());
-            }
-            if (hasRole) return false;
+        String tokenRegex = "(^|[^A-Za-z0-9_])" + safeCode + "([^A-Za-z0-9_]|$)";
+        QueryWrapper<SysUser> qw = new QueryWrapper<SysUser>()
+                .apply("role REGEXP {0}", tokenRegex)
+                .orderByDesc("id");
+        applyKeywordFilter(qw, keyword);
 
-            if (kw != null && !kw.isEmpty()) {
-                boolean kwMatch = (u.getUsername() != null && u.getUsername().toLowerCase().contains(kw))
-                        || (u.getRealName() != null && u.getRealName().toLowerCase().contains(kw))
-                        || (u.getPhone() != null && u.getPhone().contains(kw))
-                        || (u.getIdCard() != null && u.getIdCard().contains(kw))
-                        || (u.getResourceGroup() != null && u.getResourceGroup().toLowerCase().contains(kw))
-                        || (u.getDepartment() != null && u.getDepartment().toLowerCase().contains(kw));
-                if (!kwMatch) return false;
-            }
-            return true;
-        }).collect(Collectors.toList());
+        Page<SysUser> mpPage = new Page<>(safePage, safeSize);
+        sysUserMapper.selectPage(mpPage, qw);
 
-        int total = candidateUsers.size();
-        int pageIndex = page > 0 ? page : 1;
-        int pageSize = size > 0 ? size : 10;
-        int fromIndex = Math.min((pageIndex - 1) * pageSize, total);
-        int toIndex = Math.min(fromIndex + pageSize, total);
-        List<com.wmdb.model.SysUser> pageSubList = candidateUsers.subList(fromIndex, toIndex);
+        List<SysUserDTO> dtos = userDisplayNameService.formatUserSummaryList(mpPage.getRecords());
+        return PageResultDTO.of(dtos, mpPage.getTotal(), mpPage.getCurrent(), mpPage.getSize());
+    }
 
-        List<com.wmdb.model.SysUserDTO> dtos = userDisplayNameService.formatUserList(pageSubList);
-        return com.wmdb.model.PageResultDTO.of(dtos, (long) total, (long) pageIndex, (long) pageSize);
+    /**
+     * S6/S12: 数据库物理分页查询可分配角色候选人，返回脱敏用户摘要 DTO
+     */
+    public PageResultDTO<SysUserDTO> getCandidateUsersForRole(String roleCode, String keyword, int page, int size) {
+        String safeCode = validateRoleCode(roleCode);
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
+
+        String tokenRegex = "(^|[^A-Za-z0-9_])" + safeCode + "([^A-Za-z0-9_]|$)";
+        QueryWrapper<SysUser> qw = new QueryWrapper<SysUser>()
+                .apply("(role IS NULL OR role = '' OR role NOT REGEXP {0})", tokenRegex)
+                .orderByDesc("id");
+        applyKeywordFilter(qw, keyword);
+
+        Page<SysUser> mpPage = new Page<>(safePage, safeSize);
+        sysUserMapper.selectPage(mpPage, qw);
+
+        List<SysUserDTO> dtos = userDisplayNameService.formatUserSummaryList(mpPage.getRecords());
+        return PageResultDTO.of(dtos, mpPage.getTotal(), mpPage.getCurrent(), mpPage.getSize());
+    }
+
+    private void applyKeywordFilter(QueryWrapper<SysUser> qw, String keyword) {
+        if (keyword != null && !keyword.trim().isEmpty()) {
+            String kw = keyword.trim();
+            qw.and(w -> w.like("username", kw)
+                    .or().like("real_name", kw)
+                    .or().like("resource_group", kw)
+                    .or().like("department", kw));
+        }
     }
 
     private void ensureRoleColumnSize() {
-        try {
-            jdbcTemplate.execute("ALTER TABLE sys_user MODIFY COLUMN role VARCHAR(1000)");
-        } catch (Exception ignored) {}
+        try { jdbcTemplate.execute("ALTER TABLE sys_user MODIFY COLUMN role VARCHAR(1000)"); } catch (Exception ignored) {}
     }
 
-    /**
-     * 批量为指定角色添加用户成员
-     */
     public void addUsersToRole(String roleCode, List<?> userIds) {
-        if (userIds == null || userIds.isEmpty() || roleCode == null || roleCode.trim().isEmpty()) {
-            return;
-        }
+        if (userIds == null || userIds.isEmpty()) return;
+        String safeCode = validateRoleCode(roleCode);
         ensureRoleColumnSize();
-        Set<Long> validUserIds = new LinkedHashSet<>();
-        for (Object raw : userIds) {
-            if (raw instanceof Number num) {
-                validUserIds.add(num.longValue());
-            } else if (raw != null) {
-                try {
-                    validUserIds.add(Long.parseLong(raw.toString().trim()));
-                } catch (Exception ignored) {}
-            }
-        }
-        if (validUserIds.isEmpty()) {
-            return;
-        }
-        List<com.wmdb.model.SysUser> fetchedUsers = sysUserMapper.selectBatchIds(validUserIds);
-        Map<Long, com.wmdb.model.SysUser> userMap = new HashMap<>();
-        if (fetchedUsers != null) {
-            for (com.wmdb.model.SysUser u : fetchedUsers) {
-                if (u != null && u.getId() != null) {
-                    userMap.put(u.getId(), u);
-                }
-            }
-        }
-        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-        for (Long uid : validUserIds) {
-            com.wmdb.model.SysUser user = userMap.get(uid);
-            if (user != null) {
-                List<String> roles = new ArrayList<>(userDisplayNameService.parseRoles(user.getRole()));
-                if (!roles.contains(roleCode)) {
-                    roles.add(roleCode);
-                    try {
-                        user.setRole(mapper.writeValueAsString(roles));
-                    } catch (Exception e) {
-                        user.setRole(String.join(",", roles));
-                    }
-                    try {
-                        sysUserMapper.updateById(user);
-                    } catch (Exception e) {
-                        ensureRoleColumnSize();
-                        sysUserMapper.updateById(user);
-                    }
-                }
-            }
-        }
-    }
+        Set<Long> validUserIds = parseUserIds(userIds);
+        if (validUserIds.isEmpty()) return;
 
-    /**
-     * 批量从指定角色移除用户成员
-     */
-    public void removeUsersFromRole(String roleCode, List<?> userIds) {
-        if (userIds == null || userIds.isEmpty() || roleCode == null || roleCode.trim().isEmpty()) {
-            return;
-        }
-        ensureRoleColumnSize();
-        Set<Long> validUserIds = new LinkedHashSet<>();
-        for (Object raw : userIds) {
-            if (raw instanceof Number num) {
-                validUserIds.add(num.longValue());
-            } else if (raw != null) {
+        List<SysUser> fetchedUsers = sysUserMapper.selectBatchIds(validUserIds);
+        if (fetchedUsers == null) return;
+        for (SysUser user : fetchedUsers) {
+            if (user == null) continue;
+            List<String> roles = new ArrayList<>(userDisplayNameService.parseRoles(user.getRole()));
+            if (!roles.contains(safeCode)) {
+                roles.add(safeCode);
                 try {
-                    validUserIds.add(Long.parseLong(raw.toString().trim()));
-                } catch (Exception ignored) {}
-            }
-        }
-        if (validUserIds.isEmpty()) {
-            return;
-        }
-        List<com.wmdb.model.SysUser> fetchedUsers = sysUserMapper.selectBatchIds(validUserIds);
-        Map<Long, com.wmdb.model.SysUser> userMap = new HashMap<>();
-        if (fetchedUsers != null) {
-            for (com.wmdb.model.SysUser u : fetchedUsers) {
-                if (u != null && u.getId() != null) {
-                    userMap.put(u.getId(), u);
-                }
-            }
-        }
-        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-        for (Long uid : validUserIds) {
-            com.wmdb.model.SysUser user = userMap.get(uid);
-            if (user != null) {
-                List<String> roles = new ArrayList<>(userDisplayNameService.parseRoles(user.getRole()));
-                roles.remove(roleCode);
-                if (roles.isEmpty()) {
-                    roles.add("DEV");
-                }
-                try {
-                    user.setRole(mapper.writeValueAsString(roles));
+                    user.setRole(objectMapper.writeValueAsString(roles));
                 } catch (Exception e) {
                     user.setRole(String.join(",", roles));
                 }
-                try {
-                    sysUserMapper.updateById(user);
-                } catch (Exception e) {
-                    ensureRoleColumnSize();
-                    sysUserMapper.updateById(user);
-                }
+                sysUserMapper.updateById(user);
             }
         }
+    }
+
+    public void removeUsersFromRole(String roleCode, List<?> userIds) {
+        if (userIds == null || userIds.isEmpty()) return;
+        String safeCode = validateRoleCode(roleCode);
+        ensureRoleColumnSize();
+        Set<Long> validUserIds = parseUserIds(userIds);
+        if (validUserIds.isEmpty()) return;
+
+        List<SysUser> fetchedUsers = sysUserMapper.selectBatchIds(validUserIds);
+        if (fetchedUsers == null) return;
+        for (SysUser user : fetchedUsers) {
+            if (user == null) continue;
+            List<String> roles = new ArrayList<>(userDisplayNameService.parseRoles(user.getRole()));
+            roles.remove(safeCode);
+            if (roles.isEmpty()) {
+                roles.add("DEV");
+            }
+            try {
+                user.setRole(objectMapper.writeValueAsString(roles));
+            } catch (Exception e) {
+                user.setRole(String.join(",", roles));
+            }
+            sysUserMapper.updateById(user);
+        }
+    }
+
+    private Set<Long> parseUserIds(List<?> userIds) {
+        Set<Long> valid = new LinkedHashSet<>();
+        for (Object raw : userIds) {
+            if (raw instanceof Number num) {
+                valid.add(num.longValue());
+            } else if (raw != null) {
+                try { valid.add(Long.parseLong(raw.toString().trim())); } catch (Exception ignored) {}
+            }
+        }
+        return valid;
     }
 }

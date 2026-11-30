@@ -1,41 +1,60 @@
 package com.wmdb.service;
 
-import lombok.extern.slf4j.Slf4j;
-
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.SysUserMapper;
+import com.wmdb.model.RegisterRequestDTO;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.JwtBlacklistService;
 import com.wmdb.security.JwtTokenResolver;
 import com.wmdb.security.JwtTokenResolver.ResolvedPrincipal;
 import com.wmdb.security.JwtUtils;
 import com.wmdb.security.SmUtils;
+import com.wmdb.security.VerificationCodeStore;
+import com.wmdb.utils.BoundedTtlCache;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.RedisTemplate;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
 import java.security.SecureRandom;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * 认证授权服务
  * <p>
- * 支持账号密码登录（用户名/身份证/手机号）与手机验证码快速登录，基于国密 SM2/SM3 校验凭据并签发 JWT Token。
+ * 1. 所有登录/注册/SSO 路径统一签发以不可变规范 username 为 Subject 的 JWT；
+ * 2. 注册严格校验 username / phone / idCard / email 格式与跨列防重，生产默认禁用免验证注册；
+ * 3. 新密码统一采用 BCrypt 加盐慢哈希存储，兼容历史 SM3 并在登录成功后透明升级为 BCrypt；
+ * 4. 内置按账号维度的登录失败锁定防爆破，退出登录先验签后入有界黑名单。
  * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
 @Service
 @Slf4j
 public class AuthService {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final Pattern USERNAME_PATTERN = Pattern.compile("^[a-zA-Z][a-zA-Z0-9_.-]{2,31}$");
+    private static final Pattern PHONE_PATTERN = Pattern.compile("^1[3-9]\\d{9}$");
+    private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
+    private static final Pattern ID_CARD_PATTERN = Pattern.compile("^[1-9]\\d{5}(19|20)\\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])\\d{3}[\\dXx]$");
+    private static final Set<String> RESERVED_USERNAMES = Set.of("admin", "root", "system", "system_admin", "administrator", "superadmin");
 
-    @org.springframework.beans.factory.annotation.Value("${spring.profiles.active:prod}")
+    private static final int MAX_LOGIN_FAILURES = 5;
+    private static final long LOCKOUT_WINDOW_MILLIS = TimeUnit.MINUTES.toMillis(15);
+
+    private final BoundedTtlCache<String, Integer> accountFailureCache =
+            new BoundedTtlCache<>(50_000, LOCKOUT_WINDOW_MILLIS);
+
+    @Value("${spring.profiles.active:prod}")
     private String activeProfile;
+
+    @Value("${wmdb.auth.allow-unverified-register:false}")
+    private boolean allowUnverifiedRegister;
 
     public boolean isDevEnvironment() {
         if (activeProfile == null) return false;
@@ -47,52 +66,26 @@ public class AuthService {
     private final JwtUtils jwtUtils;
     private final SysUserMapper sysUserMapper;
     private final RedisTemplate<String, Object> redisTemplate;
-
-    // 内存验证码备用缓存（防止本地未开启 Redis 时验证码丢失）
-    private static final Map<String, SmsCodeRecord> SMS_CODE_CACHE = new ConcurrentHashMap<>();
-
-    private static class SmsCodeRecord {
-        final String code;
-        final long expireAt;
-
-        SmsCodeRecord(String code, long ttlMillis) {
-            this.code = code;
-            this.expireAt = System.currentTimeMillis() + ttlMillis;
-        }
-
-        boolean isValid(String inputCode, boolean allowDevMock) {
-            if (System.currentTimeMillis() > expireAt) return false;
-            if (code != null && code.equals(inputCode)) return true;
-            return allowDevMock && "123456".equals(inputCode);
-        }
-
-        boolean isValid(String inputCode) {
-            return isValid(inputCode, false);
-        }
-    }
-
     private final UserDisplayNameService userDisplayNameService;
     private final SysRoleService sysRoleService;
     private final EmailService emailService;
     private final JwtTokenResolver jwtTokenResolver;
     private final JwtBlacklistService jwtBlacklistService;
     private final UserService userService;
+    private final VerificationCodeStore verificationCodeStore;
+    private final PasswordEncoder passwordEncoder;
 
-    // 内存邮箱验证码备用缓存
-    private static final Map<String, SmsCodeRecord> EMAIL_CODE_CACHE = new ConcurrentHashMap<>();
-
-    /**
-     * 构造函数注入依赖
-     */
     public AuthService(JwtUtils jwtUtils,
                        SysUserMapper sysUserMapper,
-                       RedisTemplate<String, Object> redisTemplate,
+                       @Autowired(required = false) RedisTemplate<String, Object> redisTemplate,
                        UserDisplayNameService userDisplayNameService,
                        SysRoleService sysRoleService,
-                       @org.springframework.beans.factory.annotation.Autowired(required = false) EmailService emailService,
+                       @Autowired(required = false) EmailService emailService,
                        JwtTokenResolver jwtTokenResolver,
                        JwtBlacklistService jwtBlacklistService,
-                       UserService userService) {
+                       UserService userService,
+                       VerificationCodeStore verificationCodeStore,
+                       PasswordEncoder passwordEncoder) {
         this.jwtUtils = jwtUtils;
         this.sysUserMapper = sysUserMapper;
         this.redisTemplate = redisTemplate;
@@ -102,198 +95,123 @@ public class AuthService {
         this.jwtTokenResolver = jwtTokenResolver;
         this.jwtBlacklistService = jwtBlacklistService;
         this.userService = userService;
+        this.verificationCodeStore = verificationCodeStore;
+        this.passwordEncoder = passwordEncoder;
     }
 
     /**
      * 发送企业邮箱动态验证码
-     *
-     * @param email 企业邮箱地址
-     * @return 验证码
      */
     public String sendEmailCode(String email) {
-        if (email == null || !email.matches("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")) {
-            throw new RuntimeException("邮箱格式不正确，请输入有效的企业电子邮箱");
+        if (email == null || !EMAIL_PATTERN.matcher(email.trim()).matches()) {
+            throw new BusinessException("A0400", "邮箱格式不正确，请输入有效的企业电子邮箱");
         }
-        email = email.trim().toLowerCase();
-
-        // 生成6位安全随机验证码
+        String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
         String code = String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
+        verificationCodeStore.storeEmailCode(normalizedEmail, code);
 
-        // 存入内存备用缓存 (5分钟有效)
-        EMAIL_CODE_CACHE.put(email, new SmsCodeRecord(code, TimeUnit.MINUTES.toMillis(5)));
-
-        // 存入 Redis 缓存
-        try {
-            if (redisTemplate != null) {
-                redisTemplate.opsForValue().set("email_code:" + email, code, 5, TimeUnit.MINUTES);
-            }
-        } catch (Exception e) {
-            log.error("Redis save email_code failed: " + e.getMessage());
-        }
-
-        // 调用邮件服务发送或降级输出
         if (emailService != null) {
-            emailService.sendVerificationCode(email, code);
+            emailService.sendVerificationCode(normalizedEmail, code);
         } else if (isDevEnvironment()) {
-            log.info("==================================================");
-            log.info("【Email 验证码服务 (开发降级模式)】");
-            log.info("收件邮箱: " + email);
-            log.info("验证码: " + code + " (有效期5分钟)");
-            log.info("==================================================");
+            log.info("[DEV Email OTP] to={}, code={} (TTL 5m)", normalizedEmail, code);
         } else {
             log.warn("EmailService not configured; verification email not dispatched");
         }
-
         return code;
     }
 
     /**
      * 发送手机短信验证码
-     *
-     * @param phone 11位手机号码
-     * @return 生成的验证码
      */
     public String sendSmsCode(String phone) {
-        if (phone == null || phone.trim().length() != 11) {
-            throw new RuntimeException("请输入正确的11位手机号码");
+        if (phone == null || !PHONE_PATTERN.matcher(phone.trim()).matches()) {
+            throw new BusinessException("A0400", "请输入正确的11位手机号码");
         }
-        phone = phone.trim();
-
-        // 生产环境生成随机6位验证码，仅 dev/local 环境允许固定测试码
+        String normalizedPhone = phone.trim();
         String code = isDevEnvironment() ? "123456" : String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
-        long ttlMillis = 5 * 60 * 1000L; // 5 分钟有效
-
-        // 缓存到内存
-        SMS_CODE_CACHE.put(phone, new SmsCodeRecord(code, ttlMillis));
-
-        // 尝试写入 Redis
-        try {
-            if (redisTemplate != null) {
-                redisTemplate.opsForValue().set("sms_code:" + phone, code, 5, TimeUnit.MINUTES);
-            }
-        } catch (Exception e) {
-            log.error("Redis write sms_code failed (fallback to memory): " + e.getMessage());
-        }
+        verificationCodeStore.storeSmsCode(normalizedPhone, code);
 
         if (isDevEnvironment()) {
-            log.info("【SMS 短信验证码服务 (DEV)】手机号: {}, 验证码: {} (有效期5分钟)", phone, code);
+            log.info("[DEV SMS OTP] phone={}, code={} (TTL 5m)", normalizedPhone, code);
         } else {
-            log.info("【SMS 短信验证码服务】已生成 5 分钟有效验证码");
+            log.info("[SMS OTP] Generated 5-minute verification code");
         }
-
         return code;
     }
 
     /**
      * 手机验证码快速登录
-     *
-     * @param phone 手机号
-     * @param code 验证码
-     * @return JWT Token
      */
     public String loginByPhone(String phone, String code) {
-        if (phone == null || phone.trim().length() != 11) {
-            throw new RuntimeException("手机号码格式不正确");
+        if (phone == null || !PHONE_PATTERN.matcher(phone.trim()).matches()) {
+            throw new BusinessException("A0400", "手机号码格式不正确");
         }
         if (code == null || code.trim().isEmpty()) {
-            throw new RuntimeException("请输入验证码");
+            throw new BusinessException("A0400", "请输入验证码");
         }
-        phone = phone.trim();
-        code = code.trim();
+        String normalizedPhone = phone.trim();
+        String trimmedCode = code.trim();
+        String lockoutKey = "phone:" + normalizedPhone;
+        checkAccountNotLocked(lockoutKey);
 
-        // 校验验证码（生产环境严格校验，禁止硬编码后门）
-        boolean codeValid = isDevEnvironment() && "123456".equals(code);
+        boolean codeValid = verificationCodeStore.verifyAndConsumeSmsCode(normalizedPhone, trimmedCode, isDevEnvironment());
         if (!codeValid) {
-            SmsCodeRecord record = SMS_CODE_CACHE.get(phone);
-            if (record != null && record.isValid(code, isDevEnvironment())) {
-                codeValid = true;
-            }
+            recordLoginFailure(lockoutKey);
+            throw new BusinessException("A0400", "验证码错误或已过期");
         }
-        if (!codeValid) {
-            try {
-                if (redisTemplate != null) {
-                    Object cached = redisTemplate.opsForValue().get("sms_code:" + phone);
-                    if (cached != null && cached.toString().equals(code)) {
-                        codeValid = true;
-                    }
-                }
-            } catch (Exception e) {
-                log.error("Redis read sms_code failed: " + e.getMessage());
-            }
-        }
+        clearLoginFailures(lockoutKey);
 
-        if (!codeValid) {
-            throw new RuntimeException("验证码错误或已过期");
-        }
-
-        // 查找或自动创建用户
-        SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("phone", phone));
+        SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("phone", normalizedPhone).last("LIMIT 1"));
         if (user == null) {
+            String generatedUsername = "u_" + normalizedPhone;
+            String randomBcrypt = passwordEncoder.encode(UUID.randomUUID().toString());
             user = new SysUser();
             user.setTenantId("1");
-            user.setPhone(phone);
-            user.setUsername("user_" + phone.substring(7));
-            user.setRealName("手机用户" + phone.substring(7));
-            user.setIdCard("M" + phone);
-            user.setPasswordCipher(SmUtils.sm3Hash(UUID.randomUUID().toString()));
+            user.setPhone(normalizedPhone);
+            user.setUsername(generatedUsername);
+            user.setRealName("手机用户" + normalizedPhone.substring(7));
+            user.setRole("DEV");
+            user.setPasswordHash(randomBcrypt);
+            user.setPasswordCipher(randomBcrypt);
             user.setStatus(1);
             user.setPhoneVerified(1);
             user.setEmailVerified(0);
             try {
                 sysUserMapper.insert(user);
             } catch (Exception e) {
-                log.error("Insert user failed: " + e.getMessage());
-                // 如果插入冲突则尝试重新查询
-                user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("phone", phone));
+                log.warn("Insert phone user conflict, re-querying: {}", e.getMessage());
+                user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("phone", normalizedPhone).last("LIMIT 1"));
             }
         } else {
+            if (user.getStatus() != null && user.getStatus() == 0) {
+                throw new BusinessException("A0301", "该账号已被管理员冻结禁用，请联系系统管理员");
+            }
             if (user.getPhoneVerified() == null || user.getPhoneVerified() == 0) {
                 user.setPhoneVerified(1);
                 sysUserMapper.updateById(user);
             }
         }
 
-        if (user == null) {
-            user = new SysUser();
-            user.setPhone(phone);
-            user.setUsername("user_" + phone.substring(7));
-            user.setRealName("手机用户" + phone.substring(7));
-            user.setIdCard("M" + phone);
+        if (user == null || user.getUsername() == null || user.getUsername().trim().isEmpty()) {
+            throw new BusinessException("B0500", "用户账号初始化失败，请重试");
         }
 
-        String identifier = user.getIdCard() != null ? user.getIdCard() : (user.getUsername() != null ? user.getUsername() : phone);
-        String name = user.getRealName() != null ? user.getRealName() : ("用户" + phone.substring(7));
+        String canonicalUsername = user.getUsername().trim();
+        String name = user.getRealName() != null ? user.getRealName() : canonicalUsername;
+        String token = jwtUtils.generateToken(canonicalUsername, name);
 
-        String token = jwtUtils.generateToken(identifier, name);
-
-        // 登录成功清除验证码
-        SMS_CODE_CACHE.remove(phone);
-        try {
-            if (redisTemplate != null) {
-                redisTemplate.delete("sms_code:" + phone);
-                redisTemplate.opsForValue().set("login_token:" + identifier, token, 24, TimeUnit.HOURS);
-            }
-        } catch (Exception ignored) {}
-
+        storeLoginTokenRedis(canonicalUsername, token);
         return token;
     }
 
-    private static final BCryptPasswordEncoder BCRYPT_ENCODER = new BCryptPasswordEncoder();
-
     private static boolean isLikelySm2Cipher(String value) {
-        if (value == null) {
-            return false;
-        }
+        if (value == null) return false;
         String trimmed = value.trim();
-        if (trimmed.length() < 130) {
-            return false;
-        }
+        if (trimmed.length() < 130) return false;
         for (int i = 0; i < trimmed.length(); i++) {
             char c = trimmed.charAt(i);
             boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!isHex) {
-                return false;
-            }
+            if (!isHex) return false;
         }
         return true;
     }
@@ -309,203 +227,153 @@ public class AuthService {
         }
     }
 
+    private static boolean isBcryptHash(String value) {
+        return value != null && (value.startsWith("$2a$") || value.startsWith("$2b$") || value.startsWith("$2y$"));
+    }
+
     /**
-     * 校验用户密码：优先比对 SM3（passwordCipher），其次兼容历史 BCrypt（passwordHash），
-     * BCrypt 命中且 passwordCipher 为空时透明回写 SM3 哈希以完成渐进升级。
+     * 校验用户密码：优先使用 BCrypt 校验，兼容历史无盐 SM3 并在登录成功后自动无缝升级为 BCrypt。
      */
     private boolean verifyUserPassword(SysUser user, String rawPassword) {
         if (user == null || rawPassword == null) {
             return false;
         }
-        String sm3Cipher = user.getPasswordCipher();
-        if (sm3Cipher != null && !sm3Cipher.isEmpty() && SmUtils.sm3Matches(rawPassword, sm3Cipher)) {
-            return true;
-        }
-        String bcryptHash = user.getPasswordHash();
-        if (bcryptHash != null && (bcryptHash.startsWith("$2a$") || bcryptHash.startsWith("$2b$") || bcryptHash.startsWith("$2y$"))) {
+
+        String bcryptCandidate = isBcryptHash(user.getPasswordHash())
+                ? user.getPasswordHash()
+                : (isBcryptHash(user.getPasswordCipher()) ? user.getPasswordCipher() : null);
+        if (bcryptCandidate != null) {
             try {
-                if (BCRYPT_ENCODER.matches(rawPassword, bcryptHash)) {
-                    if (sm3Cipher == null || sm3Cipher.isEmpty()) {
-                        try {
-                            user.setPasswordCipher(SmUtils.sm3Hash(rawPassword));
-                            sysUserMapper.updateById(user);
-                        } catch (Exception ex) {
-                            log.warn("Backfill passwordCipher for user {} failed: {}", user.getUsername(), ex.getMessage());
-                        }
-                    }
+                if (passwordEncoder.matches(rawPassword, bcryptCandidate)) {
                     return true;
                 }
             } catch (Exception ex) {
                 log.warn("BCrypt match failed for user {}: {}", user.getUsername(), ex.getMessage());
             }
         }
-        return isDevEnvironment() && (sm3Cipher == null || sm3Cipher.isEmpty()) && "123456".equals(rawPassword);
-    }
 
-    /**
-     * 账号密码登录（支持 用户名 / 身份证号码 / 手机号）
-     *
-     * @param account 账号（用户名、身份证或手机号）
-     * @param encryptedPassword 前端 SM2 加密或明文密码
-     * @return JWT Token
-     */
-    public String login(String account, String encryptedPassword) {
-        if (account == null || account.trim().isEmpty()) {
-            throw new RuntimeException("请输入登录账号");
+        // 兼容历史 SM3 哈希，并在认证通过后自动升级为加盐 BCrypt
+        String legacySm3 = null;
+        if (user.getPasswordCipher() != null && !user.getPasswordCipher().isEmpty() && !isBcryptHash(user.getPasswordCipher())) {
+            legacySm3 = user.getPasswordCipher();
+        } else if (user.getPasswordHash() != null && !user.getPasswordHash().isEmpty() && !isBcryptHash(user.getPasswordHash())) {
+            legacySm3 = user.getPasswordHash();
         }
-        if (encryptedPassword == null || encryptedPassword.trim().isEmpty()) {
-            throw new RuntimeException("请输入密码");
-        }
-        final String searchAccount = account.trim();
-
-        try {
-            // 解密密码（仅对疑似 SM2 密文执行非对称解密，避免明文登录触发异常堆栈）
-            String password = resolvePlainPassword(encryptedPassword);
-
-            // 支持按用户名、身份证号、手机号或企业邮箱匹配
-            List<SysUser> userList = sysUserMapper.selectList(
-                    new QueryWrapper<SysUser>()
-                            .and(w -> w.eq("username", searchAccount)
-                                    .or().eq("id_card", searchAccount)
-                                    .or().eq("phone", searchAccount)
-                                    .or().eq("email", searchAccount))
-                            .last("LIMIT 1")
-            );
-            SysUser user = (userList != null && !userList.isEmpty()) ? userList.get(0) : null;
-
-            if (user == null) {
-                throw new RuntimeException("账号不存在或密码错误");
-            }
-
-            if (user.getStatus() != null && user.getStatus() == 0 && !"admin".equalsIgnoreCase(user.getUsername())) {
-                throw new RuntimeException("该账号已被管理员冻结禁用，请联系系统管理员");
-            }
-
-            // 密码校验：SM3 匹配或历史 BCrypt 兼容
-            boolean matched = verifyUserPassword(user, password);
-
-            if (!matched) {
-                throw new RuntimeException("账号不存在或密码错误");
-            }
-
-            String identifier = (user.getUsername() != null && !user.getUsername().trim().isEmpty())
-                    ? user.getUsername()
-                    : (user.getIdCard() != null ? user.getIdCard() : String.valueOf(user.getId()));
-            String realName = user.getRealName() != null ? user.getRealName() : user.getUsername();
-
-            String token = jwtUtils.generateToken(identifier, realName);
-
-            // 记录登录缓存
+        if (legacySm3 != null && SmUtils.sm3Matches(rawPassword, legacySm3)) {
             try {
-                if (redisTemplate != null) {
-                    redisTemplate.opsForValue().set("login_token:" + identifier, token, 24, TimeUnit.HOURS);
-                }
-            } catch (Exception e) {
-                log.error("Redis connection failed, skipping cache: " + e.getMessage());
+                String upgraded = passwordEncoder.encode(rawPassword);
+                user.setPasswordHash(upgraded);
+                user.setPasswordCipher(upgraded);
+                sysUserMapper.updateById(user);
+                log.info("Upgraded legacy SM3 password hash to BCrypt for user {}", user.getUsername());
+            } catch (Exception ex) {
+                log.warn("BCrypt upgrade failed for user {}: {}", user.getUsername(), ex.getMessage());
             }
-
-            return token;
-        } catch (RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new RuntimeException("登录失败: " + e.getMessage(), e);
+            return true;
         }
+        return false;
+    }
+
+    public String login(String account, String encryptedPassword) {
+        Map<String, Object> full = loginFull(account, encryptedPassword);
+        return String.valueOf(full.get("token"));
     }
 
     /**
-     * 账号密码登录（全量信息返回，供全平台 APP/Web 端多端协同授权）
+     * 账号密码登录（全量信息返回，按账号维度防爆破，JWT Subject 严格绑定 canonical username）
      */
     public Map<String, Object> loginFull(String account, String encryptedPassword) {
         if (account == null || account.trim().isEmpty()) {
-            throw new RuntimeException("请输入登录账号");
+            throw new BusinessException("A0400", "请输入登录账号");
         }
         if (encryptedPassword == null || encryptedPassword.trim().isEmpty()) {
-            throw new RuntimeException("请输入密码");
+            throw new BusinessException("A0400", "请输入密码");
         }
         final String searchAccount = account.trim();
+        final String accountLockKey = "acct:" + searchAccount.toLowerCase(Locale.ROOT);
+        checkAccountNotLocked(accountLockKey);
 
-        try {
-            // 解密密码（仅对疑似 SM2 密文执行非对称解密，避免明文登录触发异常堆栈）
-            String password = resolvePlainPassword(encryptedPassword);
+        String password = resolvePlainPassword(encryptedPassword);
 
-            // 支持按用户名、身份证号、手机号或企业邮箱匹配
-            List<SysUser> userList = sysUserMapper.selectList(
-                    new QueryWrapper<SysUser>()
-                            .and(w -> w.eq("username", searchAccount)
-                                    .or().eq("id_card", searchAccount)
-                                    .or().eq("phone", searchAccount)
-                                    .or().eq("email", searchAccount))
-                            .last("LIMIT 1")
-            );
-            SysUser user = (userList != null && !userList.isEmpty()) ? userList.get(0) : null;
-
-            if (user == null) {
-                throw new RuntimeException("账号不存在或密码错误");
-            }
-
-            if (user.getStatus() != null && user.getStatus() == 0 && !"admin".equalsIgnoreCase(user.getUsername())) {
-                throw new RuntimeException("该账号已被管理员冻结禁用，请联系系统管理员");
-            }
-
-            // 密码校验：SM3 匹配或历史 BCrypt 兼容
-            boolean matched = verifyUserPassword(user, password);
-
-            if (!matched) {
-                throw new RuntimeException("账号不存在或密码错误");
-            }
-
-            String identifier = (user.getUsername() != null && !user.getUsername().trim().isEmpty())
-                    ? user.getUsername()
-                    : (user.getIdCard() != null ? user.getIdCard() : String.valueOf(user.getId()));
-            String realName = user.getRealName() != null ? user.getRealName() : user.getUsername();
-
-            String token = jwtUtils.generateToken(identifier, realName);
-
-            // 记录登录缓存
-            try {
-                if (redisTemplate != null) {
-                    redisTemplate.opsForValue().set("login_token:" + identifier, token, 24, TimeUnit.HOURS);
-                }
-            } catch (Exception e) {
-                log.error("Redis connection failed, skipping cache: " + e.getMessage());
-            }
-
-            Map<String, Object> resp = new HashMap<>();
-            resp.put("token", token);
-            resp.put("userId", user.getId());
-            resp.put("username", user.getUsername());
-            resp.put("realName", realName);
-            resp.put("role", user.getRole() != null ? user.getRole() : "USER");
-            resp.put("phone", user.getPhone());
-            resp.put("email", user.getEmail());
-            return resp;
-        } catch (RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new RuntimeException("登录失败: " + e.getMessage(), e);
+        // 登录入口可输入用户名/手机号/邮箱/身份证号，但按格式确定查询列以减少碰撞面
+        QueryWrapper<SysUser> lookup = new QueryWrapper<>();
+        if (EMAIL_PATTERN.matcher(searchAccount).matches()) {
+            lookup.eq("email", searchAccount.toLowerCase(Locale.ROOT));
+        } else if (PHONE_PATTERN.matcher(searchAccount).matches()) {
+            lookup.eq("phone", searchAccount);
+        } else if (ID_CARD_PATTERN.matcher(searchAccount).matches()) {
+            lookup.eq("id_card", searchAccount);
+        } else {
+            lookup.eq("username", searchAccount);
         }
+        lookup.last("LIMIT 1");
+
+        SysUser user = sysUserMapper.selectOne(lookup);
+        if (user == null) {
+            recordLoginFailure(accountLockKey);
+            throw new BusinessException("A0400", "账号不存在或密码错误");
+        }
+
+        String userLockKey = "uid:" + user.getId();
+        checkAccountNotLocked(userLockKey);
+
+        if (user.getStatus() != null && user.getStatus() == 0) {
+            throw new BusinessException("A0301", "该账号已被管理员冻结禁用，请联系系统管理员");
+        }
+
+        if (!verifyUserPassword(user, password)) {
+            recordLoginFailure(accountLockKey);
+            recordLoginFailure(userLockKey);
+            throw new BusinessException("A0400", "账号不存在或密码错误");
+        }
+
+        clearLoginFailures(accountLockKey);
+        clearLoginFailures(userLockKey);
+
+        String canonicalUsername = user.getUsername() != null ? user.getUsername().trim() : "";
+        if (canonicalUsername.isEmpty()) {
+            throw new BusinessException("B0500", "账号数据异常：缺少规范用户名");
+        }
+        String realName = user.getRealName() != null ? user.getRealName() : canonicalUsername;
+        String token = jwtUtils.generateToken(canonicalUsername, realName);
+
+        storeLoginTokenRedis(canonicalUsername, token);
+
+        Map<String, Object> resp = new HashMap<>();
+        resp.put("token", token);
+        resp.put("userId", user.getId());
+        resp.put("username", canonicalUsername);
+        resp.put("realName", realName);
+        resp.put("role", user.getRole() != null ? user.getRole() : "DEV");
+        resp.put("phone", user.getPhone());
+        resp.put("email", user.getEmail());
+        return resp;
     }
 
     /**
-     * 多渠道用户注册 (全面支持 EMAIL 邮箱验证码、PHONE 手机短信验证码、GAME/ACCOUNT 免密极速通行证注册)
+     * 多渠道用户注册（严格格式校验、跨列唯一性校验、生产关闭未验证自动注册、BCrypt 存密、JWT sub=canonical username）
      */
-    public String register(com.wmdb.model.RegisterRequestDTO req) {
+    public String register(RegisterRequestDTO req) {
+        if (req == null) {
+            throw new BusinessException("A0400", "注册参数不能为空");
+        }
         String username = req.getUsername() != null && !req.getUsername().trim().isEmpty() ? req.getUsername().trim() : null;
         String realName = req.getRealName() != null && !req.getRealName().trim().isEmpty() ? req.getRealName().trim() : username;
         if (realName == null || realName.isEmpty()) {
-            throw new com.wmdb.exception.BusinessException("A0400", "用户名或真实姓名不能为空");
+            throw new BusinessException("A0400", "用户名或真实姓名不能为空");
         }
         String phone = req.getPhone() != null && !req.getPhone().trim().isEmpty() ? req.getPhone().trim() : null;
-        String email = req.getEmail() != null && !req.getEmail().trim().isEmpty() ? req.getEmail().trim().toLowerCase() : null;
+        String email = req.getEmail() != null && !req.getEmail().trim().isEmpty() ? req.getEmail().trim().toLowerCase(Locale.ROOT) : null;
         String idCard = req.getIdCard() != null && !req.getIdCard().trim().isEmpty() ? req.getIdCard().trim() : null;
-        String password = (req.getPassword() != null && !req.getPassword().trim().isEmpty())
-                ? req.getPassword().trim()
+        String rawPassword = (req.getPassword() != null && !req.getPassword().trim().isEmpty())
+                ? resolvePlainPassword(req.getPassword().trim())
                 : UUID.randomUUID().toString();
-        if (req.getPassword() != null && !req.getPassword().trim().isEmpty() && password.length() < 6) {
-            throw new com.wmdb.exception.BusinessException("A0400", "密码长度至少需 6 位");
+        if (req.getPassword() != null && !req.getPassword().trim().isEmpty() && rawPassword.length() < 6) {
+            throw new BusinessException("A0400", "密码长度至少需 6 位");
         }
+
         String regType = req.getRegisterType() != null && !req.getRegisterType().trim().isEmpty()
-                ? req.getRegisterType().trim().toUpperCase()
+                ? req.getRegisterType().trim().toUpperCase(Locale.ROOT)
                 : (email != null && req.getCode() != null && !req.getCode().trim().isEmpty() ? "EMAIL"
                 : (phone != null && req.getCode() != null && !req.getCode().trim().isEmpty() ? "PHONE" : "GAME"));
 
@@ -513,94 +381,85 @@ public class AuthService {
         int phoneVerified = 0;
 
         if ("EMAIL".equals(regType)) {
-            if (email == null || !email.matches("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")) {
-                throw new com.wmdb.exception.BusinessException("A0400", "请输入有效的电子邮箱地址用于接收安全注册验证码");
+            if (email == null || !EMAIL_PATTERN.matcher(email).matches()) {
+                throw new BusinessException("A0400", "请输入有效的电子邮箱地址用于接收安全注册验证码");
             }
             if (req.getCode() == null || req.getCode().trim().isEmpty()) {
-                throw new com.wmdb.exception.BusinessException("A0400", "请输入发送到您邮箱的 6 位安全验证码");
+                throw new BusinessException("A0400", "请输入发送到您邮箱的 6 位安全验证码");
             }
-            String code = req.getCode().trim();
-            boolean codeValid = false;
-            SmsCodeRecord record = EMAIL_CODE_CACHE.get(email);
-            if (record != null && record.isValid(code)) {
-                codeValid = true;
-                EMAIL_CODE_CACHE.remove(email);
-            }
-            if (!codeValid && redisTemplate != null) {
-                try {
-                    Object cached = redisTemplate.opsForValue().get("email_code:" + email);
-                    if (cached != null && cached.toString().equals(code)) {
-                        codeValid = true;
-                        redisTemplate.delete("email_code:" + email);
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (!codeValid) {
-                throw new com.wmdb.exception.BusinessException("A0400", "邮箱验证码错误或已失效，请重新获取并核验");
+            if (!verificationCodeStore.verifyAndConsumeEmailCode(email, req.getCode().trim(), isDevEnvironment())) {
+                throw new BusinessException("A0400", "邮箱验证码错误或已失效，请重新获取并核验");
             }
             emailVerified = 1;
         } else if ("PHONE".equals(regType)) {
-            if (phone == null || !phone.matches("^1[3-9]\\d{9}$")) {
-                throw new com.wmdb.exception.BusinessException("A0400", "请输入正确的 11 位手机号码");
+            if (phone == null || !PHONE_PATTERN.matcher(phone).matches()) {
+                throw new BusinessException("A0400", "请输入正确的 11 位手机号码");
             }
             if (req.getCode() == null || req.getCode().trim().isEmpty()) {
-                throw new com.wmdb.exception.BusinessException("A0400", "请输入手机短信验证码");
+                throw new BusinessException("A0400", "请输入手机短信验证码");
             }
-            String code = req.getCode().trim();
-            boolean codeValid = isDevEnvironment() && "123456".equals(code);
-            if (!codeValid) {
-                SmsCodeRecord record = SMS_CODE_CACHE.get(phone);
-                if (record != null && record.isValid(code)) {
-                    codeValid = true;
-                    SMS_CODE_CACHE.remove(phone);
-                }
-            }
-            if (!codeValid && redisTemplate != null) {
-                try {
-                    Object cached = redisTemplate.opsForValue().get("sms_code:" + phone);
-                    if (cached != null && cached.toString().equals(code)) {
-                        codeValid = true;
-                        redisTemplate.delete("sms_code:" + phone);
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (!codeValid) {
-                throw new com.wmdb.exception.BusinessException("A0400", "手机短信验证码错误或已失效，请重新获取");
+            if (!verificationCodeStore.verifyAndConsumeSmsCode(phone, req.getCode().trim(), isDevEnvironment())) {
+                throw new BusinessException("A0400", "手机短信验证码错误或已失效，请重新获取");
             }
             phoneVerified = 1;
-        }
-
-        // 如果没有提供 username，按手机号或邮箱或自动生成
-        if (username == null || username.isEmpty()) {
-            if (email != null && !email.isEmpty()) {
-                username = email.split("@")[0];
-            } else if (phone != null && !phone.isEmpty()) {
-                username = "u_" + phone;
-            } else {
-                username = "user_" + System.currentTimeMillis();
+        } else {
+            // GAME / ACCOUNT 未验证免密注册默认关闭，仅当显式配置 wmdb.auth.allow-unverified-register=true 时开放
+            if (!allowUnverifiedRegister) {
+                throw new BusinessException("A0403", "当前系统已关闭免验证快速注册，请使用邮箱或手机验证码完成注册");
             }
         }
 
-        // 忽略占位默认邮箱（如 xxx@fwpt.cn）避免假邮箱查重冲突
+        // 严格格式校验 phone / email / idCard（杜绝把 "admin" 等用户名塞入 idCard/phone）
+        if (phone != null && !PHONE_PATTERN.matcher(phone).matches()) {
+            throw new BusinessException("A0400", "手机号格式不合法，请输入 11 位有效手机号");
+        }
         if (email != null && email.endsWith("@fwpt.cn") && !"EMAIL".equals(regType)) {
             email = null;
         }
-
-        // 查重 (用户名、身份证、手机号、企业邮箱)
-        final String checkEmail = email;
-        final String checkPhone = phone;
-        final String checkIdCard = idCard;
-        Long existCount = sysUserMapper.selectCount(new QueryWrapper<SysUser>()
-                .eq("username", username)
-                .or(checkIdCard != null && !checkIdCard.isEmpty(), qw -> qw.eq("id_card", checkIdCard))
-                .or(checkPhone != null && !checkPhone.isEmpty(), qw -> qw.eq("phone", checkPhone))
-                .or(checkEmail != null && !checkEmail.isEmpty(), qw -> qw.eq("email", checkEmail)));
-
-        if (existCount != null && existCount > 0) {
-            throw new com.wmdb.exception.BusinessException("A0400", "该账号、手机号或邮箱已被注册");
+        if (email != null && !EMAIL_PATTERN.matcher(email).matches()) {
+            throw new BusinessException("A0400", "电子邮箱格式不合法");
+        }
+        if (idCard != null && !ID_CARD_PATTERN.matcher(idCard).matches()) {
+            throw new BusinessException("A0400", "身份证号码格式不合法，请输入 18 位有效居民身份证号");
         }
 
-        String passwordHash = SmUtils.sm3Hash(password);
+        // 生成或严格校验 username（必须以英文字母开头，杜绝与手机号/身份证号碰撞，且禁止保留名）
+        if (username == null || username.isEmpty()) {
+            if (phone != null) {
+                username = "u_" + phone;
+            } else if (email != null) {
+                String prefix = email.split("@")[0].replaceAll("[^a-zA-Z0-9_.-]", "");
+                username = (prefix.length() >= 3 && Character.isLetter(prefix.charAt(0)))
+                        ? prefix.substring(0, Math.min(prefix.length(), 28))
+                        : ("u_" + System.currentTimeMillis());
+            } else {
+                username = "u_" + System.currentTimeMillis();
+            }
+        }
+        if (!USERNAME_PATTERN.matcher(username).matches()) {
+            throw new BusinessException("A0400", "用户名格式不合法：须以字母开头，仅含字母/数字/下划线/点/连字符，长度 3~32 位");
+        }
+        if (RESERVED_USERNAMES.contains(username.toLowerCase(Locale.ROOT))) {
+            throw new BusinessException("A0400", "该用户名为系统保留账号，禁止注册");
+        }
+
+        // 跨列全局唯一性校验：任意待注册标识均不得命中已有用户的 username/phone/id_card/email 任意一列
+        Set<String> allIdentifiers = new LinkedHashSet<>();
+        allIdentifiers.add(username);
+        if (phone != null) allIdentifiers.add(phone);
+        if (idCard != null) allIdentifiers.add(idCard);
+        if (email != null) allIdentifiers.add(email);
+
+        Long existCount = sysUserMapper.selectCount(new QueryWrapper<SysUser>()
+                .in("username", allIdentifiers)
+                .or().in("phone", allIdentifiers)
+                .or().in("id_card", allIdentifiers)
+                .or().in("email", allIdentifiers));
+        if (existCount != null && existCount > 0) {
+            throw new BusinessException("A0400", "该用户名、手机号、身份证号或邮箱已被注册");
+        }
+
+        String bcryptHash = passwordEncoder.encode(rawPassword);
 
         SysUser newUser = new SysUser();
         newUser.setTenantId("1");
@@ -609,33 +468,33 @@ public class AuthService {
         newUser.setIdCard(idCard);
         newUser.setPhone(phone);
         newUser.setEmail(email);
-        newUser.setPasswordCipher(passwordHash);
-        newUser.setPasswordHash(passwordHash);
-        // 公开自助注册严禁采信客户端传入的高权限角色，统一分配基础角色 DEV
+        newUser.setPasswordHash(bcryptHash);
+        newUser.setPasswordCipher(bcryptHash);
         newUser.setRole("DEV");
-        newUser.setResourceGroup(req.getResourceGroup() != null && !req.getResourceGroup().isEmpty() ? req.getResourceGroup() : "车险承保资源组");
+        newUser.setResourceGroup(req.getResourceGroup() != null && !req.getResourceGroup().trim().isEmpty()
+                ? req.getResourceGroup().trim() : "车险承保资源组");
         newUser.setStatus(1);
         newUser.setEmailVerified(emailVerified);
         newUser.setPhoneVerified(phoneVerified);
 
         sysUserMapper.insert(newUser);
 
-        String identifier = (idCard != null && !idCard.isEmpty()) ? idCard : username;
-        return jwtUtils.generateToken(identifier, realName);
+        // JWT Subject 严格绑定 canonical username
+        return jwtUtils.generateToken(username, realName);
     }
 
     /**
-     * 通过邮箱或手机验证码重置登录密码
+     * 通过邮箱或手机验证码重置登录密码（使用 BCrypt 哈希存储）
      */
     public void resetPasswordWithEmail(String target, String code, String newPassword) {
         if (target == null || target.trim().isEmpty()) {
-            throw new com.wmdb.exception.BusinessException("A0400", "请输入绑定的电子邮箱或手机号码");
+            throw new BusinessException("A0400", "请输入绑定的电子邮箱或手机号码");
         }
         if (code == null || code.trim().isEmpty()) {
-            throw new com.wmdb.exception.BusinessException("A0400", "请输入收到的 6 位安全验证码");
+            throw new BusinessException("A0400", "请输入收到的 6 位安全验证码");
         }
-        if (newPassword == null || newPassword.trim().length() < 6) {
-            throw new com.wmdb.exception.BusinessException("A0400", "新密码长度至少需 6 位");
+        if (newPassword == null || newPassword.trim().isEmpty()) {
+            throw new BusinessException("A0400", "请输入新密码");
         }
 
         String trimCode = code.trim();
@@ -644,86 +503,52 @@ public class AuthService {
 
         List<SysUser> users;
         if (isEmail) {
-            String trimEmail = trimTarget.toLowerCase();
-            if (!trimEmail.matches("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")) {
-                throw new com.wmdb.exception.BusinessException("A0400", "请输入有效的电子邮箱地址");
+            String trimEmail = trimTarget.toLowerCase(Locale.ROOT);
+            if (!EMAIL_PATTERN.matcher(trimEmail).matches()) {
+                throw new BusinessException("A0400", "请输入有效的电子邮箱地址");
             }
-            boolean codeValid = isDevEnvironment() && "123456".equals(trimCode);
-            if (!codeValid) {
-                SmsCodeRecord record = EMAIL_CODE_CACHE.get(trimEmail);
-                if (record != null && record.isValid(trimCode)) {
-                    codeValid = true;
-                    EMAIL_CODE_CACHE.remove(trimEmail);
-                }
-            }
-            if (!codeValid && redisTemplate != null) {
-                try {
-                    Object cached = redisTemplate.opsForValue().get("email_code:" + trimEmail);
-                    if (cached != null && cached.toString().equals(trimCode)) {
-                        codeValid = true;
-                        redisTemplate.delete("email_code:" + trimEmail);
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (!codeValid) {
-                throw new com.wmdb.exception.BusinessException("A0400", "邮箱验证码错误或已失效，请重新获取");
+            if (!verificationCodeStore.verifyAndConsumeEmailCode(trimEmail, trimCode, isDevEnvironment())) {
+                throw new BusinessException("A0400", "邮箱验证码错误或已失效，请重新获取");
             }
             users = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("email", trimEmail));
             if (users == null || users.isEmpty()) {
-                throw new com.wmdb.exception.BusinessException("A0404", "未找到与该邮箱绑定的通行证账号");
+                throw new BusinessException("A0404", "未找到与该邮箱绑定的通行证账号");
             }
         } else {
-            if (!trimTarget.matches("^1[3-9]\\d{9}$")) {
-                throw new com.wmdb.exception.BusinessException("A0400", "请输入正确的 11 位手机号码或电子邮箱");
+            if (!PHONE_PATTERN.matcher(trimTarget).matches()) {
+                throw new BusinessException("A0400", "请输入正确的 11 位手机号码或电子邮箱");
             }
-            boolean codeValid = isDevEnvironment() && "123456".equals(trimCode);
-            if (!codeValid) {
-                SmsCodeRecord record = SMS_CODE_CACHE.get(trimTarget);
-                if (record != null && record.isValid(trimCode)) {
-                    codeValid = true;
-                    SMS_CODE_CACHE.remove(trimTarget);
-                }
-            }
-            if (!codeValid && redisTemplate != null) {
-                try {
-                    Object cached = redisTemplate.opsForValue().get("sms_code:" + trimTarget);
-                    if (cached != null && cached.toString().equals(trimCode)) {
-                        codeValid = true;
-                        redisTemplate.delete("sms_code:" + trimTarget);
-                    }
-                } catch (Exception ignored) {}
-            }
-            if (!codeValid) {
-                throw new com.wmdb.exception.BusinessException("A0400", "手机短信验证码错误或已失效，请重新获取");
+            if (!verificationCodeStore.verifyAndConsumeSmsCode(trimTarget, trimCode, isDevEnvironment())) {
+                throw new BusinessException("A0400", "手机短信验证码错误或已失效，请重新获取");
             }
             users = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("phone", trimTarget));
             if (users == null || users.isEmpty()) {
-                throw new com.wmdb.exception.BusinessException("A0404", "未找到与该手机号绑定的通行证账号");
+                throw new BusinessException("A0404", "未找到与该手机号绑定的通行证账号");
             }
         }
 
-        String password = newPassword.trim();
-        try {
-            password = SmUtils.sm2Decrypt(password);
-        } catch (Exception ignored) {}
+        String password = resolvePlainPassword(newPassword.trim());
+        if (password.length() < 6) {
+            throw new BusinessException("A0400", "新密码长度至少需 6 位");
+        }
 
-        String passwordHash = SmUtils.sm3Hash(password);
+        String bcryptHash = passwordEncoder.encode(password);
         for (SysUser user : users) {
-            user.setPasswordCipher(passwordHash);
-            user.setPasswordHash(passwordHash);
+            user.setPasswordHash(bcryptHash);
+            user.setPasswordCipher(bcryptHash);
             if (isEmail) {
                 user.setEmailVerified(1);
             } else {
                 user.setPhoneVerified(1);
             }
             sysUserMapper.updateById(user);
-            userService.syncUserToFwptAuth(user, passwordHash);
+            userService.syncUserToFwptAuth(user, bcryptHash);
             userService.revokeUserSessionsEverywhere(user);
         }
     }
 
     /**
-     * 退出登录并立即使当前 Bearer Token 与关联会话失效
+     * 退出登录：仅将验签通过且未过期的合法 Bearer Token 加入有界黑名单，拒绝无效垃圾令牌 DoS 灌水
      */
     public void logout(String authHeader) {
         String token = jwtTokenResolver.extractBearerToken(authHeader);
@@ -731,68 +556,60 @@ public class AuthService {
             return;
         }
         ResolvedPrincipal resolved = jwtTokenResolver.resolve(token);
-        if (resolved != null) {
-            jwtBlacklistService.addToBlacklist(token, resolved.getExpiresAt());
+        if (resolved == null) {
+            // 严禁将未通过签名校验或已过期的任意字符串写入内存/Redis黑名单
+            return;
+        }
+        Date exp = resolved.getExpiresAt();
+        if (exp == null || exp.getTime() > System.currentTimeMillis()) {
+            jwtBlacklistService.addToBlacklist(token, exp);
             if (resolved.getJti() != null) {
-                jwtBlacklistService.blacklistJti(resolved.getJti(), resolved.getExpiresAt());
+                jwtBlacklistService.blacklistJti(resolved.getJti(), exp);
             }
-            if (resolved.getSid() != null) {
-                userService.revokeFwptAuthSessionBySid(resolved.getSid());
+        }
+        if (resolved.getSid() != null) {
+            userService.revokeFwptAuthSessionBySid(resolved.getSid());
+        }
+        jwtBlacklistService.revokeLoginTokenRedis(resolved.getPrincipal());
+        if (resolved.getSysUser() != null) {
+            for (String id : JwtBlacklistService.collectUserIdentifiers(resolved.getSysUser())) {
+                jwtBlacklistService.revokeLoginTokenRedis(id);
             }
-            jwtBlacklistService.revokeLoginTokenRedis(resolved.getPrincipal());
-            if (resolved.getSysUser() != null) {
-                for (String id : JwtBlacklistService.collectUserIdentifiers(resolved.getSysUser())) {
-                    jwtBlacklistService.revokeLoginTokenRedis(id);
-                }
+        }
+        try {
+            if (redisTemplate != null && resolved.getPrincipal() != null) {
+                redisTemplate.delete("login_token:" + resolved.getPrincipal());
             }
-            try {
-                if (redisTemplate != null && resolved.getPrincipal() != null) {
-                    redisTemplate.delete("login_token:" + resolved.getPrincipal());
-                }
-            } catch (Exception ignored) {}
-        } else {
-            jwtBlacklistService.addToBlacklist(token);
+        } catch (Exception ignored) {
         }
     }
 
     /**
-     * 获取当前登录用户的详细信息、所属角色与可使用的功能页签权限列表
+     * 获取当前登录用户的详细信息、所属角色与可使用的功能页签权限列表（严格 RBAC，无硬编码特权账号）
      */
     public Map<String, Object> getCurrentUserInfo(String authHeader) {
         String token = jwtTokenResolver.extractBearerToken(authHeader);
         if (token == null) {
-            throw new com.wmdb.exception.BusinessException("A0220", "未登录或登录凭据已过期");
+            throw new BusinessException("A0220", "未登录或登录凭据已过期");
         }
         ResolvedPrincipal resolved = jwtTokenResolver.resolve(token);
         if (resolved == null) {
-            throw new com.wmdb.exception.BusinessException("A0220", "未登录或登录凭据已过期");
+            throw new BusinessException("A0220", "未登录或登录凭据已过期");
         }
-        String identifier = resolved.getPrincipal();
+        String canonicalUsername = resolved.getPrincipal();
         String realName = resolved.getRealName();
         SysUser user = resolved.getSysUser();
         if (user == null) {
-            List<SysUser> matchedUsers = sysUserMapper.selectList(new QueryWrapper<SysUser>()
-                    .eq("username", identifier)
+            user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
+                    .eq("username", canonicalUsername)
                     .last("LIMIT 1"));
-            if (matchedUsers.isEmpty()) {
-                matchedUsers = sysUserMapper.selectList(new QueryWrapper<SysUser>()
-                        .eq("phone", identifier)
-                        .last("LIMIT 1"));
-            }
-            if (matchedUsers.isEmpty() && !"0".equals(identifier)) {
-                matchedUsers = sysUserMapper.selectList(new QueryWrapper<SysUser>()
-                        .eq("id_card", identifier)
-                        .last("LIMIT 1"));
-            }
-            user = matchedUsers.isEmpty() ? null : matchedUsers.get(0);
         }
 
         String roleStr = (user != null && user.getRole() != null) ? user.getRole() : "DEV";
         List<String> roles = userDisplayNameService.parseRoles(roleStr);
-        String username = (user != null && user.getUsername() != null) ? user.getUsername() : identifier;
+        String username = (user != null && user.getUsername() != null) ? user.getUsername() : canonicalUsername;
         String name = (user != null && user.getRealName() != null) ? user.getRealName() : realName;
         String resourceGroupStr = (user != null && user.getResourceGroup() != null) ? user.getResourceGroup() : "车险承保资源组";
-
         List<String> resourceGroups = userDisplayNameService.parseResourceGroups(resourceGroupStr);
 
         List<String> permissions;
@@ -803,23 +620,20 @@ public class AuthService {
             for (String r : roles) {
                 combined.addAll(sysRoleService.getPermissionsByRole(r));
             }
-            if (combined.contains("*")) {
-                permissions = List.of("*");
-            } else {
-                permissions = new ArrayList<>(combined);
-            }
+            permissions = combined.contains("*") ? List.of("*") : new ArrayList<>(combined);
         }
 
-        boolean isAdmin = roles.contains("ADMIN") || "admin".equalsIgnoreCase(username) || "testadmin1".equalsIgnoreCase(username);
-        boolean isDba = isAdmin || roles.contains("DBA") || "testadmin3".equalsIgnoreCase(username);
-        boolean isDevLead = isAdmin || roles.contains("DEV_LEAD") || roles.contains("LEAD") || "testadmin2".equalsIgnoreCase(username);
-        boolean isAuditor = isAdmin || roles.contains("AUDITOR") || "test_auditor".equalsIgnoreCase(username);
+        // 严格基于 RBAC 角色判断，彻底移除 testadmin1/2/3/test_auditor 硬编码后门
+        boolean isAdmin = roles.contains("ADMIN") || roles.contains("SUPER_ADMIN");
+        boolean isDba = isAdmin || roles.contains("DBA");
+        boolean isDevLead = isAdmin || roles.contains("DEV_LEAD") || roles.contains("LEAD");
+        boolean isAuditor = isAdmin || roles.contains("AUDITOR");
 
-        Map<String, Object> info = new java.util.HashMap<>();
+        Map<String, Object> info = new HashMap<>();
         info.put("id", user != null ? user.getId() : null);
         info.put("username", username);
         info.put("realName", name);
-        info.put("idCard", user != null ? user.getIdCard() : identifier);
+        info.put("idCard", user != null ? user.getIdCard() : null);
         info.put("phone", user != null ? user.getPhone() : null);
         info.put("email", user != null ? user.getEmail() : null);
         info.put("wechat", user != null ? user.getWechat() : null);
@@ -838,7 +652,61 @@ public class AuthService {
         info.put("isDba", isDba);
         info.put("isDevLead", isDevLead);
         info.put("isAuditor", isAuditor);
-
         return info;
+    }
+
+    private void checkAccountNotLocked(String key) {
+        Integer failures = accountFailureCache.get(key);
+        if (failures != null && failures >= MAX_LOGIN_FAILURES) {
+            throw new BusinessException("A0429", "账号连续登录失败次数过多，已临时锁定 15 分钟，请稍后再试");
+        }
+        if (redisTemplate != null) {
+            try {
+                Object val = redisTemplate.opsForValue().get("login_fail:" + key);
+                if (val != null && Integer.parseInt(val.toString()) >= MAX_LOGIN_FAILURES) {
+                    accountFailureCache.put(key, MAX_LOGIN_FAILURES, LOCKOUT_WINDOW_MILLIS);
+                    throw new BusinessException("A0429", "账号连续登录失败次数过多，已临时锁定 15 分钟，请稍后再试");
+                }
+            } catch (BusinessException be) {
+                throw be;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void recordLoginFailure(String key) {
+        Integer count = accountFailureCache.merge(key, 1, LOCKOUT_WINDOW_MILLIS, Integer::sum);
+        if (redisTemplate != null) {
+            try {
+                String rKey = "login_fail:" + key;
+                Long next = redisTemplate.opsForValue().increment(rKey);
+                if (next != null && next == 1L) {
+                    redisTemplate.expire(rKey, 15, TimeUnit.MINUTES);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (count != null && count >= MAX_LOGIN_FAILURES) {
+            log.warn("[AuthSecurity] Account temporarily locked after {} failed attempts: {}", count, key);
+        }
+    }
+
+    private void clearLoginFailures(String key) {
+        accountFailureCache.remove(key);
+        if (redisTemplate != null) {
+            try {
+                redisTemplate.delete("login_fail:" + key);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void storeLoginTokenRedis(String canonicalUsername, String token) {
+        if (redisTemplate == null) return;
+        try {
+            redisTemplate.opsForValue().set("login_token:" + canonicalUsername, token, 24, TimeUnit.HOURS);
+        } catch (Exception e) {
+            log.debug("Redis login_token write skipped: {}", e.getMessage());
+        }
     }
 }

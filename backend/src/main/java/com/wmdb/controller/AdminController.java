@@ -1,12 +1,12 @@
 package com.wmdb.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.wmdb.common.Result;
 import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.JwtTokenResolver;
 import com.wmdb.security.JwtTokenResolver.ResolvedPrincipal;
-import com.wmdb.security.SmUtils;
 import com.wmdb.service.UserService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -17,6 +17,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
 import java.sql.Timestamp;
@@ -44,6 +45,7 @@ public class AdminController {
     private final JdbcTemplate jdbcTemplate;
     private final JwtTokenResolver jwtTokenResolver;
     private final UserService userService;
+    private final PasswordEncoder passwordEncoder;
 
     private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -195,13 +197,22 @@ public class AdminController {
         }
         qw.orderByDesc("id");
 
-        List<SysUser> userList = sysUserMapper.selectList(qw);
-        int total = userList.size();
+        int safePage = (page != null && page > 0) ? page : 1;
+        int safeSize = (size != null && size > 0) ? Math.min(size, 100) : 20;
 
-        // 内存分页
-        int fromIndex = Math.max(0, (page - 1) * size);
-        int toIndex = Math.min(total, fromIndex + size);
-        List<SysUser> pagedUsers = (fromIndex < total) ? userList.subList(fromIndex, toIndex) : Collections.emptyList();
+        Page<SysUser> mpPage = new Page<>(safePage, safeSize);
+        sysUserMapper.selectPage(mpPage, qw);
+        long total = mpPage.getTotal();
+        List<SysUser> pagedUsers = mpPage.getRecords() != null ? mpPage.getRecords() : Collections.emptyList();
+
+        // S13: 单次 IN (...) GROUP BY 批量加载本页用户的跨系统轨迹摘要，彻底消除 N+1 查询
+        List<String> usernames = pagedUsers.stream()
+                .map(SysUser::getUsername)
+                .filter(Objects::nonNull)
+                .filter(u -> !u.isEmpty())
+                .distinct()
+                .toList();
+        Map<String, Map<String, Object>> traceSummaryByUser = batchGetUserTraceSummaries(usernames);
 
         List<Map<String, Object>> resultList = new ArrayList<>();
         for (SysUser u : pagedUsers) {
@@ -231,8 +242,7 @@ public class AdminController {
             }
             map.put("verifyChannel", vDesc);
 
-            // 查询该用户在各系统的使用摘要
-            Map<String, Object> traceSummary = getUserTraceSummary(u.getUsername());
+            Map<String, Object> traceSummary = traceSummaryByUser.getOrDefault(u.getUsername(), emptyTraceSummary());
             map.put("traces", traceSummary);
 
             resultList.add(map);
@@ -240,49 +250,61 @@ public class AdminController {
 
         Map<String, Object> res = new HashMap<>();
         res.put("total", total);
-        res.put("page", page);
-        res.put("size", size);
+        res.put("page", safePage);
+        res.put("size", safeSize);
         res.put("list", resultList);
         return Result.success(res);
     }
 
-    /**
-     * 获取指定用户的系统使用摘要
-     */
-    private Map<String, Object> getUserTraceSummary(String username) {
+    private Map<String, Object> emptyTraceSummary() {
         Map<String, Object> summary = new HashMap<>();
-        if (username == null || username.isEmpty()) {
-            return summary;
+        summary.put("accessedSystems", Collections.emptyList());
+        summary.put("totalOps", 0L);
+        summary.put("lastActiveTime", "暂无交互");
+        return summary;
+    }
+
+    /**
+     * 批量查询本页全部用户的系统使用摘要（单次 IN (...) GROUP BY）
+     */
+    private Map<String, Map<String, Object>> batchGetUserTraceSummaries(List<String> usernames) {
+        Map<String, Map<String, Object>> summaries = new HashMap<>();
+        if (usernames == null || usernames.isEmpty()) {
+            return summaries;
         }
+        String placeholders = String.join(",", Collections.nCopies(usernames.size(), "?"));
+        String sql = "SELECT username, resource_type, COUNT(*) as cnt, MAX(created_at) as last_time " +
+                "FROM sys_audit_log WHERE username IN (" + placeholders + ") GROUP BY username, resource_type";
         try {
-            List<Map<String, Object>> list = jdbcTemplate.queryForList(
-                    "SELECT resource_type, COUNT(*) as cnt, MAX(created_at) as last_time FROM sys_audit_log WHERE username = ? GROUP BY resource_type",
-                    username);
-            List<String> systems = new ArrayList<>();
-            long totalOps = 0;
-            String latestTime = null;
-            for (Map<String, Object> row : list) {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, usernames.toArray());
+            Map<String, List<String>> systemsMap = new HashMap<>();
+            Map<String, Long> opsMap = new HashMap<>();
+            Map<String, String> latestMap = new HashMap<>();
+
+            for (Map<String, Object> row : rows) {
+                String uname = row.get("username") != null ? String.valueOf(row.get("username")) : null;
+                if (uname == null) continue;
                 String sys = String.valueOf(row.get("resource_type"));
-                long cnt = ((Number) row.get("cnt")).longValue();
-                totalOps += cnt;
-                systems.add(sys);
+                long cnt = row.get("cnt") instanceof Number n ? n.longValue() : 0L;
+                systemsMap.computeIfAbsent(uname, k -> new ArrayList<>()).add(sys);
+                opsMap.merge(uname, cnt, Long::sum);
                 Object lt = row.get("last_time");
                 if (lt != null) {
                     String timeStr = lt.toString();
-                    if (latestTime == null || timeStr.compareTo(latestTime) > 0) {
-                        latestTime = timeStr;
-                    }
+                    latestMap.merge(uname, timeStr, (a, b) -> b.compareTo(a) > 0 ? b : a);
                 }
             }
-            summary.put("accessedSystems", systems);
-            summary.put("totalOps", totalOps);
-            summary.put("lastActiveTime", latestTime != null ? latestTime : "暂无交互");
-        } catch (Exception ignored) {
-            summary.put("accessedSystems", Collections.emptyList());
-            summary.put("totalOps", 0L);
-            summary.put("lastActiveTime", "暂无交互");
+            for (String uname : usernames) {
+                Map<String, Object> summary = new HashMap<>();
+                summary.put("accessedSystems", systemsMap.getOrDefault(uname, Collections.emptyList()));
+                summary.put("totalOps", opsMap.getOrDefault(uname, 0L));
+                summary.put("lastActiveTime", latestMap.getOrDefault(uname, "暂无交互"));
+                summaries.put(uname, summary);
+            }
+        } catch (Exception e) {
+            log.warn("[AdminController] 批量获取用户轨迹摘要失败: {}", e.getMessage());
         }
-        return summary;
+        return summaries;
     }
 
     /**
@@ -313,9 +335,11 @@ public class AdminController {
             params.add(systemName.trim());
         }
 
+        int safePage = (page != null && page > 0) ? page : 1;
+        int safeSize = (size != null && size > 0) ? Math.min(size, 100) : 30;
         sql.append(" ORDER BY id DESC LIMIT ? OFFSET ?");
-        params.add(size);
-        params.add(Math.max(0, (page - 1) * size));
+        params.add(safeSize);
+        params.add((safePage - 1) * safeSize);
 
         List<Map<String, Object>> logs = Collections.emptyList();
         try {
@@ -325,8 +349,8 @@ public class AdminController {
         }
 
         Map<String, Object> res = new HashMap<>();
-        res.put("page", page);
-        res.put("size", size);
+        res.put("page", safePage);
+        res.put("size", safeSize);
         res.put("list", logs);
         return Result.success(res);
     }
@@ -344,7 +368,7 @@ public class AdminController {
             return Result.error("A0220", "请先登录后再上报系统轨迹");
         }
         SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
-                .eq("id_card", authSubject).or().eq("username", authSubject).last("LIMIT 1"));
+                .eq("username", authSubject).last("LIMIT 1"));
         String verifiedUsername = (user != null && user.getUsername() != null && !user.getUsername().trim().isEmpty())
                 ? user.getUsername().trim() : authSubject;
 
@@ -497,9 +521,9 @@ public class AdminController {
             return Result.error("A0404", "指定用户不存在");
         }
 
-        String hash = SmUtils.sm3Hash(newPassword);
-        user.setPasswordCipher(hash);
+        String hash = passwordEncoder.encode(newPassword);
         user.setPasswordHash(hash);
+        user.setPasswordCipher(hash);
         sysUserMapper.updateById(user);
         userService.syncUserToFwptAuth(user, hash);
         userService.revokeUserSessionsEverywhere(user);

@@ -2514,13 +2514,22 @@ const handleBpmnPresetChange = () => {
   checkDeployStatus()
 }
 
-const toggleBpmnFullscreen = () => {
-  isBpmnFullscreen.value = !isBpmnFullscreen.value
-  setTimeout(() => {
+let bpmnInitTimer: ReturnType<typeof setTimeout> | null = null
+let bpmnResizeTimer: ReturnType<typeof setTimeout> | null = null
+
+const scheduleBpmnFitViewport = () => {
+  if (bpmnResizeTimer) clearTimeout(bpmnResizeTimer)
+  bpmnResizeTimer = setTimeout(() => {
+    bpmnResizeTimer = null
     if (bpmnModeler) {
       bpmnModeler.get('canvas').zoom('fit-viewport')
     }
   }, 150)
+}
+
+const toggleBpmnFullscreen = () => {
+  isBpmnFullscreen.value = !isBpmnFullscreen.value
+  scheduleBpmnFitViewport()
   if (isBpmnFullscreen.value) {
     ElMessage.info('已进入全屏拓扑视图（可按 ESC 键或点击按钮随时退出）')
   }
@@ -2529,11 +2538,7 @@ const toggleBpmnFullscreen = () => {
 const handleKeyDown = (e: KeyboardEvent) => {
   if (e.key === 'Escape' && isBpmnFullscreen.value) {
     isBpmnFullscreen.value = false
-    setTimeout(() => {
-      if (bpmnModeler) {
-        bpmnModeler.get('canvas').zoom('fit-viewport')
-      }
-    }, 150)
+    scheduleBpmnFitViewport()
   }
 }
 
@@ -2657,13 +2662,22 @@ onMounted(() => {
   fetchResourceGroupDetails()
   fetchInstances()
   fetchUsers()
-  setTimeout(() => {
+  bpmnInitTimer = setTimeout(() => {
+    bpmnInitTimer = null
     initBpmnModeler()
   }, 500)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown)
+  if (bpmnInitTimer) {
+    clearTimeout(bpmnInitTimer)
+    bpmnInitTimer = null
+  }
+  if (bpmnResizeTimer) {
+    clearTimeout(bpmnResizeTimer)
+    bpmnResizeTimer = null
+  }
   if (bpmnModeler) {
     bpmnModeler.destroy()
     bpmnModeler = null

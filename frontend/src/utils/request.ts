@@ -54,7 +54,7 @@ request.interceptors.response.use(
     // 如果返回的 code 是 A0220 或 A0200，说明登录失效
     if (res.code === 'A0220' || res.code === 'A0200') {
       const userStore = useUserStore()
-      userStore.logout()
+      userStore.logout('unauthorized')
       const authError: any = new Error(res.message || '登录已过期')
       if (!silentError) {
         ElMessage.error(res.message || '登录身份已过期，请重新登录')
@@ -98,13 +98,13 @@ request.interceptors.response.use(
       if (status === 401) {
         message = '登录身份已失效或未登录，请重新登录'
         const userStore = useUserStore()
-        userStore.logout()
+        userStore.logout('unauthorized')
         router.push('/login')
       } else if (status === 403) {
         const userStore = useUserStore()
         if (!userStore.isAuthenticated) {
           message = '未登录或登录已失效，请重新登录'
-          userStore.logout()
+          userStore.logout('unauthorized')
           router.push('/login')
         } else {
           message = error.response.data?.message || '当前账号权限不足，拒绝访问'

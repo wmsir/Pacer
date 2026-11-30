@@ -222,6 +222,7 @@ public class AuthController {
      * 退出登录，将当前 Token 加入黑名单并吊销对应会话
      */
     @Operation(summary = "退出登录", description = "吊销当前登录态令牌及统一认证会话")
+    @RateLimit(time = 60, count = 20)
     @PostMapping("/logout")
     public Result<Map<String, Object>> logout(@RequestHeader(value = "Authorization", required = false) String authHeader) {
         authService.logout(authHeader);

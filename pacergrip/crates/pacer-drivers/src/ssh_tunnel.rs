@@ -124,7 +124,7 @@ pub fn build_ssh_args(
         "-o".to_string(),
         "ExitOnForwardFailure=yes".to_string(),
         "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
         "-o".to_string(),
         "ServerAliveInterval=30".to_string(),
         "-o".to_string(),
@@ -201,16 +201,23 @@ fn create_askpass_script(env_var: &str) -> CoreResult<PathBuf> {
     };
     #[cfg(not(target_os = "windows"))]
     let path = {
+        use std::io::Write as _;
         let p = std::env::temp_dir().join(format!("pacer_askpass_{seq}_{rand_id}.sh"));
         let body = format!("#!/bin/sh\nprintf '%s\\n' \"${env_var}\"\n");
-        std::fs::write(&p, body.as_bytes()).map_err(|e| {
-            CoreError::Transport(format!("Failed writing temporary SSH askpass helper: {e}"))
-        })?;
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o700);
         }
+        let mut f = open_opts.open(&p).map_err(|e| {
+            CoreError::Transport(format!("Failed creating temporary SSH askpass helper: {e}"))
+        })?;
+        f.write_all(body.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&p);
+            CoreError::Transport(format!("Failed writing temporary SSH askpass helper: {e}"))
+        })?;
         p
     };
     Ok(path)
@@ -305,8 +312,16 @@ pub async fn open_ssh_tunnel(
                         let _ = stderr.read_to_string(&mut err_buf);
                     }
                     let detail = err_buf.trim();
+                    let host_key_hint = if detail
+                        .to_ascii_lowercase()
+                        .contains("host key verification failed")
+                    {
+                        "（StrictHostKeyChecking=yes：请先验证跳板机指纹并写入 ~/.ssh/known_hosts 后重试）"
+                    } else {
+                        ""
+                    };
                     return Err(CoreError::Transport(format!(
-                        "SSH 隧道连接失败 (exit {status}): {}",
+                        "SSH 隧道连接失败 (exit {status}): {}{host_key_hint}",
                         if detail.is_empty() {
                             "请检查跳板机地址、端口、私钥权限或口令"
                         } else {
@@ -352,6 +367,8 @@ mod tests {
         assert!(args.contains(&"127.0.0.1:45123:10.0.1.5:3306".to_string()));
         assert!(args.contains(&"-i".to_string()));
         assert!(args.contains(&"/tmp/id_ed25519".to_string()));
+        assert!(args.contains(&"StrictHostKeyChecking=yes".to_string()));
+        assert!(!args.contains(&"StrictHostKeyChecking=accept-new".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert_eq!(args.last().map(String::as_str), Some("deploy@bastion.prod.internal"));
 

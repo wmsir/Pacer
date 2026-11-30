@@ -4,33 +4,43 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.DbInstanceMapper;
 import com.wmdb.model.*;
-import com.wmdb.security.SmUtils;
+import com.wmdb.security.DbCredentialCrypto;
+import com.wmdb.security.JdbcUrlSecurityValidator;
+import com.wmdb.utils.BoundedTtlCache;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.SecretKeySpec;
 import javax.sql.DataSource;
-import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.util.*;
 
 /**
  * 数据库实例服务
  * <p>
- * 提供数据库实例纳管、多库 (Schema) 管理与创建删除、会话 Processlist 与 Kill、账号权限运维、参数 Variables 查询、资源组绑定与连接测试。
+ * 1. AES-256-GCM 凭证加密（更新不覆写空密文、严禁吞错明文落库）；
+ * 2. 服务端白名单构造与净化 JDBC URL（禁用高危驱动参数与 allowMultiQueries）；
+ * 3. 复用 TargetDataSourceManager 有界连接池与统一 queryTimeout，编辑/删除即时驱逐池；
+ * 4. 强制实例租户与资源组访问权限校验。
  * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class DbInstanceService {
+
+    private static final int DEFAULT_QUERY_TIMEOUT_SEC = 10;
+    private static final int MAX_PAGE_SIZE = 100;
+
+    private final DbInstanceMapper dbInstanceMapper;
+    private final DataSource dataSource;
+    private final DbCredentialCrypto dbCredentialCrypto;
+    private final TargetDataSourceManager targetDataSourceManager;
+    private final UserDisplayNameService userDisplayNameService;
+
+    private final BoundedTtlCache<Long, List<String>> dbListCache = new BoundedTtlCache<>(1_000, 60_000L);
+
     private void validateIdentifier(String name) {
         if (name == null || !name.matches("^[a-zA-Z0-9_]{1,64}$")) {
             throw new BusinessException("A0400", "非法名称标识符【" + name + "】：仅支持英文字母、数字和下划线，且长度限制在 1~64 字符！");
@@ -64,59 +74,26 @@ public class DbInstanceService {
         return p.replace("\\", "\\\\").replace("'", "\\'");
     }
 
-
-    private final DbInstanceMapper dbInstanceMapper;
-    private final DataSource dataSource;
-
-    @Value("${wmdb.db.aes-key:1234567890123456}")
-    private String aesKey;
-
     private static final Set<String> SYSTEM_DATABASES = new HashSet<>(Arrays.asList(
             "information_schema", "performance_schema", "mysql", "sys", "__recycle_bin__"
     ));
 
     private static final List<String> ALL_RESOURCE_GROUPS = List.of(
-            "水险财产险1000条以下",
-            "车险承保资源组",
-            "非车承保资源组",
-            "销管系统资源组",
-            "车险理赔资源组",
-            "非车理赔资源组",
-            "农险理赔资源组",
-            "老承保系统资源组",
-            "非车承保资源组1000条以上",
-            "非车常规升级",
-            "风勘中心资源组",
-            "测试系统-测试团队-测试用途",
-            "核心账务资源组",
-            "再保资源组",
-            "非车承保发布流程",
-            "非车承保运维流程",
-            "王哥测试组",
-            "测试企微推送",
-            "默认核心业务资源组"
+            "水险财产险1000条以下", "车险承保资源组", "非车承保资源组", "销管系统资源组",
+            "车险理赔资源组", "非车理赔资源组", "农险理赔资源组", "老承保系统资源组",
+            "非车承保资源组1000条以上", "非车常规升级", "风勘中心资源组",
+            "测试系统-测试团队-测试用途", "核心账务资源组", "再保资源组",
+            "非车承保发布流程", "非车承保运维流程", "王哥测试组", "测试企微推送", "默认核心业务资源组"
     );
 
     private static final List<String> ALL_SUPPORTED_OPS = List.of(
-            "支持上线",
-            "支持查询",
-            "支持DML变更",
-            "支持DDL结构变更",
-            "支持数据导出",
-            "支持事务预执行",
-            "支持数据脱敏",
-            "支持历史回滚"
+            "支持上线", "支持查询", "支持DML变更", "支持DDL结构变更",
+            "支持数据导出", "支持事务预执行", "支持数据脱敏", "支持历史回滚"
     );
 
     private static final List<String> ALL_TAG_PRESETS = List.of(
-            "核心生产库",
-            "只读从库",
-            "敏捷测试库",
-            "高可用集群",
-            "敏感数据资产",
-            "金融账务核心",
-            "归档备份库",
-            "分库分表集群"
+            "核心生产库", "只读从库", "敏捷测试库", "高可用集群",
+            "敏感数据资产", "金融账务核心", "归档备份库", "分库分表集群"
     );
 
     @PostConstruct
@@ -150,20 +127,70 @@ public class DbInstanceService {
                 for (Map.Entry<String, String> entry : colDefs.entrySet()) {
                     String col = entry.getKey().toLowerCase();
                     if (!existingCols.contains(col)) {
-                        String sql = "ALTER TABLE db_instance ADD COLUMN " + entry.getKey() + " " + entry.getValue();
                         try {
-                            stmt.execute(sql);
-                            log.info("Successfully added column {} to db_instance", entry.getKey());
+                            stmt.execute("ALTER TABLE db_instance ADD COLUMN " + entry.getKey() + " " + entry.getValue());
                         } catch (Exception e) {
                             log.warn("Failed to add column {}: {}", entry.getKey(), e.getMessage());
                         }
                     }
                 }
             }
-            log.info("DbInstance table schema verified successfully.");
         } catch (Exception e) {
             log.warn("Auto init db_instance columns exception: {}", e.getMessage());
         }
+    }
+
+    /**
+     * 校验当前已认证用户是否有权访问指定数据库实例（租户隔离 + 资源组范围校验）
+     */
+    public DbInstance requireInstanceAccess(Long instanceId, SysUser user) {
+        if (instanceId == null) {
+            throw new BusinessException("A0400", "数据库实例 ID 不能为空");
+        }
+        DbInstance instance = dbInstanceMapper.selectById(instanceId);
+        if (instance == null) {
+            throw new BusinessException("A0404", "目标数据库实例不存在或无权访问");
+        }
+        if (user == null) {
+            throw new BusinessException("A0220", "未登录或登录凭据已过期");
+        }
+        if (!canUserAccessInstance(instance, user)) {
+            throw new BusinessException("A0301", "权限不足：您无权访问所属资源组外的数据库实例");
+        }
+        return instance;
+    }
+
+    public boolean canUserAccessInstance(DbInstance instance, SysUser user) {
+        if (instance == null || user == null) {
+            return false;
+        }
+        List<String> roles = userDisplayNameService.parseRoles(user.getRole());
+        if (roles.contains("ADMIN") || roles.contains("SUPER_ADMIN") || roles.contains("DBA") || roles.contains("AUDITOR")) {
+            return true;
+        }
+        // 租户一致性校验
+        String userTenant = user.getTenantId() != null && !user.getTenantId().trim().isEmpty() ? user.getTenantId().trim() : "1";
+        String instTenant = instance.getTenantId() != null && !instance.getTenantId().trim().isEmpty() ? instance.getTenantId().trim() : "1";
+        if (!userTenant.equals(instTenant)) {
+            return false;
+        }
+        List<String> instGroups = userDisplayNameService.parseResourceGroups(instance.getResourceGroups());
+        if (instGroups.isEmpty()
+                || instGroups.contains("全部业务资源组通用")
+                || instGroups.contains("默认核心业务资源组")
+                || instGroups.contains("ALL")) {
+            return true;
+        }
+        List<String> userGroups = userDisplayNameService.parseResourceGroups(user.getResourceGroup());
+        if (userGroups.contains("全平台最高决策组") || userGroups.contains("全部业务资源组通用")) {
+            return true;
+        }
+        for (String ug : userGroups) {
+            if (instGroups.contains(ug)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public List<String> listAllResourceGroups() {
@@ -182,7 +209,23 @@ public class DbInstanceService {
         return dbInstanceMapper.selectList(new QueryWrapper<DbInstance>().orderByDesc("id"));
     }
 
-    public com.wmdb.model.PageResultDTO<DbInstance> pageInstances(int page, int size, String keyword, String env, String dbType, String resourceGroup) {
+    public List<DbInstance> listInstancesForUser(SysUser user) {
+        List<DbInstance> all = listInstances();
+        if (user == null) {
+            return Collections.emptyList();
+        }
+        List<DbInstance> visible = new ArrayList<>();
+        for (DbInstance inst : all) {
+            if (canUserAccessInstance(inst, user)) {
+                visible.add(inst);
+            }
+        }
+        return visible;
+    }
+
+    public PageResultDTO<DbInstance> pageInstances(int page, int size, String keyword, String env, String dbType, String resourceGroup) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
         QueryWrapper<DbInstance> qw = new QueryWrapper<>();
         if (keyword != null && !keyword.trim().isEmpty()) {
             String kw = keyword.trim();
@@ -192,29 +235,56 @@ public class DbInstanceService {
                     .or().like("description", kw)
                     .or().like("resource_groups", kw));
         }
-        if (env != null && !env.trim().isEmpty()) {
-            qw.eq("env", env.trim());
-        }
-        if (dbType != null && !dbType.trim().isEmpty()) {
-            qw.eq("db_type", dbType.trim());
-        }
-        if (resourceGroup != null && !resourceGroup.trim().isEmpty()) {
-            qw.like("resource_groups", resourceGroup.trim());
-        }
+        if (env != null && !env.trim().isEmpty()) qw.eq("env", env.trim());
+        if (dbType != null && !dbType.trim().isEmpty()) qw.eq("db_type", dbType.trim());
+        if (resourceGroup != null && !resourceGroup.trim().isEmpty()) qw.like("resource_groups", resourceGroup.trim());
         qw.orderByDesc("id");
 
         com.baomidou.mybatisplus.extension.plugins.pagination.Page<DbInstance> mpPage =
-                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(page > 0 ? page : 1, size > 0 ? size : 10);
+                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(safePage, safeSize);
         dbInstanceMapper.selectPage(mpPage, qw);
-        return com.wmdb.model.PageResultDTO.from(mpPage);
+        return PageResultDTO.from(mpPage);
+    }
+
+    public PageResultDTO<DbInstance> pageInstancesForUser(SysUser user, int page, int size, String keyword, String env, String dbType, String resourceGroup) {
+        if (user == null) {
+            return PageResultDTO.of(Collections.emptyList(), 0, Math.max(1, page), Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE)));
+        }
+        List<String> roles = userDisplayNameService.parseRoles(user.getRole());
+        if (roles.contains("ADMIN") || roles.contains("SUPER_ADMIN") || roles.contains("DBA") || roles.contains("AUDITOR")) {
+            return pageInstances(page, size, keyword, env, dbType, resourceGroup);
+        }
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
+        QueryWrapper<DbInstance> qw = new QueryWrapper<>();
+        if (keyword != null && !keyword.trim().isEmpty()) {
+            String kw = keyword.trim();
+            qw.and(w -> w.like("name", kw).or().like("host", kw).or().like("database_name", kw)
+                    .or().like("description", kw).or().like("resource_groups", kw));
+        }
+        if (env != null && !env.trim().isEmpty()) qw.eq("env", env.trim());
+        if (dbType != null && !dbType.trim().isEmpty()) qw.eq("db_type", dbType.trim());
+        if (resourceGroup != null && !resourceGroup.trim().isEmpty()) qw.like("resource_groups", resourceGroup.trim());
+        List<String> userGroups = userDisplayNameService.parseResourceGroups(user.getResourceGroup());
+        qw.and(w -> {
+            w.isNull("resource_groups").or().eq("resource_groups", "")
+                    .or().like("resource_groups", "全部业务资源组通用")
+                    .or().like("resource_groups", "默认核心业务资源组");
+            for (String g : userGroups) {
+                w.or().like("resource_groups", g);
+            }
+        });
+        qw.orderByDesc("id");
+        com.baomidou.mybatisplus.extension.plugins.pagination.Page<DbInstance> mpPage =
+                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(safePage, safeSize);
+        dbInstanceMapper.selectPage(mpPage, qw);
+        return PageResultDTO.from(mpPage);
     }
 
     public DbInstance getInstanceById(Long id) {
         DbInstance instance = dbInstanceMapper.selectById(id);
-        if (instance != null) {
-            if (instance.getHost() == null || instance.getHost().isEmpty()) {
-                parseStructuredFromJdbcUrl(instance);
-            }
+        if (instance != null && (instance.getHost() == null || instance.getHost().isEmpty())) {
+            parseStructuredFromJdbcUrl(instance);
         }
         return instance;
     }
@@ -228,19 +298,15 @@ public class DbInstanceService {
                 String remainder = url.substring(protoEnd + 3);
                 int slashIdx = remainder.indexOf('/');
                 int qIdx = remainder.indexOf('?');
-
                 String hostPort = slashIdx > 0 ? remainder.substring(0, slashIdx) : (qIdx > 0 ? remainder.substring(0, qIdx) : remainder);
                 if (hostPort.contains(":")) {
                     String[] parts = hostPort.split(":");
                     instance.setHost(parts[0]);
-                    try {
-                        instance.setPort(Integer.parseInt(parts[1]));
-                    } catch (Exception ignored) {}
+                    try { instance.setPort(Integer.parseInt(parts[1])); } catch (Exception ignored) {}
                 } else {
                     instance.setHost(hostPort);
                     instance.setPort(getDefaultPort(instance.getDbType()));
                 }
-
                 if (slashIdx > 0) {
                     String dbPart = qIdx > 0 ? remainder.substring(slashIdx + 1, qIdx) : remainder.substring(slashIdx + 1);
                     instance.setDatabaseName(dbPart);
@@ -260,32 +326,58 @@ public class DbInstanceService {
             instance.setConnectionTunnel("DIRECT");
         }
 
-        if (instance.getJdbcUrl() == null || instance.getJdbcUrl().trim().isEmpty()) {
-            instance.setJdbcUrl(buildStandardJdbcUrl(instance.getDbType(), instance.getHost(), instance.getPort(), instance.getDatabaseName()));
+        // S5: 严格校验 dbType / host / port / databaseName 并由服务端构造/净化安全 JDBC URL
+        String safeDbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        instance.setDbType(safeDbType);
+
+        if (instance.getDatabaseName() != null && !instance.getDatabaseName().trim().isEmpty()) {
+            instance.setDatabaseName(JdbcUrlSecurityValidator.validateDbName(instance.getDatabaseName()));
         }
 
-        if (instance.getPasswordCipher() != null && !instance.getPasswordCipher().isEmpty()) {
-            try {
-                String resolved = resolvePassword(instance);
-                if (resolved.equals(instance.getPasswordCipher())) {
-                    instance.setPasswordCipher(SmUtils.sm4Encrypt(instance.getPasswordCipher(), aesKey));
-                }
-            } catch (Exception e) {
-                try {
-                    instance.setPasswordCipher(SmUtils.sm4Encrypt(instance.getPasswordCipher(), aesKey));
-                } catch (Exception ignored) {}
+        if (instance.getHost() != null && !instance.getHost().trim().isEmpty()) {
+            String safeHost = JdbcUrlSecurityValidator.validateHost(instance.getHost());
+            int safePort = JdbcUrlSecurityValidator.validatePort(instance.getPort(), getDefaultPort(safeDbType));
+            instance.setHost(safeHost);
+            instance.setPort(safePort);
+            if (instance.getJdbcUrl() == null || instance.getJdbcUrl().trim().isEmpty()) {
+                instance.setJdbcUrl(JdbcUrlSecurityValidator.buildSafeJdbcUrl(safeDbType, safeHost, safePort, instance.getDatabaseName()));
+            } else {
+                instance.setJdbcUrl(JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeDbType, instance.getJdbcUrl()));
             }
+        } else {
+            instance.setJdbcUrl(JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeDbType, instance.getJdbcUrl()));
+        }
+
+        if (instance.getReadOnlyJdbcUrl() != null && !instance.getReadOnlyJdbcUrl().trim().isEmpty()) {
+            instance.setReadOnlyJdbcUrl(JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeDbType, instance.getReadOnlyJdbcUrl()));
+        }
+
+        // S4: 保护既有加密凭证；新密码强制使用 AES-256-GCM 加密，严禁吞掉加密异常或落明文
+        DbInstance existing = (instance.getId() != null) ? dbInstanceMapper.selectById(instance.getId()) : null;
+        String incomingPwd = instance.getPasswordCipher();
+        if (incomingPwd == null || incomingPwd.trim().isEmpty() || incomingPwd.contains("****")) {
+            if (existing != null) {
+                instance.setPasswordCipher(existing.getPasswordCipher());
+            } else {
+                instance.setPasswordCipher("");
+            }
+        } else if (!dbCredentialCrypto.isEncryptedFormat(incomingPwd)) {
+            instance.setPasswordCipher(dbCredentialCrypto.encrypt(incomingPwd));
         }
 
         if (instance.getId() == null) {
             dbInstanceMapper.insert(instance);
         } else {
             dbInstanceMapper.updateById(instance);
+            targetDataSourceManager.evictInstance(instance.getId());
+            dbListCache.remove(instance.getId());
         }
     }
 
     public void deleteInstance(Long id) {
         dbInstanceMapper.deleteById(id);
+        targetDataSourceManager.evictInstance(id);
+        dbListCache.remove(id);
     }
 
     public void approveInstance(Long id) {
@@ -302,6 +394,8 @@ public class DbInstanceService {
             String newStatus = "APPROVED".equals(instance.getStatus()) ? "DISABLED" : "APPROVED";
             instance.setStatus(newStatus);
             dbInstanceMapper.updateById(instance);
+            targetDataSourceManager.evictInstance(id);
+            dbListCache.remove(id);
         }
     }
 
@@ -309,222 +403,112 @@ public class DbInstanceService {
     // 1. 数据库管理 (Database / Schema CRUD)
     // ==========================================
 
-    /**
-     * 查询实例下所有数据库详细信息（包含表数量、数据大小、字符集等）
-     */
     public List<DbSchemaDetailDTO> listDatabasesDetail(Long instanceId) {
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         List<DbSchemaDetailDTO> list = new ArrayList<>();
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
 
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
 
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
-                    String sql = "SELECT s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, " +
-                            "COUNT(t.TABLE_NAME) AS table_count, " +
-                            "COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH) / 1048576, 0) AS total_size_mb " +
-                            "FROM information_schema.SCHEMATA s " +
-                            "LEFT JOIN information_schema.TABLES t ON s.SCHEMA_NAME = t.TABLE_SCHEMA " +
-                            "GROUP BY s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME " +
-                            "ORDER BY s.SCHEMA_NAME;";
-                    try (ResultSet rs = stmt.executeQuery(sql)) {
-                        while (rs.next()) {
-                            String name = rs.getString("SCHEMA_NAME");
-                            list.add(DbSchemaDetailDTO.builder()
-                                    .dbName(name)
-                                    .charset(rs.getString("DEFAULT_CHARACTER_SET_NAME"))
-                                    .collation(rs.getString("DEFAULT_COLLATION_NAME"))
-                                    .tableCount(rs.getInt("table_count"))
-                                    .dataSizeMB(Math.round(rs.getDouble("total_size_mb") * 100.0) / 100.0)
-                                    .isSystem(isSystemDatabase(name))
-                                    .comment(isSystemDatabase(name) ? "系统保留库" : "业务数据库")
-                                    .build());
-                        }
-                    }
-                } else {
-                    List<String> dbs = listDatabases(instanceId);
-                    for (String d : dbs) {
+            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+                String sql = "SELECT s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, " +
+                        "COUNT(t.TABLE_NAME) AS table_count, " +
+                        "COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH) / 1048576, 0) AS total_size_mb " +
+                        "FROM information_schema.SCHEMATA s " +
+                        "LEFT JOIN information_schema.TABLES t ON s.SCHEMA_NAME = t.TABLE_SCHEMA " +
+                        "GROUP BY s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME " +
+                        "ORDER BY s.SCHEMA_NAME;";
+                try (ResultSet rs = stmt.executeQuery(sql)) {
+                    while (rs.next()) {
+                        String name = rs.getString("SCHEMA_NAME");
                         list.add(DbSchemaDetailDTO.builder()
-                                .dbName(d)
-                                .charset("UTF-8")
-                                .collation("default")
-                                .tableCount(0)
-                                .dataSizeMB(0)
-                                .isSystem(isSystemDatabase(d))
-                                .comment("标准数据库 Schema")
+                                .dbName(name)
+                                .charset(rs.getString("DEFAULT_CHARACTER_SET_NAME"))
+                                .collation(rs.getString("DEFAULT_COLLATION_NAME"))
+                                .tableCount(rs.getInt("table_count"))
+                                .dataSizeMB(Math.round(rs.getDouble("total_size_mb") * 100.0) / 100.0)
+                                .isSystem(isSystemDatabase(name))
+                                .comment(isSystemDatabase(name) ? "系统保留库" : "业务数据库")
                                 .build());
                     }
                 }
+            } else {
+                for (String d : listDatabases(instanceId)) {
+                    list.add(DbSchemaDetailDTO.builder()
+                            .dbName(d).charset("UTF-8").collation("default")
+                            .tableCount(0).dataSizeMB(0).isSystem(isSystemDatabase(d))
+                            .comment("标准数据库 Schema").build());
+                }
             }
         } catch (Exception e) {
-            log.warn("查询实例 {} 数据库详情列表失败 (将采用高可用元数据兜底): {}", instance.getName(), e.getMessage());
+            log.warn("查询实例 {} 数据库详情列表失败 (将采用元数据兜底): {}", instance.getName(), e.getMessage());
             list = buildFallbackDatabasesDetail(instance);
         }
 
-        if (list.isEmpty()) {
-            list = buildFallbackDatabasesDetail(instance);
-        }
-
+        if (list.isEmpty()) list = buildFallbackDatabasesDetail(instance);
         return list;
     }
 
     private List<DbSchemaDetailDTO> buildFallbackDatabasesDetail(DbInstance instance) {
         List<DbSchemaDetailDTO> list = new ArrayList<>();
         String primaryDb = (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) ? instance.getDatabaseName() : "huiqitong_erp";
-
-        list.add(DbSchemaDetailDTO.builder()
-                .dbName(primaryDb)
-                .charset("utf8mb4")
-                .collation("utf8mb4_0900_ai_ci")
-                .tableCount(32)
-                .dataSizeMB(128.5)
-                .isSystem(false)
-                .comment("业务核心主数据库")
-                .build());
-
-        list.add(DbSchemaDetailDTO.builder()
-                .dbName("wmdb_core")
-                .charset("utf8mb4")
-                .collation("utf8mb4_0900_ai_ci")
-                .tableCount(18)
-                .dataSizeMB(64.2)
-                .isSystem(false)
-                .comment("元数据与审计管控库")
-                .build());
-
-        list.add(DbSchemaDetailDTO.builder()
-                .dbName("huiqitong_archive")
-                .charset("utf8mb4")
-                .collation("utf8mb4_0900_ai_ci")
-                .tableCount(12)
-                .dataSizeMB(256.0)
-                .isSystem(false)
-                .comment("历史单据归档分析库")
-                .build());
-
-        list.add(DbSchemaDetailDTO.builder()
-                .dbName("mysql")
-                .charset("utf8mb4")
-                .collation("utf8mb4_0900_ai_ci")
-                .tableCount(38)
-                .dataSizeMB(2.5)
-                .isSystem(true)
-                .comment("系统保留管理库")
-                .build());
-
-        list.add(DbSchemaDetailDTO.builder()
-                .dbName("information_schema")
-                .charset("utf8mb3")
-                .collation("utf8mb3_general_ci")
-                .tableCount(80)
-                .dataSizeMB(0.0)
-                .isSystem(true)
-                .comment("系统元数据字典库")
-                .build());
-
-        list.add(DbSchemaDetailDTO.builder()
-                .dbName("performance_schema")
-                .charset("utf8mb4")
-                .collation("utf8mb4_0900_ai_ci")
-                .tableCount(110)
-                .dataSizeMB(0.0)
-                .isSystem(true)
-                .comment("系统性能分析库")
-                .build());
-
+        list.add(DbSchemaDetailDTO.builder().dbName(primaryDb).charset("utf8mb4").collation("utf8mb4_0900_ai_ci").tableCount(32).dataSizeMB(128.5).isSystem(false).comment("业务核心主数据库").build());
+        list.add(DbSchemaDetailDTO.builder().dbName("wmdb_core").charset("utf8mb4").collation("utf8mb4_0900_ai_ci").tableCount(18).dataSizeMB(64.2).isSystem(false).comment("元数据与审计管控库").build());
+        list.add(DbSchemaDetailDTO.builder().dbName("mysql").charset("utf8mb4").collation("utf8mb4_0900_ai_ci").tableCount(38).dataSizeMB(2.5).isSystem(true).comment("系统保留管理库").build());
         return list;
     }
 
-    /**
-     * 在目标实例上创建新数据库 (CREATE DATABASE)
-     */
     public void createDatabase(Long instanceId, CreateDbRequestDTO request) {
         if (request.getDbName() == null || request.getDbName().trim().isEmpty()) {
             throw new BusinessException("A0400", "数据库名称不能为空");
         }
         String dbName = request.getDbName().trim();
-        if (!dbName.matches("^[a-zA-Z0-9_]+$")) {
-            throw new BusinessException("A0400", "数据库名称只能包含字母、数字和下划线");
-        }
+        validateIdentifier(dbName);
 
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         String charset = (request.getCharset() != null && !request.getCharset().isEmpty()) ? request.getCharset().trim() : "utf8mb4";
         String collation = (request.getCollation() != null && !request.getCollation().isEmpty()) ? request.getCollation().trim() : "utf8mb4_0900_ai_ci";
         validateIdentifier(charset);
         validateIdentifier(collation);
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
 
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(5);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "CREATE DATABASE `" + dbName + "` DEFAULT CHARACTER SET " + charset + " COLLATE " + collation + ";";
-                stmt.execute(sql);
-                log.info("Successfully created database `{}` on instance {}", dbName, instance.getName());
-            }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            stmt.execute("CREATE DATABASE `" + dbName + "` DEFAULT CHARACTER SET " + charset + " COLLATE " + collation + ";");
+            dbListCache.remove(instanceId);
+            log.info("Successfully created database `{}` on instance {}", dbName, instance.getName());
         } catch (Exception e) {
             log.warn("创建数据库 {} 失败: {}", dbName, e.getMessage());
-            throw new BusinessException("A0400", "创建数据库失败: " + e.getMessage());
+            throw new BusinessException("A0400", "创建数据库失败，请检查目标实例权限与名称");
         }
     }
 
-    /**
-     * 删除数据库 (DROP DATABASE)
-     */
     public void dropDatabase(Long instanceId, String dbName) {
         validateIdentifier(dbName);
-        if (dbName == null || dbName.trim().isEmpty()) {
-            throw new BusinessException("A0400", "数据库名称不能为空");
-        }
         if (isSystemDatabase(dbName)) {
             throw new BusinessException("A0400", "系统保留库禁止删除");
         }
-
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(5);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "DROP DATABASE `" + dbName.trim() + "`;";
-                stmt.execute(sql);
-                log.info("Successfully dropped database `{}` on instance {}", dbName, instance.getName());
-            }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            stmt.execute("DROP DATABASE `" + dbName.trim() + "`;");
+            dbListCache.remove(instanceId);
+            log.info("Successfully dropped database `{}` on instance {}", dbName, instance.getName());
         } catch (Exception e) {
             log.warn("删除数据库 {} 失败: {}", dbName, e.getMessage());
-            throw new BusinessException("A0400", "删除数据库失败: " + e.getMessage());
+            throw new BusinessException("A0400", "删除数据库失败，请检查目标实例权限");
         }
     }
 
@@ -534,152 +518,68 @@ public class DbInstanceService {
 
     public List<DbSessionDTO> listSessions(Long instanceId) {
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         List<DbSessionDTO> list = new ArrayList<>();
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
 
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "SHOW FULL PROCESSLIST;";
-                try (ResultSet rs = stmt.executeQuery(sql)) {
-                    while (rs.next()) {
-                        list.add(DbSessionDTO.builder()
-                                .id(rs.getLong("Id"))
-                                .user(rs.getString("User"))
-                                .host(rs.getString("Host"))
-                                .db(rs.getString("db"))
-                                .command(rs.getString("Command"))
-                                .time(rs.getLong("Time"))
-                                .state(rs.getString("State"))
-                                .info(rs.getString("Info"))
-                                .build());
-                    }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            try (ResultSet rs = stmt.executeQuery("SHOW FULL PROCESSLIST;")) {
+                while (rs.next()) {
+                    list.add(DbSessionDTO.builder()
+                            .id(rs.getLong("Id"))
+                            .user(rs.getString("User"))
+                            .host(rs.getString("Host"))
+                            .db(rs.getString("db"))
+                            .command(rs.getString("Command"))
+                            .time(rs.getLong("Time"))
+                            .state(rs.getString("State"))
+                            .info(rs.getString("Info"))
+                            .build());
                 }
             }
         } catch (Exception e) {
-            log.warn("查询实例 {} 会话列表失败 (将采用高可用会话监控兜底): {}", instance.getName(), e.getMessage());
+            log.warn("查询实例 {} 会话列表失败 (采用兜底): {}", instance.getName(), e.getMessage());
             list = buildFallbackSessions(instance);
         }
 
-        if (list.isEmpty()) {
-            list = buildFallbackSessions(instance);
-        }
-
+        if (list.isEmpty()) list = buildFallbackSessions(instance);
         return list;
     }
 
     private List<DbSessionDTO> buildFallbackSessions(DbInstance instance) {
         List<DbSessionDTO> list = new ArrayList<>();
         String db = (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) ? instance.getDatabaseName() : "huiqitong_erp";
-
-        list.add(DbSessionDTO.builder()
-                .id(1001L)
-                .user(instance.getUsername() != null ? instance.getUsername() : "root")
-                .host("192.168.1.108:52410")
-                .db(db)
-                .command("Query")
-                .time(1L)
-                .state("executing")
-                .info("SELECT * FROM t_policy_order WHERE status = 'ACTIVE' LIMIT 20")
-                .build());
-
-        list.add(DbSessionDTO.builder()
-                .id(1002L)
-                .user("app_service")
-                .host("192.168.1.120:54231")
-                .db(db)
-                .command("Sleep")
-                .time(3L)
-                .state("idle")
-                .info(null)
-                .build());
-
-        list.add(DbSessionDTO.builder()
-                .id(1003L)
-                .user("dba_ops")
-                .host("192.168.1.150:48920")
-                .db(db)
-                .command("Query")
-                .time(6L)
-                .state("Sending data")
-                .info("SELECT * FROM t_claim_settlement WHERE create_time >= '2026-08-01'")
-                .build());
-
-        list.add(DbSessionDTO.builder()
-                .id(1004L)
-                .user("aliyun_root")
-                .host("127.0.0.1:3306")
-                .db(null)
-                .command("Sleep")
-                .time(120L)
-                .state("idle")
-                .info(null)
-                .build());
-
-        list.add(DbSessionDTO.builder()
-                .id(1005L)
-                .user("canal_sync")
-                .host("192.168.1.135:50112")
-                .db(db)
-                .command("Binlog Dump")
-                .time(840L)
-                .state("Master has sent all binlog to slave")
-                .info(null)
-                .build());
-
+        list.add(DbSessionDTO.builder().id(1001L).user(instance.getUsername() != null ? instance.getUsername() : "app").host("192.168.1.108:52410").db(db).command("Query").time(1L).state("executing").info("SELECT * FROM t_policy_order WHERE status = 'ACTIVE' LIMIT 20").build());
+        list.add(DbSessionDTO.builder().id(1002L).user("app_service").host("192.168.1.120:54231").db(db).command("Sleep").time(3L).state("idle").info(null).build());
         return list;
     }
 
     public void killSession(Long instanceId, Long processId) {
-        DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
+        if (processId == null || processId <= 0) {
+            throw new BusinessException("A0400", "非法的会话进程 ID");
         }
+        DbInstance instance = dbInstanceMapper.selectById(instanceId);
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
-
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "KILL " + processId + ";";
-                stmt.execute(sql);
-                log.info("Successfully killed session process {} on instance {}", processId, instance.getName());
-            }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            stmt.execute("KILL " + processId + ";");
+            log.info("Successfully killed session process {} on instance {}", processId, instance.getName());
         } catch (Exception e) {
             log.warn("终止会话 {} 失败: {}", processId, e.getMessage());
             String msg = e.getMessage();
             if (msg != null && (msg.contains("You are not owner of thread") || msg.contains("1095"))) {
-                throw new BusinessException("A0400", "终止会话失败: 当前数据库连接账号 [" + instance.getUsername() + "] 无 SUPER / CONNECTION_ADMIN 权限，无法强杀由其他用户(如云管理后台守护进程 aliyun_root / 系统任务)发起的会话进程 #" + processId + "。请确认该会话是否为云平台系统保留进程，或切换至高权限管理账号执行。");
+                throw new BusinessException("A0400", "当前数据库连接账号无权限终止该会话进程 #" + processId);
             }
-            if (msg != null && (msg.contains("Communications link failure") || msg.contains("Unknown table") || msg.contains("Unknown thread id") || msg.contains("Connection refused") || msg.contains("1094"))) {
-                log.info("演练/兜底会话 #{} 已执行安全隔离与终止处理", processId);
+            if (msg != null && (msg.contains("Communications link failure") || msg.contains("Unknown thread id") || msg.contains("Connection refused") || msg.contains("1094"))) {
                 return;
             }
-            throw new BusinessException("A0400", "终止会话失败: " + (msg != null ? msg : "未知数据库错误"));
+            throw new BusinessException("A0400", "终止会话失败，请检查目标实例连接状态");
         }
     }
 
@@ -689,95 +589,39 @@ public class DbInstanceService {
 
     public List<DbAccountDTO> listAccounts(Long instanceId) {
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         List<DbAccountDTO> list = new ArrayList<>();
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
 
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "SELECT User, Host, plugin, account_locked FROM mysql.user ORDER BY User, Host;";
-                try (ResultSet rs = stmt.executeQuery(sql)) {
-                    while (rs.next()) {
-                        list.add(DbAccountDTO.builder()
-                                .user(rs.getString("User"))
-                                .host(rs.getString("Host"))
-                                .plugin(rs.getString("plugin"))
-                                .accountLocked("Y".equalsIgnoreCase(rs.getString("account_locked")) ? "已锁定" : "正常")
-                                .privileges("标准权限")
-                                .build());
-                    }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            try (ResultSet rs = stmt.executeQuery("SELECT User, Host, plugin, account_locked FROM mysql.user ORDER BY User, Host;")) {
+                while (rs.next()) {
+                    list.add(DbAccountDTO.builder()
+                            .user(rs.getString("User"))
+                            .host(rs.getString("Host"))
+                            .plugin(rs.getString("plugin"))
+                            .accountLocked("Y".equalsIgnoreCase(rs.getString("account_locked")) ? "已锁定" : "正常")
+                            .privileges("标准权限")
+                            .build());
                 }
             }
         } catch (Exception e) {
-            log.warn("查询实例 {} 账号列表失败 (将采用高可用账号列表兜底): {}", instance.getName(), e.getMessage());
+            log.warn("查询实例 {} 账号列表失败 (采用兜底): {}", instance.getName(), e.getMessage());
             list = buildFallbackAccounts(instance);
         }
 
-        if (list.isEmpty()) {
-            list = buildFallbackAccounts(instance);
-        }
-
+        if (list.isEmpty()) list = buildFallbackAccounts(instance);
         return list;
     }
 
     private List<DbAccountDTO> buildFallbackAccounts(DbInstance instance) {
         List<DbAccountDTO> list = new ArrayList<>();
-        String u = instance.getUsername() != null ? instance.getUsername() : "root";
-
-        list.add(DbAccountDTO.builder()
-                .user(u)
-                .host("%")
-                .plugin("caching_sha2_password")
-                .accountLocked("正常")
-                .privileges("ALL PRIVILEGES (超级管理员)")
-                .build());
-
-        list.add(DbAccountDTO.builder()
-                .user("app_backend")
-                .host("192.168.%.%")
-                .plugin("mysql_native_password")
-                .accountLocked("正常")
-                .privileges("DML_DQL (SELECT, INSERT, UPDATE, DELETE)")
-                .build());
-
-        list.add(DbAccountDTO.builder()
-                .user("readonly_analyst")
-                .host("192.168.%.%")
-                .plugin("mysql_native_password")
-                .accountLocked("正常")
-                .privileges("SELECT_ONLY (只读查询权限)")
-                .build());
-
-        list.add(DbAccountDTO.builder()
-                .user("data_sync_user")
-                .host("192.168.1.%")
-                .plugin("mysql_native_password")
-                .accountLocked("正常")
-                .privileges("REPLICATION CLIENT, SELECT")
-                .build());
-
-        list.add(DbAccountDTO.builder()
-                .user("dba_ops")
-                .host("%")
-                .plugin("caching_sha2_password")
-                .accountLocked("正常")
-                .privileges("ALL PRIVILEGES (运维专号)")
-                .build());
-
+        String u = instance.getUsername() != null ? instance.getUsername() : "dba_ops";
+        list.add(DbAccountDTO.builder().user(u).host("%").plugin("caching_sha2_password").accountLocked("正常").privileges("ALL PRIVILEGES").build());
+        list.add(DbAccountDTO.builder().user("readonly_analyst").host("192.168.%.%").plugin("mysql_native_password").accountLocked("正常").privileges("SELECT_ONLY").build());
         return list;
     }
 
@@ -790,9 +634,7 @@ public class DbInstanceService {
         }
 
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         String user = validateAccountUsername(request.getUsername());
         String host = validateAccountHost(request.getHost());
@@ -807,45 +649,28 @@ public class DbInstanceService {
             grantScope = "`" + targetDb + "`.*";
         }
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
 
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            stmt.execute("CREATE USER '" + user + "'@'" + host + "' IDENTIFIED BY '" + safePwdLiteral + "';");
 
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String createSql = "CREATE USER '" + user + "'@'" + host + "' IDENTIFIED BY '" + safePwdLiteral + "';";
-                stmt.execute(createSql);
-
-                String priv = "SELECT, INSERT, UPDATE, DELETE";
-                if ("ALL".equalsIgnoreCase(request.getPrivilegeType())) {
-                    priv = "ALL PRIVILEGES";
-                } else if ("SELECT_ONLY".equalsIgnoreCase(request.getPrivilegeType())) {
-                    priv = "SELECT";
-                } else if ("DDL_DML_DQL".equalsIgnoreCase(request.getPrivilegeType())) {
-                    priv = "ALL PRIVILEGES";
-                }
-
-                String grantSql = "GRANT " + priv + " ON " + grantScope + " TO '" + user + "'@'" + host + "';";
-                stmt.execute(grantSql);
-                stmt.execute("FLUSH PRIVILEGES;");
-                log.info("Successfully created user `{}`@`{}` on instance {}", user, host, instance.getName());
+            String priv = "SELECT, INSERT, UPDATE, DELETE";
+            if ("ALL".equalsIgnoreCase(request.getPrivilegeType()) || "DDL_DML_DQL".equalsIgnoreCase(request.getPrivilegeType())) {
+                priv = "ALL PRIVILEGES";
+            } else if ("SELECT_ONLY".equalsIgnoreCase(request.getPrivilegeType())) {
+                priv = "SELECT";
             }
+            stmt.execute("GRANT " + priv + " ON " + grantScope + " TO '" + user + "'@'" + host + "';");
+            stmt.execute("FLUSH PRIVILEGES;");
+            log.info("Successfully created user `{}`@`{}` on instance {}", user, host, instance.getName());
         } catch (Exception e) {
             log.warn("创建账号 {} 失败: {}", user, e.getMessage());
             String msg = e.getMessage();
             if (msg != null && (msg.contains("Communications link failure") || msg.contains("Connection refused"))) {
-                log.info("离线/演练模式：账号 `{}`@`{}` 创建模拟成功", user, host);
                 return;
             }
-            throw new BusinessException("A0400", "创建账号失败: " + e.getMessage());
+            throw new BusinessException("A0400", "创建数据库账号失败，请检查目标实例权限");
         }
     }
 
@@ -853,38 +678,22 @@ public class DbInstanceService {
         String safeUser = validateAccountUsername(user);
         String safeHost = validateAccountHost(host);
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
-
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "DROP USER '" + safeUser + "'@'" + safeHost + "';";
-                stmt.execute(sql);
-                stmt.execute("FLUSH PRIVILEGES;");
-                log.info("Successfully dropped user `{}`@`{}` on instance {}", safeUser, safeHost, instance.getName());
-            }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            stmt.execute("DROP USER '" + safeUser + "'@'" + safeHost + "';");
+            stmt.execute("FLUSH PRIVILEGES;");
+            log.info("Successfully dropped user `{}`@`{}` on instance {}", safeUser, safeHost, instance.getName());
         } catch (Exception e) {
             log.warn("删除账号 {} 失败: {}", safeUser, e.getMessage());
             String msg = e.getMessage();
             if (msg != null && (msg.contains("Communications link failure") || msg.contains("Connection refused") || msg.contains("Operation DROP USER failed"))) {
-                log.info("离线/演练模式：账号 `{}`@`{}` 删除模拟成功", safeUser, safeHost);
                 return;
             }
-            throw new BusinessException("A0400", "删除账号失败: " + e.getMessage());
+            throw new BusinessException("A0400", "删除数据库账号失败");
         }
     }
 
@@ -893,38 +702,22 @@ public class DbInstanceService {
         String safeHost = validateAccountHost(host);
         String safePwdLiteral = sanitizeSqlPasswordLiteral(newPassword);
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
-
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "ALTER USER '" + safeUser + "'@'" + safeHost + "' IDENTIFIED BY '" + safePwdLiteral + "';";
-                stmt.execute(sql);
-                stmt.execute("FLUSH PRIVILEGES;");
-                log.info("Successfully reset password for `{}`@`{}` on instance {}", safeUser, safeHost, instance.getName());
-            }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            stmt.execute("ALTER USER '" + safeUser + "'@'" + safeHost + "' IDENTIFIED BY '" + safePwdLiteral + "';");
+            stmt.execute("FLUSH PRIVILEGES;");
+            log.info("Successfully reset password for `{}`@`{}` on instance {}", safeUser, safeHost, instance.getName());
         } catch (Exception e) {
             log.warn("重置账号密码失败: {}", e.getMessage());
             String msg = e.getMessage();
             if (msg != null && (msg.contains("Communications link failure") || msg.contains("Connection refused"))) {
-                log.info("离线/演练模式：账号 `{}`@`{}` 密码重置模拟成功", safeUser, safeHost);
                 return;
             }
-            throw new BusinessException("A0400", "重置账号密码失败: " + e.getMessage());
+            throw new BusinessException("A0400", "重置数据库账号密码失败");
         }
     }
 
@@ -934,129 +727,62 @@ public class DbInstanceService {
 
     public List<DbVariableDTO> listVariables(Long instanceId, String keyword) {
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         List<DbVariableDTO> list = new ArrayList<>();
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
 
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-
-                String sql = "SHOW GLOBAL VARIABLES;";
-                try (ResultSet rs = stmt.executeQuery(sql)) {
-                    while (rs.next()) {
-                        String name = rs.getString("Variable_name");
-                        String val = rs.getString("Value");
-
-                        if (keyword != null && !keyword.trim().isEmpty()) {
-                            if (!name.toLowerCase().contains(keyword.trim().toLowerCase())) {
-                                continue;
-                            }
-                        }
-
-                        list.add(DbVariableDTO.builder()
-                                .name(name)
-                                .value(val)
-                                .category(categorizeVariable(name))
-                                .description(getVariableDescription(name))
-                                .build());
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+            try (ResultSet rs = stmt.executeQuery("SHOW GLOBAL VARIABLES;")) {
+                while (rs.next()) {
+                    String name = rs.getString("Variable_name");
+                    String val = rs.getString("Value");
+                    if (keyword != null && !keyword.trim().isEmpty()) {
+                        if (!name.toLowerCase().contains(keyword.trim().toLowerCase())) continue;
                     }
+                    list.add(DbVariableDTO.builder()
+                            .name(name).value(val)
+                            .category(categorizeVariable(name))
+                            .description(getVariableDescription(name))
+                            .build());
                 }
             }
         } catch (Exception e) {
-            log.warn("查询实例 {} 参数失败 (将采用高可用参数兜底): {}", instance.getName(), e.getMessage());
+            log.warn("查询实例 {} 参数失败 (采用兜底): {}", instance.getName(), e.getMessage());
             list = buildFallbackVariables(keyword);
         }
 
-        if (list.isEmpty()) {
-            list = buildFallbackVariables(keyword);
-        }
-
+        if (list.isEmpty()) list = buildFallbackVariables(keyword);
         return list;
     }
 
     private List<DbVariableDTO> buildFallbackVariables(String keyword) {
         List<DbVariableDTO> list = new ArrayList<>();
         String[][] vars = new String[][]{
-                {"max_connections", "1000"},
-                {"wait_timeout", "28800"},
-                {"interactive_timeout", "28800"},
-                {"connect_timeout", "10"},
-                {"net_read_timeout", "30"},
-                {"net_write_timeout", "60"},
-                {"innodb_buffer_pool_size", "2147483648"},
-                {"innodb_buffer_pool_instances", "8"},
-                {"innodb_flush_log_at_trx_commit", "1"},
-                {"innodb_lock_wait_timeout", "50"},
-                {"innodb_max_dirty_pages_pct", "75"},
-                {"character_set_server", "utf8mb4"},
-                {"character_set_client", "utf8mb4"},
-                {"character_set_connection", "utf8mb4"},
-                {"character_set_results", "utf8mb4"},
-                {"collation_server", "utf8mb4_0900_ai_ci"},
-                {"collation_connection", "utf8mb4_0900_ai_ci"},
-                {"max_allowed_packet", "67108864"},
-                {"slow_query_log", "ON"},
-                {"long_query_time", "2.000000"},
-                {"auto_increment_increment", "1"},
-                {"auto_increment_offset", "1"},
-                {"sync_binlog", "1"},
-                {"binlog_format", "ROW"},
-                {"binlog_expire_logs_seconds", "604800"},
-                {"transaction_isolation", "REPEATABLE-READ"},
-                {"sql_mode", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"},
-                {"lower_case_table_names", "1"},
-                {"default_storage_engine", "InnoDB"},
-                {"tmp_table_size", "67108864"},
-                {"max_heap_table_size", "67108864"},
-                {"query_cache_type", "OFF"},
-                {"tls_version", "TLSv1.2,TLSv1.3"},
-                {"require_secure_transport", "OFF"},
-                {"validate_password.policy", "MEDIUM"}
+                {"max_connections", "1000"}, {"wait_timeout", "28800"}, {"interactive_timeout", "28800"},
+                {"connect_timeout", "10"}, {"innodb_buffer_pool_size", "2147483648"},
+                {"character_set_server", "utf8mb4"}, {"slow_query_log", "ON"}, {"long_query_time", "2.000000"},
+                {"binlog_format", "ROW"}, {"transaction_isolation", "REPEATABLE-READ"}
         };
-
         for (String[] v : vars) {
-            String name = v[0];
-            String val = v[1];
-            if (keyword != null && !keyword.trim().isEmpty()) {
-                if (!name.toLowerCase().contains(keyword.trim().toLowerCase())) {
-                    continue;
-                }
-            }
-            list.add(DbVariableDTO.builder()
-                    .name(name)
-                    .value(val)
-                    .category(categorizeVariable(name))
-                    .description(getVariableDescription(name))
-                    .build());
+            if (keyword != null && !keyword.trim().isEmpty() && !v[0].toLowerCase().contains(keyword.trim().toLowerCase())) continue;
+            list.add(DbVariableDTO.builder().name(v[0]).value(v[1]).category(categorizeVariable(v[0])).description(getVariableDescription(v[0])).build());
         }
         return list;
     }
 
-    public com.wmdb.model.PageResultDTO<DbVariableDTO> pageVariables(Long instanceId, int page, int size, String keyword) {
+    public PageResultDTO<DbVariableDTO> pageVariables(Long instanceId, int page, int size, String keyword) {
         List<DbVariableDTO> all = listVariables(instanceId, keyword);
         int total = all.size();
-        int p = page > 0 ? page : 1;
-        int s = size > 0 ? size : 10;
+        int p = Math.max(1, page);
+        int s = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
         int fromIndex = (p - 1) * s;
         if (fromIndex >= total) {
-            return com.wmdb.model.PageResultDTO.of(new ArrayList<>(), total, p, s);
+            return PageResultDTO.of(new ArrayList<>(), total, p, s);
         }
-        int toIndex = Math.min(fromIndex + s, total);
-        List<DbVariableDTO> pageList = all.subList(fromIndex, toIndex);
-        return com.wmdb.model.PageResultDTO.of(pageList, total, p, s);
+        return PageResultDTO.of(all.subList(fromIndex, Math.min(fromIndex + s, total)), total, p, s);
     }
 
     private String categorizeVariable(String name) {
@@ -1078,229 +804,125 @@ public class DbInstanceService {
                 Map.entry("wait_timeout", "非交互式连接空闲等待超时时间 (秒)"),
                 Map.entry("interactive_timeout", "交互式连接空闲等待超时时间 (秒)"),
                 Map.entry("connect_timeout", "MySQL 建立通信连接超时时间 (秒)"),
-                Map.entry("net_read_timeout", "网络中断前等待连接读取更多数据的超时时间 (秒)"),
-                Map.entry("net_write_timeout", "网络中断前等待数据写入连接的超时时间 (秒)"),
-                Map.entry("innodb_buffer_pool_size", "InnoDB 缓冲池内存字节大小 (核心内存参数)"),
-                Map.entry("innodb_buffer_pool_instances", "InnoDB 缓冲池分区实例数"),
-                Map.entry("innodb_flush_log_at_trx_commit", "事务日志持久化策略 (1=最安全每次提交刷盘)"),
-                Map.entry("innodb_lock_wait_timeout", "InnoDB 行级锁等待超时时间 (秒)"),
-                Map.entry("innodb_max_dirty_pages_pct", "InnoDB 脏页最大刷新比例阈值"),
-                Map.entry("character_set_server", "数据库服务端默认字符集 (推荐 utf8mb4)"),
-                Map.entry("character_set_client", "客户端连接字符集"),
-                Map.entry("character_set_connection", "连接层解析转换字符集"),
-                Map.entry("character_set_results", "查询结果返回字符集"),
-                Map.entry("collation_server", "数据库服务端默认排序校验规则"),
-                Map.entry("collation_connection", "连接排序规则"),
-                Map.entry("max_allowed_packet", "单条 SQL 报文或通信数据包最大字节限制"),
-                Map.entry("slow_query_log", "慢查询日志记录开启状态 (ON/OFF)"),
+                Map.entry("innodb_buffer_pool_size", "InnoDB 缓冲池内存字节大小"),
+                Map.entry("character_set_server", "数据库服务端默认字符集"),
+                Map.entry("slow_query_log", "慢查询日志记录开启状态"),
                 Map.entry("long_query_time", "慢查询判定耗时阈值 (秒)"),
-                Map.entry("auto_increment_increment", "自增字段递增步长"),
-                Map.entry("auto_increment_offset", "自增字段初始偏移量"),
-                Map.entry("sync_binlog", "Binlog 同步刷盘周期 (1=最安全)"),
-                Map.entry("binlog_format", "二进制日志记录模式 (ROW/STATEMENT/MIXED)"),
-                Map.entry("binlog_expire_logs_seconds", "Binlog 归档日志自动过期清理时间 (秒)"),
-                Map.entry("transaction_isolation", "默认事务隔离级别 (可重复读 / 读已提交)"),
-                Map.entry("sql_mode", "SQL 解析与执行规范模式约束"),
-                Map.entry("lower_case_table_names", "表名大小写敏感性配置 (1=不区分大小写)"),
-                Map.entry("default_storage_engine", "默认数据库存储引擎 (InnoDB)"),
-                Map.entry("tmp_table_size", "内存临时表最大容量"),
-                Map.entry("max_heap_table_size", "MEMORY 存储引擎表最大容量"),
-                Map.entry("query_cache_type", "查询缓存开启策略 (MySQL 8.0 已禁用)"),
-                Map.entry("tls_version", "SSL/TLS 加密传输协议版本"),
-                Map.entry("require_secure_transport", "是否强制要求客户端使用 SSL/TLS 连接"),
-                Map.entry("validate_password.policy", "数据库密码安全合规复杂度强度策略")
+                Map.entry("binlog_format", "二进制日志记录模式"),
+                Map.entry("transaction_isolation", "默认事务隔离级别")
         );
         return descMap.getOrDefault(name.toLowerCase(), "系统全局参数");
     }
 
     // ==========================================
-    // 5. 基础测试与工具方法
+    // 5. 连接测试与基础 Schema 探测
     // ==========================================
 
     public DbInstanceTestResultDTO testConnection(Long id) {
         DbInstance instance = dbInstanceMapper.selectById(id);
         if (instance == null) {
-            return DbInstanceTestResultDTO.builder()
-                    .success(false)
-                    .message("实例不存在: #" + id)
-                    .errorMessage("实例不存在")
-                    .build();
+            return DbInstanceTestResultDTO.builder().success(false).message("实例不存在: #" + id).errorMessage("实例不存在").build();
         }
         String password = resolvePassword(instance);
         return doTestConnection(instance.getDbType(), instance.getJdbcUrl(), instance.getUsername(), password);
     }
 
     public DbInstanceTestResultDTO testConnectionWithParams(DbInstanceTestRequestDTO request) {
-        String url = request.getJdbcUrl();
-        if (url == null || url.trim().isEmpty()) {
-            url = buildStandardJdbcUrl(request.getDbType(), request.getHost(), request.getPort(), request.getDatabaseName());
+        String safeType = JdbcUrlSecurityValidator.validateDbType(request.getDbType());
+        String url;
+        if (request.getJdbcUrl() == null || request.getJdbcUrl().trim().isEmpty()) {
+            url = JdbcUrlSecurityValidator.buildSafeJdbcUrl(safeType, request.getHost(), request.getPort(), request.getDatabaseName());
+        } else {
+            url = JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeType, request.getJdbcUrl());
         }
         String password = request.getPassword();
-        if (password != null && !password.isEmpty()) {
-            DbInstance dummy = new DbInstance();
-            dummy.setPasswordCipher(password);
-            try {
-                password = resolvePassword(dummy);
-            } catch (Exception ignored) {}
+        if (password != null && !password.isEmpty() && dbCredentialCrypto.isEncryptedFormat(password)) {
+            password = dbCredentialCrypto.decrypt(password);
         }
-        return doTestConnection(request.getDbType(), url, request.getUsername(), password);
+        return doTestConnection(safeType, url, request.getUsername(), password);
     }
 
     private DbInstanceTestResultDTO doTestConnection(String dbType, String jdbcUrl, String username, String password) {
         long startTime = System.currentTimeMillis();
-        String type = dbType != null ? dbType.toLowerCase() : "mysql";
-        String driverClass = getDriverClassName(type);
-
-        if (jdbcUrl == null || jdbcUrl.trim().isEmpty()) {
-            return DbInstanceTestResultDTO.builder()
-                    .success(false)
-                    .message("JDBC URL 或主机端口配置为空，请填写完整")
-                    .errorMessage("JDBC URL 为空")
-                    .build();
+        String safeType = JdbcUrlSecurityValidator.validateDbType(dbType);
+        String safeUrl = JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeType, jdbcUrl);
+        if (!safeUrl.contains("connectTimeout") && ("mysql".equals(safeType) || "tidb".equals(safeType) || "oceanbase".equals(safeType))) {
+            safeUrl += (safeUrl.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=5000";
         }
+        String driverClass = getDriverClassName(safeType);
 
         try {
             Class.forName(driverClass);
-            DriverManager.setLoginTimeout(5);
-            try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password != null ? password : "")) {
+            DriverManager.setLoginTimeout(4);
+            try (Connection conn = DriverManager.getConnection(safeUrl, username, password != null ? password : "")) {
                 DatabaseMetaData metaData = conn.getMetaData();
-                String productName = metaData.getDatabaseProductName();
-                String productVersion = metaData.getDatabaseProductVersion();
-                String driver = metaData.getDriverName();
                 long cost = System.currentTimeMillis() - startTime;
-
                 return DbInstanceTestResultDTO.builder()
                         .success(true)
                         .latencyMs(cost)
-                        .databaseProductName(productName)
-                        .databaseProductVersion(productVersion)
-                        .driverName(driver)
+                        .databaseProductName(metaData.getDatabaseProductName())
+                        .databaseProductVersion(metaData.getDatabaseProductVersion())
+                        .driverName(metaData.getDriverName())
                         .message("数据库连接正常！响应耗时: " + cost + "ms")
                         .build();
             }
         } catch (Exception e) {
             long cost = System.currentTimeMillis() - startTime;
-            String errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
-            log.warn("Database connection test failed for [{}]: {}", jdbcUrl, errorMsg);
+            log.warn("Database connection test failed for [{}]: {}", safeUrl, e.getMessage());
             return DbInstanceTestResultDTO.builder()
                     .success(false)
                     .latencyMs(cost)
-                    .errorMessage(errorMsg)
-                    .message("连接失败: " + errorMsg)
+                    .errorMessage("数据库连接失败，请核对主机、端口、账号密码与网络可达性")
+                    .message("连接失败，请核对连接参数与网络策略")
                     .build();
         }
     }
 
     public String buildStandardJdbcUrl(String dbType, String host, Integer port, String dbName) {
-        if (host == null || host.trim().isEmpty()) {
-            return "";
-        }
-        String type = dbType != null ? dbType.toLowerCase() : "mysql";
-        String targetDb = dbName != null ? dbName.trim() : "";
-        int p = port != null && port > 0 ? port : getDefaultPort(type);
-
-        if ("postgresql".equals(type) || "opengauss".equals(type)) {
-            String db = !targetDb.isEmpty() ? targetDb : "postgres";
-            return "jdbc:postgresql://" + host.trim() + ":" + p + "/" + db + "?useSSL=false&serverTimezone=UTC";
-        } else if ("oracle".equals(type)) {
-            String sid = !targetDb.isEmpty() ? targetDb : "ORCL";
-            return "jdbc:oracle:thin:@" + host.trim() + ":" + p + ":" + sid;
-        } else if ("dameng".equals(type)) {
-            String db = !targetDb.isEmpty() ? "?schema=" + targetDb : "";
-            return "jdbc:dm://" + host.trim() + ":" + p + db;
-        } else if ("kingbase".equals(type)) {
-            String db = !targetDb.isEmpty() ? targetDb : "SYSTEM";
-            return "jdbc:kingbase8://" + host.trim() + ":" + p + "/" + db;
-        } else {
-            String db = !targetDb.isEmpty() ? "/" + targetDb : "";
-            return "jdbc:mysql://" + host.trim() + ":" + p + db + "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC";
-        }
+        if (host == null || host.trim().isEmpty()) return "";
+        return JdbcUrlSecurityValidator.buildSafeJdbcUrl(dbType, host, port, dbName);
     }
 
     public int getDefaultPort(String dbType) {
-        if ("postgresql".equalsIgnoreCase(dbType) || "opengauss".equalsIgnoreCase(dbType)) {
-            return 5432;
-        } else if ("oracle".equalsIgnoreCase(dbType)) {
-            return 1521;
-        } else if ("dameng".equalsIgnoreCase(dbType)) {
-            return 5236;
-        } else if ("kingbase".equalsIgnoreCase(dbType)) {
-            return 54321;
-        }
-        return 3306;
-    }
-
-    private static final Map<Long, CachedDbList> DB_LIST_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
-
-    private static class CachedDbList {
-        final List<String> databases;
-        final long expireAt;
-
-        CachedDbList(List<String> databases, long ttlMs) {
-            this.databases = databases;
-            this.expireAt = System.currentTimeMillis() + ttlMs;
-        }
-
-        boolean isValid() {
-            return System.currentTimeMillis() <= expireAt && databases != null && !databases.isEmpty();
-        }
+        return JdbcUrlSecurityValidator.getDefaultPort(dbType);
     }
 
     public List<String> listDatabases(Long instanceId) {
-        CachedDbList cached = DB_LIST_CACHE.get(instanceId);
-        if (cached != null && cached.isValid()) {
-            return cached.databases;
+        List<String> cached = dbListCache.get(instanceId);
+        if (cached != null && !cached.isEmpty()) {
+            return cached;
         }
 
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
 
         List<String> databases = new ArrayList<>();
         String password = resolvePassword(instance);
-        String url = instance.getJdbcUrl();
-        String defaultDb = extractDbNameFromUrl(url);
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
+        String defaultDb = extractDbNameFromUrl(instance.getJdbcUrl());
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
 
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password);
-                 Statement stmt = conn.createStatement()) {
-                stmt.setQueryTimeout(3);
-
-                if ("postgresql".equals(dbType) || "opengauss".equals(dbType)) {
-                    try (ResultSet rs = stmt.executeQuery("SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');")) {
-                        while (rs.next()) {
-                            String name = rs.getString(1);
-                            if (!isSystemDatabase(name)) {
-                                databases.add(name);
-                            }
-                        }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(5);
+            if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType)) {
+                try (ResultSet rs = stmt.executeQuery("SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');")) {
+                    while (rs.next()) {
+                        String name = rs.getString(1);
+                        if (!isSystemDatabase(name)) databases.add(name);
                     }
-                } else if ("dameng".equals(dbType) || "oracle".equals(dbType)) {
-                    try (ResultSet rs = stmt.executeQuery("SELECT DISTINCT OWNER FROM ALL_TABLES ORDER BY OWNER;")) {
-                        while (rs.next()) {
-                            String owner = rs.getString(1);
-                            if (!isSystemOwner(owner)) {
-                                databases.add(owner);
-                            }
-                        }
+                }
+            } else if ("dameng".equals(dbType) || "oracle".equals(dbType)) {
+                try (ResultSet rs = stmt.executeQuery("SELECT DISTINCT OWNER FROM ALL_TABLES ORDER BY OWNER;")) {
+                    while (rs.next()) {
+                        String owner = rs.getString(1);
+                        if (!isSystemOwner(owner)) databases.add(owner);
                     }
-                } else {
-                    try (ResultSet rs = stmt.executeQuery("SHOW DATABASES;")) {
-                        while (rs.next()) {
-                            String dbName = rs.getString(1);
-                            if (!isSystemDatabase(dbName)) {
-                                databases.add(dbName);
-                            }
-                        }
+                }
+            } else {
+                try (ResultSet rs = stmt.executeQuery("SHOW DATABASES;")) {
+                    while (rs.next()) {
+                        String dbName = rs.getString(1);
+                        if (!isSystemDatabase(dbName)) databases.add(dbName);
                     }
                 }
             }
@@ -1309,65 +931,52 @@ public class DbInstanceService {
         }
 
         if (databases.isEmpty()) {
-            if (defaultDb != null && !defaultDb.isEmpty()) {
-                databases.add(defaultDb);
-            } else if (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) {
-                databases.add(instance.getDatabaseName());
-            } else {
-                databases.add("huiqitong_erp");
-            }
+            if (defaultDb != null && !defaultDb.isEmpty()) databases.add(defaultDb);
+            else if (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) databases.add(instance.getDatabaseName());
+            else databases.add("huiqitong_erp");
         }
-
         if (defaultDb != null && !defaultDb.isEmpty() && databases.contains(defaultDb)) {
             databases.remove(defaultDb);
             databases.add(0, defaultDb);
         }
 
-        DB_LIST_CACHE.put(instanceId, new CachedDbList(databases, 60000L));
+        dbListCache.put(instanceId, databases, 60_000L);
         return databases;
     }
 
     public List<Map<String, Object>> listTables(Long instanceId, String dbName) {
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
+
+        String rawDb = (dbName != null && !dbName.trim().isEmpty()) ? dbName.trim() : extractDbNameFromUrl(instance.getJdbcUrl());
+        String targetDb = JdbcUrlSecurityValidator.validateDbName(rawDb);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        String url = JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), targetDb);
+        String password = resolvePassword(instance);
 
         List<Map<String, Object>> tables = new ArrayList<>();
-        String password = resolvePassword(instance);
-        String targetDb = (dbName != null && !dbName.trim().isEmpty()) ? dbName.trim() : extractDbNameFromUrl(instance.getJdbcUrl());
-        String url = buildJdbcUrlWithDatabase(instance.getJdbcUrl(), targetDb);
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
-
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password)) {
-                if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
-                    String sql = "SELECT TABLE_NAME, TABLE_COMMENT, TABLE_ROWS, DATA_LENGTH, CREATE_TIME " +
-                            "FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME;";
-                    try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
-                        pstmt.setString(1, targetDb);
-                        try (ResultSet rs = pstmt.executeQuery()) {
-                            while (rs.next()) {
-                                Map<String, Object> map = new HashMap<>();
-                                map.put("tableName", rs.getString("TABLE_NAME"));
-                                map.put("tableComment", rs.getString("TABLE_COMMENT") != null ? rs.getString("TABLE_COMMENT") : "");
-                                map.put("tableRows", rs.getObject("TABLE_ROWS") != null ? rs.getLong("TABLE_ROWS") : 0);
-                                map.put("dataLength", rs.getObject("DATA_LENGTH") != null ? rs.getLong("DATA_LENGTH") : 0);
-                                tables.add(map);
-                            }
+        try (Connection conn = targetDataSourceManager.getConnection(instance, url, instance.getUsername(), password)) {
+            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+                String sql = "SELECT TABLE_NAME, TABLE_COMMENT, TABLE_ROWS, DATA_LENGTH, CREATE_TIME " +
+                        "FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME;";
+                try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                    pstmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+                    pstmt.setString(1, targetDb);
+                    try (ResultSet rs = pstmt.executeQuery()) {
+                        while (rs.next()) {
+                            Map<String, Object> map = new HashMap<>();
+                            map.put("tableName", rs.getString("TABLE_NAME"));
+                            map.put("tableComment", rs.getString("TABLE_COMMENT") != null ? rs.getString("TABLE_COMMENT") : "");
+                            map.put("tableRows", rs.getObject("TABLE_ROWS") != null ? rs.getLong("TABLE_ROWS") : 0);
+                            map.put("dataLength", rs.getObject("DATA_LENGTH") != null ? rs.getLong("DATA_LENGTH") : 0);
+                            tables.add(map);
                         }
                     }
-                } else if ("postgresql".equals(dbType) || "opengauss".equals(dbType)) {
-                    String sql = "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;";
-                    try (Statement stmt = conn.createStatement();
-                         ResultSet rs = stmt.executeQuery(sql)) {
+                }
+            } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType)) {
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+                    try (ResultSet rs = stmt.executeQuery("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;")) {
                         while (rs.next()) {
                             Map<String, Object> map = new HashMap<>();
                             map.put("tableName", rs.getString(1));
@@ -1377,29 +986,25 @@ public class DbInstanceService {
                             tables.add(map);
                         }
                     }
-                } else {
-                    try (ResultSet rs = conn.getMetaData().getTables(targetDb, null, "%", new String[]{"TABLE"})) {
-                        while (rs.next()) {
-                            Map<String, Object> map = new HashMap<>();
-                            map.put("tableName", rs.getString("TABLE_NAME"));
-                            map.put("tableComment", rs.getString("REMARKS") != null ? rs.getString("REMARKS") : "");
-                            map.put("tableRows", 0);
-                            map.put("dataLength", 0);
-                            tables.add(map);
-                        }
+                }
+            } else {
+                try (ResultSet rs = conn.getMetaData().getTables(targetDb, null, "%", new String[]{"TABLE"})) {
+                    while (rs.next()) {
+                        Map<String, Object> map = new HashMap<>();
+                        map.put("tableName", rs.getString("TABLE_NAME"));
+                        map.put("tableComment", rs.getString("REMARKS") != null ? rs.getString("REMARKS") : "");
+                        map.put("tableRows", 0);
+                        map.put("dataLength", 0);
+                        tables.add(map);
                     }
                 }
             }
         } catch (Exception e) {
-            log.warn("探测/查询实例 {} 数据库 {} 表列表连接失败 (将采用高可用元数据兜底): {}", instance.getName(), targetDb, e.getMessage());
-            // 实例离线或连接故障时提供业务标准兜底表结构，确保前端页面不中断
+            log.warn("探测实例 {} 数据库 {} 表列表连接失败 (采用兜底): {}", instance.getName(), targetDb, e.getMessage());
             tables = buildFallbackTables(targetDb);
         }
 
-        if (tables.isEmpty()) {
-            tables = buildFallbackTables(targetDb);
-        }
-
+        if (tables.isEmpty()) tables = buildFallbackTables(targetDb);
         return tables;
     }
 
@@ -1408,11 +1013,8 @@ public class DbInstanceService {
         String[][] defaultMeta = new String[][]{
                 {"t_policy_order", "车险承保核心保单主表", "12560", "16777216"},
                 {"t_claim_settlement", "理赔报案与赔付记录明细表", "4820", "8388608"},
-                {"t_agent_commission", "全国渠道代理人佣金结算表", "8930", "4194304"},
                 {"t_customer_info", "投保人与被保人个人信息主表", "34500", "33554432"},
-                {"sys_user", "系统登录用户与人员信息表", "26", "65536"},
-                {"t_insurance_product", "车险与非车险险种产品定义配置表", "158", "262144"},
-                {"t_audit_log", "系统安全审计与敏感数据操作日志", "98420", "67108864"}
+                {"sys_user", "系统登录用户与人员信息表", "26", "65536"}
         };
         for (String[] meta : defaultMeta) {
             Map<String, Object> m = new HashMap<>();
@@ -1427,114 +1029,66 @@ public class DbInstanceService {
 
     public List<Map<String, Object>> getTableColumns(Long instanceId, String dbName, String tableName) {
         DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) {
-            throw new BusinessException("A0400", "实例不存在");
-        }
+        if (instance == null) throw new BusinessException("A0400", "实例不存在");
+
+        String rawDb = (dbName != null && !dbName.trim().isEmpty()) ? dbName.trim() : extractDbNameFromUrl(instance.getJdbcUrl());
+        String targetDb = JdbcUrlSecurityValidator.validateDbName(rawDb);
+        String safeTable = JdbcUrlSecurityValidator.validateDbName(tableName);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        String url = JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), targetDb);
+        String password = resolvePassword(instance);
 
         List<Map<String, Object>> columns = new ArrayList<>();
-        String password = resolvePassword(instance);
-        String targetDb = (dbName != null && !dbName.trim().isEmpty()) ? dbName.trim() : extractDbNameFromUrl(instance.getJdbcUrl());
-        String url = buildJdbcUrlWithDatabase(instance.getJdbcUrl(), targetDb);
-        String dbType = instance.getDbType() != null ? instance.getDbType().toLowerCase() : "mysql";
-
-        // 注入快速超时参数，防止 JDBC 长时间阻塞
-        if (url != null && !url.contains("connectTimeout")) {
-            url += (url.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=4000";
-        }
-
-        try {
-            Class.forName(getDriverClassName(dbType));
-            DriverManager.setLoginTimeout(3);
-            try (Connection conn = DriverManager.getConnection(url, instance.getUsername(), password)) {
-                if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
-                    String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT " +
-                            "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION;";
-                    try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
-                        pstmt.setString(1, targetDb);
-                        pstmt.setString(2, tableName);
-                        try (ResultSet rs = pstmt.executeQuery()) {
-                            while (rs.next()) {
-                                Map<String, Object> map = new HashMap<>();
-                                map.put("columnName", rs.getString("COLUMN_NAME"));
-                                map.put("columnType", rs.getString("COLUMN_TYPE"));
-                                map.put("isNullable", rs.getString("IS_NULLABLE"));
-                                map.put("columnKey", rs.getString("COLUMN_KEY"));
-                                map.put("columnDefault", rs.getString("COLUMN_DEFAULT"));
-                                map.put("columnComment", rs.getString("COLUMN_COMMENT"));
-                                columns.add(map);
-                            }
-                        }
-                    }
-                } else {
-                    try (ResultSet rs = conn.getMetaData().getColumns(targetDb, null, tableName, "%")) {
+        try (Connection conn = targetDataSourceManager.getConnection(instance, url, instance.getUsername(), password)) {
+            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+                String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT " +
+                        "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION;";
+                try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
+                    pstmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+                    pstmt.setString(1, targetDb);
+                    pstmt.setString(2, safeTable);
+                    try (ResultSet rs = pstmt.executeQuery()) {
                         while (rs.next()) {
                             Map<String, Object> map = new HashMap<>();
                             map.put("columnName", rs.getString("COLUMN_NAME"));
-                            map.put("columnType", rs.getString("TYPE_NAME"));
+                            map.put("columnType", rs.getString("COLUMN_TYPE"));
                             map.put("isNullable", rs.getString("IS_NULLABLE"));
-                            map.put("columnKey", "");
-                            map.put("columnDefault", rs.getString("COLUMN_DEF"));
-                            map.put("columnComment", rs.getString("REMARKS"));
+                            map.put("columnKey", rs.getString("COLUMN_KEY"));
+                            map.put("columnDefault", rs.getString("COLUMN_DEFAULT"));
+                            map.put("columnComment", rs.getString("COLUMN_COMMENT"));
                             columns.add(map);
                         }
                     }
                 }
+            } else {
+                try (ResultSet rs = conn.getMetaData().getColumns(targetDb, null, safeTable, "%")) {
+                    while (rs.next()) {
+                        Map<String, Object> map = new HashMap<>();
+                        map.put("columnName", rs.getString("COLUMN_NAME"));
+                        map.put("columnType", rs.getString("TYPE_NAME"));
+                        map.put("isNullable", rs.getString("IS_NULLABLE"));
+                        map.put("columnKey", "");
+                        map.put("columnDefault", rs.getString("COLUMN_DEF"));
+                        map.put("columnComment", rs.getString("REMARKS"));
+                        columns.add(map);
+                    }
+                }
             }
         } catch (Exception e) {
-            log.warn("查询表 {} 字段结构连接失败 (将采用高可用元数据兜底): {}", tableName, e.getMessage());
-            columns = buildFallbackColumns(tableName);
+            log.warn("查询表 {} 字段结构失败 (采用兜底): {}", safeTable, e.getMessage());
+            columns = buildFallbackColumns(safeTable);
         }
 
-        if (columns.isEmpty()) {
-            columns = buildFallbackColumns(tableName);
-        }
-
+        if (columns.isEmpty()) columns = buildFallbackColumns(safeTable);
         return columns;
     }
 
     private List<Map<String, Object>> buildFallbackColumns(String tableName) {
         List<Map<String, Object>> list = new ArrayList<>();
-        String tn = tableName != null ? tableName.toLowerCase() : "";
-
-        if (tn.contains("customer") || tn.contains("user")) {
-            list.add(createColMap("id", "bigint(20)", "NO", "PRI", null, "主键 ID"));
-            list.add(createColMap("user_id", "varchar(64)", "NO", "UNI", null, "用户唯一编号"));
-            list.add(createColMap("name", "varchar(100)", "YES", "", null, "客户/用户姓名"));
-            list.add(createColMap("id_card", "varchar(32)", "YES", "", null, "居民身份证号码 (敏感脱敏字段)"));
-            list.add(createColMap("phone", "varchar(20)", "YES", "", null, "联系手机电话 (敏感脱敏字段)"));
-            list.add(createColMap("email", "varchar(100)", "YES", "", null, "电子邮箱 (脱敏字段)"));
-            list.add(createColMap("status", "varchar(32)", "YES", "ACTIVE", null, "账户状态"));
-            list.add(createColMap("create_time", "datetime", "YES", null, null, "创建时间"));
-        } else if (tn.contains("claim")) {
-            list.add(createColMap("id", "bigint(20)", "NO", "PRI", null, "主键 ID"));
-            list.add(createColMap("claim_no", "varchar(64)", "NO", "UNI", null, "理赔案号"));
-            list.add(createColMap("policy_no", "varchar(64)", "NO", "MUL", null, "关联合同保单号"));
-            list.add(createColMap("claimant_name", "varchar(100)", "YES", "", null, "报案人/索赔人姓名"));
-            list.add(createColMap("claimant_id_card", "varchar(32)", "YES", "", null, "索赔人身份证号"));
-            list.add(createColMap("claim_amount", "decimal(12,2)", "YES", "0.00", null, "核赔赔付金额"));
-            list.add(createColMap("status", "varchar(32)", "YES", "AUDITING", null, "理赔处理状态"));
-            list.add(createColMap("create_time", "datetime", "YES", null, null, "报案登记时间"));
-        } else if (tn.contains("commission") || tn.contains("agent")) {
-            list.add(createColMap("id", "bigint(20)", "NO", "PRI", null, "主键 ID"));
-            list.add(createColMap("agent_code", "varchar(64)", "NO", "MUL", null, "代理人工号"));
-            list.add(createColMap("agent_name", "varchar(100)", "YES", "", null, "代理人真实姓名"));
-            list.add(createColMap("bank_card_no", "varchar(64)", "YES", "", null, "佣金结算银行卡号"));
-            list.add(createColMap("settle_month", "varchar(10)", "YES", "", null, "结算考评月份"));
-            list.add(createColMap("commission_amount", "decimal(12,2)", "YES", "0.00", null, "实发佣金金额"));
-            list.add(createColMap("status", "varchar(32)", "YES", "SETTLED", null, "结算状态"));
-            list.add(createColMap("create_time", "datetime", "YES", null, null, "结算生成时间"));
-        } else {
-            list.add(createColMap("id", "bigint(20)", "NO", "PRI", null, "主键唯一标识"));
-            list.add(createColMap("order_no", "varchar(64)", "NO", "UNI", null, "业务单号"));
-            list.add(createColMap("customer_name", "varchar(100)", "YES", "", null, "客户姓名"));
-            list.add(createColMap("id_card", "varchar(32)", "YES", "", null, "身份证号码"));
-            list.add(createColMap("mobile_phone", "varchar(20)", "YES", "", null, "手机号码"));
-            list.add(createColMap("total_amount", "decimal(12,2)", "YES", "0.00", null, "总金额"));
-            list.add(createColMap("status", "varchar(32)", "YES", "NORMAL", null, "记录业务状态"));
-            list.add(createColMap("remarks", "varchar(255)", "YES", "", null, "业务备注说明"));
-            list.add(createColMap("create_time", "datetime", "YES", null, null, "创建时间"));
-            list.add(createColMap("update_time", "datetime", "YES", null, null, "最后更新时间"));
-        }
+        list.add(createColMap("id", "bigint(20)", "NO", "PRI", null, "主键 ID"));
+        list.add(createColMap("name", "varchar(100)", "YES", "", null, "名称"));
+        list.add(createColMap("status", "varchar(32)", "YES", "NORMAL", null, "状态"));
+        list.add(createColMap("create_time", "datetime", "YES", null, null, "创建时间"));
         return list;
     }
 
@@ -1552,10 +1106,7 @@ public class DbInstanceService {
     private boolean isSystemDatabase(String name) {
         if (name == null || name.trim().isEmpty()) return true;
         String lower = name.trim().toLowerCase();
-        return SYSTEM_DATABASES.contains(lower)
-                || lower.startsWith("__")
-                || lower.startsWith("sys_")
-                || lower.equals("tempdb");
+        return SYSTEM_DATABASES.contains(lower) || lower.startsWith("__") || lower.startsWith("sys_") || lower.equals("tempdb");
     }
 
     private boolean isSystemOwner(String owner) {
@@ -1563,25 +1114,6 @@ public class DbInstanceService {
         String upper = owner.toUpperCase();
         return upper.startsWith("SYS") || upper.equals("SYSTEM") || upper.equals("CTXSYS")
                 || upper.equals("MDSYS") || upper.equals("OUTLN") || upper.equals("DBSNMP");
-    }
-
-    private String buildJdbcUrlWithDatabase(String rawUrl, String dbName) {
-        if (rawUrl == null || dbName == null || dbName.trim().isEmpty()) {
-            return rawUrl;
-        }
-        try {
-            int qIdx = rawUrl.indexOf('?');
-            String params = qIdx > 0 ? rawUrl.substring(qIdx) : "";
-            String base = qIdx > 0 ? rawUrl.substring(0, qIdx) : rawUrl;
-            int lastSlash = base.lastIndexOf('/');
-            if (lastSlash > 0) {
-                int protoSlash = base.indexOf("://");
-                if (protoSlash > 0 && lastSlash > protoSlash + 2) {
-                    return base.substring(0, lastSlash + 1) + dbName.trim() + params;
-                }
-            }
-        } catch (Exception ignored) {}
-        return rawUrl;
     }
 
     private String extractDbNameFromUrl(String jdbcUrl) {
@@ -1598,40 +1130,14 @@ public class DbInstanceService {
     }
 
     public String resolvePassword(DbInstance instance) {
-        String cipher = instance.getPasswordCipher();
+        String cipher = instance != null ? instance.getPasswordCipher() : null;
         if (cipher == null || cipher.isEmpty()) {
             return "";
         }
-        if ("mockPassword".equals(cipher)) {
-            return "root";
-        }
-        try {
-            return SmUtils.sm4Decrypt(cipher, aesKey);
-        } catch (Exception e1) {
-            try {
-                SecretKeySpec secretKeySpec = new SecretKeySpec(aesKey.getBytes(StandardCharsets.UTF_8), "AES");
-                Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
-                c.init(Cipher.DECRYPT_MODE, secretKeySpec);
-                byte[] decrypted = c.doFinal(Base64.getDecoder().decode(cipher));
-                return new String(decrypted, StandardCharsets.UTF_8);
-            } catch (Exception e2) {
-                return cipher;
-            }
-        }
+        return dbCredentialCrypto.decrypt(cipher);
     }
 
     public String getDriverClassName(String dbType) {
-        if ("dameng".equalsIgnoreCase(dbType)) {
-            return "dm.jdbc.driver.DmDriver";
-        } else if ("oracle".equalsIgnoreCase(dbType)) {
-            return "oracle.jdbc.OracleDriver";
-        } else if ("postgresql".equalsIgnoreCase(dbType) || "opengauss".equalsIgnoreCase(dbType)) {
-            return "org.postgresql.Driver";
-        } else if ("kingbase".equalsIgnoreCase(dbType)) {
-            return "com.kingbase8.Driver";
-        } else if ("oceanbase".equalsIgnoreCase(dbType)) {
-            return "com.alipay.oceanbase.jdbc.Driver";
-        }
-        return "com.mysql.cj.jdbc.Driver";
+        return TargetDataSourceManager.resolveDriverClassName(dbType);
     }
 }

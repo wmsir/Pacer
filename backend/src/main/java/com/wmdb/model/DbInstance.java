@@ -3,6 +3,7 @@ package com.wmdb.model;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -73,8 +74,9 @@ public class DbInstance {
     private String username;
 
     /**
-     * 密码（SM4 加密存储）
+     * 密码（AES-GCM 加密存储，禁止任何 GET 接口向外序列化）
      */
+    @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     private String passwordCipher;
 
     /**

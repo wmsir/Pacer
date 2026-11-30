@@ -259,16 +259,24 @@ const fetchInstances = async () => {
   }
 }
 
+let dbFetchSeq = 0
+
 const fetchDatabases = async () => {
   if (!selectedInstanceId.value) return
+  const instId = selectedInstanceId.value
+  const seq = ++dbFetchSeq
   loading.value = true
   try {
-    const res: any = await request.get(`/v1/instance/${selectedInstanceId.value}/databases-detail`)
+    const res: any = await request.get(`/v1/instance/${encodeURIComponent(String(instId))}/databases-detail`)
+    if (seq !== dbFetchSeq || selectedInstanceId.value !== instId) return
     databases.value = Array.isArray(res.data) ? res.data : []
   } catch (error) {
+    if (seq !== dbFetchSeq) return
     ElMessage.error('获取数据库详情列表失败')
   } finally {
-    loading.value = false
+    if (seq === dbFetchSeq) {
+      loading.value = false
+    }
   }
 }
 
@@ -288,7 +296,10 @@ const handleCreateDatabase = async () => {
     if (!valid) return
     createLoading.value = true
     try {
-      await request.post(`/v1/instance/${selectedInstanceId.value}/databases/create`, createForm.value)
+      await request.post(
+        `/v1/instance/${encodeURIComponent(String(selectedInstanceId.value))}/databases/create`,
+        createForm.value
+      )
       ElMessage.success(`数据库【${createForm.value.dbName}】创建成功！`)
       createDialogVisible.value = false
       fetchDatabases()
@@ -309,12 +320,14 @@ const handleDropDatabase = async (row: DbSchemaItem) => {
         confirmButtonText: '强制删除',
         cancelButtonText: '取消',
         confirmButtonClass: 'el-button--danger',
-        inputPattern: new RegExp(`^${row.dbName}$`),
-        inputErrorMessage: '输入的数据库名称不匹配，操作已取消'
+        inputValidator: (val: string) =>
+          val === row.dbName ? true : '输入的数据库名称不匹配，操作已取消'
       }
     )
 
-    await request.delete(`/v1/instance/${selectedInstanceId.value}/databases/${row.dbName}`)
+    await request.delete(
+      `/v1/instance/${encodeURIComponent(String(selectedInstanceId.value))}/databases/${encodeURIComponent(row.dbName)}`
+    )
     ElMessage.success(`数据库【${row.dbName}】已安全删除`)
     fetchDatabases()
   } catch (err) {

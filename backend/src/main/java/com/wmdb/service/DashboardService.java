@@ -3,7 +3,6 @@ package com.wmdb.service;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.wmdb.mapper.DbInstanceMapper;
 import com.wmdb.mapper.SqlTicketMapper;
-import com.wmdb.model.DbInstance;
 import com.wmdb.model.SqlTicket;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
@@ -43,27 +42,65 @@ public class DashboardService {
     }
 
     /**
-     * 获取汇总统计数据（按当前用户权限与资源组维度真实聚合计算）
+     * 获取汇总统计数据（S12: 使用 SQL GROUP BY 与 COUNT(*) 聚合替代全表 selectList + 内存流过滤）
      */
     public Map<String, Object> getDashboardStats(String currentIdCard) {
-        List<SqlTicket> visibleTickets;
+        long totalTickets = 0L;
+        long auditingCount = 0L;
+        long pendingApprovalCount = 0L;
+        long manualProcessingCount = 0L;
+        long executedCount = 0L;
+        long approvedCount = 0L;
+        long rejectedCount = 0L;
+        long waitingExecutionCount = 0L;
+        long riskTickets = 0L;
+        long myTicketsCount = 0L;
+
         if (currentIdCard != null && !currentIdCard.trim().isEmpty()) {
-            visibleTickets = ticketService.listUserTickets(currentIdCard);
-        } else {
-            visibleTickets = sqlTicketMapper.selectList(new QueryWrapper<SqlTicket>().orderByDesc("id"));
+            // 1. 单次 SQL GROUP BY 按状态聚合当前用户数据范围可见的工单计数
+            QueryWrapper<SqlTicket> statusQw = ticketService.buildScopedTicketQuery(currentIdCard, null)
+                    .select("status", "COUNT(*) AS cnt")
+                    .groupBy("status");
+            List<Map<String, Object>> statusRows = sqlTicketMapper.selectMaps(statusQw);
+            if (statusRows != null) {
+                for (Map<String, Object> row : statusRows) {
+                    if (row == null) continue;
+                    String status = extractStringIgnoreCase(row, "status");
+                    long cnt = extractLongIgnoreCase(row, "cnt");
+                    totalTickets += cnt;
+                    if ("AUDITING".equals(status)) {
+                        auditingCount += cnt;
+                    } else if ("PENDING_APPROVAL".equals(status)) {
+                        pendingApprovalCount += cnt;
+                    } else if ("MANUAL_PROCESSING".equals(status)) {
+                        manualProcessingCount += cnt;
+                    } else if ("EXECUTED".equals(status)) {
+                        executedCount += cnt;
+                    } else if ("APPROVED".equals(status)) {
+                        approvedCount += cnt;
+                    } else if ("REJECTED".equals(status)) {
+                        rejectedCount += cnt;
+                    } else if ("WAITING_EXECUTION".equals(status)) {
+                        waitingExecutionCount += cnt;
+                    }
+                }
+            }
+
+            // 2. 高危工单数（SQL COUNT）
+            Long riskCnt = sqlTicketMapper.selectCount(
+                    ticketService.buildScopedTicketQuery(currentIdCard, null)
+                            .in("risk_level", Arrays.asList("HIGH", "high")));
+            riskTickets = riskCnt != null ? riskCnt : 0L;
+
+            // 3. 本人创建的工单数（SQL COUNT）
+            Long myCnt = sqlTicketMapper.selectCount(
+                    ticketService.buildScopedTicketQuery(currentIdCard, "MINE"));
+            myTicketsCount = myCnt != null ? myCnt : 0L;
         }
 
-        long totalTickets = visibleTickets.size();
-        long pendingTickets = visibleTickets.stream().filter(t -> "AUDITING".equals(t.getStatus()) || "PENDING_APPROVAL".equals(t.getStatus()) || "MANUAL_PROCESSING".equals(t.getStatus())).count();
-        long executedTickets = visibleTickets.stream().filter(t -> "EXECUTED".equals(t.getStatus()) || "APPROVED".equals(t.getStatus())).count();
-        long rejectedTickets = visibleTickets.stream().filter(t -> "REJECTED".equals(t.getStatus())).count();
-        long riskTickets = visibleTickets.stream().filter(t -> "HIGH".equalsIgnoreCase(t.getRiskLevel())).count();
-
-        // 统计本人创建的工单数
-        long myTicketsCount = visibleTickets.stream().filter(t -> {
-            if (currentIdCard == null) return true;
-            return currentIdCard.equals(t.getApplicantIdCard());
-        }).count();
+        long pendingTickets = auditingCount + pendingApprovalCount + manualProcessingCount;
+        long executedTickets = executedCount + approvedCount;
+        long rejectedTickets = rejectedCount;
 
         // 实例数量、平台用户数量与业务资源组数量
         long totalInstances = dbInstanceMapper.selectCount(new QueryWrapper<>());
@@ -72,11 +109,11 @@ public class DashboardService {
 
         // 工单状态真实分布 (Pie Chart)
         Map<String, Integer> statusDistribution = new LinkedHashMap<>();
-        statusDistribution.put("待初审/复审", (int) visibleTickets.stream().filter(t -> "AUDITING".equals(t.getStatus())).count());
-        statusDistribution.put("已执行归档", (int) visibleTickets.stream().filter(t -> "EXECUTED".equals(t.getStatus())).count());
-        statusDistribution.put("已驳回修改", (int) visibleTickets.stream().filter(t -> "REJECTED".equals(t.getStatus())).count());
-        statusDistribution.put("待定时触发", (int) visibleTickets.stream().filter(t -> "WAITING_EXECUTION".equals(t.getStatus())).count());
-        statusDistribution.put("待DBA线下反馈", (int) visibleTickets.stream().filter(t -> "MANUAL_PROCESSING".equals(t.getStatus())).count());
+        statusDistribution.put("待初审/复审", (int) auditingCount);
+        statusDistribution.put("已执行归档", (int) executedCount);
+        statusDistribution.put("已驳回修改", (int) rejectedCount);
+        statusDistribution.put("待定时触发", (int) waitingExecutionCount);
+        statusDistribution.put("待DBA线下反馈", (int) manualProcessingCount);
 
         // 近7天工单提交趋势 (Line Chart)
         List<String> trendDates = new ArrayList<>();
@@ -171,9 +208,9 @@ public class DashboardService {
     public Map<String, Object> getDatabaseMonitorStats(String nodeId, String currentIdCard) {
         Map<String, Object> monitorStats = new HashMap<>();
 
-        // 查询数据库实例数量
-        List<DbInstance> instances = dbInstanceMapper.selectList(new QueryWrapper<>());
-        int instCount = instances != null ? instances.size() : 1;
+        // S12: 使用 SQL COUNT 替代全表 selectList 加载所有数据库实例行
+        Long dbCount = dbInstanceMapper.selectCount(new QueryWrapper<>());
+        int instCount = (dbCount != null && dbCount > 0) ? dbCount.intValue() : 1;
 
         boolean isNode2 = "node-39-97-158-22".equalsIgnoreCase(nodeId) || (nodeId != null && nodeId.contains("39.97.158.22"));
 
@@ -217,5 +254,29 @@ public class DashboardService {
 
     public Map<String, Object> getDatabaseMonitorStats(String currentIdCard) {
         return getDatabaseMonitorStats(null, currentIdCard);
+    }
+
+    private String extractStringIgnoreCase(Map<String, Object> row, String key) {
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key) && entry.getValue() != null) {
+                return entry.getValue().toString().trim();
+            }
+        }
+        return "";
+    }
+
+    private long extractLongIgnoreCase(Map<String, Object> row, String key) {
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(key) && entry.getValue() != null) {
+                Object v = entry.getValue();
+                if (v instanceof Number) return ((Number) v).longValue();
+                try {
+                    return Long.parseLong(v.toString().trim());
+                } catch (NumberFormatException ignored) {
+                    return 0L;
+                }
+            }
+        }
+        return 0L;
     }
 }

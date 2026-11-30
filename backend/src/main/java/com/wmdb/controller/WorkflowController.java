@@ -92,8 +92,7 @@ public class WorkflowController {
     public Result<String> callback(@RequestBody WorkflowCallbackRequest request) {
         SysUser operator = privilegeGuard.requireAdminOrDba();
         if ("APPROVED".equals(request.getStatus())) {
-            String opId = (operator.getIdCard() != null && !operator.getIdCard().isEmpty())
-                    ? operator.getIdCard() : operator.getUsername();
+            String opId = operator.getUsername();
             ticketService.approveTicket(request.getTicketId(), opId, "IMMEDIATE", null, request.getComment());
         } else {
             // handle rejection

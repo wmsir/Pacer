@@ -1,30 +1,27 @@
 import * as monaco from 'monaco-editor'
 import request from './request'
+import {
+  MAX_CACHED_INSTANCES_DBS,
+  MAX_CACHED_TABLES,
+  clearSqlCompletionCache,
+  columnInFlight,
+  columnListCache,
+  getCurrentTenantId,
+  lruGet,
+  lruSet,
+  tableInFlight,
+  tableListCache,
+  type WebColumnMeta,
+  type WebTableMeta,
+} from './sqlCompletionCache'
 
-export interface WebTableMeta {
-  tableName: string
-  tableComment?: string
-}
-
-export interface WebColumnMeta {
-  columnName: string
-  columnType?: string
-  dataType?: string
-  columnComment?: string
-  isNullable?: string
-  columnKey?: string
-}
+export { clearSqlCompletionCache, type WebColumnMeta, type WebTableMeta }
 
 export interface SqlCompletionContextConfig {
   getInstanceId: () => string | number | null | undefined
   getDbName: () => string | null | undefined
   getTablesOverride?: () => WebTableMeta[]
 }
-
-const tableListCache = new Map<string, WebTableMeta[]>()
-const tableInFlight = new Map<string, Promise<WebTableMeta[]>>()
-const columnListCache = new Map<string, WebColumnMeta[]>()
-const columnInFlight = new Map<string, Promise<WebColumnMeta[]>>()
 
 const SQL_KEYWORDS = [
   'SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'IS NULL', 'IS NOT NULL',
@@ -58,34 +55,42 @@ function normalizeColumnRow(raw: any): WebColumnMeta | null {
   }
 }
 
+function buildTablesCacheKey(instanceId: string | number, dbName: string): string {
+  return `${getCurrentTenantId()}:${instanceId}:${dbName}`
+}
+
+function buildColumnsCacheKey(instanceId: string | number, dbName: string, tableName: string): string {
+  return `${getCurrentTenantId()}:${instanceId}:${dbName}:${tableName.toLowerCase()}`
+}
+
 export function seedWebTablesCache(instanceId: string | number, dbName: string, rawList: any[]) {
   if (!instanceId || !dbName) return
-  const key = `${instanceId}:${dbName}`
+  const key = buildTablesCacheKey(instanceId, dbName)
   const normalized = (rawList || []).map(normalizeTableRow).filter((x): x is WebTableMeta => Boolean(x))
   if (normalized.length > 0) {
-    tableListCache.set(key, normalized)
+    lruSet(tableListCache, key, normalized, MAX_CACHED_INSTANCES_DBS)
   }
 }
 
 export function seedWebColumnsCache(instanceId: string | number, dbName: string, tableName: string, rawList: any[]) {
   if (!instanceId || !dbName || !tableName) return
-  const key = `${instanceId}:${dbName}:${tableName.toLowerCase()}`
+  const key = buildColumnsCacheKey(instanceId, dbName, tableName)
   const normalized = (rawList || []).map(normalizeColumnRow).filter((x): x is WebColumnMeta => Boolean(x))
   if (normalized.length > 0) {
-    columnListCache.set(key, normalized)
+    lruSet(columnListCache, key, normalized, MAX_CACHED_TABLES)
   }
 }
 
 export async function fetchWebTablesCached(instanceId: string | number, dbName: string): Promise<WebTableMeta[]> {
   if (!instanceId || !dbName) return []
-  const key = `${instanceId}:${dbName}`
-  const cached = tableListCache.get(key)
+  const key = buildTablesCacheKey(instanceId, dbName)
+  const cached = lruGet(tableListCache, key)
   if (cached) return cached
   const pending = tableInFlight.get(key)
   if (pending) return pending
 
   const p = request
-    .get(`/v1/instance/${instanceId}/databases/${encodeURIComponent(dbName)}/tables`, {
+    .get(`/v1/instance/${encodeURIComponent(String(instanceId))}/databases/${encodeURIComponent(dbName)}/tables`, {
       // @ts-expect-error custom flag supported by request interceptor to suppress noisy toast on background completion fetch
       silentError: true,
     })
@@ -94,7 +99,7 @@ export async function fetchWebTablesCached(instanceId: string | number, dbName: 
       const normalized = list
         .map(normalizeTableRow)
         .filter((x: WebTableMeta | null): x is WebTableMeta => Boolean(x))
-      tableListCache.set(key, normalized)
+      lruSet(tableListCache, key, normalized, MAX_CACHED_INSTANCES_DBS)
       return normalized
     })
     .catch(() => [] as WebTableMeta[])
@@ -112,15 +117,15 @@ export async function fetchWebColumnsCached(
   tableName: string,
 ): Promise<WebColumnMeta[]> {
   if (!instanceId || !dbName || !tableName) return []
-  const key = `${instanceId}:${dbName}:${tableName.toLowerCase()}`
-  const cached = columnListCache.get(key)
+  const key = buildColumnsCacheKey(instanceId, dbName, tableName)
+  const cached = lruGet(columnListCache, key)
   if (cached) return cached
   const pending = columnInFlight.get(key)
   if (pending) return pending
 
   const p = request
     .get(
-      `/v1/instance/${instanceId}/databases/${encodeURIComponent(dbName)}/tables/${encodeURIComponent(tableName)}/columns`,
+      `/v1/instance/${encodeURIComponent(String(instanceId))}/databases/${encodeURIComponent(dbName)}/tables/${encodeURIComponent(tableName)}/columns`,
       {
         // @ts-expect-error custom flag supported by request interceptor
         silentError: true,
@@ -131,7 +136,7 @@ export async function fetchWebColumnsCached(
       const normalized = list
         .map(normalizeColumnRow)
         .filter((x: WebColumnMeta | null): x is WebColumnMeta => Boolean(x))
-      columnListCache.set(key, normalized)
+      lruSet(columnListCache, key, normalized, MAX_CACHED_TABLES)
       return normalized
     })
     .catch(() => [] as WebColumnMeta[])
@@ -289,13 +294,26 @@ function detectUpdateSetTarget(beforeCursor: string): string | null {
 const modelConfigs = new Map<string, SqlCompletionContextConfig>()
 let globalProviderDisposable: monaco.IDisposable | null = null
 
+const COMPLETION_CONTEXT_HALF_WINDOW = 16 * 1024
+const SPACE_TRIGGER_CLAUSE_RE =
+  /(?:\b(?:from|join|into|update|table|select|where|set|on|and|or|by|describe|desc)\s+|,\s+)$/i
+
 function ensureGlobalSqlCompletionProvider() {
   if (globalProviderDisposable) return
   globalProviderDisposable = monaco.languages.registerCompletionItemProvider('sql', {
     triggerCharacters: ['.', ' ', '`', '"'],
-    async provideCompletionItems(model, position) {
+    async provideCompletionItems(model, position, context) {
       const cfg = modelConfigs.get(model.uri.toString())
       if (!cfg) return { suggestions: [] }
+
+      const lineBefore = model.getLineContent(position.lineNumber).slice(0, position.column - 1)
+      if (
+        context?.triggerKind === monaco.languages.CompletionTriggerKind.TriggerCharacter &&
+        context.triggerCharacter === ' ' &&
+        !SPACE_TRIGGER_CLAUSE_RE.test(lineBefore)
+      ) {
+        return { suggestions: [] }
+      }
 
       const wordInfo = model.getWordUntilPosition(position)
       const range: monaco.IRange = {
@@ -305,11 +323,18 @@ function ensureGlobalSqlCompletionProvider() {
         endColumn: wordInfo.endColumn,
       }
 
-      const fullText = model.getValue()
       const offset = model.getOffsetAt(position)
-      const currentStmt = extractCurrentSqlStatement(fullText, offset)
-      const beforeCursor = fullText.slice(Math.max(0, offset - 2048), offset)
-      const lineBefore = model.getLineContent(position.lineNumber).slice(0, position.column - 1)
+      const docLen = model.getValueLength()
+      const winStart = Math.max(0, offset - COMPLETION_CONTEXT_HALF_WINDOW)
+      const winEnd = Math.min(docLen, offset + COMPLETION_CONTEXT_HALF_WINDOW)
+      const winStartPos = model.getPositionAt(winStart)
+      const winEndPos = model.getPositionAt(winEnd)
+      const windowText = model.getValueInRange(
+        new monaco.Range(winStartPos.lineNumber, winStartPos.column, winEndPos.lineNumber, winEndPos.column),
+      )
+      const relOffset = offset - winStart
+      const currentStmt = extractCurrentSqlStatement(windowText, relOffset)
+      const beforeCursor = windowText.slice(Math.max(0, relOffset - 2048), relOffset)
 
       const instanceId = cfg.getInstanceId()
       const dbName = cfg.getDbName()

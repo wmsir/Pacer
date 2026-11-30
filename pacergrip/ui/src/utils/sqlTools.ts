@@ -288,24 +288,39 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const utf8Encoder = new TextEncoder();
+
 export function estimateUtf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length;
+  return utf8Encoder.encode(text).length;
 }
 
 export function countLines(text: string): number {
   if (!text) return 1;
-  return text.split('\n').length;
+  let lines = 1;
+  let idx = text.indexOf('\n');
+  while (idx !== -1) {
+    lines += 1;
+    idx = text.indexOf('\n', idx + 1);
+  }
+  return lines;
+}
+
+const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]/;
+
+/** Sanitizes a CSV header or cell against spreadsheet formula injection and applies RFC-4180 quoting. */
+export function escapeCsvCell(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  let s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  if (CSV_FORMULA_PREFIX_RE.test(s)) {
+    s = `'${s}`;
+  }
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 export function toCsv(columns: string[], rows: Record<string, unknown>[]): string {
-  const esc = (v: unknown) => {
-    if (v === null || v === undefined) return '';
-    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
   return [
-    columns.map(esc).join(','),
-    ...rows.map((r) => columns.map((c) => esc(r[c])).join(',')),
+    columns.map(escapeCsvCell).join(','),
+    ...rows.map((r) => columns.map((c) => escapeCsvCell(r[c])).join(',')),
   ].join('\n');
 }
 
@@ -1381,32 +1396,74 @@ export function buildExplainPlanSql(
 
 // ==================== Schema & Object Pattern Filter + SSH Command Helpers ====================
 
-function globToRegex(glob: string): RegExp {
-  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-  return new RegExp(`^${escaped}$`, 'i');
+function wildcardMatchLower(s: string, p: string): boolean {
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === '?' || p[pi] === s[si])) {
+      si += 1;
+      pi += 1;
+    } else if (pi < p.length && p[pi] === '*') {
+      while (pi < p.length && p[pi] === '*') {
+        pi += 1;
+      }
+      starIdx = pi - 1;
+      matchIdx = si;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < p.length && p[pi] === '*') {
+    pi += 1;
+  }
+  return pi === p.length;
 }
 
 /**
- * Matches a schema, database, table, or view name against comma/whitespace-separated glob patterns.
- * Supports positive rules (`app_*`, `all`, `*`, `default`), exclusion rules (`-tmp_*`, `-*_bak`),
- * and optional object-kind prefixes (`table:*`, `view:*`, `schema:*`). Empty pattern matches all.
+ * Case-insensitive linear/polynomial wildcard matcher (`*` = 0+ chars, `?` = 1 char).
+ * Avoids regex backtracking / ReDoS on patterns with multiple `*`.
  */
-export function matchesFilterPattern(
-  name: string,
+export function wildcardMatch(text: string, pattern: string): boolean {
+  return wildcardMatchLower(text.toLowerCase(), pattern.toLowerCase());
+}
+
+export type NameFilterMatcher = (name: string) => boolean;
+
+const filterMatcherCache = new Map<string, NameFilterMatcher>();
+const MAX_FILTER_CACHE_ENTRIES = 64;
+
+/**
+ * Pre-compiles a comma/whitespace-separated glob filter pattern so callers filtering
+ * lists of databases/tables parse the rules once instead of per item.
+ */
+export function compileFilterMatcher(
   pattern?: string | null,
   defaultName?: string | null,
-): boolean {
+): NameFilterMatcher {
   const raw = (pattern ?? '').trim();
-  if (!raw) return true;
+  if (!raw) return () => true;
+
+  const defClean = (defaultName ?? '').trim();
+  const cacheKey = `${raw}\0${defClean}`;
+  const cached = filterMatcherCache.get(cacheKey);
+  if (cached) return cached;
 
   const tokens = raw
     .split(/[\s,;]+/)
     .map((t) => t.trim())
     .filter(Boolean);
-  if (tokens.length === 0) return true;
+  if (tokens.length === 0) return () => true;
 
-  const includes: RegExp[] = [];
-  const excludes: RegExp[] = [];
+  const includes: string[] = [];
+  const excludes: string[] = [];
   let hasAll = false;
 
   for (const rawToken of tokens) {
@@ -1421,23 +1478,60 @@ export function matchesFilterPattern(
       continue;
     }
     if (!isExclude && lower === 'default') {
-      if (defaultName && defaultName.trim()) {
-        includes.push(globToRegex(defaultName.trim()));
+      if (defClean) {
+        includes.push(defClean.toLowerCase());
       }
       continue;
     }
     if (isExclude) {
-      excludes.push(globToRegex(body));
+      excludes.push(lower);
     } else {
-      includes.push(globToRegex(body));
+      includes.push(lower);
     }
   }
 
-  for (const ex of excludes) {
-    if (ex.test(name)) return false;
+  const matcher: NameFilterMatcher = (name: string) => {
+    const lowerName = name.toLowerCase();
+    for (let i = 0; i < excludes.length; i += 1) {
+      if (wildcardMatchLower(lowerName, excludes[i])) return false;
+    }
+    if (hasAll || includes.length === 0) return true;
+    for (let i = 0; i < includes.length; i += 1) {
+      if (wildcardMatchLower(lowerName, includes[i])) return true;
+    }
+    return false;
+  };
+
+  if (filterMatcherCache.size >= MAX_FILTER_CACHE_ENTRIES) {
+    const oldestKey = filterMatcherCache.keys().next().value;
+    if (oldestKey !== undefined) filterMatcherCache.delete(oldestKey);
   }
-  if (hasAll || includes.length === 0) return true;
-  return includes.some((inc) => inc.test(name));
+  filterMatcherCache.set(cacheKey, matcher);
+  return matcher;
+}
+
+/**
+ * Matches a schema, database, table, or view name against comma/whitespace-separated glob patterns.
+ * Supports positive rules (`app_*`, `all`, `*`, `default`), exclusion rules (`-tmp_*`, `-*_bak`),
+ * and optional object-kind prefixes (`table:*`, `view:*`, `schema:*`). Empty pattern matches all.
+ */
+export function matchesFilterPattern(
+  name: string,
+  pattern?: string | null,
+  defaultName?: string | null,
+): boolean {
+  return compileFilterMatcher(pattern, defaultName)(name);
+}
+
+/** Wraps a shell argument in POSIX single quotes with safe `'\''` escaping and strips NUL/CR/LF. */
+export function posixShellQuote(arg: string): string {
+  const clean = arg.replace(/[\0\r\n]+/g, '');
+  return `'${clean.replace(/'/g, `'\\''`)}'`;
+}
+
+function clampTcpPort(value: number | string | null | undefined, fallback: number): number {
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) && n >= 1 && n <= 65535 ? n : fallback;
 }
 
 export function buildSshTunnelCommand(
@@ -1451,15 +1545,18 @@ export function buildSshTunnelCommand(
   targetHost: string,
   targetPort: number | string,
 ): string {
-  const host = (ssh.host || 'bastion.example.com').trim();
-  const sshPort = Number(ssh.port) || 22;
-  const user = (ssh.username || 'ops').trim();
-  const localPort = Number(ssh.localPort) || Number(targetPort) || 13306;
-  const dbHost = (targetHost || '127.0.0.1').trim();
-  const dbPort = Number(targetPort) || 3306;
-  const keyPart = ssh.keyFile?.trim() ? ` -i "${ssh.keyFile.trim()}"` : '';
+  const host = (ssh.host || 'bastion.example.com').replace(/[\0\r\n]+/g, '').trim() || 'bastion.example.com';
+  const sshPort = clampTcpPort(ssh.port, 22);
+  const user = (ssh.username || 'ops').replace(/[\0\r\n]+/g, '').trim() || 'ops';
+  const dbPort = clampTcpPort(targetPort, 3306);
+  const localPort = clampTcpPort(ssh.localPort, clampTcpPort(targetPort, 13306));
+  const dbHost = (targetHost || '127.0.0.1').replace(/[\0\r\n]+/g, '').trim() || '127.0.0.1';
+  const keyFile = (ssh.keyFile ?? '').replace(/[\0\r\n]+/g, '').trim();
+  const keyPart = keyFile ? ` -i ${posixShellQuote(keyFile)}` : '';
   const portPart = sshPort !== 22 ? ` -p ${sshPort}` : '';
-  return `ssh -N -L ${localPort}:${dbHost}:${dbPort}${keyPart}${portPart} ${user}@${host}`;
+  const forwardSpec = posixShellQuote(`${localPort}:${dbHost}:${dbPort}`);
+  const targetSpec = posixShellQuote(`${user}@${host}`);
+  return `ssh -N -L ${forwardSpec}${keyPart}${portPart} -- ${targetSpec}`;
 }
 
 // ==================== High-Frequency Productivity Tools (v0.9.4) ====================

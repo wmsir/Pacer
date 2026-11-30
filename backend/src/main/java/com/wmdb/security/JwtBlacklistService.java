@@ -1,6 +1,7 @@
 package com.wmdb.security;
 
 import com.wmdb.model.SysUser;
+import com.wmdb.utils.BoundedTtlCache;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -9,15 +10,13 @@ import org.springframework.stereotype.Service;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * JWT 黑名单与会话吊销服务
+ * JWT 黑名单与会话吊销服务（有界 TTL 缓存 + Redis 持久化）
  * <p>
- * 支持单个 Token / jti 按剩余过期时间入黑名单，以及按用户维度记录全局吊销时间戳（密码变更、禁用、删除账号），
- * 同时清理 Redis 中的遗留登录态与统一认证中心 SSO 会话缓存。
+ * 支持单个已验签 Token / jti 按剩余过期时间入黑名单，以及按用户维度记录全局吊销时间戳，
+ * 使用 BoundedTtlCache 防止内存无限增长 (OOM)。
  * </p>
  */
 @Slf4j
@@ -26,14 +25,18 @@ public class JwtBlacklistService {
 
     private static final long DEFAULT_EXPIRATION_MILLIS = 24L * 60 * 60 * 1000;
     private static final long MIN_BLACKLIST_TTL_MILLIS = 60L * 1000;
+    private static final int MAX_BLACKLIST_ENTRIES = 50_000;
+    private static final int MAX_USER_REVOCATION_ENTRIES = 20_000;
+
     private static final String REDIS_BLACKLIST_PREFIX = "jwt_blacklist:";
     private static final String REDIS_USER_REVOKED_PREFIX = "jwt_revoked_before:";
     private static final String REDIS_LOGIN_TOKEN_PREFIX = "login_token:";
     private static final String REDIS_AUTH_SSO_PREFIX = "auth:sso:";
 
-    private final Map<String, Long> blacklist = new ConcurrentHashMap<>();
-    private final Map<String, Long> userRevokedBefore = new ConcurrentHashMap<>();
-    private final AtomicInteger cleanupCounter = new AtomicInteger(0);
+    private final BoundedTtlCache<String, Long> blacklist =
+            new BoundedTtlCache<>(MAX_BLACKLIST_ENTRIES, DEFAULT_EXPIRATION_MILLIS);
+    private final BoundedTtlCache<String, Long> userRevokedBefore =
+            new BoundedTtlCache<>(MAX_USER_REVOCATION_ENTRIES, DEFAULT_EXPIRATION_MILLIS);
     private final StringRedisTemplate stringRedisTemplate;
 
     public JwtBlacklistService() {
@@ -45,16 +48,10 @@ public class JwtBlacklistService {
         this.stringRedisTemplate = stringRedisTemplate;
     }
 
-    /**
-     * 将令牌加入黑名单（使用默认 24 小时有效期）
-     */
     public void addToBlacklist(String token) {
         addToBlacklist(token, null);
     }
 
-    /**
-     * 将令牌加入黑名单并按其剩余过期时间设置 TTL
-     */
     public void addToBlacklist(String token, Date expiresAt) {
         if (token == null || token.trim().isEmpty()) {
             return;
@@ -62,9 +59,6 @@ public class JwtBlacklistService {
         addRawKeyToBlacklist(sha256Hex(token.trim()), expiresAt);
     }
 
-    /**
-     * 将统一认证中心 Access Token 的 jti 加入黑名单
-     */
     public void blacklistJti(String jti, Date expiresAt) {
         if (jti == null || jti.trim().isEmpty()) {
             return;
@@ -72,9 +66,6 @@ public class JwtBlacklistService {
         addRawKeyToBlacklist(sha256Hex("jti:" + jti.trim()), expiresAt);
     }
 
-    /**
-     * 判断原始令牌是否在黑名单内
-     */
     public boolean isBlacklisted(String token) {
         if (token == null || token.trim().isEmpty()) {
             return false;
@@ -82,9 +73,6 @@ public class JwtBlacklistService {
         return isKeyBlacklisted(sha256Hex(token.trim()));
     }
 
-    /**
-     * 判断 jti 是否在黑名单内
-     */
     public boolean isJtiBlacklisted(String jti) {
         if (jti == null || jti.trim().isEmpty()) {
             return false;
@@ -92,9 +80,6 @@ public class JwtBlacklistService {
         return isKeyBlacklisted(sha256Hex("jti:" + jti.trim()));
     }
 
-    /**
-     * 吊销指定用户的所有已签发令牌，并删除其本地/Redis 登录缓存
-     */
     public void revokeUserTokens(SysUser user) {
         if (user == null) {
             return;
@@ -106,24 +91,17 @@ public class JwtBlacklistService {
         }
     }
 
-    /**
-     * 按标识集合记录用户全局令牌吊销时间戳
-     */
     public void revokeUserTokens(Collection<String> identifiers) {
         if (identifiers == null || identifiers.isEmpty()) {
             return;
         }
         long revokedAtMillis = System.currentTimeMillis();
         for (String raw : identifiers) {
-            if (raw == null) {
-                continue;
-            }
+            if (raw == null) continue;
             String normalized = raw.trim();
-            if (normalized.isEmpty()) {
-                continue;
-            }
+            if (normalized.isEmpty()) continue;
             String keyHash = sha256Hex("uid:" + normalized);
-            userRevokedBefore.merge(keyHash, revokedAtMillis, Math::max);
+            userRevokedBefore.merge(keyHash, revokedAtMillis, DEFAULT_EXPIRATION_MILLIS, Math::max);
             if (stringRedisTemplate != null) {
                 try {
                     stringRedisTemplate.opsForValue().set(
@@ -137,12 +115,8 @@ public class JwtBlacklistService {
                 }
             }
         }
-        maybeCleanUp();
     }
 
-    /**
-     * 判断在 issuedAt 时刻签发的令牌是否已被用户级吊销策略作废
-     */
     public boolean isUserTokenRevoked(Collection<String> identifiers, Date issuedAt, Long issuedAtMillisClaim) {
         if (identifiers == null || identifiers.isEmpty()) {
             return false;
@@ -154,28 +128,19 @@ public class JwtBlacklistService {
             tokenIssuedAtMs = issuedAt.getTime();
         }
 
-        long now = System.currentTimeMillis();
         for (String raw : identifiers) {
-            if (raw == null) {
-                continue;
-            }
+            if (raw == null) continue;
             String normalized = raw.trim();
-            if (normalized.isEmpty()) {
-                continue;
-            }
+            if (normalized.isEmpty()) continue;
             String keyHash = sha256Hex("uid:" + normalized);
             Long revokedAtMs = userRevokedBefore.get(keyHash);
-            if (revokedAtMs != null && (now - revokedAtMs > DEFAULT_EXPIRATION_MILLIS)) {
-                userRevokedBefore.remove(keyHash, revokedAtMs);
-                revokedAtMs = null;
-            }
             if (stringRedisTemplate != null) {
                 try {
                     String redisVal = stringRedisTemplate.opsForValue().get(REDIS_USER_REVOKED_PREFIX + keyHash);
                     if (redisVal != null && !redisVal.isEmpty()) {
                         long redisTs = Long.parseLong(redisVal);
                         revokedAtMs = (revokedAtMs == null) ? redisTs : Math.max(revokedAtMs, redisTs);
-                        userRevokedBefore.merge(keyHash, redisTs, Math::max);
+                        userRevokedBefore.merge(keyHash, redisTs, DEFAULT_EXPIRATION_MILLIS, Math::max);
                     }
                 } catch (Exception ex) {
                     log.debug("Failed to read user token revocation from Redis: {}", ex.getMessage());
@@ -190,9 +155,6 @@ public class JwtBlacklistService {
         return false;
     }
 
-    /**
-     * 删除统一认证中心 SSO Redis 会话键
-     */
     public void revokeSsoSessionRedis(String sid) {
         if (stringRedisTemplate == null || sid == null || sid.trim().isEmpty()) {
             return;
@@ -204,9 +166,6 @@ public class JwtBlacklistService {
         }
     }
 
-    /**
-     * 删除 wmdb 登录态 Redis 缓存键
-     */
     public void revokeLoginTokenRedis(String identifier) {
         if (stringRedisTemplate == null || identifier == null || identifier.trim().isEmpty()) {
             return;
@@ -245,10 +204,14 @@ public class JwtBlacklistService {
         long now = System.currentTimeMillis();
         long ttlMillis = DEFAULT_EXPIRATION_MILLIS;
         if (expiresAt != null) {
-            ttlMillis = Math.max(expiresAt.getTime() - now, MIN_BLACKLIST_TTL_MILLIS);
+            long remaining = expiresAt.getTime() - now;
+            if (remaining <= 0) {
+                return; // 已过期令牌无需入黑名单
+            }
+            ttlMillis = Math.min(Math.max(remaining, MIN_BLACKLIST_TTL_MILLIS), DEFAULT_EXPIRATION_MILLIS);
         }
         long expireAtMillis = now + ttlMillis;
-        blacklist.merge(keyHash, expireAtMillis, Math::max);
+        blacklist.merge(keyHash, expireAtMillis, ttlMillis, Math::max);
 
         if (stringRedisTemplate != null) {
             try {
@@ -262,17 +225,12 @@ public class JwtBlacklistService {
                 log.debug("Failed to store token blacklist entry in Redis: {}", ex.getMessage());
             }
         }
-        maybeCleanUp();
     }
 
     private boolean isKeyBlacklisted(String keyHash) {
-        long now = System.currentTimeMillis();
         Long expireAt = blacklist.get(keyHash);
-        if (expireAt != null) {
-            if (now <= expireAt) {
-                return true;
-            }
-            blacklist.remove(keyHash, expireAt);
+        if (expireAt != null && System.currentTimeMillis() <= expireAt) {
+            return true;
         }
         if (stringRedisTemplate != null) {
             try {
@@ -285,18 +243,6 @@ public class JwtBlacklistService {
             }
         }
         return false;
-    }
-
-    private void maybeCleanUp() {
-        if (cleanupCounter.incrementAndGet() % 100 == 0) {
-            cleanUp();
-        }
-    }
-
-    private void cleanUp() {
-        long now = System.currentTimeMillis();
-        blacklist.entrySet().removeIf(entry -> now > entry.getValue());
-        userRevokedBefore.entrySet().removeIf(entry -> (now - entry.getValue()) > DEFAULT_EXPIRATION_MILLIS);
     }
 
     private static String sha256Hex(String input) {

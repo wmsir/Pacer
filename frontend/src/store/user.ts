@@ -1,20 +1,90 @@
 import { defineStore } from 'pinia'
 import { jwtDecode } from 'jwt-decode'
 import request from '../utils/request'
+import { clearScopedSqlStorage, clearSqlCompletionCache } from '../utils/sqlCompletionCache'
+
+export const EXPLICIT_LOGOUT_KEY = 'pacer_explicit_logout'
+
+const ALL_AUTH_STORAGE_KEYS = [
+  'wmdb_token',
+  'fwpt_token',
+  'pacer_token',
+  'fwpt_auth_token',
+  'fwpt_user',
+  'wmdb_role',
+  'wmdb_permissions',
+] as const
+
+export const isJwtTokenNotExpired = (token: string | null | undefined): boolean => {
+  if (!token || typeof token !== 'string') return false
+  try {
+    const decoded: any = jwtDecode(token)
+    if (!decoded || typeof decoded !== 'object') return false
+    if (typeof decoded.exp !== 'number' || decoded.exp * 1000 <= Date.now()) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+export const consumeSsoTokenFromUrl = (): string | null => {
+  try {
+    const url = new URL(window.location.href)
+    let sso = url.searchParams.get('sso_token')
+    let dirty = false
+    if (sso !== null) {
+      url.searchParams.delete('sso_token')
+      dirty = true
+    }
+    if (url.hash && url.hash.includes('?')) {
+      const qIdx = url.hash.indexOf('?')
+      const hashPath = url.hash.slice(0, qIdx)
+      const hashParams = new URLSearchParams(url.hash.slice(qIdx + 1))
+      const hashSso = hashParams.get('sso_token')
+      if (hashSso !== null) {
+        if (!sso) sso = hashSso
+        hashParams.delete('sso_token')
+        const nextHashQuery = hashParams.toString()
+        url.hash = nextHashQuery ? `${hashPath}?${nextHashQuery}` : hashPath
+        dirty = true
+      }
+    }
+    if (dirty) {
+      window.history.replaceState(window.history.state, document.title, url.toString())
+    }
+    return sso && sso.trim() ? sso.trim() : null
+  } catch {
+    return null
+  }
+}
 
 const getInitialToken = () => {
   try {
-    const searchParams = new URLSearchParams(window.location.search)
-    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : ''
-    const hashParams = new URLSearchParams(hashQuery)
-    const sso = searchParams.get('sso_token') || hashParams.get('sso_token')
-    if (sso) {
+    const sso = consumeSsoTokenFromUrl()
+    if (sso && isJwtTokenNotExpired(sso)) {
+      try { sessionStorage.removeItem(EXPLICIT_LOGOUT_KEY) } catch {}
       localStorage.setItem('wmdb_token', sso)
-      localStorage.setItem('fwpt_token', sso)
       return sso
     }
-  } catch (e) {}
-  return localStorage.getItem('wmdb_token') || localStorage.getItem('fwpt_token') || ''
+  } catch {}
+
+  try {
+    if (sessionStorage.getItem(EXPLICIT_LOGOUT_KEY)) {
+      return ''
+    }
+  } catch {}
+
+  const candidate =
+    localStorage.getItem('wmdb_token') ||
+    localStorage.getItem('fwpt_token') ||
+    localStorage.getItem('pacer_token') ||
+    ''
+  if (candidate && isJwtTokenNotExpired(candidate)) {
+    return candidate
+  }
+  return ''
 }
 
 const readStoredPermissions = (): string[] => {
@@ -70,19 +140,26 @@ export const useUserStore = defineStore('user', {
   },
   actions: {
     setToken(token: string) {
+      try { sessionStorage.removeItem(EXPLICIT_LOGOUT_KEY) } catch {}
       this.token = token
+      this.userInfoAttempted = false
       localStorage.setItem('wmdb_token', token)
       this.fetchUserInfo()
     },
-    logout() {
+    logout(reason: 'explicit' | 'unauthorized' = 'explicit') {
       this.token = ''
       this.userRole = 'DEV'
       this.permissions = []
       this.userInfo = null
       this.userInfoAttempted = false
-      localStorage.removeItem('wmdb_token')
-      localStorage.removeItem('wmdb_role')
-      localStorage.removeItem('wmdb_permissions')
+      for (const key of ALL_AUTH_STORAGE_KEYS) {
+        try { localStorage.removeItem(key) } catch {}
+      }
+      clearSqlCompletionCache()
+      clearScopedSqlStorage()
+      try {
+        sessionStorage.setItem(EXPLICIT_LOGOUT_KEY, reason === 'unauthorized' ? '401' : '1')
+      } catch {}
     },
     async fetchUserInfo() {
       if (!this.token) return

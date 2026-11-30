@@ -354,8 +354,12 @@ const hasDateRangeFilter = computed(() =>
   Array.isArray(dateRange.value) && dateRange.value.length === 2 && Boolean(dateRange.value[0] && dateRange.value[1])
 )
 
+const serverPaginationFailed = ref(false)
+const serverStatusCounts = ref<Record<string, number> | null>(null)
+
 // 当前筛选条件是否可由服务端 /v1/ticket/page 直接分页查询
 const isServerPaginated = computed(() =>
+  !serverPaginationFailed.value &&
   userPerspectiveFilter.value === 'ALL' &&
   !filterResourceGroup.value &&
   !hasDateRangeFilter.value &&
@@ -614,10 +618,15 @@ const fetchTicketPage = async () => {
     const data = res?.data || {}
     serverRecords.value = Array.isArray(data.records) ? data.records : []
     serverTotal.value = typeof data.total === 'number' ? data.total : serverRecords.value.length
-  } catch (error) {
-    if (seq === pageRequestSeq && !(error as any)?.__toastShown) {
-      ElMessage.error('加载工单列表失败')
+    if (data.statusCounts && typeof data.statusCounts === 'object') {
+      serverStatusCounts.value = data.statusCounts
     }
+    serverPaginationFailed.value = false
+  } catch (error) {
+    if (seq !== pageRequestSeq) return
+    // 服务端分页失败或不可用时回退至客户端全量列表
+    serverPaginationFailed.value = true
+    await fetchTicketList(false)
   } finally {
     if (seq === pageRequestSeq) {
       loading.value = false
@@ -658,7 +667,6 @@ const loadTickets = async () => {
   if (isServerPaginated.value) {
     await Promise.all([
       fetchTicketPage(),
-      fetchTicketList(true),
       loadPendingApprovals()
     ])
   } else {
@@ -680,7 +688,7 @@ const handleGoCreate = () => {
 
 const handleOpenNewWindow = () => {
   const href = router.resolve('/ticket-create').href
-  window.open(href, '_blank')
+  window.open(href, '_blank', 'noopener,noreferrer')
 }
 
 const viewDetail = (id: number | string) => {
@@ -727,26 +735,39 @@ const sortByCreateTime = (a: any, b: any) => {
 
 // 统计各状态工单数量
 const statusCounts = computed(() => {
+  const sourceList = tickets.value.length > 0 ? tickets.value : serverRecords.value
   const counts = {
-    ALL: tickets.value.length,
-    AUDITING: 0,
-    MANUAL_PROCESSING: 0,
-    WAITING_EXECUTION: 0,
-    APPROVED_OR_EXEC: 0,
-    EXECUTED: 0,
-    REJECTED: 0,
-    FAILED: 0
+    ALL:
+      tickets.value.length > 0
+        ? tickets.value.length
+        : serverStatusCounts.value?.ALL ?? (activeFilterCount.value === 0 ? serverTotal.value : serverRecords.value.length),
+    AUDITING: serverStatusCounts.value?.AUDITING ?? 0,
+    MANUAL_PROCESSING: serverStatusCounts.value?.MANUAL_PROCESSING ?? 0,
+    WAITING_EXECUTION: serverStatusCounts.value?.WAITING_EXECUTION ?? 0,
+    APPROVED_OR_EXEC: serverStatusCounts.value?.APPROVED_OR_EXEC ?? 0,
+    EXECUTED: serverStatusCounts.value?.EXECUTED ?? 0,
+    REJECTED: serverStatusCounts.value?.REJECTED ?? 0,
+    FAILED: serverStatusCounts.value?.FAILED ?? 0
   }
 
-  for (const t of tickets.value) {
-    const st = t.status
-    if (st === 'AUDITING' || st === 'PENDING_APPROVAL') counts.AUDITING++
-    else if (st === 'MANUAL_PROCESSING') counts.MANUAL_PROCESSING++
-    else if (st === 'WAITING_EXECUTION') counts.WAITING_EXECUTION++
-    else if (st === 'APPROVED' || st === 'EXECUTING') counts.APPROVED_OR_EXEC++
-    else if (st === 'EXECUTED') counts.EXECUTED++
-    else if (st === 'REJECTED') counts.REJECTED++
-    else if (st === 'FAILED') counts.FAILED++
+  if (tickets.value.length > 0 || !serverStatusCounts.value) {
+    counts.AUDITING = 0
+    counts.MANUAL_PROCESSING = 0
+    counts.WAITING_EXECUTION = 0
+    counts.APPROVED_OR_EXEC = 0
+    counts.EXECUTED = 0
+    counts.REJECTED = 0
+    counts.FAILED = 0
+    for (const t of sourceList) {
+      const st = t.status
+      if (st === 'AUDITING' || st === 'PENDING_APPROVAL') counts.AUDITING++
+      else if (st === 'MANUAL_PROCESSING') counts.MANUAL_PROCESSING++
+      else if (st === 'WAITING_EXECUTION') counts.WAITING_EXECUTION++
+      else if (st === 'APPROVED' || st === 'EXECUTING') counts.APPROVED_OR_EXEC++
+      else if (st === 'EXECUTED') counts.EXECUTED++
+      else if (st === 'REJECTED') counts.REJECTED++
+      else if (st === 'FAILED') counts.FAILED++
+    }
   }
 
   return counts
@@ -963,17 +984,25 @@ watch(
 
 const urgingMap = ref<Record<number, boolean>>({})
 const urgeCooldownMap = ref<Record<number, number>>({})
+const urgeCooldownTimers = new Map<number, ReturnType<typeof setInterval>>()
 
 const startUrgeCooldown = (ticketId: number, seconds = 60) => {
+  const existing = urgeCooldownTimers.get(ticketId)
+  if (existing) {
+    clearInterval(existing)
+    urgeCooldownTimers.delete(ticketId)
+  }
   urgeCooldownMap.value[ticketId] = seconds
   const timer = setInterval(() => {
     if ((urgeCooldownMap.value[ticketId] || 0) <= 1) {
       delete urgeCooldownMap.value[ticketId]
       clearInterval(timer)
+      urgeCooldownTimers.delete(ticketId)
     } else {
       urgeCooldownMap.value[ticketId]--
     }
   }, 1000)
+  urgeCooldownTimers.set(ticketId, timer)
 }
 
 const handleUrgeTicket = async (row: any) => {
@@ -1156,6 +1185,10 @@ onBeforeUnmount(() => {
     clearTimeout(keywordDebounceTimer)
     keywordDebounceTimer = null
   }
+  for (const t of urgeCooldownTimers.values()) {
+    clearInterval(t)
+  }
+  urgeCooldownTimers.clear()
 })
 </script>
 

@@ -8,6 +8,13 @@ use crate::model::{
     TransactionStatus,
 };
 
+/// Dedicated single-connection execution session for streaming multi-statement `.sql` files
+/// without redundant per-statement pool acquisition, `USE`, or `CONNECTION_ID()` round-trips.
+#[async_trait]
+pub trait DbScriptSession: Send {
+    async fn execute_statement(&mut self, sql: &str) -> CoreResult<()>;
+}
+
 /// Unified database backend abstraction hiding direct socket drivers vs. Pacer governance proxy.
 #[async_trait]
 pub trait DbBackend: Send + Sync {
@@ -67,6 +74,16 @@ pub trait DbBackend: Send + Sync {
 
     async fn rollback_transaction(&self) -> CoreResult<TransactionStatus> {
         Ok(TransactionStatus::default())
+    }
+
+    /// Optionally opens a dedicated connection session for sequential `.sql` script execution.
+    /// Returns `Ok(None)` when the backend prefers per-statement `execute_query` execution.
+    async fn open_script_session(
+        &self,
+        _db: Option<&str>,
+        _query_id: Option<&str>,
+    ) -> CoreResult<Option<Box<dyn DbScriptSession>>> {
+        Ok(None)
     }
 
     fn capabilities(&self) -> CapabilityFlags;

@@ -36,47 +36,75 @@ pub fn canonicalize_existing_path(path: &Path) -> CoreResult<PathBuf> {
 }
 
 /// Canonicalizes a path whose leaf (or newly created subdirectories) may not exist yet by
-/// canonicalizing the nearest existing ancestor and validating all trailing components.
+/// inspecting every ancestor with `symlink_metadata` (never `exists()`, which follows symlinks
+/// and would miss dangling symlinks), resolving live symlinks and rejecting dangling symlinks.
 pub fn canonicalize_target_path(path: &Path, must_exist: bool) -> CoreResult<PathBuf> {
     if must_exist {
         return canonicalize_existing_path(path);
     }
     reject_traversal_components(path)?;
-    if path.exists() {
-        return canonicalize_existing_path(path);
-    }
 
     let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = path;
     loop {
-        if cursor.exists() {
-            let base = canonicalize_existing_path(cursor)?;
-            let mut out = base;
-            for part in suffix_parts.iter().rev() {
-                out.push(part);
+        match std::fs::symlink_metadata(cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // Reject dangling symlinks outright; resolve live symlinks so callers check
+                    // the real target against allowed roots and protected storage directories.
+                    let resolved_base = std::fs::canonicalize(cursor).map_err(|e| {
+                        CoreError::PermissionDenied(format!(
+                            "安全限制：拒绝访问悬空符号链接路径 ({}): {e}",
+                            cursor.display()
+                        ))
+                    })?;
+                    let mut out = resolved_base;
+                    for part in suffix_parts.iter().rev() {
+                        out.push(part);
+                    }
+                    return Ok(out);
+                }
+                let base = canonicalize_existing_path(cursor).map_err(|e| {
+                    CoreError::PermissionDenied(format!(
+                        "安全限制：无法解析目标路径（可能为无效重解析点/悬空链接）({}): {e}",
+                        cursor.display()
+                    ))
+                })?;
+                let mut out = base;
+                for part in suffix_parts.iter().rev() {
+                    out.push(part);
+                }
+                return Ok(out);
             }
-            return Ok(out);
-        }
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        suffix_parts.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            // Relative path under current directory: resolve `.` as base.
-            let cwd = std::env::current_dir().map_err(|e| {
-                CoreError::InvalidConfig(format!("无法解析当前工作目录: {e}"))
-            })?;
-            let base = canonicalize_existing_path(&cwd)?;
-            let mut out = base;
-            for part in suffix_parts.iter().rev() {
-                out.push(part);
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    break;
+                };
+                suffix_parts.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    // Relative path under current directory: resolve `.` as base.
+                    let cwd = std::env::current_dir().map_err(|e| {
+                        CoreError::InvalidConfig(format!("无法解析当前工作目录: {e}"))
+                    })?;
+                    let base = canonicalize_existing_path(&cwd)?;
+                    let mut out = base;
+                    for part in suffix_parts.iter().rev() {
+                        out.push(part);
+                    }
+                    return Ok(out);
+                }
+                cursor = parent;
             }
-            return Ok(out);
+            Err(err) => {
+                return Err(CoreError::PermissionDenied(format!(
+                    "安全限制：无法安全检查路径元数据 ({}): {err}",
+                    cursor.display()
+                )));
+            }
         }
-        cursor = parent;
     }
 
     Err(CoreError::InvalidConfig(format!(
@@ -566,6 +594,68 @@ mod tests {
         let traversal = allowed.join("../outside/secret.txt");
         assert!(ensure_path_within_roots(&traversal, std::slice::from_ref(&allowed), true).is_err());
         assert!(ensure_path_within_roots(&outside_file, &[allowed], true).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_r4_dangling_and_escaping_symlinks_blocked() {
+        let base = std::env::temp_dir().join(format!(
+            "pacergrip_symlink_guard_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let dangling_leaf = allowed.join("dangling_leaf.sql");
+        let dangling_dir = allowed.join("dangling_dir");
+        let live_escape_dir = allowed.join("live_escape");
+
+        #[cfg(unix)]
+        let symlink_res = {
+            use std::os::unix::fs::symlink;
+            symlink(outside.join("not_created_yet.sql"), &dangling_leaf)
+                .and_then(|()| symlink(outside.join("missing_dir"), &dangling_dir))
+                .and_then(|()| symlink(&outside, &live_escape_dir))
+        };
+        #[cfg(windows)]
+        let symlink_res = {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            symlink_file(outside.join("not_created_yet.sql"), &dangling_leaf)
+                .and_then(|()| symlink_dir(outside.join("missing_dir"), &dangling_dir))
+                .and_then(|()| symlink_dir(&outside, &live_escape_dir))
+        };
+
+        if symlink_res.is_ok() {
+            // Dangling file symlink inside allowed root must NEVER pass canonicalization.
+            assert!(canonicalize_target_path(&dangling_leaf, false).is_err());
+            assert!(ensure_path_within_roots(
+                &dangling_leaf,
+                std::slice::from_ref(&allowed),
+                false
+            )
+            .is_err());
+
+            // Child under dangling directory symlink must be rejected.
+            assert!(ensure_path_within_roots(
+                &dangling_dir.join("escape.sql"),
+                std::slice::from_ref(&allowed),
+                false
+            )
+            .is_err());
+
+            // Live directory symlink pointing outside allowed root must be resolved and rejected.
+            assert!(ensure_path_within_roots(
+                &live_escape_dir.join("escape.sql"),
+                std::slice::from_ref(&allowed),
+                false
+            )
+            .is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -61,33 +61,65 @@ pub(crate) fn resolve_pool_limits(
     (max_conns, idle_timeout, true)
 }
 
+/// Validates a session time zone string against a strict allowlist (`^[A-Za-z0-9_/+:-]{1,64}$`)
+/// to prevent quote/backslash SQL injection (e.g. MySQL `\'` breakout) in `SET time_zone`.
+pub fn validate_time_zone(raw: &str) -> CoreResult<&str> {
+    let tz = raw.trim();
+    if tz.is_empty() || tz.len() > 64 {
+        return Err(CoreError::InvalidConfig(
+            "非法的时区格式：长度必须在 1~64 个字符之间".to_string(),
+        ));
+    }
+    if tz.contains("--")
+        || tz.contains("/*")
+        || tz.contains("*/")
+        || !tz.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'+' | b':' | b'-')
+        })
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "安全限制：非法的时区参数 '{tz}'（仅允许字母、数字及 _ / + : -）"
+        )));
+    }
+    Ok(tz)
+}
+
 pub(crate) fn build_connection_init_stmts(
     options: Option<&ConnectionOptionsConfig>,
     tz_prefix: Option<&str>,
-) -> Vec<String> {
+    engine: &DbEngineType,
+    read_only: bool,
+) -> CoreResult<Vec<String>> {
     let mut out = Vec::new();
     let Some(opts) = options else {
-        return out;
+        return Ok(out);
     };
-    if let (Some(prefix), Some(tz)) = (
+    if let (Some(prefix), Some(tz_raw)) = (
         tz_prefix,
         opts.time_zone
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty()),
     ) {
-        out.push(format!("{prefix}'{}'", tz.replace('\'', "''")));
+        let tz = validate_time_zone(tz_raw)?;
+        out.push(format!("{prefix}'{tz}'"));
     }
-    if let Some(script) = opts.startup_script.as_deref() {
-        for raw in script.split(';') {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with("--") {
-                continue;
+    if let Some(script) = opts.startup_script.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let analysis = analyze_sql(script, engine);
+        if read_only && !matches!(analysis.overall_kind, SqlAccessKind::ReadOnly) {
+            return Err(CoreError::PermissionDenied(
+                "安全限制：只读连接禁止在启动脚本 (startup_script) 中执行写操作、DDL、管理语句或未解析 SQL"
+                    .to_string(),
+            ));
+        }
+        for stmt in analysis.statements {
+            let trimmed = stmt.sql.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
             }
-            out.push(trimmed.to_string());
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1249,5 +1281,285 @@ mod tests {
         assert_eq!(s_max, 1);
         assert_eq!(s_idle, Some(Duration::from_secs(45)));
         assert!(s_test);
+    }
+
+    #[test]
+    fn test_r6_time_zone_validation_and_startup_script_gate() {
+        assert_eq!(validate_time_zone("+08:00").unwrap(), "+08:00");
+        assert_eq!(validate_time_zone("Asia/Shanghai").unwrap(), "Asia/Shanghai");
+        assert_eq!(validate_time_zone("UTC").unwrap(), "UTC");
+        assert!(validate_time_zone("UTC'; DROP TABLE users;--").is_err());
+        assert!(validate_time_zone(r"UTC\'; DROP TABLE users").is_err());
+        assert!(validate_time_zone("Asia/Shanghai -- comment").is_err());
+        assert!(validate_time_zone("Asia/Shanghai; SELECT 1").is_err());
+
+        let evil_tz = ConnectionOptionsConfig {
+            time_zone: Some("UTC'; DROP TABLE x; --".to_string()),
+            ..Default::default()
+        };
+        assert!(build_connection_init_stmts(
+            Some(&evil_tz),
+            Some("SET time_zone = "),
+            &DbEngineType::MySql,
+            false
+        )
+        .is_err());
+
+        let mutating_startup = ConnectionOptionsConfig {
+            startup_script: Some("DELETE FROM audit_logs;".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_connection_init_stmts(
+                Some(&mutating_startup),
+                Some("SET time_zone = "),
+                &DbEngineType::MySql,
+                true
+            ),
+            Err(CoreError::PermissionDenied(_))
+        ));
+
+        let unparseable_startup = ConnectionOptionsConfig {
+            startup_script: Some("/* unclosed comment".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_connection_init_stmts(
+                Some(&unparseable_startup),
+                Some("SET time_zone = "),
+                &DbEngineType::MySql,
+                true
+            ),
+            Err(CoreError::PermissionDenied(_))
+        ));
+
+        let readonly_startup = ConnectionOptionsConfig {
+            time_zone: Some("+08:00".to_string()),
+            startup_script: Some("SELECT 1;".to_string()),
+            ..Default::default()
+        };
+        let stmts = build_connection_init_stmts(
+            Some(&readonly_startup),
+            Some("SET time_zone = "),
+            &DbEngineType::MySql,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stmts, vec!["SET time_zone = '+08:00'", "SELECT 1"]);
+    }
+
+    #[tokio::test]
+    async fn test_r13_sqlite_catalog_skips_count_star_full_scans() {
+        let tmp = std::env::temp_dir().join(format!("pacergrip_r13_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        create_demo_sqlite_db(&tmp).await.unwrap();
+        let backend = connect_direct(&sqlite_config(&tmp, true), None)
+            .await
+            .unwrap();
+
+        let dbs = backend.list_databases().await.unwrap();
+        let main_db = dbs.iter().find(|d| d.name == "main").unwrap();
+        assert!(main_db.table_count.unwrap_or(0) >= 2);
+
+        let tables = backend.list_tables("main").await.unwrap();
+        assert!(!tables.is_empty());
+        assert!(
+            tables.iter().all(|t| t.estimated_rows.is_none()),
+            "list_tables must not run full-table SELECT COUNT(*) scans"
+        );
+
+        drop(backend);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_r14_sqlite_manual_tx_error_rolls_back_and_closes_dirty_conn() {
+        let tmp = std::env::temp_dir().join(format!("pacergrip_r14_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        create_demo_sqlite_db(&tmp).await.unwrap();
+
+        let mut cfg = sqlite_config(&tmp, false);
+        cfg.options = Some(ConnectionOptionsConfig {
+            single_session_mode: true,
+            transaction_control: Some("manual".to_string()),
+            ..Default::default()
+        });
+        let backend = connect_direct(&cfg, None).await.unwrap();
+
+        let (tx1, _rx1) = mpsc::channel(4);
+        backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "INSERT INTO customers (full_name, email, country, tier, created_at) VALUES ('Ghost', 'ghost@r14.test', 'US', 'FREE', '2026-01-01 00:00:00');".to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx1,
+            )
+            .await
+            .unwrap();
+        assert!(backend.transaction_status().await.unwrap().in_transaction);
+
+        // Trigger a statement failure inside the open transaction.
+        let (tx2, _rx2) = mpsc::channel(4);
+        let err = backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "INSERT INTO non_existent_table_r14 VALUES (1);".to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx2,
+            )
+            .await;
+        assert!(err.is_err());
+        assert!(!backend.transaction_status().await.unwrap().in_transaction);
+
+        // Subsequent query on the same pool must NOT see the uncommitted Ghost row or a locked tx.
+        let (tx3, mut rx3) = mpsc::channel(4);
+        backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "SELECT COUNT(*) AS cnt FROM customers WHERE email = 'ghost@r14.test';".to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx3,
+            )
+            .await
+            .unwrap();
+        let chunk = rx3.recv().await.unwrap();
+        assert_eq!(chunk.rows[0]["cnt"], serde_json::json!(0));
+
+        drop(backend);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_r12_redis_cancel_drops_desynced_connection_and_reconnects_cleanly() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut reader = BufReader::new(rd);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Some(count_str) = line.trim().strip_prefix('*') else {
+                            break;
+                        };
+                        let Ok(argc) = count_str.parse::<usize>() else {
+                            break;
+                        };
+                        let mut args = Vec::with_capacity(argc);
+                        for _ in 0..argc {
+                            let mut len_line = String::new();
+                            if reader.read_line(&mut len_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut val_line = String::new();
+                            if reader.read_line(&mut val_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            args.push(val_line.trim_end_matches(&['\r', '\n'][..]).to_string());
+                        }
+                        if args.first().map(|s| s.to_ascii_uppercase()).as_deref() == Some("GET")
+                            && args.get(1).map(String::as_str) == Some("slow_key")
+                        {
+                            // Delay reply so client cancels mid-flight, then emit a stale value.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let _ = wr.write_all(b"$11\r\nstale_reply\r\n").await;
+                        } else if args.first().map(|s| s.to_ascii_uppercase()).as_deref()
+                            == Some("GET")
+                            && args.get(1).map(String::as_str) == Some("fresh_key")
+                        {
+                            let _ = wr.write_all(b"$11\r\nfresh_reply\r\n").await;
+                        } else {
+                            let _ = wr.write_all(b"+PONG\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = DirectConfig {
+            db_type: DbEngineType::Redis,
+            host: Some("127.0.0.1".to_string()),
+            port: Some(addr.port()),
+            database: Some("0".to_string()),
+            jdbc_url: format!("redis://127.0.0.1:{}/0", addr.port()),
+            driver_ref: None,
+            driver_class: None,
+            username: None,
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: None,
+            read_only: true,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: Some("default".to_string()),
+            auth_type: Some("noAuth".to_string()),
+            password_save_mode: Some("session".to_string()),
+            socket_path: None,
+            has_saved_password: false,
+        };
+        let backend = RedisBackend::connect(&cfg, None).await.unwrap();
+
+        // Start a slow Redis query and cancel its future mid-flight.
+        let (tx1, _rx1) = mpsc::channel(4);
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(40),
+            backend.execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "GET slow_key".to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx1,
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "first query should be cancelled mid-flight");
+
+        // Wait past the server's stale reply window, then run a fresh query.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (tx2, mut rx2) = mpsc::channel(4);
+        backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "GET fresh_key".to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx2,
+            )
+            .await
+            .unwrap();
+        let chunk = rx2.recv().await.unwrap();
+        assert_eq!(chunk.rows[0]["result"], serde_json::json!("fresh_reply"));
+
+        server.abort();
     }
 }

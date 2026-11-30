@@ -26,7 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class QueryAuditConfigService {
 
     private static final String CONFIG_FILE_PATH = "config/query_audit_config.json";
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper;
 
     @Data
     public static class AuditPolicyConfig {
@@ -48,7 +48,8 @@ public class QueryAuditConfigService {
 
     private AuditPolicyConfig currentConfig = new AuditPolicyConfig();
 
-    public QueryAuditConfigService() {
+    public QueryAuditConfigService(ObjectMapper objectMapper) {
+        this.objectMapper = objectMapper;
         loadConfig();
     }
 

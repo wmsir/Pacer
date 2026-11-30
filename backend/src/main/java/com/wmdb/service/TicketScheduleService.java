@@ -16,10 +16,8 @@ import java.util.regex.Pattern;
 /**
  * 工单自动化定时调度与窗口执行服务
  * <p>
- * 定时轮询 WAITING_EXECUTION 状态的工单，比对设定维护窗口时间，到期自动调用执行引擎流式执行并推送完成通知。
+ * 定时轮询到期工单并异步派发至有界执行线程池，由 AsyncTicketExecutor 的数据库原子 CAS 抢占保证单次精确执行。
  * </p>
- *
- * @author wm
  */
 @Slf4j
 @Service
@@ -37,32 +35,29 @@ public class TicketScheduleService {
         this.asyncTicketExecutor = asyncTicketExecutor;
     }
 
-    /**
-     * 每 15 秒轮询一次待定时执行队列
-     */
     @Scheduled(fixedDelay = 15000)
     public void scanAndExecuteScheduledTickets() {
         try {
             List<SqlTicket> waitingTickets = sqlTicketMapper.selectList(
                     new QueryWrapper<SqlTicket>()
-                            .eq("status", "WAITING_EXECUTION")
+                            .in("status", "WAITING_EXECUTION", "SCHEDULED")
                             .orderByAsc("id")
+                            .last("LIMIT 50")
             );
-
             if (waitingTickets == null || waitingTickets.isEmpty()) {
                 return;
             }
 
             LocalDateTime now = LocalDateTime.now();
-
             for (SqlTicket ticket : waitingTickets) {
                 if (isTimeDue(ticket.getExecutionWindow(), now)) {
-                    log.info("⏰ Scheduled ticket #{} execution window arrived: [{}]. Triggering execution now...",
+                    log.info("⏰ Scheduled ticket #{} execution window arrived: [{}]. Dispatching async execution...",
                             ticket.getId(), ticket.getExecutionWindow());
                     try {
-                        asyncTicketExecutor.executeTicketSync(ticket.getId());
+                        // 异步投递至有界执行池，内部采用 SQL 原子 CAS 抢占防止多轮询/多节点重复执行
+                        asyncTicketExecutor.executeTicket(ticket.getId());
                     } catch (Exception e) {
-                        log.error("Failed to execute scheduled ticket #{}: {}", ticket.getId(), e.getMessage(), e);
+                        log.error("Failed to dispatch scheduled ticket #{}: {}", ticket.getId(), e.getMessage());
                     }
                 }
             }
@@ -79,17 +74,13 @@ public class TicketScheduleService {
         if (matcher.find()) {
             String timeStr = matcher.group(1).trim();
             try {
-                LocalDateTime targetTime;
-                if (timeStr.length() == 16) {
-                    targetTime = LocalDateTime.parse(timeStr, FMT_MIN);
-                } else {
-                    targetTime = LocalDateTime.parse(timeStr, FMT_SEC);
-                }
+                LocalDateTime targetTime = (timeStr.length() == 16)
+                        ? LocalDateTime.parse(timeStr, FMT_MIN)
+                        : LocalDateTime.parse(timeStr, FMT_SEC);
                 return !now.isBefore(targetTime);
             } catch (Exception ignored) {
             }
         }
-        // 若没有包含具体时间，或格式为“计划维护窗口”，默认保留由人工触发或定时触发
         return false;
     }
 }

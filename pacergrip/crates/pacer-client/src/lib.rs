@@ -190,6 +190,7 @@ mod tests {
                         body
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
                 });
             }
         });

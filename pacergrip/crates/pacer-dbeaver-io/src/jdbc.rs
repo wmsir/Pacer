@@ -16,6 +16,177 @@ pub struct ParsedJdbcUrl {
     pub raw_url: String,
 }
 
+/// Returns true if a URL query parameter or driver property key carries a credential/secret
+/// that must never be persisted into plaintext profiles or exported when `include_passwords == false`.
+pub fn is_sensitive_property_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "password"
+            | "pwd"
+            | "passwd"
+            | "secret"
+            | "passphrase"
+            | "sslpassword"
+            | "ssl_password"
+            | "sslkeypassword"
+            | "ssl_key_password"
+            | "keystorepassword"
+            | "truststorepassword"
+            | "clientkeypassword"
+            | "client_secret"
+    )
+}
+
+/// Removes all sensitive credential keys (`password`, `pwd`, `passwd`, `secret`, `passphrase`, etc.)
+/// from a `driver_properties` map in place.
+pub fn strip_sensitive_driver_properties(props: &mut BTreeMap<String, String>) {
+    props.retain(|k, _| !is_sensitive_property_key(k));
+}
+
+/// Strips embedded credentials (authority `user:pass@`, Oracle `user/pass@`, and sensitive
+/// query/semicolon params like `password`/`pwd`/`passwd`/`secret`) from a JDBC or native DB URL.
+pub fn sanitize_connection_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // 1. Handle Oracle `jdbc:oracle:thin:user/pass@target`
+    if let Some(after_jdbc) = strip_prefix_ci(trimmed, "jdbc:") {
+        if let Some(after_oracle) = strip_prefix_ci(after_jdbc, "oracle:") {
+            let prefix_len = trimmed.len() - after_oracle.len();
+            let prefix = &trimmed[..prefix_len];
+            let (before_query, query_part) = match after_oracle.find('?') {
+                Some(idx) => (&after_oracle[..idx], Some(&after_oracle[idx + 1..])),
+                None => (after_oracle, None),
+            };
+            let cleaned_main = if let Some((left, right)) = before_query.split_once('@') {
+                // `thin:user/pass` -> `thin:`
+                let cleaned_left = if let Some((driver_kind, creds)) = left.split_once(':') {
+                    if creds.contains('/') {
+                        format!("{driver_kind}:")
+                    } else {
+                        left.to_string()
+                    }
+                } else if left.contains('/') {
+                    String::new()
+                } else {
+                    left.to_string()
+                };
+                format!("{cleaned_left}@{right}")
+            } else {
+                before_query.to_string()
+            };
+            let mut out = format!("{prefix}{cleaned_main}");
+            if let Some(q) = query_part {
+                let filtered = filter_kv_segment(q, '&');
+                if !filtered.is_empty() {
+                    out.push('?');
+                    out.push_str(&filtered);
+                }
+            }
+            return out;
+        }
+    }
+
+    // 2. Standard `scheme://[user[:pass]@]host[:port][/db][;k=v][?k=v]` (with or without `jdbc:`)
+    let Some(scheme_sep) = trimmed.find("://") else {
+        // E.g. `jdbc:sqlite:/path/to.db?password=...`
+        let (base, query_part) = match trimmed.find('?') {
+            Some(idx) => (&trimmed[..idx], Some(&trimmed[idx + 1..])),
+            None => (trimmed, None),
+        };
+        let mut out = base.to_string();
+        if let Some(q) = query_part {
+            let filtered = filter_kv_segment(q, '&');
+            if !filtered.is_empty() {
+                out.push('?');
+                out.push_str(&filtered);
+            }
+        }
+        return out;
+    };
+
+    let prefix = &trimmed[..scheme_sep + 3];
+    let remainder = &trimmed[scheme_sep + 3..];
+    let (before_query, query_part) = match remainder.find('?') {
+        Some(idx) => (&remainder[..idx], Some(&remainder[idx + 1..])),
+        None => (remainder, None),
+    };
+    let (before_semi, semi_part) = match before_query.find(';') {
+        Some(idx) => (&before_query[..idx], Some(&before_query[idx + 1..])),
+        None => (before_query, None),
+    };
+    let (authority, path_part) = match before_semi.find('/') {
+        Some(idx) => (&before_semi[..idx], Some(&before_semi[idx..])),
+        None => (before_semi, None),
+    };
+
+    let clean_authority = if let Some((userinfo, host_port)) = authority.rsplit_once('@') {
+        if userinfo.contains(':') {
+            host_port
+        } else {
+            authority
+        }
+    } else {
+        authority
+    };
+
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(prefix);
+    out.push_str(clean_authority);
+    if let Some(p) = path_part {
+        out.push_str(p);
+    }
+    if let Some(s) = semi_part {
+        let filtered = filter_kv_segment(s, ';');
+        if !filtered.is_empty() {
+            out.push(';');
+            out.push_str(&filtered);
+        }
+    }
+    if let Some(q) = query_part {
+        let filtered = filter_kv_segment(q, '&');
+        if !filtered.is_empty() {
+            out.push('?');
+            out.push_str(&filtered);
+        }
+    }
+    out
+}
+
+fn filter_kv_segment(raw: &str, sep: char) -> String {
+    let mut kept = Vec::new();
+    for pair in raw.split(sep) {
+        let trimmed = pair.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=') {
+            if is_sensitive_property_key(k) {
+                continue;
+            }
+        }
+        kept.push(trimmed);
+    }
+    kept.join(&sep.to_string())
+}
+
+fn extract_sensitive_password_param(params: &BTreeMap<String, String>) -> Option<String> {
+    for wanted in ["password", "pwd", "passwd", "secret"] {
+        if let Some((_, v)) = params
+            .iter()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(wanted))
+        {
+            if !v.is_empty() {
+                return Some(v.clone());
+            }
+        }
+    }
+    None
+}
+
 /// Parses either a `jdbc:...` URL or a native URI (`mysql://`, `postgresql://`, `sqlite://`).
 /// Refines engine type using optional driver hints (e.g. `TiDB` / `OceanBase` over `jdbc:mysql://`).
 pub fn parse_connection_url(
@@ -39,7 +210,7 @@ pub fn parse_connection_url(
     };
 
     let mut parsed = parse_jdbc_url(&normalized, driver_ref, driver_class)?;
-    parsed.raw_url = trimmed.to_string();
+    parsed.raw_url = sanitize_connection_url(trimmed);
     Ok(parsed)
 }
 
@@ -102,6 +273,7 @@ pub fn build_jdbc_url(
     };
 
     let mut effective_params = params.clone();
+    strip_sensitive_driver_properties(&mut effective_params);
     if let Some(sock) = socket_path.map(str::trim).filter(|s| !s.is_empty()) {
         effective_params
             .entry("socket".to_string())
@@ -263,7 +435,8 @@ fn parse_standard_url(raw_url: &str, after_jdbc: &str) -> CoreResult<ParsedJdbcU
             .or_else(|| params.get("username"))
             .cloned()
     });
-    let effective_pass = password.or_else(|| params.get("password").cloned());
+    let effective_pass = password.or_else(|| extract_sensitive_password_param(&params));
+    strip_sensitive_driver_properties(&mut params);
 
     Ok(ParsedJdbcUrl {
         db_type,
@@ -274,16 +447,20 @@ fn parse_standard_url(raw_url: &str, after_jdbc: &str) -> CoreResult<ParsedJdbcU
         password: effective_pass,
         socket_path,
         params,
-        raw_url: raw_url.to_string(),
+        raw_url: sanitize_connection_url(raw_url),
     })
 }
 
 fn parse_oracle_url(raw_url: &str, after_oracle: &str) -> CoreResult<ParsedJdbcUrl> {
-    let target = after_oracle
-        .split('@')
-        .nth(1)
-        .unwrap_or(after_oracle)
-        .trim();
+    let (before_at, target) = match after_oracle.split_once('@') {
+        Some((left, right)) => (Some(left), right.trim()),
+        None => (None, after_oracle.trim()),
+    };
+    let (oracle_user, oracle_pass) = before_at
+        .and_then(|l| l.split_once(':').map(|(_, c)| c).or(Some(l)))
+        .and_then(|creds| creds.split_once('/'))
+        .map(|(u, p)| (non_empty(u), non_empty(p)))
+        .unwrap_or((None, None));
 
     if target.starts_with('(') {
         let host = extract_tns_value(target, "HOST");
@@ -295,11 +472,11 @@ fn parse_oracle_url(raw_url: &str, after_oracle: &str) -> CoreResult<ParsedJdbcU
             host,
             port: port.or(Some(1521)),
             database,
-            username: None,
-            password: None,
+            username: oracle_user,
+            password: oracle_pass,
             socket_path: None,
             params: BTreeMap::new(),
-            raw_url: raw_url.to_string(),
+            raw_url: sanitize_connection_url(raw_url),
         });
     }
 
@@ -348,17 +525,19 @@ fn parse_oracle_url(raw_url: &str, after_oracle: &str) -> CoreResult<ParsedJdbcU
     if let Some(q) = query_part {
         parse_kv_pairs(q, '&', &mut params);
     }
+    let effective_pass = oracle_pass.or_else(|| extract_sensitive_password_param(&params));
+    strip_sensitive_driver_properties(&mut params);
 
     Ok(ParsedJdbcUrl {
         db_type: DbEngineType::Oracle,
         host,
         port: port.or(Some(1521)),
         database,
-        username: None,
-        password: None,
+        username: oracle_user,
+        password: effective_pass,
         socket_path: None,
         params,
-        raw_url: raw_url.to_string(),
+        raw_url: sanitize_connection_url(raw_url),
     })
 }
 
@@ -384,17 +563,26 @@ fn parse_sqlserver_url(raw_url: &str, after_sqlserver: &str) -> CoreResult<Parse
         .find(|(k, _)| k.eq_ignore_ascii_case("databaseName") || k.eq_ignore_ascii_case("database"))
         .map(|(_, v)| v.clone())
         .filter(|s| !s.is_empty());
+    let effective_user = username.or_else(|| {
+        params
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user") || k.eq_ignore_ascii_case("username"))
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let effective_pass = password.or_else(|| extract_sensitive_password_param(&params));
+    strip_sensitive_driver_properties(&mut params);
 
     Ok(ParsedJdbcUrl {
         db_type: DbEngineType::SqlServer,
         host,
         port: port.or(Some(1433)),
         database,
-        username,
-        password,
+        username: effective_user,
+        password: effective_pass,
         socket_path: None,
         params,
-        raw_url: raw_url.to_string(),
+        raw_url: sanitize_connection_url(raw_url),
     })
 }
 
@@ -408,16 +596,18 @@ fn parse_sqlite_url(raw_url: &str, after_sqlite: &str) -> ParsedJdbcUrl {
     if let Some(q) = query_part {
         parse_kv_pairs(q, '&', &mut params);
     }
+    let effective_pass = extract_sensitive_password_param(&params);
+    strip_sensitive_driver_properties(&mut params);
     ParsedJdbcUrl {
         db_type: DbEngineType::Sqlite,
         host: None,
         port: None,
         database: non_empty(path_part),
         username: None,
-        password: None,
+        password: effective_pass,
         socket_path: None,
         params,
-        raw_url: raw_url.to_string(),
+        raw_url: sanitize_connection_url(raw_url),
     }
 }
 
@@ -541,5 +731,70 @@ mod tests {
             None,
         );
         assert_eq!(rebuilt_plain, "redis://127.0.0.1:6379/0");
+    }
+
+    #[test]
+    fn test_r2_url_and_driver_properties_strip_embedded_passwords() {
+        let parsed = parse_connection_url(
+            "jdbc:mysql://alice:Sup3rSecret!@db.prod.local:3306/orders?useSSL=true&password=QuerySecret&pwd=PwdSecret&passwd=PasswdSecret&secret=TokenVal&serverTimezone=UTC",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.password.as_deref(), Some("Sup3rSecret!"));
+        assert!(!parsed.raw_url.contains("Sup3rSecret!"));
+        assert!(!parsed.raw_url.contains("QuerySecret"));
+        assert!(!parsed.raw_url.contains("PwdSecret"));
+        assert!(!parsed.raw_url.contains("PasswdSecret"));
+        assert!(!parsed.raw_url.contains("TokenVal"));
+        assert!(parsed.raw_url.contains("useSSL=true"));
+        assert!(parsed.raw_url.contains("serverTimezone=UTC"));
+        assert!(!parsed.params.contains_key("password"));
+        assert!(!parsed.params.contains_key("pwd"));
+        assert!(!parsed.params.contains_key("passwd"));
+        assert!(!parsed.params.contains_key("secret"));
+        assert_eq!(parsed.params.get("useSSL").map(String::as_str), Some("true"));
+
+        let mssql = parse_connection_url(
+            "jdbc:sqlserver://sa:MssqlPass@10.0.0.8:1433;databaseName=erp;password=InlinePwd;encrypt=true",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(mssql.password.as_deref(), Some("MssqlPass"));
+        assert!(!mssql.raw_url.contains("MssqlPass"));
+        assert!(!mssql.raw_url.contains("InlinePwd"));
+        assert!(mssql.raw_url.contains("databaseName=erp"));
+        assert!(mssql.raw_url.contains("encrypt=true"));
+        assert!(!mssql.params.contains_key("password"));
+
+        let oracle = parse_connection_url(
+            "jdbc:oracle:thin:scott/tiger123@//10.0.0.9:1521/ORCL?password=QPass",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(oracle.username.as_deref(), Some("scott"));
+        assert_eq!(oracle.password.as_deref(), Some("tiger123"));
+        assert!(!oracle.raw_url.contains("tiger123"));
+        assert!(!oracle.raw_url.contains("QPass"));
+
+        let mut dirty_props = BTreeMap::new();
+        dirty_props.insert("useSSL".to_string(), "true".to_string());
+        dirty_props.insert("password".to_string(), "Leak1".to_string());
+        dirty_props.insert("PWD".to_string(), "Leak2".to_string());
+        dirty_props.insert("passphrase".to_string(), "Leak3".to_string());
+        let built = build_jdbc_url(
+            &DbEngineType::MySql,
+            Some("10.0.0.1"),
+            Some(3306),
+            Some("app"),
+            &dirty_props,
+            None,
+        );
+        assert!(!built.contains("Leak1"));
+        assert!(!built.contains("Leak2"));
+        assert!(!built.contains("Leak3"));
+        assert!(built.contains("useSSL=true"));
     }
 }

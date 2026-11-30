@@ -35,7 +35,8 @@ public class DbInstanceController {
     @Operation(summary = "获取实例列表（全量兼容）")
     @GetMapping("/list")
     public Result<List<DbInstance>> listInstances() {
-        return Result.success(dbInstanceService.listInstances());
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(dbInstanceService.listInstancesForUser(user));
     }
 
     @Operation(summary = "分页查询数据库实例列表")
@@ -47,7 +48,8 @@ public class DbInstanceController {
             @RequestParam(value = "env", required = false) String env,
             @RequestParam(value = "dbType", required = false) String dbType,
             @RequestParam(value = "resourceGroup", required = false) String resourceGroup) {
-        return Result.success(dbInstanceService.pageInstances(page, size, keyword, env, dbType, resourceGroup));
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(dbInstanceService.pageInstancesForUser(user, page, size, keyword, env, dbType, resourceGroup));
     }
 
     @Operation(summary = "获取所有可用资源组列表")
@@ -84,7 +86,8 @@ public class DbInstanceController {
     @Operation(summary = "获取单实例详细配置")
     @GetMapping("/{id:\\d+}")
     public Result<DbInstance> getInstanceById(@PathVariable("id") Long id) {
-        privilegeGuard.requireAuthenticatedUser();
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.getInstanceById(id));
     }
 
@@ -102,7 +105,8 @@ public class DbInstanceController {
     @Operation(summary = "查询实例下所有数据库/Schema详细元数据")
     @GetMapping("/{id:\\d+}/databases-detail")
     public Result<List<DbSchemaDetailDTO>> listDatabasesDetail(@PathVariable("id") Long id) {
-        privilegeGuard.requireAuthenticatedUser();
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.listDatabasesDetail(id));
     }
 
@@ -190,6 +194,7 @@ public class DbInstanceController {
     @GetMapping("/{id:\\d+}/variables")
     public Result<List<DbVariableDTO>> listVariables(@PathVariable("id") Long id,
                                                      @RequestParam(value = "keyword", required = false) String keyword) {
+        privilegeGuard.requireAdminOrDba();
         return Result.success(dbInstanceService.listVariables(id, keyword));
     }
 
@@ -200,6 +205,7 @@ public class DbInstanceController {
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "20") int size,
             @RequestParam(value = "keyword", required = false) String keyword) {
+        privilegeGuard.requireAdminOrDba();
         return Result.success(dbInstanceService.pageVariables(id, page, size, keyword));
     }
 
@@ -210,6 +216,8 @@ public class DbInstanceController {
     @Operation(summary = "查询实例下所有可用数据库/Schema列表")
     @GetMapping("/{id:\\d+}/databases")
     public Result<List<String>> listDatabases(@PathVariable("id") Long id) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.listDatabases(id));
     }
 
@@ -217,6 +225,8 @@ public class DbInstanceController {
     @GetMapping("/{id:\\d+}/databases/{dbName}/tables")
     public Result<List<Map<String, Object>>> listTables(@PathVariable("id") Long id,
                                                         @PathVariable("dbName") String dbName) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.listTables(id, dbName));
     }
 
@@ -225,6 +235,8 @@ public class DbInstanceController {
     public Result<List<Map<String, Object>>> getTableColumns(@PathVariable("id") Long id,
                                                              @PathVariable("dbName") String dbName,
                                                              @PathVariable("tableName") String tableName) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.getTableColumns(id, dbName, tableName));
     }
 

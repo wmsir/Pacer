@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -7,13 +7,13 @@ use futures_util::TryStreamExt;
 use serde_json::Value as JsonValue;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgSslMode};
-use sqlx::{Column, Executor, PgConnection, Postgres, Row, TypeInfo, ValueRef};
+use sqlx::{Column, Connection, Executor, PgConnection, Postgres, Row, TypeInfo, ValueRef};
 use tokio::sync::{mpsc, Mutex};
 
 use pacer_core::{
-    CapabilityFlags, ColumnMeta, CoreError, CoreResult, DatabaseMeta, DbBackend, DirectConfig,
-    ExplainResult, ForeignKeyMeta, IndexMeta, ObjectSearchHit, PingMetrics, QueryChunk, QueryReq,
-    QuerySummary, RoutineMeta, TableMeta, TransactionStatus,
+    CapabilityFlags, ColumnMeta, CoreError, CoreResult, DatabaseMeta, DbBackend, DbScriptSession,
+    DirectConfig, ExplainResult, ForeignKeyMeta, IndexMeta, ObjectSearchHit, PingMetrics,
+    QueryChunk, QueryReq, QuerySummary, RoutineMeta, TableMeta, TransactionStatus,
 };
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
@@ -32,19 +32,68 @@ struct PgTxSession {
 
 struct PgTxRunGuard<'a> {
     state: &'a StdMutex<PgTxSession>,
+    conn: Option<PoolConnection<Postgres>>,
     restore_in_tx: bool,
     disarmed: bool,
 }
 
 impl<'a> Drop for PgTxRunGuard<'a> {
     fn drop(&mut self) {
-        if !self.disarmed && self.restore_in_tx {
-            if let Ok(mut g) = self.state.lock() {
-                g.in_transaction = false;
-                g.pending_statements = 0;
-                g.conn = None;
+        if !self.disarmed {
+            if self.restore_in_tx {
+                if let Ok(mut g) = self.state.lock() {
+                    g.in_transaction = false;
+                    g.pending_statements = 0;
+                    g.conn = None;
+                }
+            }
+            if let Some(conn) = self.conn.take() {
+                if self.restore_in_tx {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = conn.close().await;
+                        });
+                    } else {
+                        let _ = conn.detach();
+                    }
+                }
             }
         }
+    }
+}
+
+struct PgScriptSession {
+    conn: PoolConnection<Postgres>,
+    read_only: bool,
+    engine_type: pacer_core::DbEngineType,
+    running_pids: Arc<StdMutex<HashMap<String, i32>>>,
+    registered_qid: Option<String>,
+}
+
+impl Drop for PgScriptSession {
+    fn drop(&mut self) {
+        if let Some(ref qid) = self.registered_qid {
+            if let Ok(mut guard) = self.running_pids.lock() {
+                guard.remove(qid);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl DbScriptSession for PgScriptSession {
+    async fn execute_statement(&mut self, sql: &str) -> CoreResult<()> {
+        let analysis = analyze_sql(sql, &self.engine_type);
+        if self.read_only && !matches!(analysis.overall_kind, SqlAccessKind::ReadOnly) {
+            return Err(CoreError::PermissionDenied(
+                "Connection is marked read-only; DML/DDL execution blocked".to_string(),
+            ));
+        }
+        self.conn
+            .execute(sql)
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -66,12 +115,14 @@ impl<'a> Drop for RunningPgPidGuard<'a> {
 /// Native PostgreSQL / openGauss / KingbaseES backend powered by `sqlx`.
 pub struct PostgresBackend {
     pool: PgPool,
+    connect_opts: PgConnectOptions,
+    single_session_mode: bool,
     read_only: bool,
     engine_label: String,
     engine_type: pacer_core::DbEngineType,
     tx: StdMutex<PgTxSession>,
     tx_op: Mutex<()>,
-    running_pids: StdMutex<HashMap<String, i32>>,
+    running_pids: Arc<StdMutex<HashMap<String, i32>>>,
     _ssh_tunnel: Option<SshTunnelHandle>,
 }
 
@@ -127,8 +178,18 @@ impl PostgresBackend {
 
         let (max_conns, idle_timeout, test_before_acquire) =
             resolve_pool_limits(config.options.as_ref());
-        let init_stmts =
-            build_connection_init_stmts(config.options.as_ref(), Some("SET TIME ZONE "));
+        let single_session_mode = config
+            .options
+            .as_ref()
+            .is_some_and(|o| o.single_session_mode);
+        let init_stmts = build_connection_init_stmts(
+            config.options.as_ref(),
+            Some("SET TIME ZONE "),
+            &config.db_type,
+            config.read_only,
+        )?;
+        let enforce_read_only = config.read_only;
+        let connect_opts = opts.clone();
         let mut pool_opts = PgPoolOptions::new()
             .max_connections(max_conns)
             .acquire_timeout(Duration::from_secs(15))
@@ -136,13 +197,17 @@ impl PostgresBackend {
         if let Some(idle) = idle_timeout {
             pool_opts = pool_opts.idle_timeout(Some(idle));
         }
-        if !init_stmts.is_empty() {
+        if !init_stmts.is_empty() || enforce_read_only {
             let stmts = init_stmts.clone();
             pool_opts = pool_opts.after_connect(move |conn, _meta| {
                 let stmts = stmts.clone();
                 Box::pin(async move {
                     for stmt in &stmts {
                         let _ = conn.execute(stmt.as_str()).await;
+                    }
+                    if enforce_read_only {
+                        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+                            .await?;
                     }
                     Ok(())
                 })
@@ -162,6 +227,8 @@ impl PostgresBackend {
 
         Ok(Self {
             pool,
+            connect_opts,
+            single_session_mode,
             read_only: config.read_only,
             engine_label: config.db_type.as_pacer_db_type().to_string(),
             engine_type: config.db_type.clone(),
@@ -172,7 +239,7 @@ impl PostgresBackend {
                 pending_statements: 0,
             }),
             tx_op: Mutex::new(()),
-            running_pids: StdMutex::new(HashMap::new()),
+            running_pids: Arc::new(StdMutex::new(HashMap::new())),
             _ssh_tunnel: ssh_tunnel,
         })
     }
@@ -184,8 +251,12 @@ fn resolve_pg_ssl_mode(config: &DirectConfig) -> Option<PgSslMode> {
             return Some(PgSslMode::Disable);
         }
         if let Some(ref mode) = ssl.mode {
-            return parse_pg_ssl_mode_str(mode);
+            if let Some(parsed) = parse_pg_ssl_mode_str(mode) {
+                return Some(parsed);
+            }
         }
+        // R9: When TLS is enabled without an explicit downgrade mode, require strict verification.
+        return Some(PgSslMode::VerifyFull);
     }
     for key in ["sslmode", "sslMode", "ssl-mode"] {
         if let Some(val) = config.driver_properties.get(key) {
@@ -199,7 +270,7 @@ fn resolve_pg_ssl_mode(config: &DirectConfig) -> Option<PgSslMode> {
             return Some(PgSslMode::Disable);
         }
         if ssl.eq_ignore_ascii_case("true") || ssl == "1" {
-            return Some(PgSslMode::Require);
+            return Some(PgSslMode::VerifyFull);
         }
     }
     None
@@ -864,9 +935,16 @@ impl DbBackend for PostgresBackend {
             }
             TxStatementKind::Commit => {
                 if in_tx {
-                    conn.execute("COMMIT")
-                        .await
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    if let Err(e) = conn.execute("COMMIT").await {
+                        let _ = conn.execute("ROLLBACK").await;
+                        let _ = conn.close().await;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        return Err(CoreError::ExecutionFailed(e.to_string()));
+                    }
                 }
                 if let Ok(mut g) = self.tx.lock() {
                     g.in_transaction = false;
@@ -889,9 +967,15 @@ impl DbBackend for PostgresBackend {
             }
             TxStatementKind::Rollback => {
                 if in_tx {
-                    conn.execute("ROLLBACK")
-                        .await
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    if let Err(e) = conn.execute("ROLLBACK").await {
+                        let _ = conn.close().await;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        return Err(CoreError::ExecutionFailed(e.to_string()));
+                    }
                 }
                 if let Ok(mut g) = self.tx.lock() {
                     g.in_transaction = false;
@@ -922,48 +1006,74 @@ impl DbBackend for PostgresBackend {
                         g.in_transaction = true;
                     }
                 }
-                let registered_qid = register_pg_running_pid(
-                    &mut conn,
-                    &self.running_pids,
-                    req.query_id.as_deref(),
-                )
-                .await;
+                let mut run_guard = PgTxRunGuard {
+                    state: &self.tx,
+                    conn: Some(conn),
+                    restore_in_tx: in_tx,
+                    disarmed: false,
+                };
+                let registered_qid = {
+                    let c = run_guard.conn.as_mut().expect("tx conn present");
+                    register_pg_running_pid(c, &self.running_pids, req.query_id.as_deref()).await
+                };
                 let _pid_guard = RunningPgPidGuard {
                     map: &self.running_pids,
                     query_id: registered_qid,
                 };
-                let mut run_guard = PgTxRunGuard {
-                    state: &self.tx,
-                    restore_in_tx: in_tx,
-                    disarmed: false,
+                let exec_res = {
+                    let c = run_guard.conn.as_mut().expect("tx conn present");
+                    exec_pg_on_conn(
+                        c,
+                        &req.sql,
+                        &schema,
+                        req.limit,
+                        is_read_only,
+                        &self.engine_label,
+                        &tx,
+                        started,
+                    )
+                    .await
                 };
-                let (summary, stopped_early) = exec_pg_on_conn(
-                    &mut conn,
-                    &req.sql,
-                    &schema,
-                    req.limit,
-                    is_read_only,
-                    &self.engine_label,
-                    &tx,
-                    started,
-                )
-                .await?;
-                run_guard.disarmed = true;
-                if let Ok(mut g) = self.tx.lock() {
-                    manual_mode = g.manual_mode;
-                    g.in_transaction = in_tx;
-                    if in_tx && !is_read_only {
-                        g.pending_statements = g.pending_statements.saturating_add(1);
-                    }
-                    if in_tx || manual_mode {
-                        g.conn = Some(conn);
+                match exec_res {
+                    Ok((summary, stopped_early)) => {
+                        run_guard.disarmed = true;
+                        let conn = run_guard.conn.take().expect("tx conn present");
+                        if stopped_early && !in_tx {
+                            let _ = conn.close().await;
+                            return Ok(summary);
+                        }
+                        if let Ok(mut g) = self.tx.lock() {
+                            manual_mode = g.manual_mode;
+                            g.in_transaction = in_tx;
+                            if in_tx && !is_read_only {
+                                g.pending_statements = g.pending_statements.saturating_add(1);
+                            }
+                            if in_tx || manual_mode {
+                                g.conn = Some(conn);
+                                return Ok(summary);
+                            }
+                        }
+                        if stopped_early {
+                            let _ = conn.close().await;
+                        }
                         return Ok(summary);
                     }
+                    Err(err) => {
+                        run_guard.disarmed = true;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        if let Some(mut dirty_conn) = run_guard.conn.take() {
+                            if in_tx {
+                                let _ = dirty_conn.execute("ROLLBACK").await;
+                            }
+                            let _ = dirty_conn.close().await;
+                        }
+                        return Err(err);
+                    }
                 }
-                if stopped_early {
-                    let _ = conn.close().await;
-                }
-                return Ok(summary);
             }
         }
     }
@@ -979,15 +1089,42 @@ impl DbBackend for PostgresBackend {
         let Some(pid) = target_pid else {
             return Ok(false);
         };
-        let mut cancel_conn = tokio::time::timeout(Duration::from_secs(3), self.pool.acquire())
-            .await
-            .map_err(|_| CoreError::Transport("Timed out acquiring PostgreSQL cancel connection".to_string()))?
-            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-        let cancelled: Option<bool> = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
-            .bind(pid)
-            .fetch_one(&mut *cancel_conn)
-            .await
-            .ok();
+        if !self.single_session_mode {
+            if let Some(mut cancel_conn) = self.pool.try_acquire() {
+                let cancelled: Option<bool> = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                        .bind(pid)
+                        .fetch_one(&mut *cancel_conn),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                return Ok(cancelled.unwrap_or(false));
+            }
+        }
+        // Out-of-band connection avoids single-session / exhausted-pool cancel deadlock.
+        let mut oob_conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            PgConnection::connect_with(&self.connect_opts),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Transport(
+                "Timed out opening out-of-band PostgreSQL cancel connection".to_string(),
+            )
+        })?
+        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        let cancelled: Option<bool> = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+                .bind(pid)
+                .fetch_one(&mut oob_conn),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let _ = oob_conn.close().await;
         Ok(cancelled.unwrap_or(false))
     }
 
@@ -1051,8 +1188,8 @@ impl DbBackend for PostgresBackend {
             }
         };
         if let Some(mut conn) = conn_opt {
-            if in_tx {
-                let _ = conn.execute("ROLLBACK").await;
+            if in_tx && conn.execute("ROLLBACK").await.is_err() {
+                let _ = conn.close().await;
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
@@ -1074,16 +1211,22 @@ impl DbBackend for PostgresBackend {
             let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
             (g.in_transaction, g.conn.take())
         };
+        let mut commit_err = None;
         if in_tx {
             if let Some(mut conn) = conn_opt {
-                conn.execute("COMMIT")
-                    .await
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                if let Err(e) = conn.execute("COMMIT").await {
+                    let _ = conn.execute("ROLLBACK").await;
+                    let _ = conn.close().await;
+                    commit_err = Some(CoreError::ExecutionFailed(e.to_string()));
+                }
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
         g.in_transaction = false;
         g.pending_statements = 0;
+        if let Some(err) = commit_err {
+            return Err(err);
+        }
         Ok(TransactionStatus {
             supported: true,
             manual_mode: g.manual_mode,
@@ -1098,22 +1241,64 @@ impl DbBackend for PostgresBackend {
             let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
             (g.in_transaction, g.conn.take())
         };
+        let mut rb_err = None;
         if in_tx {
             if let Some(mut conn) = conn_opt {
-                conn.execute("ROLLBACK")
-                    .await
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                if let Err(e) = conn.execute("ROLLBACK").await {
+                    let _ = conn.close().await;
+                    rb_err = Some(CoreError::ExecutionFailed(e.to_string()));
+                }
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
         g.in_transaction = false;
         g.pending_statements = 0;
+        if let Some(err) = rb_err {
+            return Err(err);
+        }
         Ok(TransactionStatus {
             supported: true,
             manual_mode: g.manual_mode,
             in_transaction: false,
             pending_statements: 0,
         })
+    }
+
+    async fn open_script_session(
+        &self,
+        db: Option<&str>,
+        query_id: Option<&str>,
+    ) -> CoreResult<Option<Box<dyn DbScriptSession>>> {
+        let (manual_mode, in_tx) = {
+            let g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
+            (g.manual_mode, g.in_transaction)
+        };
+        if manual_mode || in_tx {
+            return Ok(None);
+        }
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        let schema = db
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("public");
+        let set_path = format!(
+            "SET search_path TO \"{}\", public",
+            schema.replace('"', "\"\"")
+        );
+        let _ = conn.execute(set_path.as_str()).await;
+        let registered_qid =
+            register_pg_running_pid(&mut conn, &self.running_pids, query_id).await;
+        Ok(Some(Box::new(PgScriptSession {
+            conn,
+            read_only: self.read_only,
+            engine_type: self.engine_type.clone(),
+            running_pids: Arc::clone(&self.running_pids),
+            registered_qid,
+        })))
     }
 
     fn capabilities(&self) -> CapabilityFlags {
@@ -1367,5 +1552,57 @@ fn decode_pg_cell(row: &PgRow, idx: usize) -> JsonValue {
                     .map(|s| JsonValue::String(s.to_string()))
                     .unwrap_or(JsonValue::Null)
             }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_r9_pg_ssl_enabled_defaults_to_strict_verification() {
+        let cfg = |enabled: bool, mode: Option<&str>| DirectConfig {
+            db_type: pacer_core::DbEngineType::PostgreSql,
+            host: Some("pg.internal".to_string()),
+            port: Some(5432),
+            database: None,
+            jdbc_url: "jdbc:postgresql://pg.internal:5432/app".to_string(),
+            driver_ref: None,
+            driver_class: None,
+            username: Some("postgres".to_string()),
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: Some(pacer_core::SslConfig {
+                enabled,
+                mode: mode.map(ToString::to_string),
+                ..Default::default()
+            }),
+            read_only: false,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: None,
+            auth_type: None,
+            password_save_mode: None,
+            socket_path: None,
+            has_saved_password: false,
+        };
+
+        assert!(matches!(
+            resolve_pg_ssl_mode(&cfg(true, None)),
+            Some(PgSslMode::VerifyFull)
+        ));
+        assert!(matches!(
+            resolve_pg_ssl_mode(&cfg(true, Some(""))),
+            Some(PgSslMode::VerifyFull)
+        ));
+        assert!(matches!(
+            resolve_pg_ssl_mode(&cfg(true, Some("verify-ca"))),
+            Some(PgSslMode::VerifyCa)
+        ));
+        assert!(matches!(
+            resolve_pg_ssl_mode(&cfg(false, None)),
+            Some(PgSslMode::Disable)
+        ));
     }
 }

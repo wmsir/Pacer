@@ -523,12 +523,26 @@ impl RedisBackend {
             .unwrap_or(false);
         let ssl_enabled = config.ssl.as_ref().is_some_and(|s| s.enabled);
 
-        let startup_commands = config
+        let startup_commands = if let Some(script) = config
             .options
             .as_ref()
             .and_then(|o| o.startup_script.as_deref())
-            .map(split_redis_commands)
-            .unwrap_or_default();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if config.read_only {
+                let analysis = analyze_sql(script, &DbEngineType::Redis);
+                if !matches!(analysis.overall_kind, SqlAccessKind::ReadOnly) {
+                    return Err(CoreError::PermissionDenied(
+                        "安全限制：只读 Redis 连接禁止在启动脚本 (startup_script) 中执行写命令、管理命令或未识别命令"
+                            .to_string(),
+                    ));
+                }
+            }
+            split_redis_commands(script)
+        } else {
+            Vec::new()
+        };
 
         let ssh_tunnel = match config.ssh.as_ref().filter(|s| s.enabled) {
             Some(ssh_cfg) => Some(open_ssh_tunnel(ssh_cfg, &host, port).await?),
@@ -575,29 +589,48 @@ impl RedisBackend {
 macro_rules! redis_retry {
     ($self:expr, $conn:ident, $body:block) => {{
         let mut guard = $self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(RedisConn::connect(&$self.endpoint).await?);
-        }
+        // R12 cancel-safety: take the connection out of the Mutex before awaiting I/O so
+        // dropping/cancelling this future closes a potentially desynced TCP stream.
+        let mut conn_val = match guard.take() {
+            Some(c) => c,
+            None => RedisConn::connect(&$self.endpoint).await?,
+        };
         let first_res = {
-            let $conn = guard.as_mut().expect("connection populated");
+            let $conn = &mut conn_val;
             $body
         };
         match first_res {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                *guard = Some(conn_val);
+                Ok(v)
+            }
+            Err(CoreError::ExecutionFailed(msg)) => {
+                // Server returned a clean RESP `-ERR` frame; stream remains synchronized.
+                *guard = Some(conn_val);
+                Err(CoreError::ExecutionFailed(msg))
+            }
             Err(CoreError::Transport(_)) => {
-                // Reconnect once automatically if idle Redis connection was dropped by server/proxy.
-                *guard = None;
+                // Reconnect once automatically if idle Redis connection was dropped or timed out.
+                drop(conn_val);
                 let mut fresh = RedisConn::connect(&$self.endpoint).await?;
                 let retry_res = {
                     let $conn = &mut fresh;
                     $body
                 };
-                if retry_res.is_ok() {
-                    *guard = Some(fresh);
+                match &retry_res {
+                    Ok(_) | Err(CoreError::ExecutionFailed(_)) => {
+                        *guard = Some(fresh);
+                    }
+                    Err(_) => {
+                        drop(fresh);
+                    }
                 }
                 retry_res
             }
-            Err(other) => Err(other),
+            Err(other) => {
+                drop(conn_val);
+                Err(other)
+            }
         }
     }};
 }
@@ -611,15 +644,13 @@ impl DbBackend for RedisBackend {
                 .send_command_checked(&["PING".to_string()])
                 .await?
                 .to_display_string();
-            let info = conn
+            let info = match conn
                 .send_command_raw(&["INFO".to_string(), "server".to_string()])
-                .await
-                .ok()
-                .and_then(|v| match v {
-                    RespValue::Error(_) => None,
-                    other => other.as_text(),
-                })
-                .unwrap_or_default();
+                .await?
+            {
+                RespValue::Error(_) => String::new(),
+                other => other.as_text().unwrap_or_default(),
+            };
             Ok((pong, info))
         })?;
 
@@ -646,20 +677,24 @@ impl DbBackend for RedisBackend {
     async fn list_databases(&self) -> CoreResult<Vec<DatabaseMeta>> {
         let default_db = self.endpoint.default_db;
         let (keyspace_raw, db_count_raw) = redis_retry!(self, conn, {
-            let ks = conn
+            let ks = match conn
                 .send_command_raw(&["INFO".to_string(), "keyspace".to_string()])
-                .await
-                .ok()
-                .and_then(|v| v.as_text())
-                .unwrap_or_default();
-            let cfg = conn
+                .await?
+            {
+                RespValue::Error(_) => String::new(),
+                other => other.as_text().unwrap_or_default(),
+            };
+            let cfg = match conn
                 .send_command_raw(&[
                     "CONFIG".to_string(),
                     "GET".to_string(),
                     "databases".to_string(),
                 ])
-                .await
-                .ok();
+                .await?
+            {
+                RespValue::Error(_) => None,
+                other => Some(other),
+            };
             Ok((ks, cfg))
         })?;
 

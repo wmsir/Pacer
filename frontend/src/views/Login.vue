@@ -128,7 +128,7 @@
                 <el-input
                   v-model="accountForm.password"
                   type="password"
-                  placeholder="请输入密码（预置演练账号密码：123456）"
+                  :placeholder="isDev ? '请输入密码（预置演练账号密码：123456）' : '请输入安全访问密码'"
                   show-password
                   size="large"
                   :prefix-icon="Lock"
@@ -309,8 +309,8 @@
                   <el-button link type="primary" size="small" @click="copyQrKey(qrInfo.qrKey)" style="font-size: 11px; padding: 0 4px;">复制</el-button>
                 </div>
 
-                <!-- 测试模拟扫码授权按钮 -->
-                <div class="mock-scan-area">
+                <!-- 测试模拟扫码授权按钮（仅开发环境可见） -->
+                <div v-if="isDev" class="mock-scan-area">
                   <el-button
                     type="success"
                     size="small"
@@ -327,8 +327,8 @@
             </div>
           </div>
 
-          <!-- 精致快速演练账号选择栏 (Horizontal Role Pills) -->
-          <div class="fast-account-strip">
+          <!-- 精致快速演练账号选择栏 (Horizontal Role Pills，仅开发环境可见) -->
+          <div v-if="isDev" class="fast-account-strip">
             <div class="strip-header">
               <span class="strip-title">演示账号</span>
               <span class="strip-hint">点击填入</span>
@@ -504,15 +504,22 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { User, Lock, Iphone, Key, Refresh, Check, Cellphone } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { sm2 } from 'sm-crypto'
-import { useUserStore } from '../store/user'
+import {
+  EXPLICIT_LOGOUT_KEY,
+  consumeSsoTokenFromUrl,
+  isJwtTokenNotExpired,
+  useUserStore,
+} from '../store/user'
 
+const isDev = import.meta.env.DEV
+const sm2EncryptionDisabled = import.meta.env.VITE_SM2_ENCRYPTION_ENABLED === 'false'
 const PUBLIC_KEY = import.meta.env.VITE_SM2_PUBLIC_KEY || '04fea943c0bb2c03cefbf0e26eab00b5c7266c3fb7f47e8e80401a2b614315f2b89b0ba40eea69d3322e9942b317a7ecf8415ed7c73b026c02e3f568f0acdcc94e'
 
 const router = useRouter()
@@ -523,15 +530,16 @@ const loading = ref(false)
 const sendLoading = ref(false)
 const countdown = ref(0)
 let timer: number | null = null
+let ssoRedirectTimer: number | null = null
 
 // 快速角色体验选中的 key
 const selectedRoleKey = ref('admin')
 
-// 账号密码表单
+// 账号密码表单（仅开发环境预填演练账号）
 const accountFormRef = ref<FormInstance>()
 const accountForm = reactive({
-  account: 'testadmin1',
-  password: '123456'
+  account: isDev ? 'testadmin1' : '',
+  password: isDev ? '123456' : ''
 })
 
 const accountRules = reactive<FormRules>({
@@ -595,12 +603,14 @@ const copyQrKey = (key: string) => {
 
 // 统一登录成功后角色路由分发
 const handleLoginSuccess = async (token: string, welcomeMsg?: string) => {
+  try { sessionStorage.removeItem(EXPLICIT_LOGOUT_KEY) } catch {}
   if (welcomeMsg) {
     ElMessage.success(welcomeMsg)
   } else {
     ElMessage.success('凭据校验通过，欢迎进入系统！')
   }
   userStore.token = token
+  userStore.userInfoAttempted = false
   localStorage.setItem('wmdb_token', token)
   await userStore.fetchUserInfo()
 
@@ -686,8 +696,9 @@ const stopQrPolling = () => {
   }
 }
 
-// 模拟扫码授权
+// 模拟扫码授权（仅开发环境可用）
 const handleMockScanConfirm = async () => {
+  if (!isDev) return
   if (!qrInfo.value || !qrInfo.value.qrKey) return
   mockScanLoading.value = true
   try {
@@ -714,12 +725,23 @@ const handleAccountLogin = async () => {
     loading.value = true
     try {
       let encryptedPassword = accountForm.password
-      try {
-        const pk = PUBLIC_KEY.startsWith('04') ? PUBLIC_KEY.substring(2) : PUBLIC_KEY
-        const cipher = sm2.doEncrypt(accountForm.password, pk, 1)
-        encryptedPassword = cipher.startsWith('04') ? cipher : '04' + cipher
-      } catch (e) {
-        console.warn('SM2 encryption failed, falling back to plaintext')
+      if (!sm2EncryptionDisabled) {
+        if (!PUBLIC_KEY) {
+          ElMessage.error('未配置 SM2 加密公钥，已拒绝明文提交密码')
+          return
+        }
+        try {
+          const pk = PUBLIC_KEY.startsWith('04') ? PUBLIC_KEY.substring(2) : PUBLIC_KEY
+          const cipher = sm2.doEncrypt(accountForm.password, pk, 1)
+          if (!cipher) {
+            throw new Error('SM2 密文生成为空')
+          }
+          encryptedPassword = cipher.startsWith('04') ? cipher : '04' + cipher
+        } catch (e) {
+          console.error('SM2 encryption failed:', e)
+          ElMessage.error('密码安全加密失败，已中止登录（禁止明文回退），请刷新页面重试')
+          return
+        }
       }
 
       const payload = {
@@ -754,9 +776,13 @@ const handleSendCode = async () => {
     const body = isEmail ? { email: target } : { phone: target }
 
     const res: any = await request.post(url, body)
-    const code = res.data?.code || '123456'
-    ElMessage.success(`安全验证码已发送（测试码：${code}）`)
+    const code = res.data?.code
+    ElMessage.success(code && isDev ? `安全验证码已发送（测试码：${code}）` : '安全验证码已发送，请查收')
 
+    if (timer) {
+      clearInterval(timer)
+      timer = null
+    }
     countdown.value = 60
     timer = window.setInterval(() => {
       countdown.value--
@@ -840,8 +866,12 @@ const handleSendEmailCode = async () => {
   sendEmailLoading.value = true
   try {
     const res: any = await request.post('/v1/auth/send-email-code', { email: registerForm.email.trim() })
-    const code = res.data?.code || '123456'
-    ElMessage.success(`安全验证码已发送至邮箱（测试码：${code}）`)
+    const code = res.data?.code
+    ElMessage.success(code && isDev ? `安全验证码已发送至邮箱（测试码：${code}）` : '安全验证码已发送至邮箱，请查收')
+    if (emailTimer) {
+      clearInterval(emailTimer)
+      emailTimer = null
+    }
     emailCountdown.value = 60
     emailTimer = window.setInterval(() => {
       emailCountdown.value--
@@ -881,8 +911,9 @@ const handleRegisterSubmit = async () => {
   })
 }
 
-// 快速填入演练角色账号
+// 快速填入演练角色账号（仅开发环境可用）
 const fillTestRole = (key: string, account: string, pass: string) => {
+  if (!isDev) return
   selectedRoleKey.value = key
   activeTab.value = 'account'
   accountForm.account = account
@@ -894,22 +925,52 @@ const fillTestRole = (key: string, account: string, pass: string) => {
 }
 
 onMounted(async () => {
-  // 1. 尝试从 URL 查询参数或 localStorage 探测 FWPT 统一通行证 (OneID SSO)
+  // 1. 尝试从 URL 查询参数/Hash 消费并立即擦除 sso_token，或从本地恢复未过期的 FWPT 通行证
   try {
-    const urlParams = new URLSearchParams(window.location.search)
-    const ssoToken = urlParams.get('sso_token') || localStorage.getItem('fwpt_token') || localStorage.getItem('pacer_token')
-    const userRaw = localStorage.getItem('fwpt_user')
-    if (ssoToken) {
-      localStorage.setItem('wmdb_token', ssoToken)
-      localStorage.setItem('pacer_token', ssoToken)
-      userStore.token = ssoToken
+    const urlSsoToken = consumeSsoTokenFromUrl()
+    let explicitLogout = false
+    try {
+      explicitLogout = Boolean(sessionStorage.getItem(EXPLICIT_LOGOUT_KEY))
+    } catch {}
+
+    let candidateToken: string | null = null
+    if (urlSsoToken) {
+      if (isJwtTokenNotExpired(urlSsoToken)) {
+        try { sessionStorage.removeItem(EXPLICIT_LOGOUT_KEY) } catch {}
+        candidateToken = urlSsoToken
+      } else {
+        ElMessage.warning('SSO 登录令牌已过期，请重新登录')
+      }
+    } else if (!explicitLogout) {
+      const savedToken = localStorage.getItem('fwpt_token') || localStorage.getItem('pacer_token')
+      if (savedToken) {
+        if (isJwtTokenNotExpired(savedToken)) {
+          candidateToken = savedToken
+        } else {
+          try {
+            localStorage.removeItem('fwpt_token')
+            localStorage.removeItem('pacer_token')
+          } catch {}
+        }
+      }
+    }
+
+    if (candidateToken) {
+      localStorage.setItem('wmdb_token', candidateToken)
+      userStore.token = candidateToken
+      userStore.userInfoAttempted = false
+      const userRaw = localStorage.getItem('fwpt_user')
       if (userRaw) {
         try {
           const user = JSON.parse(userRaw)
           if (user && (user.username || user.realName)) {
             ElMessage.success(`🎉 检测到 FWPT 统一通行证【${user.realName || user.username}】，已为您无缝授权！`)
-            // 超级管理员进入平台总览，其他角色进入新建工单
-            setTimeout(() => {
+            if (ssoRedirectTimer) {
+              clearTimeout(ssoRedirectTimer)
+              ssoRedirectTimer = null
+            }
+            ssoRedirectTimer = window.setTimeout(() => {
+              ssoRedirectTimer = null
               if (userStore.isAdmin || userStore.userRole?.toUpperCase() === 'ADMIN' || user.role === 'ADMIN') {
                 router.push('/dashboard')
               } else {
@@ -919,6 +980,9 @@ onMounted(async () => {
             return
           }
         } catch (e) {}
+      } else if (urlSsoToken) {
+        await handleLoginSuccess(candidateToken, '已通过统一 SSO 通行证授权登入')
+        return
       }
     }
   } catch (err) {}
@@ -928,8 +992,20 @@ onMounted(async () => {
   }
 })
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
   stopQrPolling()
+  if (timer) {
+    clearInterval(timer)
+    timer = null
+  }
+  if (emailTimer) {
+    clearInterval(emailTimer)
+    emailTimer = null
+  }
+  if (ssoRedirectTimer) {
+    clearTimeout(ssoRedirectTimer)
+    ssoRedirectTimer = null
+  }
 })
 </script>
 

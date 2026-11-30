@@ -1,0 +1,13 @@
+# 仅限本地开发 (dev / local profile) 使用的非生产默认配置
+wmdb:
+  jwt:
+    secret: ${WMDB_JWT_SECRET:DevOnlyLocalJwtSecretKeyDoNotUseInProduction2026!!}
+  db:
+    aes-key: ${WMDB_DB_AES_KEY:DevOnlyLocalDbAesKeyDoNotUseInProd!}
+  security:
+    allow-dev-defaults: true
+    allow-http-outbound: true
+  ai:
+    allow-local-ollama: true
+  seed-test-data:
+    enabled: ${WMDB_SEED_TEST_DATA:false}

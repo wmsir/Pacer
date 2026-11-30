@@ -7,10 +7,13 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
+import java.util.Locale;
+
 /**
  * 全局异常处理类
- *
- * @author wm
+ * <p>
+ * 脱敏所有非业务 RuntimeException 与 SQL/JDBC/JVM 内部异常信息，禁止向客户端泄漏表结构、驱动或堆栈细节。
+ * </p>
  */
 @Slf4j
 @RestControllerAdvice
@@ -19,7 +22,6 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Result<Void>> handleException(Exception e) {
         log.error("系统异常: ", e);
-        // B0500: 系统执行出错
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(Result.error("B0500", "系统内部异常，请联系管理员"));
     }
@@ -34,28 +36,57 @@ public class GlobalExceptionHandler {
             status = HttpStatus.FORBIDDEN;
         } else if ("A0404".equals(code)) {
             status = HttpStatus.NOT_FOUND;
+        } else if ("A0429".equals(code)) {
+            status = HttpStatus.TOO_MANY_REQUESTS;
         }
         log.warn("业务异常: code={}, message={}", code, e.getMessage());
         return ResponseEntity.status(status)
-                .body(Result.error(code, e.getMessage()));
+                .body(Result.error(code, sanitizeClientMessage(e.getMessage(), "请求处理失败")));
     }
 
     @ExceptionHandler(RuntimeException.class)
     public ResponseEntity<Result<Void>> handleRuntimeException(RuntimeException e) {
-        String msg = e.getMessage() != null ? e.getMessage() : "请求处理失败";
-        if ("未登录或登录凭据已过期".equals(msg)) {
-            log.warn("认证拒止: {}", msg);
+        String rawMsg = e.getMessage();
+        if ("未登录或登录凭据已过期".equals(rawMsg)) {
+            log.warn("认证拒止: {}", rawMsg);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                    .body(Result.error("A0220", msg));
+                    .body(Result.error("A0220", rawMsg));
         }
-        if ("账号不存在或密码错误".equals(msg)) {
-            log.warn("登录校验失败: {}", msg);
+        if ("账号不存在或密码错误".equals(rawMsg)) {
+            log.warn("登录校验失败: {}", rawMsg);
             return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                    .body(Result.error("A0400", msg));
+                    .body(Result.error("A0400", rawMsg));
+        }
+        if (rawMsg != null && rawMsg.contains("操作过于频繁")) {
+            log.warn("触发限流: {}", rawMsg);
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Result.error("A0429", "操作过于频繁，请稍后再试！"));
         }
         log.error("运行时异常: ", e);
-        // A0400: 用户请求参数错误/校验未通过
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(Result.error("A0400", msg));
+                .body(Result.error("A0400", "请求处理失败，请检查参数或联系管理员"));
+    }
+
+    public static String sanitizeClientMessage(String msg, String fallback) {
+        if (msg == null || msg.trim().isEmpty()) {
+            return fallback;
+        }
+        String lower = msg.toLowerCase(Locale.ROOT);
+        if (lower.contains("sqlsyntaxerrorexception")
+                || lower.contains("sqlexception")
+                || lower.contains("jdbc:")
+                || lower.contains("com.mysql.")
+                || lower.contains("org.springframework.")
+                || lower.contains("org.apache.")
+                || lower.contains("java.lang.")
+                || lower.contains("java.sql.")
+                || lower.contains("communications link failure")
+                || lower.contains("access denied for user")
+                || lower.contains("unknown column")
+                || lower.contains("stacktrace")
+                || msg.length() > 300) {
+            return fallback;
+        }
+        return msg;
     }
 }

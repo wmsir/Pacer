@@ -779,7 +779,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, computed, markRaw, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -798,6 +798,10 @@ import {
   type WebTableMeta,
   type WebColumnMeta
 } from '../utils/monacoSqlCompletion'
+import {
+  capSqlForStorage,
+  getScopedSqlStorageKey
+} from '../utils/sqlCompletionCache'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -883,8 +887,11 @@ const completionTables = computed<WebTableMeta[]>(() =>
   }))
 )
 
+let sidebarLayoutTimer: ReturnType<typeof setTimeout> | null = null
 watch(isTableSidebarCollapsed, () => {
-  setTimeout(() => {
+  if (sidebarLayoutTimer) clearTimeout(sidebarLayoutTimer)
+  sidebarLayoutTimer = setTimeout(() => {
+    sidebarLayoutTimer = null
     sqlEditorRef.value?.layout()
   }, 240)
 })
@@ -924,22 +931,22 @@ const createQueryTab = (sql: string, nameHint?: string): string => {
   return newName
 }
 
-// ==================== 查询窗口与实例/库选择的本地持久化 ====================
-const LS_TABS = 'pacer.dataQuery.tabs'
-const LS_ACTIVE_TAB = 'pacer.dataQuery.activeTabId'
-const LS_INSTANCE = 'pacer.dataQuery.lastInstanceId'
-const LS_DB = 'pacer.dataQuery.lastDbName'
-const LS_HISTORY = 'pacer.dataQuery.history'
+// ==================== 查询窗口与实例/库选择的本地持久化（按 tenantId:userId 隔离） ====================
 const MAX_LOCAL_HISTORY = 100
+const MAX_PERSISTED_TABS = 20
 
-const readLs = (key: string): string | null => {
-  try { return localStorage.getItem(key) } catch { return null }
+const scopedLsKey = (suffix: string): string =>
+  getScopedSqlStorageKey(suffix, userStore.userInfo?.id ?? userStore.userInfo?.username)
+
+const readLs = (suffix: string): string | null => {
+  try { return localStorage.getItem(scopedLsKey(suffix)) } catch { return null }
 }
 
 // ==================== W3：SQL 查询历史（本地 + 服务端审计） ====================
 const loadLocalHistory = (): LocalQueryHistoryItem[] => {
+  if (!userStore.token) return []
   try {
-    const raw = readLs(LS_HISTORY)
+    const raw = readLs('dataQuery.history')
     if (!raw) return []
     const arr = JSON.parse(raw)
     if (!Array.isArray(arr)) return []
@@ -952,7 +959,7 @@ const loadLocalHistory = (): LocalQueryHistoryItem[] => {
         instanceId: item.instanceId ?? '',
         instanceName: String(item.instanceName || ''),
         dbName: String(item.dbName || ''),
-        sql: String(item.sql),
+        sql: capSqlForStorage(String(item.sql)),
         success: Boolean(item.success),
         totalRows: Number(item.totalRows) || 0,
         durationMs: Number(item.durationMs) || 0
@@ -998,8 +1005,13 @@ watch(canViewServerHistory, (allowed) => {
 })
 
 const saveLocalHistory = () => {
+  if (!userStore.token) return
   try {
-    localStorage.setItem(LS_HISTORY, JSON.stringify(localHistory.value.slice(0, MAX_LOCAL_HISTORY)))
+    const trimmedList = localHistory.value.slice(0, MAX_LOCAL_HISTORY).map(item => ({
+      ...item,
+      sql: capSqlForStorage(item.sql)
+    }))
+    localStorage.setItem(scopedLsKey('dataQuery.history'), JSON.stringify(trimmedList))
   } catch {}
 }
 
@@ -1009,7 +1021,7 @@ const recordLocalHistory = (entry: {
   totalRows: number
   durationMs: number
 }) => {
-  const trimmedSql = (entry.sql || '').trim()
+  const trimmedSql = capSqlForStorage((entry.sql || '').trim())
   if (!trimmedSql) return
   const newItem: LocalQueryHistoryItem = {
     id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1066,8 +1078,10 @@ const clearLocalHistory = async () => {
   } catch {}
 }
 
+let serverHistorySeq = 0
 const fetchServerHistory = async () => {
   if (!canViewServerHistory.value) return
+  const seq = ++serverHistorySeq
   serverHistoryLoading.value = true
   serverHistoryError.value = ''
   try {
@@ -1086,10 +1100,12 @@ const fetchServerHistory = async () => {
       params,
       silentError: true
     } as any)
+    if (seq !== serverHistorySeq) return
     const records = res?.data?.records
     serverHistoryList.value = Array.isArray(records) ? records : []
     serverHistoryLoaded.value = true
   } catch (err: any) {
+    if (seq !== serverHistorySeq) return
     const status = err?.response?.status
     if (status === 403) {
       serverHistoryError.value = '当前账号无权查看服务端查询记录（需要 ADMIN / DBA / AUDITOR 角色）'
@@ -1098,7 +1114,9 @@ const fetchServerHistory = async () => {
     }
     serverHistoryList.value = []
   } finally {
-    serverHistoryLoading.value = false
+    if (seq === serverHistorySeq) {
+      serverHistoryLoading.value = false
+    }
   }
 }
 
@@ -1140,25 +1158,33 @@ const formatHistoryTime = (value?: string | number): string => {
 }
 
 // 启动时读取上次的实例与库（仅在仍存在于列表中时恢复）
-const savedInstanceId = readLs(LS_INSTANCE)
-const savedDbName = readLs(LS_DB)
+const savedInstanceId = readLs('dataQuery.lastInstanceId')
+const savedDbName = readLs('dataQuery.lastDbName')
 
 const restoreQueryTabs = () => {
+  if (!userStore.token) return
   try {
-    const raw = readLs(LS_TABS)
+    const raw = readLs('dataQuery.tabs')
     if (!raw) return
     const arr = JSON.parse(raw)
     if (!Array.isArray(arr) || arr.length === 0) return
     const restored = arr
       .filter((t: any) => t && typeof t.id === 'string' && t.id)
-      .map((t: any) => makeQueryTab(t.id, typeof t.name === 'string' && t.name ? t.name : '查询窗口', typeof t.sql === 'string' ? t.sql : ''))
+      .slice(0, MAX_PERSISTED_TABS)
+      .map((t: any) =>
+        makeQueryTab(
+          t.id,
+          typeof t.name === 'string' && t.name ? t.name : '查询窗口',
+          typeof t.sql === 'string' ? capSqlForStorage(t.sql) : ''
+        )
+      )
     if (restored.length === 0) return
     queryTabs.value = restored
     tabCounter = Math.max(restored.length, ...restored.map(t => {
       const m = /查询窗口\s*(\d+)$/.exec(t.name)
       return m ? parseInt(m[1], 10) : 0
     }))
-    const savedActive = readLs(LS_ACTIVE_TAB)
+    const savedActive = readLs('dataQuery.activeTabId')
     activeTabId.value = savedActive && restored.some(t => t.id === savedActive) ? savedActive : restored[0].id
   } catch {
     // 本地数据损坏时忽略
@@ -1167,28 +1193,63 @@ const restoreQueryTabs = () => {
 restoreQueryTabs()
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null
+const tabsDirtyVersion = ref(0)
+
 const persistNow = () => {
   if (persistTimer) {
     clearTimeout(persistTimer)
     persistTimer = null
   }
+  if (!userStore.token) return
   try {
-    localStorage.setItem(LS_TABS, JSON.stringify(queryTabs.value.map(t => ({ id: t.id, name: t.name, sql: t.sql }))))
-    localStorage.setItem(LS_ACTIVE_TAB, activeTabId.value)
+    const persistedTabs = queryTabs.value.slice(0, MAX_PERSISTED_TABS).map(t => ({
+      id: t.id,
+      name: t.name,
+      sql: capSqlForStorage(t.sql)
+    }))
+    localStorage.setItem(scopedLsKey('dataQuery.tabs'), JSON.stringify(persistedTabs))
+    localStorage.setItem(scopedLsKey('dataQuery.activeTabId'), activeTabId.value)
     if (selectedInstanceId.value !== '' && selectedInstanceId.value !== null && selectedInstanceId.value !== undefined) {
-      localStorage.setItem(LS_INSTANCE, String(selectedInstanceId.value))
+      localStorage.setItem(scopedLsKey('dataQuery.lastInstanceId'), String(selectedInstanceId.value))
     }
     if (selectedDbName.value) {
-      localStorage.setItem(LS_DB, selectedDbName.value)
+      localStorage.setItem(scopedLsKey('dataQuery.lastDbName'), selectedDbName.value)
     }
   } catch {}
 }
 
 watch(
-  () => [queryTabs.value.map(t => `${t.id}\u0000${t.name}\u0000${t.sql}`).join('\u0001'), activeTabId.value, selectedInstanceId.value, selectedDbName.value],
+  () => [
+    currentTab.value?.sql,
+    currentTab.value?.name,
+    queryTabs.value.length,
+    activeTabId.value,
+    selectedInstanceId.value,
+    selectedDbName.value,
+    tabsDirtyVersion.value
+  ],
   () => {
+    if (!userStore.token) return
     if (persistTimer) clearTimeout(persistTimer)
     persistTimer = setTimeout(persistNow, 500)
+  }
+)
+
+const tabQuerySeqMap = new Map<string, number>()
+
+watch(
+  () => userStore.token,
+  (nextToken) => {
+    if (!nextToken) {
+      if (persistTimer) {
+        clearTimeout(persistTimer)
+        persistTimer = null
+      }
+      localHistory.value = []
+      queryTabs.value = [makeQueryTab('tab_1', '查询窗口 1', '')]
+      activeTabId.value = 'tab_1'
+      tabQuerySeqMap.clear()
+    }
   }
 )
 
@@ -1248,11 +1309,13 @@ const handleTabEdit = (targetName: any, action: 'add' | 'remove') => {
     }
     const idx = queryTabs.value.findIndex(t => t.id === targetName)
     if (idx !== -1) {
+      tabQuerySeqMap.delete(String(targetName))
       queryTabs.value.splice(idx, 1)
       if (activeTabId.value === targetName) {
         const nextTab = queryTabs.value[idx] || queryTabs.value[idx - 1]
         activeTabId.value = nextTab.id
       }
+      tabsDirtyVersion.value += 1
     }
   }
 }
@@ -1268,6 +1331,7 @@ const handleRenameTab = async (tab: QueryTabItem) => {
     })
     if (value && value.trim()) {
       tab.name = value.trim()
+      tabsDirtyVersion.value += 1
       ElMessage.success('重命名成功')
     }
   } catch (e) {}
@@ -1355,14 +1419,22 @@ const isQueryExportSupported = computed(() => {
 
 const openInNewWindow = () => {
   const href = router.resolve('/data-query').href
-  window.open(href, '_blank')
+  window.open(href, '_blank', 'noopener,noreferrer')
 }
+
+let instancesLoadSeq = 0
+let dbLoadSeq = 0
+let tableLoadSeq = 0
+let columnLoadSeq = 0
+let explainReqSeq = 0
 
 // 加载实例列表
 const loadInstances = async () => {
+  const seq = ++instancesLoadSeq
   instancesLoading.value = true
   try {
     const res: any = await request.get('/v1/instance/list')
+    if (seq !== instancesLoadSeq) return
     instances.value = Array.isArray(res.data) ? res.data : []
     if (instances.value.length > 0) {
       // 优先恢复上次选择的实例（仍存在时），否则默认第一个
@@ -1374,18 +1446,25 @@ const loadInstances = async () => {
       await loadDatabases(target.id, restoredInst ? savedDbName : null)
     }
   } catch (err) {
+    if (seq !== instancesLoadSeq) return
     console.error('Failed to load instances', err)
   } finally {
-    instancesLoading.value = false
+    if (seq === instancesLoadSeq) {
+      instancesLoading.value = false
+    }
   }
 }
 
 // 加载数据库列表
 const loadDatabases = async (instanceId: number | string, preferredDb?: string | null) => {
   if (!instanceId) return
+  const seq = ++dbLoadSeq
+  tableLoadSeq++
+  columnLoadSeq++
   databasesLoading.value = true
   try {
-    const res: any = await request.get(`/v1/instance/${instanceId}/databases`)
+    const res: any = await request.get(`/v1/instance/${encodeURIComponent(String(instanceId))}/databases`)
+    if (seq !== dbLoadSeq) return
     availableDatabases.value = Array.isArray(res.data) ? res.data : []
     if (availableDatabases.value.length > 0) {
       const targetDb = preferredDb && availableDatabases.value.includes(preferredDb) ? preferredDb : availableDatabases.value[0]
@@ -1394,23 +1473,34 @@ const loadDatabases = async (instanceId: number | string, preferredDb?: string |
     } else {
       selectedDbName.value = ''
       tableList.value = []
+      currentActiveTable.value = ''
+      tableColumnsData.value = []
     }
   } catch (err) {
+    if (seq !== dbLoadSeq) return
     console.error('Failed to load databases', err)
   } finally {
-    databasesLoading.value = false
+    if (seq === dbLoadSeq) {
+      databasesLoading.value = false
+    }
   }
 }
 
 // 加载指定库的数据表列表
 const loadTablesForDb = async (dbName: string) => {
   if (!selectedInstanceId.value || !dbName) return
+  const instId = selectedInstanceId.value
+  const seq = ++tableLoadSeq
+  columnLoadSeq++
   tablesLoading.value = true
   try {
-    const res: any = await request.get(`/v1/instance/${selectedInstanceId.value}/databases/${dbName}/tables`)
+    const res: any = await request.get(
+      `/v1/instance/${encodeURIComponent(String(instId))}/databases/${encodeURIComponent(dbName)}/tables`
+    )
+    if (seq !== tableLoadSeq || String(selectedInstanceId.value) !== String(instId) || selectedDbName.value !== dbName) return
     tableList.value = Array.isArray(res.data) ? res.data : []
     if (tableList.value.length > 0) {
-      seedWebTablesCache(selectedInstanceId.value, dbName, tableList.value)
+      seedWebTablesCache(instId, dbName, tableList.value)
       currentActiveTable.value = tableList.value[0].tableName
       if (!currentTab.value.sql) {
         currentTab.value.sql = buildSelectSql(tableList.value[0].tableName, queryLimit.value)
@@ -1421,33 +1511,47 @@ const loadTablesForDb = async (dbName: string) => {
       tableColumnsData.value = []
     }
   } catch (err) {
+    if (seq !== tableLoadSeq) return
     console.error('Failed to load tables', err)
     tableList.value = []
   } finally {
-    tablesLoading.value = false
+    if (seq === tableLoadSeq) {
+      tablesLoading.value = false
+    }
   }
 }
 
 // 加载指定表的字段元数据
 const loadTableColumns = async (tableName: string) => {
   if (!selectedInstanceId.value || !selectedDbName.value || !tableName) return
+  const instId = selectedInstanceId.value
+  const dbName = selectedDbName.value
+  const seq = ++columnLoadSeq
   columnsLoading.value = true
   try {
-    const res: any = await request.get(`/v1/instance/${selectedInstanceId.value}/databases/${selectedDbName.value}/tables/${tableName}/columns`)
+    const res: any = await request.get(
+      `/v1/instance/${encodeURIComponent(String(instId))}/databases/${encodeURIComponent(dbName)}/tables/${encodeURIComponent(tableName)}/columns`
+    )
+    if (seq !== columnLoadSeq || String(selectedInstanceId.value) !== String(instId) || selectedDbName.value !== dbName) return
     tableColumnsData.value = Array.isArray(res.data) ? res.data : []
     if (tableColumnsData.value.length > 0) {
-      seedWebColumnsCache(selectedInstanceId.value, selectedDbName.value, tableName, tableColumnsData.value)
+      seedWebColumnsCache(instId, dbName, tableName, tableColumnsData.value)
     }
   } catch (err) {
+    if (seq !== columnLoadSeq) return
     console.error('Failed to load columns', err)
     tableColumnsData.value = []
   } finally {
-    columnsLoading.value = false
+    if (seq === columnLoadSeq) {
+      columnsLoading.value = false
+    }
   }
 }
 
 const resetTabResultState = (tab?: QueryTabItem) => {
   if (!tab) return
+  tabQuerySeqMap.set(tab.id, (tabQuerySeqMap.get(tab.id) ?? 0) + 1)
+  tab.loading = false
   tab.result = null
   tab.resultVersion++
   tab.sortProp = ''
@@ -1514,7 +1618,8 @@ const populateResultColumnMeta = async (
   tab: QueryTabItem,
   instanceId: number | string,
   dbName: string,
-  sql: string
+  sql: string,
+  expectedQuerySeq: number
 ) => {
   if (!instanceId || !dbName || !sql) {
     tab.queriedTables = []
@@ -1535,6 +1640,7 @@ const populateResultColumnMeta = async (
     const colLists = await Promise.all(
       canonTables.map(tbl => fetchWebColumnsCached(instanceId, dbName, tbl))
     )
+    if (tabQuerySeqMap.get(tab.id) !== expectedQuerySeq) return
     const map: Record<string, WebColumnMeta> = {}
     for (const cols of colLists) {
       for (const col of cols) {
@@ -1572,6 +1678,8 @@ const handleExecuteQuery = async (sqlOverride?: string) => {
   }
 
   const tab = currentTab.value
+  const querySeq = (tabQuerySeqMap.get(tab.id) ?? 0) + 1
+  tabQuerySeqMap.set(tab.id, querySeq)
   const instanceIdSnapshot = selectedInstanceId.value
   const dbNameSnapshot = selectedDbName.value
   const startedAt = Date.now()
@@ -1589,22 +1697,30 @@ const handleExecuteQuery = async (sqlOverride?: string) => {
       limit: queryLimit.value
     }
     const res: any = await request.post('/v1/ticket/query', payload)
-    tab.result = res.data
-    const durationMs = Number(res.data?.durationMs ?? (Date.now() - startedAt))
-    const totalRows = Number(res.data?.totalRows ?? res.data?.rows?.length ?? 0)
+    if (tabQuerySeqMap.get(tab.id) !== querySeq) return
+    const rawData = res.data
+    if (rawData && Array.isArray(rawData.rows)) {
+      rawData.rows = markRaw(
+        rawData.rows.map((row: any) => (row && typeof row === 'object' ? markRaw(row) : row))
+      )
+    }
+    tab.result = rawData && typeof rawData === 'object' ? markRaw(rawData) : rawData
+    const durationMs = Number(rawData?.durationMs ?? (Date.now() - startedAt))
+    const totalRows = Number(rawData?.totalRows ?? rawData?.rows?.length ?? 0)
     recordLocalHistory({
       sql: sqlToRun,
-      success: Boolean(res.data?.success),
-      totalRows: res.data?.success ? totalRows : 0,
+      success: Boolean(rawData?.success),
+      totalRows: rawData?.success ? totalRows : 0,
       durationMs
     })
-    if (res.data?.success) {
-      populateResultColumnMeta(tab, instanceIdSnapshot, dbNameSnapshot, sqlToRun)
+    if (rawData?.success) {
+      populateResultColumnMeta(tab, instanceIdSnapshot, dbNameSnapshot, sqlToRun, querySeq)
       ElMessage.success(`【${tab.name}】查询成功，耗时 ${durationMs}ms，共返回 ${totalRows} 行数据`)
     } else {
-      ElMessage.error(res.data?.errorMessage || '查询执行报错')
+      ElMessage.error(rawData?.errorMessage || '查询执行报错')
     }
   } catch (err: any) {
+    if (tabQuerySeqMap.get(tab.id) !== querySeq) return
     console.error('Execute query failed', err)
     recordLocalHistory({
       sql: sqlToRun,
@@ -1620,7 +1736,9 @@ const handleExecuteQuery = async (sqlOverride?: string) => {
       }
     }
   } finally {
-    tab.loading = false
+    if (tabQuerySeqMap.get(tab.id) === querySeq) {
+      tab.loading = false
+    }
   }
 }
 
@@ -1640,6 +1758,7 @@ const handleExecuteExplain = async () => {
     return
   }
 
+  const seq = ++explainReqSeq
   explainLoading.value = true
   try {
     const payload = {
@@ -1648,6 +1767,7 @@ const handleExecuteExplain = async () => {
       sql: explainSql
     }
     const res: any = await request.post('/v1/ticket/explain', payload)
+    if (seq !== explainReqSeq) return
     if (res.data && res.data.success) {
       explainResult.value = res.data
       explainDialogVisible.value = true
@@ -1656,11 +1776,14 @@ const handleExecuteExplain = async () => {
       ElMessage.error(res.data?.errorMessage || '执行计划生成失败')
     }
   } catch (err: any) {
+    if (seq !== explainReqSeq) return
     if (!(err as any)?.__toastShown) {
       ElMessage.error(err?.response?.data?.message || err?.message || '生成执行计划异常')
     }
   } finally {
-    explainLoading.value = false
+    if (seq === explainReqSeq) {
+      explainLoading.value = false
+    }
   }
 }
 
@@ -1887,6 +2010,17 @@ const handleCopyRowJson = async (row: any) => {
   }
 }
 
+const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]/
+
+const escapeCsvCell = (value: unknown): string => {
+  if (value === null || value === undefined) return ''
+  let s = typeof value === 'object' ? JSON.stringify(value) : String(value)
+  if (CSV_FORMULA_PREFIX_RE.test(s)) {
+    s = `'${s}`
+  }
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+}
+
 const handleExportCsv = () => {
   if (!isQueryExportSupported.value) {
     ElMessage.error('当前数据库实例未开启【支持数据导出】权限，严禁导出脱库！')
@@ -1900,11 +2034,11 @@ const handleExportCsv = () => {
   const cols = curRes.columns || []
   const rows = curRes.rows || []
 
-  let csvContent = '\uFEFF' + cols.join(',') + '\n'
-  rows.forEach((r: any) => {
-    const line = cols.map((c: string) => `"${String(r[c] !== undefined && r[c] !== null ? r[c] : '').replace(/"/g, '""')}"`).join(',')
-    csvContent += line + '\n'
-  })
+  const headerLine = cols.map((c: string) => escapeCsvCell(c)).join(',')
+  const dataLines = rows.map((r: any) =>
+    cols.map((c: string) => escapeCsvCell(r?.[c])).join(',')
+  )
+  const csvContent = '\uFEFF' + [headerLine, ...dataLines].join('\n') + '\n'
 
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
@@ -1975,6 +2109,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', persistNow)
+  if (sidebarLayoutTimer) {
+    clearTimeout(sidebarLayoutTimer)
+    sidebarLayoutTimer = null
+  }
   if (persistTimer) persistNow()
 })
 </script>

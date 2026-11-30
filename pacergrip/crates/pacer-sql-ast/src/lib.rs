@@ -60,13 +60,14 @@ pub struct ScriptAnalysis {
     pub total_expected_rows_hint: Option<i64>,
 }
 
-/// Splits and analyzes a SQL script using `sqlparser` (with lexical fallback for proprietary dialects).
+/// Splits and analyzes a SQL script using `sqlparser` (with fail-closed lexical inspection).
 pub fn analyze_sql(sql: &str, db_type: &DbEngineType) -> ScriptAnalysis {
     if matches!(db_type, DbEngineType::Redis) {
         return analyze_redis_script(sql);
     }
 
-    let raw_chunks = split_sql_statements_for_dialect(sql, db_type);
+    let rules = DialectLexRules::for_engine(db_type);
+    let raw_chunks = split_sql_statements_with_rules(sql, rules);
     let dialect = dialect_for_engine(db_type);
 
     let mut statements = Vec::new();
@@ -75,8 +76,8 @@ pub fn analyze_sql(sql: &str, db_type: &DbEngineType) -> ScriptAnalysis {
         if trimmed.is_empty() {
             continue;
         }
-        let body = strip_sql_comments_for_dialect(trimmed, db_type);
-        if body.trim().is_empty() {
+        let (body, has_unclosed) = strip_sql_comments_with_rules(trimmed, rules);
+        if body.trim().is_empty() && !has_unclosed {
             continue;
         }
 
@@ -86,11 +87,35 @@ pub fn analyze_sql(sql: &str, db_type: &DbEngineType) -> ScriptAnalysis {
             stmt_index,
             trimmed.to_string(),
             &body,
+            has_unclosed,
             expected_rows_hint,
             dialect.as_ref(),
             db_type,
         );
         statements.push(analysis);
+    }
+
+    // Fail-closed: if the whole input still has non-empty executable tokens after stripping real
+    // comments/whitespace (or an unclosed comment/quote) yet produced zero statements, emit an
+    // explicit `Unknown` entry so read-only / governance guards never treat it as `ReadOnly`.
+    if statements.is_empty() {
+        let (whole_clean, whole_unclosed) = strip_sql_comments_with_rules(sql, rules);
+        if !whole_clean.trim().is_empty() || whole_unclosed {
+            statements.push(StatementAnalysis {
+                index: 0,
+                sql: sql.trim().to_string(),
+                access_kind: SqlAccessKind::Unknown,
+                statement_type: "UNPARSED".to_string(),
+                expected_rows_hint: extract_expected_rows_hint(sql),
+                warnings: vec![SqlRiskWarning {
+                    code: "UNPARSED_SQL".to_string(),
+                    level: RiskLevel::High,
+                    message: "SQL 包含未闭合注释/引号或无法切分的非空内容，按安全优先策略归类为 UNKNOWN"
+                        .to_string(),
+                    statement_index: 0,
+                }],
+            });
+        }
     }
 
     let overall_kind = aggregate_access_kind(&statements);
@@ -137,6 +162,10 @@ struct DialectLexRules {
     backslash_escapes_in_single_quote: bool,
     allow_e_string: bool,
     dollar_quoting: bool,
+    mysql_hash_comment: bool,
+    mysql_executable_comment: bool,
+    nested_block_comments: bool,
+    bracket_identifiers: bool,
 }
 
 impl DialectLexRules {
@@ -145,28 +174,98 @@ impl DialectLexRules {
             DbEngineType::MySql
             | DbEngineType::MariaDb
             | DbEngineType::TiDb
-            | DbEngineType::OceanBase
-            | DbEngineType::ClickHouse => Self {
+            | DbEngineType::OceanBase => Self {
                 backslash_escapes_in_single_quote: true,
                 allow_e_string: false,
                 dollar_quoting: false,
+                mysql_hash_comment: true,
+                mysql_executable_comment: true,
+                nested_block_comments: false,
+                bracket_identifiers: false,
+            },
+            DbEngineType::ClickHouse => Self {
+                backslash_escapes_in_single_quote: true,
+                allow_e_string: false,
+                dollar_quoting: false,
+                mysql_hash_comment: false,
+                mysql_executable_comment: false,
+                nested_block_comments: false,
+                bracket_identifiers: false,
             },
             DbEngineType::PostgreSql | DbEngineType::OpenGauss | DbEngineType::Kingbase => Self {
                 backslash_escapes_in_single_quote: false,
                 allow_e_string: true,
                 dollar_quoting: true,
+                mysql_hash_comment: false,
+                mysql_executable_comment: false,
+                nested_block_comments: true,
+                bracket_identifiers: false,
             },
-            DbEngineType::Sqlite
-            | DbEngineType::SqlServer
-            | DbEngineType::Oracle
+            DbEngineType::SqlServer => Self {
+                backslash_escapes_in_single_quote: false,
+                allow_e_string: false,
+                dollar_quoting: false,
+                mysql_hash_comment: false,
+                mysql_executable_comment: false,
+                nested_block_comments: true,
+                bracket_identifiers: true,
+            },
+            DbEngineType::Sqlite => Self {
+                backslash_escapes_in_single_quote: false,
+                allow_e_string: false,
+                dollar_quoting: false,
+                mysql_hash_comment: false,
+                mysql_executable_comment: false,
+                nested_block_comments: false,
+                bracket_identifiers: true,
+            },
+            DbEngineType::Oracle
             | DbEngineType::Dameng
             | DbEngineType::Redis
             | DbEngineType::Unknown(_) => Self {
                 backslash_escapes_in_single_quote: false,
                 allow_e_string: false,
                 dollar_quoting: false,
+                mysql_hash_comment: false,
+                mysql_executable_comment: false,
+                nested_block_comments: false,
+                bracket_identifiers: false,
             },
         }
+    }
+}
+
+/// Detects MySQL (`/*!...*/`, `/*!50000 ...*/`) and MariaDB (`/*M!...*/`, `/*M!100300 ...*/`)
+/// executable comment opening prefixes and returns the prefix length to skip so inner SQL is analyzed.
+fn mysql_exec_comment_prefix_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'/') || bytes.get(pos + 1) != Some(&b'*') {
+        return None;
+    }
+    let mut j = if bytes.get(pos + 2) == Some(&b'!') {
+        pos + 3
+    } else if bytes.get(pos + 2) == Some(&b'M') && bytes.get(pos + 3) == Some(&b'!') {
+        pos + 4
+    } else {
+        return None;
+    };
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    Some(j - pos)
+}
+
+/// Checks whether `--` at `pos` begins a line comment in the active dialect.
+/// MySQL requires whitespace, a control character, or EOF immediately after `--`.
+fn is_dash_line_comment(bytes: &[u8], pos: usize, rules: DialectLexRules) -> bool {
+    if bytes.get(pos) != Some(&b'-') || bytes.get(pos + 1) != Some(&b'-') {
+        return false;
+    }
+    if !rules.mysql_hash_comment {
+        return true;
+    }
+    match bytes.get(pos + 2) {
+        None => true,
+        Some(&b) => b.is_ascii_whitespace() || b.is_ascii_control(),
     }
 }
 
@@ -220,12 +319,23 @@ fn analyze_single_statement(
     index: usize,
     raw_sql: String,
     clean_body: &str,
+    has_unclosed: bool,
     expected_rows_hint: Option<i64>,
     dialect: &dyn Dialect,
     db_type: &DbEngineType,
 ) -> StatementAnalysis {
     let mut warnings = Vec::new();
     let rules = DialectLexRules::for_engine(db_type);
+
+    if has_unclosed {
+        warnings.push(SqlRiskWarning {
+            code: "UNCLOSED_SQL_TOKEN".to_string(),
+            level: RiskLevel::High,
+            message: "SQL 包含未闭合的字符串、引号标识符或块注释，按安全优先策略拦截只读放行"
+                .to_string(),
+            statement_index: index,
+        });
+    }
 
     match Parser::parse_sql(dialect, clean_body) {
         Ok(parsed) if !parsed.is_empty() => {
@@ -249,6 +359,10 @@ fn analyze_single_statement(
                     statement_index: index,
                 });
             }
+            if has_unclosed && matches!(overall_kind, SqlAccessKind::ReadOnly) {
+                overall_kind = SqlAccessKind::Unknown;
+                overall_type = "UNPARSED".to_string();
+            }
             StatementAnalysis {
                 index,
                 sql: raw_sql,
@@ -258,7 +372,74 @@ fn analyze_single_statement(
                 warnings,
             }
         }
-        _ => classify_lexically_with_rules(index, raw_sql, clean_body, expected_rows_hint, dialect, rules),
+        _ => {
+            // Re-split `clean_body` (which may have unwrapped MySQL `/*!...*/` containing `;`)
+            // so any embedded write/DDL/admin statement is caught with accurate severity, while
+            // strictly fail-closing unparsed SQL to `Unknown` (NEVER `ReadOnly`).
+            let sub_chunks = split_sql_statements_with_rules(clean_body, rules);
+            let mut best_kind = SqlAccessKind::Unknown;
+            let mut best_type = "UNPARSED".to_string();
+            let mut saw_any = false;
+
+            let candidates: Vec<&str> = if sub_chunks.len() > 1 {
+                sub_chunks.iter().map(String::as_str).collect()
+            } else {
+                vec![clean_body]
+            };
+
+            for sub in candidates {
+                let sub_trimmed = sub.trim();
+                if sub_trimmed.is_empty() {
+                    continue;
+                }
+                saw_any = true;
+                let sub_analysis = classify_lexically_with_rules(
+                    index,
+                    raw_sql.clone(),
+                    sub_trimmed,
+                    expected_rows_hint,
+                    dialect,
+                    rules,
+                );
+                let safe_kind = if matches!(sub_analysis.access_kind, SqlAccessKind::ReadOnly) {
+                    SqlAccessKind::Unknown
+                } else {
+                    sub_analysis.access_kind
+                };
+                if kind_rank(safe_kind) >= kind_rank(best_kind)
+                    && (kind_rank(safe_kind) > kind_rank(best_kind) || best_type == "UNPARSED")
+                {
+                    best_kind = safe_kind;
+                    best_type = sub_analysis.statement_type;
+                }
+                warnings.extend(sub_analysis.warnings);
+            }
+
+            if !saw_any {
+                best_kind = SqlAccessKind::Unknown;
+                best_type = "UNPARSED".to_string();
+            }
+            if matches!(best_kind, SqlAccessKind::Unknown)
+                && !warnings.iter().any(|w| w.code == "UNPARSED_SQL")
+            {
+                warnings.push(SqlRiskWarning {
+                    code: "UNPARSED_SQL".to_string(),
+                    level: RiskLevel::Medium,
+                    message: "SQL 未能通过完整 AST 解析，按安全优先策略归类为 UNKNOWN（只读模式禁止执行）"
+                        .to_string(),
+                    statement_index: index,
+                });
+            }
+
+            StatementAnalysis {
+                index,
+                sql: raw_sql,
+                access_kind: best_kind,
+                statement_type: best_type,
+                expected_rows_hint,
+                warnings,
+            }
+        }
     }
 }
 
@@ -522,7 +703,8 @@ fn classify_lexically_with_rules(
                 });
                 (SqlAccessKind::AdminOrDcl, "SELECT_INTO_FILE".to_string())
             } else {
-                (SqlAccessKind::ReadOnly, "SELECT".to_string())
+                // Fail-closed: `sqlparser` failed to parse this SELECT cleanly -> never classify as ReadOnly.
+                (SqlAccessKind::Unknown, "SELECT_UNPARSED".to_string())
             }
         }
         "EXPLAIN" => {
@@ -554,10 +736,15 @@ fn classify_lexically_with_rules(
                         } else {
                             format!("EXPLAIN_ANALYZE_{t_worst}")
                         };
+                        let safe_kind = if matches!(k_worst, SqlAccessKind::ReadOnly) {
+                            SqlAccessKind::Unknown
+                        } else {
+                            k_worst
+                        };
                         return StatementAnalysis {
                             index,
                             sql: raw_sql,
-                            access_kind: k_worst,
+                            access_kind: safe_kind,
                             statement_type: st_type,
                             expected_rows_hint,
                             warnings,
@@ -572,24 +759,30 @@ fn classify_lexically_with_rules(
                     dialect,
                     rules,
                 );
-                let st_type = if matches!(inner_res.access_kind, SqlAccessKind::ReadOnly) {
-                    "ANALYZE_SELECT".to_string()
+                let safe_kind = if matches!(inner_res.access_kind, SqlAccessKind::ReadOnly) {
+                    SqlAccessKind::Unknown
+                } else {
+                    inner_res.access_kind
+                };
+                let st_type = if matches!(safe_kind, SqlAccessKind::Unknown) {
+                    "ANALYZE_UNPARSED".to_string()
                 } else {
                     format!("EXPLAIN_ANALYZE_{}", inner_res.statement_type)
                 };
                 return StatementAnalysis {
+                    access_kind: safe_kind,
                     statement_type: st_type,
                     ..inner_res
                 };
             }
             (SqlAccessKind::AdminOrDcl, "ANALYZE".to_string())
         }
-        "SHOW" | "DESC" | "DESCRIBE" => (SqlAccessKind::ReadOnly, first.to_string()),
+        "SHOW" | "DESC" | "DESCRIBE" => (SqlAccessKind::Unknown, format!("{first}_UNPARSED")),
         "PRAGMA" => {
             if clean_body.contains('=') {
                 (SqlAccessKind::AdminOrDcl, "PRAGMA_SET".to_string())
             } else {
-                (SqlAccessKind::ReadOnly, "PRAGMA".to_string())
+                (SqlAccessKind::Unknown, "PRAGMA_UNPARSED".to_string())
             }
         }
         "INSERT" | "REPLACE" | "MERGE" => (SqlAccessKind::WriteDml, first.to_string()),
@@ -792,14 +985,15 @@ fn classify_explain_lexically(
             warnings: out_warnings,
         }
     } else {
+        // Fail-closed: outer EXPLAIN failed AST parsing, so never classify as ReadOnly.
         StatementAnalysis {
             index,
             sql: raw_sql,
-            access_kind: SqlAccessKind::ReadOnly,
+            access_kind: SqlAccessKind::Unknown,
             statement_type: if is_analyze {
-                "EXPLAIN_ANALYZE".to_string()
+                "EXPLAIN_ANALYZE_UNPARSED".to_string()
             } else {
-                "EXPLAIN".to_string()
+                "EXPLAIN_UNPARSED".to_string()
             },
             expected_rows_hint,
             warnings: out_warnings,
@@ -862,9 +1056,10 @@ fn classify_cte_lexically(
     let mut in_single = false;
     let mut e_escaped = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut dollar_tag: Option<&[u8]> = None;
     let mut i = 0usize;
-    let mut top_words = Vec::new();
     let mut all_words = Vec::new();
 
     while i < bytes.len() {
@@ -905,6 +1100,28 @@ fn classify_cte_lexically(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if bytes.get(i + 1) == Some(&b'`') {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if b == b']' {
+                if bytes.get(i + 1) == Some(&b']') {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
         if rules.dollar_quoting {
             if let Some(tag) = parse_dollar_tag(bytes, i) {
                 dollar_tag = Some(tag);
@@ -929,6 +1146,16 @@ fn classify_cte_lexically(
             i += 1;
             continue;
         }
+        if b == b'`' {
+            in_backtick = true;
+            i += 1;
+            continue;
+        }
+        if rules.bracket_identifiers && b == b'[' {
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
         if b == b'(' {
             depth += 1;
             i += 1;
@@ -945,15 +1172,13 @@ fn classify_cte_lexically(
                 i += 1;
             }
             let w = clean_body[start..i].to_ascii_uppercase();
-            if depth == 0 {
-                top_words.push(w.clone());
-            }
             all_words.push(w);
             continue;
         }
         i += 1;
     }
 
+    let _ = depth;
     for word in all_words.iter().skip(1) {
         match word.as_str() {
             "INSERT" | "REPLACE" | "MERGE" => return (SqlAccessKind::WriteDml, word.clone()),
@@ -979,12 +1204,7 @@ fn classify_cte_lexically(
         }
     }
 
-    for word in top_words.iter().skip(1) {
-        if matches!(word.as_str(), "SELECT" | "VALUES" | "TABLE") {
-            return (SqlAccessKind::ReadOnly, "SELECT".to_string());
-        }
-    }
-
+    // Fail-closed: `sqlparser` failed to parse this WITH statement -> never return ReadOnly.
     (SqlAccessKind::Unknown, "WITH".to_string())
 }
 
@@ -1020,6 +1240,10 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             backslash_escapes_in_single_quote: true,
             allow_e_string: true,
             dollar_quoting: true,
+            mysql_hash_comment: false,
+            mysql_executable_comment: true,
+            nested_block_comments: true,
+            bracket_identifiers: true,
         },
     )
 }
@@ -1038,11 +1262,9 @@ fn split_sql_statements_with_rules(sql: &str, rules: DialectLexRules) -> Vec<Str
         .collect()
 }
 
-fn strip_sql_comments_for_dialect(sql: &str, db_type: &DbEngineType) -> String {
-    strip_sql_comments_with_rules(sql, DialectLexRules::for_engine(db_type))
-}
-
-fn strip_sql_comments_with_rules(sql: &str, rules: DialectLexRules) -> String {
+/// Strips real SQL comments while unwrapping MySQL executable comments (`/*!...*/` / `/*M!...*/`)
+/// into active SQL tokens. Returns `(cleaned_sql, has_unclosed_construct)`.
+fn strip_sql_comments_with_rules(sql: &str, rules: DialectLexRules) -> (String, bool) {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0usize;
@@ -1050,11 +1272,32 @@ fn strip_sql_comments_with_rules(sql: &str, rules: DialectLexRules) -> String {
     let mut e_escaped = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut in_bracket = false;
+    let mut block_comment_depth = 0usize;
+    let mut exec_comment_depth = 0usize;
     let mut dollar_tag: Option<&[u8]> = None;
 
     while i < bytes.len() {
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
+
+        if block_comment_depth > 0 {
+            if rules.nested_block_comments && b == b'/' && next == Some(b'*') {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && next == Some(b'/') {
+                block_comment_depth -= 1;
+                i += 2;
+                if block_comment_depth == 0 {
+                    out.push(' ');
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
 
         if let Some(tag) = dollar_tag {
             if bytes[i..].starts_with(tag) {
@@ -1135,18 +1378,52 @@ fn strip_sql_comments_with_rules(sql: &str, rules: DialectLexRules) -> String {
             continue;
         }
 
-        if b == b'-' && next == Some(b'-') {
+        if in_bracket {
+            if b == b']' {
+                if next == Some(b']') {
+                    out.push_str("]]");
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+                out.push(']');
+                i += 1;
+                continue;
+            }
+            let ch = sql[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if is_dash_line_comment(bytes, i, rules) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if rules.mysql_hash_comment && b == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
         if b == b'/' && next == Some(b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            if rules.mysql_executable_comment {
+                if let Some(plen) = mysql_exec_comment_prefix_len(bytes, i) {
+                    i += plen;
+                    exec_comment_depth += 1;
+                    out.push(' ');
+                    continue;
+                }
             }
-            i = (i + 2).min(bytes.len());
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if exec_comment_depth > 0 && b == b'*' && next == Some(b'/') {
+            exec_comment_depth -= 1;
+            i += 2;
             out.push(' ');
             continue;
         }
@@ -1186,13 +1463,26 @@ fn strip_sql_comments_with_rules(sql: &str, rules: DialectLexRules) -> String {
             i += 1;
             continue;
         }
+        if rules.bracket_identifiers && b == b'[' {
+            in_bracket = true;
+            out.push('[');
+            i += 1;
+            continue;
+        }
 
         let ch = sql[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
 
-    out
+    let has_unclosed = in_single
+        || in_double
+        || in_backtick
+        || in_bracket
+        || dollar_tag.is_some()
+        || block_comment_depth > 0
+        || exec_comment_depth > 0;
+    (out, has_unclosed)
 }
 
 /// Extracts Pacer-compatible expected affected rows hints from SQL `--` comments:
@@ -1273,6 +1563,10 @@ fn split_sql_statement_spans(sql: &str) -> Vec<(usize, usize)> {
             backslash_escapes_in_single_quote: true,
             allow_e_string: true,
             dollar_quoting: true,
+            mysql_hash_comment: false,
+            mysql_executable_comment: true,
+            nested_block_comments: true,
+            bracket_identifiers: true,
         },
     )
 }
@@ -1287,8 +1581,10 @@ fn split_sql_statement_spans_with_rules(sql: &str, rules: DialectLexRules) -> Ve
     let mut e_escaped = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut in_line_comment = false;
-    let mut in_block_comment = false;
+    let mut block_comment_depth = 0usize;
+    let mut exec_comment_depth = 0usize;
     let mut dollar_tag: Option<&[u8]> = None;
 
     while i < bytes.len() {
@@ -1302,9 +1598,12 @@ fn split_sql_statement_spans_with_rules(sql: &str, rules: DialectLexRules) -> Ve
             i += 1;
             continue;
         }
-        if in_block_comment {
-            if b == b'*' && next == Some(b'/') {
-                in_block_comment = false;
+        if block_comment_depth > 0 {
+            if rules.nested_block_comments && b == b'/' && next == Some(b'*') {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && next == Some(b'/') {
+                block_comment_depth -= 1;
                 i += 2;
             } else {
                 i += 1;
@@ -1358,14 +1657,42 @@ fn split_sql_statement_spans_with_rules(sql: &str, rules: DialectLexRules) -> Ve
             i += 1;
             continue;
         }
+        if in_bracket {
+            if b == b']' {
+                if next == Some(b']') {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
 
-        if b == b'-' && next == Some(b'-') {
+        if is_dash_line_comment(bytes, i, rules) {
             in_line_comment = true;
             i += 2;
             continue;
         }
+        if rules.mysql_hash_comment && b == b'#' {
+            in_line_comment = true;
+            i += 1;
+            continue;
+        }
         if b == b'/' && next == Some(b'*') {
-            in_block_comment = true;
+            if rules.mysql_executable_comment {
+                if let Some(plen) = mysql_exec_comment_prefix_len(bytes, i) {
+                    exec_comment_depth += 1;
+                    i += plen;
+                    continue;
+                }
+            }
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        if exec_comment_depth > 0 && b == b'*' && next == Some(b'/') {
+            exec_comment_depth -= 1;
             i += 2;
             continue;
         }
@@ -1398,8 +1725,13 @@ fn split_sql_statement_spans_with_rules(sql: &str, rules: DialectLexRules) -> Ve
             i += 1;
             continue;
         }
+        if rules.bracket_identifiers && b == b'[' {
+            in_bracket = true;
+            i += 1;
+            continue;
+        }
 
-        if b == b';' {
+        if b == b';' && exec_comment_depth == 0 {
             if !sql[start..i].trim().is_empty() {
                 out.push((start, i));
             }
@@ -2289,6 +2621,7 @@ GROUP BY customer_id;
             0,
             "SELECT 1; DELETE FROM users WHERE id = 1;".to_string(),
             "SELECT 1; DELETE FROM users WHERE id = 1;",
+            false,
             None,
             &PostgreSqlDialect {},
             &DbEngineType::PostgreSql,
@@ -2337,5 +2670,88 @@ GROUP BY customer_id;
         );
         assert_eq!(explain_sel.overall_kind, SqlAccessKind::ReadOnly);
         assert!(!explain_sel.requires_ticket);
+    }
+
+    #[test]
+    fn test_r1_mysql_executable_comment_and_hash_comment_blocked() {
+        // MySQL versioned executable comment must NOT be stripped as a regular comment.
+        let exec_drop = analyze_sql("/*!50000 DROP TABLE users */", &DbEngineType::MySql);
+        assert_eq!(exec_drop.overall_kind, SqlAccessKind::WriteDdl);
+        assert!(exec_drop.requires_ticket);
+
+        // Multi-statement hidden inside MySQL executable comment after SELECT.
+        let exec_smuggled = analyze_sql(
+            "SELECT 1 /*!50000 ; DELETE FROM users WHERE id = 1 */",
+            &DbEngineType::MySql,
+        );
+        assert_eq!(exec_smuggled.overall_kind, SqlAccessKind::WriteDml);
+        assert!(exec_smuggled.requires_ticket);
+
+        // MariaDB executable comment `/*M!...*/`
+        let maria_exec = analyze_sql("/*M!100300 TRUNCATE TABLE audit_log */", &DbEngineType::MariaDb);
+        assert_eq!(maria_exec.overall_kind, SqlAccessKind::WriteDdl);
+        assert!(maria_exec.requires_ticket);
+
+        // MySQL `#` line comment (including quote trap `# '`) must not hide trailing DELETE.
+        let hash_delete = analyze_sql("# leading comment\nDELETE FROM users WHERE id = 1;", &DbEngineType::MySql);
+        assert_eq!(hash_delete.overall_kind, SqlAccessKind::WriteDml);
+        assert!(hash_delete.requires_ticket);
+
+        let hash_quote_trap = analyze_sql(
+            "SELECT 1 # '\n; DELETE FROM users WHERE id = 1; # '",
+            &DbEngineType::MySql,
+        );
+        assert_eq!(hash_quote_trap.overall_kind, SqlAccessKind::WriteDml);
+        assert!(hash_quote_trap.requires_ticket);
+    }
+
+    #[test]
+    fn test_r1_nested_block_comments_and_mssql_brackets_and_fail_closed() {
+        // PostgreSQL & SQL Server support nested `/* /* */ */` block comments;
+        // an inner `SELECT 1` inside the still-open outer comment must not mask trailing UPDATE/DELETE.
+        let nested_pg = analyze_sql(
+            "/* outer /* inner */ SELECT 1 */ UPDATE users SET role = 'admin' WHERE id = 1;",
+            &DbEngineType::PostgreSql,
+        );
+        assert_eq!(nested_pg.overall_kind, SqlAccessKind::WriteDml);
+        assert!(nested_pg.requires_ticket);
+
+        let nested_mssql = analyze_sql(
+            "/* outer /* inner */ SELECT 1 */ DELETE FROM [orders] WHERE id = 1;",
+            &DbEngineType::SqlServer,
+        );
+        assert_eq!(nested_mssql.overall_kind, SqlAccessKind::WriteDml);
+        assert!(nested_mssql.requires_ticket);
+
+        // MSSQL `[...]` bracketed identifiers containing `'` or `;` must not desync splitter.
+        let mssql_bracket_safe = analyze_sql(
+            "SELECT [a;b], [c'd] FROM [my]]table];",
+            &DbEngineType::SqlServer,
+        );
+        assert_eq!(mssql_bracket_safe.statements.len(), 1);
+        assert_eq!(mssql_bracket_safe.overall_kind, SqlAccessKind::ReadOnly);
+
+        let mssql_bracket_attack = analyze_sql(
+            "SELECT [col'name] FROM [t]; DROP TABLE [users];",
+            &DbEngineType::SqlServer,
+        );
+        assert_eq!(mssql_bracket_attack.overall_kind, SqlAccessKind::WriteDdl);
+        assert!(mssql_bracket_attack.requires_ticket);
+
+        // Fail-closed: unparseable SQL (even starting with SELECT) and unclosed comments must be Unknown, NEVER ReadOnly.
+        let unparseable_select = analyze_sql(
+            "SELECT FROM WHERE ??? INVALID_SYNTAX",
+            &DbEngineType::MySql,
+        );
+        assert_eq!(unparseable_select.overall_kind, SqlAccessKind::Unknown);
+        assert!(unparseable_select.requires_ticket);
+
+        let unclosed_block = analyze_sql("/* never closed comment", &DbEngineType::PostgreSql);
+        assert_eq!(unclosed_block.overall_kind, SqlAccessKind::Unknown);
+        assert!(unclosed_block.requires_ticket);
+
+        let unclosed_after_select = analyze_sql("SELECT 1 /* unclosed", &DbEngineType::MySql);
+        assert_eq!(unclosed_after_select.overall_kind, SqlAccessKind::Unknown);
+        assert!(unclosed_after_select.requires_ticket);
     }
 }

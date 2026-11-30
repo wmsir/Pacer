@@ -39,6 +39,7 @@ const addWatermark = (el: HTMLElement, _binding?: DirectiveBinding) => {
   const config = getWatermarkConfig();
   // 每次重绘前断开上一次的防篡改监听，避免切页重绘后监听器越积越多
   (el as any).__wmdbObserver__?.disconnect();
+  (el as any).__wmdbObserver__ = null;
   (el as any).__updateWatermark__ = () => addWatermark(el, _binding);
 
   const token = localStorage.getItem('wmdb_token');
@@ -85,35 +86,68 @@ const addWatermark = (el: HTMLElement, _binding?: DirectiveBinding) => {
 
   // Set as background
   const base64Url = canvas.toDataURL('image/png');
-  el.style.backgroundImage = `url('${base64Url}')`;
-  el.style.backgroundRepeat = 'repeat';
-  el.style.pointerEvents = 'none'; // Prevent watermark from blocking clicks
-  el.style.position = 'absolute';
-  el.style.top = '0';
-  el.style.left = '0';
-  el.style.width = '100%';
-  el.style.height = '100%';
-  el.style.zIndex = '9999';
-  el.style.display = 'block';
-  el.style.opacity = '1';
+  const expectedBg = `url("${base64Url}")`;
+  const observerOptions: MutationObserverInit = { attributes: true, attributeFilter: ['style', 'class'] };
 
-  // Anti-tamper using MutationObserver
+  const applyWatermarkStyles = () => {
+    if (!el.style.backgroundImage || !el.style.backgroundImage.includes(base64Url)) {
+      el.style.backgroundImage = expectedBg;
+    }
+    if (el.style.backgroundRepeat !== 'repeat') el.style.backgroundRepeat = 'repeat';
+    if (el.style.pointerEvents !== 'none') el.style.pointerEvents = 'none';
+    if (el.style.position !== 'absolute') el.style.position = 'absolute';
+    if (el.style.top !== '0px') el.style.top = '0';
+    if (el.style.left !== '0px') el.style.left = '0';
+    if (el.style.width !== '100%') el.style.width = '100%';
+    if (el.style.height !== '100%') el.style.height = '100%';
+    if (el.style.zIndex !== '9999') el.style.zIndex = '9999';
+    if (el.style.display !== 'block') el.style.display = 'block';
+    if (el.style.visibility !== 'visible') el.style.visibility = 'visible';
+    if (el.style.opacity !== '1') el.style.opacity = '1';
+  };
+
+  applyWatermarkStyles();
+
+  // Anti-tamper using MutationObserver (disconnect before mutating to prevent infinite self-trigger loops)
+  let reapplying = false;
   const observer = new MutationObserver((mutations) => {
-    for (const mutation of mutations) {
-      if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
-        const curConfig = getWatermarkConfig();
-        if (curConfig.enabled && curConfig.opacity > 0) {
-          el.style.backgroundImage = `url('${base64Url}')`;
-          el.style.display = 'block';
-          el.style.visibility = 'visible';
-          el.style.opacity = '1';
-          el.style.zIndex = '9999';
-        }
+    if (reapplying) return;
+    const hasAttrChange = mutations.some(
+      (m) => m.type === 'attributes' && (m.attributeName === 'style' || m.attributeName === 'class'),
+    );
+    if (!hasAttrChange) return;
+
+    const curConfig = getWatermarkConfig();
+    if (!curConfig.enabled || curConfig.opacity <= 0) return;
+
+    const styleTampered =
+      !el.style.backgroundImage ||
+      !el.style.backgroundImage.includes(base64Url) ||
+      el.style.display !== 'block' ||
+      el.style.visibility !== 'visible' ||
+      el.style.opacity !== '1' ||
+      el.style.zIndex !== '9999' ||
+      el.style.pointerEvents !== 'none' ||
+      !el.classList.contains('wmdb-watermark-layer');
+
+    if (!styleTampered) return;
+
+    reapplying = true;
+    observer.disconnect();
+    try {
+      if (!el.classList.contains('wmdb-watermark-layer')) {
+        el.classList.add('wmdb-watermark-layer');
+      }
+      applyWatermarkStyles();
+    } finally {
+      reapplying = false;
+      if ((el as any).__wmdbObserver__ === observer && el.isConnected) {
+        observer.observe(el, observerOptions);
       }
     }
   });
 
-  observer.observe(el, { attributes: true, attributeFilter: ['style', 'class'] });
+  observer.observe(el, observerOptions);
   (el as any).__wmdbObserver__ = observer;
 };
 
@@ -147,14 +181,18 @@ export const watermark: Directive = {
   },
   unmounted(el) {
     const container = el as any;
-    if (container.__watermarkDiv__) {
-      const observer = container.__watermarkDiv__.__wmdbObserver__;
+    const wmDiv = container.__watermarkDiv__;
+    if (wmDiv) {
+      const observer = wmDiv.__wmdbObserver__;
       if (observer) {
         observer.disconnect();
+        wmDiv.__wmdbObserver__ = null;
       }
-      if (container.__watermarkDiv__.parentNode) {
-        container.__watermarkDiv__.parentNode.removeChild(container.__watermarkDiv__);
+      wmDiv.__updateWatermark__ = null;
+      if (wmDiv.parentNode) {
+        wmDiv.parentNode.removeChild(wmDiv);
       }
+      container.__watermarkDiv__ = null;
     }
   }
 };

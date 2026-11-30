@@ -99,7 +99,17 @@ impl ClickHouseBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let mut builder = Client::builder().connect_timeout(Duration::from_secs(8));
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8));
+        if connect_host.eq_ignore_ascii_case("localhost")
+            || connect_host == "127.0.0.1"
+            || connect_host == "::1"
+            || connect_host == "[::1]"
+        {
+            // Never route loopback or SSH-tunnel ClickHouse connections through system HTTP_PROXY.
+            builder = builder.no_proxy();
+        }
         if use_ssl {
             if let Some(ca) = ca_path {
                 let pem = std::fs::read(ca).map_err(|e| {
@@ -151,7 +161,7 @@ impl ClickHouseBackend {
         };
 
         // Validate connectivity immediately on connect.
-        let _ = backend.query_compact("SELECT 1", None, None, None).await?;
+        let _ = backend.query_compact("SELECT 1", None, None, Some(10)).await?;
         Ok(backend)
     }
 
@@ -164,6 +174,9 @@ impl ClickHouseBackend {
         timeout_sec: Option<u32>,
     ) -> reqwest::RequestBuilder {
         let mut params: Vec<(&str, String)> = Vec::new();
+        if self.read_only {
+            params.push(("readonly", "1".to_string()));
+        }
         if let Some(fmt) = format_name {
             params.push(("default_format", fmt.to_string()));
         }
@@ -205,22 +218,26 @@ impl ClickHouseBackend {
         timeout_sec: Option<u32>,
     ) -> CoreResult<String> {
         const MAX_META_BODY_BYTES: usize = 32 * 1024 * 1024;
-        let mut resp = self
-            .build_post_request(
+        let io_timeout = Duration::from_secs(u64::from(timeout_sec.filter(|&s| s > 0).unwrap_or(30)));
+        let mut resp = tokio::time::timeout(
+            io_timeout,
+            self.build_post_request(
                 sql,
                 database,
                 if with_json_compact { Some("JSONCompact") } else { None },
                 ch_query_id,
                 timeout_sec,
             )
-            .send()
-            .await
-            .map_err(|e| CoreError::Transport(format!("ClickHouse 请求失败: {e}")))?;
+            .send(),
+        )
+        .await
+        .map_err(|_| CoreError::Transport("ClickHouse 请求超时".to_string()))?
+        .map_err(|e| CoreError::Transport(format!("ClickHouse 请求失败: {e}")))?;
         let status = resp.status();
         let mut raw = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
+        while let Some(chunk) = tokio::time::timeout(io_timeout, resp.chunk())
             .await
+            .map_err(|_| CoreError::Transport("读取 ClickHouse 响应超时".to_string()))?
             .map_err(|e| CoreError::ExecutionFailed(format!("读取 ClickHouse 响应失败: {e}")))?
         {
             if raw.len().saturating_add(chunk.len()) > MAX_META_BODY_BYTES {
@@ -297,7 +314,17 @@ fn should_skip_ch_tls_hostname(ssl_mode: Option<&str>) -> bool {
 }
 
 fn escape_ch_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+    s.replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\0', "\\0")
+}
+
+/// Escapes backslashes BEFORE backticks so ClickHouse backtick identifiers cannot break out
+/// via trailing `\` (e.g. ``foo\` ; DROP TABLE bar``).
+fn escape_ch_ident(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('`', "\\`")
+        .replace('\0', "")
 }
 
 #[async_trait]
@@ -610,10 +637,12 @@ impl DbBackend for ClickHouseBackend {
         } else {
             db.trim()
         };
-        let q_db = target_db.replace('`', "``");
-        let q_tbl = table.replace('`', "``");
+        let q_db = escape_ch_ident(target_db);
+        let q_tbl = escape_ch_ident(table);
         let sql = format!("SHOW CREATE TABLE `{q_db}`.`{q_tbl}`");
-        let (_, rows) = self.query_compact(&sql, Some(target_db), None, None).await?;
+        let (_, rows) = self
+            .query_compact(&sql, Some(target_db), None, Some(30))
+            .await?;
         let ddl = rows
             .first()
             .and_then(|r| r.get("statement").or_else(|| r.values().next()))
@@ -696,24 +725,30 @@ impl DbBackend for ClickHouseBackend {
         }
 
         const MAX_CH_STREAM_LINE_BYTES: usize = 32 * 1024 * 1024;
-        let mut resp = self
-            .build_post_request(
+        let stream_io_timeout = Duration::from_secs(u64::from(
+            req.timeout_sec.filter(|&s| s > 0).unwrap_or(60),
+        ));
+        let mut resp = tokio::time::timeout(
+            stream_io_timeout,
+            self.build_post_request(
                 &req.sql,
                 Some(&target_db),
                 Some("JSONCompactEachRowWithNames"),
                 ch_qid.as_deref(),
                 req.timeout_sec,
             )
-            .send()
-            .await
-            .map_err(|e| CoreError::Transport(format!("ClickHouse 流式请求失败: {e}")))?;
+            .send(),
+        )
+        .await
+        .map_err(|_| CoreError::Transport("ClickHouse 流式请求超时".to_string()))?
+        .map_err(|e| CoreError::Transport(format!("ClickHouse 流式请求失败: {e}")))?;
 
         let status = resp.status();
         if !status.is_success() {
             let mut err_buf = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
+            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(15), resp.chunk())
                 .await
+                .map_err(|_| CoreError::Transport("读取 ClickHouse 错误响应超时".to_string()))?
                 .map_err(|e| CoreError::ExecutionFailed(format!("读取 ClickHouse 错误失败: {e}")))?
             {
                 let remaining = 64 * 1024usize.saturating_sub(err_buf.len());
@@ -734,10 +769,11 @@ impl DbBackend for ClickHouseBackend {
         let mut line_buf: Vec<u8> = Vec::new();
         let mut header_parsed = false;
         let mut hit_limit = false;
+        let mut receiver_closed = false;
 
-        'stream: while let Some(chunk) = resp
-            .chunk()
+        'stream: while let Some(chunk) = tokio::time::timeout(stream_io_timeout, resp.chunk())
             .await
+            .map_err(|_| CoreError::Transport("读取 ClickHouse 流式数据超时".to_string()))?
             .map_err(|e| CoreError::ExecutionFailed(format!("读取 ClickHouse 流失败: {e}")))?
         {
             for &b in chunk.iter() {
@@ -780,7 +816,7 @@ impl DbBackend for ClickHouseBackend {
                 let flush_sz = adaptive_chunk_size(columns.len());
                 if batch.len() >= flush_sz {
                     let send_rows = std::mem::take(&mut batch);
-                    let _ = tx
+                    if tx
                         .send(QueryChunk {
                             columns: if batch_index == 0 {
                                 columns.clone()
@@ -792,7 +828,12 @@ impl DbBackend for ClickHouseBackend {
                             is_last: false,
                             masked_columns: BTreeMap::new(),
                         })
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        receiver_closed = true;
+                        break 'stream;
+                    }
                     batch_index += 1;
                 }
                 if total_rows >= max_rows {
@@ -802,7 +843,7 @@ impl DbBackend for ClickHouseBackend {
             }
         }
 
-        if !hit_limit && !line_buf.is_empty() {
+        if !hit_limit && !receiver_closed && !line_buf.is_empty() {
             let trimmed = String::from_utf8_lossy(&line_buf).trim().to_string();
             if !trimmed.is_empty() {
                 if !header_parsed {
@@ -824,19 +865,21 @@ impl DbBackend for ClickHouseBackend {
             }
         }
 
-        let _ = tx
-            .send(QueryChunk {
-                columns: if batch_index == 0 {
-                    columns.clone()
-                } else {
-                    Vec::new()
-                },
-                rows: batch,
-                batch_index,
-                is_last: true,
-                masked_columns: BTreeMap::new(),
-            })
-            .await;
+        if !receiver_closed {
+            let _ = tx
+                .send(QueryChunk {
+                    columns: if batch_index == 0 {
+                        columns.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    rows: batch,
+                    batch_index,
+                    is_last: true,
+                    masked_columns: BTreeMap::new(),
+                })
+                .await;
+        }
 
         Ok(QuerySummary {
             success: true,
@@ -1000,6 +1043,7 @@ mod tests {
                         json_resp
                     );
                     let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
                 });
             }
         });
@@ -1091,5 +1135,72 @@ mod tests {
         assert!(!should_skip_ch_tls_hostname(Some("required")));
         assert!(should_skip_ch_tls_hostname(Some("verify_ca")));
         assert!(!should_skip_ch_tls_hostname(Some("verify_identity")));
+    }
+
+    #[test]
+    fn test_r7_clickhouse_escapes_backslash_before_quotes_and_backticks() {
+        // Backslash must be escaped first so `\` cannot escape the closing backtick or quote.
+        assert_eq!(escape_ch_ident(r"tbl\`; DROP TABLE x"), r"tbl\\\`; DROP TABLE x");
+        assert_eq!(escape_ch_ident(r"evil\"), r"evil\\");
+        assert_eq!(escape_ch_str(r"val\'; DROP TABLE x"), r"val\\\'; DROP TABLE x");
+    }
+
+    #[tokio::test]
+    async fn test_r1_clickhouse_readonly_sends_readonly_query_param() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(StdMutex::new(Vec::<String>::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = std::sync::Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let (head, _) = read_http_request(&mut sock).await;
+                    if let Ok(mut g) = cap.lock() {
+                        g.push(head);
+                    }
+                    let json_resp = r#"{"meta":[{"name":"1","type":"UInt8"}],"data":[[1]]}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_resp.len(),
+                        json_resp
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let cfg = DirectConfig {
+            db_type: DbEngineType::ClickHouse,
+            host: Some("127.0.0.1".to_string()),
+            port: Some(addr.port()),
+            database: Some("default".to_string()),
+            jdbc_url: format!("jdbc:clickhouse://127.0.0.1:{}/default", addr.port()),
+            driver_ref: None,
+            driver_class: None,
+            username: Some("default".to_string()),
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: None,
+            read_only: true,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: Some("default".to_string()),
+            auth_type: Some("noAuth".to_string()),
+            password_save_mode: Some("session".to_string()),
+            socket_path: None,
+            has_saved_password: false,
+        };
+        let _ro = ClickHouseBackend::connect(&cfg, None).await.unwrap();
+        let headers = captured.lock().unwrap();
+        assert!(!headers.is_empty());
+        assert!(headers[0].contains("readonly=1"), "expected readonly=1 in request head: {}", headers[0]);
+        server.abort();
     }
 }

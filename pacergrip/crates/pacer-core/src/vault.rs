@@ -276,7 +276,10 @@ fn try_store_os_master_key_v3(_storage_dir: &Path, _key: &[u8; 32]) -> Result<bo
     Ok(false)
 }
 
-fn write_atomic_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Atomically writes `bytes` to `path` via a sibling temp file created with `0o600`
+/// permissions from inception on Unix (eliminating any `0o644` -> `chmod` TOCTOU window).
+pub fn write_atomic_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -285,12 +288,24 @@ fn write_atomic_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String>
         .and_then(|n| n.to_str())
         .unwrap_or("vault");
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
-    std::fs::write(&tmp_path, bytes).map_err(|e| e.to_string())?;
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
     }
+
+    let write_res = open_opts.open(&tmp_path).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err.to_string());

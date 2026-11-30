@@ -18,7 +18,26 @@ use pacer_core::{
     SslConfig,
 };
 
-use crate::jdbc::{build_jdbc_url, parse_connection_url};
+use crate::jdbc::{
+    build_jdbc_url, is_sensitive_property_key, parse_connection_url, sanitize_connection_url,
+    strip_sensitive_driver_properties,
+};
+
+const MAX_DBEAVER_IMPORT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_DBEAVER_DISCOVERY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn check_file_size_limit(path: &Path, limit: u64) -> CoreResult<()> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > limit {
+        let mb = meta.len() as f64 / (1024.0 * 1024.0);
+        let max_mb = limit / (1024 * 1024);
+        return Err(CoreError::InvalidConfig(format!(
+            "DBeaver 导入文件体积过大 ({mb:.1} MB，超过 {max_mb} MB 安全上限): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 type Aes128CbcEnc = cbc::Encryptor<Aes128>;
@@ -139,8 +158,9 @@ fn push_discovered_item(
     }
     seen.push(norm.clone());
 
-    let connection_count = std::fs::read_to_string(file_path)
+    let connection_count = check_file_size_limit(file_path, MAX_DBEAVER_DISCOVERY_FILE_BYTES)
         .ok()
+        .and_then(|()| std::fs::read_to_string(file_path).ok())
         .and_then(|text| parse_dbeaver_text(&text, None).ok())
         .map(|list| list.len())
         .unwrap_or(0);
@@ -179,6 +199,7 @@ pub fn import_dbeaver_from_path(
     }
 
     if path.is_file() {
+        check_file_size_limit(path, MAX_DBEAVER_IMPORT_FILE_BYTES)?;
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -195,7 +216,11 @@ pub fn import_dbeaver_from_path(
         } else {
             HashMap::new()
         };
-        return parse_dbeaver_text(&content, Some(&creds));
+        let mut parsed = parse_dbeaver_text(&content, Some(&creds))?;
+        if !include_passwords {
+            strip_imported_passwords(&mut parsed);
+        }
+        return Ok(parsed);
     }
 
     // Directory path: check `.dbeaver/data-sources.json`, `data-sources.json`, or `.dbeaver-data-sources.xml`.
@@ -208,13 +233,18 @@ pub fn import_dbeaver_from_path(
 
     for cand in candidates {
         if cand.is_file() {
+            check_file_size_limit(&cand, MAX_DBEAVER_IMPORT_FILE_BYTES)?;
             let content = std::fs::read_to_string(&cand)?;
             let creds = if include_passwords {
                 load_sibling_credentials(cand.parent())
             } else {
                 HashMap::new()
             };
-            return parse_dbeaver_text(&content, Some(&creds));
+            let mut parsed = parse_dbeaver_text(&content, Some(&creds))?;
+            if !include_passwords {
+                strip_imported_passwords(&mut parsed);
+            }
+            return Ok(parsed);
         }
     }
 
@@ -245,11 +275,32 @@ fn read_zip_entry_bounded<R: Read>(
     Ok(raw)
 }
 
+fn strip_imported_passwords(items: &mut [ImportedDbeaverConnection]) {
+    for item in items {
+        if let Some(ref mut pwd) = item.password {
+            pwd.zeroize();
+        }
+        item.password = None;
+        if let ConnectionMode::Direct(ref mut d)
+        | ConnectionMode::Hybrid {
+            direct: ref mut d, ..
+        } = item.profile.mode
+        {
+            d.has_saved_password = false;
+        }
+    }
+}
+
 /// Imports DBeaver connections from an in-memory `.dbp` or `.zip` project export archive.
 pub fn import_dbeaver_zip(
     bytes: &[u8],
     include_passwords: bool,
 ) -> CoreResult<Vec<ImportedDbeaverConnection>> {
+    if bytes.len() as u64 > MAX_DBEAVER_IMPORT_FILE_BYTES {
+        return Err(CoreError::InvalidConfig(
+            "DBeaver .dbp / .zip 归档体积超过 50MB 安全上限".to_string(),
+        ));
+    }
     let reader = Cursor::new(bytes);
     let mut archive = ZipArchive::new(reader)
         .map_err(|e| CoreError::ParseError(format!("无效的 DBeaver .dbp / .zip 归档: {e}")))?;
@@ -318,6 +369,10 @@ pub fn import_dbeaver_zip(
     }
     for x in &xml_contents {
         all.extend(parse_dbeaver_xml(x)?);
+    }
+
+    if !include_passwords {
+        strip_imported_passwords(&mut all);
     }
 
     if all.is_empty() {
@@ -488,16 +543,34 @@ pub fn parse_dbeaver_json(
         let ssh = extract_dbeaver_ssh(&cfg);
         let ssl = extract_dbeaver_ssl(&cfg, &driver_properties);
 
-        let jdbc_url = raw_url.unwrap_or_else(|| {
-            build_jdbc_url(
-                &db_type,
-                host.as_deref(),
-                port,
-                database.as_deref(),
-                &driver_properties,
-                None,
-            )
-        });
+        // R2: strip any credential keys from `driver_properties` and embedded passwords from `jdbc_url`.
+        if password.is_none() {
+            for key in ["password", "pwd", "passwd", "secret"] {
+                if let Some((_, val)) = driver_properties
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+                {
+                    if !val.is_empty() {
+                        password = Some(val.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        strip_sensitive_driver_properties(&mut driver_properties);
+
+        let jdbc_url = raw_url
+            .map(|u| sanitize_connection_url(&u))
+            .unwrap_or_else(|| {
+                build_jdbc_url(
+                    &db_type,
+                    host.as_deref(),
+                    port,
+                    database.as_deref(),
+                    &driver_properties,
+                    None,
+                )
+            });
 
         let color = dbeaver_type
             .as_deref()
@@ -689,16 +762,20 @@ pub fn parse_dbeaver_xml(xml_text: &str) -> CoreResult<Vec<ImportedDbeaverConnec
                     if cur_port.is_none() {
                         cur_port = db_type.default_port();
                     }
-                    let jdbc_url = cur_url.clone().unwrap_or_else(|| {
-                        build_jdbc_url(
-                            &db_type,
-                            cur_host.as_deref(),
-                            cur_port,
-                            cur_db.as_deref(),
-                            &cur_props,
-                            None,
-                        )
-                    });
+                    strip_sensitive_driver_properties(&mut cur_props);
+                    let jdbc_url = cur_url
+                        .as_deref()
+                        .map(sanitize_connection_url)
+                        .unwrap_or_else(|| {
+                            build_jdbc_url(
+                                &db_type,
+                                cur_host.as_deref(),
+                                cur_port,
+                                cur_db.as_deref(),
+                                &cur_props,
+                                None,
+                            )
+                        });
                     let env = infer_dbeaver_env(
                         cur_type.as_deref(),
                         &cur_name,
@@ -814,7 +891,10 @@ pub fn export_to_dbeaver_json_with_folders(
         if let Some(ref db) = direct.database {
             cfg.insert("database".to_string(), Value::String(db.clone()));
         }
-        cfg.insert("url".to_string(), Value::String(direct.jdbc_url.clone()));
+        cfg.insert(
+            "url".to_string(),
+            Value::String(sanitize_connection_url(&direct.jdbc_url)),
+        );
         cfg.insert(
             "configurationType".to_string(),
             Value::String(
@@ -832,9 +912,13 @@ pub fn export_to_dbeaver_json_with_folders(
         if !direct.driver_properties.is_empty() {
             let mut props = Map::new();
             for (k, v) in &direct.driver_properties {
-                props.insert(k.clone(), Value::String(v.clone()));
+                if !is_sensitive_property_key(k) {
+                    props.insert(k.clone(), Value::String(v.clone()));
+                }
             }
-            cfg.insert("properties".to_string(), Value::Object(props));
+            if !props.is_empty() {
+                cfg.insert("properties".to_string(), Value::Object(props));
+            }
         }
 
         let mut conn_obj = Map::new();
@@ -1136,7 +1220,8 @@ fn load_sibling_credentials(dir: Option<&Path>) -> HashMap<String, DbeaverCreden
         return HashMap::new();
     };
     let cred_path = parent.join("credentials-config.json");
-    if !cred_path.is_file() {
+    if !cred_path.is_file() || check_file_size_limit(&cred_path, MAX_DBEAVER_IMPORT_FILE_BYTES).is_err()
+    {
         return HashMap::new();
     }
     std::fs::read(&cred_path)
@@ -1313,11 +1398,11 @@ fn extract_dbeaver_ssl(
         let enabled = !use_ssl.eq_ignore_ascii_case("false");
         return Some(SslConfig {
             enabled,
-            mode: Some(if enabled {
-                "preferred".to_string()
+            mode: if enabled {
+                None
             } else {
-                "disabled".to_string()
-            }),
+                Some("disabled".to_string())
+            },
             ..Default::default()
         });
     }
@@ -1644,5 +1729,92 @@ mod tests {
         }
         let err = import_dbeaver_zip(&cursor.into_inner(), false).unwrap_err();
         assert!(err.to_string().contains("16MB"));
+    }
+
+    #[test]
+    fn test_r2_dbeaver_import_and_export_never_leak_embedded_passwords() {
+        let dirty_json = r#"{
+          "connections": {
+            "leak-check-1": {
+              "provider": "mysql",
+              "driver": "mysql8",
+              "name": "Prod Leakage Check",
+              "configuration": {
+                "host": "10.0.1.9",
+                "port": "3306",
+                "database": "app",
+                "url": "jdbc:mysql://admin:UrlPass123@10.0.1.9:3306/app?useSSL=true&password=QueryPass456&pwd=Pwd789&secret=Sec000",
+                "user": "admin",
+                "properties": {
+                  "useSSL": "true",
+                  "password": "PropPass111",
+                  "pwd": "PropPwd222",
+                  "passwd": "PropPasswd333",
+                  "secret": "PropSec444",
+                  "passphrase": "PropPhrase555"
+                }
+              }
+            }
+          }
+        }"#;
+
+        let parsed = parse_dbeaver_json(dirty_json, None).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].password.as_deref(), Some("UrlPass123"));
+
+        if let ConnectionMode::Direct(ref d) = parsed[0].profile.mode {
+            for secret in [
+                "UrlPass123",
+                "QueryPass456",
+                "Pwd789",
+                "Sec000",
+                "PropPass111",
+                "PropPwd222",
+                "PropPasswd333",
+                "PropSec444",
+                "PropPhrase555",
+            ] {
+                assert!(!d.jdbc_url.contains(secret), "jdbc_url leaked {secret}: {}", d.jdbc_url);
+            }
+            assert!(!d.driver_properties.contains_key("password"));
+            assert!(!d.driver_properties.contains_key("pwd"));
+            assert!(!d.driver_properties.contains_key("passwd"));
+            assert!(!d.driver_properties.contains_key("secret"));
+            assert!(!d.driver_properties.contains_key("passphrase"));
+            assert_eq!(d.driver_properties.get("useSSL").map(String::as_str), Some("true"));
+        } else {
+            panic!("expected Direct mode");
+        }
+
+        // Even if a legacy profile still carries dirty fields in memory, export must scrub them.
+        let mut legacy_profile = parsed[0].profile.clone();
+        if let ConnectionMode::Direct(ref mut d) = legacy_profile.mode {
+            d.jdbc_url = "jdbc:mysql://u:LegacySecret@10.0.1.9:3306/app?password=LegacyQuery".to_string();
+            d.driver_properties.insert("password".to_string(), "LegacyProp".to_string());
+            d.driver_properties.insert("secret".to_string(), "LegacyTok".to_string());
+        }
+        let exported = export_to_dbeaver_json(&[legacy_profile.clone()]).unwrap();
+        for secret in ["LegacySecret", "LegacyQuery", "LegacyProp", "LegacyTok"] {
+            assert!(!exported.contains(secret), "exported JSON leaked {secret}");
+        }
+
+        let dbp_no_pwd = export_to_dbeaver_dbp_bytes(
+            &[legacy_profile],
+            &HashMap::from([(parsed[0].profile.id.clone(), "VaultOnlySecret".to_string())]),
+            &HashMap::new(),
+            false,
+            "CleanExport",
+        )
+        .unwrap();
+        let mut arch = ZipArchive::new(Cursor::new(dbp_no_pwd)).unwrap();
+        for idx in 0..arch.len() {
+            let mut f = arch.by_index(idx).unwrap();
+            assert!(!f.name().contains("credentials-config.json"));
+            let mut content = String::new();
+            let _ = f.read_to_string(&mut content);
+            for secret in ["LegacySecret", "LegacyQuery", "LegacyProp", "LegacyTok", "VaultOnlySecret"] {
+                assert!(!content.contains(secret), "dbp archive leaked {secret}");
+            }
+        }
     }
 }

@@ -37,7 +37,7 @@ public class WorkflowTemplateService {
     private final com.wmdb.mapper.ResourceGroupMapper resourceGroupMapper;
     private final WorkflowService workflowService;
     private final DataSource dataSource;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper;
 
     @PostConstruct
     public void initTableAndDefaults() {

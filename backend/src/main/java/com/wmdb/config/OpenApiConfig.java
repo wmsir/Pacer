@@ -33,10 +33,7 @@ public class OpenApiConfig {
                                 + "- **用户认证服务**：多模式登录（用户名密码 / 手机验证码 / 身份证实名）\n"
                                 + "- **SQL 工单与审核流转**：工单提交、AI 智能 SQL 审查、Flowable 审批流转\n"
                                 + "- **数据库实例管理**：多数据源配置、脱敏凭证存储与健康监控\n"
-                                + "- **OpenAPI 开放能力**：外部 CI/CD 及运维系统对接\n\n"
-                                + "### 测试凭据：\n"
-                                + "- **管理员账号**：`testadmin1`，密码：`123456`\n"
-                                + "- **测试手机号**：`13800000001`，通用测试验证码：`123456`")
+                                + "- **OpenAPI 开放能力**：外部 CI/CD 及运维系统对接")
                         .version("v2.0.0")
                         .contact(new Contact().name("wmDB 技术架构组").email("5815209@qq.com"))
                         .license(new License().name("Apache 2.0").url("https://springdoc.org")))

@@ -11,11 +11,13 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
 
 import java.util.Map;
 import java.util.UUID;
 
 @SpringBootTest
+@ActiveProfiles("test")
 public class ExecutionFailureIntegrationTest {
 
     @Autowired
@@ -44,7 +46,7 @@ public class ExecutionFailureIntegrationTest {
         ticket.setBusinessKey(UUID.randomUUID().toString());
         ticket.setInstanceId(1L);
         ticket.setApplicantIdCard("310101199001011234");
-        ticket.setStatus("AUDITING");
+        ticket.setStatus("APPROVED");
         ticket.setType("SQL_AUDIT");
         ticket.setReason("[目标库: huiqitong_erp] 测试执行期错误捕获");
         sqlTicketMapper.insert(ticket);

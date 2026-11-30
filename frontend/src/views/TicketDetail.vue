@@ -1720,18 +1720,23 @@ const openInNewWindow = () => {
     ElMessage.error('缺少工单 ID，无法执行该操作')
     return
   }
-  const href = router.resolve(`/ticket/${id}`).href
-  window.open(href, '_blank')
+  const href = router.resolve(`/ticket/${encodeURIComponent(id)}`).href
+  window.open(href, '_blank', 'noopener,noreferrer')
 }
 
+let detailReqSeq = 0
+let logsReqSeq = 0
+
 const fetchTicketDetail = async () => {
+  const seq = ++detailReqSeq
   try {
     const id = getRouteTicketId()
     if (!id) {
       ElMessage.error('缺少工单 ID，无法执行该操作')
       return
     }
-    const response: any = await request.get(`/v1/ticket/${id}/detail`)
+    const response: any = await request.get(`/v1/ticket/${encodeURIComponent(id)}/detail`)
+    if (seq !== detailReqSeq || isUnmounted || getRouteTicketId() !== id) return
     ticketDetail.value = response.data
 
     if (!ticketDetail.value || !ticketDetail.value.ticket) {
@@ -1748,6 +1753,7 @@ const fetchTicketDetail = async () => {
     // 检查是否需要启动轮询
     startPollingIfNeeded()
   } catch (error) {
+    if (seq !== detailReqSeq || isUnmounted) return
     if (!(error as any)?.__toastShown) {
       ElMessage.error('获取详情失败，请检查工单 ID 或权限')
     }
@@ -1763,10 +1769,13 @@ const fetchTicketDetail = async () => {
 const operationLogs = ref<any[]>([])
 
 const fetchOperationLogs = async (id: string) => {
+  const seq = ++logsReqSeq
   try {
-    const res: any = await request.get(`/v1/ticket/${id}/logs`)
+    const res: any = await request.get(`/v1/ticket/${encodeURIComponent(id)}/logs`)
+    if (seq !== logsReqSeq || isUnmounted || getRouteTicketId() !== id) return
     operationLogs.value = res.data || []
   } catch (e) {
+    if (seq !== logsReqSeq || isUnmounted) return
     operationLogs.value = []
   }
 }
@@ -1842,7 +1851,7 @@ const startPollingIfNeeded = () => {
   const tick = async () => {
     if (session !== pollSession || isUnmounted) return
     try {
-      const res: any = await request.get(`/v1/ticket/${id}/detail`, { silentError: true } as any)
+      const res: any = await request.get(`/v1/ticket/${encodeURIComponent(id)}/detail`, { silentError: true } as any)
       if (session !== pollSession || isUnmounted || getRouteTicketId() !== id) return
       consecutiveErrors = 0
       if (res.data?.ticket) {
@@ -2801,6 +2810,27 @@ const copyRollbackSql = async () => {
   }
 }
 
+const isSafeDownloadUrl = (rawUrl: unknown): rawUrl is string => {
+  if (typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true
+  try {
+    const parsed = new URL(trimmed, window.location.origin)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+const openValidatedDownloadUrl = (url: unknown) => {
+  if (!isSafeDownloadUrl(url)) {
+    ElMessage.error('下载链接协议不受信任，已拦截打开')
+    return
+  }
+  window.open(url.trim(), '_blank', 'noopener,noreferrer')
+}
+
 const downloadRollbackAttachment = async () => {
   try {
     const id = getRouteTicketId()
@@ -2809,13 +2839,7 @@ const downloadRollbackAttachment = async () => {
       return
     }
     const url = await downloadTicketAttachment(id as string)
-    const link = document.createElement('a')
-    link.href = url
-    link.target = '_blank'
-    link.download = ticketDetail.value?.detail?.rollbackOssKey || 'rollback_backup.sql'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    openValidatedDownloadUrl(url)
   } catch (error: any) {
     if (!error?.__toastShown) {
       ElMessage.error('获取回滚附件下载链接失败')
@@ -2831,13 +2855,7 @@ const downloadAttachment = async () => {
       return
     }
     const url = await downloadTicketAttachment(id as string)
-    const link = document.createElement('a')
-    link.href = url
-    link.target = '_blank'
-    link.download = ticketDetail.value?.detail?.attachmentOssKey || 'backup.sql'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    openValidatedDownloadUrl(url)
   } catch (error: any) {
     if (!error?.__toastShown) {
       ElMessage.error('获取附件下载链接失败')

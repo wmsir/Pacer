@@ -45,8 +45,18 @@ mybatis-plus:
 
 wmdb:
   jwt:
-    secret: ${WMDB_JWT_SECRET:PacerDefaultDevJwtSecretKeyMustBeAtLeast32BytesLong2026}
+    secret: ${WMDB_JWT_SECRET:}
     expiration: ${WMDB_JWT_EXPIRATION:7200000}
+  auth:
+    allow-unverified-register: ${WMDB_ALLOW_UNVERIFIED_REGISTER:false}
+  security:
+    allow-dev-defaults: ${WMDB_ALLOW_DEV_DEFAULTS:false}
+    allow-http-outbound: ${WMDB_ALLOW_HTTP_OUTBOUND:false}
+  sm2:
+    private-key: ${WMDB_SM2_PRIVATE_KEY:}
+    public-key: ${WMDB_SM2_PUBLIC_KEY:}
+  seed-test-data:
+    enabled: ${WMDB_SEED_TEST_DATA:false}
   auth-center:
     enabled: ${WMDB_AUTH_CENTER_ENABLED:true}
     issuer: ${WMDB_AUTH_CENTER_ISSUER:https://fwpt.cn/auth}

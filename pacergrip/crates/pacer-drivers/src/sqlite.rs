@@ -14,8 +14,8 @@ use tokio::sync::{mpsc, Mutex};
 
 use pacer_core::{
     CapabilityFlags, ColumnMeta, CoreError, CoreResult, DatabaseMeta, DbBackend, DbEngineType,
-    DirectConfig, ExplainResult, ForeignKeyMeta, IndexMeta, ObjectSearchHit, PingMetrics,
-    QueryChunk, QueryReq, QuerySummary, RoutineMeta, TableMeta, TransactionStatus,
+    DbScriptSession, DirectConfig, ExplainResult, ForeignKeyMeta, IndexMeta, ObjectSearchHit,
+    PingMetrics, QueryChunk, QueryReq, QuerySummary, RoutineMeta, TableMeta, TransactionStatus,
 };
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
@@ -34,19 +34,55 @@ struct SqliteTxSession {
 
 struct SqliteTxRunGuard<'a> {
     state: &'a StdMutex<SqliteTxSession>,
+    conn: Option<PoolConnection<Sqlite>>,
     restore_in_tx: bool,
     disarmed: bool,
 }
 
 impl<'a> Drop for SqliteTxRunGuard<'a> {
     fn drop(&mut self) {
-        if !self.disarmed && self.restore_in_tx {
-            if let Ok(mut g) = self.state.lock() {
-                g.in_transaction = false;
-                g.pending_statements = 0;
-                g.conn = None;
+        if !self.disarmed {
+            if self.restore_in_tx {
+                if let Ok(mut g) = self.state.lock() {
+                    g.in_transaction = false;
+                    g.pending_statements = 0;
+                    g.conn = None;
+                }
+            }
+            if let Some(conn) = self.conn.take() {
+                if self.restore_in_tx {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = conn.close().await;
+                        });
+                    } else {
+                        let _ = conn.detach();
+                    }
+                }
             }
         }
+    }
+}
+
+struct SqliteScriptSession {
+    conn: PoolConnection<Sqlite>,
+    read_only: bool,
+}
+
+#[async_trait]
+impl DbScriptSession for SqliteScriptSession {
+    async fn execute_statement(&mut self, sql: &str) -> CoreResult<()> {
+        let analysis = analyze_sql(sql, &DbEngineType::Sqlite);
+        if self.read_only && !matches!(analysis.overall_kind, SqlAccessKind::ReadOnly) {
+            return Err(CoreError::PermissionDenied(
+                "Connection is marked read-only; DML/DDL execution blocked".to_string(),
+            ));
+        }
+        self.conn
+            .execute(sql)
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -76,20 +112,29 @@ impl SqliteBackend {
 
         let (max_conns, idle_timeout, test_before_acquire) =
             resolve_pool_limits(config.options.as_ref());
-        let init_stmts = build_connection_init_stmts(config.options.as_ref(), None);
+        let init_stmts = build_connection_init_stmts(
+            config.options.as_ref(),
+            None,
+            &DbEngineType::Sqlite,
+            config.read_only,
+        )?;
+        let read_only = config.read_only;
         let mut pool_opts = SqlitePoolOptions::new()
             .max_connections(max_conns)
             .test_before_acquire(test_before_acquire);
         if let Some(idle) = idle_timeout {
             pool_opts = pool_opts.idle_timeout(Some(idle));
         }
-        if !init_stmts.is_empty() {
+        if !init_stmts.is_empty() || read_only {
             let stmts = init_stmts.clone();
             pool_opts = pool_opts.after_connect(move |conn, _meta| {
                 let stmts = stmts.clone();
                 Box::pin(async move {
                     for stmt in &stmts {
                         let _ = conn.execute(stmt.as_str()).await;
+                    }
+                    if read_only {
+                        conn.execute("PRAGMA query_only = ON").await?;
                     }
                     Ok(())
                 })
@@ -123,22 +168,24 @@ impl SqliteBackend {
 }
 
 fn resolve_sqlite_path(config: &DirectConfig) -> CoreResult<String> {
-    if let Some(db) = config.database.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(db.to_string());
+    let resolved = if let Some(db) = config.database.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(db.to_string())
+    } else {
+        let raw = config.jdbc_url.trim();
+        raw.strip_prefix("jdbc:sqlite:")
+            .or_else(|| raw.strip_prefix("sqlite:"))
+            .map(|rest| rest.split('?').next().unwrap_or(rest).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let Some(path) = resolved else {
+        return Err(CoreError::InvalidConfig(
+            "SQLite connection requires a database file path".to_string(),
+        ));
+    };
+    if path != ":memory:" {
+        pacer_core::files::reject_traversal_components(Path::new(&path))?;
     }
-    let raw = config.jdbc_url.trim();
-    if let Some(rest) = raw
-        .strip_prefix("jdbc:sqlite:")
-        .or_else(|| raw.strip_prefix("sqlite:"))
-    {
-        let clean = rest.split('?').next().unwrap_or(rest).trim();
-        if !clean.is_empty() {
-            return Ok(clean.to_string());
-        }
-    }
-    Err(CoreError::InvalidConfig(
-        "SQLite connection requires a database file path".to_string(),
-    ))
+    Ok(path)
 }
 
 #[async_trait]
@@ -164,8 +211,16 @@ impl DbBackend for SqliteBackend {
             .await
             .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
 
-        let tables = self.list_tables("main").await.unwrap_or_default();
-        let table_count = tables.len() as u64;
+        // R13: Count tables directly from `sqlite_master` without invoking `list_tables` or scanning rows.
+        let table_count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .ok()
+        .and_then(|c| u64::try_from(c).ok())
+        .unwrap_or(0);
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -198,21 +253,11 @@ impl DbBackend for SqliteBackend {
         for row in rows {
             let name: String = row.try_get("name").unwrap_or_default();
             let obj_type: String = row.try_get("type").unwrap_or_else(|_| "table".to_string());
-            let est_rows = if obj_type == "table" {
-                let count_sql = format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\""));
-                sqlx::query_scalar::<_, i64>(&count_sql)
-                    .fetch_one(&self.pool)
-                    .await
-                    .ok()
-                    .and_then(|c| u64::try_from(c).ok())
-            } else {
-                None
-            };
             out.push(TableMeta {
                 name,
                 table_type: Some(obj_type.to_ascii_uppercase()),
                 engine: Some("SQLite".to_string()),
-                estimated_rows: est_rows,
+                estimated_rows: None,
                 data_size_kb: None,
                 comment: None,
             });
@@ -574,15 +619,20 @@ impl DbBackend for SqliteBackend {
                 });
             }
             TxStatementKind::Commit => {
-                if in_tx {
-                    conn.execute("COMMIT")
-                        .await
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                }
+                let res = if in_tx {
+                    conn.execute("COMMIT").await
+                } else {
+                    Ok(Default::default())
+                };
                 if let Ok(mut g) = self.tx.lock() {
                     g.in_transaction = false;
                     g.pending_statements = 0;
                     g.conn = None;
+                }
+                if let Err(e) = res {
+                    let _ = conn.execute("ROLLBACK").await;
+                    let _ = conn.close().await;
+                    return Err(CoreError::ExecutionFailed(e.to_string()));
                 }
                 send_empty_dml_chunk(&tx).await;
                 return Ok(QuerySummary {
@@ -599,15 +649,19 @@ impl DbBackend for SqliteBackend {
                 });
             }
             TxStatementKind::Rollback => {
-                if in_tx {
-                    conn.execute("ROLLBACK")
-                        .await
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                }
+                let res = if in_tx {
+                    conn.execute("ROLLBACK").await
+                } else {
+                    Ok(Default::default())
+                };
                 if let Ok(mut g) = self.tx.lock() {
                     g.in_transaction = false;
                     g.pending_statements = 0;
                     g.conn = None;
+                }
+                if let Err(e) = res {
+                    let _ = conn.close().await;
+                    return Err(CoreError::ExecutionFailed(e.to_string()));
                 }
                 send_empty_dml_chunk(&tx).await;
                 return Ok(QuerySummary {
@@ -635,11 +689,12 @@ impl DbBackend for SqliteBackend {
                 }
                 let mut run_guard = SqliteTxRunGuard {
                     state: &self.tx,
+                    conn: Some(conn),
                     restore_in_tx: in_tx,
                     disarmed: false,
                 };
-                let (summary, stopped_early) = exec_sqlite_on_conn(
-                    &mut conn,
+                let exec_res = exec_sqlite_on_conn(
+                    run_guard.conn.as_mut().expect("tx conn present"),
                     &req.sql,
                     &db_label,
                     req.limit,
@@ -647,23 +702,43 @@ impl DbBackend for SqliteBackend {
                     &tx,
                     started,
                 )
-                .await?;
-                run_guard.disarmed = true;
-                if let Ok(mut g) = self.tx.lock() {
-                    manual_mode = g.manual_mode;
-                    g.in_transaction = in_tx;
-                    if in_tx && !is_read_only {
-                        g.pending_statements = g.pending_statements.saturating_add(1);
-                    }
-                    if in_tx || manual_mode {
-                        g.conn = Some(conn);
+                .await;
+                match exec_res {
+                    Ok((summary, stopped_early)) => {
+                        run_guard.disarmed = true;
+                        let conn = run_guard.conn.take().expect("tx conn present");
+                        if let Ok(mut g) = self.tx.lock() {
+                            manual_mode = g.manual_mode;
+                            g.in_transaction = in_tx;
+                            if in_tx && !is_read_only {
+                                g.pending_statements = g.pending_statements.saturating_add(1);
+                            }
+                            if in_tx || manual_mode {
+                                g.conn = Some(conn);
+                                return Ok(summary);
+                            }
+                        }
+                        if stopped_early {
+                            let _ = conn.close().await;
+                        }
                         return Ok(summary);
                     }
+                    Err(err) => {
+                        run_guard.disarmed = true;
+                        if let Ok(mut g) = self.tx.lock() {
+                            g.in_transaction = false;
+                            g.pending_statements = 0;
+                            g.conn = None;
+                        }
+                        if let Some(mut dirty_conn) = run_guard.conn.take() {
+                            if in_tx {
+                                let _ = dirty_conn.execute("ROLLBACK").await;
+                            }
+                            let _ = dirty_conn.close().await;
+                        }
+                        return Err(err);
+                    }
                 }
-                if stopped_early {
-                    let _ = conn.close().await;
-                }
-                return Ok(summary);
             }
         }
     }
@@ -723,8 +798,8 @@ impl DbBackend for SqliteBackend {
             }
         };
         if let Some(mut conn) = conn_opt {
-            if in_tx {
-                let _ = conn.execute("ROLLBACK").await;
+            if in_tx && conn.execute("ROLLBACK").await.is_err() {
+                let _ = conn.close().await;
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
@@ -746,16 +821,22 @@ impl DbBackend for SqliteBackend {
             let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
             (g.in_transaction, g.conn.take())
         };
+        let mut commit_err = None;
         if in_tx {
             if let Some(mut conn) = conn_opt {
-                conn.execute("COMMIT")
-                    .await
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                if let Err(e) = conn.execute("COMMIT").await {
+                    let _ = conn.execute("ROLLBACK").await;
+                    let _ = conn.close().await;
+                    commit_err = Some(CoreError::ExecutionFailed(e.to_string()));
+                }
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
         g.in_transaction = false;
         g.pending_statements = 0;
+        if let Some(err) = commit_err {
+            return Err(err);
+        }
         Ok(TransactionStatus {
             supported: true,
             manual_mode: g.manual_mode,
@@ -770,22 +851,50 @@ impl DbBackend for SqliteBackend {
             let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
             (g.in_transaction, g.conn.take())
         };
+        let mut rb_err = None;
         if in_tx {
             if let Some(mut conn) = conn_opt {
-                conn.execute("ROLLBACK")
-                    .await
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                if let Err(e) = conn.execute("ROLLBACK").await {
+                    let _ = conn.close().await;
+                    rb_err = Some(CoreError::ExecutionFailed(e.to_string()));
+                }
             }
         }
         let mut g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
         g.in_transaction = false;
         g.pending_statements = 0;
+        if let Some(err) = rb_err {
+            return Err(err);
+        }
         Ok(TransactionStatus {
             supported: true,
             manual_mode: g.manual_mode,
             in_transaction: false,
             pending_statements: 0,
         })
+    }
+
+    async fn open_script_session(
+        &self,
+        _db: Option<&str>,
+        _query_id: Option<&str>,
+    ) -> CoreResult<Option<Box<dyn DbScriptSession>>> {
+        let (manual_mode, in_tx) = {
+            let g = self.tx.lock().map_err(|e| CoreError::Transport(e.to_string()))?;
+            (g.manual_mode, g.in_transaction)
+        };
+        if manual_mode || in_tx {
+            return Ok(None);
+        }
+        let conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+        Ok(Some(Box::new(SqliteScriptSession {
+            conn,
+            read_only: self.read_only,
+        })))
     }
 
     fn capabilities(&self) -> CapabilityFlags {

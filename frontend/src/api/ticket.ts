@@ -12,7 +12,7 @@ import request from '../utils/request';
  */
 export const downloadTicketAttachment = async (ticketId: string): Promise<string> => {
     try {
-        const response: any = await request.get(`/v1/ticket/${ticketId}/download-url`);
+        const response: any = await request.get(`/v1/ticket/${encodeURIComponent(String(ticketId))}/download-url`);
         return response.data.url;
     } catch (error) {
         throw new Error('无法获取预签名下载链接');

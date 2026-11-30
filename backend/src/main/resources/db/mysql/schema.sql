@@ -96,6 +96,9 @@ CREATE TABLE IF NOT EXISTS sql_ticket (
   actual_affect_rows int,
   create_time datetime DEFAULT CURRENT_TIMESTAMP,
   KEY idx_ticket_tenant_status (tenant_id, status),
+  KEY idx_ticket_tenant_status_id (tenant_id, status, id),
+  KEY idx_ticket_tenant_applicant_id (tenant_id, applicant_id_card, id),
+  KEY idx_ticket_tenant_inst_status (tenant_id, instance_id, status),
   KEY idx_ticket_instance (instance_id),
   KEY idx_ticket_applicant (applicant_id_card),
   KEY idx_ticket_submitter (submitter_id),
@@ -145,7 +148,9 @@ CREATE TABLE IF NOT EXISTS sql_audit_log (
   rollback_sql text,
   created_at datetime DEFAULT CURRENT_TIMESTAMP,
   KEY idx_sql_audit_ticket (ticket_id),
+  KEY idx_sql_audit_ticket_status (ticket_id, status),
   KEY idx_sql_audit_tenant_status (tenant_id, status),
+  KEY idx_sql_audit_tenant_cost (tenant_id, cost_time_ms),
   KEY idx_sql_audit_created (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -161,6 +166,7 @@ CREATE TABLE IF NOT EXISTS query_audit_log (
   operator_name varchar(100),
   created_time datetime DEFAULT CURRENT_TIMESTAMP,
   KEY idx_query_audit_tenant_inst (tenant_id, instance_id),
+  KEY idx_query_audit_tenant_cost (tenant_id, cost_time_ms),
   KEY idx_query_audit_created (created_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

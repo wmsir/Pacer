@@ -1,31 +1,53 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.wmdb.engine.*;
+import com.wmdb.event.TicketNotificationEvent;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.*;
 import com.wmdb.model.*;
+import com.wmdb.security.JdbcUrlSecurityValidator;
+import com.wmdb.utils.BoundedTtlCache;
+import com.wmdb.utils.SqlAffectedRowsParser;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.engine.RuntimeService;
 import org.flowable.engine.TaskService;
 import org.flowable.engine.runtime.ProcessInstance;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
-import com.wmdb.utils.SqlAffectedRowsParser;
-import com.wmdb.model.ParsedSqlStatement;
+import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
+/**
+ * SQL 变更工单全生命周期服务
+ * <p>
+ * 1. 彻底清除 testadmin1/2/3/test_auditor 硬编码特权，严格基于数据库 RBAC 角色授权；
+ * 2. 无条件前置 SELF 与 RESOURCE_GROUP 数据范围隔离（忽略伪造 userPerspective）；
+ * 3. 所有工单读写与操作 (detail/logs/terminate/reschedule/resubmit/urge) 强制归属或 ADMIN/DBA 鉴权，resubmit 复跑 AST/Lint；
+ * 4. 多级审批强制校验当前阶段必需角色并严禁同一审批人连续审批多个阶段；
+ * 5. 外部通知改为 AFTER_COMMIT 异步事件发布，执行改为有界线程池异步派发 + SQL 原子 CAS 抢占；
+ * 6. 消除 getTicketDetail 双次全表活跃用户扫描与重复查询，催办冷却改用有界 TTL 缓存。
+ * </p>
+ */
 @Slf4j
 @Service
 public class TicketService {
 
-    private final Map<Long, Long> urgeCooldownTracker;
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final long URGE_COOLDOWN_MS = 60_000L;
+
+    private final BoundedTtlCache<Long, Long> urgeCooldownTracker = new BoundedTtlCache<>(10_000, URGE_COOLDOWN_MS);
+
     private final StorageService storageService;
     private final MysqlEngineImpl mysqlEnginePlugin;
     private final DmEngineImpl dmEnginePlugin;
@@ -45,12 +67,13 @@ public class TicketService {
     private final AsyncTicketExecutor asyncTicketExecutor;
     private final SqlLintService sqlLintService;
     private final SqlDryRunService sqlDryRunService;
-    private final NotificationService notificationService;
     private final UserDisplayNameService userDisplayNameService;
     private final SystemConfigService systemConfigService;
     private final WorkflowTemplateService workflowTemplateService;
     private final WorkflowTemplateMapper workflowTemplateMapper;
-    private final javax.sql.DataSource dataSource;
+    private final DbInstanceService dbInstanceService;
+    private final ApplicationEventPublisher eventPublisher;
+    private final DataSource dataSource;
 
     public TicketService(StorageService storageService, MysqlEngineImpl mysqlEnginePlugin,
                          DmEngineImpl dmEnginePlugin, OracleEngineImpl oracleEnginePlugin,
@@ -62,23 +85,37 @@ public class TicketService {
                          SqlAuditLogMapper sqlAuditLogMapper, TicketOperationLogMapper ticketOperationLogMapper,
                          AsyncTicketExecutor asyncTicketExecutor,
                          SqlLintService sqlLintService, SqlDryRunService sqlDryRunService,
-                         NotificationService notificationService, UserDisplayNameService userDisplayNameService,
+                         UserDisplayNameService userDisplayNameService,
                          SystemConfigService systemConfigService, WorkflowTemplateService workflowTemplateService,
                          WorkflowTemplateMapper workflowTemplateMapper,
-                         javax.sql.DataSource dataSource) {
-        this.urgeCooldownTracker = new java.util.concurrent.ConcurrentHashMap<>();
-        this.storageService = storageService; this.mysqlEnginePlugin = mysqlEnginePlugin;
-        this.dmEnginePlugin = dmEnginePlugin; this.oracleEnginePlugin = oracleEnginePlugin;
-        this.oceanBaseEnginePlugin = oceanBaseEnginePlugin; this.kingbaseEnginePlugin = kingbaseEnginePlugin;
-        this.tiDBEnginePlugin = tiDBEnginePlugin; this.openGaussEnginePlugin = openGaussEnginePlugin;
-        this.runtimeService = runtimeService; this.taskService = taskService;
-        this.sqlTicketMapper = sqlTicketMapper; this.sqlTicketDetailMapper = sqlTicketDetailMapper;
-        this.dbInstanceMapper = dbInstanceMapper; this.sysUserMapper = sysUserMapper;
-        this.sqlAuditLogMapper = sqlAuditLogMapper; this.ticketOperationLogMapper = ticketOperationLogMapper;
-        this.asyncTicketExecutor = asyncTicketExecutor; this.sqlLintService = sqlLintService;
-        this.sqlDryRunService = sqlDryRunService; this.notificationService = notificationService;
-        this.userDisplayNameService = userDisplayNameService; this.systemConfigService = systemConfigService;
-        this.workflowTemplateService = workflowTemplateService; this.workflowTemplateMapper = workflowTemplateMapper;
+                         DbInstanceService dbInstanceService,
+                         ApplicationEventPublisher eventPublisher,
+                         DataSource dataSource) {
+        this.storageService = storageService;
+        this.mysqlEnginePlugin = mysqlEnginePlugin;
+        this.dmEnginePlugin = dmEnginePlugin;
+        this.oracleEnginePlugin = oracleEnginePlugin;
+        this.oceanBaseEnginePlugin = oceanBaseEnginePlugin;
+        this.kingbaseEnginePlugin = kingbaseEnginePlugin;
+        this.tiDBEnginePlugin = tiDBEnginePlugin;
+        this.openGaussEnginePlugin = openGaussEnginePlugin;
+        this.runtimeService = runtimeService;
+        this.taskService = taskService;
+        this.sqlTicketMapper = sqlTicketMapper;
+        this.sqlTicketDetailMapper = sqlTicketDetailMapper;
+        this.dbInstanceMapper = dbInstanceMapper;
+        this.sysUserMapper = sysUserMapper;
+        this.sqlAuditLogMapper = sqlAuditLogMapper;
+        this.ticketOperationLogMapper = ticketOperationLogMapper;
+        this.asyncTicketExecutor = asyncTicketExecutor;
+        this.sqlLintService = sqlLintService;
+        this.sqlDryRunService = sqlDryRunService;
+        this.userDisplayNameService = userDisplayNameService;
+        this.systemConfigService = systemConfigService;
+        this.workflowTemplateService = workflowTemplateService;
+        this.workflowTemplateMapper = workflowTemplateMapper;
+        this.dbInstanceService = dbInstanceService;
+        this.eventPublisher = eventPublisher;
         this.dataSource = dataSource;
     }
 
@@ -96,45 +133,159 @@ public class TicketService {
             try {
                 stmt.execute("CREATE TABLE IF NOT EXISTS ticket_operation_log (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,ticket_id BIGINT NOT NULL,operator_id_card VARCHAR(50),operator_name VARCHAR(100),operation_type VARCHAR(50) NOT NULL,node_name VARCHAR(100),comment VARCHAR(1000),tenant_id VARCHAR(50) DEFAULT '1',created_time VARCHAR(30),INDEX idx_ticket_id (ticket_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='ticket_operation_log';");
             } catch (Exception ignored) {}
-        } catch (Exception e) { log.warn("Init table columns failed: {}", e.getMessage()); }
+        } catch (Exception e) {
+            log.warn("Init table columns failed: {}", e.getMessage());
+        }
     }
 
     public void appendLog(Long ticketId, String operatorIdCard, String operatorName, String operationType, String nodeName, String comment) {
         try {
             String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
-            TicketOperationLog logEntry = TicketOperationLog.builder().ticketId(ticketId).operatorIdCard(operatorIdCard)
-                    .operatorName(operatorName != null ? operatorName : operatorIdCard).operationType(operationType)
-                    .nodeName(nodeName).comment(comment).tenantId("1").createdTime(now).build();
+            TicketOperationLog logEntry = TicketOperationLog.builder()
+                    .ticketId(ticketId)
+                    .operatorIdCard(operatorIdCard)
+                    .operatorName(operatorName != null ? operatorName : operatorIdCard)
+                    .operationType(operationType)
+                    .nodeName(nodeName)
+                    .comment(comment)
+                    .tenantId("1")
+                    .createdTime(now)
+                    .build();
             ticketOperationLogMapper.insert(logEntry);
-        } catch (Exception e) { log.warn("Write ticket log failed: {}", e.getMessage()); }
+        } catch (Exception e) {
+            log.warn("Write ticket log failed: {}", e.getMessage());
+        }
     }
 
     public List<TicketOperationLog> getTicketLogs(Long ticketId) {
         return ticketOperationLogMapper.selectList(new QueryWrapper<TicketOperationLog>().eq("ticket_id", ticketId).orderByAsc("id"));
     }
 
+    /**
+     * S6: 带归属与数据范围校验的工单操作日志查询
+     */
+    public List<TicketOperationLog> getTicketLogs(Long ticketId, String currentPrincipal) {
+        SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
+        if (ticket == null) {
+            throw new BusinessException("A0404", "工单不存在: #" + ticketId);
+        }
+        SysUser currentUser = getSysUserByPrincipal(currentPrincipal);
+        if (!canViewTicket(ticket, currentPrincipal, currentUser)) {
+            throw new BusinessException("A0301", "权限不足，您无权查看该工单的操作日志");
+        }
+        return getTicketLogs(ticketId);
+    }
+
     private DbEnginePlugin getEnginePlugin(String dbType) {
         if ("dameng".equalsIgnoreCase(dbType)) return dmEnginePlugin;
-        else if ("oracle".equalsIgnoreCase(dbType)) return oracleEnginePlugin;
-        else if ("oceanbase".equalsIgnoreCase(dbType)) return oceanBaseEnginePlugin;
-        else if ("kingbase".equalsIgnoreCase(dbType)) return kingbaseEnginePlugin;
-        else if ("tidb".equalsIgnoreCase(dbType)) return tiDBEnginePlugin;
-        else if ("opengauss".equalsIgnoreCase(dbType)) return openGaussEnginePlugin;
+        if ("oracle".equalsIgnoreCase(dbType)) return oracleEnginePlugin;
+        if ("oceanbase".equalsIgnoreCase(dbType)) return oceanBaseEnginePlugin;
+        if ("kingbase".equalsIgnoreCase(dbType)) return kingbaseEnginePlugin;
+        if ("tidb".equalsIgnoreCase(dbType)) return tiDBEnginePlugin;
+        if ("opengauss".equalsIgnoreCase(dbType)) return openGaussEnginePlugin;
         return mysqlEnginePlugin;
     }
 
-    private SysUser getSysUserByIdentifier(String identifier) {
-        if (identifier == null || identifier.trim().isEmpty()) return null;
-        String idStr = identifier.trim();
-        List<SysUser> list = sysUserMapper.selectList(new QueryWrapper<SysUser>()
-                .and(w -> w.eq("id_card", idStr).or().eq("username", idStr).or().eq("phone", idStr)).last("LIMIT 1"));
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+    /**
+     * 严格按 canonical username 查找已认证用户（禁止 phone/id_card 多列碰撞）
+     */
+    public SysUser getSysUserByPrincipal(String principal) {
+        if (principal == null || principal.trim().isEmpty()) return null;
+        return sysUserMapper.selectOne(new QueryWrapper<SysUser>()
+                .eq("username", principal.trim())
+                .last("LIMIT 1"));
+    }
+
+    private boolean hasRole(SysUser user, String... targetRoles) {
+        if (user == null || targetRoles == null) return false;
+        List<String> roles = userDisplayNameService.parseRoles(user.getRole());
+        for (String r : roles) {
+            for (String target : targetRoles) {
+                if (r.equalsIgnoreCase(target)) return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isAdminOrDba(SysUser user) {
+        return hasRole(user, "ADMIN", "SUPER_ADMIN", "DBA");
+    }
+
+    public Set<String> collectOwnApplicantIdentifiers(String principal, SysUser user) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (principal != null && !principal.trim().isEmpty()) {
+            ids.add(principal.trim());
+        }
+        if (user != null) {
+            if (user.getUsername() != null && !user.getUsername().trim().isEmpty()) {
+                ids.add(user.getUsername().trim());
+            }
+            if (user.getIdCard() != null && !user.getIdCard().trim().isEmpty() && !"0".equals(user.getIdCard().trim())) {
+                ids.add(user.getIdCard().trim());
+            }
+        }
+        return ids;
+    }
+
+    private boolean isSameApplicant(SqlTicket ticket, String operatorPrincipal, SysUser operator) {
+        String appId = ticket.getApplicantIdCard() != null ? ticket.getApplicantIdCard().trim() : "";
+        if (appId.isEmpty()) return false;
+        if (operatorPrincipal != null && operatorPrincipal.trim().equalsIgnoreCase(appId)) return true;
+        if (operator != null) {
+            if (operator.getUsername() != null && operator.getUsername().trim().equalsIgnoreCase(appId)) return true;
+            if (operator.getIdCard() != null && !"0".equals(operator.getIdCard().trim())
+                    && operator.getIdCard().trim().equalsIgnoreCase(appId)) return true;
+        }
+        return false;
+    }
+
+    private List<Long> resolveAccessibleInstanceIdsForResourceGroup(SysUser user) {
+        if (user == null) return Collections.emptyList();
+        List<String> userGroups = userDisplayNameService.parseResourceGroups(user.getResourceGroup());
+        if (userGroups.isEmpty()) return Collections.emptyList();
+
+        QueryWrapper<DbInstance> instQw = new QueryWrapper<DbInstance>().select("id");
+        instQw.and(w -> {
+            for (String g : userGroups) {
+                w.or().like("resource_groups", g);
+            }
+        });
+        List<DbInstance> instances = dbInstanceMapper.selectList(instQw);
+        if (instances == null || instances.isEmpty()) return Collections.emptyList();
+        List<Long> ids = new ArrayList<>(instances.size());
+        for (DbInstance inst : instances) {
+            if (inst.getId() != null) ids.add(inst.getId());
+        }
+        return ids;
+    }
+
+    private boolean canViewTicket(SqlTicket ticket, String principal, SysUser user) {
+        if (ticket == null) return false;
+        if (isSameApplicant(ticket, principal, user)) return true;
+        String scope = resolveUserDataScope(principal);
+        if ("ALL".equals(scope)) return true;
+        if ("RESOURCE_GROUP".equals(scope) && user != null) {
+            if (ticket.getInstanceId() != null) {
+                DbInstance inst = dbInstanceMapper.selectById(ticket.getInstanceId());
+                if (inst != null && dbInstanceService.canUserAccessInstance(inst, user)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void requireCanOperateTicket(SqlTicket ticket, String operatorPrincipal, SysUser operator, String actionDesc) {
+        if (isSameApplicant(ticket, operatorPrincipal, operator) || isAdminOrDba(operator)) {
+            return;
+        }
+        throw new BusinessException("A0301", "权限不足：仅工单申请人本人或管理员/DBA 可执行【" + actionDesc + "】操作");
     }
 
     private void validateInstanceOperations(DbInstance instance, String type, String sqlText) {
         if (instance == null) return;
         String ops = instance.getSupportedOps() != null ? instance.getSupportedOps() : "[\"支持上线\",\"支持查询\",\"支持DML变更\"]";
-        String sql = sqlText != null ? sqlText.toUpperCase() : "";
+        String sql = sqlText != null ? sqlText.toUpperCase(Locale.ROOT) : "";
 
         boolean isDml = "DATA_RECOVERY".equalsIgnoreCase(type) || "DML".equalsIgnoreCase(type)
                 || sql.contains("INSERT ") || sql.contains("UPDATE ") || sql.contains("DELETE ");
@@ -153,104 +304,100 @@ public class TicketService {
     }
 
     public DryRunResult dryRun(Long instanceId, String dbName, String sqlText, MultipartFile file) {
-        DbInstance instance = dbInstanceMapper.selectById(instanceId);
-        if (instance == null) throw new BusinessException("A0400", "target db instance not found");
+        return dryRun(null, instanceId, dbName, sqlText, file);
+    }
+
+    public DryRunResult dryRun(String operatorPrincipal, Long instanceId, String dbName, String sqlText, MultipartFile file) {
+        DbInstance instance;
+        if (operatorPrincipal != null && !operatorPrincipal.trim().isEmpty()) {
+            SysUser user = getSysUserByPrincipal(operatorPrincipal);
+            instance = dbInstanceService.requireInstanceAccess(instanceId, user);
+        } else {
+            instance = dbInstanceMapper.selectById(instanceId);
+            if (instance == null) throw new BusinessException("A0400", "target db instance not found");
+        }
+        String safeDbName = JdbcUrlSecurityValidator.validateDbName(dbName);
         String content = sqlText;
         if (file != null && !file.isEmpty()) {
-            try { content = new String(file.getBytes(), StandardCharsets.UTF_8); } catch (Exception e) {
-                throw new BusinessException("A0400", "read sql file failed: " + e.getMessage()); }
+            try {
+                content = new String(file.getBytes(), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                throw new BusinessException("A0400", "读取 SQL 文件失败");
+            }
         }
         if (content == null || content.trim().isEmpty()) throw new BusinessException("A0400", "please input sql");
-        
-        // 后端强校验实例操作权限
         validateInstanceOperations(instance, "SQL_AUDIT", content);
-
-        return sqlDryRunService.executeDryRun(instance, dbName, content);
+        return sqlDryRunService.executeDryRun(instance, safeDbName, content);
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public SqlTicket submitTicket(String idCard, Long instanceId, String dbName, String type, String reason,
-            String sqlText, MultipartFile file, Integer expectedRows, String rollbackSqlText, MultipartFile rollbackFile) throws Exception {
-        return submitTicket(idCard, instanceId, dbName, type, reason, sqlText, file, expectedRows, rollbackSqlText, rollbackFile, null);
+    public SqlTicket submitTicket(String principal, Long instanceId, String dbName, String type, String reason,
+                                  String sqlText, MultipartFile file, Integer expectedRows, String rollbackSqlText, MultipartFile rollbackFile) throws Exception {
+        return submitTicket(principal, instanceId, dbName, type, reason, sqlText, file, expectedRows, rollbackSqlText, rollbackFile, null);
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public SqlTicket submitTicket(String idCard, Long instanceId, String dbName, String type, String reason,
-            String sqlText, MultipartFile file, Integer expectedRows, String rollbackSqlText, MultipartFile rollbackFile, String customFieldValues) throws Exception {
-        DbInstance instance = dbInstanceMapper.selectById(instanceId);
+    public SqlTicket submitTicket(String principal, Long instanceId, String dbName, String type, String reason,
+                                  String sqlText, MultipartFile file, Integer expectedRows, String rollbackSqlText, MultipartFile rollbackFile, String customFieldValues) throws Exception {
+        SysUser applicantUser = getSysUserByPrincipal(principal);
+        DbInstance instance = (applicantUser != null)
+                ? dbInstanceService.requireInstanceAccess(instanceId, applicantUser)
+                : dbInstanceMapper.selectById(instanceId);
         if (instance == null) throw new BusinessException("A0400", "target db instance not found");
+
+        String safeDbName = JdbcUrlSecurityValidator.validateDbName(dbName);
 
         String effectiveSql = sqlText;
         StorageService.StorageResult storageResult = null;
-        if (file != null && !file.isEmpty()) { 
-            storageResult = storageService.processSqlFile(file); 
+        if (file != null && !file.isEmpty()) {
+            storageResult = storageService.processSqlFile(file);
             if (storageResult != null && storageResult.getAstCheckText() != null) {
                 effectiveSql = storageResult.getAstCheckText();
             }
         }
 
-        // 后端强校验实例操作权限
         validateInstanceOperations(instance, type, effectiveSql);
 
         StorageService.StorageResult rollbackStorageResult = null;
-        if (rollbackFile != null && !rollbackFile.isEmpty()) { rollbackStorageResult = storageService.processSqlFile(rollbackFile); }
-        if (storageResult != null && ("SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type) || "DATA_RECOVERY".equals(type))) {
-            getEnginePlugin(instance.getDbType()).preCheck(storageResult.getAstCheckText());
-            sqlLintService.explainCheck(instance, storageResult.getAstCheckText(), expectedRows);
+        if (rollbackFile != null && !rollbackFile.isEmpty()) {
+            rollbackStorageResult = storageService.processSqlFile(rollbackFile);
         }
-        String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
-        String ts14 = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date());
-        long ticketId = Long.parseLong(ts14 + String.format("%04d", (int)(Math.random() * 10000)));
-        SysUser applicantUser = getSysUserByIdentifier(idCard);
-        String applicantName = applicantUser != null ? userDisplayNameService.getDisplayName(applicantUser) : idCard;
-        SqlTicket ticket = new SqlTicket();
-        ticket.setId(ticketId); ticket.setApplicantIdCard(idCard); ticket.setApplicantName(applicantName);
-        ticket.setInstanceId(instanceId); ticket.setDbName(dbName); ticket.setType(type);
-        ticket.setReason(reason); ticket.setStatus("AUDITING"); ticket.setBusinessKey(UUID.randomUUID().toString());
-        ticket.setCreateTime(now);
+
         String rawSqlContent = storageResult != null ? storageResult.getSqlText() : (sqlText != null ? sqlText : "");
         String rawRollbackSql = rollbackStorageResult != null ? rollbackStorageResult.getSqlText() : rollbackSqlText;
 
-        // 强校验提交的 SQL 脚本是否包含非 SQL 文本或无效语句
-        if (rawSqlContent != null && !rawSqlContent.trim().isEmpty() && ("SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type) || "DATA_RECOVERY".equals(type))) {
-            List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSqlContent);
-            for (ParsedSqlStatement st : parsedStatements) {
-                if ("UNKNOWN".equals(st.getStatementType())) {
-                    String snippet = st.getRawSql().length() > 30 ? st.getRawSql().substring(0, 30) + "..." : st.getRawSql();
-                    throw new BusinessException("A0400", String.format("提交失败：SQL 脚本中第 %d 处包含非 SQL 文本【%s】，请修改或清理后再提交！", st.getIndex(), snippet));
-                }
-            }
-
-            // 强校验回滚方案真实性：非 SQL 文本拦截以及目标表关联性校验
-            if (rawRollbackSql != null && !rawRollbackSql.trim().isEmpty()) {
-                SqlAffectedRowsParser.RollbackValidationResult rbCheck = SqlAffectedRowsParser.validateRollbackSql(rawSqlContent, rawRollbackSql);
-                if (!rbCheck.isValid()) {
-                    throw new BusinessException("A0400", "回滚方案校验失败：" + rbCheck.getMessage());
-                }
-            }
+        boolean isSqlTicket = "SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type) || "DATA_RECOVERY".equals(type);
+        if (isSqlTicket && effectiveSql != null && !effectiveSql.trim().isEmpty()) {
+            getEnginePlugin(instance.getDbType()).preCheck(effectiveSql);
+            sqlLintService.explainCheck(instance, effectiveSql, expectedRows);
         }
 
-        // 计算预执行累计影响行数 (优先读取传入的 expectedRows，否则自动解析 SQL 注释中的预估影响行数之和)
-        int totalExpectedRows = 0;
-        if (expectedRows != null && expectedRows > 0) {
-            totalExpectedRows = expectedRows;
-        } else if (rawSqlContent != null && !rawSqlContent.trim().isEmpty()) {
-            List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSqlContent);
-            for (ParsedSqlStatement st : parsedStatements) {
-                if (st.getExpectedAffectedRows() != null && st.getExpectedAffectedRows() > 0) {
-                    totalExpectedRows += st.getExpectedAffectedRows();
-                }
-            }
+        if (rawSqlContent != null && !rawSqlContent.trim().isEmpty() && isSqlTicket) {
+            validateSqlAndRollback(rawSqlContent, rawRollbackSql);
         }
+
+        int totalExpectedRows = computeExpectedRows(expectedRows, rawSqlContent);
+
+        String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
+        String ts14 = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date());
+        long ticketId = Long.parseLong(ts14 + String.format("%04d", (int) (Math.random() * 10000)));
+        String applicantName = applicantUser != null ? userDisplayNameService.getDisplayName(applicantUser) : principal;
+
+        SqlTicket ticket = new SqlTicket();
+        ticket.setId(ticketId);
+        ticket.setApplicantIdCard(principal);
+        ticket.setApplicantName(applicantName);
+        ticket.setInstanceId(instanceId);
+        ticket.setDbName(safeDbName);
+        ticket.setType(type);
+        ticket.setReason(reason);
+        ticket.setStatus("AUDITING");
+        ticket.setBusinessKey(UUID.randomUUID().toString());
+        ticket.setCreateTime(now);
 
         try {
-            RoutingPreviewRequestDTO req = RoutingPreviewRequestDTO.builder()
-                    .instanceId(instanceId)
-                    .ticketType(type)
-                    .expectedRows(totalExpectedRows)
-                    .sqlSnippet(rawSqlContent)
-                    .build();
-            RoutingPreviewDTO preview = workflowTemplateService.previewRouting(req);
+            RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
+                    .instanceId(instanceId).ticketType(type).expectedRows(totalExpectedRows).sqlSnippet(rawSqlContent).build());
             if (preview != null && preview.getTemplateId() != null) {
                 ticket.setWorkflowTemplateId(preview.getTemplateId());
                 ticket.setWorkflowTemplateName(preview.getTemplateName());
@@ -259,9 +406,7 @@ public class TicketService {
             log.warn("Resolve workflow template failed: {}", e.getMessage());
         }
 
-        boolean isTestOrDev = instance.getEnv() != null
-                && ("TEST".equalsIgnoreCase(instance.getEnv()) || "DEV".equalsIgnoreCase(instance.getEnv()) || "UAT".equalsIgnoreCase(instance.getEnv()) || "SIT".equalsIgnoreCase(instance.getEnv()) || "LOCAL".equalsIgnoreCase(instance.getEnv()));
-
+        boolean isTestOrDev = isNonProdEnv(instance.getEnv());
         if (isTestOrDev) {
             ticket.setStatus("APPROVED");
             ticket.setExecutionWindow("测试环境免审批直通执行");
@@ -277,36 +422,30 @@ public class TicketService {
         detail.setRollbackSqlText(rawRollbackSql);
         if (rollbackStorageResult != null) detail.setRollbackOssKey(rollbackStorageResult.getAttachmentOssKey());
         detail.setCustomFieldValues(customFieldValues);
+
         sqlTicketMapper.insert(ticket);
         sqlTicketDetailMapper.insert(detail);
-
-        appendLog(ticketId, idCard, applicantName, "SUBMIT", "工单提交节点", "提交工单 类型:" + type + (reason != null ? " 原因:" + reason : ""));
+        appendLog(ticketId, principal, applicantName, "SUBMIT", "工单提交节点", "提交工单 类型:" + type + (reason != null ? " 原因:" + reason : ""));
 
         if (isTestOrDev) {
-            String envStr = instance != null && instance.getEnv() != null ? instance.getEnv().toUpperCase() : "TEST";
-            String instName = instance != null ? instance.getName() : "测试实例";
+            String envStr = instance.getEnv().toUpperCase(Locale.ROOT);
             appendLog(ticketId, "SYSTEM", "系统自动决策网关", "AUTO_APPROVE", "测试环境免审批直通节点",
-                    "🎯 目标数据库实例【" + instName + "】属于【" + envStr + "】测试/开发环境，SQL 预校验通过后自动免审放行，已触发立即直接执行！");
-
-            try {
-                // 立即执行 SQL 变更并记录执行结果
-                asyncTicketExecutor.executeTicketSync(ticketId);
-            } catch (Exception e) {
-                log.error("Auto execute ticket on test env failed: {}", e.getMessage(), e);
-            }
-            notificationService.sendTicketNotification(ticket, "APPROVED");
-            return sqlTicketMapper.selectById(ticketId);
+                    "目标数据库实例【" + instance.getName() + "】属于【" + envStr + "】测试/开发环境，SQL 预校验通过后自动放行，已提交异步执行队列！");
+            dispatchAsyncExecutionAfterCommit(ticketId, null, null);
+            // S11: 发布事务后异步通知事件，绝不在 @Transactional 内同步阻塞发送外部 HTTP
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
+            return ticket;
         }
 
         if (ticket.getWorkflowTemplateName() != null && ticket.getWorkflowTemplateName().contains("四级")) {
             appendLog(ticketId, "SYSTEM", "系统智能预检网关", "AUTO_APPROVE", "预检自动审批节点",
-                    "🎯 第 1 节点【SQL语法与安全预检网关】智能检测通过，系统自动审批放行，流程已推进至第 2 节点【业务开发组长初审】。");
+                    "第 1 节点【SQL语法与安全预检网关】智能检测通过，系统自动审批放行，流程已推进至第 2 节点【业务开发组长初审】。");
         }
 
         Map<String, Object> variables = new HashMap<>();
-        variables.put("applicant", idCard);
+        variables.put("applicant", principal);
         variables.put("ticketId", ticketId);
-        variables.put("databaseName", dbName != null ? dbName : "");
+        variables.put("databaseName", safeDbName);
         variables.put("affectRowsEstimate", totalExpectedRows);
         try {
             ProcessInstance pi = runtimeService.startProcessInstanceByKey("Process_StandardSqlReview", ticket.getBusinessKey(), variables);
@@ -315,263 +454,283 @@ public class TicketService {
         } catch (Exception e) {
             log.warn("Start Flowable process failed: {}", e.getMessage());
         }
-        notificationService.sendApprovalStageNotification(ticket, "SUBMITTED", "工单创建提交", applicantName, reason);
+
+        // S11: 事务提交后异步发送审批通知
+        eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "SUBMITTED", "工单创建提交", applicantName, reason));
         return ticket;
     }
 
-    private boolean isSameApplicant(SqlTicket ticket, String operatorIdCard, SysUser operator) {
-        String appId = ticket.getApplicantIdCard() != null ? ticket.getApplicantIdCard().trim() : "";
-        if (appId.isEmpty()) {
-            return false;
-        }
-        if (operatorIdCard != null && operatorIdCard.trim().equalsIgnoreCase(appId)) {
-            return true;
-        }
-        if (operator != null) {
-            if (operator.getIdCard() != null && operator.getIdCard().trim().equalsIgnoreCase(appId)) return true;
-            if (operator.getUsername() != null && operator.getUsername().trim().equalsIgnoreCase(appId)) return true;
-            if (operator.getPhone() != null && operator.getPhone().trim().equalsIgnoreCase(appId)) return true;
-        }
-        return false;
-    }
-
-    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard,
+    /**
+     * S6: 严格校验审批人角色、当前阶段必需角色、禁止申请人自审及禁止同一审批人连批多阶段
+     */
+    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorPrincipal,
             String executionMode, String scheduledTime, Integer batchSize, Integer intervalMs, String comment) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
         if (ticket == null) throw new BusinessException("A0400", "工单不存在: #" + ticketId);
-        if (!"AUDITING".equals(ticket.getStatus()) && !"WAITING_EXECUTION".equals(ticket.getStatus()))
+        if (!"AUDITING".equals(ticket.getStatus()) && !"WAITING_EXECUTION".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "当前工单状态为 " + ticket.getStatus() + "，无法进行审批操作");
+        }
 
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        List<String> opRoles = operator != null ? userDisplayNameService.parseRoles(operator.getRole()) : Collections.emptyList();
-        boolean canApprove = opRoles.contains("ADMIN") || opRoles.contains("SUPER_ADMIN")
-                || opRoles.contains("DBA") || opRoles.contains("DEV_LEAD") || opRoles.contains("LEAD") || opRoles.contains("AUDITOR")
-                || "system_admin".equalsIgnoreCase(operatorIdCard)
-                || "admin".equalsIgnoreCase(operatorIdCard) || "testadmin1".equalsIgnoreCase(operatorIdCard)
-                || "testadmin2".equalsIgnoreCase(operatorIdCard) || "testadmin3".equalsIgnoreCase(operatorIdCard)
-                || "leader_sales".equalsIgnoreCase(operatorIdCard) || "test_auditor".equalsIgnoreCase(operatorIdCard);
-        if (!canApprove) {
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        if (operator == null) {
+            throw new BusinessException("A0220", "审批人账号不存在或已失效");
+        }
+        List<String> opRoles = userDisplayNameService.parseRoles(operator.getRole());
+        boolean canApproveAny = hasAnyRole(opRoles, "ADMIN", "SUPER_ADMIN", "DBA", "DEV_LEAD", "LEAD", "AUDITOR");
+        if (!canApproveAny) {
             throw new BusinessException("A0301", "权限不足，当前账号无工单审批权限");
         }
+
         DbInstance targetInst = ticket.getInstanceId() != null ? dbInstanceMapper.selectById(ticket.getInstanceId()) : null;
-        boolean isTestOrDevEnv = targetInst != null && targetInst.getEnv() != null
-                && ("TEST".equalsIgnoreCase(targetInst.getEnv()) || "DEV".equalsIgnoreCase(targetInst.getEnv())
-                || "UAT".equalsIgnoreCase(targetInst.getEnv()) || "SIT".equalsIgnoreCase(targetInst.getEnv())
-                || "LOCAL".equalsIgnoreCase(targetInst.getEnv()));
-        if (!isTestOrDevEnv && isSameApplicant(ticket, operatorIdCard, operator)) {
+        boolean isTestOrDevEnv = targetInst != null && isNonProdEnv(targetInst.getEnv());
+        if (!isTestOrDevEnv && isSameApplicant(ticket, operatorPrincipal, operator)) {
             throw new BusinessException("A0301", "生产环境工单严禁申请人自审自批，请交由其他授权审批人审核");
         }
-        String opName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorIdCard;
+        String opName = userDisplayNameService.getDisplayName(operator);
 
-        // 获取已完成的中间审批阶段记录
-        List<TicketOperationLog> logs = ticketOperationLogMapper.selectList(
-                new QueryWrapper<TicketOperationLog>().eq("ticket_id", ticketId).orderByAsc("id")
-        );
-        int stageApprovedCount = 0;
-        if (logs != null) {
-            for (TicketOperationLog l : logs) {
-                if ("STAGE_APPROVE".equals(l.getOperationType())) {
-                    stageApprovedCount++;
-                }
-            }
-        }
+        // 获取当前提交周期内的已审批阶段日志（若经历过 RESUBMIT，仅统计最后一次重新提交之后的记录）
+        List<TicketOperationLog> allLogs = getTicketLogs(ticketId);
+        List<TicketOperationLog> currentCycleStageLogs = extractCurrentCycleStageLogs(allLogs);
+        int stageApprovedCount = currentCycleStageLogs.size();
 
         String tplName = ticket.getWorkflowTemplateName() != null ? ticket.getWorkflowTemplateName() : "";
         boolean is4Level = tplName.contains("四级");
         boolean is3Level = tplName.contains("三级");
+        boolean isMultiStage = is4Level || is3Level;
 
-        // 1. 四级审批流多阶段审批递进判定 (节点 1 自动预检，节点 2 组长初审，节点 3 DBA复核，节点 4 总监终审)
-        if (is4Level && stageApprovedCount == 0) {
-            // 第 2 级 (业务开发组长初审通过) -> 推进至第 3 级 (核心 DBA 安全复核)
-            appendLog(ticketId, operatorIdCard, opName, "STAGE_APPROVE", "业务开发组长初审节点",
-                    "【业务开发组长初审】通过（审核人: " + opName + "），四级审批流程已流转推进至第 3 节点【核心DBA安全复核】。" + (comment != null && !comment.trim().isEmpty() ? " 审批批注: " + comment : ""));
-            notificationService.sendApprovalStageNotification(ticket, "AUDITING", "业务开发组长初审", opName, comment);
-            return AsyncTicketExecutor.ExecutionResult.builder()
-                    .success(true)
-                    .totalActualRows(0)
-                    .durationMs(0)
-                    .message("业务开发组长初审通过，流程已成功流转至【核心DBA安全复核】待审核")
-                    .build();
-        } else if (is4Level && stageApprovedCount == 1) {
-            // 第 3 级 (核心 DBA 复核通过) -> 推进至第 4 级 (运维安全总监终审)
-            appendLog(ticketId, operatorIdCard, opName, "STAGE_APPROVE", "核心DBA安全复核节点",
-                    "【核心DBA安全复核】通过（审核人: " + opName + "），四级审批流程已流转推进至第 4 节点【运维安全总监终审】。" + (comment != null && !comment.trim().isEmpty() ? " 审批批注: " + comment : ""));
-            notificationService.sendApprovalStageNotification(ticket, "AUDITING", "核心DBA安全复核", opName, comment);
-            return AsyncTicketExecutor.ExecutionResult.builder()
-                    .success(true)
-                    .totalActualRows(0)
-                    .durationMs(0)
-                    .message("核心DBA安全复核通过，流程已成功流转至【运维安全总监终审】待终审")
-                    .build();
+        // S6: 多级审批严禁同一审批人在不同阶段重复审批同一工单
+        if (isMultiStage && hasOperatorApprovedInCycle(currentCycleStageLogs, operatorPrincipal, operator)) {
+            throw new BusinessException("A0301", "多级审批严禁同一审批人连续审批多个阶段，请交由其他授权审批人审核");
         }
 
-        // 2. 三级审批流多阶段审批递进判定 (节点 1 组长初审，节点 2 DBA复审，节点 3 管理员终审)
-        if (is3Level && stageApprovedCount == 0) {
-            appendLog(ticketId, operatorIdCard, opName, "STAGE_APPROVE", "开发组长初审节点",
-                    "【开发组长初审】通过（审核人: " + opName + "），三级审批流程已流转推进至第 2 节点【核心DBA技术复审】。" + (comment != null && !comment.trim().isEmpty() ? " 审批批注: " + comment : ""));
-            notificationService.sendApprovalStageNotification(ticket, "AUDITING", "开发组长初审", opName, comment);
-            return AsyncTicketExecutor.ExecutionResult.builder()
-                    .success(true)
-                    .totalActualRows(0)
-                    .durationMs(0)
-                    .message("开发组长初审通过，流程已成功流转至【核心DBA技术复审】待复审")
-                    .build();
-        } else if (is3Level && stageApprovedCount == 1) {
-            appendLog(ticketId, operatorIdCard, opName, "STAGE_APPROVE", "核心DBA技术复审节点",
-                    "【核心DBA技术复审】通过（审核人: " + opName + "），三级审批流程已流转推进至第 3 节点【系统管理员终审】。" + (comment != null && !comment.trim().isEmpty() ? " 审批批注: " + comment : ""));
-            notificationService.sendApprovalStageNotification(ticket, "AUDITING", "核心DBA技术复审", opName, comment);
-            return AsyncTicketExecutor.ExecutionResult.builder()
-                    .success(true)
-                    .totalActualRows(0)
-                    .durationMs(0)
-                    .message("核心DBA技术复审通过，流程已成功流转至【系统管理员终审】待终审")
-                    .build();
+        // S6: 严格校验当前审批阶段必需角色
+        if (is4Level || is3Level) {
+            if (stageApprovedCount == 0) {
+                requireStageRole(opRoles, "业务开发组长初审", "DEV_LEAD", "LEAD", "ADMIN", "SUPER_ADMIN");
+                String nextStage = is4Level ? "核心DBA安全复核" : "核心DBA技术复审";
+                String nodeLabel = is4Level ? "业务开发组长初审节点" : "开发组长初审节点";
+                appendLog(ticketId, operatorPrincipal, opName, "STAGE_APPROVE", nodeLabel,
+                        "【开发组长初审】通过（审核人: " + opName + "），流程已流转至【" + nextStage + "】。" + formatCommentSuffix(comment));
+                eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "AUDITING", "开发组长初审", opName, comment));
+                return AsyncTicketExecutor.ExecutionResult.builder()
+                        .success(true).totalActualRows(0).durationMs(0)
+                        .message("开发组长初审通过，流程已成功流转至【" + nextStage + "】待审核").build();
+            } else if (stageApprovedCount == 1) {
+                requireStageRole(opRoles, "核心DBA安全复核", "DBA", "ADMIN", "SUPER_ADMIN");
+                String nextStage = is4Level ? "运维安全总监终审" : "系统管理员终审";
+                String nodeLabel = is4Level ? "核心DBA安全复核节点" : "核心DBA技术复审节点";
+                appendLog(ticketId, operatorPrincipal, opName, "STAGE_APPROVE", nodeLabel,
+                        "【核心DBA安全复核】通过（审核人: " + opName + "），流程已流转至【" + nextStage + "】。" + formatCommentSuffix(comment));
+                eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "AUDITING", "核心DBA安全复核", opName, comment));
+                return AsyncTicketExecutor.ExecutionResult.builder()
+                        .success(true).totalActualRows(0).durationMs(0)
+                        .message("核心DBA安全复核通过，流程已成功流转至【" + nextStage + "】待终审").build();
+            } else {
+                requireStageRole(opRoles, "最终管理员终审", "ADMIN", "SUPER_ADMIN");
+            }
+        } else {
+            // 单级/动态条件分支审批：校验路由目标角色
+            SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
+            ApproverInfo approverInfo = resolveApproverInfo(ticket, detail, allLogs);
+            String requiredRole = approverInfo.targetRole != null ? approverInfo.targetRole.toUpperCase(Locale.ROOT) : "DEV_LEAD";
+            if ("ADMIN".equals(requiredRole)) {
+                requireStageRole(opRoles, "系统超级管理员终审", "ADMIN", "SUPER_ADMIN");
+            } else if ("DBA".equals(requiredRole)) {
+                requireStageRole(opRoles, "核心DBA安全复核", "DBA", "ADMIN", "SUPER_ADMIN");
+            } else if ("AUDITOR".equals(requiredRole)) {
+                requireStageRole(opRoles, "安全合规审计", "AUDITOR", "ADMIN", "SUPER_ADMIN");
+            } else {
+                requireStageRole(opRoles, "业务开发组长初审", "DEV_LEAD", "LEAD", "DBA", "ADMIN", "SUPER_ADMIN");
+            }
         }
 
-        // 3. 最终终审节点 (或单级审批) 审批通过并触发执行
-        String mode = executionMode != null && !executionMode.trim().isEmpty() ? executionMode.toUpperCase() : "IMMEDIATE";
+        // 终审通过并触发执行
+        String mode = executionMode != null && !executionMode.trim().isEmpty() ? executionMode.toUpperCase(Locale.ROOT) : "IMMEDIATE";
         String finalNodeName = is4Level ? "运维安全总监终审节点" : (is3Level ? "系统管理员终审节点" : "审批流转节点");
 
         if ("SCHEDULED".equals(mode)) {
-            String window = scheduledTime != null && !scheduledTime.trim().isEmpty() ? scheduledTime : "计划维护低峰窗口";
-            ticket.setStatus("WAITING_EXECUTION"); ticket.setExecutionWindow("计划定时执行: " + window);
-            sqlTicketMapper.updateById(ticket); notificationService.sendTicketNotification(ticket, "WAITING_EXECUTION");
-            appendLog(ticketId, operatorIdCard, opName, "SCHEDULED", "审批排期调度节点", "终审通过，已排期预约于 [" + window + "] 定时执行" + (comment != null && !comment.trim().isEmpty() ? "；审批批注: " + comment : ""));
-            return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0).message("终审通过，已成功排期预约定时执行").build();
+            String window = scheduledTime != null && !scheduledTime.trim().isEmpty() ? scheduledTime.trim() : "计划维护低峰窗口";
+            ticket.setStatus("WAITING_EXECUTION");
+            ticket.setExecutionWindow("计划定时执行: " + window);
+            sqlTicketMapper.updateById(ticket);
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "WAITING_EXECUTION"));
+            appendLog(ticketId, operatorPrincipal, opName, "SCHEDULED", "审批排期调度节点",
+                    "终审通过，已排期预约于 [" + window + "] 定时执行" + formatCommentSuffix(comment));
+            return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0)
+                    .message("终审通过，已成功排期预约定时执行").build();
         } else if ("CANARY_BATCH".equals(mode)) {
             int bSize = batchSize != null && batchSize > 0 ? batchSize : 500;
             int ivMs = intervalMs != null && intervalMs >= 0 ? intervalMs : 100;
-            ticket.setStatus("APPROVED"); ticket.setExecutionWindow("灰度分批流式执行 (分批大小:" + bSize + ", 间隔:" + ivMs + "ms)");
-            sqlTicketMapper.updateById(ticket); notificationService.sendTicketNotification(ticket, "APPROVED");
-            appendLog(ticketId, operatorIdCard, opName, "CANARY_BATCH", "审批排期调度节点", "灰度分批审批通过 batch=" + bSize + (comment != null && !comment.trim().isEmpty() ? "；批注: " + comment : ""));
-            return asyncTicketExecutor.executeTicketSync(ticketId, bSize, ivMs);
+            ticket.setStatus("APPROVED");
+            ticket.setExecutionWindow("灰度分批流式执行 (分批大小:" + bSize + ", 间隔:" + ivMs + "ms)");
+            sqlTicketMapper.updateById(ticket);
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
+            appendLog(ticketId, operatorPrincipal, opName, "CANARY_BATCH", "审批排期调度节点",
+                    "灰度分批审批通过 batch=" + bSize + formatCommentSuffix(comment));
+            dispatchAsyncExecutionAfterCommit(ticketId, bSize, ivMs);
+            return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0)
+                    .message("终审通过，已提交灰度分批流式执行引擎异步执行").build();
         } else if ("MANUAL_DBA".equals(mode)) {
-            ticket.setStatus("MANUAL_PROCESSING"); ticket.setExecutionWindow("转 DBA 线下工具执行");
-            sqlTicketMapper.updateById(ticket); notificationService.sendTicketNotification(ticket, "MANUAL_PROCESSING");
-            appendLog(ticketId, operatorIdCard, opName, "APPROVE", finalNodeName, "终审通过，已转交核心 DBA 线下安全执行" + (comment != null && !comment.trim().isEmpty() ? "；批注: " + comment : ""));
-            return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0).message("终审通过，转 DBA 线下执行").build();
+            ticket.setStatus("MANUAL_PROCESSING");
+            ticket.setExecutionWindow("转 DBA 线下工具执行");
+            sqlTicketMapper.updateById(ticket);
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "MANUAL_PROCESSING"));
+            appendLog(ticketId, operatorPrincipal, opName, "APPROVE", finalNodeName,
+                    "终审通过，已转交核心 DBA 线下安全执行" + formatCommentSuffix(comment));
+            return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0)
+                    .message("终审通过，转 DBA 线下执行").build();
         }
 
-        ticket.setStatus("APPROVED"); ticket.setExecutionWindow("立即流式执行");
-        sqlTicketMapper.updateById(ticket); notificationService.sendTicketNotification(ticket, "APPROVED");
-        appendLog(ticketId, operatorIdCard, opName, "APPROVE", finalNodeName, "终审通过，全流程审批完成，立即触发流式执行！" + (comment != null && !comment.trim().isEmpty() ? "；批注: " + comment : ""));
-        return asyncTicketExecutor.executeTicketSync(ticketId);
+        ticket.setStatus("APPROVED");
+        ticket.setExecutionWindow("立即流式执行");
+        sqlTicketMapper.updateById(ticket);
+        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
+        appendLog(ticketId, operatorPrincipal, opName, "APPROVE", finalNodeName,
+                "终审通过，全流程审批完成，已提交安全流式执行引擎异步执行！" + formatCommentSuffix(comment));
+        dispatchAsyncExecutionAfterCommit(ticketId, null, null);
+        return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0)
+                .message("终审通过，已提交后台安全流式执行引擎异步执行").build();
     }
-    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard, String executionMode, String scheduledTime, String comment) {
-        return approveTicket(ticketId, operatorIdCard, executionMode, scheduledTime, null, null, comment); }
-    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard, String comment) {
-        return approveTicket(ticketId, operatorIdCard, "IMMEDIATE", null, comment); }
-    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId) {
-        return approveTicket(ticketId, "system_admin", "IMMEDIATE", null, "approved"); }
 
-    public AsyncTicketExecutor.ExecutionResult executeNow(Long ticketId, String operatorIdCard) {
+    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard, String executionMode, String scheduledTime, String comment) {
+        return approveTicket(ticketId, operatorIdCard, executionMode, scheduledTime, null, null, comment);
+    }
+
+    public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard, String comment) {
+        return approveTicket(ticketId, operatorIdCard, "IMMEDIATE", null, comment);
+    }
+
+    public AsyncTicketExecutor.ExecutionResult executeNow(Long ticketId, String operatorPrincipal) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
         if (ticket == null) throw new BusinessException("A0400", "ticket not found");
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String role = operator != null && operator.getRole() != null ? operator.getRole().toUpperCase() : "DEV";
-        boolean isAdmin = "ADMIN".equals(role) || "admin".equals(operatorIdCard) || "testadmin1".equals(operatorIdCard);
-        boolean isDba = "DBA".equals(role) || "testadmin3".equals(operatorIdCard);
-        if (!isAdmin && !isDba) throw new BusinessException("A0403", "only admin/dba can trigger immediately");
-        ticket.setStatus("APPROVED"); ticket.setExecutionWindow("立即手动流式执行");
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        if (!isAdminOrDba(operator)) {
+            throw new BusinessException("A0403", "仅授权管理员或 DBA 可手动立即触发执行");
+        }
+        ticket.setStatus("APPROVED");
+        ticket.setExecutionWindow("立即手动流式执行");
         sqlTicketMapper.updateById(ticket);
-        appendLog(ticketId, operatorIdCard, operator != null && operator.getRealName() != null ? operator.getRealName() : operatorIdCard,
-                "EXECUTE", "立即执行调度节点", "管理员/DBA 手动触发立即流式执行");
-        return asyncTicketExecutor.executeTicketSync(ticketId);
+        String opName = operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
+        appendLog(ticketId, operatorPrincipal, opName, "EXECUTE", "立即执行调度节点", "管理员/DBA 手动触发立即流式执行");
+        dispatchAsyncExecutionAfterCommit(ticketId, null, null);
+        return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0)
+                .message("已提交后台安全流式执行引擎异步执行").build();
     }
 
-    public void rescheduleTicket(Long ticketId, String operatorIdCard, String newScheduledTime, String comment) {
+    /**
+     * S6: 仅工单申请人或 ADMIN/DBA 可重调度定时执行窗口
+     */
+    public void rescheduleTicket(Long ticketId, String operatorPrincipal, String newScheduledTime, String comment) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
         if (ticket == null) throw new BusinessException("A0400", "工单不存在: #" + ticketId);
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        requireCanOperateTicket(ticket, operatorPrincipal, operator, "调整定时执行时间");
+
         if (!"WAITING_EXECUTION".equals(ticket.getStatus()) && !"APPROVED".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "当前工单状态为 " + ticket.getStatus() + "，非定时等待状态，无法修改执行时间");
         }
         if (newScheduledTime == null || newScheduledTime.trim().isEmpty()) {
             throw new BusinessException("A0400", "计划执行时间不能为空");
         }
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String opName = operator != null && operator.getRealName() != null ? operator.getRealName() : operatorIdCard;
+        String opName = operator != null && operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
         String oldWindow = ticket.getExecutionWindow() != null ? ticket.getExecutionWindow() : "未指定时间";
         String formattedWindow = newScheduledTime.trim().startsWith("计划定时执行:") ? newScheduledTime.trim() : "计划定时执行: " + newScheduledTime.trim();
         ticket.setExecutionWindow(formattedWindow);
         ticket.setStatus("WAITING_EXECUTION");
         sqlTicketMapper.updateById(ticket);
 
-        appendLog(ticketId, operatorIdCard, opName, "RESCHEDULE", "定时任务重调度节点",
-                "变更计划执行时间：原设定 [" + oldWindow + "] ➔ 调整为 [" + newScheduledTime.trim() + "]" + (comment != null && !comment.trim().isEmpty() ? "；调整原因: " + comment.trim() : ""));
-        notificationService.sendTicketNotification(ticket, "WAITING_EXECUTION");
+        appendLog(ticketId, operatorPrincipal, opName, "RESCHEDULE", "定时任务重调度节点",
+                "变更计划执行时间：原设定 [" + oldWindow + "] ➔ 调整为 [" + newScheduledTime.trim() + "]" + formatCommentSuffix(comment));
+        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "WAITING_EXECUTION"));
     }
 
-    public void submitDbaFeedback(Long ticketId, String operatorIdCard, String status, Integer affectRows, Long durationMs, String feedbackNotes) {
+    public void submitDbaFeedback(Long ticketId, String operatorPrincipal, String status, Integer affectRows, Long durationMs, String feedbackNotes) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
         if (ticket == null) throw new BusinessException("A0400", "ticket not found");
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String role = operator != null && operator.getRole() != null ? operator.getRole().toUpperCase() : "DEV";
-        boolean isAdmin = "ADMIN".equals(role) || "admin".equals(operatorIdCard) || "testadmin1".equals(operatorIdCard);
-        boolean isDba = "DBA".equals(role) || "testadmin3".equals(operatorIdCard);
-        if (!isAdmin && !isDba) throw new BusinessException("A0403", "only dba/admin can submit feedback");
-        List<SqlTicketDetail> details = sqlTicketDetailMapper.selectList(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
-        SqlTicketDetail detail = details != null && !details.isEmpty() ? details.get(0) : null;
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        if (!isAdminOrDba(operator)) {
+            throw new BusinessException("A0403", "仅 DBA 或管理员可提交线下执行反馈");
+        }
+        SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
         boolean isSuccess = "SUCCESS".equalsIgnoreCase(status) || "EXECUTED".equalsIgnoreCase(status);
         long cost = durationMs != null && durationMs > 0 ? durationMs : 100L;
         int rows = affectRows != null ? affectRows : (detail != null && detail.getAffectRowsEstimate() != null ? detail.getAffectRowsEstimate() : 1);
-        String opName = operator != null && operator.getRealName() != null ? operator.getRealName() : operatorIdCard;
+        String opName = operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
+
         if (isSuccess) {
             ticket.setStatus("EXECUTED");
-            if (detail != null) { detail.setAffectRowsEstimate(rows); sqlTicketDetailMapper.updateById(detail); }
+            if (detail != null) {
+                detail.setAffectRowsEstimate(rows);
+                sqlTicketDetailMapper.updateById(detail);
+            }
             sqlTicketMapper.updateById(ticket);
-            SqlAuditLog al = new SqlAuditLog(); al.setTicketId(ticketId);
+            SqlAuditLog al = new SqlAuditLog();
+            al.setTicketId(ticketId);
             al.setExecuteSql("[DBA offline] " + (feedbackNotes != null ? feedbackNotes : "success"));
-            al.setCostTimeMs(cost); al.setStatus("SUCCESS");
-            sqlAuditLogMapper.insert(al); notificationService.sendTicketNotification(ticket, "EXECUTED");
-            appendLog(ticketId, operatorIdCard, opName, "DBA_FEEDBACK", "DBA线下执行节点", "DBA线下执行完成，实际影响 " + rows + " 行" + (feedbackNotes != null ? "; " + feedbackNotes : ""));
-            appendLog(ticketId, "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点", "DBA线下执行完毕并完成结果反馈，工单已完成合规归档");
+            al.setCostTimeMs(cost);
+            al.setStatus("SUCCESS");
+            sqlAuditLogMapper.insert(al);
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "EXECUTED"));
+            appendLog(ticketId, operatorPrincipal, opName, "DBA_FEEDBACK", "DBA线下执行节点",
+                    "DBA线下执行完成，实际影响 " + rows + " 行" + (feedbackNotes != null ? "; " + feedbackNotes : ""));
+            appendLog(ticketId, "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点",
+                    "DBA线下执行完毕并完成结果反馈，工单已完成合规归档");
         } else {
             ticket.setStatus("FAILED");
             ticket.setReason((ticket.getReason() != null ? ticket.getReason() + " | " : "") + "[DBA failed: " + (feedbackNotes != null ? feedbackNotes : "interrupted") + "]");
             sqlTicketMapper.updateById(ticket);
-            SqlAuditLog al = new SqlAuditLog(); al.setTicketId(ticketId); al.setExecuteSql("[DBA offline failed]");
-            al.setCostTimeMs(cost); al.setStatus("FAILED"); al.setErrorTrace(feedbackNotes);
-            sqlAuditLogMapper.insert(al); notificationService.sendTicketNotification(ticket, "FAILED");
-            appendLog(ticketId, operatorIdCard, opName, "DBA_FEEDBACK", "DBA线下执行节点", "DBA线下执行失败: " + (feedbackNotes != null ? feedbackNotes : "interrupted"));
-            appendLog(ticketId, "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点", "DBA反馈执行失败，工单终止并归档记录");
+            SqlAuditLog al = new SqlAuditLog();
+            al.setTicketId(ticketId);
+            al.setExecuteSql("[DBA offline failed]");
+            al.setCostTimeMs(cost);
+            al.setStatus("FAILED");
+            al.setErrorTrace(feedbackNotes);
+            sqlAuditLogMapper.insert(al);
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
+            appendLog(ticketId, operatorPrincipal, opName, "DBA_FEEDBACK", "DBA线下执行节点",
+                    "DBA线下执行失败: " + (feedbackNotes != null ? feedbackNotes : "interrupted"));
+            appendLog(ticketId, "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点",
+                    "DBA反馈执行失败，工单终止并归档记录");
         }
     }
 
-    public void rejectTicket(Long ticketId, String operatorIdCard, String reason) {
+    public void rejectTicket(Long ticketId, String operatorPrincipal, String reason) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
         if (ticket == null) throw new BusinessException("A0400", "ticket not found");
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        List<String> opRoles = operator != null ? userDisplayNameService.parseRoles(operator.getRole()) : Collections.emptyList();
-        boolean isAdmin = opRoles.contains("ADMIN") || opRoles.contains("SUPER_ADMIN") || "admin".equalsIgnoreCase(operatorIdCard) || "testadmin1".equalsIgnoreCase(operatorIdCard);
-        boolean isDba = opRoles.contains("DBA") || "testadmin3".equalsIgnoreCase(operatorIdCard);
-        boolean isDevLead = opRoles.contains("DEV_LEAD") || opRoles.contains("LEAD") || "testadmin2".equalsIgnoreCase(operatorIdCard) || "leader_sales".equalsIgnoreCase(operatorIdCard);
-        boolean isAuditor = opRoles.contains("AUDITOR") || "test_auditor".equalsIgnoreCase(operatorIdCard);
-        if (!isAdmin && !isDba && !isDevLead && !isAuditor) throw new BusinessException("A0403", "no permission to reject");
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        if (!hasRole(operator, "ADMIN", "SUPER_ADMIN", "DBA", "DEV_LEAD", "LEAD", "AUDITOR")) {
+            throw new BusinessException("A0403", "无驳回审批权限");
+        }
         ticket.setStatus("REJECTED");
         ticket.setReason((ticket.getReason() != null ? ticket.getReason() + " | " : "") + "[reject: " + (reason != null ? reason : "not compliant") + "]");
-        sqlTicketMapper.updateById(ticket); notificationService.sendTicketNotification(ticket, "REJECTED");
-        appendLog(ticketId, operatorIdCard, operator != null && operator.getRealName() != null ? operator.getRealName() : operatorIdCard,
-                "REJECT", "reject node", "rejected reason: " + (reason != null ? reason : "not compliant"));
+        sqlTicketMapper.updateById(ticket);
+        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "REJECTED"));
+        String opName = operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
+        appendLog(ticketId, operatorPrincipal, opName, "REJECT", "reject node",
+                "rejected reason: " + (reason != null ? reason : "not compliant"));
     }
 
-    public String resolveUserDataScope(String idCard) {
-        SysUser user = getSysUserByIdentifier(idCard);
+    /**
+     * 严格基于数据库 RBAC 角色与用户配置解析数据可见范围（无硬编码用户名特权）
+     */
+    public String resolveUserDataScope(String principal) {
+        SysUser user = getSysUserByPrincipal(principal);
         if (user == null) return "SELF";
-        if (user.getTicketDataScope() != null && !user.getTicketDataScope().trim().isEmpty())
-            return user.getTicketDataScope().trim().toUpperCase();
+        if (user.getTicketDataScope() != null && !user.getTicketDataScope().trim().isEmpty()) {
+            return user.getTicketDataScope().trim().toUpperCase(Locale.ROOT);
+        }
         List<String> roles = userDisplayNameService.parseRoles(user.getRole());
-        String username = user.getUsername() != null ? user.getUsername().toLowerCase() : "";
-        if (roles.contains("ADMIN") || roles.contains("DBA") || roles.contains("AUDITOR")
-                || "admin".equals(username) || "testadmin1".equals(username) || "testadmin3".equals(username)) return "ALL";
-        if (roles.contains("DEV_LEAD") || roles.contains("LEAD") || "testadmin2".equals(username)) return "RESOURCE_GROUP";
+        if (hasAnyRole(roles, "ADMIN", "SUPER_ADMIN", "DBA", "AUDITOR")) return "ALL";
+        if (hasAnyRole(roles, "DEV_LEAD", "LEAD")) return "RESOURCE_GROUP";
         return "SELF";
     }
 
-    public Map<String, Object> getDataScopeInfo(String idCard) {
-        String scope = resolveUserDataScope(idCard);
+    public Map<String, Object> getDataScopeInfo(String principal) {
+        String scope = resolveUserDataScope(principal);
         Map<String, Object> result = new HashMap<>();
-        result.put("scope", scope); result.put("idCard", idCard);
-        SysUser user = getSysUserByIdentifier(idCard);
+        result.put("scope", scope);
+        result.put("idCard", principal);
+        SysUser user = getSysUserByPrincipal(principal);
         if (user != null) {
             result.put("resourceGroups", userDisplayNameService.parseResourceGroups(user.getResourceGroup()));
             result.put("roles", userDisplayNameService.parseRoles(user.getRole()));
@@ -579,32 +738,75 @@ public class TicketService {
         return result;
     }
 
-    private Map<String, SysUser> batchGetSysUsersByIdentifiers(Collection<String> identifiers) {
-        if (identifiers == null || identifiers.isEmpty()) {
-            return Collections.emptyMap();
-        }
-        Set<String> cleanIds = new LinkedHashSet<>();
-        for (String id : identifiers) {
-            if (id != null && !id.trim().isEmpty()) {
-                cleanIds.add(id.trim());
+    /**
+     * S6: 构造无条件强制 SELF / RESOURCE_GROUP 数据范围隔离的工单查询条件
+     * （供 listUserTickets、pageUserTickets、DashboardService 统一复用）
+     */
+    public QueryWrapper<SqlTicket> buildScopedTicketQuery(String principal, String userPerspective) {
+        QueryWrapper<SqlTicket> qw = new QueryWrapper<>();
+        SysUser user = getSysUserByPrincipal(principal);
+        String scope = resolveUserDataScope(principal);
+        Set<String> ownIds = collectOwnApplicantIdentifiers(principal, user);
+
+        if ("SELF".equals(scope)) {
+            // 无条件强制 SELF 隔离，彻底无视客户端传入的 userPerspective
+            if (ownIds.isEmpty()) {
+                qw.eq("1", 0);
+            } else {
+                qw.in("applicant_id_card", ownIds);
+            }
+        } else if ("RESOURCE_GROUP".equals(scope)) {
+            if ("MINE".equalsIgnoreCase(userPerspective)) {
+                if (ownIds.isEmpty()) qw.eq("1", 0);
+                else qw.in("applicant_id_card", ownIds);
+            } else {
+                List<Long> allowedInstanceIds = resolveAccessibleInstanceIdsForResourceGroup(user);
+                qw.and(w -> {
+                    boolean added = false;
+                    if (!ownIds.isEmpty()) {
+                        w.in("applicant_id_card", ownIds);
+                        added = true;
+                    }
+                    if (!allowedInstanceIds.isEmpty()) {
+                        if (added) w.or().in("instance_id", allowedInstanceIds);
+                        else {
+                            w.in("instance_id", allowedInstanceIds);
+                            added = true;
+                        }
+                    }
+                    if (!added) {
+                        w.eq("1", 0);
+                    }
+                });
+            }
+        } else {
+            // ALL scope (ADMIN/DBA/AUDITOR): 仅当显式请求 MINE 视角时过滤本人
+            if ("MINE".equalsIgnoreCase(userPerspective) && !ownIds.isEmpty()) {
+                qw.in("applicant_id_card", ownIds);
             }
         }
-        if (cleanIds.isEmpty()) {
-            return Collections.emptyMap();
+        return qw;
+    }
+
+    private Map<String, SysUser> batchGetSysUsersByIdentifiers(Collection<String> identifiers) {
+        if (identifiers == null || identifiers.isEmpty()) return Collections.emptyMap();
+        Set<String> cleanIds = new LinkedHashSet<>();
+        for (String id : identifiers) {
+            if (id != null && !id.trim().isEmpty()) cleanIds.add(id.trim());
         }
+        if (cleanIds.isEmpty()) return Collections.emptyMap();
+
         List<SysUser> users = sysUserMapper.selectList(new QueryWrapper<SysUser>()
-                .and(w -> w.in("id_card", cleanIds).or().in("username", cleanIds).or().in("phone", cleanIds)));
+                .select("id", "username", "real_name", "id_card", "phone")
+                .and(w -> w.in("username", cleanIds).or().in("id_card", cleanIds)));
         Map<String, SysUser> userMap = new HashMap<>();
         if (users != null) {
             for (SysUser u : users) {
-                if (u.getIdCard() != null && !u.getIdCard().trim().isEmpty()) {
-                    userMap.putIfAbsent(u.getIdCard().trim(), u);
-                }
                 if (u.getUsername() != null && !u.getUsername().trim().isEmpty()) {
                     userMap.putIfAbsent(u.getUsername().trim(), u);
                 }
-                if (u.getPhone() != null && !u.getPhone().trim().isEmpty()) {
-                    userMap.putIfAbsent(u.getPhone().trim(), u);
+                if (u.getIdCard() != null && !u.getIdCard().trim().isEmpty() && !"0".equals(u.getIdCard().trim())) {
+                    userMap.putIfAbsent(u.getIdCard().trim(), u);
                 }
             }
         }
@@ -634,31 +836,22 @@ public class TicketService {
 
     private void enrichTicketDisplayInfo(SqlTicket ticket) {
         if (ticket == null) return;
-        SysUser u = getSysUserByIdentifier(ticket.getApplicantIdCard());
-        if (u != null && u.getRealName() != null && !u.getRealName().trim().isEmpty()) {
-            ticket.setApplicantName(u.getRealName().replaceAll("[\\(（].*?[\\)）]", "").trim());
-        } else if (ticket.getApplicantName() != null) {
-            ticket.setApplicantName(ticket.getApplicantName().replaceAll("[\\(（].*?[\\)）]", "").trim());
-        }
+        enrichTicketsDisplayInfo(Collections.singletonList(ticket));
     }
 
-    public List<SqlTicket> listUserTickets(String idCard) {
-        String scope = resolveUserDataScope(idCard);
-        QueryWrapper<SqlTicket> qw = new QueryWrapper<SqlTicket>().orderByDesc("id");
-        if ("SELF".equals(scope)) {
-            qw.eq("applicant_id_card", idCard);
-        }
+    public List<SqlTicket> listUserTickets(String principal) {
+        QueryWrapper<SqlTicket> qw = buildScopedTicketQuery(principal, null).orderByDesc("id").last("LIMIT 500");
         List<SqlTicket> list = sqlTicketMapper.selectList(qw);
         enrichTicketsDisplayInfo(list);
         return list;
     }
 
-    public PageResultDTO<SqlTicket> pageUserTickets(String idCard, int page, int size, String status,
+    public PageResultDTO<SqlTicket> pageUserTickets(String principal, int page, int size, String status,
             String userPerspective, Long instanceId, String type, String keyword) {
-        QueryWrapper<SqlTicket> qw = new QueryWrapper<SqlTicket>().orderByDesc("id");
-        String scope = resolveUserDataScope(idCard);
-        if ("SELF".equals(scope) && (userPerspective == null || "MINE".equals(userPerspective)))
-            qw.eq("applicant_id_card", idCard);
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size > 0 ? size : 10, MAX_PAGE_SIZE));
+
+        QueryWrapper<SqlTicket> qw = buildScopedTicketQuery(principal, userPerspective).orderByDesc("id");
         if (status != null && !status.trim().isEmpty()) qw.eq("status", status.trim());
         if (instanceId != null) qw.eq("instance_id", instanceId);
         if (type != null && !type.trim().isEmpty()) qw.eq("type", type.trim());
@@ -666,40 +859,58 @@ public class TicketService {
             String kw = keyword.trim();
             qw.and(w -> w.like("applicant_name", kw).or().like("reason", kw).or().like("db_name", kw));
         }
-        com.baomidou.mybatisplus.extension.plugins.pagination.Page<SqlTicket> mpPage =
-                new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(page, size);
-        com.baomidou.mybatisplus.extension.plugins.pagination.Page<SqlTicket> result = sqlTicketMapper.selectPage(mpPage, qw);
+
+        Page<SqlTicket> mpPage = new Page<>(safePage, safeSize);
+        Page<SqlTicket> result = sqlTicketMapper.selectPage(mpPage, qw);
         enrichTicketsDisplayInfo(result.getRecords());
-        return PageResultDTO.<SqlTicket>builder().records(result.getRecords()).total(result.getTotal())
+        return PageResultDTO.<SqlTicket>builder()
+                .records(result.getRecords()).total(result.getTotal())
                 .current(result.getCurrent()).size(result.getSize()).pages(result.getPages()).build();
     }
 
-    public Map<String, Object> getTicketDetail(Long ticketId, String currentIdCard) {
+    /**
+     * S6/S12: 单次查 opLogs、单次解析 ApproverInfo（零重复全表查用户），强制可见性鉴权
+     */
+    public Map<String, Object> getTicketDetail(Long ticketId, String currentPrincipal) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
         if (ticket == null) return null;
+        SysUser currentUser = getSysUserByPrincipal(currentPrincipal);
+        if (!canViewTicket(ticket, currentPrincipal, currentUser)) {
+            return null;
+        }
         enrichTicketDisplayInfo(ticket);
-        SysUser currentUser = getSysUserByIdentifier(currentIdCard);
+
         List<String> roles = currentUser != null ? userDisplayNameService.parseRoles(currentUser.getRole()) : Collections.emptyList();
-        boolean isAdmin = roles.contains("ADMIN") || "admin".equalsIgnoreCase(currentIdCard) || "testadmin1".equalsIgnoreCase(currentIdCard);
-        boolean isDba = roles.contains("DBA") || "testadmin3".equalsIgnoreCase(currentIdCard);
-        boolean isDevLead = roles.contains("DEV_LEAD") || "testadmin2".equalsIgnoreCase(currentIdCard);
-        boolean isAuditor = roles.contains("AUDITOR") || "test_auditor".equalsIgnoreCase(currentIdCard);
-        boolean isApplicant = ticket.getApplicantIdCard() != null && ticket.getApplicantIdCard().equalsIgnoreCase(currentIdCard);
-        if (!isAdmin && !isDba && !isDevLead && !isAuditor && !isApplicant) return null;
-        List<SqlTicketDetail> details = sqlTicketDetailMapper.selectList(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
-        SqlTicketDetail detail = details != null && !details.isEmpty() ? details.get(0) : null;
-        List<SqlAuditLog> auditLogs = sqlAuditLogMapper.selectList(new QueryWrapper<SqlAuditLog>().eq("ticket_id", ticketId).orderByDesc("id"));
-        boolean canApprove = ("AUDITING".equals(ticket.getStatus()) || "PENDING_APPROVAL".equals(ticket.getStatus())) && (isAdmin || isDba || isDevLead || isAuditor);
-        boolean canSubmitFeedback = (isAdmin || isDba) && ("MANUAL_PROCESSING".equals(ticket.getStatus()) || "WAITING_EXECUTION".equals(ticket.getStatus()));
-        boolean canExecuteNow = (isAdmin || isDba) && ("WAITING_EXECUTION".equals(ticket.getStatus()) || "MANUAL_PROCESSING".equals(ticket.getStatus()) || "APPROVED".equals(ticket.getStatus()));
+        boolean isAdmin = hasAnyRole(roles, "ADMIN", "SUPER_ADMIN");
+        boolean isDba = hasAnyRole(roles, "DBA");
+        boolean isDevLead = hasAnyRole(roles, "DEV_LEAD", "LEAD");
+        boolean isAuditor = hasAnyRole(roles, "AUDITOR");
+
+        SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
+        List<SqlAuditLog> auditLogs = sqlAuditLogMapper.selectList(new QueryWrapper<SqlAuditLog>().eq("ticket_id", ticketId).orderByDesc("id").last("LIMIT 200"));
+        List<TicketOperationLog> opLogs = getTicketLogs(ticketId);
+
+        boolean canApprove = ("AUDITING".equals(ticket.getStatus()) || "PENDING_APPROVAL".equals(ticket.getStatus()))
+                && (isAdmin || isDba || isDevLead || isAuditor);
+        boolean canSubmitFeedback = (isAdmin || isDba)
+                && ("MANUAL_PROCESSING".equals(ticket.getStatus()) || "WAITING_EXECUTION".equals(ticket.getStatus()));
+        boolean canExecuteNow = (isAdmin || isDba)
+                && ("WAITING_EXECUTION".equals(ticket.getStatus()) || "MANUAL_PROCESSING".equals(ticket.getStatus()) || "APPROVED".equals(ticket.getStatus()));
+
         Map<String, Object> result = new HashMap<>();
-        result.put("ticket", ticket); result.put("detail", detail); result.put("auditLogs", auditLogs);
-        result.put("canApprove", canApprove); result.put("canSubmitFeedback", canSubmitFeedback); result.put("canExecuteNow", canExecuteNow);
-        result.put("operatorName", currentUser != null && currentUser.getRealName() != null ? currentUser.getRealName() : currentIdCard);
-        ApproverInfo approverInfo = resolveApproverInfo(ticket, detail);
+        result.put("ticket", ticket);
+        result.put("detail", detail);
+        result.put("auditLogs", auditLogs);
+        result.put("canApprove", canApprove);
+        result.put("canSubmitFeedback", canSubmitFeedback);
+        result.put("canExecuteNow", canExecuteNow);
+        result.put("operatorName", currentUser != null && currentUser.getRealName() != null ? currentUser.getRealName() : currentPrincipal);
+
+        // 单次解析 ApproverInfo，并复用于 flowNodes 构建
+        ApproverInfo approverInfo = resolveApproverInfo(ticket, detail, opLogs);
         int affectRows = detail != null && detail.getAffectRowsEstimate() != null ? detail.getAffectRowsEstimate() : 0;
         String type = ticket.getType() != null ? ticket.getType() : "SQL_AUDIT";
-        String sql = detail != null && detail.getSqlText() != null ? detail.getSqlText().toUpperCase() : "";
+        String sql = detail != null && detail.getSqlText() != null ? detail.getSqlText().toUpperCase(Locale.ROOT) : "";
         boolean hasDdl = "DDL".equals(type) || "DDL_CHANGE".equals(type)
                 || sql.contains("CREATE ") || sql.contains("ALTER ") || sql.contains("DROP ") || sql.contains("TRUNCATE ");
 
@@ -718,18 +929,7 @@ public class TicketService {
         wfInfo.put("spelExpression", spel);
         result.put("workflowTemplateInfo", wfInfo);
 
-        List<TicketOperationLog> logs = ticketOperationLogMapper.selectList(
-                new QueryWrapper<TicketOperationLog>().eq("ticket_id", ticketId).orderByAsc("id")
-        );
-        int stageApprovedCount = 0;
-        if (logs != null) {
-            for (TicketOperationLog l : logs) {
-                if ("STAGE_APPROVE".equals(l.getOperationType())) {
-                    stageApprovedCount++;
-                }
-            }
-        }
-
+        int stageApprovedCount = extractCurrentCycleStageLogs(opLogs).size();
         String tplName = ticket.getWorkflowTemplateName() != null ? ticket.getWorkflowTemplateName() : "";
         boolean is4Level = tplName.contains("四级");
         boolean is3Level = tplName.contains("三级");
@@ -738,26 +938,15 @@ public class TicketService {
         int currentStageNumber = 1;
         int totalManualStages = 1;
         String nextStageName = "";
-
-        if (is4Level) {
+        if (is4Level || is3Level) {
             totalManualStages = 3;
             currentStageNumber = stageApprovedCount + 1;
             if (stageApprovedCount == 0) {
                 isFinalApprovalStep = false;
-                nextStageName = "核心DBA安全复核";
+                nextStageName = is4Level ? "核心DBA安全复核" : "核心DBA技术复审";
             } else if (stageApprovedCount == 1) {
                 isFinalApprovalStep = false;
-                nextStageName = "运维安全总监终审";
-            }
-        } else if (is3Level) {
-            totalManualStages = 3;
-            currentStageNumber = stageApprovedCount + 1;
-            if (stageApprovedCount == 0) {
-                isFinalApprovalStep = false;
-                nextStageName = "核心DBA技术复审";
-            } else if (stageApprovedCount == 1) {
-                isFinalApprovalStep = false;
-                nextStageName = "系统管理员终审";
+                nextStageName = is4Level ? "运维安全总监终审" : "系统管理员终审";
             }
         }
 
@@ -782,17 +971,15 @@ public class TicketService {
         result.put("gatewayDecision", gwDecision);
         result.put("isFinalApprovalStep", isFinalApprovalStep);
 
-        List<TicketOperationLog> opLogs = getTicketLogs(ticketId);
-        result.put("flowNodes", buildFlowNodes(ticket, detail, auditLogs, opLogs));
+        result.put("flowNodes", buildFlowNodes(ticket, detail, auditLogs, opLogs, approverInfo));
         result.put("currentActiveStepIndex", calculateActiveStepIndex(ticket.getStatus()));
-        result.put("currentUserName", currentUser != null && currentUser.getRealName() != null ? currentUser.getRealName() : currentIdCard);
-        result.put("currentUserRole", roles.contains("ADMIN") ? "系统管理员" : (roles.contains("DBA") ? "DBA运维" : (roles.contains("DEV_LEAD") ? "开发组长" : "开发人员")));
+        result.put("currentUserName", currentUser != null && currentUser.getRealName() != null ? currentUser.getRealName() : currentPrincipal);
+        result.put("currentUserRole", isAdmin ? "系统管理员" : (isDba ? "DBA运维" : (isDevLead ? "开发组长" : "开发人员")));
         result.put("isAdmin", isAdmin);
 
-        // 构建执行结果与防篡改审计汇总信息
         int actualRows = detail != null && detail.getAffectRowsEstimate() != null ? detail.getAffectRowsEstimate() : 0;
         long totalCost = 0;
-        if (auditLogs != null && !auditLogs.isEmpty()) {
+        if (auditLogs != null) {
             for (SqlAuditLog al : auditLogs) {
                 if (al.getCostTimeMs() != null) totalCost += al.getCostTimeMs();
             }
@@ -818,16 +1005,30 @@ public class TicketService {
         public WorkflowTemplate template;
     }
 
-    private ApproverInfo resolveApproverInfo(SqlTicket ticket, SqlTicketDetail detail) {
+    /**
+     * S12: 按需查询目标角色审批人（投影轻量列 + SQL 过滤 + LIMIT 50），杜绝全表扫描 sys_user
+     */
+    private List<SysUser> queryEligibleApproverUsers(String... roles) {
+        QueryWrapper<SysUser> qw = new QueryWrapper<SysUser>()
+                .select("id", "username", "real_name", "role", "resource_group")
+                .eq("status", 1)
+                .and(w -> {
+                    for (String r : roles) {
+                        w.or().like("role", r);
+                    }
+                })
+                .last("LIMIT 50");
+        List<SysUser> list = sysUserMapper.selectList(qw);
+        return list != null ? list : Collections.emptyList();
+    }
+
+    private ApproverInfo resolveApproverInfo(SqlTicket ticket, SqlTicketDetail detail, List<TicketOperationLog> opLogs) {
         ApproverInfo info = new ApproverInfo();
-        SysUser applicantUser = getSysUserByIdentifier(ticket.getApplicantIdCard());
+        SysUser applicantUser = getSysUserByPrincipal(ticket.getApplicantIdCard());
         List<String> applicantGroups = applicantUser != null ? userDisplayNameService.parseResourceGroups(applicantUser.getResourceGroup()) : Collections.emptyList();
 
         DbInstance instance = dbInstanceMapper.selectById(ticket.getInstanceId());
-        boolean isTestOrDev = instance != null && instance.getEnv() != null
-                && ("TEST".equalsIgnoreCase(instance.getEnv()) || "DEV".equalsIgnoreCase(instance.getEnv()) || "UAT".equalsIgnoreCase(instance.getEnv()) || "SIT".equalsIgnoreCase(instance.getEnv()) || "LOCAL".equalsIgnoreCase(instance.getEnv()));
-
-        if (isTestOrDev) {
+        if (instance != null && isNonProdEnv(instance.getEnv())) {
             info.nodeName = "测试环境免审批直通 (自动放行执行)";
             info.roleDesc = "系统自动化免审直通网关";
             info.targetRole = "SYSTEM";
@@ -840,24 +1041,19 @@ public class TicketService {
 
         int affectRows = detail != null && detail.getAffectRowsEstimate() != null ? detail.getAffectRowsEstimate() : 0;
         String type = ticket.getType() != null ? ticket.getType() : "SQL_AUDIT";
-        String sql = detail != null && detail.getSqlText() != null ? detail.getSqlText().toUpperCase() : "";
+        String sql = detail != null && detail.getSqlText() != null ? detail.getSqlText().toUpperCase(Locale.ROOT) : "";
         boolean hasDdl = "DDL".equals(type) || "DDL_CHANGE".equals(type)
                 || sql.contains("CREATE ") || sql.contains("ALTER ") || sql.contains("DROP ") || sql.contains("TRUNCATE ");
 
-        // 获取匹配的审批流模板与排他网关决策配置
         WorkflowTemplate template = null;
         if (ticket.getWorkflowTemplateId() != null && ticket.getWorkflowTemplateId() > 0) {
             template = workflowTemplateMapper.selectById(ticket.getWorkflowTemplateId());
         }
         if (template == null) {
             try {
-                RoutingPreviewRequestDTO req = RoutingPreviewRequestDTO.builder()
-                        .instanceId(ticket.getInstanceId())
-                        .ticketType(type)
-                        .expectedRows(affectRows)
-                        .sqlSnippet(detail != null ? detail.getSqlText() : "")
-                        .build();
-                RoutingPreviewDTO preview = workflowTemplateService.previewRouting(req);
+                RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
+                        .instanceId(ticket.getInstanceId()).ticketType(type).expectedRows(affectRows)
+                        .sqlSnippet(detail != null ? detail.getSqlText() : "").build());
                 if (preview != null && preview.getTemplateId() != null) {
                     template = workflowTemplateMapper.selectById(preview.getTemplateId());
                     ticket.setWorkflowTemplateId(preview.getTemplateId());
@@ -866,143 +1062,54 @@ public class TicketService {
             } catch (Exception ignored) {}
         }
 
-        // 1. 四级混合审批流当前责任人与节点名称动态解析
-        if (template != null && template.getTemplateName() != null && template.getTemplateName().contains("四级")) {
-            List<TicketOperationLog> logs = ticketOperationLogMapper.selectList(
-                    new QueryWrapper<TicketOperationLog>().eq("ticket_id", ticket.getId()).orderByAsc("id")
-            );
-            int stageApproved = 0;
-            if (logs != null) {
-                for (TicketOperationLog l : logs) {
-                    if ("STAGE_APPROVE".equals(l.getOperationType())) stageApproved++;
-                }
-            }
+        int stageApproved = extractCurrentCycleStageLogs(opLogs).size();
+        String tplName = template != null && template.getTemplateName() != null ? template.getTemplateName() : "";
 
+        if (tplName.contains("四级") || tplName.contains("三级")) {
+            boolean is4Level = tplName.contains("四级");
             info.template = template;
-            info.threshold = 999999;
-            info.isHighRisk = false;
-            info.spelExpression = "#{nodeIndex == 1 ? auto_pass : manual_review}";
+            info.threshold = is4Level ? 999999 : 0;
+            info.isHighRisk = !is4Level;
+            info.spelExpression = is4Level ? "#{nodeIndex == 1 ? auto_pass : manual_review}" : "#{hasDdl == true}";
 
-            List<SysUser> allUsers = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("status", "1"));
             List<String> eligible = new ArrayList<>();
-
             if (stageApproved == 0) {
-                info.nodeName = "业务开发组长初审 (四级流程第 2 级)";
+                info.nodeName = is4Level ? "业务开发组长初审 (四级流程第 2 级)" : "业务开发组长初审 (三级流程第 1 级)";
                 info.roleDesc = "业务开发组长初审";
                 info.targetRole = "DEV_LEAD";
-                if (allUsers != null) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("DEV_LEAD") || roles.contains("ADMIN")) {
-                            List<String> userGroups = userDisplayNameService.parseResourceGroups(u.getResourceGroup());
-                            boolean groupMatched = applicantGroups.isEmpty() || applicantGroups.stream().anyMatch(userGroups::contains)
-                                    || userGroups.contains("全平台最高决策组") || userGroups.contains("全部业务资源组通用") || roles.contains("ADMIN");
-                            if (groupMatched) {
-                                String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                        ? u.getRealName() + " (开发组长)" : u.getUsername() + " (开发组长)";
-                                if (!eligible.contains(name)) eligible.add(name);
-                            }
+                for (SysUser u : queryEligibleApproverUsers("DEV_LEAD", "LEAD", "ADMIN")) {
+                    List<String> roles = userDisplayNameService.parseRoles(u.getRole());
+                    if (hasAnyRole(roles, "DEV_LEAD", "LEAD", "ADMIN")) {
+                        List<String> userGroups = userDisplayNameService.parseResourceGroups(u.getResourceGroup());
+                        boolean groupMatched = applicantGroups.isEmpty() || applicantGroups.stream().anyMatch(userGroups::contains)
+                                || userGroups.contains("全平台最高决策组") || userGroups.contains("全部业务资源组通用") || hasAnyRole(roles, "ADMIN");
+                        if (groupMatched) {
+                            addUniqueName(eligible, u, " (开发组长)");
                         }
                     }
                 }
             } else if (stageApproved == 1) {
-                info.nodeName = "核心DBA安全复核 (四级流程第 3 级)";
+                info.nodeName = is4Level ? "核心DBA安全复核 (四级流程第 3 级)" : "核心DBA技术复审 (三级流程第 2 级)";
                 info.roleDesc = "核心数据库管理员安全复审";
                 info.targetRole = "DBA";
-                if (allUsers != null) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("DBA") || roles.contains("ADMIN")) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (核心 DBA)" : u.getUsername() + " (核心 DBA)";
-                            if (!eligible.contains(name)) eligible.add(name);
-                        }
+                for (SysUser u : queryEligibleApproverUsers("DBA", "ADMIN")) {
+                    List<String> roles = userDisplayNameService.parseRoles(u.getRole());
+                    if (hasAnyRole(roles, "DBA", "ADMIN")) {
+                        addUniqueName(eligible, u, " (核心 DBA)");
                     }
                 }
             } else {
-                info.nodeName = "运维安全总监终审 (四级流程第 4 级)";
-                info.roleDesc = "运维安全总监终审 (ADMIN)";
+                info.nodeName = is4Level ? "运维安全总监终审 (四级流程第 4 级)" : "系统管理员终审 (三级流程第 3 级)";
+                info.roleDesc = is4Level ? "运维安全总监终审 (ADMIN)" : "系统管理员终审";
                 info.targetRole = "ADMIN";
-                if (allUsers != null) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("ADMIN")) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (超级管理员)" : u.getUsername() + " (超级管理员)";
-                            if (!eligible.contains(name)) eligible.add(name);
-                        }
+                for (SysUser u : queryEligibleApproverUsers("ADMIN")) {
+                    List<String> roles = userDisplayNameService.parseRoles(u.getRole());
+                    if (hasAnyRole(roles, "ADMIN", "SUPER_ADMIN")) {
+                        addUniqueName(eligible, u, " (超级管理员)");
                     }
                 }
             }
-            if (eligible.isEmpty()) eligible.add("系统管理员 (admin)");
-            info.eligibleApprovers = eligible;
-            return info;
-        }
-
-        // 2. 三级审批流当前责任人与节点名称动态解析
-        if (template != null && template.getTemplateName() != null && template.getTemplateName().contains("三级")) {
-            List<TicketOperationLog> logs = ticketOperationLogMapper.selectList(
-                    new QueryWrapper<TicketOperationLog>().eq("ticket_id", ticket.getId()).orderByAsc("id")
-            );
-            int stageApproved = 0;
-            if (logs != null) {
-                for (TicketOperationLog l : logs) {
-                    if ("STAGE_APPROVE".equals(l.getOperationType())) stageApproved++;
-                }
-            }
-
-            info.template = template;
-            info.threshold = 0;
-            info.isHighRisk = true;
-            info.spelExpression = "#{hasDdl == true}";
-
-            List<SysUser> allUsers = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("status", "1"));
-            List<String> eligible = new ArrayList<>();
-
-            if (stageApproved == 0) {
-                info.nodeName = "业务开发组长初审 (三级流程第 1 级)";
-                info.roleDesc = "业务开发组长初审";
-                info.targetRole = "DEV_LEAD";
-                if (allUsers != null) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("DEV_LEAD") || roles.contains("ADMIN")) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (开发组长)" : u.getUsername() + " (开发组长)";
-                            if (!eligible.contains(name)) eligible.add(name);
-                        }
-                    }
-                }
-            } else if (stageApproved == 1) {
-                info.nodeName = "核心DBA技术复审 (三级流程第 2 级)";
-                info.roleDesc = "核心数据库管理员安全复审";
-                info.targetRole = "DBA";
-                if (allUsers != null) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("DBA") || roles.contains("ADMIN")) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (核心 DBA)" : u.getUsername() + " (核心 DBA)";
-                            if (!eligible.contains(name)) eligible.add(name);
-                        }
-                    }
-                }
-            } else {
-                info.nodeName = "系统管理员终审 (三级流程第 3 级)";
-                info.roleDesc = "系统管理员终审";
-                info.targetRole = "ADMIN";
-                if (allUsers != null) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("ADMIN")) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (超级管理员)" : u.getUsername() + " (超级管理员)";
-                            if (!eligible.contains(name)) eligible.add(name);
-                        }
-                    }
-                }
-            }
-            if (eligible.isEmpty()) eligible.add("系统管理员 (admin)");
+            if (eligible.isEmpty()) eligible.add("系统管理员");
             info.eligibleApprovers = eligible;
             return info;
         }
@@ -1017,7 +1124,6 @@ public class TicketService {
 
         boolean isHighRisk = "CHANGE_TYPE".equalsIgnoreCase(dimension) ? hasDdl :
                 ("COMPOSITE".equalsIgnoreCase(dimension) ? (affectRows > threshold || hasDdl) : affectRows > threshold);
-
         String targetRole = isHighRisk ? highRiskRole : lowRiskRole;
         info.template = template;
         info.threshold = threshold;
@@ -1026,90 +1132,46 @@ public class TicketService {
         info.spelExpression = (template != null && template.getSpelExpression() != null && !template.getSpelExpression().isEmpty())
                 ? template.getSpelExpression() : String.format("#{affectRows > %d || hasDdl == true}", threshold);
 
-        List<SysUser> allUsers = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("status", "1"));
         List<String> eligible = new ArrayList<>();
-
         if ("DBA".equalsIgnoreCase(targetRole)) {
             info.nodeName = isHighRisk ? "核心数据库管理员安全复核 (触发高危管控)" : "核心数据库管理员安全复核";
             info.roleDesc = "核心数据库管理员安全复审";
-            if (allUsers != null) {
-                for (SysUser u : allUsers) {
-                    List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                    if (roles.contains("DBA") || roles.contains("ADMIN")) {
-                        String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                ? u.getRealName() + " (核心 DBA)" : u.getUsername() + " (核心 DBA)";
-                        if (!eligible.contains(name)) {
-                            eligible.add(name);
-                        }
-                    }
+            for (SysUser u : queryEligibleApproverUsers("DBA", "ADMIN")) {
+                if (hasAnyRole(userDisplayNameService.parseRoles(u.getRole()), "DBA", "ADMIN")) {
+                    addUniqueName(eligible, u, " (核心 DBA)");
                 }
             }
-            if (eligible.isEmpty()) {
-                eligible.add("赵DBA (核心数据库架构师)");
-                eligible.add("钱DBA (高级数据库专家)");
-            }
+            if (eligible.isEmpty()) eligible.add("核心 DBA 管理员");
         } else if ("ADMIN".equalsIgnoreCase(targetRole)) {
             info.nodeName = "系统超级管理员终审 (高危审批分支)";
             info.roleDesc = "系统超级管理员终审";
-            if (allUsers != null) {
-                for (SysUser u : allUsers) {
-                    List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                    if (roles.contains("ADMIN")) {
-                        String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                ? u.getRealName() + " (系统超级管理员)" : u.getUsername() + " (系统超级管理员)";
-                        if (!eligible.contains(name)) {
-                            eligible.add(name);
-                        }
-                    }
+            for (SysUser u : queryEligibleApproverUsers("ADMIN")) {
+                if (hasAnyRole(userDisplayNameService.parseRoles(u.getRole()), "ADMIN", "SUPER_ADMIN")) {
+                    addUniqueName(eligible, u, " (系统超级管理员)");
                 }
             }
-            if (eligible.isEmpty()) {
-                eligible.add("系统管理员 (超级管理员)");
-            }
+            if (eligible.isEmpty()) eligible.add("系统管理员");
         } else {
-            // DEV_LEAD / 业务组长初审
             info.nodeName = "业务开发组长初审 (常规放行分支)";
             info.roleDesc = "业务开发组长初审";
-            if (allUsers != null) {
-                // 1. 优先在同资源组内寻找直属开发组长
-                for (SysUser u : allUsers) {
-                    List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                    if (roles.contains("DEV_LEAD") || roles.contains("LEAD")) {
-                        List<String> uGroups = userDisplayNameService.parseResourceGroups(u.getResourceGroup());
-                        boolean groupMatched = false;
-                        for (String g : applicantGroups) {
-                            if (uGroups.contains(g)) {
-                                groupMatched = true;
-                                break;
-                            }
-                        }
-                        if (groupMatched) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (业务开发组长)" : u.getUsername() + " (业务开发组长)";
-                            if (!eligible.contains(name)) {
-                                eligible.add(name);
-                            }
-                        }
-                    }
-                }
-                // 2. 如果未匹配到同组组长，查找通用开发组长与技术主管
-                if (eligible.isEmpty()) {
-                    for (SysUser u : allUsers) {
-                        List<String> roles = userDisplayNameService.parseRoles(u.getRole());
-                        if (roles.contains("DEV_LEAD") || roles.contains("LEAD") || roles.contains("ADMIN")) {
-                            String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
-                                    ? u.getRealName() + " (开发组长 / 架构师)" : u.getUsername() + " (开发组长)";
-                            if (!eligible.contains(name)) {
-                                eligible.add(name);
-                            }
-                        }
+            List<SysUser> candidates = queryEligibleApproverUsers("DEV_LEAD", "LEAD", "ADMIN");
+            for (SysUser u : candidates) {
+                List<String> roles = userDisplayNameService.parseRoles(u.getRole());
+                if (hasAnyRole(roles, "DEV_LEAD", "LEAD")) {
+                    List<String> uGroups = userDisplayNameService.parseResourceGroups(u.getResourceGroup());
+                    if (applicantGroups.stream().anyMatch(uGroups::contains)) {
+                        addUniqueName(eligible, u, " (业务开发组长)");
                     }
                 }
             }
             if (eligible.isEmpty()) {
-                eligible.add("张伟 (业务开发组长)");
-                eligible.add("李明 (资深架构师)");
+                for (SysUser u : candidates) {
+                    if (hasAnyRole(userDisplayNameService.parseRoles(u.getRole()), "DEV_LEAD", "LEAD", "ADMIN")) {
+                        addUniqueName(eligible, u, " (开发组长)");
+                    }
+                }
             }
+            if (eligible.isEmpty()) eligible.add("业务开发组长");
         }
 
         info.eligibleApprovers = eligible;
@@ -1117,39 +1179,39 @@ public class TicketService {
     }
 
     /**
-     * 工单加急催办：记录催办审计流水并通过企业微信/钉钉/飞书向当前候选审批人发送即时提醒
+     * S6/S11/S15: 加急催办（归属/ADMIN/DBA 鉴权 + 有界冷却缓存 + 异步通知）
      */
-    public Map<String, Object> urgeTicket(Long ticketId, String operatorIdCard, String urgeReason) {
+    public Map<String, Object> urgeTicket(Long ticketId, String operatorPrincipal, String urgeReason) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
-        if (ticket == null) {
-            throw new BusinessException("A0404", "工单不存在: " + ticketId);
-        }
+        if (ticket == null) throw new BusinessException("A0404", "工单不存在: " + ticketId);
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        requireCanOperateTicket(ticket, operatorPrincipal, operator, "加急催办");
+
         if ("EXECUTED".equals(ticket.getStatus()) || "REJECTED".equals(ticket.getStatus()) || "TERMINATED".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "当前工单已闭环归档，无需催办！");
         }
 
         long now = System.currentTimeMillis();
         Long lastUrge = urgeCooldownTracker.get(ticketId);
-        if (lastUrge != null && (now - lastUrge) < 60000) {
-            long remainingSec = (60000 - (now - lastUrge)) / 1000;
+        if (lastUrge != null && (now - lastUrge) < URGE_COOLDOWN_MS) {
+            long remainingSec = (URGE_COOLDOWN_MS - (now - lastUrge)) / 1000;
             throw new BusinessException("A0429", "您刚已发起过催办，请等待 " + remainingSec + " 秒后再次催办");
         }
-        urgeCooldownTracker.put(ticketId, now);
+        urgeCooldownTracker.put(ticketId, now, URGE_COOLDOWN_MS);
 
-        SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId));
-        ApproverInfo approverInfo = resolveApproverInfo(ticket, detail);
+        SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
+        List<TicketOperationLog> opLogs = getTicketLogs(ticketId);
+        ApproverInfo approverInfo = resolveApproverInfo(ticket, detail, opLogs);
         List<String> targetApprovers = approverInfo.eligibleApprovers != null ? approverInfo.eligibleApprovers : List.of("当前审批责任人");
 
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String operatorName = operator != null && operator.getRealName() != null ? operator.getRealName() : (operator != null ? operator.getUsername() : operatorIdCard);
-
+        String operatorName = operator != null && operator.getRealName() != null ? operator.getRealName()
+                : (operator != null ? operator.getUsername() : operatorPrincipal);
         String reasonText = (urgeReason != null && !urgeReason.trim().isEmpty()) ? urgeReason : "业务发布在即，请尽快完成工单审核与执行";
-        String comment = String.format("申请人【%s】发起加急催办：【%s】；已通过企业微信/钉钉/飞书向当前审批责任人【%s】发送即时提醒。",
+        String comment = String.format("申请人【%s】发起加急催办：【%s】；已异步通知当前审批责任人【%s】。",
                 operatorName, reasonText, String.join("、", targetApprovers));
 
-        appendLog(ticketId, operatorIdCard, operatorName, "URGE", "审批加急催办", comment);
-
-        notificationService.sendUrgeNotification(ticket, operatorName, reasonText);
+        appendLog(ticketId, operatorPrincipal, operatorName, "URGE", "审批加急催办", comment);
+        eventPublisher.publishEvent(TicketNotificationEvent.urge(ticket, operatorName, reasonText));
 
         Map<String, Object> res = new HashMap<>();
         res.put("ticketId", ticketId);
@@ -1157,18 +1219,19 @@ public class TicketService {
         res.put("targetApprovers", targetApprovers);
         res.put("channels", List.of("企业微信工作消息", "阿里钉钉工作通知", "字节飞书交互卡片", "系统站内待办通知"));
         res.put("urgeTime", LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
-        res.put("message", String.format("已成功向【%s】发送企业微信、飞书与钉钉加急催办通知！", String.join("、", targetApprovers)));
+        res.put("message", String.format("已向【%s】派发加急催办通知！", String.join("、", targetApprovers)));
         return res;
     }
 
     /**
-     * 主动终止工单（所有人均可终止进行中或被驳回/失败的工单，安全终止审批与执行流程）
+     * S6: 仅工单申请人或 ADMIN/DBA 可终止工单
      */
-    public SqlTicket terminateTicket(Long ticketId, String operatorIdCard, String reason) {
+    public SqlTicket terminateTicket(Long ticketId, String operatorPrincipal, String reason) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
-        if (ticket == null) {
-            throw new BusinessException("A0404", "工单不存在: " + ticketId);
-        }
+        if (ticket == null) throw new BusinessException("A0404", "工单不存在: " + ticketId);
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        requireCanOperateTicket(ticket, operatorPrincipal, operator, "终止工单");
+
         if ("TERMINATED".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "当前工单已处于终止状态，无需重复终止！");
         }
@@ -1176,13 +1239,10 @@ public class TicketService {
             throw new BusinessException("A0400", "已成功执行并归档的工单无法终止！");
         }
 
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String operatorName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorIdCard;
-
+        String operatorName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorPrincipal;
         ticket.setStatus("TERMINATED");
         sqlTicketMapper.updateById(ticket);
 
-        // 如果 Flowable 流程实例还在运行，安全终止流程实例
         if (ticket.getFlowInstanceId() != null) {
             try {
                 runtimeService.deleteProcessInstance(ticket.getFlowInstanceId(), "用户主动终止流程: " + reason);
@@ -1192,21 +1252,15 @@ public class TicketService {
         }
 
         String reasonText = (reason != null && !reason.trim().isEmpty()) ? reason : "业务需要终止工单流程";
-        String comment = String.format("操作人【%s】主动终止工单流程。终止说明：【%s】", operatorName, reasonText);
-        appendLog(ticketId, operatorIdCard, operatorName, "TERMINATE", "工单流程终止", comment);
-
-        notificationService.sendTicketNotification(ticket, "TERMINATED");
+        appendLog(ticketId, operatorPrincipal, operatorName, "TERMINATE", "工单流程终止",
+                String.format("操作人【%s】主动终止工单流程。终止说明：【%s】", operatorName, reasonText));
+        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "TERMINATED"));
         return ticket;
     }
 
-    /**
-     * 申请人撤回工单（撤回后终止审批流程并允许返回再次编辑）
-     */
-    public SqlTicket withdrawTicket(Long ticketId, String operatorIdCard) {
+    public SqlTicket withdrawTicket(Long ticketId, String operatorPrincipal) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
-        if (ticket == null) {
-            throw new BusinessException("A0404", "工单不存在: " + ticketId);
-        }
+        if (ticket == null) throw new BusinessException("A0404", "工单不存在: " + ticketId);
         if ("EXECUTED".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "已成功执行归档的工单无法撤回！");
         }
@@ -1214,26 +1268,9 @@ public class TicketService {
             throw new BusinessException("A0400", "当前工单已经是终止状态，无需重复撤回！");
         }
 
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String operatorName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorIdCard;
-
-        String appCard = ticket.getApplicantIdCard() != null ? ticket.getApplicantIdCard().trim() : "";
-        String appName = ticket.getApplicantName() != null ? ticket.getApplicantName().trim() : "";
-
-        // 校验申请人身份（允许申请人本人或超级管理员撤回）
-        boolean isApplicant = false;
-        if (operatorIdCard != null && (operatorIdCard.equalsIgnoreCase(appCard) || operatorIdCard.equalsIgnoreCase(appName))) {
-            isApplicant = true;
-        }
-        if (operator != null) {
-            if (operator.getIdCard() != null && operator.getIdCard().equalsIgnoreCase(appCard)) isApplicant = true;
-            if (operator.getUsername() != null && (operator.getUsername().equalsIgnoreCase(appCard) || operator.getUsername().equalsIgnoreCase(appName))) isApplicant = true;
-            if (operator.getRealName() != null && operator.getRealName().equalsIgnoreCase(appName)) isApplicant = true;
-        }
-        boolean isAdmin = operator != null && userDisplayNameService.parseRoles(operator.getRole()).contains("ADMIN");
-        if (!isApplicant && !isAdmin) {
-            throw new BusinessException("A0403", "只有工单申请人本人【" + (appName.isEmpty() ? appCard : appName) + "】或超级管理员才可撤回该工单！");
-        }
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        requireCanOperateTicket(ticket, operatorPrincipal, operator, "撤回工单");
+        String operatorName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorPrincipal;
 
         ticket.setStatus("TERMINATED");
         sqlTicketMapper.updateById(ticket);
@@ -1246,72 +1283,50 @@ public class TicketService {
             }
         }
 
-        String comment = String.format("申请人【%s】主动撤回工单，终止当前审批流并返回重新编辑。", operatorName);
-        appendLog(ticketId, operatorIdCard, operatorName, "WITHDRAW", "工单主动撤回", comment);
-
-        notificationService.sendTicketNotification(ticket, "WITHDRAWN");
+        appendLog(ticketId, operatorPrincipal, operatorName, "WITHDRAW", "工单主动撤回",
+                String.format("申请人【%s】主动撤回工单，终止当前审批流并返回重新编辑。", operatorName));
+        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "WITHDRAWN"));
         return ticket;
     }
 
     /**
-     * 重新修改并提交工单（适用于被驳回 REJECTED、已终止 TERMINATED 或执行失败 FAILED 的工单在线重新修改并发起审批）
+     * S6: 仅工单申请人或 ADMIN/DBA 可重新提交，且强制复跑实例操作权限、SQL AST 预检与 Lint 校验
      */
-    public SqlTicket resubmitTicket(Long ticketId, String operatorIdCard, String sqlText,
-                                   String rollbackSqlText, String reason, Integer expectedRows, String customFieldValues) {
+    public SqlTicket resubmitTicket(Long ticketId, String operatorPrincipal, String sqlText,
+                                    String rollbackSqlText, String reason, Integer expectedRows, String customFieldValues) {
         SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
-        if (ticket == null) {
-            throw new BusinessException("A0404", "工单不存在: " + ticketId);
-        }
+        if (ticket == null) throw new BusinessException("A0404", "工单不存在: " + ticketId);
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        requireCanOperateTicket(ticket, operatorPrincipal, operator, "修改并重新提交工单");
+
         if (!"REJECTED".equals(ticket.getStatus()) && !"TERMINATED".equals(ticket.getStatus()) && !"FAILED".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "当前工单状态【" + ticket.getStatus() + "】不支持重新修改提交！");
         }
 
-        SysUser operator = getSysUserByIdentifier(operatorIdCard);
-        String operatorName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorIdCard;
+        DbInstance instance = dbInstanceMapper.selectById(ticket.getInstanceId());
+        if (instance == null) throw new BusinessException("A0404", "目标数据库实例不存在");
 
+        String operatorName = operator != null ? userDisplayNameService.getDisplayName(operator) : operatorPrincipal;
         String rawSql = sqlText != null ? sqlText : "";
         String rawRollback = rollbackSqlText != null ? rollbackSqlText : "";
 
-        // 强校验 SQL 语法及回滚关联
+        validateInstanceOperations(instance, ticket.getType(), rawSql);
         if (!rawSql.trim().isEmpty()) {
-            List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSql);
-            for (ParsedSqlStatement st : parsedStatements) {
-                if ("UNKNOWN".equals(st.getStatementType())) {
-                    String snippet = st.getRawSql().length() > 30 ? st.getRawSql().substring(0, 30) + "..." : st.getRawSql();
-                    throw new BusinessException("A0400", String.format("提交失败：SQL 脚本中第 %d 处包含非 SQL 文本【%s】，请修改后再提交！", st.getIndex(), snippet));
-                }
-            }
-
-            if (!rawRollback.trim().isEmpty()) {
-                SqlAffectedRowsParser.RollbackValidationResult rbCheck = SqlAffectedRowsParser.validateRollbackSql(rawSql, rawRollback);
-                if (!rbCheck.isValid()) {
-                    throw new BusinessException("A0400", "回滚方案校验失败：" + rbCheck.getMessage());
-                }
+            validateSqlAndRollback(rawSql, rawRollback);
+            // S6: resubmit 必须复跑引擎 AST 预检与 SQL Lint 检查，严禁绕过
+            String type = ticket.getType();
+            if ("SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type) || "DATA_RECOVERY".equals(type)) {
+                getEnginePlugin(instance.getDbType()).preCheck(rawSql);
+                sqlLintService.explainCheck(instance, rawSql, expectedRows);
             }
         }
 
-        // 计算预执行累计影响行数
-        int totalExpectedRows = 0;
-        if (expectedRows != null && expectedRows > 0) {
-            totalExpectedRows = expectedRows;
-        } else if (!rawSql.trim().isEmpty()) {
-            List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSql);
-            for (ParsedSqlStatement st : parsedStatements) {
-                if (st.getExpectedAffectedRows() != null && st.getExpectedAffectedRows() > 0) {
-                    totalExpectedRows += st.getExpectedAffectedRows();
-                }
-            }
-        }
+        int totalExpectedRows = computeExpectedRows(expectedRows, rawSql);
 
-        // 重新匹配审批流模板
         try {
-            RoutingPreviewRequestDTO req = RoutingPreviewRequestDTO.builder()
-                    .instanceId(ticket.getInstanceId())
-                    .ticketType(ticket.getType())
-                    .expectedRows(totalExpectedRows)
-                    .sqlSnippet(rawSql)
-                    .build();
-            RoutingPreviewDTO preview = workflowTemplateService.previewRouting(req);
+            RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
+                    .instanceId(ticket.getInstanceId()).ticketType(ticket.getType())
+                    .expectedRows(totalExpectedRows).sqlSnippet(rawSql).build());
             if (preview != null && preview.getTemplateId() != null) {
                 ticket.setWorkflowTemplateId(preview.getTemplateId());
                 ticket.setWorkflowTemplateName(preview.getTemplateName());
@@ -1326,9 +1341,9 @@ public class TicketService {
         }
         sqlTicketMapper.updateById(ticket);
 
-        // 更新工单明细
-        SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId));
-        if (detail == null) {
+        SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
+        boolean isNewDetail = (detail == null);
+        if (isNewDetail) {
             detail = new SqlTicketDetail();
             detail.setId(System.currentTimeMillis());
             detail.setTicketId(ticketId);
@@ -1339,15 +1354,12 @@ public class TicketService {
         if (customFieldValues != null) {
             detail.setCustomFieldValues(customFieldValues);
         }
-        if (detail.getId() != null) {
-            sqlTicketDetailMapper.updateById(detail);
-        } else {
-            sqlTicketDetailMapper.insert(detail);
-        }
+        if (isNewDetail) sqlTicketDetailMapper.insert(detail);
+        else sqlTicketDetailMapper.updateById(detail);
 
-        appendLog(ticketId, operatorIdCard, operatorName, "RESUBMIT", "修改并重新提交", "申请人【" + operatorName + "】修改了工单内容与 SQL 脚本，重新提交审批流。");
+        appendLog(ticketId, operatorPrincipal, operatorName, "RESUBMIT", "修改并重新提交",
+                "操作人【" + operatorName + "】修改了工单内容与 SQL 脚本，通过 AST/Lint 校验后重新提交审批流。");
 
-        // 启动新的审批流实例
         Map<String, Object> variables = new HashMap<>();
         variables.put("applicant", ticket.getApplicantIdCard());
         variables.put("ticketId", ticketId);
@@ -1361,14 +1373,14 @@ public class TicketService {
             log.warn("Restart Flowable process failed on resubmit: {}", e.getMessage());
         }
 
-        notificationService.sendTicketNotification(ticket, "RESUBMITTED");
+        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "RESUBMITTED"));
         return ticket;
     }
 
-    private List<FlowNodeDTO> buildFlowNodes(SqlTicket ticket, SqlTicketDetail detail, List<SqlAuditLog> auditLogs, List<TicketOperationLog> opLogs) {
+    private List<FlowNodeDTO> buildFlowNodes(SqlTicket ticket, SqlTicketDetail detail, List<SqlAuditLog> auditLogs,
+                                             List<TicketOperationLog> opLogs, ApproverInfo approverInfo) {
         List<FlowNodeDTO> nodes = new ArrayList<>();
 
-        // 节点 1：提交工单
         FlowNodeDTO n1 = new FlowNodeDTO();
         n1.setNodeKey("submit");
         n1.setNodeName("提交工单");
@@ -1383,17 +1395,14 @@ public class TicketService {
         n1.setComment("工单提交成功，进入智能审批流程");
         nodes.add(n1);
 
-        ApproverInfo approverInfo = resolveApproverInfo(ticket, detail);
-        List<TicketOperationLog> stageLogs = new ArrayList<>();
+        List<TicketOperationLog> stageLogs = extractCurrentCycleStageLogs(opLogs);
         TicketOperationLog reviewLog = null;
         TicketOperationLog terminateLog = null;
         TicketOperationLog rejectLog = null;
         if (opLogs != null) {
             for (TicketOperationLog l : opLogs) {
                 String opType = l.getOperationType();
-                if ("STAGE_APPROVE".equals(opType)) {
-                    stageLogs.add(l);
-                } else if ("APPROVE".equals(opType) || "SCHEDULED".equals(opType)
+                if ("APPROVE".equals(opType) || "SCHEDULED".equals(opType)
                         || "CANARY_BATCH".equals(opType) || "MANUAL_DBA".equals(opType)) {
                     reviewLog = l;
                 } else if ("REJECT".equals(opType)) {
@@ -1404,271 +1413,158 @@ public class TicketService {
             }
         }
 
-        // 判定是否匹配四级递进混合审批流 (节点 1 系统自动审批，节点 2/3/4 人工逐级复核)
-        if (approverInfo.template != null && approverInfo.template.getTemplateName() != null && approverInfo.template.getTemplateName().contains("四级")) {
-            // 节点 1 (子级审批)：系统预检自动审批
-            FlowNodeDTO step1 = new FlowNodeDTO();
-            step1.setNodeKey("auto_precheck");
-            step1.setNodeName("SQL语法与安全预检网关 (系统自动审批)");
-            step1.setNodeType("SERVICE_TASK");
-            step1.setStatus("COMPLETED");
-            step1.setApproverRole("系统自动化预检引擎");
-            step1.setEligibleApprovers(List.of("静态语法检测引擎", "影响行数预估引擎"));
-            step1.setActualApprover("系统预检自动化网关");
-            step1.setFinishTime(ticket.getCreateTime());
-            step1.setComment("静态语法与事务预检通过，系统智能自动审批放行");
-            nodes.add(step1);
+        String tplName = approverInfo.template != null && approverInfo.template.getTemplateName() != null
+                ? approverInfo.template.getTemplateName() : "";
 
-            // 节点 2 (子级审批)：业务开发组长初审
-            FlowNodeDTO step2 = new FlowNodeDTO();
-            step2.setNodeKey("dev_lead_review");
-            step2.setNodeName("业务开发组长初审");
-            step2.setNodeType("USER_TASK");
-            step2.setApproverRole("业务开发组长初审");
-            step2.setEligibleApprovers(List.of("张伟 (开发组长)", "陈敏 (开发组长)"));
+        if (tplName.contains("四级") || tplName.contains("三级")) {
+            if (tplName.contains("四级")) {
+                FlowNodeDTO autoNode = new FlowNodeDTO();
+                autoNode.setNodeKey("auto_precheck");
+                autoNode.setNodeName("SQL语法与安全预检网关 (系统自动审批)");
+                autoNode.setNodeType("SERVICE_TASK");
+                autoNode.setStatus("COMPLETED");
+                autoNode.setApproverRole("系统自动化预检引擎");
+                autoNode.setEligibleApprovers(List.of("静态语法检测引擎", "影响行数预估引擎"));
+                autoNode.setActualApprover("系统预检自动化网关");
+                autoNode.setFinishTime(ticket.getCreateTime());
+                autoNode.setComment("静态语法与事务预检通过，系统智能自动审批放行");
+                nodes.add(autoNode);
+            }
 
+            FlowNodeDTO sLead = new FlowNodeDTO();
+            sLead.setNodeKey("dev_lead_review");
+            sLead.setNodeName("业务开发组长初审");
+            sLead.setNodeType("USER_TASK");
+            sLead.setApproverRole("业务开发组长初审");
+            sLead.setEligibleApprovers(List.of("业务开发组长"));
             if (!stageLogs.isEmpty() || reviewLog != null) {
-                step2.setStatus("COMPLETED");
+                sLead.setStatus("COMPLETED");
                 TicketOperationLog l = !stageLogs.isEmpty() ? stageLogs.get(0) : reviewLog;
-                step2.setActualApprover(l != null ? l.getOperatorName() : "张伟 (开发组长)");
-                step2.setFinishTime(l != null ? l.getCreatedTime() : ticket.getCreateTime());
-                step2.setComment(l != null && l.getComment() != null ? l.getComment() : "初审通过");
+                sLead.setActualApprover(l.getOperatorName());
+                sLead.setFinishTime(l.getCreatedTime());
+                sLead.setComment(l.getComment() != null ? l.getComment() : "初审通过");
             } else if ("REJECTED".equals(ticket.getStatus())) {
-                step2.setStatus("REJECTED");
-                step2.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "开发组长");
-                step2.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
-                step2.setComment(rejectLog != null ? rejectLog.getComment() : "组长初审驳回");
+                sLead.setStatus("REJECTED");
+                sLead.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "开发组长");
+                sLead.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
+                sLead.setComment(rejectLog != null ? rejectLog.getComment() : "初审驳回");
             } else if ("TERMINATED".equals(ticket.getStatus())) {
-                step2.setStatus("REJECTED");
-                step2.setActualApprover(terminateLog != null ? terminateLog.getOperatorName() : "操作人主动终止");
-                step2.setFinishTime(terminateLog != null ? terminateLog.getCreatedTime() : null);
-                step2.setComment("工单已终止");
+                sLead.setStatus("REJECTED");
+                sLead.setActualApprover(terminateLog != null ? terminateLog.getOperatorName() : "操作人主动终止");
+                sLead.setFinishTime(terminateLog != null ? terminateLog.getCreatedTime() : null);
+                sLead.setComment("工单已终止");
             } else {
-                step2.setStatus("ACTIVE");
-                step2.setComment("等待业务开发组长审核中...");
+                sLead.setStatus("ACTIVE");
+                sLead.setComment("等待业务开发组长审核中...");
             }
-            nodes.add(step2);
+            nodes.add(sLead);
 
-            // 节点 3 (子级审批)：核心 DBA 安全复核
-            FlowNodeDTO step3 = new FlowNodeDTO();
-            step3.setNodeKey("dba_review");
-            step3.setNodeName("核心DBA安全复核");
-            step3.setNodeType("USER_TASK");
-            step3.setApproverRole("核心数据库管理员安全复审");
-            step3.setEligibleApprovers(List.of("赵DBA (核心数据库架构师)", "钱DBA (高级数据库专家)"));
-
+            FlowNodeDTO sDba = new FlowNodeDTO();
+            sDba.setNodeKey("dba_review");
+            sDba.setNodeName("核心DBA安全复核");
+            sDba.setNodeType("USER_TASK");
+            sDba.setApproverRole("核心数据库管理员安全复审");
+            sDba.setEligibleApprovers(List.of("核心 DBA"));
             if (stageLogs.size() >= 2 || (reviewLog != null && stageLogs.size() >= 1)) {
-                step3.setStatus("COMPLETED");
+                sDba.setStatus("COMPLETED");
                 TicketOperationLog l = stageLogs.size() >= 2 ? stageLogs.get(1) : reviewLog;
-                step3.setActualApprover(l != null ? l.getOperatorName() : "赵DBA (核心 DBA)");
-                step3.setFinishTime(l != null ? l.getCreatedTime() : ticket.getCreateTime());
-                step3.setComment(l != null && l.getComment() != null ? l.getComment() : "DBA 复核通过");
+                sDba.setActualApprover(l.getOperatorName());
+                sDba.setFinishTime(l.getCreatedTime());
+                sDba.setComment(l.getComment() != null ? l.getComment() : "DBA 复核通过");
             } else if (stageLogs.size() == 1 && "AUDITING".equals(ticket.getStatus())) {
-                step3.setStatus("ACTIVE");
-                step3.setComment("开发组长已初审通过，等待核心 DBA 安全复核...");
+                sDba.setStatus("ACTIVE");
+                sDba.setComment("开发组长已初审通过，等待核心 DBA 安全复核...");
             } else if (stageLogs.size() == 1 && "REJECTED".equals(ticket.getStatus())) {
-                step3.setStatus("REJECTED");
-                step3.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "核心 DBA");
-                step3.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
-                step3.setComment(rejectLog != null ? rejectLog.getComment() : "DBA 复核驳回");
+                sDba.setStatus("REJECTED");
+                sDba.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "核心 DBA");
+                sDba.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
+                sDba.setComment(rejectLog != null ? rejectLog.getComment() : "DBA 复核驳回");
             } else {
-                step3.setStatus("PENDING");
-                step3.setComment("等待开发组长初审通过后自动流转");
+                sDba.setStatus("PENDING");
+                sDba.setComment("等待开发组长初审通过后自动流转");
             }
-            nodes.add(step3);
+            nodes.add(sDba);
 
-            // 节点 4 (子级审批)：运维安全总监终审
-            FlowNodeDTO step4 = new FlowNodeDTO();
-            step4.setNodeKey("admin_review");
-            step4.setNodeName("运维安全总监终审");
-            step4.setNodeType("USER_TASK");
-            step4.setApproverRole("运维安全总监终审 (ADMIN)");
-            step4.setEligibleApprovers(List.of("王总 (超级管理员)", "系统管理员"));
-
+            FlowNodeDTO sAdmin = new FlowNodeDTO();
+            sAdmin.setNodeKey("admin_review");
+            sAdmin.setNodeName(tplName.contains("四级") ? "运维安全总监终审" : "系统管理员终审");
+            sAdmin.setNodeType("USER_TASK");
+            sAdmin.setApproverRole("系统管理员终审 (ADMIN)");
+            sAdmin.setEligibleApprovers(List.of("系统超级管理员"));
             if (reviewLog != null || "EXECUTED".equals(ticket.getStatus()) || "APPROVED".equals(ticket.getStatus()) || "WAITING_EXECUTION".equals(ticket.getStatus())) {
-                step4.setStatus("COMPLETED");
-                step4.setActualApprover(reviewLog != null ? reviewLog.getOperatorName() : "王总 (超级管理员)");
-                step4.setFinishTime(reviewLog != null ? reviewLog.getCreatedTime() : ticket.getCreateTime());
-                step4.setComment(reviewLog != null && reviewLog.getComment() != null ? reviewLog.getComment() : "终审放行准予执行");
+                sAdmin.setStatus("COMPLETED");
+                sAdmin.setActualApprover(reviewLog != null ? reviewLog.getOperatorName() : "系统管理员");
+                sAdmin.setFinishTime(reviewLog != null ? reviewLog.getCreatedTime() : ticket.getCreateTime());
+                sAdmin.setComment(reviewLog != null && reviewLog.getComment() != null ? reviewLog.getComment() : "终审放行准予执行");
             } else if (stageLogs.size() >= 2 && "AUDITING".equals(ticket.getStatus())) {
-                step4.setStatus("ACTIVE");
-                step4.setComment("核心 DBA 复核已通过，等待运维安全总监终审放行...");
+                sAdmin.setStatus("ACTIVE");
+                sAdmin.setComment("核心 DBA 复核已通过，等待终审放行...");
             } else if (stageLogs.size() >= 2 && "REJECTED".equals(ticket.getStatus())) {
-                step4.setStatus("REJECTED");
-                step4.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "系统管理员");
-                step4.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
-                step4.setComment(rejectLog != null ? rejectLog.getComment() : "终审驳回");
+                sAdmin.setStatus("REJECTED");
+                sAdmin.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "系统管理员");
+                sAdmin.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
+                sAdmin.setComment(rejectLog != null ? rejectLog.getComment() : "终审驳回");
             } else {
-                step4.setStatus("PENDING");
-                step4.setComment("等待 DBA 复核后终审放行");
+                sAdmin.setStatus("PENDING");
+                sAdmin.setComment("等待 DBA 复核后终审放行");
             }
-            nodes.add(step4);
-        } else if (approverInfo.template != null && approverInfo.template.getTemplateName() != null && approverInfo.template.getTemplateName().contains("三级")) {
-            // 节点 1：开发组长初审
-            FlowNodeDTO step1 = new FlowNodeDTO();
-            step1.setNodeKey("dev_lead_review");
-            step1.setNodeName("开发组长初审");
-            step1.setNodeType("USER_TASK");
-            step1.setApproverRole("业务开发组长初审");
-            step1.setEligibleApprovers(List.of("张伟 (开发组长)", "陈敏 (开发组长)"));
-
-            if (!stageLogs.isEmpty() || reviewLog != null) {
-                step1.setStatus("COMPLETED");
-                TicketOperationLog l = !stageLogs.isEmpty() ? stageLogs.get(0) : reviewLog;
-                step1.setActualApprover(l != null ? l.getOperatorName() : "开发组长");
-                step1.setFinishTime(l != null ? l.getCreatedTime() : ticket.getCreateTime());
-                step1.setComment(l != null && l.getComment() != null ? l.getComment() : "初审通过");
-            } else if ("REJECTED".equals(ticket.getStatus())) {
-                step1.setStatus("REJECTED");
-                step1.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "开发组长");
-                step1.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
-                step1.setComment(rejectLog != null ? rejectLog.getComment() : "初审驳回");
-            } else {
-                step1.setStatus("ACTIVE");
-                step1.setComment("等待开发组长审核中...");
-            }
-            nodes.add(step1);
-
-            // 节点 2：核心DBA技术复审
-            FlowNodeDTO step2 = new FlowNodeDTO();
-            step2.setNodeKey("dba_review");
-            step2.setNodeName("核心DBA技术复审");
-            step2.setNodeType("USER_TASK");
-            step2.setApproverRole("核心数据库管理员安全复审");
-            step2.setEligibleApprovers(List.of("赵DBA (核心数据库架构师)", "钱DBA (高级数据库专家)"));
-
-            if (stageLogs.size() >= 2 || (reviewLog != null && stageLogs.size() >= 1)) {
-                step2.setStatus("COMPLETED");
-                TicketOperationLog l = stageLogs.size() >= 2 ? stageLogs.get(1) : reviewLog;
-                step2.setActualApprover(l != null ? l.getOperatorName() : "核心 DBA");
-                step2.setFinishTime(l != null ? l.getCreatedTime() : ticket.getCreateTime());
-                step2.setComment(l != null && l.getComment() != null ? l.getComment() : "DBA 复审通过");
-            } else if (stageLogs.size() == 1 && "AUDITING".equals(ticket.getStatus())) {
-                step2.setStatus("ACTIVE");
-                step2.setComment("开发组长初审已通过，等待核心 DBA 复审...");
-            } else {
-                step2.setStatus("PENDING");
-                step2.setComment("等待开发组长初审后流转");
-            }
-            nodes.add(step2);
-
-            // 节点 3：系统管理员终审
-            FlowNodeDTO step3 = new FlowNodeDTO();
-            step3.setNodeKey("admin_review");
-            step3.setNodeName("系统管理员终审");
-            step3.setNodeType("USER_TASK");
-            step3.setApproverRole("系统超级管理员终审 (ADMIN)");
-            step3.setEligibleApprovers(List.of("王总 (超级管理员)", "系统管理员"));
-
-            if (reviewLog != null || "EXECUTED".equals(ticket.getStatus()) || "APPROVED".equals(ticket.getStatus()) || "WAITING_EXECUTION".equals(ticket.getStatus())) {
-                step3.setStatus("COMPLETED");
-                step3.setActualApprover(reviewLog != null ? reviewLog.getOperatorName() : "超级管理员");
-                step3.setFinishTime(reviewLog != null ? reviewLog.getCreatedTime() : ticket.getCreateTime());
-                step3.setComment(reviewLog != null && reviewLog.getComment() != null ? reviewLog.getComment() : "终审放行通过");
-            } else if (stageLogs.size() >= 2 && "AUDITING".equals(ticket.getStatus())) {
-                step3.setStatus("ACTIVE");
-                step3.setComment("DBA 复审已通过，等待系统管理员终审放行...");
-            } else {
-                step3.setStatus("PENDING");
-                step3.setComment("等待 DBA 复审后终审放行");
-            }
-            nodes.add(step3);
+            nodes.add(sAdmin);
         } else {
-            // 常规 / 测试免审节点处理
             FlowNodeDTO n2 = new FlowNodeDTO();
             n2.setNodeKey("review");
             n2.setNodeName(approverInfo.nodeName);
             n2.setNodeType("USER_TASK");
             n2.setApproverRole(approverInfo.roleDesc);
             n2.setEligibleApprovers(approverInfo.eligibleApprovers);
-
             if ("TERMINATED".equals(ticket.getStatus())) {
-                if (reviewLog == null) {
-                    n2.setStatus("REJECTED");
-                    n2.setNodeName(approverInfo.nodeName + " (工单已终止)");
-                    n2.setActualApprover(terminateLog != null ? terminateLog.getOperatorName() : "操作人主动终止");
-                    n2.setFinishTime(terminateLog != null ? terminateLog.getCreatedTime() : null);
-                    n2.setComment(terminateLog != null ? terminateLog.getComment() : "工单流程已被主动终止");
-                } else {
-                    n2.setStatus("COMPLETED");
-                    n2.setActualApprover(reviewLog.getOperatorName());
-                    n2.setFinishTime(reviewLog.getCreatedTime());
-                    n2.setComment(reviewLog.getComment());
-                }
+                n2.setStatus(reviewLog == null ? "REJECTED" : "COMPLETED");
+                n2.setActualApprover(reviewLog != null ? reviewLog.getOperatorName() : (terminateLog != null ? terminateLog.getOperatorName() : "操作人主动终止"));
+                n2.setFinishTime(reviewLog != null ? reviewLog.getCreatedTime() : (terminateLog != null ? terminateLog.getCreatedTime() : null));
+                n2.setComment(reviewLog != null ? reviewLog.getComment() : (terminateLog != null ? terminateLog.getComment() : "工单流程已被主动终止"));
             } else if ("REJECTED".equals(ticket.getStatus())) {
                 n2.setStatus("REJECTED");
-                if (reviewLog != null) {
-                    n2.setActualApprover(reviewLog.getOperatorName());
-                    n2.setFinishTime(reviewLog.getCreatedTime());
-                    n2.setComment(reviewLog.getComment());
-                } else {
-                    n2.setComment(ticket.getReason() != null ? ticket.getReason() : "审批驳回 (申请人可重新修改并提交)");
-                }
+                n2.setActualApprover(rejectLog != null ? rejectLog.getOperatorName() : "审批人");
+                n2.setFinishTime(rejectLog != null ? rejectLog.getCreatedTime() : null);
+                n2.setComment(rejectLog != null ? rejectLog.getComment() : "审批驳回");
             } else if ("AUDITING".equals(ticket.getStatus()) || "PENDING_APPROVAL".equals(ticket.getStatus())) {
                 n2.setStatus("ACTIVE");
                 n2.setComment("等待责任人审核处理中...");
             } else {
                 n2.setStatus("COMPLETED");
-                if (reviewLog != null) {
-                    n2.setActualApprover(reviewLog.getOperatorName());
-                    n2.setFinishTime(reviewLog.getCreatedTime());
-                    n2.setComment(reviewLog.getComment());
-                } else {
-                    n2.setActualApprover(approverInfo.eligibleApprovers.isEmpty() ? "审批责任人" : approverInfo.eligibleApprovers.get(0));
-                    n2.setFinishTime(ticket.getCreateTime());
-                    n2.setComment("审批通过");
-                }
+                n2.setActualApprover(reviewLog != null ? reviewLog.getOperatorName() : "审批责任人");
+                n2.setFinishTime(reviewLog != null ? reviewLog.getCreatedTime() : ticket.getCreateTime());
+                n2.setComment(reviewLog != null && reviewLog.getComment() != null ? reviewLog.getComment() : "审批通过");
             }
             nodes.add(n2);
         }
 
-        // 节点 3：SQL 执行节点
         boolean isManualDba = "MANUAL_PROCESSING".equals(ticket.getStatus())
                 || (ticket.getExecutionWindow() != null && ticket.getExecutionWindow().contains("DBA"));
-
         FlowNodeDTO n3 = new FlowNodeDTO();
         n3.setNodeKey("execute");
-        if (isManualDba) {
-            n3.setNodeName("DBA 线下客户端执行");
-            n3.setNodeType("USER_TASK");
-            n3.setApproverRole("数据库管理员线下执行 (DBA)");
-            n3.setEligibleApprovers(List.of("赵DBA (核心数据库架构师)"));
-        } else {
-            n3.setNodeName("SQL 自动化流式执行");
-            n3.setNodeType("SERVICE_TASK");
-            n3.setApproverRole("系统自动化流式调度引擎");
-            n3.setEligibleApprovers(List.of("安全流式调度执行引擎"));
-        }
+        n3.setNodeName(isManualDba ? "DBA 线下客户端执行" : "SQL 自动化流式执行");
+        n3.setNodeType(isManualDba ? "USER_TASK" : "SERVICE_TASK");
+        n3.setApproverRole(isManualDba ? "数据库管理员线下执行 (DBA)" : "系统自动化流式调度引擎");
+        n3.setEligibleApprovers(List.of(isManualDba ? "核心 DBA" : "安全流式调度执行引擎"));
 
         TicketOperationLog execLog = null;
         if (opLogs != null) {
             for (TicketOperationLog l : opLogs) {
                 String opType = l.getOperationType();
-                if ("DBA_FEEDBACK".equals(opType) || "EXECUTE".equals(opType) || "EXECUTE_SUCCESS".equals(opType) || "EXECUTE_FAIL".equals(opType)) {
+                if ("DBA_FEEDBACK".equals(opType) || "EXECUTE".equals(opType) || "ENGINE_EXECUTE".equals(opType)) {
                     execLog = l;
-                    break;
                 }
             }
         }
 
         if ("TERMINATED".equals(ticket.getStatus())) {
             n3.setStatus("REJECTED");
-            n3.setNodeName(n3.getNodeName() + " (流程已终止)");
-            n3.setActualApprover(terminateLog != null ? terminateLog.getOperatorName() : "操作人主动终止");
-            n3.setFinishTime(terminateLog != null ? terminateLog.getCreatedTime() : null);
-            n3.setComment(terminateLog != null ? terminateLog.getComment() : "工单已终止，执行流程已取消");
+            n3.setComment("工单已终止，执行流程已取消");
         } else if ("EXECUTED".equals(ticket.getStatus())) {
             n3.setStatus("COMPLETED");
-            n3.setActualApprover(execLog != null ? execLog.getOperatorName() : (isManualDba ? "DBA运维工程师" : "系统自动化执行引擎"));
+            n3.setActualApprover(execLog != null ? execLog.getOperatorName() : "系统自动化执行引擎");
             n3.setFinishTime(execLog != null ? execLog.getCreatedTime() : null);
-            if (auditLogs != null && !auditLogs.isEmpty()) {
-                SqlAuditLog al = auditLogs.get(0);
-                n3.setComment("执行成功，实际影响行数: " + (detail != null && detail.getAffectRowsEstimate() != null ? detail.getAffectRowsEstimate() : "1") + " 行，耗时: " + al.getCostTimeMs() + "ms");
-            } else if (execLog != null && execLog.getComment() != null) {
-                n3.setComment(execLog.getComment());
-            } else {
-                n3.setComment("目标数据库执行成功并完成归档");
-            }
+            n3.setComment(execLog != null && execLog.getComment() != null ? execLog.getComment() : "目标数据库执行成功并完成归档");
         } else if ("FAILED".equals(ticket.getStatus())) {
             n3.setStatus("REJECTED");
             n3.setActualApprover(execLog != null ? execLog.getOperatorName() : "执行异常中断");
@@ -1688,34 +1584,158 @@ public class TicketService {
             n3.setComment("等待前序审批完成");
         }
         nodes.add(n3);
-
         return nodes;
     }
 
     private int calculateActiveStepIndex(String status) {
         if ("AUDITING".equals(status) || "PENDING_APPROVAL".equals(status)) return 1;
-        if ("APPROVED".equals(status) || "WAITING_EXECUTION".equals(status) || "MANUAL_PROCESSING".equals(status)) return 2;
+        if ("APPROVED".equals(status) || "EXECUTING".equals(status) || "WAITING_EXECUTION".equals(status) || "MANUAL_PROCESSING".equals(status)) return 2;
         if ("EXECUTED".equals(status) || "FAILED".equals(status) || "REJECTED".equals(status)) return 3;
         return 0;
     }
 
-    public List<PendingApprovalDTO> getPendingApprovals(String idCard) {
-        SysUser user = getSysUserByIdentifier(idCard);
-        List<String> roles = user != null ? userDisplayNameService.parseRoles(user.getRole()) : Collections.emptyList();
-        boolean canApprove = roles.contains("ADMIN") || roles.contains("DBA") || roles.contains("DEV_LEAD") || roles.contains("AUDITOR")
-                || "admin".equalsIgnoreCase(idCard) || "testadmin1".equalsIgnoreCase(idCard)
-                || "testadmin2".equalsIgnoreCase(idCard) || "testadmin3".equalsIgnoreCase(idCard);
-        if (!canApprove) return Collections.emptyList();
-        List<SqlTicket> pending = sqlTicketMapper.selectList(new QueryWrapper<SqlTicket>().eq("status", "AUDITING").orderByAsc("id").last("LIMIT 20"));
+    public List<PendingApprovalDTO> getPendingApprovals(String principal) {
+        SysUser user = getSysUserByPrincipal(principal);
+        if (!hasRole(user, "ADMIN", "SUPER_ADMIN", "DBA", "DEV_LEAD", "LEAD", "AUDITOR")) {
+            return Collections.emptyList();
+        }
+        QueryWrapper<SqlTicket> qw = buildScopedTicketQuery(principal, null)
+                .eq("status", "AUDITING")
+                .orderByAsc("id")
+                .last("LIMIT 20");
+        List<SqlTicket> pending = sqlTicketMapper.selectList(qw);
         enrichTicketsDisplayInfo(pending);
         List<PendingApprovalDTO> result = new ArrayList<>();
         for (SqlTicket t : pending) {
             PendingApprovalDTO dto = new PendingApprovalDTO();
-            dto.setId(t.getId()); dto.setBusinessKey(t.getBusinessKey()); dto.setType(t.getType());
-            dto.setDbName(t.getDbName()); dto.setApplicantIdCard(t.getApplicantIdCard()); dto.setApplicantName(t.getApplicantName());
+            dto.setId(t.getId());
+            dto.setBusinessKey(t.getBusinessKey());
+            dto.setType(t.getType());
+            dto.setDbName(t.getDbName());
+            dto.setApplicantIdCard(t.getApplicantIdCard());
+            dto.setApplicantName(t.getApplicantName());
             dto.setReason(t.getReason());
             result.add(dto);
         }
         return result;
+    }
+
+    // ==========================================
+    // Internal helpers
+    // ==========================================
+
+    private void dispatchAsyncExecutionAfterCommit(Long ticketId, Integer batchSize, Integer intervalMs) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs);
+                }
+            });
+        } else {
+            asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs);
+        }
+    }
+
+    private static boolean isNonProdEnv(String env) {
+        if (env == null) return false;
+        return "TEST".equalsIgnoreCase(env) || "DEV".equalsIgnoreCase(env)
+                || "UAT".equalsIgnoreCase(env) || "SIT".equalsIgnoreCase(env) || "LOCAL".equalsIgnoreCase(env);
+    }
+
+    private static boolean hasAnyRole(List<String> userRoles, String... allowed) {
+        if (userRoles == null || allowed == null) return false;
+        for (String ur : userRoles) {
+            for (String a : allowed) {
+                if (ur.equalsIgnoreCase(a)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void requireStageRole(List<String> opRoles, String stageName, String... requiredRoles) {
+        if (!hasAnyRole(opRoles, requiredRoles)) {
+            throw new BusinessException("A0301", "权限不足：当前审批节点【" + stageName + "】要求角色 " + Arrays.toString(requiredRoles));
+        }
+    }
+
+    private static List<TicketOperationLog> extractCurrentCycleStageLogs(List<TicketOperationLog> allLogs) {
+        if (allLogs == null || allLogs.isEmpty()) return Collections.emptyList();
+        int startIdx = 0;
+        for (int i = allLogs.size() - 1; i >= 0; i--) {
+            if ("RESUBMIT".equals(allLogs.get(i).getOperationType())) {
+                startIdx = i + 1;
+                break;
+            }
+        }
+        List<TicketOperationLog> stages = new ArrayList<>();
+        for (int i = startIdx; i < allLogs.size(); i++) {
+            if ("STAGE_APPROVE".equals(allLogs.get(i).getOperationType())) {
+                stages.add(allLogs.get(i));
+            }
+        }
+        return stages;
+    }
+
+    private static boolean hasOperatorApprovedInCycle(List<TicketOperationLog> stageLogs, String operatorPrincipal, SysUser operator) {
+        if (stageLogs == null || stageLogs.isEmpty()) return false;
+        Set<String> opIds = new HashSet<>();
+        if (operatorPrincipal != null && !operatorPrincipal.trim().isEmpty()) {
+            opIds.add(operatorPrincipal.trim().toLowerCase(Locale.ROOT));
+        }
+        if (operator != null) {
+            if (operator.getUsername() != null && !operator.getUsername().trim().isEmpty()) {
+                opIds.add(operator.getUsername().trim().toLowerCase(Locale.ROOT));
+            }
+            if (operator.getIdCard() != null && !"0".equals(operator.getIdCard().trim()) && !operator.getIdCard().trim().isEmpty()) {
+                opIds.add(operator.getIdCard().trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        for (TicketOperationLog l : stageLogs) {
+            if (l.getOperatorIdCard() != null && opIds.contains(l.getOperatorIdCard().trim().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void addUniqueName(List<String> list, SysUser u, String suffix) {
+        String name = (u.getRealName() != null && !u.getRealName().trim().isEmpty())
+                ? u.getRealName().trim() + suffix
+                : u.getUsername() + suffix;
+        if (!list.contains(name)) list.add(name);
+    }
+
+    private static void validateSqlAndRollback(String rawSqlContent, String rawRollbackSql) {
+        List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSqlContent);
+        for (ParsedSqlStatement st : parsedStatements) {
+            if ("UNKNOWN".equals(st.getStatementType())) {
+                String snippet = st.getRawSql().length() > 30 ? st.getRawSql().substring(0, 30) + "..." : st.getRawSql();
+                throw new BusinessException("A0400", String.format("提交失败：SQL 脚本中第 %d 处包含非 SQL 文本【%s】，请修改或清理后再提交！", st.getIndex(), snippet));
+            }
+        }
+        if (rawRollbackSql != null && !rawRollbackSql.trim().isEmpty()) {
+            SqlAffectedRowsParser.RollbackValidationResult rbCheck = SqlAffectedRowsParser.validateRollbackSql(rawSqlContent, rawRollbackSql);
+            if (!rbCheck.isValid()) {
+                throw new BusinessException("A0400", "回滚方案校验失败：" + rbCheck.getMessage());
+            }
+        }
+    }
+
+    private static int computeExpectedRows(Integer expectedRows, String rawSqlContent) {
+        if (expectedRows != null && expectedRows > 0) return expectedRows;
+        int total = 0;
+        if (rawSqlContent != null && !rawSqlContent.trim().isEmpty()) {
+            for (ParsedSqlStatement st : SqlAffectedRowsParser.parseScript(rawSqlContent)) {
+                if (st.getExpectedAffectedRows() != null && st.getExpectedAffectedRows() > 0) {
+                    total += st.getExpectedAffectedRows();
+                }
+            }
+        }
+        return total;
+    }
+
+    private static String formatCommentSuffix(String comment) {
+        return (comment != null && !comment.trim().isEmpty()) ? ("；批注: " + comment.trim()) : "";
     }
 }

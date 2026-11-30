@@ -1,6 +1,8 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.SysUser;
 import com.wmdb.model.SysUserDTO;
@@ -14,25 +16,21 @@ import java.util.stream.Collectors;
 /**
  * 用户显示名称与同名同姓智能消歧服务
  * <p>
- * 当系统中存在同名同姓的用户时，系统自动识别并附加【身份证后6位】或【手机尾号】进行精准消歧展示，
- * 确保审批流节点、工单责任人、用户列表中权责清晰可辨。
+ * 1. 使用单次 SQL IN (...) GROUP BY 批量统计重名频次，消除 N+1 查询；
+ * 2. 复用 Spring 单例 ObjectMapper 解析 JSON 数组；
+ * 3. 提供脱敏摘要 DTO 构造器供角色成员列表使用，避免泄露身份证号/原始手机号等敏感 PII。
  * </p>
- *
- * @author wm
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class UserDisplayNameService {
 
-    private final SysUserMapper sysUserMapper;
+    private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
 
-    /**
-     * 计算单个用户的显示名称（带智能同名消歧）
-     *
-     * @param user 用户实体
-     * @return 格式化后的消歧名称（如 "张三" 或 "张三 (尾号: 011234)"）
-     */
+    private final SysUserMapper sysUserMapper;
+    private final ObjectMapper objectMapper;
+
     public String getDisplayName(SysUser user) {
         if (user == null) {
             return "";
@@ -47,43 +45,62 @@ public class UserDisplayNameService {
         if (count == null || count <= 1) {
             return realName;
         }
-
         return formatDisambiguationSuffix(realName, user.getIdCard(), user.getPhone(), user.getUsername());
     }
 
     /**
-     * 批量为用户列表注入消歧显示名称
-     *
-     * @param userList 用户实体列表
-     * @return 包含 displayName 的 DTO 列表
+     * 批量统计真实姓名在全库的出现次数（单次 IN (...) GROUP BY 查询，消除 N+1）
      */
+    public Map<String, Long> batchCountRealNames(Collection<SysUser> userList) {
+        if (userList == null || userList.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Set<String> distinctNames = new LinkedHashSet<>();
+        for (SysUser u : userList) {
+            if (u != null && u.getRealName() != null && !u.getRealName().trim().isEmpty()) {
+                distinctNames.add(u.getRealName().trim());
+            }
+        }
+        if (distinctNames.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, Long> counts = new HashMap<>();
+        try {
+            List<Map<String, Object>> rows = sysUserMapper.selectMaps(new QueryWrapper<SysUser>()
+                    .select("real_name", "COUNT(*) AS cnt")
+                    .in("real_name", distinctNames)
+                    .groupBy("real_name"));
+            if (rows != null) {
+                for (Map<String, Object> row : rows) {
+                    Object nameObj = row.get("real_name");
+                    if (nameObj == null) nameObj = row.get("REAL_NAME");
+                    Object cntObj = row.get("cnt");
+                    if (cntObj == null) cntObj = row.get("CNT");
+                    if (nameObj != null && cntObj instanceof Number n) {
+                        counts.put(nameObj.toString().trim(), n.longValue());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("Batch real_name count failed, falling back to local counts: {}", e.getMessage());
+            for (SysUser u : userList) {
+                if (u != null && u.getRealName() != null && !u.getRealName().trim().isEmpty()) {
+                    counts.merge(u.getRealName().trim(), 1L, Long::sum);
+                }
+            }
+        }
+        return counts;
+    }
+
     public List<SysUserDTO> formatUserList(List<SysUser> userList) {
         if (userList == null || userList.isEmpty()) {
             return Collections.emptyList();
         }
-
-        // 统计全库或本批次中的重名频次
-        Map<String, Long> sameNameMap = new HashMap<>();
-        for (SysUser u : userList) {
-            if (u.getRealName() != null && !u.getRealName().trim().isEmpty()) {
-                String rn = u.getRealName().trim();
-                if (!sameNameMap.containsKey(rn)) {
-                    Long dbCount = sysUserMapper.selectCount(new QueryWrapper<SysUser>().eq("real_name", rn));
-                    sameNameMap.put(rn, dbCount != null ? dbCount : 1L);
-                }
-            }
-        }
+        Map<String, Long> sameNameMap = batchCountRealNames(userList);
 
         return userList.stream().map(u -> {
             String realName = u.getRealName() != null ? u.getRealName().trim() : "";
-            String displayName = realName;
-            Long freq = sameNameMap.get(realName);
-
-            if (freq != null && freq > 1) {
-                displayName = formatDisambiguationSuffix(realName, u.getIdCard(), u.getPhone(), u.getUsername());
-            } else if (realName.isEmpty()) {
-                displayName = u.getUsername() != null ? u.getUsername() : u.getIdCard();
-            }
+            String displayName = resolveDisplayNameWithMap(u, sameNameMap);
             List<String> rgs = parseResourceGroups(u.getResourceGroup());
             List<String> roleList = parseRoles(u.getRole());
             List<String> customPerms = parsePermissions(u.getPermissions());
@@ -116,6 +133,53 @@ public class UserDisplayNameService {
         }).collect(Collectors.toList());
     }
 
+    /**
+     * S6: 脱敏用户摘要列表（隐藏身份证号、脱敏手机号与邮箱），供角色成员管理等视图返回
+     */
+    public List<SysUserDTO> formatUserSummaryList(List<SysUser> userList) {
+        if (userList == null || userList.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, Long> sameNameMap = batchCountRealNames(userList);
+
+        return userList.stream().map(u -> {
+            String displayName = resolveDisplayNameWithMap(u, sameNameMap);
+            List<String> rgs = parseResourceGroups(u.getResourceGroup());
+            List<String> roleList = parseRoles(u.getRole());
+
+            return SysUserDTO.builder()
+                    .id(u.getId())
+                    .tenantId(u.getTenantId())
+                    .username(u.getUsername())
+                    .realName(u.getRealName())
+                    .displayName(displayName)
+                    .idCard(null)
+                    .phone(maskPhone(u.getPhone()))
+                    .email(maskEmail(u.getEmail()))
+                    .role(String.join(", ", roleList))
+                    .roles(roleList)
+                    .resourceGroup(String.join(", ", rgs))
+                    .resourceGroups(rgs)
+                    .department(u.getDepartment())
+                    .jobNo(u.getJobNo())
+                    .status(u.getStatus())
+                    .build();
+        }).collect(Collectors.toList());
+    }
+
+    public String resolveDisplayNameWithMap(SysUser u, Map<String, Long> sameNameMap) {
+        if (u == null) return "";
+        String realName = u.getRealName() != null ? u.getRealName().trim() : "";
+        Long freq = sameNameMap.get(realName);
+        if (freq != null && freq > 1) {
+            return formatDisambiguationSuffix(realName, u.getIdCard(), u.getPhone(), u.getUsername());
+        }
+        if (!realName.isEmpty()) {
+            return realName;
+        }
+        return u.getUsername() != null ? u.getUsername() : "未知用户";
+    }
+
     public List<String> parseRoles(String raw) {
         List<String> list = new ArrayList<>();
         if (raw == null || raw.trim().isEmpty()) {
@@ -125,8 +189,7 @@ public class UserDisplayNameService {
         String cleaned = raw.trim();
         if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
             try {
-                com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-                list = mapper.readValue(cleaned, new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
+                list = objectMapper.readValue(cleaned, STRING_LIST_TYPE);
                 return list.isEmpty() ? List.of("DEV") : list;
             } catch (Exception ignored) {
                 cleaned = cleaned.substring(1, cleaned.length() - 1);
@@ -150,8 +213,7 @@ public class UserDisplayNameService {
         String cleaned = raw.trim();
         if (cleaned.startsWith("[") && cleaned.endsWith("]")) {
             try {
-                com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-                return mapper.readValue(cleaned, new com.fasterxml.jackson.core.type.TypeReference<List<String>>() {});
+                return objectMapper.readValue(cleaned, STRING_LIST_TYPE);
             } catch (Exception ignored) {
                 cleaned = cleaned.substring(1, cleaned.length() - 1);
             }
@@ -185,23 +247,28 @@ public class UserDisplayNameService {
         return list;
     }
 
-    /**
-     * 按照 身份证尾号 > 手机尾号 > 账号名 的优先级生成消歧后缀
-     */
     private String formatDisambiguationSuffix(String realName, String idCard, String phone, String username) {
-        if (idCard != null && idCard.trim().length() >= 6) {
-            String trimmed = idCard.trim();
-            String tail = trimmed.substring(trimmed.length() - 6);
-            return realName + " (尾号: " + tail + ")";
-        }
-        if (phone != null && phone.trim().length() >= 6) {
-            String trimmed = phone.trim();
-            String tail = trimmed.substring(trimmed.length() - 6);
-            return realName + " (手机尾号: " + tail + ")";
-        }
         if (username != null && !username.trim().isEmpty()) {
             return realName + " (@" + username.trim() + ")";
         }
+        if (phone != null && phone.trim().length() >= 4) {
+            String trimmed = phone.trim();
+            return realName + " (尾号: " + trimmed.substring(trimmed.length() - 4) + ")";
+        }
         return realName;
+    }
+
+    private static String maskPhone(String phone) {
+        if (phone == null || phone.trim().length() < 7) return null;
+        String p = phone.trim();
+        return p.substring(0, 3) + "****" + p.substring(p.length() - 4);
+    }
+
+    private static String maskEmail(String email) {
+        if (email == null || !email.contains("@")) return null;
+        String e = email.trim();
+        int at = e.indexOf('@');
+        if (at <= 1) return "*" + e.substring(at);
+        return e.charAt(0) + "***" + e.substring(at);
     }
 }
