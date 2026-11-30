@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "稳骥 PacerSQL 鸿蒙 PC 企业级数据库协同治理与智能 SQL 工作台"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "支持 SQL 智能字段提示、静态风险预检、变更工单审批与只读数据查询"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "稳骥 PacerSQL"
+    }
+  ]
+}

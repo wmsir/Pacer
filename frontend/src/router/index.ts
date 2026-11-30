@@ -3,12 +3,13 @@
  *
  * 定义系统中的所有页面跳转规则。
  */
-import { createRouter, createWebHistory } from 'vue-router'
+import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 // 登录页与框架页直接打包；其余页面按需加载，避免登录页就下载 Monaco、BPMN、ECharts 等大依赖
 import Login from '../views/Login.vue'
 import Layout from '../views/Layout.vue'
 
 import { useUserStore } from '../store/user'
+import { isHarmonyBuildMode } from '../utils/harmony'
 
 // 路由规则表
 const routes = [
@@ -20,6 +21,11 @@ const routes = [
     path: '/login',
     name: 'Login',
     component: Login
+  },
+  {
+    path: '/local-workbench',
+    name: 'LocalSqlWorkbench',
+    component: () => import('../views/LocalSqlWorkbench.vue')
   },
   {
     path: '/',
@@ -203,7 +209,7 @@ const routes = [
 ]
 
 const router = createRouter({
-  history: createWebHistory(import.meta.env.BASE_URL),
+  history: isHarmonyBuildMode() ? createWebHashHistory() : createWebHistory(import.meta.env.BASE_URL),
   routes
 })
 

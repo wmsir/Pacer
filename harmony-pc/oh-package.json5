@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "稳骥 PacerSQL 鸿蒙 PC 原生客户端工程 (HarmonyOS 5+ / API 12+ 2in1)",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}

@@ -5,8 +5,22 @@
       <div class="nav-brand">
         <div class="nav-brand-logo" aria-hidden="true">骥</div>
         <span class="brand-title">稳骥 PacerSQL</span>
+        <el-tag v-if="inHarmony" size="small" effect="plain" type="primary" style="margin-left: 6px;">
+          鸿蒙 PC 版
+        </el-tag>
       </div>
-      <router-link to="/portal" class="portal-link">返回门户</router-link>
+      <div class="nav-right-actions" style="display: flex; align-items: center; gap: 10px;">
+        <el-button size="small" plain type="primary" @click="router.push('/local-workbench')">
+          本地 SQL 工作台（免登录）
+        </el-button>
+        <el-button v-if="inHarmony" size="small" plain @click="openServerDialog">
+          节点：{{ currentServerHost }}
+        </el-button>
+        <el-button size="small" link @click="openComplianceDialog('privacy')">
+          隐私政策与关于
+        </el-button>
+        <router-link v-if="!inHarmony" to="/portal" class="portal-link">返回门户</router-link>
+      </div>
     </header>
 
     <!-- 主展示与登录双栏区域 -->
@@ -500,17 +514,53 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- 鸿蒙 PC 服务端节点配置弹窗 -->
+    <el-dialog
+      v-model="serverDialogVisible"
+      title="配置稳骥 PacerSQL 服务端地址"
+      width="500px"
+      destroy-on-close
+    >
+      <el-form label-position="top">
+        <el-form-item label="服务端地址（官方云节点或企业私有部署节点）">
+          <el-input
+            v-model="serverOriginInput"
+            placeholder="https://fwpt.cn"
+            clearable
+          />
+          <div style="font-size: 12px; color: #64748b; margin-top: 6px; line-height: 1.5;">
+            默认连接官方加密节点 <code>https://fwpt.cn</code>；公网节点强制要求 HTTPS 加密通信，企业内网私有部署支持填写内网地址。
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="resetDefaultServer">恢复默认节点</el-button>
+        <el-button @click="serverDialogVisible = false">取消</el-button>
+        <el-button type="primary" @click="saveServerOrigin">保存并应用</el-button>
+      </template>
+    </el-dialog>
+
+    <HarmonyComplianceDialog v-model="complianceVisible" :initial-tab="complianceTab" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { User, Lock, Iphone, Key, Refresh, Check, Cellphone } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { sm2 } from 'sm-crypto'
+import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
+import {
+  DEFAULT_HARMONY_SERVER_ORIGIN,
+  consumePendingOpenFileViaHarmony,
+  getHarmonyServerOrigin,
+  isHarmonyRuntime,
+  setHarmonyServerOrigin
+} from '../utils/harmony'
 import {
   EXPLICIT_LOGOUT_KEY,
   consumeSsoTokenFromUrl,
@@ -519,6 +569,44 @@ import {
 } from '../store/user'
 
 const isDev = import.meta.env.DEV
+const inHarmony = computed(() => isHarmonyRuntime())
+const serverDialogVisible = ref(false)
+const serverOriginInput = ref(getHarmonyServerOrigin())
+const currentServerOrigin = ref(getHarmonyServerOrigin())
+const currentServerHost = computed(() => {
+  try {
+    return new URL(currentServerOrigin.value).host
+  } catch {
+    return 'fwpt.cn'
+  }
+})
+const complianceVisible = ref(false)
+const complianceTab = ref<'privacy' | 'terms' | 'about'>('privacy')
+
+const openComplianceDialog = (tab: 'privacy' | 'terms' | 'about') => {
+  complianceTab.value = tab
+  complianceVisible.value = true
+}
+
+const openServerDialog = () => {
+  serverOriginInput.value = currentServerOrigin.value
+  serverDialogVisible.value = true
+}
+
+const resetDefaultServer = () => {
+  serverOriginInput.value = DEFAULT_HARMONY_SERVER_ORIGIN
+}
+
+const saveServerOrigin = () => {
+  const res = setHarmonyServerOrigin(serverOriginInput.value)
+  if (!res.ok) {
+    ElMessage.error(res.message)
+    return
+  }
+  currentServerOrigin.value = res.origin
+  serverDialogVisible.value = false
+  ElMessage.success(`服务端节点已切换为 ${res.origin}`)
+}
 const sm2EncryptionDisabled = import.meta.env.VITE_SM2_ENCRYPTION_ENABLED === 'false'
 const PUBLIC_KEY = import.meta.env.VITE_SM2_PUBLIC_KEY || '04fea943c0bb2c03cefbf0e26eab00b5c7266c3fb7f47e8e80401a2b614315f2b89b0ba40eea69d3322e9942b317a7ecf8415ed7c73b026c02e3f568f0acdcc94e'
 
@@ -925,6 +1013,19 @@ const fillTestRole = (key: string, account: string, pass: string) => {
 }
 
 onMounted(async () => {
+  // 0. 若通过鸿蒙 PC 文件关联直接打开了 .sql/.md 文件，自动进入本地 SQL 工作台打开该文件
+  if (isHarmonyRuntime()) {
+    const pendingFile = consumePendingOpenFileViaHarmony()
+    if (pendingFile && pendingFile.content) {
+      // 将待打开文件暂存到 sessionStorage 给 LocalSqlWorkbench 使用，避免重复消费丢失
+      try {
+        sessionStorage.setItem('pacer_pending_open_file', JSON.stringify(pendingFile))
+      } catch {}
+      router.replace('/local-workbench')
+      return
+    }
+  }
+
   // 1. 尝试从 URL 查询参数/Hash 消费并立即擦除 sso_token，或从本地恢复未过期的 FWPT 通行证
   try {
     const urlSsoToken = consumeSsoTokenFromUrl()

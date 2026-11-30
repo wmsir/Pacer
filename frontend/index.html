@@ -56,7 +56,16 @@
       <button type="button" id="btnHidePacerAssistant" class="close-btn" title="收起悬浮助手">✕</button>
     </div>
     <script>
-      try { if (localStorage.getItem('pacer_assistant_dismissed') === '1') document.body.classList.add('assistant-dismissed'); } catch (e) {}
+      try {
+        var isHarmonyEnv = Boolean(window.__PACER_HARMONY__) || /openharmony|harmonyos/i.test(navigator.userAgent || '');
+        if (isHarmonyEnv || localStorage.getItem('pacer_assistant_dismissed') === '1') {
+          document.body.classList.add('assistant-dismissed');
+        }
+        if (isHarmonyEnv) {
+          var pill = document.getElementById('pacerGlobalAssistant');
+          if (pill && pill.parentNode) pill.parentNode.removeChild(pill);
+        }
+      } catch (e) {}
       document.getElementById('btnHidePacerAssistant')?.addEventListener('click', function() {
         document.body.classList.add('assistant-dismissed');
         try { localStorage.setItem('pacer_assistant_dismissed', '1'); } catch (e) {}

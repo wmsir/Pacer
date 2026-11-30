@@ -802,6 +802,7 @@ import {
   capSqlForStorage,
   getScopedSqlStorageKey
 } from '../utils/sqlCompletionCache'
+import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -2021,7 +2022,7 @@ const escapeCsvCell = (value: unknown): string => {
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
 }
 
-const handleExportCsv = () => {
+const handleExportCsv = async () => {
   if (!isQueryExportSupported.value) {
     ElMessage.error('当前数据库实例未开启【支持数据导出】权限，严禁导出脱库！')
     return
@@ -2039,18 +2040,25 @@ const handleExportCsv = () => {
     cols.map((c: string) => escapeCsvCell(r?.[c])).join(',')
   )
   const csvContent = '\uFEFF' + [headerLine, ...dataLines].join('\n') + '\n'
+  const filename = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.csv`
+
+  if (isHarmonyRuntime()) {
+    const saved = await saveFileViaHarmony(filename, csvContent, 'text/csv;charset=utf-8;')
+    if (saved) ElMessage.success('CSV 数据已保存到本地')
+    return
+  }
 
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.csv`
+  link.download = filename
   link.click()
   URL.revokeObjectURL(url)
   ElMessage.success('CSV 数据导出成功')
 }
 
-const handleExportJson = () => {
+const handleExportJson = async () => {
   if (!isQueryExportSupported.value) {
     ElMessage.error('当前数据库实例未开启【支持数据导出】权限，严禁导出脱库！')
     return
@@ -2061,11 +2069,19 @@ const handleExportJson = () => {
     return
   }
   const jsonStr = JSON.stringify(curRes.rows, null, 2)
+  const filename = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.json`
+
+  if (isHarmonyRuntime()) {
+    const saved = await saveFileViaHarmony(filename, jsonStr, 'application/json;charset=utf-8;')
+    if (saved) ElMessage.success('JSON 数据已保存到本地')
+    return
+  }
+
   const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
-  link.download = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.json`
+  link.download = filename
   link.click()
   URL.revokeObjectURL(url)
   ElMessage.success('JSON 数据导出成功')

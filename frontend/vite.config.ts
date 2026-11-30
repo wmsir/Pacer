@@ -3,12 +3,14 @@ import vue from '@vitejs/plugin-vue'
 import monacoEditorPlugin from 'vite-plugin-monaco-editor'
 
 // https://vite.dev/config/
-export default defineConfig({
-  base: '/pacer/',
+export default defineConfig(({ mode }) => ({
+  base: mode === 'harmony' ? '/' : '/pacer/',
   plugins: [
     vue(),
     (monacoEditorPlugin as any).default({
-      languageWorkers: ['editorWorkerService', 'css', 'html', 'json', 'typescript']
+      languageWorkers: mode === 'harmony'
+        ? ['editorWorkerService', 'json']
+        : ['editorWorkerService', 'css', 'html', 'json', 'typescript']
     })
   ],
   server: {
@@ -39,4 +41,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

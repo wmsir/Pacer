@@ -174,12 +174,14 @@
       <!-- 现代化精致 Header -->
       <el-header class="layout-header">
         <div class="header-left">
-          <!-- 返回门户快捷入口 -->
-          <a href="/" class="portal-return-link" title="返回 FWPT 统一门户">
-            <el-icon><Back /></el-icon>
-            <span>门户</span>
-          </a>
-          <span class="header-split" aria-hidden="true"></span>
+          <!-- 返回门户快捷入口（鸿蒙 PC 客户端不显示站外门户跳转） -->
+          <template v-if="!inHarmony">
+            <a href="/" class="portal-return-link" title="返回 FWPT 统一门户">
+              <el-icon><Back /></el-icon>
+              <span>门户</span>
+            </a>
+            <span class="header-split" aria-hidden="true"></span>
+          </template>
           <!-- 面包屑导航 -->
           <el-breadcrumb separator="/" class="layout-breadcrumb">
             <el-breadcrumb-item v-if="currentModuleTitle">
@@ -299,6 +301,12 @@
                 <el-dropdown-item command="settings" v-if="userStore.isAdmin || userStore.hasPermission('/settings')">
                   <el-icon><Brush /></el-icon>个性化外观与主题
                 </el-dropdown-item>
+                <el-dropdown-item command="local-workbench">
+                  <el-icon><EditPen /></el-icon>本地 SQL 离线工作台
+                </el-dropdown-item>
+                <el-dropdown-item command="privacy">
+                  <el-icon><Lock /></el-icon>隐私政策与关于
+                </el-dropdown-item>
                 <el-dropdown-item command="logout" divided class="logout-item">
                   <el-icon><SwitchButton /></el-icon>退出登录
                 </el-dropdown-item>
@@ -354,6 +362,8 @@
         <el-empty v-if="filteredQuickNavItems.length === 0" description="没有匹配的页面" :image-size="60" />
       </div>
     </el-dialog>
+
+    <HarmonyComplianceDialog v-model="complianceVisible" initial-tab="privacy" />
   </el-container>
 </template>
 
@@ -362,6 +372,8 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../store/user'
 import request from '../utils/request'
+import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
+import { isHarmonyRuntime } from '../utils/harmony'
 import {
   ArrowDown,
   Odometer,
@@ -400,6 +412,8 @@ const route = useRoute()
 const userStore = useUserStore()
 
 const isCollapse = ref(false)
+const inHarmony = computed(() => isHarmonyRuntime())
+const complianceVisible = ref(false)
 const searchDialogVisible = ref(false)
 const searchKeyword = ref('')
 const searchInputRef = ref<{ focus: () => void } | null>(null)
@@ -634,6 +648,10 @@ const handleUserCommand = (cmd: string) => {
     router.push('/notification-config')
   } else if (cmd === 'settings') {
     router.push('/settings')
+  } else if (cmd === 'local-workbench') {
+    router.push('/local-workbench')
+  } else if (cmd === 'privacy') {
+    complianceVisible.value = true
   } else if (cmd === 'logout') {
     handleLogout()
   }

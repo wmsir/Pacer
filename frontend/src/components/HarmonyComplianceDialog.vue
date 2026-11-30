@@ -1,0 +1,327 @@
+<template>
+  <el-dialog
+    :model-value="modelValue"
+    @update:model-value="emit('update:modelValue', $event)"
+    title="隐私政策、用户协议与合规说明"
+    width="760px"
+    top="6vh"
+    class="harmony-compliance-dialog"
+    destroy-on-close
+  >
+    <el-tabs v-model="activeTab" class="compliance-tabs">
+      <!-- 隐私政策 -->
+      <el-tab-pane label="隐私政策" name="privacy">
+        <div class="doc-scroll">
+          <h3>稳骥 PacerSQL 鸿蒙 PC 客户端隐私政策</h3>
+          <p class="doc-meta">更新日期：2026 年 12 月 1 日 ｜ 生效日期：2026 年 12 月 1 日</p>
+          <p>
+            欢迎使用 <strong>稳骥 PacerSQL</strong>（应用包名：<code>cn.fwpt.pacer</code>，以下简称“本应用”）。本应用由
+            <strong>包头市青山区精诚科创网络科技工作室</strong>（统一社会信用代码：<code>92150204MA7N301753</code>）开发并运营，
+            是一款面向研发与 DBA 团队的企业级数据库协同治理、SQL AST 智能预检与离线 SQL 编辑工作台。
+          </p>
+
+          <h4>一、信息收集与使用说明（最小必要原则）</h4>
+          <ul>
+            <li>
+              <strong>本地离线 SQL 工作台（零个人信息收集）</strong>：使用本地 SQL 工作台进行 SQL 编辑、DataGrip 风格 INSERT 字段内联提示、SQL 规范化与风险预检时，全部解析与计算均在您的鸿蒙电脑本机完成，不向任何服务器上传 SQL 文本或个人数据。
+            </li>
+            <li>
+              <strong>企业联机治理模式（您主动登录后触发）</strong>：当您主动配置服务端地址（默认 <code>https://fwpt.cn</code> 或您所在企业私有部署的 Pacer 服务端）并登录账号时，为完成身份认证、审批流转与操作审计，服务端仅收集您主动提交的账号标识（用户名/手机号/邮箱）、身份令牌及必要的工单操作日志（操作时间、请求 IP、审批记录）。
+            </li>
+            <li>
+              <strong>本地文件打开与导出</strong>：当您主动打开本地 <code>.sql</code> 脚本或导出查询结果（CSV / JSON / SQL）时，本应用调用鸿蒙系统 <code>DocumentViewPicker</code> 文件选择器，仅读写您单次明确授权的单个文件，绝不扫描或访问您设备中的其他文件。
+            </li>
+          </ul>
+
+          <h4>二、系统权限调用清单</h4>
+          <el-table :data="permissionRows" size="small" border style="margin: 8px 0 12px">
+            <el-table-column prop="name" label="系统权限" width="210" />
+            <el-table-column prop="purpose" label="使用目的与触发场景" />
+            <el-table-column prop="required" label="是否必需" width="95" />
+          </el-table>
+          <p>
+            本应用<strong>不申请</strong>通讯录、短信、通话记录、精确地理位置、麦克风、摄像头、剪贴板后台监听或设备广告标识符（OAID）等敏感权限。
+          </p>
+
+          <h4>三、第三方 SDK 声明</h4>
+          <p>
+            本应用<strong>未集成任何第三方商业广告 SDK、大数据统计追踪 SDK 或社会化分享 SDK</strong>，无任何开屏广告、弹窗广告或个性化推送。
+          </p>
+
+          <h4>四、数据存储、安全保护与您的权利</h4>
+          <ul>
+            <li>本地配置与临时草稿存储于鸿蒙系统分配的应用专属沙盒目录中，退出登录时自动清除敏感会话与 SQL 缓存，卸载应用时系统自动彻底删除沙盒数据。</li>
+            <li>联机通信采用 HTTPS / TLS 加密通道与国密 SM2/SM3/SM4 安全规范，数据库受管凭证采用 AES-256-GCM 加密存储且永不向客户端明文回传。</li>
+            <li><strong>查阅、更正、撤回同意与账号注销</strong>：您可随时在应用内查阅本政策、撤回隐私同意（撤回后将清除本地会话并停止一切联网功能），或前往「个人中心」/联系官方邮箱 <a href="mailto:admin@fwpt.cn" @click.prevent="openExternal('mailto:admin@fwpt.cn')">admin@fwpt.cn</a> 申请账号注销。我们将在 <strong>15 个工作日</strong>内完成核实与处理。</li>
+          </ul>
+
+          <h4>五、运营主体与联系方式</h4>
+          <ul>
+            <li>运营主体：包头市青山区精诚科创网络科技工作室</li>
+            <li>主体备案号：陕ICP备2026025219号</li>
+            <li>官方网站：<a href="https://fwpt.cn/pacer/" @click.prevent="openExternal('https://fwpt.cn/pacer/')">https://fwpt.cn/pacer/</a></li>
+            <li>在线隐私政策：<a href="https://fwpt.cn/privacy" @click.prevent="openExternal('https://fwpt.cn/privacy')">https://fwpt.cn/privacy</a></li>
+            <li>客服与隐私保护邮箱：<code>admin@fwpt.cn</code></li>
+          </ul>
+        </div>
+      </el-tab-pane>
+
+      <!-- 用户协议 -->
+      <el-tab-pane label="用户协议" name="terms">
+        <div class="doc-scroll">
+          <h3>稳骥 PacerSQL 用户服务协议</h3>
+          <p class="doc-meta">更新日期：2026 年 12 月 1 日</p>
+          <p>
+            本协议由您与稳骥 PacerSQL 运营团队（包头市青山区精诚科创网络科技工作室，域名 <code>fwpt.cn</code>）共同缔结。
+            使用本应用即表示您已充分阅读并同意本协议条款。
+          </p>
+          <h4>1. 服务内容</h4>
+          <p>
+            本应用为您提供本地离线 SQL 智能编辑、DataGrip 风格 INSERT 字段内联提示、SQL 静态风险预检，以及连接稳骥 PacerSQL 服务端后的企业级数据库变更工单、BPMN 多级审批、只读数据查询与安全审计能力。
+          </p>
+          <h4>2. 账号与合规使用规范</h4>
+          <ul>
+            <li>您应妥善保管登录凭据与访问令牌，不得将具备数据库操作权限的账号出借或转让他人使用。</li>
+            <li>严禁利用本应用对未获授权的数据库系统实施越权访问、恶意破坏、数据窃取或 SQL 注入攻击。</li>
+            <li>在生产数据库执行变更前，您应结合本应用的 AST 风险预检与 Dry-Run 校验结果进行二次核对。</li>
+          </ul>
+          <h4>3. 知识产权与免责说明</h4>
+          <p>
+            本应用的软件代码、界面设计与相关文档知识产权归运营方所有。对于因用户自身配置错误、连接企业内网私有节点故障或不可抗力导致的中断，我们将提供合理技术支持但不承担间接商业损失责任。
+          </p>
+          <h4>4. 争议解决与联系方式</h4>
+          <p>
+            本协议适用中华人民共和国法律。在线完整版本请访问
+            <a href="https://fwpt.cn/terms" @click.prevent="openExternal('https://fwpt.cn/terms')">https://fwpt.cn/terms</a>，
+            如有疑问请联系 <code>admin@fwpt.cn</code>。
+          </p>
+        </div>
+      </el-tab-pane>
+
+      <!-- 关于与账号注销 -->
+      <el-tab-pane label="关于与账号注销" name="about">
+        <div class="doc-scroll">
+          <div class="about-card">
+            <div class="about-title">稳骥 PacerSQL · 鸿蒙 PC 客户端</div>
+            <div class="about-kv"><span>版本号</span><code>v{{ appVersion }}</code></div>
+            <div class="about-kv"><span>应用包名</span><code>cn.fwpt.pacer</code></div>
+            <div class="about-kv"><span>当前服务端节点</span><code>{{ currentServerOrigin }}</code></div>
+            <div class="about-kv"><span>运营主体</span><span>包头市青山区精诚科创网络科技工作室</span></div>
+            <div class="about-kv"><span>ICP 备案主体</span><span>陕ICP备2026025219号</span></div>
+            <div class="about-kv"><span>隐私与技术支持</span><span>admin@fwpt.cn</span></div>
+          </div>
+
+          <h4>账号注销指引</h4>
+          <p>
+            如需注销您在 FWPT 统一通行证 / 稳骥 PacerSQL 的账号及关联个人信息，请使用注册邮箱发送主题为「稳骥 PacerSQL 账号注销申请」的邮件至
+            <code>admin@fwpt.cn</code>（附带您的用户名），或在企业私有部署场景下联系所在企业系统管理员。我们将在核实身份后的
+            <strong>15 个工作日</strong>内完成账号注销及个人数据删除或匿名化处理。
+          </p>
+
+          <div v-if="inHarmony" class="revoke-box">
+            <div>
+              <strong>撤回隐私政策同意</strong>
+              <p class="revoke-desc">
+                撤回后将立即清除本地登录态与缓存，停止联网能力，并重新返回首次启动隐私协议确认页。
+              </p>
+            </div>
+            <el-button type="danger" plain size="small" @click="handleRevokeConsent">
+              撤回同意
+            </el-button>
+          </div>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <template #footer>
+      <div class="dialog-footer-bar">
+        <el-button link type="primary" @click="openExternal('https://fwpt.cn/privacy')">
+          在浏览器打开在线隐私政策 ↗
+        </el-button>
+        <el-button type="primary" @click="emit('update:modelValue', false)">我知道了</el-button>
+      </div>
+    </template>
+  </el-dialog>
+</template>
+
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { useUserStore } from '../store/user'
+import {
+  getHarmonyAppVersion,
+  getHarmonyServerOrigin,
+  isHarmonyRuntime,
+  openExternalViaHarmony,
+  revokeHarmonyPrivacyConsent
+} from '../utils/harmony'
+
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean
+    initialTab?: 'privacy' | 'terms' | 'about'
+  }>(),
+  {
+    initialTab: 'privacy'
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+}>()
+
+const activeTab = ref<'privacy' | 'terms' | 'about'>(props.initialTab)
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (open) {
+      activeTab.value = props.initialTab || 'privacy'
+    }
+  }
+)
+
+const inHarmony = computed(() => isHarmonyRuntime())
+const appVersion = computed(() => getHarmonyAppVersion())
+const currentServerOrigin = computed(() => getHarmonyServerOrigin())
+
+const permissionRows = [
+  {
+    name: 'ohos.permission.INTERNET（网络访问）',
+    purpose: '仅在您同意本政策并主动登录官方或企业私有 Pacer 服务端时，用于工单提交、审批流转与受控数据库只读查询；本地离线 SQL 工作台无需联网。',
+    required: '仅联机需要'
+  }
+]
+
+const openExternal = async (url: string) => {
+  if (isHarmonyRuntime()) {
+    const ok = await openExternalViaHarmony(url)
+    if (!ok) {
+      ElMessage.info(`请访问：${url}`)
+    }
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+const handleRevokeConsent = async () => {
+  try {
+    await ElMessageBox.confirm(
+      '撤回隐私政策同意后，将清除本机登录态与本地缓存并回到首次启动确认页面，是否继续？',
+      '撤回隐私同意确认',
+      {
+        type: 'warning',
+        confirmButtonText: '确认撤回',
+        cancelButtonText: '取消'
+      }
+    )
+    const userStore = useUserStore()
+    userStore.logout('explicit')
+    revokeHarmonyPrivacyConsent()
+    emit('update:modelValue', false)
+  } catch {
+    // cancelled
+  }
+}
+</script>
+
+<style scoped>
+.doc-scroll {
+  max-height: 54vh;
+  overflow-y: auto;
+  padding: 4px 10px 8px 2px;
+  line-height: 1.75;
+  color: var(--el-text-color-regular);
+  font-size: 13.5px;
+}
+
+.doc-scroll h3 {
+  margin: 0 0 6px;
+  font-size: 17px;
+  color: var(--el-text-color-primary);
+}
+
+.doc-scroll h4 {
+  margin: 16px 0 6px;
+  font-size: 14.5px;
+  color: var(--el-text-color-primary);
+}
+
+.doc-scroll p {
+  margin: 0 0 8px;
+}
+
+.doc-scroll ul {
+  margin: 0 0 10px;
+  padding-left: 20px;
+}
+
+.doc-scroll li {
+  margin-bottom: 5px;
+}
+
+.doc-scroll code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.doc-meta {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.about-card {
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--el-border-color-lighter);
+  margin-bottom: 14px;
+}
+
+.about-title {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 10px;
+  color: var(--el-text-color-primary);
+}
+
+.about-kv {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--el-border-color-lighter);
+  font-size: 13px;
+}
+
+.about-kv:last-child {
+  border-bottom: none;
+}
+
+.revoke-box {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--el-color-danger-light-7);
+  background: var(--el-color-danger-light-9);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.revoke-desc {
+  margin: 4px 0 0 !important;
+  font-size: 12.5px;
+  color: var(--el-text-color-secondary);
+}
+
+.dialog-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+</style>

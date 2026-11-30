@@ -1,7 +1,156 @@
 import axios from 'axios'
+import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '../store/user'
 import router from '../router'
+import { getHarmonyServerOrigin, isHarmonyRuntime, requestViaHarmony } from './harmony'
+
+function flattenHeaders(rawHeaders: any): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!rawHeaders) return out
+  const src = typeof rawHeaders.toJSON === 'function' ? rawHeaders.toJSON() : rawHeaders
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined || v === null) continue
+    out[k] = Array.isArray(v) ? v.join(', ') : String(v)
+  }
+  return out
+}
+
+function buildFullHarmonyUrl(config: InternalAxiosRequestConfig): string {
+  const origin = getHarmonyServerOrigin().replace(/\/+$/, '')
+  let path = config.url || ''
+  if (/^https?:\/\//i.test(path)) {
+    return path
+  }
+  const base = (config.baseURL || '/pacer/api').replace(/\/+$/, '')
+  if (!path.startsWith('/')) {
+    path = '/' + path
+  }
+  let fullUrl = `${origin}${base}${path}`
+  if (config.params && typeof config.params === 'object') {
+    const usp = new URLSearchParams()
+    for (const [k, v] of Object.entries(config.params)) {
+      if (v === undefined || v === null) continue
+      if (Array.isArray(v)) {
+        v.forEach(item => usp.append(k, String(item)))
+      } else {
+        usp.append(k, String(v))
+      }
+    }
+    const qs = usp.toString()
+    if (qs) {
+      fullUrl += (fullUrl.includes('?') ? '&' : '?') + qs
+    }
+  }
+  return fullUrl
+}
+
+async function encodeBodyForHarmony(
+  data: any,
+  headers: Record<string, string>
+): Promise<{ body?: string; bodyBase64?: string }> {
+  if (data === undefined || data === null) return {}
+  if (typeof FormData !== 'undefined' && data instanceof FormData) {
+    const boundary = `----PacerHarmonyBoundary${Date.now().toString(36)}`
+    const chunks: Uint8Array[] = []
+    const enc = new TextEncoder()
+    for (const [key, val] of data.entries()) {
+      const safeKey = key.replace(/[\r\n"]/g, '_')
+      if (typeof val === 'string') {
+        chunks.push(
+          enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${val}\r\n`)
+        )
+      } else if (val instanceof Blob) {
+        const fname = ((val as File).name || 'upload.bin').replace(/[\r\n"]/g, '_')
+        const mime = val.type || 'application/octet-stream'
+        const ab = await val.arrayBuffer()
+        chunks.push(
+          enc.encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"; filename="${fname}"\r\nContent-Type: ${mime}\r\n\r\n`
+          )
+        )
+        chunks.push(new Uint8Array(ab))
+        chunks.push(enc.encode('\r\n'))
+      }
+    }
+    chunks.push(enc.encode(`--${boundary}--\r\n`))
+    const total = chunks.reduce((acc, c) => acc + c.byteLength, 0)
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const c of chunks) {
+      merged.set(c, offset)
+      offset += c.byteLength
+    }
+    let bin = ''
+    for (let i = 0; i < merged.length; i += 0x8000) {
+      bin += String.fromCharCode(...merged.subarray(i, i + 0x8000))
+    }
+    headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`
+    return { bodyBase64: btoa(bin) }
+  }
+  if (typeof data === 'string') {
+    return { body: data }
+  }
+  if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'application/json;charset=utf-8'
+  }
+  return { body: JSON.stringify(data) }
+}
+
+const harmonyHttpAdapter: AxiosAdapter = async (config) => {
+  const url = buildFullHarmonyUrl(config)
+  const method = (config.method || 'GET').toUpperCase()
+  const headers = flattenHeaders(config.headers)
+  const encoded = await encodeBodyForHarmony(config.data, headers)
+  const nativeRes = await requestViaHarmony({
+    url,
+    method,
+    headers,
+    body: encoded.body,
+    bodyBase64: encoded.bodyBase64,
+    timeoutMs: config.timeout || 30000
+  })
+
+  if (!nativeRes.ok && nativeRes.status === 0) {
+    const err: any = new Error(nativeRes.error || '网络连接失败，请检查网络或服务端地址')
+    err.config = config
+    err.isAxiosError = true
+    if (nativeRes.error && /timeout|超时/i.test(nativeRes.error)) {
+      err.code = 'ECONNABORTED'
+    }
+    return Promise.reject(err)
+  }
+
+  let parsedData: any = nativeRes.body ?? ''
+  if (typeof parsedData === 'string' && parsedData.trim().length > 0) {
+    const trimmed = parsedData.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        parsedData = JSON.parse(trimmed)
+      } catch {
+        // keep plain string
+      }
+    }
+  }
+
+  const responseObj: any = {
+    data: parsedData,
+    status: nativeRes.status,
+    statusText: String(nativeRes.status),
+    headers: nativeRes.headers || {},
+    config
+  }
+
+  if (nativeRes.status >= 200 && nativeRes.status < 300) {
+    return responseObj
+  }
+
+  const err: any = new Error(`Request failed with status code ${nativeRes.status}`)
+  err.config = config
+  err.response = responseObj
+  err.isAxiosError = true
+  return Promise.reject(err)
+}
 
 // 创建 axios 实例
 const request = axios.create({
@@ -12,6 +161,9 @@ const request = axios.create({
 // request 拦截器
 request.interceptors.request.use(
   config => {
+    if (isHarmonyRuntime()) {
+      config.adapter = harmonyHttpAdapter
+    }
     const userStore = useUserStore()
     if (userStore.token) {
       config.headers['Authorization'] = `Bearer ${userStore.token}` // 让每个请求携带自定义 token
