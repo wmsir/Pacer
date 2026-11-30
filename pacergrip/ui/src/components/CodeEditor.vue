@@ -6,12 +6,17 @@ import {
   EditorState,
   Prec,
   RangeSetBuilder,
+  StateEffect,
   StateField,
 } from '@codemirror/state';
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  type PluginValue,
+  type Tooltip,
+  ViewPlugin,
+  type ViewUpdate,
   WidgetType,
   drawSelection,
   highlightActiveLine,
@@ -19,6 +24,7 @@ import {
   highlightSpecialChars,
   keymap,
   lineNumbers,
+  showTooltip,
 } from '@codemirror/view';
 import {
   copyLineDown,
@@ -68,8 +74,16 @@ import {
 import { markdown as markdownLang } from '@codemirror/lang-markdown';
 import { oneDark } from '@codemirror/theme-one-dark';
 
-import type { MarkdownSqlBlock } from '../api/ipc';
+import type { ColumnMeta, MarkdownSqlBlock } from '../api/ipc';
 import { extractMarkdownSqlBlocksLocal } from '../utils/sqlTools';
+import {
+  MAX_FULL_PARSE_CHARS,
+  findActiveInsertPair,
+  getPairedJumpRange,
+  parseInsertStatements,
+  type ActiveInsertPair,
+  type InsertStatementInfo,
+} from '../utils/insertHints';
 import { comboToCodeMirrorKey, useKeymap } from '../utils/keymap';
 import {
   buildLimitClauseForEngine,
@@ -82,6 +96,24 @@ import {
   type SqlLiveTemplate,
 } from '../utils/liveTemplates';
 
+export interface InsertCursorSummary {
+  tableName: string;
+  schemaName: string | null;
+  columnName: string | null;
+  columnIndex: number;
+  columnCount: number;
+  activeSide: 'value' | 'column';
+  isOverflow: boolean;
+  fromSchema: boolean;
+  columnFrom: number | null;
+  columnTo: number | null;
+  valueFrom: number | null;
+  valueTo: number | null;
+  dataType?: string | null;
+  comment?: string | null;
+  isPrimaryKey?: boolean;
+}
+
 export interface EditorCursorTelemetry {
   line: number;
   col: number;
@@ -91,7 +123,10 @@ export interface EditorCursorTelemetry {
   selectedText: string;
   selectedChars: number;
   selectedLines: number;
+  insertPair?: InsertCursorSummary | null;
 }
+
+const recomputeInsertHintsEffect = StateEffect.define<void>();
 
 const props = defineProps<{
   modelValue: string;
@@ -101,7 +136,9 @@ const props = defineProps<{
   readOnly?: boolean;
   fontSize?: number;
   wordWrap?: boolean;
+  insertHints?: boolean;
   schemaMap?: Record<string, string[]>;
+  columnMetaMap?: Record<string, ColumnMeta[]>;
   maxRowsLimit?: number | null;
   runLabel?: string;
   explainLabel?: string;
@@ -247,6 +284,490 @@ function buildMarkdownLensExtension() {
   });
 }
 
+function lookupColumnMeta(
+  tableName: string,
+  schemaName: string | null,
+  columnName: string | null,
+): ColumnMeta | null {
+  if (!columnName || !props.columnMetaMap) return null;
+  const map = props.columnMetaMap;
+  const candidates = schemaName ? [`${schemaName}.${tableName}`, tableName] : [tableName];
+  let cols: ColumnMeta[] | undefined;
+  for (const cand of candidates) {
+    if (map[cand]?.length) {
+      cols = map[cand];
+      break;
+    }
+  }
+  if (!cols) {
+    const lowTable = tableName.toLowerCase();
+    const lowQual = schemaName ? `${schemaName}.${tableName}`.toLowerCase() : null;
+    for (const [k, v] of Object.entries(map)) {
+      const lk = k.toLowerCase();
+      if (lk === lowTable || (lowQual && lk === lowQual)) {
+        cols = v;
+        break;
+      }
+    }
+  }
+  if (!cols || cols.length === 0) return null;
+  const lowCol = columnName.toLowerCase();
+  return cols.find((c) => c.name.toLowerCase() === lowCol) ?? null;
+}
+
+function buildInsertCursorSummary(pair: ActiveInsertPair | null): InsertCursorSummary | null {
+  if (!pair) return null;
+  const meta = lookupColumnMeta(pair.statement.tableName, pair.statement.schemaName, pair.columnName);
+  const firstVal = pair.activeValue ?? pair.matchingValues[0] ?? null;
+  return {
+    tableName: pair.statement.tableName,
+    schemaName: pair.statement.schemaName,
+    columnName: pair.columnName,
+    columnIndex: pair.columnIndex + 1,
+    columnCount: pair.columnCount,
+    activeSide: pair.activeSide,
+    isOverflow: pair.isOverflow,
+    fromSchema: pair.fromSchema,
+    columnFrom: pair.columnSpan ? pair.columnSpan.from : null,
+    columnTo: pair.columnSpan ? pair.columnSpan.to : null,
+    valueFrom: firstVal ? firstVal.from : null,
+    valueTo: firstVal ? firstVal.to : null,
+    dataType: meta?.dataType ?? null,
+    comment: meta?.comment ?? null,
+    isPrimaryKey: meta?.isPrimaryKey ?? false,
+  };
+}
+
+let parsedInsertWindowFrom = 0;
+let parsedInsertWindowTo = 0;
+
+function parseInsertForState(state: EditorState): InsertStatementInfo[] {
+  const docLen = state.doc.length;
+  if (docLen === 0) {
+    parsedInsertWindowFrom = 0;
+    parsedInsertWindowTo = 0;
+    return [];
+  }
+
+  if (docLen <= MAX_FULL_PARSE_CHARS) {
+    parsedInsertWindowFrom = 0;
+    parsedInsertWindowTo = docLen;
+    return parseInsertStatements(state.doc.toString(), {
+      engineKey: props.engineKey,
+      schemaMap: props.schemaMap,
+      fileKind: props.fileKind,
+    });
+  }
+
+  // Huge SQL dumps (> 400 KB): parse an 80 KB window around the cursor so typing stays 60fps.
+  const head = state.selection.main.head;
+  let winFrom = Math.max(0, head - 40_000);
+  const winTo = Math.min(docLen, head + 40_000);
+  if (winFrom > 0) {
+    const probe = state.sliceDoc(winFrom, Math.min(docLen, winFrom + 4_000));
+    const semiIdx = probe.indexOf(';');
+    const nlIdx = probe.indexOf('\n');
+    if (semiIdx >= 0) {
+      winFrom += semiIdx + 1;
+    } else if (nlIdx >= 0) {
+      winFrom += nlIdx + 1;
+    }
+  }
+  parsedInsertWindowFrom = winFrom;
+  parsedInsertWindowTo = winTo;
+  const slice = state.sliceDoc(winFrom, winTo);
+  return parseInsertStatements(slice, {
+    engineKey: props.engineKey,
+    schemaMap: props.schemaMap,
+    fileKind: props.fileKind === 'markdown' ? 'sql' : props.fileKind,
+    baseOffset: winFrom,
+  });
+}
+
+const insertStatementsField = StateField.define<InsertStatementInfo[]>({
+  create(state) {
+    return parseInsertForState(state);
+  },
+  update(prev, tr) {
+    const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+    if (tr.docChanged || forced) {
+      return parseInsertForState(tr.state);
+    }
+    if (tr.selection && tr.state.doc.length > MAX_FULL_PARSE_CHARS) {
+      const head = tr.state.selection.main.head;
+      if (head < parsedInsertWindowFrom + 4_000 || head > parsedInsertWindowTo - 4_000) {
+        return parseInsertForState(tr.state);
+      }
+    }
+    return prev;
+  },
+});
+
+class InsertColHintWidget extends WidgetType {
+  constructor(
+    private readonly label: string,
+    private readonly active: boolean,
+    private readonly isOverflow: boolean,
+    private readonly fromSchema: boolean,
+    private readonly tooltipText: string,
+    private readonly valueFrom: number,
+    private readonly jumpFrom: number | null,
+    private readonly jumpTo: number | null,
+  ) {
+    super();
+  }
+
+  eq(other: InsertColHintWidget): boolean {
+    return (
+      other.label === this.label &&
+      other.active === this.active &&
+      other.isOverflow === this.isOverflow &&
+      other.fromSchema === this.fromSchema &&
+      other.tooltipText === this.tooltipText &&
+      other.valueFrom === this.valueFrom &&
+      other.jumpFrom === this.jumpFrom &&
+      other.jumpTo === this.jumpTo
+    );
+  }
+
+  toDOM(editorView: EditorView): HTMLElement {
+    const pill = document.createElement('span');
+    let cls = 'cm-insert-col-hint';
+    if (this.active) cls += ' is-active';
+    if (this.isOverflow) cls += ' is-overflow';
+    if (this.fromSchema) cls += ' is-schema';
+    pill.className = cls;
+    pill.textContent = this.label;
+    pill.title = this.tooltipText;
+    pill.setAttribute('aria-hidden', 'true');
+
+    pill.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const docLen = editorView.state.doc.length;
+      if ((ev.ctrlKey || ev.metaKey) && this.jumpFrom !== null && this.jumpTo !== null) {
+        const from = Math.max(0, Math.min(this.jumpFrom, docLen));
+        const to = Math.max(from, Math.min(this.jumpTo, docLen));
+        editorView.dispatch({
+          selection: { anchor: from, head: to },
+          effects: EditorView.scrollIntoView(from, { y: 'center' }),
+        });
+        editorView.focus();
+        return;
+      }
+      const pos = Math.max(0, Math.min(this.valueFrom, docLen));
+      editorView.dispatch({
+        selection: { anchor: pos },
+      });
+      editorView.focus();
+    });
+
+    return pill;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function buildInsertDecorations(editorView: EditorView): DecorationSet {
+  const state = editorView.state;
+  const stmts = state.field(insertStatementsField, false);
+  if (!stmts || stmts.length === 0) return Decoration.none;
+
+  const sel = state.selection.main;
+  const activePair = findActiveInsertPair(stmts, sel.from, sel.to);
+  const showInlineHints = props.insertHints !== false;
+
+  const entries: Array<{ from: number; to: number; side: number; deco: Decoration }> = [];
+  const docLen = state.doc.length;
+
+  // 1. Inline column-name pills before each value inside visible viewport ranges
+  if (showInlineHints) {
+    const visible = editorView.visibleRanges;
+    for (const stmt of stmts) {
+      let stmtVisible = false;
+      for (const vr of visible) {
+        if (stmt.to >= vr.from && stmt.from <= vr.to) {
+          stmtVisible = true;
+          break;
+        }
+      }
+      if (!stmtVisible) continue;
+
+      const qualifiedTable = stmt.schemaName
+        ? `${stmt.schemaName}.${stmt.tableName}`
+        : stmt.tableName;
+
+      for (const row of stmt.rows) {
+        let rowVisible = false;
+        for (const vr of visible) {
+          if (row.to >= vr.from && row.from <= vr.to) {
+            rowVisible = true;
+            break;
+          }
+        }
+        if (!rowVisible) continue;
+
+        for (const val of row.values) {
+          if (val.from < 0 || val.from > docLen) continue;
+          const isActiveVal =
+            activePair !== null &&
+            activePair.statement === stmt &&
+            activePair.columnIndex === val.index &&
+            (activePair.activeSide === 'column' || activePair.activeValue === val);
+
+          // For empty slots (mid-typing), only show hint when cursor is actively inside that slot
+          if (val.empty) {
+            if (!isActiveVal || val.isOverflow || !val.columnName) continue;
+          }
+
+          if (!val.columnName && !val.isOverflow) continue;
+
+          let inVisibleRange = false;
+          for (const vr of visible) {
+            if (val.from >= vr.from && val.from <= vr.to) {
+              inVisibleRange = true;
+              break;
+            }
+          }
+          if (!inVisibleRange) continue;
+
+          const rawLabel = val.columnName ?? `⚠ #${val.index + 1}`;
+          const label = rawLabel.length > 28 ? `${rawLabel.slice(0, 27)}…` : rawLabel;
+          const meta = lookupColumnMeta(stmt.tableName, stmt.schemaName, val.columnName);
+          const metaParts: string[] = [];
+          if (meta?.dataType) metaParts.push(meta.dataType);
+          if (meta?.isPrimaryKey) metaParts.push('PK');
+          if (meta?.comment) metaParts.push(meta.comment);
+          const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(' · ')})` : '';
+          const tip = val.isOverflow
+            ? `第 ${val.index + 1} 项超出列数定义（共 ${stmt.columnCount} 列 · ${qualifiedTable}）`
+            : `字段 ${val.index + 1}/${stmt.columnCount}: ${qualifiedTable}.${val.columnName}${metaSuffix}${
+                val.columnSpan
+                  ? ' — Ctrl+点击定位到列名'
+                  : val.fromSchema
+                    ? '（来自表结构缓存）'
+                    : ''
+              }`;
+
+          entries.push({
+            from: val.from,
+            to: val.from,
+            side: -1,
+            deco: Decoration.widget({
+              widget: new InsertColHintWidget(
+                label,
+                isActiveVal,
+                val.isOverflow,
+                val.fromSchema,
+                tip,
+                val.from,
+                val.columnSpan ? val.columnSpan.from : null,
+                val.columnSpan ? val.columnSpan.to : null,
+              ),
+              side: -1,
+            }),
+          });
+        }
+      }
+    }
+  }
+
+  // 2. Paired column <-> value highlighting (DataGrip style: works regardless of inline hint toggle)
+  if (activePair) {
+    if (activePair.activeSide === 'value') {
+      const col = activePair.columnSpan;
+      if (col && col.from >= 0 && col.to <= docLen && col.from < col.to) {
+        entries.push({
+          from: col.from,
+          to: col.to,
+          side: 0,
+          deco: Decoration.mark({ class: 'cm-insert-pair-col' }),
+        });
+      }
+      const av = activePair.activeValue;
+      if (av && !av.empty && sel.empty && av.from >= 0 && av.to <= docLen && av.from < av.to) {
+        entries.push({
+          from: av.from,
+          to: av.to,
+          side: 0,
+          deco: Decoration.mark({ class: 'cm-insert-pair-val-subtle' }),
+        });
+      }
+    } else {
+      for (const mv of activePair.matchingValues) {
+        if (!mv.empty && mv.from >= 0 && mv.to <= docLen && mv.from < mv.to) {
+          entries.push({
+            from: mv.from,
+            to: mv.to,
+            side: 0,
+            deco: Decoration.mark({ class: 'cm-insert-pair-val' }),
+          });
+        }
+      }
+    }
+  }
+
+  if (entries.length === 0) return Decoration.none;
+
+  entries.sort((a, b) => a.from - b.from || a.side - b.side || a.to - b.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const item of entries) {
+    builder.add(item.from, item.to, item.deco);
+  }
+  return builder.finish();
+}
+
+const insertHintsDecorationsPlugin = ViewPlugin.fromClass(
+  class implements PluginValue {
+    decorations: DecorationSet;
+
+    constructor(editorView: EditorView) {
+      this.decorations = buildInsertDecorations(editorView);
+    }
+
+    update(update: ViewUpdate) {
+      const forced = update.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(recomputeInsertHintsEffect)),
+      );
+      if (update.docChanged || update.viewportChanged || update.selectionSet || forced) {
+        this.decorations = buildInsertDecorations(update.view);
+      }
+    }
+  },
+  {
+    decorations: (plugin) => plugin.decorations,
+  },
+);
+
+function computeInsertSelectionTooltip(state: EditorState): Tooltip | null {
+  const sel = state.selection.main;
+  if (sel.empty) return null;
+  if (completionStatus(state) === 'active') return null;
+
+  const stmts = state.field(insertStatementsField, false);
+  if (!stmts || stmts.length === 0) return null;
+
+  const pair = findActiveInsertPair(stmts, sel.from, sel.to);
+  if (!pair) return null;
+
+  const meta = lookupColumnMeta(pair.statement.tableName, pair.statement.schemaName, pair.columnName);
+  const jumpRange = getPairedJumpRange(pair);
+  const qualifiedTable = pair.statement.schemaName
+    ? `${pair.statement.schemaName}.${pair.statement.tableName}`
+    : pair.statement.tableName;
+
+  // Preview paired value text when user double-clicks a column name
+  let pairedValuePreview = '';
+  if (pair.activeSide === 'column' && pair.matchingValues.length > 0) {
+    const first = pair.matchingValues[0];
+    if (!first.empty && first.to > first.from) {
+      const raw = state.sliceDoc(first.from, Math.min(first.to, first.from + 60)).replace(/\s+/g, ' ').trim();
+      pairedValuePreview = raw.length > 36 ? `${raw.slice(0, 35)}…` : raw;
+    } else {
+      pairedValuePreview = '(空)';
+    }
+  }
+
+  return {
+    pos: sel.from,
+    end: sel.to,
+    above: true,
+    create(editorView) {
+      const dom = document.createElement('div');
+      dom.className = `cm-insert-pair-tooltip${pair.isOverflow ? ' is-overflow' : ''}`;
+
+      const idxBadge = document.createElement('span');
+      idxBadge.className = 'cm-insert-tip-idx';
+      idxBadge.textContent = pair.isOverflow
+        ? `⚠ #${pair.columnIndex + 1}`
+        : `${pair.columnIndex + 1}/${pair.columnCount}`;
+      dom.appendChild(idxBadge);
+
+      if (pair.activeSide === 'value') {
+        const colNameEl = document.createElement('span');
+        colNameEl.className = 'cm-insert-tip-col';
+        colNameEl.textContent = pair.columnName ?? `超出列数 (共 ${pair.columnCount} 列)`;
+        dom.appendChild(colNameEl);
+
+        if (meta?.dataType) {
+          const typeEl = document.createElement('span');
+          typeEl.className = 'cm-insert-tip-meta';
+          typeEl.textContent = meta.isPrimaryKey ? `${meta.dataType} · PK` : meta.dataType;
+          dom.appendChild(typeEl);
+        }
+
+        if (meta?.comment) {
+          const cmtEl = document.createElement('span');
+          cmtEl.className = 'cm-insert-tip-comment';
+          cmtEl.textContent = meta.comment.length > 28 ? `${meta.comment.slice(0, 27)}…` : meta.comment;
+          cmtEl.title = meta.comment;
+          dom.appendChild(cmtEl);
+        }
+
+        const tblEl = document.createElement('span');
+        tblEl.className = 'cm-insert-tip-table';
+        tblEl.textContent = qualifiedTable;
+        dom.appendChild(tblEl);
+      } else {
+        const valLabelEl = document.createElement('span');
+        valLabelEl.className = 'cm-insert-tip-meta';
+        valLabelEl.textContent = '对应值';
+        dom.appendChild(valLabelEl);
+
+        const valEl = document.createElement('span');
+        valEl.className = 'cm-insert-tip-col';
+        valEl.textContent = pairedValuePreview || '(未匹配)';
+        dom.appendChild(valEl);
+
+        if (pair.matchingValues.length > 1) {
+          const multiEl = document.createElement('span');
+          multiEl.className = 'cm-insert-tip-table';
+          multiEl.textContent = `共 ${pair.matchingValues.length} 行`;
+          dom.appendChild(multiEl);
+        }
+      }
+
+      if (jumpRange) {
+        const jumpBtn = document.createElement('button');
+        jumpBtn.type = 'button';
+        jumpBtn.className = 'cm-insert-tip-jump';
+        jumpBtn.textContent = pair.activeSide === 'value' ? '↑ 定位列' : '↓ 定位值';
+        jumpBtn.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const len = editorView.state.doc.length;
+          const from = Math.max(0, Math.min(jumpRange.from, len));
+          const to = Math.max(from, Math.min(jumpRange.to, len));
+          editorView.dispatch({
+            selection: { anchor: from, head: to },
+            effects: EditorView.scrollIntoView(from, { y: 'center' }),
+          });
+          editorView.focus();
+        });
+        dom.appendChild(jumpBtn);
+      }
+
+      return { dom };
+    },
+  };
+}
+
+const insertTooltipField = StateField.define<Tooltip | null>({
+  create(state) {
+    return computeInsertSelectionTooltip(state);
+  },
+  update(prev, tr) {
+    const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+    if (tr.docChanged || tr.selection || forced) {
+      return computeInsertSelectionTooltip(tr.state);
+    }
+    return prev;
+  },
+  provide: (f) => showTooltip.from(f),
+});
+
 function sqlDialectFor(engine: string) {
   const e = engine.toLowerCase();
   if (e.includes('sqlite')) return SQLite;
@@ -374,6 +895,8 @@ function emitCursorTelemetry(state: EditorState) {
   const selectedLines = sel.empty
     ? 0
     : state.doc.lineAt(sel.to).number - state.doc.lineAt(sel.from).number + 1;
+  const stmts = state.field(insertStatementsField, false);
+  const activeInsertPair = stmts ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
 
   emit('cursor-change', {
     line: lineInfo.number,
@@ -384,6 +907,7 @@ function emitCursorTelemetry(state: EditorState) {
     selectedText,
     selectedChars: selectedText.length,
     selectedLines,
+    insertPair: buildInsertCursorSummary(activeInsertPair),
   });
 }
 
@@ -824,6 +1348,9 @@ onMounted(() => {
       lensCompartment.of(buildMarkdownLensExtension()),
       fontCompartment.of(buildFontExtension()),
       wrapCompartment.of(buildWrapExtension()),
+      insertStatementsField,
+      insertHintsDecorationsPlugin,
+      insertTooltipField,
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !syncingFromProp) {
           const nextText = update.state.doc.toString();
@@ -864,7 +1391,7 @@ watch(
 );
 
 watch(
-  [() => props.fileKind, () => props.engineKey, () => props.schemaMap],
+  [() => props.fileKind, () => props.engineKey, () => props.schemaMap, () => props.columnMetaMap],
   () => {
     if (schemaReconfigureTimer !== null) {
       window.clearTimeout(schemaReconfigureTimer);
@@ -876,8 +1403,10 @@ watch(
         effects: [
           langCompartment.reconfigure(buildLanguageExtension()),
           lensCompartment.reconfigure(buildMarkdownLensExtension()),
+          recomputeInsertHintsEffect.of(undefined),
         ],
       });
+      emitCursorTelemetry(view.state);
       if (view.hasFocus && !view.state.selection.main.empty) {
         const selected = view.state
           .sliceDoc(view.state.selection.main.from, view.state.selection.main.to)
@@ -889,6 +1418,16 @@ watch(
         }
       }
     }, 150);
+  },
+);
+
+watch(
+  () => props.insertHints,
+  () => {
+    if (!view) return;
+    view.dispatch({
+      effects: recomputeInsertHintsEffect.of(undefined),
+    });
   },
 );
 
@@ -964,6 +1503,18 @@ function jumpToLine(lineNum: number) {
   view.focus();
 }
 
+function jumpToRange(from: number, to?: number) {
+  if (!view) return;
+  const docLen = view.state.doc.length;
+  const clampedFrom = Math.max(0, Math.min(from, docLen));
+  const clampedTo = to !== undefined ? Math.max(clampedFrom, Math.min(to, docLen)) : clampedFrom;
+  view.dispatch({
+    selection: { anchor: clampedFrom, head: clampedTo },
+    effects: EditorView.scrollIntoView(clampedFrom, { y: 'center' }),
+  });
+  view.focus();
+}
+
 function insertText(snippet: string) {
   if (!view) return;
   const sel = view.state.selection.main;
@@ -994,7 +1545,7 @@ function expandTemplate(tpl: SqlLiveTemplate) {
   expandLiveTemplate(view, tpl, sel.from, sel.to);
 }
 
-defineExpose({ jumpToLine, insertText, focus, replaceSelection, expandTemplate });
+defineExpose({ jumpToLine, jumpToRange, insertText, focus, replaceSelection, expandTemplate });
 
 onBeforeUnmount(() => {
   if (schemaReconfigureTimer !== null) {

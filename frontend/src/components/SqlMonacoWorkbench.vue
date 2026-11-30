@@ -20,6 +20,14 @@
         <el-button size="small" type="warning" plain :icon="View" @click="diffDialogVisible = true">
           并排对比 (原 SQL / 改后 SQL)
         </el-button>
+        <el-button
+          size="small"
+          :type="showInsertHints ? 'primary' : 'default'"
+          :plain="showInsertHints"
+          @click="toggleInsertHints"
+        >
+          {{ showInsertHints ? 'INSERT 列提示: 开' : 'INSERT 列提示: 关' }}
+        </el-button>
       </div>
 
       <div class="toolbar-right">
@@ -153,6 +161,26 @@
         <span class="sb-item">行数: <b>{{ editorStats.lineCount }}</b></span>
         <span class="sb-item">字符数: <b>{{ editorStats.charCount }}</b></span>
         <span class="sb-item">语句数: <b>{{ editorStats.stmtCount }}</b> (DML: {{ editorStats.dmlCount }})</span>
+        <button
+          v-if="activeInsertHint"
+          type="button"
+          class="sb-insert-pill"
+          :class="{ 'is-overflow': activeInsertHint.isOverflow }"
+          :title="
+            activeInsertHint.isOverflow
+              ? `第 ${activeInsertHint.columnIndex} 项超出列数定义（共 ${activeInsertHint.columnCount} 列）`
+              : `点击定位到对应${activeInsertHint.activeSide === 'value' ? '列名' : '值'}`
+          "
+          @click="jumpToActiveInsertPair"
+        >
+          <template v-if="activeInsertHint.isOverflow">
+            ⚠ 超出列数 #{{ activeInsertHint.columnIndex }}/{{ activeInsertHint.columnCount }}
+          </template>
+          <template v-else>
+            字段: {{ activeInsertHint.tableName }}.{{ activeInsertHint.columnName }}
+            ({{ activeInsertHint.columnIndex }}/{{ activeInsertHint.columnCount }})
+          </template>
+        </button>
       </div>
       <div class="sb-right">
         <span class="sb-tip">在编辑器中风险行已用红/黄/蓝波浪线标识，鼠标悬浮可查看详细审核规则</span>
@@ -226,6 +254,12 @@ import {
   Check
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
+import {
+  findActiveInsertPair,
+  parseInsertStatements,
+  type ActiveInsertPair,
+  type InsertStatementInfo,
+} from '../utils/insertHints'
 
 const props = defineProps<{
   modelValue: string
@@ -240,6 +274,28 @@ const emit = defineEmits<{
 
 const editorContainerRef = ref<HTMLElement | null>(null)
 let editorInstance: monaco.editor.IStandaloneCodeEditor | null = null
+let inlayProviderDisposable: monaco.IDisposable | null = null
+let insertPairDecorations: monaco.editor.IEditorDecorationsCollection | null = null
+let insertTooltipWidget: monaco.editor.IContentWidget | null = null
+let parsedInsertStmts: InsertStatementInfo[] = []
+const inlayHintsChangedEmitter = new monaco.Emitter<void>()
+
+const showInsertHints = ref<boolean>(localStorage.getItem('pacer.webInsertHints') !== '0')
+
+interface WebInsertHintSummary {
+  tableName: string
+  columnName: string | null
+  columnIndex: number
+  columnCount: number
+  activeSide: 'value' | 'column'
+  isOverflow: boolean
+  columnFrom: number | null
+  columnTo: number | null
+  valueFrom: number | null
+  valueTo: number | null
+}
+
+const activeInsertHint = ref<WebInsertHintSummary | null>(null)
 
 const isFullscreen = ref(false)
 const isPanelCollapsed = ref(false)
@@ -332,7 +388,11 @@ const initMonacoThemes = () => {
       'editor.lineHighlightBackground': '#f1f5f9',
       'editorLineNumber.foreground': '#94a3b8',
       'editorLineNumber.activeForeground': '#0284c7',
-      'editorGutter.background': '#f8fafc'
+      'editorGutter.background': '#f8fafc',
+      'editorInlayHint.background': '#eceef2',
+      'editorInlayHint.foreground': '#64748b',
+      'editorInlayHint.parameterBackground': '#eceef2',
+      'editorInlayHint.parameterForeground': '#64748b'
     }
   })
 
@@ -350,7 +410,11 @@ const initMonacoThemes = () => {
       'editor.lineHighlightBackground': '#1e293b',
       'editorLineNumber.foreground': '#475569',
       'editorLineNumber.activeForeground': '#38bdf8',
-      'editorGutter.background': '#0b0f19'
+      'editorGutter.background': '#0b0f19',
+      'editorInlayHint.background': '#273247',
+      'editorInlayHint.foreground': '#94a3b8',
+      'editorInlayHint.parameterBackground': '#273247',
+      'editorInlayHint.parameterForeground': '#94a3b8'
     }
   })
 }
@@ -632,6 +696,200 @@ const applyModifiedSql = () => {
   ElMessage.success('已采纳改后规范化 SQL 并应用到表单！')
 }
 
+// ==================== DataGrip 风格 INSERT 字段内联提示与双向配对高亮 ====================
+const removeInsertTooltipWidget = () => {
+  if (editorInstance && insertTooltipWidget) {
+    editorInstance.removeContentWidget(insertTooltipWidget)
+    insertTooltipWidget = null
+  }
+}
+
+const jumpToOffsetRange = (from: number, to: number) => {
+  if (!editorInstance) return
+  const model = editorInstance.getModel()
+  if (!model) return
+  const startPos = model.getPositionAt(from)
+  const endPos = model.getPositionAt(to)
+  const range = new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column)
+  editorInstance.setSelection(range)
+  editorInstance.revealRangeInCenter(range)
+  editorInstance.focus()
+}
+
+const jumpToActiveInsertPair = () => {
+  const hint = activeInsertHint.value
+  if (!hint) return
+  if (hint.activeSide === 'value' && hint.columnFrom !== null && hint.columnTo !== null) {
+    jumpToOffsetRange(hint.columnFrom, hint.columnTo)
+  } else if (hint.activeSide === 'column' && hint.valueFrom !== null && hint.valueTo !== null) {
+    jumpToOffsetRange(hint.valueFrom, hint.valueTo)
+  }
+}
+
+const toggleInsertHints = () => {
+  showInsertHints.value = !showInsertHints.value
+  localStorage.setItem('pacer.webInsertHints', showInsertHints.value ? '1' : '0')
+  editorInstance?.updateOptions({
+    inlayHints: {
+      enabled: showInsertHints.value ? 'on' : 'off',
+      fontSize: 12,
+      padding: true,
+    }
+  })
+  inlayHintsChangedEmitter.fire()
+}
+
+const showSelectionInsertTooltip = (
+  pair: ActiveInsertPair,
+  selPos: monaco.IPosition,
+  model: monaco.editor.ITextModel,
+) => {
+  removeInsertTooltipWidget()
+  if (!editorInstance) return
+
+  const dom = document.createElement('div')
+  dom.className = `monaco-insert-pair-tooltip${pair.isOverflow ? ' is-overflow' : ''}`
+
+  const idxBadge = document.createElement('span')
+  idxBadge.className = 'monaco-insert-tip-idx'
+  idxBadge.textContent = pair.isOverflow
+    ? `⚠ #${pair.columnIndex + 1}`
+    : `${pair.columnIndex + 1}/${pair.columnCount}`
+  dom.appendChild(idxBadge)
+
+  const colEl = document.createElement('span')
+  colEl.className = 'monaco-insert-tip-col'
+  if (pair.activeSide === 'value') {
+    colEl.textContent = pair.columnName ?? `超出列数 (共 ${pair.columnCount} 列)`
+  } else {
+    const first = pair.matchingValues[0]
+    let preview = '(空)'
+    if (first && !first.empty && first.to > first.from) {
+      const raw = model.getValue().slice(first.from, Math.min(first.to, first.from + 48)).replace(/\s+/g, ' ').trim()
+      preview = raw.length > 34 ? `${raw.slice(0, 33)}…` : raw
+    }
+    colEl.textContent = `对应值: ${preview}`
+  }
+  dom.appendChild(colEl)
+
+  const tblEl = document.createElement('span')
+  tblEl.className = 'monaco-insert-tip-table'
+  tblEl.textContent = pair.statement.schemaName
+    ? `${pair.statement.schemaName}.${pair.statement.tableName}`
+    : pair.statement.tableName
+  dom.appendChild(tblEl)
+
+  const targetRange =
+    pair.activeSide === 'value' && pair.columnSpan
+      ? { from: pair.columnSpan.from, to: pair.columnSpan.to }
+      : pair.activeSide === 'column' && pair.matchingValues[0]
+        ? { from: pair.matchingValues[0].from, to: pair.matchingValues[0].to }
+        : null
+
+  if (targetRange) {
+    const jumpBtn = document.createElement('button')
+    jumpBtn.type = 'button'
+    jumpBtn.className = 'monaco-insert-tip-jump'
+    jumpBtn.textContent = pair.activeSide === 'value' ? '↑ 定位列' : '↓ 定位值'
+    jumpBtn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault()
+      ev.stopPropagation()
+      jumpToOffsetRange(targetRange.from, targetRange.to)
+    })
+    dom.appendChild(jumpBtn)
+  }
+
+  insertTooltipWidget = {
+    getId: () => 'pacer.insert.pair.tooltip',
+    getDomNode: () => dom,
+    getPosition: () => ({
+      position: selPos,
+      preference: [
+        monaco.editor.ContentWidgetPositionPreference.ABOVE,
+        monaco.editor.ContentWidgetPositionPreference.BELOW,
+      ],
+    }),
+  }
+  editorInstance.addContentWidget(insertTooltipWidget)
+}
+
+const refreshInsertPairHighlight = () => {
+  if (!editorInstance) return
+  const model = editorInstance.getModel()
+  const sel = editorInstance.getSelection()
+  if (!model || !sel || parsedInsertStmts.length === 0) {
+    insertPairDecorations?.set([])
+    activeInsertHint.value = null
+    removeInsertTooltipWidget()
+    return
+  }
+
+  const fromOffset = model.getOffsetAt(sel.getStartPosition())
+  const toOffset = model.getOffsetAt(sel.getEndPosition())
+  const pair = findActiveInsertPair(parsedInsertStmts, fromOffset, toOffset)
+
+  if (!pair) {
+    insertPairDecorations?.set([])
+    activeInsertHint.value = null
+    removeInsertTooltipWidget()
+    return
+  }
+
+  const firstVal = pair.activeValue ?? pair.matchingValues[0] ?? null
+  activeInsertHint.value = {
+    tableName: pair.statement.tableName,
+    columnName: pair.columnName,
+    columnIndex: pair.columnIndex + 1,
+    columnCount: pair.columnCount,
+    activeSide: pair.activeSide,
+    isOverflow: pair.isOverflow,
+    columnFrom: pair.columnSpan ? pair.columnSpan.from : null,
+    columnTo: pair.columnSpan ? pair.columnSpan.to : null,
+    valueFrom: firstVal ? firstVal.from : null,
+    valueTo: firstVal ? firstVal.to : null,
+  }
+
+  const decos: monaco.editor.IModelDeltaDecoration[] = []
+  if (pair.activeSide === 'value' && pair.columnSpan) {
+    const s = model.getPositionAt(pair.columnSpan.from)
+    const e = model.getPositionAt(pair.columnSpan.to)
+    decos.push({
+      range: new monaco.Range(s.lineNumber, s.column, e.lineNumber, e.column),
+      options: {
+        inlineClassName: 'monaco-insert-pair-highlight',
+        hoverMessage: {
+          value: `INSERT 第 **${pair.columnIndex + 1}/${pair.columnCount}** 列：\`${pair.columnSpan.name}\``,
+        },
+      },
+    })
+  } else if (pair.activeSide === 'column') {
+    for (const mv of pair.matchingValues) {
+      if (mv.empty || mv.to <= mv.from) continue
+      const s = model.getPositionAt(mv.from)
+      const e = model.getPositionAt(mv.to)
+      decos.push({
+        range: new monaco.Range(s.lineNumber, s.column, e.lineNumber, e.column),
+        options: {
+          inlineClassName: 'monaco-insert-pair-highlight',
+        },
+      })
+    }
+  }
+  insertPairDecorations?.set(decos)
+
+  if (!sel.isEmpty()) {
+    showSelectionInsertTooltip(pair, sel.getStartPosition(), model)
+  } else {
+    removeInsertTooltipWidget()
+  }
+}
+
+const refreshParsedInserts = (sqlText: string) => {
+  parsedInsertStmts = parseInsertStatements(sqlText)
+  inlayHintsChangedEmitter.fire()
+  refreshInsertPairHighlight()
+}
+
 // 全屏切换
 const toggleFullscreen = () => {
   isFullscreen.value = !isFullscreen.value
@@ -668,7 +926,50 @@ onMounted(() => {
       wordWrap: 'on',
       folding: true,
       lineDecorationsWidth: 10,
-      renderLineHighlight: 'all'
+      renderLineHighlight: 'all',
+      inlayHints: {
+        enabled: showInsertHints.value ? 'on' : 'off',
+        fontSize: 12,
+        padding: true,
+      }
+    })
+
+    insertPairDecorations = editorInstance.createDecorationsCollection()
+
+    inlayProviderDisposable = monaco.languages.registerInlayHintsProvider('sql', {
+      onDidChangeInlayHints: inlayHintsChangedEmitter.event,
+      provideInlayHints(model, range) {
+        if (!showInsertHints.value || model !== editorInstance?.getModel()) {
+          return { hints: [], dispose: () => {} }
+        }
+        const hints: monaco.languages.InlayHint[] = []
+        const rangeStart = model.getOffsetAt(range.getStartPosition())
+        const rangeEnd = model.getOffsetAt(range.getEndPosition())
+
+        for (const stmt of parsedInsertStmts) {
+          if (stmt.to < rangeStart || stmt.from > rangeEnd) continue
+          const qualTable = stmt.schemaName ? `${stmt.schemaName}.${stmt.tableName}` : stmt.tableName
+          for (const row of stmt.rows) {
+            if (row.to < rangeStart || row.from > rangeEnd) continue
+            for (const val of row.values) {
+              if (val.empty) continue
+              if (val.from < rangeStart || val.from > rangeEnd) continue
+              if (!val.columnName && !val.isOverflow) continue
+              const pos = model.getPositionAt(val.from)
+              hints.push({
+                position: pos,
+                label: val.columnName ?? `⚠ #${val.index + 1}`,
+                kind: monaco.languages.InlayHintKind.Parameter,
+                paddingRight: true,
+                tooltip: val.isOverflow
+                  ? `第 ${val.index + 1} 项超出列数定义（共 ${stmt.columnCount} 列 · ${qualTable}）`
+                  : `字段 ${val.index + 1}/${stmt.columnCount}: ${qualTable}.${val.columnName}`,
+              })
+            }
+          }
+        }
+        return { hints, dispose: () => {} }
+      },
     })
 
     applyTheme()
@@ -677,10 +978,16 @@ onMounted(() => {
       const val = editorInstance?.getValue() || ''
       emit('update:modelValue', val)
       analyzeSqlRisks(val)
+      refreshParsedInserts(val)
       emit('stats-change', editorStats.value)
     })
 
+    editorInstance.onDidChangeCursorSelection(() => {
+      refreshInsertPairHighlight()
+    })
+
     analyzeSqlRisks(props.modelValue || '')
+    refreshParsedInserts(props.modelValue || '')
     emit('stats-change', editorStats.value)
   })
 })
@@ -689,11 +996,16 @@ watch(() => props.modelValue, (newVal) => {
   if (editorInstance && editorInstance.getValue() !== newVal) {
     editorInstance.setValue(newVal || '')
     analyzeSqlRisks(newVal || '')
+    refreshParsedInserts(newVal || '')
   }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown)
+  removeInsertTooltipWidget()
+  inlayProviderDisposable?.dispose()
+  inlayProviderDisposable = null
+  inlayHintsChangedEmitter.dispose()
   if (editorInstance) {
     editorInstance.dispose()
     editorInstance = null
@@ -1132,5 +1444,118 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+.sb-insert-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(124, 58, 237, 0.34);
+  background: rgba(139, 92, 246, 0.12);
+  color: #6d28d9;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.is-dark .sb-insert-pill {
+  background: rgba(139, 92, 246, 0.22);
+  border-color: rgba(167, 139, 250, 0.45);
+  color: #ddd6fe;
+}
+
+.sb-insert-pill.is-overflow {
+  border-color: rgba(239, 68, 68, 0.48);
+  background: rgba(239, 68, 68, 0.14);
+  color: #dc2626;
+}
+
+:deep(.monaco-insert-pair-highlight) {
+  background: rgba(147, 102, 245, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(124, 58, 237, 0.36);
+  border-radius: 3px;
+}
+
+.is-dark :deep(.monaco-insert-pair-highlight) {
+  background: rgba(139, 92, 246, 0.3);
+  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.5);
+}
+
+:deep(.monaco-insert-pair-tooltip) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid rgba(124, 58, 237, 0.36);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+  font-size: 11.5px;
+  white-space: nowrap;
+  z-index: 40;
+}
+
+.is-dark :deep(.monaco-insert-pair-tooltip) {
+  background: #1e293b;
+  border-color: rgba(167, 139, 250, 0.5);
+  color: #e2e8f0;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+
+:deep(.monaco-insert-tip-idx) {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #ede9fe;
+  color: #5b21b6;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.is-dark :deep(.monaco-insert-tip-idx) {
+  background: rgba(139, 92, 246, 0.3);
+  color: #ddd6fe;
+}
+
+:deep(.monaco-insert-pair-tooltip.is-overflow .monaco-insert-tip-idx) {
+  background: rgba(239, 68, 68, 0.2);
+  color: #ef4444;
+}
+
+:deep(.monaco-insert-tip-col) {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-weight: 700;
+}
+
+:deep(.monaco-insert-tip-table) {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10.5px;
+  opacity: 0.65;
+}
+
+:deep(.monaco-insert-tip-jump) {
+  border: 1px solid rgba(124, 58, 237, 0.35);
+  background: transparent;
+  color: #6d28d9;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.is-dark :deep(.monaco-insert-tip-jump) {
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+:deep(.monaco-insert-tip-jump:hover) {
+  background: #7c3aed;
+  border-color: #7c3aed;
+  color: #ffffff;
 }
 </style>

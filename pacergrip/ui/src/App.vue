@@ -231,6 +231,7 @@ const editorFontSize = ref<number>(
   Math.max(11, Math.min(22, Number(localStorage.getItem('pacer.editorFontSize')) || 13)),
 );
 const editorWordWrap = ref<boolean>(localStorage.getItem('pacer.editorWordWrap') === '1');
+const editorInsertHints = ref<boolean>(localStorage.getItem('pacer.editorInsertHints') !== '0');
 
 function setEditorFontSize(next: number) {
   const clamped = Math.max(11, Math.min(22, next));
@@ -242,6 +243,28 @@ function toggleEditorWordWrap() {
   editorWordWrap.value = !editorWordWrap.value;
   localStorage.setItem('pacer.editorWordWrap', editorWordWrap.value ? '1' : '0');
   setStatus(editorWordWrap.value ? '已开启编辑器自动换行' : '已关闭编辑器自动换行');
+}
+
+function toggleEditorInsertHints() {
+  editorInsertHints.value = !editorInsertHints.value;
+  localStorage.setItem('pacer.editorInsertHints', editorInsertHints.value ? '1' : '0');
+  setStatus(
+    editorInsertHints.value
+      ? '已开启 INSERT 值前字段名内联提示（DataGrip 风格）'
+      : '已关闭 INSERT 值前字段名内联提示（双击仍会高亮并提示对应字段）',
+  );
+}
+
+function jumpToActiveInsertPair() {
+  const pair = activeTab.value?.cursor.insertPair;
+  if (!pair || !editorRef.value) return;
+  if (pair.activeSide === 'value' && pair.columnFrom !== null && pair.columnTo !== null) {
+    editorRef.value.jumpToRange(pair.columnFrom, pair.columnTo);
+  } else if (pair.activeSide === 'column' && pair.valueFrom !== null && pair.valueTo !== null) {
+    editorRef.value.jumpToRange(pair.valueFrom, pair.valueTo);
+  } else {
+    editorRef.value.focus();
+  }
 }
 
 function setShowDemoManual(visible: boolean) {
@@ -709,6 +732,24 @@ const activeSchemaMap = computed<Record<string, string[]>>(() => {
     const cKey = `${profileId}:${dbName}:${tbl.name}`;
     const cols = columnsByKey[cKey] ?? [];
     map[tbl.name] = cols.map((c) => c.name);
+  }
+  return map;
+});
+
+const activeColumnMetaMap = computed<Record<string, ColumnMeta[]>>(() => {
+  const tab = activeTab.value;
+  const profileId = tab?.profileId || selectedProfileId.value;
+  const dbName = tab?.dbName || selectedDbName.value;
+  if (!profileId || !dbName) return {};
+  const tKey = `${profileId}:${dbName}`;
+  const tables = tablesByKey[tKey] ?? [];
+  const map: Record<string, ColumnMeta[]> = {};
+  for (const tbl of tables) {
+    const cKey = `${profileId}:${dbName}:${tbl.name}`;
+    const cols = columnsByKey[cKey];
+    if (cols && cols.length > 0) {
+      map[tbl.name] = cols;
+    }
   }
   return map;
 });
@@ -7208,7 +7249,9 @@ onBeforeUnmount(() => {
               :read-only="activeTab.readOnly"
               :font-size="editorFontSize"
               :word-wrap="editorWordWrap"
+              :insert-hints="editorInsertHints"
               :schema-map="activeSchemaMap"
+              :column-meta-map="activeColumnMetaMap"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContent"
               @cursor-change="handleCursorChange"
@@ -7379,7 +7422,9 @@ onBeforeUnmount(() => {
               :read-only="splitTab.readOnly"
               :font-size="editorFontSize"
               :word-wrap="editorWordWrap"
+              :insert-hints="editorInsertHints"
               :schema-map="activeSchemaMap"
+              :column-meta-map="activeColumnMetaMap"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContentByTarget(splitTab, $event)"
               @cursor-change="handleSplitCursorChange"
@@ -7994,6 +8039,30 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="activeTab" class="status-right">
+        <!-- Active INSERT Column Indicator (clickable to jump between value & column) -->
+        <template v-if="activeTab.cursor.insertPair">
+          <button
+            class="status-widget status-insert-field"
+            :class="{ 'is-overflow': activeTab.cursor.insertPair.isOverflow }"
+            :title="
+              activeTab.cursor.insertPair.isOverflow
+                ? `第 ${activeTab.cursor.insertPair.columnIndex} 项超出列数定义（共 ${activeTab.cursor.insertPair.columnCount} 列）`
+                : `INSERT 字段 ${activeTab.cursor.insertPair.columnIndex}/${activeTab.cursor.insertPair.columnCount}: ${activeTab.cursor.insertPair.tableName}.${activeTab.cursor.insertPair.columnName}${activeTab.cursor.insertPair.dataType ? ` (${activeTab.cursor.insertPair.dataType})` : ''}${activeTab.cursor.insertPair.comment ? ` · ${activeTab.cursor.insertPair.comment}` : ''}（点击跳转到${activeTab.cursor.insertPair.activeSide === 'value' ? '列定义' : '对应值'}）`
+            "
+            @click="jumpToActiveInsertPair"
+          >
+            <IdeIcon name="column" :size="12" />
+            <template v-if="activeTab.cursor.insertPair.isOverflow">
+              ⚠ 超出列数 #{{ activeTab.cursor.insertPair.columnIndex }}/{{ activeTab.cursor.insertPair.columnCount }}
+            </template>
+            <template v-else>
+              {{ activeTab.cursor.insertPair.tableName }}.{{ activeTab.cursor.insertPair.columnName }}
+              ({{ activeTab.cursor.insertPair.columnIndex }}/{{ activeTab.cursor.insertPair.columnCount }})
+            </template>
+          </button>
+          <span class="status-divider" />
+        </template>
+
         <!-- Cursor Position & Selection -->
         <button
           class="status-widget"
@@ -8059,6 +8128,19 @@ onBeforeUnmount(() => {
         <span class="status-widget" style="cursor: default">
           {{ t('statusSpaces') }}
         </span>
+
+        <span class="status-divider" />
+
+        <!-- INSERT Column Inlay Hints Toggle -->
+        <button
+          class="status-widget"
+          :style="editorInsertHints ? { color: 'var(--accent)', fontWeight: 600 } : undefined"
+          title="点击开启/关闭 INSERT 语句值前的字段名内联提示（DataGrip 风格）"
+          @click="toggleEditorInsertHints"
+        >
+          <IdeIcon name="column" :size="12" />
+          {{ editorInsertHints ? 'INSERT 列提示' : '列提示: 关' }}
+        </button>
 
         <span class="status-divider" />
 

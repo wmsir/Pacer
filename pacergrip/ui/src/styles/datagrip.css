@@ -3937,3 +3937,246 @@ table.dg-grid-fixed th.virtual-spacer-cell {
 .pacer-toast-close:hover {
   opacity: 1;
 }
+
+/* ==================== DataGrip-style INSERT Column Inlay Hints & Pairing ==================== */
+.cm-host .cm-insert-col-hint {
+  display: inline;
+  padding: 1px 5px;
+  margin-right: 4px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  line-height: 1;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  user-select: none;
+  cursor: pointer;
+  background: rgba(148, 163, 184, 0.16);
+  color: #9ca3af;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+:root[data-theme='light'] .cm-host .cm-insert-col-hint {
+  background: #eceef2;
+  color: #6b7280;
+  border-color: rgba(15, 23, 42, 0.07);
+}
+
+:root[data-theme='eyecare'] .cm-host .cm-insert-col-hint {
+  background: #b9dbb9;
+  color: #425e49;
+  border-color: rgba(34, 122, 82, 0.16);
+}
+
+.cm-host .cm-insert-col-hint:hover {
+  background: rgba(139, 92, 246, 0.22);
+  color: #ddd6fe;
+  border-color: rgba(167, 139, 250, 0.42);
+}
+
+:root[data-theme='light'] .cm-host .cm-insert-col-hint:hover {
+  background: #ebe4ff;
+  color: #5b21b6;
+  border-color: rgba(124, 58, 237, 0.32);
+}
+
+:root[data-theme='eyecare'] .cm-host .cm-insert-col-hint:hover {
+  background: #a4cfa8;
+  color: #14532d;
+  border-color: rgba(34, 122, 82, 0.4);
+}
+
+.cm-host .cm-insert-col-hint.is-active {
+  background: rgba(139, 92, 246, 0.3);
+  color: #ede9fe;
+  border-color: rgba(167, 139, 250, 0.62);
+  font-weight: 600;
+}
+
+:root[data-theme='light'] .cm-host .cm-insert-col-hint.is-active {
+  background: #e9e0ff;
+  color: #5b21b6;
+  border-color: rgba(124, 58, 237, 0.45);
+}
+
+:root[data-theme='eyecare'] .cm-host .cm-insert-col-hint.is-active {
+  background: rgba(34, 122, 82, 0.24);
+  color: #114524;
+  border-color: rgba(34, 122, 82, 0.5);
+}
+
+.cm-host .cm-insert-col-hint.is-schema {
+  border-style: dashed;
+}
+
+.cm-host .cm-insert-col-hint.is-overflow {
+  background: rgba(247, 84, 100, 0.18);
+  color: #fda4af;
+  border-color: rgba(247, 84, 100, 0.48);
+  font-weight: 600;
+}
+
+:root[data-theme='light'] .cm-host .cm-insert-col-hint.is-overflow,
+:root[data-theme='eyecare'] .cm-host .cm-insert-col-hint.is-overflow {
+  background: rgba(217, 56, 72, 0.13);
+  color: #b91c1c;
+  border-color: rgba(217, 56, 72, 0.42);
+}
+
+/* Paired column <-> value highlight (matching DataGrip lavender highlight) */
+.cm-host .cm-insert-pair-col,
+.cm-host .cm-insert-pair-val {
+  background: rgba(139, 92, 246, 0.26);
+  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.48);
+  border-radius: 3px;
+}
+
+:root[data-theme='light'] .cm-host .cm-insert-pair-col,
+:root[data-theme='light'] .cm-host .cm-insert-pair-val {
+  background: rgba(147, 102, 245, 0.19);
+  box-shadow: inset 0 0 0 1px rgba(124, 58, 237, 0.34);
+}
+
+:root[data-theme='eyecare'] .cm-host .cm-insert-pair-col,
+:root[data-theme='eyecare'] .cm-host .cm-insert-pair-val {
+  background: rgba(34, 122, 82, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(34, 122, 82, 0.42);
+}
+
+.cm-host .cm-insert-pair-val-subtle {
+  box-shadow: inset 0 -1.5px 0 rgba(167, 139, 250, 0.65);
+}
+
+:root[data-theme='light'] .cm-host .cm-insert-pair-val-subtle {
+  box-shadow: inset 0 -1.5px 0 rgba(124, 58, 237, 0.52);
+}
+
+:root[data-theme='eyecare'] .cm-host .cm-insert-pair-val-subtle {
+  box-shadow: inset 0 -1.5px 0 rgba(34, 122, 82, 0.58);
+}
+
+/* Floating column badge on double-click / value selection */
+.cm-tooltip:has(.cm-insert-pair-tooltip) {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  margin-bottom: 4px;
+}
+
+.cm-insert-pair-tooltip {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  line-height: 1.3;
+  max-width: 520px;
+}
+
+:root[data-theme='light'] .cm-insert-pair-tooltip {
+  background: #ffffff;
+  border-color: rgba(124, 58, 237, 0.34);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+}
+
+:root[data-theme='eyecare'] .cm-insert-pair-tooltip {
+  background: #d7efd9;
+  border-color: rgba(34, 122, 82, 0.45);
+  box-shadow: 0 6px 18px rgba(18, 48, 25, 0.16);
+}
+
+.cm-insert-pair-tooltip.is-overflow {
+  border-color: rgba(247, 84, 100, 0.6);
+}
+
+.cm-insert-tip-idx {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(139, 92, 246, 0.24);
+  color: #ddd6fe;
+}
+
+:root[data-theme='light'] .cm-insert-tip-idx {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+:root[data-theme='eyecare'] .cm-insert-tip-idx {
+  background: rgba(34, 122, 82, 0.18);
+  color: #14532d;
+}
+
+.cm-insert-pair-tooltip.is-overflow .cm-insert-tip-idx {
+  background: rgba(247, 84, 100, 0.22);
+  color: var(--prod);
+}
+
+.cm-insert-tip-col {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.cm-insert-tip-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.cm-insert-tip-comment {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.cm-insert-tip-table {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.cm-insert-tip-jump {
+  border: 1px solid var(--border);
+  background: var(--bg-chrome);
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.cm-insert-tip-jump:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.status-insert-field {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-insert-field.is-overflow {
+  color: var(--prod);
+}
