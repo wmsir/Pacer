@@ -13,15 +13,18 @@ import {
   Decoration,
   type DecorationSet,
   EditorView,
+  GutterMarker,
   type PluginValue,
   type Tooltip,
   ViewPlugin,
   type ViewUpdate,
   WidgetType,
   drawSelection,
+  gutter,
   highlightActiveLine,
   highlightActiveLineGutter,
   highlightSpecialChars,
+  hoverTooltip,
   keymap,
   lineNumbers,
   showTooltip,
@@ -84,6 +87,17 @@ import {
   type ActiveInsertPair,
   type InsertStatementInfo,
 } from '../utils/insertHints';
+import {
+  detectUpdateSetColumnTarget,
+  extractHoverIdentifierAtPos,
+  findActiveUpdatePair,
+  findStatementAtOffset,
+  parseUpdateStatements,
+  splitSqlStatementsWithRanges,
+  type SqlErrorDiagnostic,
+  type SqlStatementRange,
+  type UpdateStatementInfo,
+} from '../utils/sqlIntel';
 import { comboToCodeMirrorKey, useKeymap } from '../utils/keymap';
 import {
   buildLimitClauseForEngine,
@@ -124,6 +138,12 @@ export interface EditorCursorTelemetry {
   selectedChars: number;
   selectedLines: number;
   insertPair?: InsertCursorSummary | null;
+  activeStatement?: {
+    from: number;
+    to: number;
+    startLine: number;
+    endLine: number;
+  } | null;
 }
 
 const recomputeInsertHintsEffect = StateEffect.define<void>();
@@ -140,6 +160,7 @@ const props = defineProps<{
   schemaMap?: Record<string, string[]>;
   columnMetaMap?: Record<string, ColumnMeta[]>;
   tableCommentMap?: Record<string, string>;
+  errorDiagnostic?: SqlErrorDiagnostic | null;
   maxRowsLimit?: number | null;
   runLabel?: string;
   explainLabel?: string;
@@ -150,6 +171,8 @@ const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
   (e: 'cursor-change', telemetry: EditorCursorTelemetry): void;
   (e: 'run-shortcut', all: boolean): void;
+  (e: 'run-statement', payload: { sql: string; from: number; to: number }): void;
+  (e: 'goto-table', tableName: string): void;
   (e: 'explain-shortcut'): void;
   (e: 'save-shortcut'): void;
   (e: 'format-shortcut'): void;
@@ -404,6 +427,369 @@ const insertStatementsField = StateField.define<InsertStatementInfo[]>({
   },
 });
 
+function parseStatementsForState(state: EditorState): SqlStatementRange[] {
+  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) return [];
+  return splitSqlStatementsWithRanges(state.doc.toString(), {
+    engineKey: props.engineKey,
+    fileKind: props.fileKind,
+  });
+}
+
+const sqlStatementsField = StateField.define<SqlStatementRange[]>({
+  create(state) {
+    return parseStatementsForState(state);
+  },
+  update(prev, tr) {
+    const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+    if (tr.docChanged || forced) {
+      return parseStatementsForState(tr.state);
+    }
+    return prev;
+  },
+});
+
+function parseUpdateForState(state: EditorState): UpdateStatementInfo[] {
+  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) return [];
+  return parseUpdateStatements(state.doc.toString(), {
+    engineKey: props.engineKey,
+    fileKind: props.fileKind,
+  });
+}
+
+const updateStatementsField = StateField.define<UpdateStatementInfo[]>({
+  create(state) {
+    return parseUpdateForState(state);
+  },
+  update(prev, tr) {
+    const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+    if (tr.docChanged || forced) {
+      return parseUpdateForState(tr.state);
+    }
+    return prev;
+  },
+});
+
+class RunStatementGutterMarker extends GutterMarker {
+  constructor(
+    private readonly stmt: SqlStatementRange,
+    private readonly active: boolean,
+  ) {
+    super();
+  }
+
+  eq(other: GutterMarker): boolean {
+    return (
+      other instanceof RunStatementGutterMarker &&
+      other.stmt.from === this.stmt.from &&
+      other.stmt.to === this.stmt.to &&
+      other.active === this.active
+    );
+  }
+
+  toDOM(editorView: EditorView): HTMLElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `cm-run-gutter-btn${this.active ? ' is-active' : ''}`;
+    btn.textContent = '▶';
+    btn.title = `执行此 SQL 语句 (L${this.stmt.startLine}${this.stmt.endLine > this.stmt.startLine ? `-${this.stmt.endLine}` : ''})`;
+    btn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const clamped = Math.max(0, Math.min(this.stmt.from, editorView.state.doc.length));
+      editorView.dispatch({ selection: { anchor: clamped } });
+      emit('run-statement', {
+        sql: this.stmt.sql,
+        from: this.stmt.from,
+        to: this.stmt.to,
+      });
+    });
+    return btn;
+  }
+}
+
+class RunGutterSpacerMarker extends GutterMarker {
+  toDOM() {
+    const spacer = document.createElement('span');
+    spacer.className = 'cm-run-gutter-spacer';
+    spacer.textContent = '▶';
+    return spacer;
+  }
+}
+
+const runGutterSpacer = new RunGutterSpacerMarker();
+
+const runStatementGutter = gutter({
+  class: 'cm-run-gutter',
+  lineMarker(editorView, line) {
+    if (props.fileKind === 'markdown') return null;
+    const stmts = editorView.state.field(sqlStatementsField, false);
+    if (!stmts || stmts.length === 0) return null;
+    const lineNum = editorView.state.doc.lineAt(line.from).number;
+    const stmt = stmts.find((s) => s.startLine === lineNum);
+    if (!stmt) return null;
+    const activeStmt = findStatementAtOffset(
+      stmts,
+      editorView.state.selection.main.head,
+      editorView.state.doc.toString(),
+    );
+    return new RunStatementGutterMarker(stmt, activeStmt?.index === stmt.index);
+  },
+  lineMarkerChange(update) {
+    return (
+      update.docChanged ||
+      update.selectionSet ||
+      update.transactions.some((tr) => tr.effects.some((e) => e.is(recomputeInsertHintsEffect)))
+    );
+  },
+  initialSpacer() {
+    return runGutterSpacer;
+  },
+});
+
+function resolveTableInSchema(name: string | null | undefined): string | null {
+  if (!name) return null;
+  const schema = props.schemaMap ?? {};
+  if (schema[name] !== undefined) return name;
+  const low = name.toLowerCase();
+  for (const key of Object.keys(schema)) {
+    if (key.toLowerCase() === low) return key;
+  }
+  return null;
+}
+
+function buildSqlHoverTooltipExtension() {
+  return hoverTooltip(
+    (editorView, pos): Tooltip | null => {
+      const state = editorView.state;
+      const docLen = state.doc.length;
+
+      // 1. Active execution error diagnostic hover takes top priority
+      const errDiag = props.errorDiagnostic;
+      if (errDiag && errDiag.from >= 0 && errDiag.from <= docLen) {
+        const errLine = state.doc.lineAt(Math.min(errDiag.from, docLen));
+        const hoverLine = state.doc.lineAt(Math.min(pos, docLen));
+        if ((pos >= errDiag.from && pos <= errDiag.to) || hoverLine.number === errLine.number) {
+          return {
+            pos: errDiag.from,
+            end: Math.min(docLen, Math.max(errDiag.to, errDiag.from + 1)),
+            above: true,
+            create() {
+              const dom = document.createElement('div');
+              dom.className = 'cm-sql-hover-card is-error';
+              const header = document.createElement('div');
+              header.className = 'cm-sql-hover-title';
+              header.textContent = 'SQL 执行错误';
+              const body = document.createElement('div');
+              body.className = 'cm-sql-hover-msg';
+              body.textContent = errDiag.message;
+              dom.append(header, body);
+              return { dom };
+            },
+          };
+        }
+      }
+
+      if (!isCursorInSqlContext(state, pos)) return null;
+      const schema = props.schemaMap ?? {};
+      if (Object.keys(schema).length === 0) return null;
+
+      const docText = state.doc.toString();
+      const ident = extractHoverIdentifierAtPos(docText, pos, props.engineKey);
+      if (!ident) return null;
+
+      const winStart = Math.max(0, pos - 4096);
+      const winEnd = Math.min(docLen, pos + 1024);
+      const docWindow = docText.slice(winStart, winEnd);
+      const relPos = pos - winStart;
+      const { tables, aliases } = extractReferencedTablesInStatement(docWindow, relPos);
+
+      const renderColumnCard = (tableName: string, meta: ColumnMeta) => {
+        return {
+          pos: ident.from,
+          end: ident.to,
+          above: true,
+          create() {
+            const dom = document.createElement('div');
+            dom.className = 'cm-sql-hover-card';
+
+            const head = document.createElement('div');
+            head.className = 'cm-sql-hover-head';
+            const badge = document.createElement('span');
+            badge.className = 'cm-sql-hover-badge';
+            badge.textContent = meta.isPrimaryKey ? 'PK' : '列';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'cm-sql-hover-name';
+            nameEl.textContent = `${tableName}.${meta.name}`;
+            head.append(badge, nameEl);
+            dom.appendChild(head);
+
+            const typeRow = document.createElement('div');
+            typeRow.className = 'cm-sql-hover-type';
+            const bits = [
+              meta.dataType || 'UNKNOWN',
+              meta.nullable ? 'NULL' : 'NOT NULL',
+              meta.defaultValue !== null && meta.defaultValue !== undefined && meta.defaultValue !== ''
+                ? `DEFAULT ${meta.defaultValue}`
+                : '',
+            ].filter(Boolean);
+            typeRow.textContent = bits.join(' · ');
+            dom.appendChild(typeRow);
+
+            if (meta.comment) {
+              const cmt = document.createElement('div');
+              cmt.className = 'cm-sql-hover-comment';
+              cmt.textContent = meta.comment;
+              dom.appendChild(cmt);
+            }
+            return { dom };
+          },
+        };
+      };
+
+      const renderTableCard = (tableName: string, aliasLabel?: string) => {
+        const cols = props.columnMetaMap?.[tableName] ?? [];
+        const colNames = schema[tableName] ?? [];
+        const tblComment = props.tableCommentMap?.[tableName]?.trim() ?? '';
+        return {
+          pos: ident.from,
+          end: ident.to,
+          above: true,
+          create() {
+            const dom = document.createElement('div');
+            dom.className = 'cm-sql-hover-card';
+
+            const head = document.createElement('div');
+            head.className = 'cm-sql-hover-head';
+            const badge = document.createElement('span');
+            badge.className = 'cm-sql-hover-badge is-table';
+            badge.textContent = '表';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'cm-sql-hover-name';
+            nameEl.textContent = aliasLabel ? `${tableName} (别名 ${aliasLabel})` : tableName;
+            const countEl = document.createElement('span');
+            countEl.className = 'cm-sql-hover-count';
+            countEl.textContent = `${colNames.length} 列`;
+            head.append(badge, nameEl, countEl);
+            dom.appendChild(head);
+
+            if (tblComment) {
+              const cmt = document.createElement('div');
+              cmt.className = 'cm-sql-hover-comment';
+              cmt.textContent = tblComment;
+              dom.appendChild(cmt);
+            }
+
+            const previewCols = cols.length > 0 ? cols.slice(0, 7) : null;
+            if (previewCols && previewCols.length > 0) {
+              const list = document.createElement('div');
+              list.className = 'cm-sql-hover-col-list';
+              for (const c of previewCols) {
+                const row = document.createElement('div');
+                row.className = 'cm-sql-hover-col-row';
+                const cn = document.createElement('span');
+                cn.className = 'cm-sql-hover-col-name';
+                cn.textContent = c.isPrimaryKey ? `🔑 ${c.name}` : c.name;
+                const ct = document.createElement('span');
+                ct.className = 'cm-sql-hover-col-type';
+                ct.textContent = c.dataType;
+                row.append(cn, ct);
+                if (c.comment) {
+                  const cc = document.createElement('span');
+                  cc.className = 'cm-sql-hover-col-cmt';
+                  cc.textContent = c.comment.length > 18 ? `${c.comment.slice(0, 17)}…` : c.comment;
+                  row.appendChild(cc);
+                }
+                list.appendChild(row);
+              }
+              if (cols.length > previewCols.length) {
+                const more = document.createElement('div');
+                more.className = 'cm-sql-hover-hint';
+                more.textContent = `… 还有 ${cols.length - previewCols.length} 列 · Ctrl+点击定位表结构`;
+                list.appendChild(more);
+              } else {
+                const hint = document.createElement('div');
+                hint.className = 'cm-sql-hover-hint';
+                hint.textContent = 'Ctrl+点击定位表结构';
+                list.appendChild(hint);
+              }
+              dom.appendChild(list);
+            } else {
+              const hint = document.createElement('div');
+              hint.className = 'cm-sql-hover-hint';
+              hint.textContent = 'Ctrl+点击定位表结构';
+              dom.appendChild(hint);
+            }
+
+            return { dom };
+          },
+        };
+      };
+
+      // Case A: qualified `alias.col` or `table.col`
+      if (ident.qualifier) {
+        const resolvedTbl = resolveTableInSchema(
+          aliases[ident.qualifier.toLowerCase()] ?? ident.qualifier,
+        );
+        if (resolvedTbl) {
+          const meta = lookupColumnMeta(resolvedTbl, null, ident.word);
+          if (meta) return renderColumnCard(resolvedTbl, meta);
+        }
+      }
+
+      // Case B: table name or table alias (e.g. `FROM users u`, or `u` in `u.id`)
+      const directTable = resolveTableInSchema(ident.word);
+      if (directTable && !ident.qualifier) {
+        return renderTableCard(directTable);
+      }
+      const aliasTarget = resolveTableInSchema(aliases[ident.word.toLowerCase()]);
+      if (aliasTarget && (ident.isQualifier || !ident.qualifier)) {
+        return renderTableCard(aliasTarget, ident.word);
+      }
+
+      // Case C: bare column belonging to a table referenced in the current statement
+      for (const tbl of tables) {
+        const resolvedTbl = resolveTableInSchema(tbl);
+        if (!resolvedTbl) continue;
+        const meta = lookupColumnMeta(resolvedTbl, null, ident.word);
+        if (meta) return renderColumnCard(resolvedTbl, meta);
+      }
+
+      return null;
+    },
+    { hoverTime: 320 },
+  );
+}
+
+const ctrlClickGotoTableHandler = EditorView.domEventHandlers({
+  mousedown(ev, editorView) {
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || ev.shiftKey || ev.button !== 0) {
+      return false;
+    }
+    const pos = editorView.posAtCoords({ x: ev.clientX, y: ev.clientY });
+    if (pos === null || !isCursorInSqlContext(editorView.state, pos)) return false;
+
+    const docText = editorView.state.doc.toString();
+    const ident = extractHoverIdentifierAtPos(docText, pos, props.engineKey);
+    if (!ident) return false;
+
+    let resolved = resolveTableInSchema(ident.word);
+    if (!resolved) {
+      const winStart = Math.max(0, pos - 4096);
+      const winEnd = Math.min(docText.length, pos + 1024);
+      const { aliases } = extractReferencedTablesInStatement(
+        docText.slice(winStart, winEnd),
+        pos - winStart,
+      );
+      resolved = resolveTableInSchema(aliases[ident.word.toLowerCase()]);
+    }
+    if (!resolved) return false;
+
+    ev.preventDefault();
+    emit('goto-table', resolved);
+    return true;
+  },
+});
+
 class InsertColHintWidget extends WidgetType {
   constructor(
     private readonly label: string,
@@ -473,19 +859,70 @@ class InsertColHintWidget extends WidgetType {
 
 function buildInsertDecorations(editorView: EditorView): DecorationSet {
   const state = editorView.state;
-  const stmts = state.field(insertStatementsField, false);
-  if (!stmts || stmts.length === 0) return Decoration.none;
+  const stmts = state.field(insertStatementsField, false) ?? [];
+  const updateStmts = state.field(updateStatementsField, false) ?? [];
+  const sqlStmts = state.field(sqlStatementsField, false) ?? [];
 
   const sel = state.selection.main;
-  const activePair = findActiveInsertPair(stmts, sel.from, sel.to);
+  const activePair = stmts.length > 0 ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
+  const activeUpdatePair =
+    !activePair && updateStmts.length > 0 ? findActiveUpdatePair(updateStmts, sel.from, sel.to) : null;
   const showInlineHints = props.insertHints !== false;
 
   const entries: Array<{ from: number; to: number; side: number; deco: Decoration }> = [];
   const docLen = state.doc.length;
+  const visible = editorView.visibleRanges;
+
+  // 0a. Active SQL statement line highlight (when document contains 2+ statements so Ctrl+Enter scope is unmistakable)
+  if (sqlStmts.length >= 2) {
+    const activeStmt = findStatementAtOffset(sqlStmts, sel.head, state.doc.toString());
+    if (activeStmt) {
+      const sLine = Math.max(1, Math.min(activeStmt.startLine, state.doc.lines));
+      const eLine = Math.max(sLine, Math.min(activeStmt.endLine, state.doc.lines));
+      for (let ln = sLine; ln <= eLine; ln += 1) {
+        const lineInfo = state.doc.line(ln);
+        let inVis = false;
+        for (const vr of visible) {
+          if (lineInfo.to >= vr.from && lineInfo.from <= vr.to) {
+            inVis = true;
+            break;
+          }
+        }
+        if (!inVis) continue;
+        entries.push({
+          from: lineInfo.from,
+          to: lineInfo.from,
+          side: -1000,
+          deco: Decoration.line({ class: 'cm-active-stmt-line' }),
+        });
+      }
+    }
+  }
+
+  // 0b. Execution error diagnostic underline + error line tint
+  const errDiag = props.errorDiagnostic;
+  if (errDiag && errDiag.from >= 0 && errDiag.from < docLen) {
+    const errLine = state.doc.lineAt(Math.min(errDiag.from, docLen));
+    entries.push({
+      from: errLine.from,
+      to: errLine.from,
+      side: -999,
+      deco: Decoration.line({ class: 'cm-sql-error-line' }),
+    });
+    const mFrom = Math.max(0, Math.min(errDiag.from, docLen));
+    const mTo = Math.max(mFrom, Math.min(errDiag.to, docLen));
+    if (mTo > mFrom) {
+      entries.push({
+        from: mFrom,
+        to: mTo,
+        side: 0,
+        deco: Decoration.mark({ class: 'cm-sql-error-mark' }),
+      });
+    }
+  }
 
   // 1. Inline column-name pills before each value inside visible viewport ranges
-  if (showInlineHints) {
-    const visible = editorView.visibleRanges;
+  if (showInlineHints && stmts.length > 0) {
     for (const stmt of stmts) {
       let stmtVisible = false;
       for (const vr of visible) {
@@ -575,7 +1012,59 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
     }
   }
 
-  // 2. Paired column <-> value highlighting (DataGrip style: works regardless of inline hint toggle)
+  // 1b. UPDATE ... SET inline column type/comment hint pill (when column metadata is loaded)
+  if (showInlineHints && updateStmts.length > 0 && props.columnMetaMap) {
+    for (const uStmt of updateStmts) {
+      let uVis = false;
+      for (const vr of visible) {
+        if (uStmt.to >= vr.from && uStmt.from <= vr.to) {
+          uVis = true;
+          break;
+        }
+      }
+      if (!uVis) continue;
+      for (const a of uStmt.assignments) {
+        if (a.valFrom < 0 || a.valFrom > docLen || a.valFrom >= a.valTo) continue;
+        let inVis = false;
+        for (const vr of visible) {
+          if (a.valFrom >= vr.from && a.valFrom <= vr.to) {
+            inVis = true;
+            break;
+          }
+        }
+        if (!inVis) continue;
+        const meta = lookupColumnMeta(a.tableName, a.schemaName, a.columnName);
+        if (!meta) continue;
+        const cmt = meta.comment?.trim() ?? '';
+        const rawPill = cmt
+          ? `${cmt.length > 12 ? `${cmt.slice(0, 11)}…` : cmt} · ${meta.dataType}`
+          : meta.dataType;
+        if (!rawPill) continue;
+        const isActiveU = activeUpdatePair?.assignment === a;
+        const tip = `UPDATE 字段 ${a.index + 1}/${a.totalAssignments}: ${a.tableName}.${a.columnName} (${meta.dataType}${meta.isPrimaryKey ? ' · PK' : ''})${cmt ? ` · ${cmt}` : ''} — Ctrl+点击定位到列名`;
+        entries.push({
+          from: a.valFrom,
+          to: a.valFrom,
+          side: -1,
+          deco: Decoration.widget({
+            widget: new InsertColHintWidget(
+              rawPill,
+              isActiveU,
+              false,
+              true,
+              tip,
+              a.valFrom,
+              a.colFrom,
+              a.colTo,
+            ),
+            side: -1,
+          }),
+        });
+      }
+    }
+  }
+
+  // 2. Paired column <-> value highlighting (INSERT & UPDATE)
   if (activePair) {
     if (activePair.activeSide === 'value') {
       const col = activePair.columnSpan;
@@ -607,6 +1096,23 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
           });
         }
       }
+    }
+  } else if (activeUpdatePair) {
+    const a = activeUpdatePair.assignment;
+    if (activeUpdatePair.activeSide === 'value' && a.colFrom < a.colTo && a.colTo <= docLen) {
+      entries.push({
+        from: a.colFrom,
+        to: a.colTo,
+        side: 0,
+        deco: Decoration.mark({ class: 'cm-insert-pair-col' }),
+      });
+    } else if (activeUpdatePair.activeSide === 'column' && a.valFrom < a.valTo && a.valTo <= docLen) {
+      entries.push({
+        from: a.valFrom,
+        to: a.valTo,
+        side: 0,
+        deco: Decoration.mark({ class: 'cm-insert-pair-val' }),
+      });
     }
   }
 
@@ -647,11 +1153,52 @@ function computeInsertSelectionTooltip(state: EditorState): Tooltip | null {
   if (sel.empty) return null;
   if (completionStatus(state) === 'active') return null;
 
-  const stmts = state.field(insertStatementsField, false);
-  if (!stmts || stmts.length === 0) return null;
-
-  const pair = findActiveInsertPair(stmts, sel.from, sel.to);
-  if (!pair) return null;
+  const stmts = state.field(insertStatementsField, false) ?? [];
+  const pair = stmts.length > 0 ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
+  if (!pair) {
+    // Fallback: UPDATE ... SET col = val double-click tooltip
+    const updateStmts = state.field(updateStatementsField, false) ?? [];
+    const uPair = updateStmts.length > 0 ? findActiveUpdatePair(updateStmts, sel.from, sel.to) : null;
+    if (!uPair) return null;
+    const a = uPair.assignment;
+    const meta = lookupColumnMeta(a.tableName, a.schemaName, a.columnName);
+    const qualifiedTable = a.schemaName ? `${a.schemaName}.${a.tableName}` : a.tableName;
+    return {
+      pos: sel.from,
+      end: sel.to,
+      above: true,
+      create() {
+        const dom = document.createElement('div');
+        dom.className = 'cm-insert-pair-tooltip';
+        const idxBadge = document.createElement('span');
+        idxBadge.className = 'cm-insert-tip-idx';
+        idxBadge.textContent = `SET ${a.index + 1}/${a.totalAssignments}`;
+        dom.appendChild(idxBadge);
+        const colNameEl = document.createElement('span');
+        colNameEl.className = 'cm-insert-tip-col';
+        colNameEl.textContent = a.columnName;
+        dom.appendChild(colNameEl);
+        if (meta?.dataType) {
+          const typeEl = document.createElement('span');
+          typeEl.className = 'cm-insert-tip-meta';
+          typeEl.textContent = meta.isPrimaryKey ? `${meta.dataType} · PK` : meta.dataType;
+          dom.appendChild(typeEl);
+        }
+        if (meta?.comment) {
+          const cmtEl = document.createElement('span');
+          cmtEl.className = 'cm-insert-tip-comment';
+          cmtEl.textContent = meta.comment.length > 28 ? `${meta.comment.slice(0, 27)}…` : meta.comment;
+          cmtEl.title = meta.comment;
+          dom.appendChild(cmtEl);
+        }
+        const tblEl = document.createElement('span');
+        tblEl.className = 'cm-insert-tip-table';
+        tblEl.textContent = qualifiedTable;
+        dom.appendChild(tblEl);
+        return { dom };
+      },
+    };
+  }
 
   const meta = lookupColumnMeta(pair.statement.tableName, pair.statement.schemaName, pair.columnName);
   const jumpRange = getPairedJumpRange(pair);
@@ -898,6 +1445,9 @@ function emitCursorTelemetry(state: EditorState) {
     : state.doc.lineAt(sel.to).number - state.doc.lineAt(sel.from).number + 1;
   const stmts = state.field(insertStatementsField, false);
   const activeInsertPair = stmts ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
+  const sqlStmts = state.field(sqlStatementsField, false) ?? [];
+  const activeStmt =
+    sqlStmts.length > 0 ? findStatementAtOffset(sqlStmts, sel.head, state.doc.toString()) : null;
 
   emit('cursor-change', {
     line: lineInfo.number,
@@ -909,6 +1459,14 @@ function emitCursorTelemetry(state: EditorState) {
     selectedChars: selectedText.length,
     selectedLines,
     insertPair: buildInsertCursorSummary(activeInsertPair),
+    activeStatement: activeStmt
+      ? {
+          from: activeStmt.from,
+          to: activeStmt.to,
+          startLine: activeStmt.startLine,
+          endLine: activeStmt.endLine,
+        }
+      : null,
   });
 }
 
@@ -1205,6 +1763,23 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
     }
   }
 
+  // 3b. UPDATE <table> SET col completion: strictly scope columns to the UPDATE target table
+  const updateSetTable = detectUpdateSetColumnTarget(docWindow.slice(0, relPos));
+  if (updateSetTable && tableNames.length > 0) {
+    const colWord = context.matchBefore(/[`"]?[A-Za-z0-9_$]*$/);
+    const typedCol = colWord?.text ?? '';
+    if (typedCol.length > 0 || context.explicit) {
+      const colOpts = buildColumnCompletionsForTables(schema, [updateSetTable], 96);
+      if (colOpts.length > 0) {
+        return {
+          from: context.pos - typedCol.length,
+          options: colOpts,
+          validFor: /^[`"]?[A-Za-z0-9_$]*$/,
+        };
+      }
+    }
+  }
+
   // 4. SQL Live Templates + Columns of tables referenced in current statement
   const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_]*/);
   if (!word && !context.explicit) return null;
@@ -1344,6 +1919,7 @@ onMounted(() => {
         ]),
       ),
       lineNumbers(),
+      runStatementGutter,
       highlightActiveLineGutter(),
       highlightSpecialChars(),
       history(),
@@ -1376,8 +1952,12 @@ onMounted(() => {
       fontCompartment.of(buildFontExtension()),
       wrapCompartment.of(buildWrapExtension()),
       insertStatementsField,
+      sqlStatementsField,
+      updateStatementsField,
       insertHintsDecorationsPlugin,
       insertTooltipField,
+      buildSqlHoverTooltipExtension(),
+      ctrlClickGotoTableHandler,
       EditorView.updateListener.of((update) => {
         if (update.docChanged && !syncingFromProp) {
           const nextText = update.state.doc.toString();
@@ -1449,7 +2029,7 @@ watch(
 );
 
 watch(
-  () => props.insertHints,
+  [() => props.insertHints, () => props.errorDiagnostic],
   () => {
     if (!view) return;
     view.dispatch({
@@ -1572,7 +2152,12 @@ function expandTemplate(tpl: SqlLiveTemplate) {
   expandLiveTemplate(view, tpl, sel.from, sel.to);
 }
 
-defineExpose({ jumpToLine, jumpToRange, insertText, focus, replaceSelection, expandTemplate });
+function getStatements(): SqlStatementRange[] {
+  if (!view) return [];
+  return view.state.field(sqlStatementsField, false) ?? [];
+}
+
+defineExpose({ jumpToLine, jumpToRange, insertText, focus, replaceSelection, expandTemplate, getStatements });
 
 onBeforeUnmount(() => {
   if (schemaReconfigureTimer !== null) {

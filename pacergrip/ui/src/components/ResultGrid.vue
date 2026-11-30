@@ -94,6 +94,9 @@ export interface ConsoleLogEntry {
   summary: string;
   detail?: string;
   durationMs?: number;
+  sourceTabId?: string;
+  errorFrom?: number;
+  errorTo?: number;
 }
 
 export interface GridMutationPreviewPayload {
@@ -155,6 +158,7 @@ const emit = defineEmits<{
   (e: 'clear-console-logs', projectId: string): void;
   (e: 'run-console-sql', sql: string): void;
   (e: 'send-sql-to-editor', sql: string): void;
+  (e: 'jump-to-editor-range', payload: { tabId?: string; from: number; to: number }): void;
   (e: 'rerun-result', tab: ResultTabItem, silent?: boolean): void;
   (
     e: 'server-query-page',
@@ -2014,6 +2018,44 @@ function headerComment(col: string): string {
   return meta?.comment?.trim() ?? '';
 }
 
+function scrollCellIntoView(dispRow: number) {
+  const el = gridScrollRef.value;
+  if (!el) return;
+  const headerOffset = 34;
+  const rowTop = dispRow * VIRTUAL_ROW_HEIGHT;
+  const rowBottom = rowTop + VIRTUAL_ROW_HEIGHT;
+  if (rowTop < el.scrollTop) {
+    el.scrollTop = rowTop;
+  } else if (rowBottom + headerOffset > el.scrollTop + el.clientHeight) {
+    el.scrollTop = Math.max(0, rowBottom + headerOffset - el.clientHeight);
+  }
+}
+
+function moveGridCursor(nextRow: number, nextCol: number, extendSelection: boolean) {
+  const rows = displayedRows.value;
+  const cols = orderedDisplayCols.value;
+  if (rows.length === 0 || cols.length === 0) return;
+
+  const r = Math.max(0, Math.min(nextRow, rows.length - 1));
+  const c = Math.max(0, Math.min(nextCol, cols.length - 1));
+  const rowItem = rows[r];
+  const colName = cols[c];
+  if (!rowItem || !colName) return;
+
+  selectedIsInserted.value = false;
+  selectedRowOrigIdx.value = rowItem.origIdx;
+  selectedColName.value = colName;
+  syncValueViewerDraft();
+
+  if (extendSelection && rangeAnchor.value) {
+    rangeEnd.value = { dispRow: r, colIdx: c };
+  } else {
+    rangeAnchor.value = { dispRow: r, colIdx: c };
+    rangeEnd.value = { dispRow: r, colIdx: c };
+  }
+  scrollCellIntoView(r);
+}
+
 function handleGridKeydown(ev: KeyboardEvent) {
   if (editingCell.value) return;
   const tgt = ev.target;
@@ -2033,6 +2075,71 @@ function handleGridKeydown(ev: KeyboardEvent) {
     }
     return;
   }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'a' || ev.key === 'A')) {
+    const rows = displayedRows.value;
+    const cols = orderedDisplayCols.value;
+    if (rows.length > 0 && cols.length > 0) {
+      ev.preventDefault();
+      rangeAnchor.value = { dispRow: 0, colIdx: 0 };
+      rangeEnd.value = { dispRow: rows.length - 1, colIdx: cols.length - 1 };
+      selectedIsInserted.value = false;
+      selectedRowOrigIdx.value = rows[0].origIdx;
+      selectedColName.value = cols[0];
+      syncValueViewerDraft();
+    }
+    return;
+  }
+
+  // Arrow keys, Shift+Arrows (range extend), Tab/Shift+Tab, Home/End cell navigation
+  if (
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ev.altKey &&
+    (ev.key === 'ArrowUp' ||
+      ev.key === 'ArrowDown' ||
+      ev.key === 'ArrowLeft' ||
+      ev.key === 'ArrowRight' ||
+      ev.key === 'Tab' ||
+      ev.key === 'Home' ||
+      ev.key === 'End')
+  ) {
+    const rows = displayedRows.value;
+    const cols = orderedDisplayCols.value;
+    if (rows.length === 0 || cols.length === 0) return;
+    ev.preventDefault();
+
+    let curRow = rangeEnd.value?.dispRow ?? -1;
+    let curCol = rangeEnd.value?.colIdx ?? -1;
+    if (curRow < 0 || curCol < 0) {
+      const foundRow = rows.findIndex((r) => r.origIdx === selectedRowOrigIdx.value);
+      curRow = foundRow >= 0 ? foundRow : 0;
+      curCol = colOrderIndexMap.value.get(selectedColName.value) ?? 0;
+    }
+
+    if (ev.key === 'ArrowUp') {
+      moveGridCursor(curRow - 1, curCol, ev.shiftKey);
+    } else if (ev.key === 'ArrowDown') {
+      moveGridCursor(curRow + 1, curCol, ev.shiftKey);
+    } else if (ev.key === 'ArrowLeft') {
+      moveGridCursor(curRow, curCol - 1, ev.shiftKey);
+    } else if (ev.key === 'ArrowRight') {
+      moveGridCursor(curRow, curCol + 1, ev.shiftKey);
+    } else if (ev.key === 'Home') {
+      moveGridCursor(curRow, 0, ev.shiftKey);
+    } else if (ev.key === 'End') {
+      moveGridCursor(curRow, cols.length - 1, ev.shiftKey);
+    } else if (ev.key === 'Tab') {
+      if (ev.shiftKey) {
+        if (curCol > 0) moveGridCursor(curRow, curCol - 1, false);
+        else if (curRow > 0) moveGridCursor(curRow - 1, cols.length - 1, false);
+      } else {
+        if (curCol < cols.length - 1) moveGridCursor(curRow, curCol + 1, false);
+        else if (curRow < rows.length - 1) moveGridCursor(curRow + 1, 0, false);
+      }
+    }
+    return;
+  }
+
   if (ev.key === 'F2' || (ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey)) {
     if (!currentResult.value || !selectedColName.value) return;
     if (isTargetView.value) {
@@ -4255,6 +4362,21 @@ function exportQuickChartSvg() {
                   @click="copyText(formatLogEntryAsText(entry))"
                 >
                   <IdeIcon name="copy" :size="11" /> 复制
+                </button>
+                <button
+                  v-if="entry.level === 'error' && entry.errorFrom !== undefined"
+                  class="cell-inline-btn"
+                  style="color: var(--prod)"
+                  title="在 SQL 编辑器中定位报错位置"
+                  @click="
+                    emit('jump-to-editor-range', {
+                      tabId: entry.sourceTabId,
+                      from: entry.errorFrom!,
+                      to: entry.errorTo ?? entry.errorFrom!,
+                    })
+                  "
+                >
+                  🎯 定位错误
                 </button>
                 <button
                   v-if="entry.level === 'sql' && entry.detail"

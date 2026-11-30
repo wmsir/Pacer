@@ -255,6 +255,7 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { normalizeSql } from '../utils/sqlNormalize'
+import { analyzeSqlStatements, type SqlRiskLevel } from '../utils/sqlRiskAnalyzer'
 import {
   findActiveInsertPair,
   parseInsertStatements,
@@ -309,8 +310,9 @@ const isDarkTheme = ref(false)
 export interface RiskItem {
   line: number
   col: number
-  endCol?: number
-  level: 'HIGH' | 'MEDIUM' | 'LOW'
+  endLine: number
+  endCol: number
+  level: SqlRiskLevel
   levelText: string
   snippet: string
   reason: string
@@ -333,30 +335,21 @@ const filteredRiskItems = computed(() => {
   return riskItems.value.filter(i => i.level === filterRiskLevel.value)
 })
 
+// 词法感知 SQL 语句统计与风险分析结果
+const sqlAnalysis = computed(() => analyzeSqlStatements(props.modelValue || ''))
+
 // 统计信息
 const editorStats = computed(() => {
   const text = props.modelValue || ''
-  const lines = text.split('\n')
+  const lines = text.split(/\r?\n/)
   const lineCount = lines.length
   const charCount = text.length
-
-  const statements = text
-    .split(';')
-    .map(s => s.trim())
-    .filter(s => s.length > 0)
-
-  let dmlCount = 0
-  statements.forEach(stmt => {
-    const s = stmt.toUpperCase()
-    if (s.startsWith('INSERT') || s.startsWith('UPDATE') || s.startsWith('DELETE')) {
-      dmlCount++
-    }
-  })
+  const { stmtCount, dmlCount } = sqlAnalysis.value
 
   return {
     lineCount,
     charCount,
-    stmtCount: statements.length,
+    stmtCount,
     dmlCount,
     riskCount: riskItems.value.length
   }
@@ -441,9 +434,14 @@ const handleThemeChange = () => {
   applyTheme()
 }
 
-// 静态 SQL 风险审查引擎 (根据规则标定高/中/低三级风险与行号)
+const mapRiskSeverity = (level: SqlRiskLevel): monaco.MarkerSeverity => {
+  if (level === 'HIGH') return monaco.MarkerSeverity.Error
+  if (level === 'MEDIUM') return monaco.MarkerSeverity.Warning
+  return monaco.MarkerSeverity.Info
+}
+
+// 静态 SQL 风险审查引擎（词法感知语句级规则，精确标定行列范围）
 const analyzeSqlRisks = (sql: string) => {
-  const items: RiskItem[] = []
   if (!sql.trim()) {
     riskItems.value = []
     if (editorInstance) {
@@ -453,155 +451,42 @@ const analyzeSqlRisks = (sql: string) => {
     return
   }
 
-  const lines = sql.split('\n')
-
-  lines.forEach((lineText, idx) => {
-    const lineNum = idx + 1
-    const trimmed = lineText.trim()
-    const upper = trimmed.toUpperCase()
-
-    // 忽略纯注释或空行
-    if (!trimmed || trimmed.startsWith('--') || trimmed.startsWith('#') || trimmed.startsWith('/*')) {
-      return
-    }
-
-    // 1. 高危检查 (HIGH - 红色 Error)
-    if (upper.includes('DROP TABLE') || upper.includes('DROP DATABASE')) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: lineText.length + 1,
-        level: 'HIGH',
-        levelText: '高风险 (拦截)',
-        snippet: trimmed.slice(0, 50),
-        reason: '检测到破坏性 DROP 指令，将彻底销毁物理表/库，不可恢复！',
-        suggestion: '严禁在线执行 DROP。建议将物理表更名为 _bak 备份表，或提交 DBA 离线归档流程。',
-        severity: monaco.MarkerSeverity.Error
-      })
-    } else if (upper.includes('TRUNCATE TABLE') || upper.startsWith('TRUNCATE ')) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: lineText.length + 1,
-        level: 'HIGH',
-        levelText: '高风险 (拦截)',
-        snippet: trimmed.slice(0, 50),
-        reason: '检测到 TRUNCATE 指令，将重置数据页并绕过行级事务日志，数据无法恢复！',
-        suggestion: '如需清空数据，请使用带 WHERE 条件与 LIMIT 的分批 DELETE 语句。',
-        severity: monaco.MarkerSeverity.Error
-      })
-    } else if (upper.startsWith('DELETE ') && !upper.includes('WHERE')) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: lineText.length + 1,
-        level: 'HIGH',
-        levelText: '高风险 (无条件删除)',
-        snippet: trimmed.slice(0, 50),
-        reason: 'DELETE 语句缺少 WHERE 过滤子句，执行将清空整张表全部行数据！',
-        suggestion: '必须补充明确的 WHERE 条件主键范围，并在上方添加 -- 1 安全行数注释。',
-        severity: monaco.MarkerSeverity.Error
-      })
-    } else if (upper.startsWith('UPDATE ') && upper.includes('SET') && !upper.includes('WHERE')) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: lineText.length + 1,
-        level: 'HIGH',
-        levelText: '高风险 (无条件更新)',
-        snippet: trimmed.slice(0, 50),
-        reason: 'UPDATE 语句缺少 WHERE 过滤子句，执行将全表字段覆盖更新！',
-        suggestion: '必须严格指定 WHERE 匹配字段；单条更新务必加上主键 ID。',
-        severity: monaco.MarkerSeverity.Error
-      })
-    } else if (upper.includes('ALTER TABLE') && upper.includes('DROP COLUMN')) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: lineText.length + 1,
-        level: 'HIGH',
-        levelText: '高风险 (删除字段)',
-        snippet: trimmed.slice(0, 50),
-        reason: '线上删除表字段容易引发存量应用读取报 Unknown column 错误！',
-        suggestion: '需分步执行：先将应用层涉及字段的代码下线，并确认无依赖后再执行 DDL。',
-        severity: monaco.MarkerSeverity.Error
-      })
-    }
-
-    // 2. 中危检查 (MEDIUM - 黄色 Warning)
-    else if (upper.includes('SELECT *') || upper.startsWith('SELECT *')) {
-      items.push({
-        line: lineNum,
-        col: lineText.indexOf('*') + 1 || 1,
-        endCol: lineText.length + 1,
-        level: 'MEDIUM',
-        levelText: '中风险 (全字段查询)',
-        snippet: trimmed.slice(0, 50),
-        reason: '使用 SELECT * 会加载大字段与无用列，浪费带宽并导致无法使用覆盖索引。',
-        suggestion: '列出显式所需的字段名称清单 (如 id, name, status)。',
-        severity: monaco.MarkerSeverity.Warning
-      })
-    } else if (upper.includes('ALTER TABLE') && upper.includes('ADD') && !upper.includes('ALGORITHM')) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: lineText.length + 1,
-        level: 'MEDIUM',
-        levelText: '中风险 (大表锁表隐患)',
-        snippet: trimmed.slice(0, 50),
-        reason: '大表加字段未显式指定 ALGORITHM=INPLACE 可能触发 Copy Table 导致锁表。',
-        suggestion: '建议在末尾指定 ALGORITHM=INPLACE, LOCK=NONE，或使用 gh-ost / pt-osc 变更。',
-        severity: monaco.MarkerSeverity.Warning
-      })
-    } else if ((upper.startsWith('UPDATE') || upper.startsWith('DELETE')) && !upper.includes('--')) {
-      // 检查前一行或自身是否包含 -- 预期影响行数
-      const prevLine = idx > 0 ? lines[idx - 1].trim() : ''
-      if (!prevLine.startsWith('--')) {
-        items.push({
-          line: lineNum,
-          col: 1,
-          endCol: lineText.length + 1,
-          level: 'MEDIUM',
-          levelText: '中风险 (未指定影响行)',
-          snippet: trimmed.slice(0, 50),
-          reason: 'DML 语句缺少预期影响行数声明注释，无法激活 PacerSQL 事务级精准防爆保护。',
-          suggestion: '请在语句上方增加 "-- 预期行数" (例如: -- 1) 注释。',
-          severity: monaco.MarkerSeverity.Warning
-        })
-      }
-    }
-
-    // 3. 低危建议 (LOW - 蓝色/绿色 Info)
-    else if (/(select|insert|update|delete|from|where|into|values)\s/i.test(trimmed) && /[a-z]/.test(trimmed.slice(0, 6))) {
-      items.push({
-        line: lineNum,
-        col: 1,
-        endCol: 10,
-        level: 'LOW',
-        levelText: '低风险 (书写规范)',
-        snippet: trimmed.slice(0, 40),
-        reason: 'SQL 关键字使用了小写，不符合企业级标准 SQL 规范。',
-        suggestion: '建议将 SELECT, INSERT, UPDATE, DELETE 等关键字统一转为大写。',
-        severity: monaco.MarkerSeverity.Info,
-        autoFix: () => handleFormatSql()
-      })
-    }
-  })
+  const { risks } = analyzeSqlStatements(sql)
+  const items: RiskItem[] = risks.map(item => ({
+    line: item.line,
+    col: item.col,
+    endLine: item.endLine,
+    endCol: item.endCol,
+    level: item.level,
+    levelText: item.levelText,
+    snippet: item.snippet,
+    reason: item.reason,
+    suggestion: item.suggestion,
+    severity: mapRiskSeverity(item.level),
+    autoFix: item.canAutoFix ? () => handleFormatSql() : undefined,
+  }))
 
   riskItems.value = items
 
-  // 在 Monaco Editor 中标定风险行波浪线与 Gutter
+  // 在 Monaco Editor 中标定风险波浪线与 Gutter
   if (editorInstance) {
     const model = editorInstance.getModel()
     if (model) {
-      const markers: monaco.editor.IMarkerData[] = items.map(item => ({
-        startLineNumber: item.line,
-        startColumn: item.col,
-        endLineNumber: item.line,
-        endColumn: item.endCol || (model.getLineMaxColumn(item.line)),
-        message: `[${item.levelText}] ${item.reason} ➔ 建议：${item.suggestion}`,
-        severity: item.severity
-      }))
+      const maxLine = model.getLineCount()
+      const markers: monaco.editor.IMarkerData[] = items.map(item => {
+        const startLineNumber = Math.min(Math.max(1, item.line), maxLine)
+        const endLineNumber = Math.min(Math.max(startLineNumber, item.endLine), maxLine)
+        const startColumn = Math.min(Math.max(1, item.col), model.getLineMaxColumn(startLineNumber))
+        const endColumn = Math.min(Math.max(startColumn, item.endCol), model.getLineMaxColumn(endLineNumber))
+        return {
+          startLineNumber,
+          startColumn,
+          endLineNumber,
+          endColumn,
+          message: `[${item.levelText}] ${item.reason} ➔ 建议：${item.suggestion}`,
+          severity: item.severity,
+        }
+      })
       monaco.editor.setModelMarkers(model, 'pacer-risk', markers)
     }
   }

@@ -132,6 +132,11 @@ import {
   useKeymap,
 } from './utils/keymap';
 import { useLiveTemplates, type SqlLiveTemplate } from './utils/liveTemplates';
+import {
+  parseSqlErrorDiagnostic,
+  splitSqlStatementsWithRanges,
+  type SqlErrorDiagnostic,
+} from './utils/sqlIntel';
 import CodeEditor, { type EditorCursorTelemetry } from './components/CodeEditor.vue';
 import DatabaseTree, {
   type ConnectionHealthInfo,
@@ -924,6 +929,14 @@ function handleEnsureActiveSchemaLoaded() {
   }
 }
 
+const errorDiagnosticByTab = reactive<Record<string, SqlErrorDiagnostic | null>>({});
+
+interface StatementSourceTrack {
+  tabId: string;
+  offsets: number[];
+  docLength: number;
+}
+
 function handleEditorTablePicked(tableName: string) {
   const prof = activeProfile.value;
   const db = activeTab.value?.dbName || selectedDbName.value;
@@ -932,6 +945,30 @@ function handleEditorTablePicked(tableName: string) {
   if (!columnsByKey[cKey]) {
     void loadTableMetadata(prof, db, tableName);
   }
+}
+
+async function handleGotoTableFromEditor(tableName: string) {
+  const prof = activeProfile.value;
+  const db = activeTab.value?.dbName || selectedDbName.value;
+  if (!prof || !db || !tableName) {
+    setStatus('请先选择目标数据源与数据库后再跳转表结构', true);
+    return;
+  }
+  leftTool.value = 'database';
+  await selectTableNode(prof, db, tableName);
+  setStatus(`已定位到数据表: ${db}.${tableName}`);
+}
+
+function handleJumpToEditorRange(payload: { tabId?: string; from: number; to: number }) {
+  if (payload.tabId && payload.tabId !== activeTabId.value) {
+    const found = tabs.value.find((t) => t.id === payload.tabId);
+    if (found) {
+      activeTabId.value = found.id;
+    }
+  }
+  window.setTimeout(() => {
+    editorRef.value?.jumpToRange(payload.from, payload.to);
+  }, 0);
 }
 
 function handleQuickExpandLiveTemplate(tpl: SqlLiveTemplate) {
@@ -953,6 +990,7 @@ const pendingParamExec = ref<{
   label: string;
   profile: ConnectionProfile;
   dbName: string;
+  sourceTrack?: StatementSourceTrack;
 } | null>(null);
 const passwordProfile = ref<ConnectionProfile | null>(null);
 const pendingAfterPassword = ref<(() => Promise<void>) | null>(null);
@@ -1041,6 +1079,9 @@ function pushProjectLog(opts: {
   summary: string;
   detail?: string;
   durationMs?: number;
+  sourceTabId?: string;
+  errorFrom?: number;
+  errorTo?: number;
 }) {
   const defaultPid = projects.value[0]?.id || 'default-project';
   const pid = opts.projectId || (opts.profileId ? activeProjectId.value : defaultPid) || defaultPid;
@@ -1056,6 +1097,9 @@ function pushProjectLog(opts: {
     summary: opts.summary,
     detail: opts.detail,
     durationMs: opts.durationMs,
+    sourceTabId: opts.sourceTabId,
+    errorFrom: opts.errorFrom,
+    errorTo: opts.errorTo,
   });
   if (consoleLogs.value.length > 1200) {
     consoleLogs.value.splice(0, consoleLogs.value.length - 1200);
@@ -1099,6 +1143,9 @@ function updateTabContentByTarget(tab: EditorTab | null | undefined, next: strin
   tab.byteSize = estimateUtf8Bytes(next);
   tab.cursor.lineCount = countLines(next);
   tab.cursor.charCount = next.length;
+  if (errorDiagnosticByTab[tab.id]) {
+    errorDiagnosticByTab[tab.id] = null;
+  }
   scheduleAstInspect();
   scheduleSaveSession();
 }
@@ -3097,6 +3144,26 @@ async function runSplitEditor(runAll: boolean) {
   await executeEditorTabSource(tab, prof, runAll);
 }
 
+async function handleRunGutterStatement(
+  targetTab: EditorTab | null | undefined,
+  payload: { sql: string; from: number; to: number },
+) {
+  if (!targetTab) return;
+  const prof =
+    connections.value.find((c) => c.id === targetTab.profileId) ?? activeProfile.value;
+  if (!prof) {
+    setStatus('请先在顶部工具栏选择一个目标数据源', true);
+    return;
+  }
+  const sql = payload.sql.trim();
+  if (!sql) return;
+  await runStatementsWithGuard([sql], targetTab.title, prof, targetTab.dbName, false, {
+    tabId: targetTab.id,
+    offsets: [payload.from],
+    docLength: targetTab.content.length,
+  });
+}
+
 async function executeEditorTabSource(tab: EditorTab, prof: ConnectionProfile, runAll: boolean) {
   const isRedis = isRedisProfile(prof);
 
@@ -3104,11 +3171,16 @@ async function executeEditorTabSource(tab: EditorTab, prof: ConnectionProfile, r
   const selected = tab.cursor.selectedText.trim();
   if (!runAll && selected) {
     const stmts = isRedis ? splitRedisCommands(selected) : [selected];
+    const approxIdx = tab.content.indexOf(selected);
     await runStatementsWithGuard(
       stmts.length > 0 ? stmts : [selected],
       isRedis ? '选中 Redis 命令' : '选中 SQL',
       prof,
       tab.dbName,
+      false,
+      approxIdx >= 0
+        ? { tabId: tab.id, offsets: [approxIdx], docLength: tab.content.length }
+        : undefined,
     );
     return;
   }
@@ -3174,19 +3246,40 @@ async function executeEditorTabSource(tab: EditorTab, prof: ConnectionProfile, r
       setStatus('当前编辑器为空，无可执行的 SQL 语句', true);
       return;
     }
-    await runStatementsWithGuard([toRun], tab.title, prof, tab.dbName);
+    const stmtFrom =
+      tab.cursor.activeStatement?.from ?? Math.max(0, tab.content.indexOf(toRun));
+    await runStatementsWithGuard([toRun], tab.title, prof, tab.dbName, false, {
+      tabId: tab.id,
+      offsets: [stmtFrom],
+      docLength: tab.content.length,
+    });
   } else {
     const full = tab.content.trim();
     if (!full) {
       setStatus('当前脚本为空', true);
       return;
     }
+    const localRanges = splitSqlStatementsWithRanges(tab.content, {
+      engineKey,
+      fileKind: tab.fileKind,
+    });
     const analysis = await analyzeSql(full, engineKey);
     const stmts =
       analysis.statements.length > 0
         ? analysis.statements.map((s) => s.sql.trim()).filter(Boolean)
-        : [full];
-    await runStatementsWithGuard(stmts, tab.title, prof, tab.dbName);
+        : localRanges.length > 0
+          ? localRanges.map((r) => r.sql)
+          : [full];
+    const offsets = stmts.map((s, idx) => {
+      if (localRanges[idx]) return localRanges[idx].from;
+      const found = tab.content.indexOf(s);
+      return found >= 0 ? found : 0;
+    });
+    await runStatementsWithGuard(stmts, tab.title, prof, tab.dbName, false, {
+      tabId: tab.id,
+      offsets,
+      docLength: tab.content.length,
+    });
   }
 }
 
@@ -3215,6 +3308,7 @@ async function runStatementsWithGuard(
   profile: ConnectionProfile,
   dbName: string,
   skipParams = false,
+  sourceTrack?: StatementSourceTrack,
 ) {
   const isRedis = isRedisProfile(profile);
   const joined = statements.join(isRedis ? '\n' : ';\n');
@@ -3229,7 +3323,7 @@ async function runStatementsWithGuard(
         statements,
         params,
       };
-      pendingParamExec.value = { label, profile, dbName };
+      pendingParamExec.value = { label, profile, dbName, sourceTrack };
       activeModal.value = 'params';
       return;
     }
@@ -3314,12 +3408,13 @@ async function runStatementsWithGuard(
       sql: joined,
       warnings: warnings.map((w) => ({ code: w.code, level: w.level, message: w.message })),
     };
-    pendingDangerAction.value = () => executeStatementsBatch(statements, label, profile, dbName);
+    pendingDangerAction.value = () =>
+      executeStatementsBatch(statements, label, profile, dbName, undefined, sourceTrack);
     activeModal.value = 'danger';
     return;
   }
 
-  await executeStatementsBatch(statements, label, profile, dbName);
+  await executeStatementsBatch(statements, label, profile, dbName, undefined, sourceTrack);
 }
 
 async function handleConfirmParams(boundStatements: string[]) {
@@ -3327,7 +3422,14 @@ async function handleConfirmParams(boundStatements: string[]) {
   const meta = pendingParamExec.value;
   pendingParamExec.value = null;
   if (!meta) return;
-  await runStatementsWithGuard(boundStatements, meta.label, meta.profile, meta.dbName, true);
+  await runStatementsWithGuard(
+    boundStatements,
+    meta.label,
+    meta.profile,
+    meta.dbName,
+    true,
+    meta.sourceTrack,
+  );
 }
 
 async function handleRunParamsRaw(rawStatements: string[]) {
@@ -3335,7 +3437,14 @@ async function handleRunParamsRaw(rawStatements: string[]) {
   const meta = pendingParamExec.value;
   pendingParamExec.value = null;
   if (!meta) return;
-  await runStatementsWithGuard(rawStatements, meta.label, meta.profile, meta.dbName, true);
+  await runStatementsWithGuard(
+    rawStatements,
+    meta.label,
+    meta.profile,
+    meta.dbName,
+    true,
+    meta.sourceTrack,
+  );
 }
 
 async function confirmDangerExecution() {
@@ -3440,7 +3549,11 @@ async function executeStatementsBatch(
   profile: ConnectionProfile,
   dbName: string,
   explicitTableName?: string,
+  sourceTrack?: StatementSourceTrack,
 ) {
+  if (sourceTrack?.tabId) {
+    errorDiagnosticByTab[sourceTrack.tabId] = null;
+  }
   busy.value = true;
   queryExecuting.value = true;
   const queryId = startQueryTimer();
@@ -3622,6 +3735,14 @@ async function executeStatementsBatch(
         if (looksLikeConnectionFailure(lastError)) {
           setConnHealth(profile.id, 'error', lastError);
         }
+        let errorDiag: SqlErrorDiagnostic | null = null;
+        if (sourceTrack) {
+          const stmtFrom = sourceTrack.offsets[idx] ?? 0;
+          errorDiag = parseSqlErrorDiagnostic(lastError, sql, stmtFrom, sourceTrack.docLength);
+          if (errorDiag && !errorDiagnosticByTab[sourceTrack.tabId]) {
+            errorDiagnosticByTab[sourceTrack.tabId] = errorDiag;
+          }
+        }
         pushProjectLog({
           projectId: targetProjectId,
           profileId: profile.id,
@@ -3631,6 +3752,9 @@ async function executeStatementsBatch(
           durationMs: summary.durationMs,
           summary: `SQL 执行失败 (${summary.durationMs} ms)`,
           detail: lastError,
+          sourceTabId: sourceTrack?.tabId,
+          errorFrom: errorDiag?.from,
+          errorTo: errorDiag?.to,
         });
       }
       newTabs.push(item);
@@ -7318,10 +7442,13 @@ onBeforeUnmount(() => {
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
               :table-comment-map="activeTableCommentMap"
+              :error-diagnostic="errorDiagnosticByTab[activeTab.id] ?? null"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContent"
               @cursor-change="handleCursorChange"
               @run-shortcut="runActiveEditor"
+              @run-statement="handleRunGutterStatement(activeTab, $event)"
+              @goto-table="handleGotoTableFromEditor"
               @explain-shortcut="runExplainActive"
               @save-shortcut="saveActiveTab(false)"
               @format-shortcut="formatActiveSql"
@@ -7492,10 +7619,13 @@ onBeforeUnmount(() => {
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
               :table-comment-map="activeTableCommentMap"
+              :error-diagnostic="errorDiagnosticByTab[splitTab.id] ?? null"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContentByTarget(splitTab, $event)"
               @cursor-change="handleSplitCursorChange"
               @run-shortcut="runSplitEditor"
+              @run-statement="handleRunGutterStatement(splitTab, $event)"
+              @goto-table="handleGotoTableFromEditor"
             />
           </div>
         </div>
@@ -7602,6 +7732,7 @@ onBeforeUnmount(() => {
             @clear-console-logs="clearConsoleLogs"
             @run-console-sql="handleRunConsoleQuickSql"
             @send-sql-to-editor="createNewConsoleTab($event)"
+            @jump-to-editor-range="handleJumpToEditorRange"
             @rerun-result="handleRerunResultTab"
             @server-query-page="handleServerQueryPage"
             @server-count-rows="handleServerCountRows"
