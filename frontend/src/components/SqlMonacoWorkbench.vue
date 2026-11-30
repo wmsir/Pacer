@@ -254,6 +254,7 @@ import {
   Check
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
+import { normalizeSql } from '../utils/sqlNormalize'
 import {
   findActiveInsertPair,
   parseInsertStatements,
@@ -629,8 +630,8 @@ const handleInsertSafetyAnnotation = () => {
   const current = props.modelValue || ''
   if (!current.trim()) {
     const sample = `-- 1 (声明预期影响 1 行)\nUPDATE users SET status = 'ACTIVE' WHERE id = 1001;`
+    replaceEditorContent(sample)
     emit('update:modelValue', sample)
-    if (editorInstance) editorInstance.setValue(sample)
     ElMessage.success('已插入安全注释范例')
     return
   }
@@ -646,43 +647,29 @@ const handleInsertSafetyAnnotation = () => {
     newLines.push(l)
   })
   const res = newLines.join('\n')
+  replaceEditorContent(res)
   emit('update:modelValue', res)
-  if (editorInstance) editorInstance.setValue(res)
   ElMessage.success('已为 DML 语句自动补齐安全预期行数注释 (-- 1)')
 }
 
-// 规范化 SQL (大写 + 补齐分号)
-const generateStandardizedSql = (raw: string) => {
-  if (!raw.trim()) return ''
-  const keywords = [
-    'select', 'insert', 'update', 'delete', 'from', 'where', 'into', 'values',
-    'set', 'and', 'or', 'join', 'left', 'right', 'inner', 'on', 'group', 'by',
-    'order', 'asc', 'desc', 'limit', 'offset', 'having', 'as', 'create', 'table',
-    'alter', 'drop', 'add', 'column', 'primary', 'key', 'not', 'null', 'default'
-  ]
-
-  let lines = raw.split('\n')
-  return lines.map(line => {
-    let modified = line
-    // 替换独立关键字为大写
-    keywords.forEach(kw => {
-      const reg = new RegExp(`\\b${kw}\\b`, 'gi')
-      modified = modified.replace(reg, kw.toUpperCase())
-    })
-    // 如果是 SQL 语句行且无分号结尾
-    const tr = modified.trim()
-    if (tr && !tr.startsWith('--') && !tr.startsWith('#') && !tr.startsWith('/*') && !tr.endsWith(';')) {
-      modified = modified + ';'
-    }
-    return modified
-  }).join('\n')
+// 以可撤销方式整体替换编辑器内容（支持 Ctrl+Z 撤销）
+const replaceEditorContent = (text: string) => {
+  if (!editorInstance) return
+  const model = editorInstance.getModel()
+  if (!model || model.getValue() === text) return
+  editorInstance.pushUndoStop()
+  editorInstance.executeEdits('pacer', [{ range: model.getFullModelRange(), text, forceMoveMarkers: true }])
+  editorInstance.pushUndoStop()
 }
+
+// 规范化 SQL（词法感知：仅大写字符串/注释之外的关键字，每条语句末尾补齐单个分号）
+const generateStandardizedSql = (raw: string) => normalizeSql(raw)
 
 const handleFormatSql = () => {
   const formatted = generateStandardizedSql(props.modelValue || '')
   if (formatted) {
+    replaceEditorContent(formatted)
     emit('update:modelValue', formatted)
-    if (editorInstance) editorInstance.setValue(formatted)
     ElMessage.success('已自动规范化 SQL：关键字转为标准大写并补齐分号')
   }
 }
@@ -690,8 +677,8 @@ const handleFormatSql = () => {
 // 采纳比对结果
 const applyModifiedSql = () => {
   const mod = modifiedText.value
+  replaceEditorContent(mod)
   emit('update:modelValue', mod)
-  if (editorInstance) editorInstance.setValue(mod)
   diffDialogVisible.value = false
   ElMessage.success('已采纳改后规范化 SQL 并应用到表单！')
 }

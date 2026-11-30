@@ -139,6 +139,7 @@ const props = defineProps<{
   insertHints?: boolean;
   schemaMap?: Record<string, string[]>;
   columnMetaMap?: Record<string, ColumnMeta[]>;
+  tableCommentMap?: Record<string, string>;
   maxRowsLimit?: number | null;
   runLabel?: string;
   explainLabel?: string;
@@ -1033,12 +1034,34 @@ function expandLiveTemplate(v: EditorView, tpl: SqlLiveTemplate, from: number, t
   }, 0);
 }
 
+function columnCompletionDetail(table: string, col: string): { detail: string; info?: string } {
+  const meta = lookupColumnMeta(table, null, col);
+  if (!meta) return { detail: `${table} 字段` };
+  const head = [meta.dataType, meta.isPrimaryKey ? 'PK' : ''].filter(Boolean).join(' · ');
+  const comment = meta.comment?.trim() ?? '';
+  const shortComment = comment.length > 24 ? `${comment.slice(0, 23)}…` : comment;
+  const detail = [shortComment, head || `${table} 字段`].filter(Boolean).join('  ');
+  const infoLines = [
+    `${table}.${col}`,
+    `类型: ${meta.dataType || '-'}${meta.isPrimaryKey ? '（主键）' : ''}${meta.nullable ? '' : ' · NOT NULL'}`,
+  ];
+  if (meta.defaultValue !== null && meta.defaultValue !== undefined && meta.defaultValue !== '') {
+    infoLines.push(`默认值: ${meta.defaultValue}`);
+  }
+  if (comment) infoLines.push(`注释: ${comment}`);
+  return { detail, info: infoLines.join('\n') };
+}
+
 function buildTableCompletions(schema: Record<string, string[]>, boostBase = 90): Completion[] {
   return Object.keys(schema).map((tblName, idx) => {
     const colCount = schema[tblName]?.length ?? 0;
+    const tblComment = props.tableCommentMap?.[tblName]?.trim() ?? '';
+    const shortTblComment = tblComment.length > 24 ? `${tblComment.slice(0, 23)}…` : tblComment;
+    const baseDetail = colCount > 0 ? `数据表 · ${colCount} 列` : '当前库数据表';
     return {
       label: tblName,
-      detail: colCount > 0 ? `数据表 · ${colCount} 列` : '当前库数据表',
+      detail: shortTblComment ? `${shortTblComment}  ${baseDetail}` : baseDetail,
+      info: tblComment ? `${tblName}\n注释: ${tblComment}` : undefined,
       type: 'class',
       boost: Math.max(10, boostBase - Math.min(idx, 20) * 0.1),
       apply: (v, completion, from, to) =>
@@ -1070,9 +1093,11 @@ function buildColumnCompletionsForTables(
       const key = `${resolved.table}.${col}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      const d = columnCompletionDetail(resolved.table, col);
       options.push({
         label: col,
-        detail: `${resolved.table} 字段`,
+        detail: d.detail,
+        info: d.info,
         type: 'property',
         boost: boostBase,
         apply: (v, completion, from, to) =>
@@ -1086,9 +1111,11 @@ function buildColumnCompletionsForTables(
       for (const col of cols) {
         if (seen.has(`${tblName}.${col}`)) continue;
         seen.add(`${tblName}.${col}`);
+        const d = columnCompletionDetail(tblName, col);
         options.push({
           label: col,
-          detail: `${tblName} 字段`,
+          detail: d.detail,
+          info: d.info,
           type: 'property',
           boost: boostBase - 15,
           apply: (v, completion, from, to) =>

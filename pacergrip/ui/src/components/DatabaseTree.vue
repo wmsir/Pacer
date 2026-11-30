@@ -310,7 +310,11 @@ function filterBySearch(
 ): TableMeta[] {
   const q = search.value.trim().toLowerCase();
   if (!q) return list;
-  const matched = list.filter((tb) => tb.name.toLowerCase().includes(q));
+  const matched = list.filter(
+    (tb) =>
+      tb.name.toLowerCase().includes(q) ||
+      Boolean(tb.comment && tb.comment.toLowerCase().includes(q)),
+  );
   if (matched.length > 0) return matched;
   const prof = props.connections.find((c) => c.id === profileId);
   const ancestorHit =
@@ -879,6 +883,7 @@ function closeContext() {
                             </span>
                             <IdeIcon :name="isRedisProfile(p) ? 'key' : 'table'" :size="13" />
                             <span class="tree-label">{{ tbl.name }}</span>
+                            <span v-if="tbl.comment && !isRedisProfile(p)" class="tree-col-comment">{{ tbl.comment }}</span>
                             <span class="tree-meta">
                               {{
                                 isRedisProfile(p)
@@ -911,10 +916,12 @@ function closeContext() {
                               :key="col.name"
                               class="tree-row"
                               style="padding-left: 74px"
+                              :title="[col.name, col.dataType, col.isPrimaryKey ? 'PK' : '', col.nullable ? 'NULL' : 'NOT NULL', col.comment ? `注释: ${col.comment}` : '', '双击复制字段名'].filter(Boolean).join('\n')"
                               @dblclick="emit('copy-text', col.name)"
                             >
                               <IdeIcon :name="col.isPrimaryKey ? 'key' : 'column'" :size="12" />
                               <span class="tree-label">{{ col.name }}</span>
+                              <span v-if="col.comment" class="tree-col-comment">{{ col.comment }}</span>
                               <span class="tree-meta">{{ col.dataType }}</span>
                             </div>
 

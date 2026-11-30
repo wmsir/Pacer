@@ -232,6 +232,17 @@ const editorFontSize = ref<number>(
 );
 const editorWordWrap = ref<boolean>(localStorage.getItem('pacer.editorWordWrap') === '1');
 const editorInsertHints = ref<boolean>(localStorage.getItem('pacer.editorInsertHints') !== '0');
+const stopScriptOnError = ref<boolean>(localStorage.getItem('pacer.stopScriptOnError') !== '0');
+
+function toggleStopScriptOnError() {
+  stopScriptOnError.value = !stopScriptOnError.value;
+  localStorage.setItem('pacer.stopScriptOnError', stopScriptOnError.value ? '1' : '0');
+  setStatus(
+    stopScriptOnError.value
+      ? '已开启「遇错停止」：执行多条语句时遇到失败将立即停止后续语句'
+      : '已关闭「遇错停止」：执行多条语句时遇到失败仍会继续执行后续语句',
+  );
+}
 
 function setEditorFontSize(next: number) {
   const clamped = Math.max(11, Math.min(22, next));
@@ -732,6 +743,18 @@ const activeSchemaMap = computed<Record<string, string[]>>(() => {
     const cKey = `${profileId}:${dbName}:${tbl.name}`;
     const cols = columnsByKey[cKey] ?? [];
     map[tbl.name] = cols.map((c) => c.name);
+  }
+  return map;
+});
+
+const activeTableCommentMap = computed<Record<string, string>>(() => {
+  const tab = activeTab.value;
+  const profileId = tab?.profileId || selectedProfileId.value;
+  const dbName = tab?.dbName || selectedDbName.value;
+  if (!profileId || !dbName) return {};
+  const map: Record<string, string> = {};
+  for (const tbl of tablesByKey[`${profileId}:${dbName}`] ?? []) {
+    if (tbl.comment) map[tbl.name] = tbl.comment;
   }
   return map;
 });
@@ -3426,6 +3449,9 @@ async function executeStatementsBatch(
   let totalRowsAll = 0;
   let totalMsAll = 0;
   let lastError: string | null = null;
+  let firstFailedTabId: string | null = null;
+  let firstFailedIndex = -1;
+  let skippedCount = 0;
   const targetProjectId = profile.projectId || activeProjectId.value;
   const engineKey = engineKeyOf(profile);
   const readOnly = isProfileReadOnly(profile);
@@ -3554,6 +3580,10 @@ async function executeStatementsBatch(
         viewNames: isRedis ? [] : viewNames,
         primaryKeys,
         foreignKeys,
+        columnMeta:
+          !isRedis && sourceTable && effectiveDb
+            ? markRaw(columnsByKey[`${profile.id}:${effectiveDb}:${sourceTable}`] ?? [])
+            : [],
         columns: markRaw(finalCols),
         rows: markRaw(rawRows),
         summary,
@@ -3604,17 +3634,39 @@ async function executeStatementsBatch(
         });
       }
       newTabs.push(item);
+      if (!summary.success && firstFailedTabId === null) {
+        firstFailedTabId = item.id;
+        firstFailedIndex = idx;
+      }
+      if (!summary.success && stopScriptOnError.value && idx < statements.length - 1) {
+        skippedCount = statements.slice(idx + 1).filter((s) => s.trim()).length;
+        if (skippedCount > 0) {
+          pushProjectLog({
+            projectId: targetProjectId,
+            profileId: profile.id,
+            profileName: profile.name,
+            dbName: effectiveDb || undefined,
+            level: 'warn',
+            summary: `第 ${idx + 1} 条执行失败，已停止执行，跳过后续 ${skippedCount} 条`,
+            detail: '可在状态栏关闭「遇错停止」以继续执行后续语句',
+          });
+          break;
+        }
+      }
     }
 
     if (newTabs.length > 0) {
       resultTabs.value = mergeResultTabsWithPins(newTabs);
       resultGridRef.value?.pruneTabState(resultTabs.value.map((r) => r.id));
-      activeResultTabId.value = newTabs[0].id;
-      openServiceTab(lastError && newTabs[0].columns.length === 0 ? 'output' : 'result');
+      const focusTab = newTabs.find((t) => t.id === firstFailedTabId) ?? newTabs[0];
+      activeResultTabId.value = focusTab.id;
+      openServiceTab(lastError && focusTab.columns.length === 0 ? 'output' : 'result');
     }
 
     if (lastError) {
-      setStatus(`执行异常: ${lastError}`, true);
+      const where = statements.length > 1 && firstFailedIndex >= 0 ? `第 ${firstFailedIndex + 1} 条` : '';
+      const skipNote = skippedCount > 0 ? `，已停止并跳过后续 ${skippedCount} 条` : '';
+      setStatus(`执行异常${where ? `（${where}）` : ''}${skipNote}: ${lastError}`, true);
     } else {
       setStatus(
         `执行成功 · ${newTabs.length} 条${isRedis ? '命令' : '语句'} · ${totalRowsAll} 行 · ${totalMsAll} ms (${profile.name})`,
@@ -4366,14 +4418,27 @@ async function runExplainSql(sql: string, customTitle?: string) {
 async function formatActiveSql() {
   const tab = activeTab.value;
   if (!tab || tab.readOnly) return;
+  const selected = tab.cursor.selectedText;
+  // Selection present → format only the selected SQL (works in .sql, consoles and .md SQL blocks)
+  if (selected.trim()) {
+    try {
+      const formatted = await formatSql(selected);
+      const keepTrailingNewline = /\n\s*$/.test(selected) && !/\n$/.test(formatted);
+      editorRef.value?.replaceSelection(keepTrailingNewline ? `${formatted}\n` : formatted);
+      setStatus('已格式化选中的 SQL（Ctrl+Z 可撤销）');
+    } catch (err) {
+      setStatus(`SQL 格式化失败: ${String(err)}`, true);
+    }
+    return;
+  }
   if (tab.fileKind === 'markdown') {
-    setStatus('Markdown 文档暂不对全文执行 SQL 格式化；可在控制台打开单个 SQL 块后格式化');
+    setStatus('Markdown 文档请先选中要格式化的 SQL 片段，或在控制台打开单个 SQL 块后格式化');
     return;
   }
   try {
     const formatted = await formatSql(tab.content);
     updateTabContent(formatted);
-    setStatus('已完成 SQL 格式化');
+    setStatus('已完成全文 SQL 格式化（选中部分文本后可只格式化选中内容）');
   } catch (err) {
     setStatus(`SQL 格式化失败: ${String(err)}`, true);
   }
@@ -7252,6 +7317,7 @@ onBeforeUnmount(() => {
               :insert-hints="editorInsertHints"
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
+              :table-comment-map="activeTableCommentMap"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContent"
               @cursor-change="handleCursorChange"
@@ -7425,6 +7491,7 @@ onBeforeUnmount(() => {
               :insert-hints="editorInsertHints"
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
+              :table-comment-map="activeTableCommentMap"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContentByTarget(splitTab, $event)"
               @cursor-change="handleSplitCursorChange"
@@ -8128,6 +8195,18 @@ onBeforeUnmount(() => {
         <span class="status-widget" style="cursor: default">
           {{ t('statusSpaces') }}
         </span>
+
+        <span class="status-divider" />
+
+        <!-- Stop-on-error Toggle for multi-statement scripts -->
+        <button
+          class="status-widget"
+          :style="stopScriptOnError ? { color: 'var(--accent)', fontWeight: 600 } : { color: 'var(--test)' }"
+          title="执行多条语句/整个脚本时，遇到失败是否立即停止后续语句（点击切换）"
+          @click="toggleStopScriptOnError"
+        >
+          {{ stopScriptOnError ? '遇错停止' : '遇错继续' }}
+        </button>
 
         <span class="status-divider" />
 

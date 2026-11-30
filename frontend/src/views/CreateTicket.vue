@@ -828,7 +828,7 @@
                 <el-button size="small" type="primary" plain :icon="DocumentCopy" @click="insertDmlSample">
                   插入 DML 影响行数范例 (-- 1)
                 </el-button>
-                <el-button size="small" link @click="form.sqlText = ''">清空</el-button>
+                <el-button size="small" link @click="confirmClearSqlText">清空</el-button>
               </div>
             </div>
 
@@ -840,6 +840,7 @@
             <!-- 文件上传 -->
             <div v-if="sqlInputMode === 'FILE'" class="upload-wrapper">
               <el-upload
+                ref="sqlUploadRef"
                 class="upload-box"
                 drag
                 action="#"
@@ -879,7 +880,7 @@
                 <el-button size="small" type="success" plain :icon="DocumentCopy" @click="insertRollbackSample">
                   插入标准回滚 SQL 范例
                 </el-button>
-                <el-button size="small" link @click="form.rollbackSqlText = ''">清空</el-button>
+                <el-button size="small" link @click="confirmClearRollbackText">清空</el-button>
               </div>
             </div>
 
@@ -972,6 +973,7 @@
             <!-- 回滚/备份文件上传 -->
             <div v-if="rollbackInputMode === 'FILE'" class="upload-wrapper">
               <el-upload
+                ref="rollbackUploadRef"
                 class="upload-box"
                 drag
                 action="#"
@@ -1173,8 +1175,10 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
-import { useRouter, useRoute } from 'vue-router'
-import { ElMessage, ElNotification } from 'element-plus'
+import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
+import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
+import type { UploadInstance } from 'element-plus'
+import { normalizeSql } from '../utils/sqlNormalize'
 import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
   UploadFilled, VideoPlay,
@@ -1363,6 +1367,8 @@ const isBpmnPreviewCollapsed = ref(false)
 const sqlInputMode = ref<'TEXT' | 'FILE'>('TEXT')
 const rollbackInputMode = ref<'TEXT' | 'FILE'>('TEXT')
 const dryRunResult = ref<any>(null)
+const sqlUploadRef = ref<UploadInstance>()
+const rollbackUploadRef = ref<UploadInstance>()
 
 const form = ref({
   resourceGroup: '',
@@ -1377,29 +1383,8 @@ const form = ref({
   rollbackFile: null as File | null
 })
 
-// 生成改后规范化/安全加固 SQL (关键字大写、分号规范)
-const getStandardizedSql = (raw: string) => {
-  if (!raw) return ''
-  const keywords = [
-    'select', 'insert', 'update', 'delete', 'from', 'where', 'into', 'values',
-    'set', 'and', 'or', 'join', 'left', 'right', 'inner', 'on', 'group', 'by',
-    'order', 'asc', 'desc', 'limit', 'offset', 'having', 'as', 'create', 'table',
-    'alter', 'drop', 'add', 'column', 'primary', 'key', 'not', 'null', 'default'
-  ]
-  let lines = raw.split('\n')
-  return lines.map(line => {
-    let mod = line
-    keywords.forEach(kw => {
-      const reg = new RegExp(`\\b${kw}\\b`, 'gi')
-      mod = mod.replace(reg, kw.toUpperCase())
-    })
-    const tr = mod.trim()
-    if (tr && !tr.startsWith('--') && !tr.startsWith('#') && !tr.startsWith('/*') && !tr.endsWith(';')) {
-      mod = mod + ';'
-    }
-    return mod
-  }).join('\n')
-}
+// 生成改后规范化/安全加固 SQL (关键字大写、分号规范) —— 复用共享的词法感知实现
+const getStandardizedSql = (raw: string) => normalizeSql(raw)
 
 // 资源组可配置扩展字段管理
 interface FormFieldConfig {
@@ -1845,9 +1830,8 @@ const handleRollbackFileChange = (file: any) => {
 
 const insertRollbackSample = () => {
   form.value.rollbackSqlText = `-- 1
--- 数据回滚补偿语句：恢复 typ_preference 表配置数据
-DELETE FROM typ_preference 
-WHERE name = 'copyClearFieldsConfig' AND profile IN ('18080003');`
+-- 数据回滚补偿语句（通用模板，请替换为真实表名与条件）
+DELETE FROM your_table WHERE id = 1001;`
   ElMessage.success('已插入标准回滚 SQL 脚本范例')
 }
 
@@ -2207,19 +2191,14 @@ const handleInstanceChange = async (val: any) => {
   await fetchRoutingPreview()
 }
 
-// 插入 DML 影响行数范例
+// 插入 DML 影响行数范例（通用中性模板，请替换为真实表名与字段）
 const insertDmlSample = () => {
-  form.value.sqlText = `-- 1
-INSERT INTO typ_preference (PREFERENCEID, CREATEDATE, UPDATEDATE, DESCRIPTION, actortype, kind, name, value, profile)
-SELECT COALESCE(MAX(PREFERENCEID), 0) + 1, NOW(), NOW(), '复制续保清空配置-18080003分片1', 'System', 'copyClearFieldsConfig', 'copyClearFieldsConfig', 'plcWarrLineSupply:netPlatSendBackFlag=0,netPlatFlagCode=null', '18080003'
-FROM typ_preference
-WHERE PREFERENCEID >= 0000000000000001 AND PREFERENCEID <= 9999999999999999;
+  form.value.sqlText = `-- 1 (声明预期影响 1 行，请按实际情况修改)
+INSERT INTO your_table (id, column_a, column_b, created_at)
+VALUES (1001, 'value_a', 'value_b', NOW());
 
 -- 1
-INSERT INTO typ_preference (PREFERENCEID, CREATEDATE, UPDATEDATE, DESCRIPTION, actortype, kind, name, value, profile)
-SELECT COALESCE(MAX(PREFERENCEID), 0) + 1, NOW(), NOW(), '复制续保清空配置-18080003分片2', 'System', 'copyClearFieldsConfig', 'copyClearFieldsConfig', 'plcWarrLineSupply:netPlatFlagName=null,netPlatNumber=null', '18080003'
-FROM typ_preference
-WHERE PREFERENCEID >= 0000000000000001 AND PREFERENCEID <= 9999999999999999;`
+UPDATE your_table SET column_a = 'new_value' WHERE id = 1001;`
   ElMessage.success('已插入 DML 影响行数注解范例')
   handleSqlEditFinished(true)
 }
@@ -2458,6 +2437,8 @@ const handleSubmitTicket = async () => {
     } else {
       ElMessage.success('工单提交成功，已完成预校验与回滚方案归档并进入审批流！')
     }
+    ticketSubmitted.value = true
+    clearDraft()
     router.push(`/ticket/${res.data.id}`)
   } catch (error: any) {
     console.error('Submit ticket error', error)
@@ -2466,15 +2447,202 @@ const handleSubmitTicket = async () => {
   }
 }
 
-const handleResetForm = () => {
+const handleResetForm = async () => {
+  try {
+    await ElMessageBox.confirm('确定要重置表单吗？已填写的 SQL、回滚方案与上传附件都将被清空，且本地草稿也会一并删除。', '重置表单', {
+      type: 'warning',
+      confirmButtonText: '确定重置',
+      cancelButtonText: '取消'
+    })
+  } catch {
+    return
+  }
   dryRunResult.value = null
   form.value.reason = ''
   form.value.sqlText = ''
   form.value.file = null
   form.value.rollbackSqlText = ''
   form.value.rollbackFile = null
+  sqlUploadRef.value?.clearFiles()
+  rollbackUploadRef.value?.clearFiles()
+  clearDraft()
   ElMessage.info('表单已重置')
 }
+
+const confirmClearSqlText = async () => {
+  if (!form.value.sqlText) return
+  try {
+    await ElMessageBox.confirm('确定要清空当前编辑的 SQL 吗？', '清空 SQL', {
+      type: 'warning',
+      confirmButtonText: '清空',
+      cancelButtonText: '取消'
+    })
+  } catch {
+    return
+  }
+  form.value.sqlText = ''
+}
+
+const confirmClearRollbackText = async () => {
+  if (!form.value.rollbackSqlText) return
+  try {
+    await ElMessageBox.confirm('确定要清空当前编辑的回滚 SQL 吗？', '清空回滚方案', {
+      type: 'warning',
+      confirmButtonText: '清空',
+      cancelButtonText: '取消'
+    })
+  } catch {
+    return
+  }
+  form.value.rollbackSqlText = ''
+}
+
+// ==================== 预执行结果失效：SQL / 目标库 / 附件 / 输入方式变更后需重新预执行 ====================
+watch(
+  () => [form.value.sqlText, form.value.dbName, form.value.file, sqlInputMode.value],
+  () => {
+    if (dryRunResult.value) dryRunResult.value = null
+  }
+)
+
+// ==================== 本地草稿自动保存 / 恢复 & 离开保护 ====================
+const DRAFT_KEY = 'pacer.createTicket.draft'
+const ticketSubmitted = ref(false)
+const draftReady = ref(false)
+let draftSaveTimer: ReturnType<typeof setTimeout> | null = null
+
+interface CreateTicketDraft {
+  resourceGroup?: string
+  instanceId?: string | number
+  dbName?: string
+  type?: string
+  sqlSubtype?: 'AUTO' | 'DML_CHANGE' | 'DDL_CHANGE'
+  reason?: string
+  sqlText?: string
+  rollbackSqlText?: string
+  sqlInputMode?: 'TEXT' | 'FILE'
+  rollbackInputMode?: 'TEXT' | 'FILE'
+  savedAt?: number
+}
+
+const clearDraft = () => {
+  if (draftSaveTimer) {
+    clearTimeout(draftSaveTimer)
+    draftSaveTimer = null
+  }
+  try { localStorage.removeItem(DRAFT_KEY) } catch {}
+}
+
+const draftHasContent = (d: CreateTicketDraft | null | undefined) =>
+  Boolean(d && ((d.sqlText || '').trim() || (d.rollbackSqlText || '').trim() || (d.reason || '').trim()))
+
+const saveDraftNow = () => {
+  const draft: CreateTicketDraft = {
+    resourceGroup: form.value.resourceGroup,
+    instanceId: form.value.instanceId,
+    dbName: form.value.dbName,
+    type: form.value.type,
+    sqlSubtype: form.value.sqlSubtype,
+    reason: form.value.reason,
+    sqlText: form.value.sqlText,
+    rollbackSqlText: form.value.rollbackSqlText,
+    sqlInputMode: sqlInputMode.value,
+    rollbackInputMode: rollbackInputMode.value,
+    savedAt: Date.now()
+  }
+  try {
+    if (draftHasContent(draft)) {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+    } else {
+      localStorage.removeItem(DRAFT_KEY)
+    }
+  } catch {}
+}
+
+watch(
+  () => [
+    form.value.resourceGroup, form.value.instanceId, form.value.dbName, form.value.type, form.value.sqlSubtype,
+    form.value.reason, form.value.sqlText, form.value.rollbackSqlText, sqlInputMode.value, rollbackInputMode.value
+  ],
+  () => {
+    if (!draftReady.value || ticketSubmitted.value) return
+    if (draftSaveTimer) clearTimeout(draftSaveTimer)
+    draftSaveTimer = setTimeout(saveDraftNow, 800)
+  }
+)
+
+const isFormEmptyForDraft = () =>
+  !(form.value.sqlText || '').trim() && !(form.value.rollbackSqlText || '').trim() && !(form.value.reason || '').trim()
+
+const tryRestoreDraft = async () => {
+  let draft: CreateTicketDraft | null = null
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY)
+    draft = raw ? JSON.parse(raw) : null
+  } catch {
+    draft = null
+  }
+  if (!draftHasContent(draft) || !isFormEmptyForDraft()) return
+  const savedAtText = draft!.savedAt ? new Date(draft!.savedAt).toLocaleString() : '上次'
+  try {
+    await ElMessageBox.confirm(`检测到 ${savedAtText} 自动保存的未提交工单草稿，是否恢复？`, '恢复草稿', {
+      type: 'info',
+      confirmButtonText: '恢复草稿',
+      cancelButtonText: '丢弃'
+    })
+  } catch {
+    clearDraft()
+    return
+  }
+  const d = draft!
+  if (d.resourceGroup && availableResourceGroups.value.includes(d.resourceGroup)) {
+    form.value.resourceGroup = d.resourceGroup
+    currentUserResourceGroup.value = d.resourceGroup
+  }
+  if (d.type) form.value.type = d.type
+  if (d.sqlSubtype) form.value.sqlSubtype = d.sqlSubtype
+  if (d.instanceId && filteredInstances.value.some(i => String(i.id) === String(d.instanceId))) {
+    const matched = filteredInstances.value.find(i => String(i.id) === String(d.instanceId))!
+    form.value.instanceId = matched.id
+    await loadDatabasesForInstance(matched.id)
+  }
+  if (d.dbName && availableDatabases.value.includes(d.dbName)) {
+    form.value.dbName = d.dbName
+  }
+  form.value.reason = d.reason || ''
+  sqlInputMode.value = d.sqlInputMode === 'FILE' ? 'FILE' : 'TEXT'
+  rollbackInputMode.value = d.rollbackInputMode === 'FILE' ? 'FILE' : 'TEXT'
+  form.value.sqlText = d.sqlText || ''
+  form.value.rollbackSqlText = d.rollbackSqlText || ''
+  dryRunResult.value = null
+  await fetchRoutingPreview()
+  ElMessage.success('已恢复本地草稿（上传的附件需重新选择）')
+}
+
+const hasUnsavedSql = () => !ticketSubmitted.value && Boolean((form.value.sqlText || '').trim())
+
+const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+  if (!hasUnsavedSql()) return
+  // 离开前立即落盘草稿，避免最后 800ms 内的修改丢失
+  saveDraftNow()
+  e.preventDefault()
+  e.returnValue = ''
+}
+
+onBeforeRouteLeave(async () => {
+  if (!hasUnsavedSql()) return true
+  saveDraftNow()
+  try {
+    await ElMessageBox.confirm('当前工单 SQL 尚未提交，确定要离开吗？（草稿已自动保存在本地，下次进入可恢复）', '离开确认', {
+      type: 'warning',
+      confirmButtonText: '离开',
+      cancelButtonText: '继续编辑'
+    })
+    return true
+  } catch {
+    return false
+  }
+})
 
 // 复制/重新申请工单历史数据载入
 const cloneSourceTicket = ref<any>(null)
@@ -2544,6 +2712,7 @@ const loadTicketForClone = async (ticketId: number | string) => {
 
 onMounted(async () => {
   window.addEventListener('keydown', handleKeyDown)
+  window.addEventListener('beforeunload', handleBeforeUnload)
   try {
     fetchSafetyPolicies()
     loadUserInfo()
@@ -2552,14 +2721,24 @@ onMounted(async () => {
     const fromTicketId = route.query.fromTicketId
     if (fromTicketId) {
       await loadTicketForClone(fromTicketId as string)
+    } else {
+      await tryRestoreDraft()
     }
   } catch (err) {
     console.error('Initialization error in CreateTicket workbench:', err)
+  } finally {
+    draftReady.value = true
   }
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  if (draftSaveTimer) {
+    clearTimeout(draftSaveTimer)
+    draftSaveTimer = null
+    if (!ticketSubmitted.value) saveDraftNow()
+  }
 })
 </script>
 

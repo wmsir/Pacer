@@ -1624,7 +1624,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 import {
@@ -1675,15 +1675,56 @@ const handleBack = () => {
   router.push('/ticket-list')
 }
 
+// 读取路由中的工单 ID（不存在时返回 null，不再回退到演示 ID）
+const getRouteTicketId = (): string | null => {
+  const raw = route.params.id
+  const val = Array.isArray(raw) ? raw[0] : raw
+  return val ? String(val) : null
+}
+
+// 复制文本到剪贴板：优先 Clipboard API，失败时回退到 textarea + execCommand，返回是否真正复制成功
+const copyTextToClipboard = async (text: string): Promise<boolean> => {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // 回退到 execCommand 方案
+    }
+  }
+  try {
+    const t = document.createElement('textarea')
+    t.value = text
+    t.setAttribute('readonly', '')
+    t.style.position = 'fixed'
+    t.style.opacity = '0'
+    document.body.appendChild(t)
+    t.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(t)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 const openInNewWindow = () => {
-  const id = route.params.id || '1'
+  const id = getRouteTicketId()
+  if (!id) {
+    ElMessage.error('缺少工单 ID，无法执行该操作')
+    return
+  }
   const href = router.resolve(`/ticket/${id}`).href
   window.open(href, '_blank')
 }
 
 const fetchTicketDetail = async () => {
   try {
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     const response: any = await request.get(`/v1/ticket/${id}/detail`)
     ticketDetail.value = response.data
 
@@ -1761,32 +1802,68 @@ const handleManualRefresh = async () => {
   }
 }
 
-const startPollingIfNeeded = () => {
+// 执行状态轮询：执行中/待执行状态下持续轮询（1.5s 起步指数退避至 5s，最长 10 分钟），终态或卸载时停止
+const POLL_ACTIVE_STATUSES = ['APPROVED', 'EXECUTING', 'RUNNING']
+const POLL_MIN_DELAY = 1500
+const POLL_MAX_DELAY = 5000
+const POLL_MAX_DURATION = 10 * 60 * 1000
+let pollSession = 0
+let isUnmounted = false
+
+const stopPolling = () => {
+  pollSession++
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
+}
 
-  const currentStatus = ticketDetail.value?.ticket?.status
-  if (currentStatus === 'APPROVED' || currentStatus === 'EXECUTING') {
-    let attempts = 0
-    pollTimer = setInterval(async () => {
-      attempts++
-      try {
-        const id = route.params.id || '1'
-        const res: any = await request.get(`/v1/ticket/${id}/detail`)
+const startPollingIfNeeded = () => {
+  stopPolling()
+  if (isUnmounted) return
+
+  const currentStatus = String(ticketDetail.value?.ticket?.status || '').toUpperCase()
+  const id = getRouteTicketId()
+  if (!id || !POLL_ACTIVE_STATUSES.includes(currentStatus)) return
+
+  const session = pollSession
+  const startedAt = Date.now()
+  let delay = POLL_MIN_DELAY
+  let consecutiveErrors = 0
+
+  const tick = async () => {
+    if (session !== pollSession || isUnmounted) return
+    try {
+      const res: any = await request.get(`/v1/ticket/${id}/detail`)
+      if (session !== pollSession || isUnmounted || getRouteTicketId() !== id) return
+      consecutiveErrors = 0
+      if (res.data?.ticket) {
         ticketDetail.value = res.data
-        const st = res.data?.ticket?.status
-        if (st === 'EXECUTED' || st === 'FAILED' || st === 'REJECTED' || attempts >= 10) {
-          clearInterval(pollTimer)
-          pollTimer = null
-        }
-      } catch (e) {
-        clearInterval(pollTimer)
-        pollTimer = null
       }
-    }, 1500)
+      const st = String(res.data?.ticket?.status || '').toUpperCase()
+      if (!POLL_ACTIVE_STATUSES.includes(st)) {
+        // 已进入终态：刷新操作日志后停止轮询
+        fetchOperationLogs(id)
+        stopPolling()
+        return
+      }
+    } catch (e) {
+      consecutiveErrors++
+      if (consecutiveErrors >= 3) {
+        stopPolling()
+        return
+      }
+    }
+    if (session !== pollSession || isUnmounted) return
+    if (Date.now() - startedAt >= POLL_MAX_DURATION) {
+      stopPolling()
+      return
+    }
+    delay = Math.min(Math.round(delay * 1.5), POLL_MAX_DELAY)
+    pollTimer = setTimeout(tick, delay)
   }
+
+  pollTimer = setTimeout(tick, delay)
 }
 
 const flowNodes = computed(() => {
@@ -1981,7 +2058,11 @@ const handleApproveTicket = async () => {
     }
 
     approveLoading.value = true
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     const res: any = await request.post(`/v1/ticket/${id}/approve`, {
       executionMode: isFinalApprovalStep.value ? approvalExecutionMode.value : 'IMMEDIATE',
       scheduledTime: isFinalApprovalStep.value ? approvalScheduledTime.value : null,
@@ -2036,7 +2117,11 @@ const handleRejectTicket = async () => {
     })
 
     rejectLoading.value = true
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     await request.post(`/v1/ticket/${id}/reject`, { comment: reason })
     ElMessage.warning('工单已驳回')
     await fetchTicketDetail()
@@ -2064,7 +2149,11 @@ const handleSubmitDbaFeedback = async () => {
     })
 
     feedbackLoading.value = true
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     await request.post(`/v1/ticket/${id}/feedback`, {
       status: dbaFeedbackForm.value.status,
       affectRows: dbaFeedbackForm.value.affectRows,
@@ -2093,7 +2182,11 @@ const handleExecuteNow = async () => {
     })
 
     executeNowLoading.value = true
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     const res: any = await request.post(`/v1/ticket/${id}/execute-now`)
 
     if (res.data && res.data.success) {
@@ -2213,7 +2306,11 @@ const handleSubmitReschedule = async () => {
   }
   rescheduleSubmitting.value = true
   try {
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     await request.post(`/v1/ticket/${id}/reschedule`, {
       scheduledTime: rescheduleForm.value.scheduledTime,
       comment: rescheduleForm.value.comment
@@ -2228,13 +2325,17 @@ const handleSubmitReschedule = async () => {
   }
 }
 
-const copyAllSql = () => {
+const copyAllSql = async () => {
   if (!ticketDetail.value?.detail?.sqlText) {
     ElMessage.warning('暂无 SQL 内容可复制')
     return
   }
-  navigator.clipboard.writeText(ticketDetail.value.detail.sqlText)
-  ElMessage.success('完整 SQL 脚本已复制至剪贴板，可在客户端工具中直接粘贴执行！')
+  const ok = await copyTextToClipboard(ticketDetail.value.detail.sqlText)
+  if (ok) {
+    ElMessage.success('完整 SQL 脚本已复制至剪贴板，可在客户端工具中直接粘贴执行！')
+  } else {
+    ElMessage.error('复制失败：浏览器拒绝访问剪贴板，请手动选择文本复制')
+  }
 }
 
 const ticketInfoList = computed(() => {
@@ -2939,18 +3040,26 @@ const handleDownloadRollbackSql = () => {
   ElMessage.success(`回滚脚本文件【${filename}】已开始下载`)
 }
 
-const copyRollbackSql = () => {
+const copyRollbackSql = async () => {
   if (!ticketDetail.value?.detail?.rollbackSqlText) {
     ElMessage.warning('暂无回滚 SQL 可复制')
     return
   }
-  navigator.clipboard.writeText(ticketDetail.value.detail.rollbackSqlText)
-  ElMessage.success('数据回滚与备份 SQL 脚本已复制至剪贴板！')
+  const ok = await copyTextToClipboard(ticketDetail.value.detail.rollbackSqlText)
+  if (ok) {
+    ElMessage.success('数据回滚与备份 SQL 脚本已复制至剪贴板！')
+  } else {
+    ElMessage.error('复制失败：浏览器拒绝访问剪贴板，请手动选择文本复制')
+  }
 }
 
 const downloadRollbackAttachment = async () => {
   try {
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     const url = await downloadTicketAttachment(id as string)
     const link = document.createElement('a')
     link.href = url
@@ -2966,7 +3075,11 @@ const downloadRollbackAttachment = async () => {
 
 const downloadAttachment = async () => {
   try {
-    const id = route.params.id || '1'
+    const id = getRouteTicketId()
+    if (!id) {
+      ElMessage.error('缺少工单 ID，无法执行该操作')
+      return
+    }
     const url = await downloadTicketAttachment(id as string)
     const link = document.createElement('a')
     link.href = url
@@ -2981,20 +3094,24 @@ const downloadAttachment = async () => {
 }
 
 watch(() => route.params.id, (newId) => {
+  stopPolling()
   if (newId) {
     fetchTicketDetail()
   }
 })
 
 onMounted(() => {
+  isUnmounted = false
   loadInstances()
   fetchTicketDetail()
 })
 
-onUnmounted(() => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
+onBeforeUnmount(() => {
+  isUnmounted = true
+  stopPolling()
+  if (urgeTimer) {
+    clearInterval(urgeTimer)
+    urgeTimer = null
   }
 })
 </script>

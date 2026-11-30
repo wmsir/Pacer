@@ -94,7 +94,7 @@
             :icon="VideoPlay"
             :loading="currentTab?.loading || false"
             :disabled="!isQuerySupported"
-            @click="handleExecuteQuery"
+            @click="handleExecuteQuery()"
           >
             执行查询 (Ctrl+Enter)
           </el-button>
@@ -244,16 +244,16 @@
                 <el-icon><EditPen /></el-icon>
                 <span><b>{{ currentTab.name }}</b> · 只读 SQL 查询</span>
               </span>
-              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" @click="setSql(`SELECT * FROM ${currentActiveTable || 'typ_preference'} LIMIT 50;`)">
+              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" :title="currentActiveTable ? '' : '未选择数据表，将插入「表名」占位符'" @click="setSql(buildSelectSql(currentActiveTable || '表名', 50))">
                 SELECT *
               </el-tag>
-              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" @click="setSql(`SELECT COUNT(*) FROM ${currentActiveTable || 'typ_preference'};`)">
+              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" :title="currentActiveTable ? '' : '未选择数据表，将插入「表名」占位符'" @click="setSql(`SELECT COUNT(*) FROM ${currentActiveTable || '表名'};`)">
                 COUNT(*)
               </el-tag>
-              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" @click="setSql('SHOW TABLES;')">
+              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" @click="setSql(buildShowTablesSql())">
                 SHOW TABLES
               </el-tag>
-              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" @click="setSql(`DESCRIBE ${currentActiveTable || 'typ_preference'};`)">
+              <el-tag size="small" effect="plain" type="info" class="quick-sql-tag" :title="currentActiveTable ? '' : '未选择数据表，将插入「表名」占位符'" @click="setSql(buildDescribeSql(currentActiveTable || '表名'))">
                 DESC 表结构
               </el-tag>
             </div>
@@ -266,10 +266,9 @@
             v-model="currentTab.sql"
             type="textarea"
             :rows="5"
-            placeholder="请输入只读 SQL 查询语句（如：SELECT * FROM 表名 LIMIT 50;），按 Ctrl+Enter 立即执行..."
+            placeholder="请输入只读 SQL 查询语句（如：SELECT * FROM 表名 LIMIT 50;），按 Ctrl+Enter 立即执行（选中部分文本时仅执行选中内容）..."
             class="ide-code-textarea"
-            @keydown.ctrl.enter="handleExecuteQuery"
-            @keydown.meta.enter="handleExecuteQuery"
+            @keydown="handleSqlKeydown"
           />
         </div>
 
@@ -507,7 +506,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -580,6 +579,122 @@ const currentTab = computed(() => {
   return queryTabs.value.find(t => t.id === activeTabId.value) || queryTabs.value[0]
 })
 
+const makeQueryTab = (id: string, name: string, sql: string): QueryTabItem => ({
+  id,
+  name,
+  sql,
+  limit: queryLimit.value,
+  result: null,
+  resultTab: 'data_grid',
+  filterText: '',
+  currentPage: 1,
+  pageSize: 50,
+  loading: false
+})
+
+// 新建查询窗口并切换过去，返回窗口名称
+const createQueryTab = (sql: string, nameHint?: string): string => {
+  tabCounter++
+  const newId = `tab_${Date.now()}_${tabCounter}`
+  const newName = nameHint ? `${nameHint}` : `查询窗口 ${tabCounter}`
+  queryTabs.value.push(makeQueryTab(newId, newName, sql))
+  activeTabId.value = newId
+  return newName
+}
+
+// ==================== 查询窗口与实例/库选择的本地持久化 ====================
+const LS_TABS = 'pacer.dataQuery.tabs'
+const LS_ACTIVE_TAB = 'pacer.dataQuery.activeTabId'
+const LS_INSTANCE = 'pacer.dataQuery.lastInstanceId'
+const LS_DB = 'pacer.dataQuery.lastDbName'
+
+const readLs = (key: string): string | null => {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+
+// 启动时读取上次的实例与库（仅在仍存在于列表中时恢复）
+const savedInstanceId = readLs(LS_INSTANCE)
+const savedDbName = readLs(LS_DB)
+
+const restoreQueryTabs = () => {
+  try {
+    const raw = readLs(LS_TABS)
+    if (!raw) return
+    const arr = JSON.parse(raw)
+    if (!Array.isArray(arr) || arr.length === 0) return
+    const restored = arr
+      .filter((t: any) => t && typeof t.id === 'string' && t.id)
+      .map((t: any) => makeQueryTab(t.id, typeof t.name === 'string' && t.name ? t.name : '查询窗口', typeof t.sql === 'string' ? t.sql : ''))
+    if (restored.length === 0) return
+    queryTabs.value = restored
+    tabCounter = Math.max(restored.length, ...restored.map(t => {
+      const m = /查询窗口\s*(\d+)$/.exec(t.name)
+      return m ? parseInt(m[1], 10) : 0
+    }))
+    const savedActive = readLs(LS_ACTIVE_TAB)
+    activeTabId.value = savedActive && restored.some(t => t.id === savedActive) ? savedActive : restored[0].id
+  } catch {
+    // 本地数据损坏时忽略
+  }
+}
+restoreQueryTabs()
+
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+const persistNow = () => {
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  try {
+    localStorage.setItem(LS_TABS, JSON.stringify(queryTabs.value.map(t => ({ id: t.id, name: t.name, sql: t.sql }))))
+    localStorage.setItem(LS_ACTIVE_TAB, activeTabId.value)
+    if (selectedInstanceId.value !== '' && selectedInstanceId.value !== null && selectedInstanceId.value !== undefined) {
+      localStorage.setItem(LS_INSTANCE, String(selectedInstanceId.value))
+    }
+    if (selectedDbName.value) {
+      localStorage.setItem(LS_DB, selectedDbName.value)
+    }
+  } catch {}
+}
+
+watch(
+  () => [queryTabs.value.map(t => `${t.id}\u0000${t.name}\u0000${t.sql}`).join('\u0001'), activeTabId.value, selectedInstanceId.value, selectedDbName.value],
+  () => {
+    if (persistTimer) clearTimeout(persistTimer)
+    persistTimer = setTimeout(persistNow, 500)
+  }
+)
+
+// ==================== 方言感知的快捷 SQL ====================
+const sqlDialect = computed<'mysql' | 'postgres' | 'oracle'>(() => {
+  const t = (currentDbType.value || '').toLowerCase()
+  if (t.includes('postgres') || t === 'pg' || t.includes('kingbase') || t.includes('opengauss') || t.includes('gauss')) return 'postgres'
+  if (t.includes('oracle') || t.includes('dameng') || t === 'dm') return 'oracle'
+  return 'mysql'
+})
+
+const buildSelectSql = (table: string, limit: number) => {
+  if (sqlDialect.value === 'oracle') return `SELECT * FROM ${table} WHERE ROWNUM <= ${limit};`
+  return `SELECT * FROM ${table} LIMIT ${limit};`
+}
+
+const buildShowTablesSql = () => {
+  if (sqlDialect.value === 'postgres') return 'SELECT tablename FROM pg_tables WHERE schemaname = current_schema();'
+  if (sqlDialect.value === 'oracle') return 'SELECT table_name FROM user_tables;'
+  return 'SHOW TABLES;'
+}
+
+const buildDescribeSql = (table: string) => {
+  const safe = table.replace(/'/g, "''")
+  if (sqlDialect.value === 'postgres') {
+    return `SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '${safe}' ORDER BY ordinal_position;`
+  }
+  if (sqlDialect.value === 'oracle') {
+    return `SELECT column_name, data_type FROM user_tab_columns WHERE table_name = UPPER('${safe}') ORDER BY column_id;`
+  }
+  return `DESCRIBE ${table};`
+}
+
 const instancesLoading = ref(false)
 const databasesLoading = ref(false)
 const tablesLoading = ref(false)
@@ -590,22 +705,7 @@ const explainResult = ref<any>(null)
 
 const handleTabEdit = (targetName: any, action: 'add' | 'remove') => {
   if (action === 'add') {
-    tabCounter++
-    const newId = `tab_${Date.now()}`
-    const newName = `查询窗口 ${tabCounter}`
-    queryTabs.value.push({
-      id: newId,
-      name: newName,
-      sql: currentActiveTable.value ? `SELECT * FROM ${currentActiveTable.value} LIMIT ${queryLimit.value};` : '',
-      limit: queryLimit.value,
-      result: null,
-      resultTab: 'data_grid',
-      filterText: '',
-      currentPage: 1,
-      pageSize: 50,
-      loading: false
-    })
-    activeTabId.value = newId
+    const newName = createQueryTab(currentActiveTable.value ? buildSelectSql(currentActiveTable.value, queryLimit.value) : '')
     ElMessage.success(`已新建【${newName}】`)
   } else if (action === 'remove') {
     if (queryTabs.value.length <= 1) {
@@ -733,8 +833,13 @@ const loadInstances = async () => {
     const res: any = await request.get('/v1/instance/list')
     instances.value = Array.isArray(res.data) ? res.data : []
     if (instances.value.length > 0) {
-      selectedInstanceId.value = instances.value[0].id
-      await loadDatabases(instances.value[0].id)
+      // 优先恢复上次选择的实例（仍存在时），否则默认第一个
+      const restoredInst = savedInstanceId
+        ? instances.value.find(i => String(i.id) === String(savedInstanceId))
+        : undefined
+      const target = restoredInst || instances.value[0]
+      selectedInstanceId.value = target.id
+      await loadDatabases(target.id, restoredInst ? savedDbName : null)
     }
   } catch (err) {
     console.error('Failed to load instances', err)
@@ -744,15 +849,16 @@ const loadInstances = async () => {
 }
 
 // 加载数据库列表
-const loadDatabases = async (instanceId: number | string) => {
+const loadDatabases = async (instanceId: number | string, preferredDb?: string | null) => {
   if (!instanceId) return
   databasesLoading.value = true
   try {
     const res: any = await request.get(`/v1/instance/${instanceId}/databases`)
     availableDatabases.value = Array.isArray(res.data) ? res.data : []
     if (availableDatabases.value.length > 0) {
-      selectedDbName.value = availableDatabases.value[0]
-      await loadTablesForDb(availableDatabases.value[0])
+      const targetDb = preferredDb && availableDatabases.value.includes(preferredDb) ? preferredDb : availableDatabases.value[0]
+      selectedDbName.value = targetDb
+      await loadTablesForDb(targetDb)
     } else {
       selectedDbName.value = ''
       tableList.value = []
@@ -774,7 +880,7 @@ const loadTablesForDb = async (dbName: string) => {
     if (tableList.value.length > 0) {
       currentActiveTable.value = tableList.value[0].tableName
       if (!currentTab.value.sql) {
-        currentTab.value.sql = `SELECT * FROM ${tableList.value[0].tableName} LIMIT ${queryLimit.value};`
+        currentTab.value.sql = buildSelectSql(tableList.value[0].tableName, queryLimit.value)
       }
       loadTableColumns(tableList.value[0].tableName)
     } else {
@@ -820,10 +926,15 @@ const handleDbChange = async (val: any) => {
 
 const handleSelectTable = (tblName: string) => {
   currentActiveTable.value = tblName
-  if (currentTab.value) {
-    currentTab.value.sql = `SELECT * FROM ${tblName} LIMIT ${queryLimit.value};`
-  }
   loadTableColumns(tblName)
+  const generated = buildSelectSql(tblName, queryLimit.value)
+  const curSql = (currentTab.value?.sql || '').trim()
+  if (currentTab.value && curSql && curSql !== generated) {
+    // 当前窗口已有其它语句：不覆盖，新开一个查询窗口执行
+    createQueryTab(generated, tblName)
+  } else if (currentTab.value) {
+    currentTab.value.sql = generated
+  }
   handleExecuteQuery()
 }
 
@@ -831,6 +942,22 @@ const setSql = (sql: string) => {
   if (currentTab.value) {
     currentTab.value.sql = sql
   }
+}
+
+// Ctrl/Cmd + Enter：阻止换行；若有选中文本则仅执行选中部分
+const handleSqlKeydown = (evt: Event | KeyboardEvent) => {
+  const e = evt as KeyboardEvent
+  if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey)) return
+  e.preventDefault()
+  const ta = e.target as HTMLTextAreaElement | null
+  if (ta && typeof ta.selectionStart === 'number' && typeof ta.selectionEnd === 'number' && ta.selectionEnd > ta.selectionStart) {
+    const selected = ta.value.substring(ta.selectionStart, ta.selectionEnd)
+    if (selected.trim()) {
+      handleExecuteQuery(selected)
+      return
+    }
+  }
+  handleExecuteQuery()
 }
 
 const filteredTables = computed(() => {
@@ -842,8 +969,9 @@ const filteredTables = computed(() => {
   )
 })
 
-// 执行只读查询
-const handleExecuteQuery = async () => {
+// 执行只读查询（sqlOverride：仅执行选中的 SQL 片段）
+const handleExecuteQuery = async (sqlOverride?: string) => {
+  const sqlToRun = typeof sqlOverride === 'string' && sqlOverride.trim() ? sqlOverride : (currentTab.value?.sql || '')
   if (!selectedInstanceId.value) {
     ElMessage.warning('请先选择目标数据库实例')
     return
@@ -852,7 +980,7 @@ const handleExecuteQuery = async () => {
     ElMessage.warning('请选择目标数据库')
     return
   }
-  if (!currentTab.value || !currentTab.value.sql || currentTab.value.sql.trim().length === 0) {
+  if (!currentTab.value || !sqlToRun || sqlToRun.trim().length === 0) {
     ElMessage.warning('请输入待执行的 SQL 查询语句')
     return
   }
@@ -862,29 +990,28 @@ const handleExecuteQuery = async () => {
     return
   }
 
-  currentTab.value.loading = true
-  currentTab.value.resultTab = 'data_grid'
-  currentTab.value.currentPage = 1
+  const tab = currentTab.value
+  tab.loading = true
+  tab.resultTab = 'data_grid'
+  tab.currentPage = 1
   try {
     const payload = {
       instanceId: selectedInstanceId.value,
       dbName: selectedDbName.value,
-      sql: currentTab.value.sql,
+      sql: sqlToRun,
       limit: queryLimit.value
     }
     const res: any = await request.post('/v1/ticket/query', payload)
-    currentTab.value.result = res.data
+    tab.result = res.data
     if (res.data?.success) {
-      ElMessage.success(`【${currentTab.value.name}】查询成功，耗时 ${res.data.durationMs}ms，共返回 ${res.data.totalRows} 行数据`)
+      ElMessage.success(`【${tab.name}】查询成功，耗时 ${res.data.durationMs}ms，共返回 ${res.data.totalRows} 行数据`)
     } else {
       ElMessage.error(res.data?.errorMessage || '查询执行报错')
     }
   } catch (err: any) {
     console.error('Execute query failed', err)
   } finally {
-    if (currentTab.value) {
-      currentTab.value.loading = false
-    }
+    tab.loading = false
   }
 }
 
@@ -1024,7 +1151,13 @@ const getMaskRuleForCol = (col: string): string => {
 }
 
 onMounted(() => {
+  window.addEventListener('beforeunload', persistNow)
   loadInstances()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', persistNow)
+  if (persistTimer) persistNow()
 })
 </script>
 

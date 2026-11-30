@@ -6,6 +6,7 @@ import {
   isTauriRuntime,
   pickSaveXlsxPath,
   type ConnectionProfile,
+  type ColumnMeta,
   type EnvLevel,
   type ForeignKeyMeta,
   type QueryHistoryEntry,
@@ -70,6 +71,8 @@ export interface ResultTabItem {
   viewNames?: string[];
   primaryKeys: string[];
   foreignKeys?: ForeignKeyMeta[];
+  /** Column metadata (type / comment) of `sourceTable`, used for header tooltips. */
+  columnMeta?: ColumnMeta[];
   columns: string[];
   rows: Record<string, unknown>[];
   summary: QuerySummary | null;
@@ -1932,6 +1935,85 @@ function copyContextRowInsertSql() {
   void copyText(toInsertSql(tableName, res.columns, [row], res.engineKey));
 }
 
+function cellToClipboardText(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  return s.replace(/[\t\r\n]+/g, ' ');
+}
+
+/** Ctrl/Cmd+C: copies the selected range (or the single selected cell) as TSV; Shift adds a header row. */
+function copyGridSelection(withHeaders: boolean): boolean {
+  const res = currentResult.value;
+  if (!res) return false;
+  const cols = orderedDisplayCols.value;
+  const rows = displayedRows.value;
+  const b = selectionBounds.value;
+
+  if (b) {
+    const c1 = Math.max(0, b.c1);
+    const c2 = Math.min(cols.length - 1, b.c2);
+    const r1 = Math.max(0, b.r1);
+    const r2 = Math.min(rows.length - 1, b.r2);
+    if (c2 < c1 || r2 < r1) return false;
+    const pickedCols = cols.slice(c1, c2 + 1);
+    const lines: string[] = [];
+    if (withHeaders) lines.push(pickedCols.join('\t'));
+    for (let r = r1; r <= r2; r++) {
+      const rowObj = rows[r].row;
+      lines.push(pickedCols.map((c) => cellToClipboardText(rowObj[c])).join('\t'));
+    }
+    const cellCount = pickedCols.length * (r2 - r1 + 1);
+    void navigator.clipboard
+      .writeText(lines.join('\n'))
+      .then(() =>
+        emit(
+          'notify',
+          cellCount === 1
+            ? `已复制单元格 [${pickedCols[0]}]`
+            : `已复制 ${r2 - r1 + 1} 行 × ${pickedCols.length} 列${withHeaders ? '（含表头）' : ''}`,
+        ),
+      )
+      .catch(() => emit('notify', '剪贴板复制失败'));
+    return true;
+  }
+
+  const col = selectedColName.value;
+  if (!col) return false;
+  const rowObj = selectedIsInserted.value
+    ? activeDraft.value?.inserted[selectedRowOrigIdx.value]
+    : res.rows[selectedRowOrigIdx.value];
+  if (!rowObj) return false;
+  const text = withHeaders ? `${col}\n${cellToClipboardText(rowObj[col])}` : cellToClipboardText(rowObj[col]);
+  void navigator.clipboard
+    .writeText(text)
+    .then(() => emit('notify', `已复制单元格 [${col}]`))
+    .catch(() => emit('notify', '剪贴板复制失败'));
+  return true;
+}
+
+function headerTitle(col: string): string {
+  const res = currentResult.value;
+  const meta = res?.columnMeta?.find((c) => c.name.toLowerCase() === col.toLowerCase());
+  const parts: string[] = [col];
+  if (meta) {
+    const typeBits = [meta.dataType, meta.isPrimaryKey ? 'PK' : '', meta.nullable ? 'NULL' : 'NOT NULL']
+      .filter(Boolean)
+      .join(' · ');
+    if (typeBits) parts.push(typeBits);
+    if (meta.defaultValue !== null && meta.defaultValue !== undefined && meta.defaultValue !== '') {
+      parts.push(`默认值: ${meta.defaultValue}`);
+    }
+    if (meta.comment) parts.push(`注释: ${meta.comment}`);
+  }
+  parts.push('点击排序（仅对当前已加载的数据）');
+  return parts.join('\n');
+}
+
+function headerComment(col: string): string {
+  const meta = currentResult.value?.columnMeta?.find((c) => c.name.toLowerCase() === col.toLowerCase());
+  return meta?.comment?.trim() ?? '';
+}
+
 function handleGridKeydown(ev: KeyboardEvent) {
   if (editingCell.value) return;
   const tgt = ev.target;
@@ -1940,6 +2022,15 @@ function handleGridKeydown(ev: KeyboardEvent) {
     tgt instanceof HTMLTextAreaElement ||
     tgt instanceof HTMLSelectElement
   ) {
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'c' || ev.key === 'C')) {
+    // Respect a native text selection (e.g. inside a cell value) if the user made one.
+    const nativeSel = window.getSelection()?.toString() ?? '';
+    if (nativeSel.trim()) return;
+    if (copyGridSelection(ev.shiftKey)) {
+      ev.preventDefault();
+    }
     return;
   }
   if (ev.key === 'F2' || (ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey)) {
@@ -3587,10 +3678,12 @@ function exportQuickChartSvg() {
                       class="pinned-col"
                       :class="{ 'pinned-col-last': pIdx === pinnedColItems.length - 1 }"
                       :style="{ left: `${pc.left}px` }"
+                      :title="headerTitle(pc.col)"
                       @click="toggleSort(pc.col)"
                     >
                       <IdeIcon v-if="currentResult.primaryKeys.includes(pc.col)" name="key" :size="12" style="margin-right: 3px" />
                       <span>{{ pc.col }}</span>
+                      <span v-if="headerComment(pc.col)" class="col-header-comment">{{ headerComment(pc.col) }}</span>
                       <span
                         v-if="getFkForCol(pc.col)"
                         class="fk-col-badge"
@@ -3620,10 +3713,12 @@ function exportQuickChartSvg() {
                     <th
                       v-for="rc in renderedColumns"
                       :key="rc.col"
+                      :title="headerTitle(rc.col)"
                       @click="toggleSort(rc.col)"
                     >
                       <IdeIcon v-if="currentResult.primaryKeys.includes(rc.col)" name="key" :size="12" style="margin-right: 3px" />
                       <span>{{ rc.col }}</span>
+                      <span v-if="headerComment(rc.col)" class="col-header-comment">{{ headerComment(rc.col) }}</span>
                       <span
                         v-if="getFkForCol(rc.col)"
                         class="fk-col-badge"
