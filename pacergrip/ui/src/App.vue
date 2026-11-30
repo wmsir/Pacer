@@ -8336,7 +8336,7 @@ onBeforeUnmount(() => {
           title="执行多条语句/整个脚本时，遇到失败是否立即停止后续语句（点击切换）"
           @click="toggleStopScriptOnError"
         >
-          {{ stopScriptOnError ? '遇错停止' : '遇错继续' }}
+          {{ stopScriptOnError ? t('statusStopOnError') : t('statusContinueOnError') }}
         </button>
 
         <span class="status-divider" />
@@ -8349,7 +8349,7 @@ onBeforeUnmount(() => {
           @click="toggleEditorInsertHints"
         >
           <IdeIcon name="column" :size="12" />
-          {{ editorInsertHints ? 'INSERT 列提示' : '列提示: 关' }}
+          {{ editorInsertHints ? t('statusInsertHintsOn') : t('statusInsertHintsOff') }}
         </button>
 
         <span class="status-divider" />
@@ -8362,7 +8362,7 @@ onBeforeUnmount(() => {
           @click="toggleEditorWordWrap"
         >
           <IdeIcon name="wrap" :size="12" />
-          {{ editorWordWrap ? '已换行' : '不换行' }}
+          {{ editorWordWrap ? t('statusWrapOn') : t('statusWrapOff') }}
         </button>
 
         <span class="status-divider" />

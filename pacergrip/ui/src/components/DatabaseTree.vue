@@ -477,7 +477,7 @@ function closeContext() {
       <input
         v-model="search"
         class="field"
-        placeholder="搜索项目、数据源、库名或表名..."
+        :placeholder="t('treeSearchPlaceholder')"
       />
       <div class="tree-obj-filter-row">
         <button
@@ -485,21 +485,21 @@ function closeContext() {
           :class="{ active: objectFilter === 'all' }"
           @click="objectFilter = 'all'"
         >
-          全部
+          {{ t('treeFilterAll') }}
         </button>
         <button
           class="tree-filter-chip"
           :class="{ active: objectFilter === 'table' }"
           @click="objectFilter = 'table'"
         >
-          表
+          {{ t('treeFilterTable') }}
         </button>
         <button
           class="tree-filter-chip"
           :class="{ active: objectFilter === 'view' }"
           @click="objectFilter = 'view'"
         >
-          视图
+          {{ t('treeFilterView') }}
         </button>
       </div>
     </div>
@@ -515,7 +515,7 @@ function closeContext() {
             <IdeIcon :name="favoritesCollapsed ? 'chevron-right' : 'chevron-down'" :size="12" />
           </span>
           <span style="font-size: 12px">⭐</span>
-          <span class="tree-label" style="font-weight: 700">常用收藏</span>
+          <span class="tree-label" style="font-weight: 700">{{ t('treeFavorites') }}</span>
           <span class="pill pill-neutral">{{ favorites.length }}</span>
         </div>
         <div v-if="!favoritesCollapsed">
@@ -580,7 +580,7 @@ function closeContext() {
       </div>
 
       <div v-if="visibleProjects.length === 0" class="empty-state">
-        <div>暂无匹配的项目或数据源</div>
+        <div>{{ t('treeEmptyMatch') }}</div>
         <div style="display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap">
           <button class="btn btn-primary btn-sm" @click="emit('new-project')">
             <IdeIcon name="project-add" :size="12" />

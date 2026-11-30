@@ -834,7 +834,11 @@
 
             <!-- 在线 SQL Monaco 编辑工作台 (支持深浅色主题、高/中/低三色风险标定、右侧建议面板与并排对比) -->
             <div v-if="sqlInputMode === 'TEXT'" class="editor-workbench-container" style="margin-top: 10px;">
-              <SqlMonacoWorkbench v-model="form.sqlText" />
+              <SqlMonacoWorkbench
+                v-model="form.sqlText"
+                :instance-id="form.instanceId"
+                :db-name="form.dbName"
+              />
             </div>
 
             <!-- 文件上传 -->
@@ -846,6 +850,8 @@
                 action="#"
                 :auto-upload="false"
                 :on-change="handleFileChange"
+                :on-exceed="handleSqlFileExceed"
+                :on-remove="handleSqlFileRemove"
                 :limit="1"
                 accept=".sql,.txt"
               >
@@ -886,20 +892,13 @@
 
             <!-- 在线回滚 SQL 输入框 -->
             <div v-if="rollbackInputMode === 'TEXT'" class="editor-workbench-container rollback-workbench">
-              <div class="code-editor-box" style="height: 150px; background: var(--c-success-soft);">
-                <!-- 动态行号列 -->
-                <div class="editor-gutter" style="background: var(--c-success-soft); border-color: var(--c-success-border);">
-                  <div v-for="n in Math.max(rollbackStats.lineCount, 1)" :key="n" class="gutter-num" style="color: var(--c-success);">{{ n }}</div>
-                </div>
-
-                <!-- 原生文本编辑区 -->
-                <textarea
-                  v-model="form.rollbackSqlText"
-                  class="editor-textarea-native rollback-textarea-native"
-                  placeholder="在此输入反向回滚 SQL 脚本（如对应 UPDATE 的旧值恢复语句或 DELETE 的补偿插入语句），确保异常时秒级回退..."
-                  spellcheck="false"
-                ></textarea>
-              </div>
+              <MonacoSqlEditor
+                v-model="form.rollbackSqlText"
+                height="170px"
+                :instance-id="form.instanceId"
+                :db-name="form.dbName"
+                placeholder="在此输入反向回滚 SQL 脚本（如对应 UPDATE 的旧值恢复语句或 DELETE 的补偿插入语句）..."
+              />
 
               <!-- 编辑器底部信息状态栏 -->
               <div class="editor-status-bar" style="background: var(--c-success-soft); border-color: var(--c-success-border);">
@@ -979,6 +978,8 @@
                 action="#"
                 :auto-upload="false"
                 :on-change="handleRollbackFileChange"
+                :on-exceed="handleRollbackFileExceed"
+                :on-remove="handleRollbackFileRemove"
                 :limit="1"
                 accept=".sql,.txt,.gz,.dump"
               >
@@ -1175,9 +1176,10 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
+import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
-import { ElMessage, ElMessageBox, ElNotification } from 'element-plus'
-import type { UploadInstance } from 'element-plus'
+import { ElMessage, ElMessageBox, ElNotification, genFileId } from 'element-plus'
+import type { UploadInstance, UploadFile, UploadRawFile } from 'element-plus'
 import { normalizeSql } from '../utils/sqlNormalize'
 import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
@@ -1824,8 +1826,125 @@ const toggleSqlFullscreen = () => {
   isSqlFullscreen.value = !isSqlFullscreen.value
 }
 
-const handleRollbackFileChange = (file: any) => {
-  form.value.rollbackFile = file.raw
+const lastLoadedSqlFromFile = ref<string | null>(null)
+const lastLoadedRollbackFromFile = ref<string | null>(null)
+let skipNextSqlOverwriteConfirm = false
+let skipNextRollbackOverwriteConfirm = false
+let suppressSqlRemoveHandler = false
+let suppressRollbackRemoveHandler = false
+
+const isReadableTextSqlFile = (raw?: File | null) =>
+  Boolean(
+    raw &&
+    (/\.(sql|txt)$/i.test(raw.name) || (raw.type && raw.type.startsWith('text/'))) &&
+    raw.size <= 5 * 1024 * 1024
+  )
+
+const hasManualSqlText = () =>
+  Boolean(form.value.sqlText.trim()) && form.value.sqlText !== lastLoadedSqlFromFile.value
+
+const hasManualRollbackText = () =>
+  Boolean(form.value.rollbackSqlText.trim()) && form.value.rollbackSqlText !== lastLoadedRollbackFromFile.value
+
+const handleRollbackFileChange = async (file: UploadFile) => {
+  if (file.status && file.status !== 'ready') return
+  const raw = file.raw as File | undefined
+  if (!raw) return
+
+  const readable = isReadableTextSqlFile(raw)
+  const shouldConfirm = !skipNextRollbackOverwriteConfirm && readable && hasManualRollbackText()
+  skipNextRollbackOverwriteConfirm = false
+
+  if (shouldConfirm) {
+    try {
+      await ElMessageBox.confirm(
+        '当前编辑器已有 SQL 内容，上传文件将覆盖现有内容，是否继续？',
+        '覆盖回滚 SQL 确认',
+        {
+          type: 'warning',
+          confirmButtonText: '覆盖并导入',
+          cancelButtonText: '取消'
+        }
+      )
+    } catch {
+      suppressRollbackRemoveHandler = true
+      rollbackUploadRef.value?.handleRemove(file)
+      return
+    }
+  }
+
+  form.value.rollbackFile = raw
+  if (readable) {
+    const reader = new FileReader()
+    reader.onload = (e) => {
+      const content = typeof e.target?.result === 'string' ? e.target.result : ''
+      form.value.rollbackSqlText = content
+      lastLoadedRollbackFromFile.value = content
+    }
+    reader.readAsText(raw)
+  }
+}
+
+const handleRollbackFileExceed = async (files: File[]) => {
+  const rawFile = files[0] as UploadRawFile | undefined
+  if (!rawFile) return
+
+  if (isReadableTextSqlFile(rawFile) && hasManualRollbackText()) {
+    try {
+      await ElMessageBox.confirm(
+        '当前编辑器已有 SQL 内容，上传文件将覆盖现有内容，是否继续？',
+        '覆盖回滚 SQL 确认',
+        {
+          type: 'warning',
+          confirmButtonText: '覆盖并替换',
+          cancelButtonText: '取消'
+        }
+      )
+    } catch {
+      return
+    }
+    skipNextRollbackOverwriteConfirm = true
+  }
+
+  rollbackUploadRef.value?.clearFiles()
+  rawFile.uid = genFileId()
+  rollbackUploadRef.value?.handleStart(rawFile)
+}
+
+const handleRollbackFileRemove = async () => {
+  if (suppressRollbackRemoveHandler) {
+    suppressRollbackRemoveHandler = false
+    return
+  }
+  form.value.rollbackFile = null
+
+  if (lastLoadedRollbackFromFile.value !== null && form.value.rollbackSqlText === lastLoadedRollbackFromFile.value) {
+    form.value.rollbackSqlText = ''
+    lastLoadedRollbackFromFile.value = null
+    ElMessage.info('已移除回滚附件并清空导入的 SQL 内容')
+    return
+  }
+
+  if (form.value.rollbackSqlText.trim()) {
+    lastLoadedRollbackFromFile.value = null
+    try {
+      await ElMessageBox.confirm(
+        '回滚附件已移除，是否同时清空编辑器中的回滚 SQL 内容？',
+        '清空确认',
+        {
+          type: 'warning',
+          confirmButtonText: '同时清空',
+          cancelButtonText: '保留内容'
+        }
+      )
+      form.value.rollbackSqlText = ''
+    } catch {
+      // 保留当前编辑器中的回滚 SQL
+    }
+    return
+  }
+
+  lastLoadedRollbackFromFile.value = null
 }
 
 const insertRollbackSample = () => {
@@ -2167,8 +2286,10 @@ const refreshInstancePermissions = async () => {
     instances.value = Array.isArray(res.data) ? res.data : []
     ElMessage.success('已从服务器同步最新实例管控权限与扩展字段配置！')
     await fetchRoutingPreview()
-  } catch (e) {
-    ElMessage.error('同步实例权限失败')
+  } catch (e: any) {
+    if (!e?.__toastShown) {
+      ElMessage.error('同步实例权限失败')
+    }
   } finally {
     instancesLoading.value = false
   }
@@ -2203,19 +2324,103 @@ UPDATE your_table SET column_a = 'new_value' WHERE id = 1001;`
   handleSqlEditFinished(true)
 }
 
-const handleFileChange = (file: any) => {
-  form.value.file = file.raw
-  if (file.raw) {
-    const reader = new FileReader()
-    reader.onload = (e) => {
-      const content = e.target?.result as string
-      if (content) {
-        form.value.sqlText = content
-        handleSqlEditFinished(true)
-      }
+const handleFileChange = async (file: UploadFile) => {
+  if (file.status && file.status !== 'ready') return
+  const raw = file.raw as File | undefined
+  if (!raw) return
+
+  const shouldConfirm = !skipNextSqlOverwriteConfirm && hasManualSqlText()
+  skipNextSqlOverwriteConfirm = false
+
+  if (shouldConfirm) {
+    try {
+      await ElMessageBox.confirm(
+        '当前编辑器已有 SQL 内容，上传文件将覆盖现有内容，是否继续？',
+        '覆盖 SQL 内容确认',
+        {
+          type: 'warning',
+          confirmButtonText: '覆盖并导入',
+          cancelButtonText: '取消'
+        }
+      )
+    } catch {
+      suppressSqlRemoveHandler = true
+      sqlUploadRef.value?.handleRemove(file)
+      return
     }
-    reader.readAsText(file.raw)
   }
+
+  form.value.file = raw
+  const reader = new FileReader()
+  reader.onload = (e) => {
+    const content = typeof e.target?.result === 'string' ? e.target.result : ''
+    form.value.sqlText = content
+    lastLoadedSqlFromFile.value = content
+    handleSqlEditFinished(true)
+  }
+  reader.readAsText(raw)
+}
+
+const handleSqlFileExceed = async (files: File[]) => {
+  const rawFile = files[0] as UploadRawFile | undefined
+  if (!rawFile) return
+
+  if (hasManualSqlText()) {
+    try {
+      await ElMessageBox.confirm(
+        '当前编辑器已有 SQL 内容，上传文件将覆盖现有内容，是否继续？',
+        '覆盖 SQL 内容确认',
+        {
+          type: 'warning',
+          confirmButtonText: '覆盖并替换',
+          cancelButtonText: '取消'
+        }
+      )
+    } catch {
+      return
+    }
+    skipNextSqlOverwriteConfirm = true
+  }
+
+  sqlUploadRef.value?.clearFiles()
+  rawFile.uid = genFileId()
+  sqlUploadRef.value?.handleStart(rawFile)
+}
+
+const handleSqlFileRemove = async () => {
+  if (suppressSqlRemoveHandler) {
+    suppressSqlRemoveHandler = false
+    return
+  }
+  form.value.file = null
+
+  if (lastLoadedSqlFromFile.value !== null && form.value.sqlText === lastLoadedSqlFromFile.value) {
+    form.value.sqlText = ''
+    lastLoadedSqlFromFile.value = null
+    ElMessage.info('已移除 SQL 附件并清空导入的 SQL 内容')
+    return
+  }
+
+  if (form.value.sqlText.trim()) {
+    lastLoadedSqlFromFile.value = null
+    try {
+      await ElMessageBox.confirm(
+        'SQL 附件已移除，是否同时清空编辑器中的 SQL 内容？',
+        '清空确认',
+        {
+          type: 'warning',
+          confirmButtonText: '同时清空',
+          cancelButtonText: '保留内容'
+        }
+      )
+      form.value.sqlText = ''
+    } catch {
+      // 保留当前编辑器中的 SQL
+    }
+    return
+  }
+
+  lastLoadedSqlFromFile.value = null
 }
 
 // 预执行校验
@@ -2463,6 +2668,8 @@ const handleResetForm = async () => {
   form.value.file = null
   form.value.rollbackSqlText = ''
   form.value.rollbackFile = null
+  lastLoadedSqlFromFile.value = null
+  lastLoadedRollbackFromFile.value = null
   sqlUploadRef.value?.clearFiles()
   rollbackUploadRef.value?.clearFiles()
   clearDraft()
@@ -2481,6 +2688,7 @@ const confirmClearSqlText = async () => {
     return
   }
   form.value.sqlText = ''
+  lastLoadedSqlFromFile.value = null
 }
 
 const confirmClearRollbackText = async () => {
@@ -2495,6 +2703,7 @@ const confirmClearRollbackText = async () => {
     return
   }
   form.value.rollbackSqlText = ''
+  lastLoadedRollbackFromFile.value = null
 }
 
 // ==================== 预执行结果失效：SQL / 目标库 / 附件 / 输入方式变更后需重新预执行 ====================
@@ -2706,7 +2915,9 @@ const loadTicketForClone = async (ticketId: number | string) => {
       })
     }
   } catch (err: any) {
-    ElMessage.error(err.message || '加载原工单数据失败')
+    if (!err?.__toastShown) {
+      ElMessage.error(err.message || '加载原工单数据失败')
+    }
   }
 }
 
@@ -3764,6 +3975,11 @@ onBeforeUnmount(() => {
 .field-highlight-pulse :deep(.editor-workbench-container) {
   border-color: var(--c-danger) !important;
   box-shadow: var(--shadow-sm);
+}
+
+.rollback-workbench :deep(.pacer-monaco-sql-editor) {
+  border: none;
+  border-radius: 0;
 }
 
 .rollback-textarea :deep(.el-textarea__inner) {

@@ -923,6 +923,17 @@
           </div>
         </template>
 
+        <div v-if="ticketDetail?.detail?.sqlText" class="sql-monaco-viewer-block">
+          <MonacoSqlEditor
+            :model-value="ticketDetail.detail.sqlText"
+            :read-only="true"
+            height="280px"
+            :instance-id="ticketDetail?.ticket?.instanceId"
+            :db-name="ticketDetail?.ticket?.dbName"
+            :enable-insert-hints="true"
+          />
+        </div>
+
         <div class="table-wrapper">
           <el-table :data="pagedSqlList" style="width: 100%" size="small" border stripe>
             <el-table-column prop="id" label="#" width="55" align="center" />
@@ -1242,14 +1253,19 @@
         </template>
 
         <div v-if="ticketDetail?.detail?.rollbackSqlText" class="rollback-box-container">
-          <div class="rollback-code-wrapper" :class="{ 'is-collapsed': !isRollbackExpanded && isRollbackLong }">
-            <pre class="sql-code-snippet rollback-snippet">{{ ticketDetail.detail.rollbackSqlText }}</pre>
-          </div>
+          <MonacoSqlEditor
+            :model-value="ticketDetail.detail.rollbackSqlText"
+            :read-only="true"
+            :height="isRollbackExpanded ? '420px' : '280px'"
+            :instance-id="ticketDetail?.ticket?.instanceId"
+            :db-name="ticketDetail?.ticket?.dbName"
+            :enable-insert-hints="true"
+          />
 
           <!-- 折叠与展开控制条 -->
           <div v-if="isRollbackLong" class="rollback-expand-bar" @click="isRollbackExpanded = !isRollbackExpanded">
             <el-button type="primary" link size="small">
-              {{ isRollbackExpanded ? '▲ 收起回滚 SQL 预览' : `▼ 展开完整回滚脚本 (脚本较长，点击展开预览全部内容)` }}
+              {{ isRollbackExpanded ? '▲ 收起回滚 SQL 预览高度' : '▼ 展开完整回滚脚本 (增高预览区域)' }}
             </el-button>
           </div>
         </div>
@@ -1463,14 +1479,6 @@
             </el-tag>
           </div>
           <div class="sql-viewer-header-right">
-            <el-input
-              v-model="sqlViewerSearch"
-              placeholder="在 SQL 中快速定位关键字..."
-              size="small"
-              clearable
-              :prefix-icon="Search"
-              style="width: 240px;"
-            />
             <el-button size="small" :icon="CopyDocument" @click="copyAllSql">复制全部 SQL</el-button>
             <el-button size="small" type="success" :icon="Download" @click="downloadSubmittedSql">下载 SQL (.sql)</el-button>
           </div>
@@ -1486,21 +1494,15 @@
           <span>业务资源组: {{ getInstanceResourceGroup(ticketDetail?.ticket || {}) }}</span>
         </div>
 
-        <div class="sql-code-editor-container">
-          <div class="sql-line-numbers">
-            <div v-for="n in submittedSqlLines.length" :key="n" class="sql-line-num">{{ n }}</div>
-          </div>
-          <div class="sql-code-lines">
-            <div
-              v-for="(line, idx) in submittedSqlLines"
-              :key="idx"
-              class="sql-code-line"
-              :class="{ 'highlight-search': sqlViewerSearch && line.toLowerCase().includes(sqlViewerSearch.toLowerCase()) }"
-            >
-              {{ line || ' ' }}
-            </div>
-          </div>
-        </div>
+        <MonacoSqlEditor
+          v-if="sqlViewerVisible"
+          :model-value="ticketDetail?.detail?.sqlText || ''"
+          :read-only="true"
+          height="calc(100vh - 150px)"
+          :instance-id="ticketDetail?.ticket?.instanceId"
+          :db-name="ticketDetail?.ticket?.dbName"
+          :enable-insert-hints="true"
+        />
       </div>
     </el-dialog>
 
@@ -1631,11 +1633,12 @@ import {
   ArrowLeft, CopyDocument, Download, Connection, Check,
   Loading, Close, UserFilled, User, ChatLineSquare, Stamp,
   Document, Tickets, EditPen, VideoPlay, Clock, Tools, Finished, Refresh,
-  FullScreen, Search, Bell, RefreshLeft, Share
+  FullScreen, Bell, RefreshLeft, Share
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { downloadTicketAttachment } from '../api/ticket'
 import { useUserStore } from '../store/user'
+import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 
 const userStore = useUserStore()
 
@@ -1650,7 +1653,6 @@ let pollTimer: any = null
 const sqlCurrentPage = ref(1)
 const sqlPageSize = ref(20)
 const sqlViewerVisible = ref(false)
-const sqlViewerSearch = ref('')
 
 // 审批相关表单
 const approvalExecutionMode = ref<'IMMEDIATE' | 'SCHEDULED' | 'CANARY_BATCH' | 'MANUAL_DBA'>('IMMEDIATE')
@@ -1672,7 +1674,11 @@ const feedbackLoading = ref(false)
 const executeNowLoading = ref(false)
 
 const handleBack = () => {
-  router.push('/ticket-list')
+  if (typeof window.history.state?.back === 'string' && window.history.state.back.startsWith('/ticket-list')) {
+    router.back()
+  } else {
+    router.push('/ticket-list')
+  }
 }
 
 // 读取路由中的工单 ID（不存在时返回 null，不再回退到演示 ID）
@@ -1742,7 +1748,9 @@ const fetchTicketDetail = async () => {
     // 检查是否需要启动轮询
     startPollingIfNeeded()
   } catch (error) {
-    ElMessage.error('获取详情失败，请检查工单 ID 或权限')
+    if (!(error as any)?.__toastShown) {
+      ElMessage.error('获取详情失败，请检查工单 ID 或权限')
+    }
     ticketDetail.value = {
       ticket: {},
       detail: {},
@@ -1834,7 +1842,7 @@ const startPollingIfNeeded = () => {
   const tick = async () => {
     if (session !== pollSession || isUnmounted) return
     try {
-      const res: any = await request.get(`/v1/ticket/${id}/detail`)
+      const res: any = await request.get(`/v1/ticket/${id}/detail`, { silentError: true } as any)
       if (session !== pollSession || isUnmounted || getRouteTicketId() !== id) return
       consecutiveErrors = 0
       if (res.data?.ticket) {
@@ -1988,7 +1996,9 @@ const handleConfirmUrge = async () => {
     // 重新加载工单详情以呈现催办流水日志
     await fetchTicketDetail()
   } catch (error: any) {
-    ElMessage.error(error.message || '催办请求失败，请稍后重试')
+    if (!error?.__toastShown) {
+      ElMessage.error(error?.message || '催办请求失败，请稍后重试')
+    }
   } finally {
     urgeLoading.value = false
   }
@@ -2098,8 +2108,8 @@ const handleApproveTicket = async () => {
 
     await fetchTicketDetail()
   } catch (err: any) {
-    if (err !== 'cancel') {
-      ElMessage.error(err.response?.data?.message || '审批失败')
+    if (err !== 'cancel' && !err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '审批失败')
     }
   } finally {
     approveLoading.value = false
@@ -2126,8 +2136,8 @@ const handleRejectTicket = async () => {
     ElMessage.warning('工单已驳回')
     await fetchTicketDetail()
   } catch (err: any) {
-    if (err !== 'cancel') {
-      ElMessage.error(err.response?.data?.message || '驳回失败')
+    if (err !== 'cancel' && !err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '驳回失败')
     }
   } finally {
     rejectLoading.value = false
@@ -2164,8 +2174,8 @@ const handleSubmitDbaFeedback = async () => {
     ElMessage.success('DBA 执行反馈已提交，工单已成功归档！')
     await fetchTicketDetail()
   } catch (err: any) {
-    if (err !== 'cancel') {
-      ElMessage.error(err.response?.data?.message || '提交反馈失败')
+    if (err !== 'cancel' && !err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '提交反馈失败')
     }
   } finally {
     feedbackLoading.value = false
@@ -2209,8 +2219,8 @@ const handleExecuteNow = async () => {
 
     await fetchTicketDetail()
   } catch (err: any) {
-    if (err !== 'cancel') {
-      ElMessage.error(err.response?.data?.message || '触发执行失败')
+    if (err !== 'cancel' && !err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '触发执行失败')
     }
   } finally {
     executeNowLoading.value = false
@@ -2319,7 +2329,9 @@ const handleSubmitReschedule = async () => {
     rescheduleDialogVisible.value = false
     await fetchTicketDetail()
   } catch (err: any) {
-    ElMessage.error(err.response?.data?.message || '更新执行时间失败')
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '更新执行时间失败')
+    }
   } finally {
     rescheduleSubmitting.value = false
   }
@@ -2512,267 +2524,7 @@ const getActualAffectRowsDisplay = () => {
 }
 
 const openSqlViewerDialog = () => {
-  const ticketId = ticketDetail.value?.ticket?.id || 'ticket'
-  const sqlText = ticketDetail.value?.detail?.sqlText || ''
-  const dbName = ticketDetail.value?.ticket?.dbName || 'default'
-  const applicant = cleanApplicantName(ticketDetail.value?.ticket?.applicantName || ticketDetail.value?.ticket?.applicantIdCard)
-  const createTime = ticketDetail.value?.ticket?.createTime || '-'
-  const ticketType = getTicketTypeLabel(ticketDetail.value?.ticket?.type)
-  const instanceName = getInstanceName(ticketDetail.value?.ticket?.instanceId || '')
-
-  const lines = sqlText.split('\n')
-  const lineHtml = lines.map((line: string, idx: number) =>
-    `<div class="line"><span class="ln">${idx + 1}</span><span class="lc">${
-      line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') || '&nbsp;'
-    }</span></div>`
-  ).join('')
-
-  const html = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>工单 #${ticketId} — SQL 完整脚本详情</title>
-<style>
-  *{box-sizing:border-box;margin:0;padding:0}
-  body{
-    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
-    background:var(--c-muted-bg);
-    color:var(--c-text);
-    display:flex;
-    flex-direction:column;
-    height:100vh;
-    -webkit-font-smoothing:antialiased;
-  }
-  .toolbar{
-    display:flex;
-    align-items:center;
-    gap:10px;
-    padding:10px 20px;
-    background:var(--c-surface);
-    border-bottom:1px solid var(--c-border);
-    box-shadow:var(--shadow-sm);
-    flex-shrink:0;
-    flex-wrap:wrap;
-  }
-  .toolbar-title{
-    font-size:15px;
-    font-weight:700;
-    color:var(--c-text);
-    display:flex;
-    align-items:center;
-    gap:6px;
-    margin-right:6px;
-  }
-  .meta-tag{
-    font-size:11.5px;
-    font-weight:600;
-    padding:3px 9px;
-    border-radius:6px;
-    display:inline-flex;
-    align-items:center;
-    gap:4px;
-  }
-  .tag-schema{background:var(--c-success-soft);color:var(--c-success);border:1px solid var(--c-success-border)}
-  .tag-user{background:var(--c-accent-soft);color:var(--c-accent-hover);border:1px solid var(--c-accent-border)}
-  .tag-type{background:var(--c-muted-bg);color:var(--c-text-2);border:1px solid var(--c-border-strong)}
-  .tag-inst{background:var(--c-warning-soft);color:var(--c-warning);border:1px solid var(--c-warning-border)}
-  .spacer{flex:1}
-  .actions{display:flex;align-items:center;gap:8px}
-  .search-box{
-    padding:6px 12px;
-    border-radius:6px;
-    border:1px solid var(--c-border-strong);
-    background:var(--c-muted-bg);
-    color:var(--c-text);
-    font-size:12.5px;
-    width:220px;
-    outline:none;
-    transition:all 0.2s;
-  }
-  .search-box:focus{
-    background:var(--c-surface);
-    border-color:var(--c-accent);
-    box-shadow:var(--shadow-sm);
-  }
-  .search-box::placeholder{color:var(--c-text-4)}
-  .btn{
-    display:inline-flex;
-    align-items:center;
-    gap:5px;
-    font-size:12.5px;
-    font-weight:500;
-    padding:6px 14px;
-    border-radius:6px;
-    cursor:pointer;
-    transition:all 0.2s;
-    border:1px solid transparent;
-  }
-  .btn-default{
-    background:var(--c-surface);
-    border-color:var(--c-border-strong);
-    color:var(--c-text-2);
-  }
-  .btn-default:hover{
-    background:var(--c-subtle);
-    border-color:var(--c-border-strong);
-    color:var(--c-text);
-  }
-  .btn-primary{
-    background:var(--c-accent);
-    color:#ffffff;
-  }
-  .btn-primary:hover{
-    background:var(--c-accent-hover);
-  }
-  .stats-bar{
-    display:flex;
-    gap:18px;
-    padding:8px 20px;
-    background:var(--c-muted-bg);
-    border-bottom:1px solid var(--c-border);
-    font-size:12px;
-    color:var(--c-text-3);
-    flex-shrink:0;
-    flex-wrap:wrap;
-  }
-  .stats-item{display:flex;align-items:center;gap:4px}
-  .code-container{
-    flex:1;
-    overflow:auto;
-    background:var(--c-surface);
-    display:flex;
-    flex-direction:column;
-  }
-  .line{
-    display:flex;
-    align-items:baseline;
-    min-height:22px;
-    font-size:13px;
-    line-height:1.65;
-    font-family:Consolas, 'Fira Code', Menlo, Monaco, monospace;
-    transition:background 0.15s;
-  }
-  .line:hover{background:var(--c-subtle)}
-  .line.hl{background:var(--c-warning-border);box-shadow:inset 3px 0 0 #eab308}
-  .ln{
-    width:58px;
-    min-width:58px;
-    text-align:right;
-    padding-right:16px;
-    color:var(--c-text-4);
-    background:var(--c-muted-bg);
-    border-right:1px solid var(--c-border);
-    user-select:none;
-    font-size:12px;
-  }
-  .lc{
-    flex:1;
-    padding-left:14px;
-    padding-right:20px;
-    white-space:pre;
-    color:var(--c-text);
-    word-break:break-all;
-  }
-  .lc-comment{color:var(--c-success);font-style:italic}
-  .toast{
-    position:fixed;
-    top:16px;
-    left:50%;
-    transform:translateX(-50%);
-    background:var(--c-ink-bg);
-    color:#ffffff;
-    padding:8px 16px;
-    border-radius:6px;
-    font-size:13px;
-    box-shadow:var(--shadow-sm);
-    opacity:0;
-    transition:opacity 0.2s, top 0.2s;
-    pointer-events:none;
-    z-index:999;
-  }
-  .toast.show{opacity:1;top:24px}
-</style>
-</head>
-<body>
-<div class="toolbar">
-  <div class="toolbar-title">📄 工单 #<b>${ticketId}</b> SQL 脚本详情</div>
-  <span class="meta-tag tag-schema">🗃️ ${dbName}</span>
-  <span class="meta-tag tag-user">👤 ${applicant}</span>
-  <span class="meta-tag tag-type">${ticketType}</span>
-  <span class="meta-tag tag-inst">${instanceName}</span>
-  <div class="spacer"></div>
-  <div class="actions">
-    <input class="search-box" id="search" placeholder="🔍 搜索 SQL 关键字..." oninput="doSearch(this.value)">
-    <button class="btn btn-default" onclick="copyAll()">📋 复制全部 SQL</button>
-    <button class="btn btn-primary" onclick="downloadSql()">⬇ 下载 .sql 脚本</button>
-  </div>
-</div>
-<div class="stats-bar">
-  <span class="stats-item">⏱️ 提交时间: <b>${createTime}</b></span>
-  <span class="stats-item">📏 脚本规模: <b>${lines.length}</b> 行 · <b>${sqlText.length}</b> 字符</span>
-  <span class="stats-item">🌿 视图模式: <b>清新护眼宽屏模式</b></span>
-</div>
-<div class="code-container" id="codeWrap">${lineHtml}</div>
-<div id="toast" class="toast"></div>
-
-<script>
-const rawSql = ${JSON.stringify(sqlText)};
-function showToast(msg){
-  const t = document.getElementById('toast');
-  t.innerText = msg;
-  t.classList.add('show');
-  setTimeout(()=>t.classList.remove('show'), 2000);
-}
-function copyAll(){
-  if(navigator.clipboard && navigator.clipboard.writeText){
-    navigator.clipboard.writeText(rawSql).then(()=>showToast('✅ 完整 SQL 脚本已复制至剪贴板')).catch(()=>fallbackCopy());
-  } else {
-    fallbackCopy();
-  }
-}
-function fallbackCopy(){
-  const t = document.createElement('textarea');
-  t.value = rawSql;
-  document.body.appendChild(t);
-  t.select();
-  document.execCommand('copy');
-  document.body.removeChild(t);
-  showToast('✅ 完整 SQL 脚本已复制至剪贴板');
-}
-function downloadSql(){
-  const blob = new Blob([rawSql], {type:'text/plain;charset=utf-8'});
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'ticket_${ticketId}_submitted_sql.sql';
-  a.click();
-  showToast('⬇ SQL 文件已开始下载');
-}
-function doSearch(q){
-  const lines = document.querySelectorAll('.line');
-  lines.forEach(el => {
-    const text = el.querySelector('.lc').textContent;
-    if(q && text.toLowerCase().includes(q.toLowerCase())){
-      el.classList.add('hl');
-    } else {
-      el.classList.remove('hl');
-    }
-  });
-  if(q){
-    const first = document.querySelector('.line.hl');
-    if(first) first.scrollIntoView({behavior:'smooth', block:'center'});
-  }
-}
-<\/script>
-</body>
-</html>`
-
-  const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const win = window.open(url, `sql_viewer_ticket_${ticketId}`, '')
-  if (win) {
-    win.addEventListener('load', () => URL.revokeObjectURL(url), { once: true })
-  }
+  sqlViewerVisible.value = true
 }
 
 const downloadSubmittedSql = async () => {
@@ -2844,7 +2596,9 @@ const handleConfirmTerminate = async () => {
     terminateDialogVisible.value = false
     await fetchTicketDetail()
   } catch (error: any) {
-    ElMessage.error(error.message || '终止工单失败')
+    if (!error?.__toastShown) {
+      ElMessage.error(error?.message || '终止工单失败')
+    }
   } finally {
     terminateLoading.value = false
   }
@@ -2876,8 +2630,8 @@ const handleWithdrawTicket = async () => {
     ElMessage.success('工单已成功撤回，正在为您加载原数据进入编辑模式...')
     router.push({ path: '/ticket-create', query: { fromTicketId: ticketId } })
   } catch (err: any) {
-    if (err !== 'cancel') {
-      ElMessage.error(err.message || '撤回工单失败')
+    if (err !== 'cancel' && !err?.__toastShown) {
+      ElMessage.error(err?.message || '撤回工单失败')
     }
   }
 }
@@ -2980,25 +2734,19 @@ const getInstanceDeptOrSystem = (row: any) => {
   if (inst?.instanceConfig) {
     try {
       const conf = JSON.parse(inst.instanceConfig)
-      if (conf.systemName || conf.department) {
-        return `${conf.department || '产险研发中心'} · ${conf.systemName || '核心业务系统'}`
+      const parts = [conf.department, conf.systemName].filter((v: unknown) => typeof v === 'string' && v.trim())
+      if (parts.length > 0) {
+        return parts.join(' · ')
       }
     } catch (e) {}
   }
-  if (inst?.description && (inst.description.includes('系统') || inst.description.includes('部'))) {
-    return inst.description
+  if (inst?.description && String(inst.description).trim()) {
+    return String(inst.description).trim()
   }
-  const rg = getInstanceResourceGroup(row)
-  if (rg.includes('车险') || (inst?.name && inst.name.includes('车险'))) {
-    return '产险研发部 · 车险核心承保系统'
+  if (inst?.dbType) {
+    return `${String(inst.dbType).toUpperCase()} · ${inst.env || 'PROD'}`
   }
-  if (rg.includes('销管') || (inst?.name && inst.name.includes('销管'))) {
-    return '渠道营销技术部 · 综合销管业务系统'
-  }
-  if (rg.includes('理赔') || (inst?.name && inst.name.includes('理赔'))) {
-    return '运营理赔技术部 · 智能理赔核心系统'
-  }
-  return '基础架构部 · 企业核心数据中台'
+  return '-'
 }
 
 const formatExecutionWindow = (win?: string) => {
@@ -3068,8 +2816,10 @@ const downloadRollbackAttachment = async () => {
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
-  } catch (error) {
-    ElMessage.error('获取回滚附件下载链接失败')
+  } catch (error: any) {
+    if (!error?.__toastShown) {
+      ElMessage.error('获取回滚附件下载链接失败')
+    }
   }
 }
 
@@ -3088,8 +2838,10 @@ const downloadAttachment = async () => {
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
-  } catch (error) {
-    ElMessage.error('获取附件下载链接失败')
+  } catch (error: any) {
+    if (!error?.__toastShown) {
+      ElMessage.error('获取附件下载链接失败')
+    }
   }
 }
 
@@ -4916,5 +4668,9 @@ onBeforeUnmount(() => {
   color: var(--c-warning);
   border-radius: 2px;
   font-weight: 700;
+}
+
+.sql-monaco-viewer-block {
+  margin-bottom: 14px;
 }
 </style>

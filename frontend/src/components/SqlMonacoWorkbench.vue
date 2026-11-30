@@ -11,10 +11,10 @@
 
         <el-divider direction="vertical" />
 
-        <el-button size="small" type="primary" plain :icon="MagicStick" @click="handleFormatSql">
+        <el-button size="small" type="primary" plain :icon="MagicStick" :disabled="disabled" @click="handleFormatSql">
           规范化 SQL (大写/分号)
         </el-button>
-        <el-button size="small" type="success" plain :icon="DocumentAdd" @click="handleInsertSafetyAnnotation">
+        <el-button size="small" type="success" plain :icon="DocumentAdd" :disabled="disabled" @click="handleInsertSafetyAnnotation">
           插入安全注释 (-- 1)
         </el-button>
         <el-button size="small" type="warning" plain :icon="View" @click="diffDialogVisible = true">
@@ -61,7 +61,7 @@
     </div>
 
     <!-- 编辑器与右侧诊断主体分栏 -->
-    <div class="workbench-main">
+    <div class="workbench-main" :style="!isFullscreen && height ? { height } : undefined">
       <!-- 左侧 Monaco Editor 容器 -->
       <div class="editor-col">
         <div ref="editorContainerRef" class="monaco-host-container"></div>
@@ -132,7 +132,7 @@
               </div>
 
               <div class="risk-card-actions" v-if="item.autoFix">
-                <el-button size="small" type="success" plain @click.stop="applyAutoFix(item)">
+                <el-button size="small" type="success" plain :disabled="disabled" @click.stop="applyAutoFix(item)">
                   一键采纳建议
                 </el-button>
               </div>
@@ -233,7 +233,7 @@
       <template #footer>
         <div class="diff-footer">
           <el-button @click="diffDialogVisible = false">取消比对</el-button>
-          <el-button type="primary" :icon="Check" @click="applyModifiedSql">
+          <el-button type="primary" :icon="Check" :disabled="disabled" @click="applyModifiedSql">
             采纳并替换为改后规范化 SQL
           </el-button>
         </div>
@@ -256,6 +256,7 @@ import {
 import { ElMessage } from 'element-plus'
 import { normalizeSql } from '../utils/sqlNormalize'
 import { analyzeSqlStatements, type SqlRiskLevel } from '../utils/sqlRiskAnalyzer'
+import { attachSqlCompletionToModel } from '../utils/monacoSqlCompletion'
 import {
   findActiveInsertPair,
   parseInsertStatements,
@@ -267,6 +268,8 @@ const props = defineProps<{
   modelValue: string
   disabled?: boolean
   height?: string
+  instanceId?: string | number | null
+  dbName?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -276,11 +279,25 @@ const emit = defineEmits<{
 
 const editorContainerRef = ref<HTMLElement | null>(null)
 let editorInstance: monaco.editor.IStandaloneCodeEditor | null = null
+let completionDisposable: monaco.IDisposable | null = null
 let inlayProviderDisposable: monaco.IDisposable | null = null
 let insertPairDecorations: monaco.editor.IEditorDecorationsCollection | null = null
 let insertTooltipWidget: monaco.editor.IContentWidget | null = null
+let themeObserver: MutationObserver | null = null
+let colorSchemeMediaQuery: MediaQueryList | null = null
 let parsedInsertStmts: InsertStatementInfo[] = []
 const inlayHintsChangedEmitter = new monaco.Emitter<void>()
+
+const THEME_STORAGE_KEY = 'pacer.workbenchTheme'
+const loadSavedThemeMode = (): 'auto' | 'light' | 'dark' => {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY)
+    if (saved === 'auto' || saved === 'light' || saved === 'dark') {
+      return saved
+    }
+  } catch {}
+  return 'auto'
+}
 
 const showInsertHints = ref<boolean>(localStorage.getItem('pacer.webInsertHints') !== '0')
 
@@ -303,7 +320,7 @@ const isFullscreen = ref(false)
 const isPanelCollapsed = ref(false)
 const filterRiskLevel = ref('ALL')
 const diffDialogVisible = ref(false)
-const editorThemeMode = ref<'auto' | 'light' | 'dark'>('auto')
+const editorThemeMode = ref<'auto' | 'light' | 'dark'>(loadSavedThemeMode())
 const isDarkTheme = ref(false)
 
 // 风险项定义
@@ -414,9 +431,16 @@ const initMonacoThemes = () => {
 }
 
 const checkSystemDark = () => {
-  const isHtmlDark = document.documentElement.classList.contains('dark')
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-  return isHtmlDark || prefersDark
+  const isHtmlDark =
+    document.documentElement.classList.contains('dark') ||
+    document.documentElement.getAttribute('data-theme') === 'dark'
+  if (isHtmlDark) return true
+  try {
+    const savedScheme = localStorage.getItem('vueuse-color-scheme')
+    if (savedScheme === 'light') return false
+    if (savedScheme === 'dark') return true
+  } catch {}
+  return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
 }
 
 const applyTheme = () => {
@@ -431,7 +455,16 @@ const applyTheme = () => {
 }
 
 const handleThemeChange = () => {
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, editorThemeMode.value)
+  } catch {}
   applyTheme()
+}
+
+const handleColorSchemeMediaChange = () => {
+  if (editorThemeMode.value === 'auto') {
+    applyTheme()
+  }
 }
 
 const mapRiskSeverity = (level: SqlRiskLevel): monaco.MarkerSeverity => {
@@ -512,7 +545,8 @@ const applyAutoFix = (item: RiskItem) => {
 
 // 插入安全注释
 const handleInsertSafetyAnnotation = () => {
-  const current = props.modelValue || ''
+  if (props.disabled) return
+  const current = editorInstance?.getValue() ?? props.modelValue ?? ''
   if (!current.trim()) {
     const sample = `-- 1 (声明预期影响 1 行)\nUPDATE users SET status = 'ACTIVE' WHERE id = 1001;`
     replaceEditorContent(sample)
@@ -551,7 +585,9 @@ const replaceEditorContent = (text: string) => {
 const generateStandardizedSql = (raw: string) => normalizeSql(raw)
 
 const handleFormatSql = () => {
-  const formatted = generateStandardizedSql(props.modelValue || '')
+  if (props.disabled) return
+  const current = editorInstance?.getValue() ?? props.modelValue ?? ''
+  const formatted = generateStandardizedSql(current)
   if (formatted) {
     replaceEditorContent(formatted)
     emit('update:modelValue', formatted)
@@ -561,6 +597,7 @@ const handleFormatSql = () => {
 
 // 采纳比对结果
 const applyModifiedSql = () => {
+  if (props.disabled) return
   const mod = modifiedText.value
   replaceEditorContent(mod)
   emit('update:modelValue', mod)
@@ -781,6 +818,21 @@ onMounted(() => {
   window.addEventListener('keydown', handleKeyDown)
   initMonacoThemes()
 
+  themeObserver = new MutationObserver(() => {
+    if (editorThemeMode.value === 'auto') {
+      applyTheme()
+    }
+  })
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class', 'data-theme'],
+  })
+
+  if (typeof window.matchMedia === 'function') {
+    colorSchemeMediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    colorSchemeMediaQuery.addEventListener?.('change', handleColorSchemeMediaChange)
+  }
+
   nextTick(() => {
     if (!editorContainerRef.value) return
 
@@ -788,6 +840,7 @@ onMounted(() => {
       value: props.modelValue || '',
       language: 'sql',
       theme: 'pacer-light',
+      readOnly: Boolean(props.disabled),
       automaticLayout: true,
       fontSize: 13.5,
       lineNumbers: 'on',
@@ -799,11 +852,35 @@ onMounted(() => {
       folding: true,
       lineDecorationsWidth: 10,
       renderLineHighlight: 'all',
+      suggestOnTriggerCharacters: true,
+      quickSuggestions: { other: true, comments: false, strings: false },
       inlayHints: {
         enabled: showInsertHints.value ? 'on' : 'off',
         fontSize: 12,
         padding: true,
       }
+    })
+
+    const model = editorInstance.getModel()
+    if (model) {
+      completionDisposable = attachSqlCompletionToModel(model, {
+        getInstanceId: () => props.instanceId,
+        getDbName: () => props.dbName,
+      })
+    }
+
+    editorInstance.addAction({
+      id: 'pacer.formatSql',
+      label: '规范化 SQL',
+      keybindings: [
+        monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyF,
+        monaco.KeyMod.Alt | monaco.KeyMod.Shift | monaco.KeyCode.KeyF,
+      ],
+      run: () => {
+        if (!props.disabled) {
+          handleFormatSql()
+        }
+      },
     })
 
     insertPairDecorations = editorInstance.createDecorationsCollection()
@@ -872,8 +949,24 @@ watch(() => props.modelValue, (newVal) => {
   }
 })
 
+watch(() => props.disabled, (val) => {
+  editorInstance?.updateOptions({ readOnly: Boolean(val) })
+})
+
+watch(() => props.height, () => {
+  nextTick(() => {
+    editorInstance?.layout()
+  })
+})
+
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeyDown)
+  themeObserver?.disconnect()
+  themeObserver = null
+  colorSchemeMediaQuery?.removeEventListener?.('change', handleColorSchemeMediaChange)
+  colorSchemeMediaQuery = null
+  completionDisposable?.dispose()
+  completionDisposable = null
   removeInsertTooltipWidget()
   inlayProviderDisposable?.dispose()
   inlayProviderDisposable = null

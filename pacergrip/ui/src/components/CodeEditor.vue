@@ -78,6 +78,7 @@ import { markdown as markdownLang } from '@codemirror/lang-markdown';
 import { oneDark } from '@codemirror/theme-one-dark';
 
 import type { ColumnMeta, MarkdownSqlBlock } from '../api/ipc';
+import { useI18n } from '../i18n';
 import { extractMarkdownSqlBlocksLocal } from '../utils/sqlTools';
 import {
   MAX_FULL_PARSE_CHARS,
@@ -183,6 +184,7 @@ const emit = defineEmits<{
   (e: 'table-picked', tableName: string): void;
 }>();
 
+const { t } = useI18n();
 const userKeymap = useKeymap();
 const liveTemplates = useLiveTemplates();
 const hostEl = ref<HTMLDivElement | null>(null);
@@ -1594,19 +1596,20 @@ function expandLiveTemplate(v: EditorView, tpl: SqlLiveTemplate, from: number, t
 
 function columnCompletionDetail(table: string, col: string): { detail: string; info?: string } {
   const meta = lookupColumnMeta(table, null, col);
-  if (!meta) return { detail: `${table} 字段` };
+  const fallback = t('completionColFallback', { table });
+  if (!meta) return { detail: fallback };
   const head = [meta.dataType, meta.isPrimaryKey ? 'PK' : ''].filter(Boolean).join(' · ');
   const comment = meta.comment?.trim() ?? '';
   const shortComment = comment.length > 24 ? `${comment.slice(0, 23)}…` : comment;
-  const detail = [shortComment, head || `${table} 字段`].filter(Boolean).join('  ');
+  const detail = [shortComment, head || fallback].filter(Boolean).join('  ');
   const infoLines = [
     `${table}.${col}`,
-    `类型: ${meta.dataType || '-'}${meta.isPrimaryKey ? '（主键）' : ''}${meta.nullable ? '' : ' · NOT NULL'}`,
+    `${meta.dataType || '-'}${meta.isPrimaryKey ? ' · PK' : ''}${meta.nullable ? '' : ' · NOT NULL'}`,
   ];
   if (meta.defaultValue !== null && meta.defaultValue !== undefined && meta.defaultValue !== '') {
-    infoLines.push(`默认值: ${meta.defaultValue}`);
+    infoLines.push(`DEFAULT: ${meta.defaultValue}`);
   }
-  if (comment) infoLines.push(`注释: ${comment}`);
+  if (comment) infoLines.push(comment);
   return { detail, info: infoLines.join('\n') };
 }
 
@@ -1615,11 +1618,14 @@ function buildTableCompletions(schema: Record<string, string[]>, boostBase = 90)
     const colCount = schema[tblName]?.length ?? 0;
     const tblComment = props.tableCommentMap?.[tblName]?.trim() ?? '';
     const shortTblComment = tblComment.length > 24 ? `${tblComment.slice(0, 23)}…` : tblComment;
-    const baseDetail = colCount > 0 ? `数据表 · ${colCount} 列` : '当前库数据表';
+    const baseDetail =
+      colCount > 0
+        ? t('completionTableDetail', { count: colCount })
+        : t('completionTableFallback');
     return {
       label: tblName,
       detail: shortTblComment ? `${shortTblComment}  ${baseDetail}` : baseDetail,
-      info: tblComment ? `${tblName}\n注释: ${tblComment}` : undefined,
+      info: tblComment ? `${tblName}\n${tblComment}` : undefined,
       type: 'class',
       boost: Math.max(10, boostBase - Math.min(idx, 20) * 0.1),
       apply: (v, completion, from, to) =>

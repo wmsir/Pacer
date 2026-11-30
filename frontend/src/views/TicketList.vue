@@ -101,6 +101,17 @@
           <el-option label="库表申请" value="DB_TABLE" />
           <el-option label="应急数据恢复" value="DATA_RECOVERY" />
         </el-select>
+        <el-date-picker
+          v-model="dateRange"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          range-separator="至"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          size="default"
+          clearable
+          class="filter-date-range"
+        />
         <el-button v-if="activeFilterCount > 0" :icon="RefreshRight" @click="handleResetFilter">
           清除筛选 ({{ activeFilterCount }})
         </el-button>
@@ -112,14 +123,14 @@
       <div class="table-panel-header">
         <div class="tp-left">
           <span class="tp-title">工单列表</span>
-          <span class="tp-count">共 <b>{{ filteredTickets.length }}</b> 条</span>
+          <span class="tp-count">共 <b>{{ totalTicketCount }}</b> 条</span>
         </div>
         <span class="tp-tip">点击任意行查看详情与审批</span>
       </div>
 
       <div class="table-wrapper">
         <el-table
-          :data="pagedTickets"
+          :data="displayedTickets"
           style="width: 100%"
           v-loading="loading"
           row-class-name="ticket-row"
@@ -128,17 +139,17 @@
         >
           <template #empty>
             <div class="empty-state">
-              <div class="empty-title">{{ tickets.length === 0 ? '还没有任何工单' : '没有符合条件的工单' }}</div>
+              <div class="empty-title">{{ isTrulyEmpty ? '还没有任何工单' : '没有符合条件的工单' }}</div>
               <div class="empty-desc">
-                {{ tickets.length === 0 ? '发起第一张 SQL 变更工单，系统将自动匹配审批流。' : '尝试调整状态、视角或关键字等筛选条件。' }}
+                {{ isTrulyEmpty ? '发起第一张 SQL 变更工单，系统将自动匹配审批流。' : '尝试调整状态、视角、时间范围或关键字等筛选条件。' }}
               </div>
-              <el-button v-if="tickets.length === 0" type="primary" :icon="Plus" @click.stop="handleGoCreate">新建工单</el-button>
+              <el-button v-if="isTrulyEmpty" type="primary" :icon="Plus" @click.stop="handleGoCreate">新建工单</el-button>
               <el-button v-else :icon="RefreshRight" @click.stop="handleResetFilter">清除全部筛选</el-button>
             </div>
           </template>
 
           <!-- 工单号 -->
-          <el-table-column label="工单号" prop="id" width="110" fixed="left">
+          <el-table-column label="工单号" prop="id" width="110" fixed="left" sortable :sort-method="sortByTicketId">
             <template #default="{ row }">
               <span class="ticket-id-badge">#{{ row.id }}</span>
             </template>
@@ -151,7 +162,7 @@
                 <div class="reason-text" :title="row.reason || ''">{{ row.reason || '无申请说明' }}</div>
                 <div class="reason-meta">
                   <span class="type-chip" :class="`type-${getTicketTypeTagType(row.type)}`">{{ getTicketTypeLabel(row.type) }}</span>
-                  <span class="meta-dept" :title="getInstanceDeptOrSystem(row)">{{ getInstanceDeptOrSystem(row) }}</span>
+                  <span v-if="getInstanceDeptOrSystem(row)" class="meta-dept" :title="getInstanceDeptOrSystem(row)">{{ getInstanceDeptOrSystem(row) }}</span>
                 </div>
               </div>
             </template>
@@ -197,7 +208,7 @@
           </el-table-column>
 
           <!-- 状态 -->
-          <el-table-column prop="status" label="流程状态" min-width="170">
+          <el-table-column prop="status" label="流程状态" min-width="170" sortable>
             <template #default="{ row }">
               <div class="status-cell">
                 <span class="status-pill" :class="`st-${getStatusType(row.status)}`">
@@ -217,7 +228,7 @@
           </el-table-column>
 
           <!-- 提交时间 -->
-          <el-table-column label="提交时间" width="150">
+          <el-table-column prop="createTime" label="提交时间" width="150" sortable :sort-method="sortByCreateTime">
             <template #default="{ row }">
               <div class="time-cell">
                 <span class="time-rel">{{ formatRelativeTime(row.createTime || formatTicketTime(row.id)) }}</span>
@@ -276,7 +287,7 @@
           v-model:current-page="currentPage"
           v-model:page-size="pageSize"
           :page-sizes="[10, 20, 50, 100]"
-          :total="filteredTickets.length"
+          :total="totalTicketCount"
           layout="total, sizes, prev, pager, next, jumper"
           background
         />
@@ -286,7 +297,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
@@ -298,8 +309,14 @@ const route = useRoute()
 const userStore = useUserStore()
 
 const tickets = ref<any[]>([])
+const serverRecords = ref<any[]>([])
+const serverTotal = ref(0)
 const instances = ref<any[]>([])
 const loading = ref(false)
+
+// 待我审批真实工单 ID 集合（来自 /v1/ticket/pending-approvals）
+const pendingMeTicketIds = ref<Set<string>>(new Set())
+const pendingApprovalsLoaded = ref(false)
 
 // 分页状态
 const currentPage = ref(1)
@@ -312,7 +329,7 @@ const dataScopeInfo = ref<any>({
   description: '仅展示归属业务资源组相关及本人发起的工单'
 })
 
-// 用户视角筛选：ALL (全部权限工单), MY_SUBMIT (我发起的), PENDING_ME (待我初审/复核)
+// 用户视角筛选：ALL (全部权限工单), MY_SUBMIT (我发起的), PENDING_ME (待我审批)
 const userPerspectiveFilter = ref('ALL')
 
 // 筛选字段
@@ -321,7 +338,111 @@ const filterResourceGroup = ref('')
 const filterInstanceId = ref<any>('')
 const filterType = ref('')
 const searchKeyword = ref('')
+const dateRange = ref<[string, string] | null>(null)
 const availableResourceGroups = ref<string[]>([])
+
+const SERVER_SINGLE_STATUSES = new Set([
+  'ALL',
+  'EXECUTED',
+  'FAILED',
+  'REJECTED',
+  'MANUAL_PROCESSING',
+  'WAITING_EXECUTION'
+])
+
+const hasDateRangeFilter = computed(() =>
+  Array.isArray(dateRange.value) && dateRange.value.length === 2 && Boolean(dateRange.value[0] && dateRange.value[1])
+)
+
+// 当前筛选条件是否可由服务端 /v1/ticket/page 直接分页查询
+const isServerPaginated = computed(() =>
+  userPerspectiveFilter.value === 'ALL' &&
+  !filterResourceGroup.value &&
+  !hasDateRangeFilter.value &&
+  SERVER_SINGLE_STATUSES.has(activeStatusTab.value)
+)
+
+const getQuerySingle = (val: unknown): string => {
+  if (Array.isArray(val)) return typeof val[0] === 'string' ? val[0] : ''
+  return typeof val === 'string' ? val : ''
+}
+
+let isHydratingFromRoute = false
+let hasMounted = false
+let pageRequestSeq = 0
+let serverFetchTimer: ReturnType<typeof setTimeout> | null = null
+let keywordDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+const applyRouteQuery = () => {
+  isHydratingFromRoute = true
+  try {
+    const q = route.query
+    const status = getQuerySingle(q.status)
+    activeStatusTab.value = status || 'ALL'
+
+    const perspective = getQuerySingle(q.perspective)
+    userPerspectiveFilter.value = ['ALL', 'MY_SUBMIT', 'PENDING_ME'].includes(perspective) ? perspective : 'ALL'
+
+    filterResourceGroup.value = getQuerySingle(q.rg)
+
+    const rawInst = getQuerySingle(q.instanceId)
+    filterInstanceId.value = rawInst ? (/^\d+$/.test(rawInst) ? Number(rawInst) : rawInst) : ''
+
+    filterType.value = getQuerySingle(q.type)
+    searchKeyword.value = getQuerySingle(q.q)
+
+    const startDate = getQuerySingle(q.startDate)
+    const endDate = getQuerySingle(q.endDate)
+    dateRange.value = startDate && endDate ? [startDate, endDate] : null
+
+    const parsedPage = parseInt(getQuerySingle(q.page), 10)
+    currentPage.value = Number.isFinite(parsedPage) && parsedPage >= 1 ? parsedPage : 1
+
+    const parsedSize = parseInt(getQuerySingle(q.size), 10)
+    pageSize.value = [10, 20, 50, 100].includes(parsedSize) ? parsedSize : 10
+  } finally {
+    isHydratingFromRoute = false
+  }
+}
+
+const buildUrlQuery = (): Record<string, string> => {
+  const query: Record<string, string> = {}
+  if (activeStatusTab.value && activeStatusTab.value !== 'ALL') query.status = activeStatusTab.value
+  if (userPerspectiveFilter.value && userPerspectiveFilter.value !== 'ALL') query.perspective = userPerspectiveFilter.value
+  if (filterResourceGroup.value) query.rg = filterResourceGroup.value
+  if (filterInstanceId.value !== '' && filterInstanceId.value !== null && filterInstanceId.value !== undefined) {
+    query.instanceId = String(filterInstanceId.value)
+  }
+  if (filterType.value) query.type = filterType.value
+  if (searchKeyword.value && searchKeyword.value.trim()) query.q = searchKeyword.value.trim()
+  if (hasDateRangeFilter.value && dateRange.value) {
+    query.startDate = dateRange.value[0]
+    query.endDate = dateRange.value[1]
+  }
+  if (currentPage.value > 1) query.page = String(currentPage.value)
+  if (pageSize.value !== 10) query.size = String(pageSize.value)
+  return query
+}
+
+const serializeQueryObj = (q: Record<string, any>) => {
+  const keys = Object.keys(q).filter(k => {
+    const v = getQuerySingle(q[k])
+    return v !== ''
+  }).sort()
+  return keys.map(k => `${k}=${getQuerySingle(q[k])}`).join('&')
+}
+
+const syncQueryToUrl = () => {
+  if (isHydratingFromRoute) return
+  const nextQuery = buildUrlQuery()
+  if (serializeQueryObj(nextQuery) === serializeQueryObj(route.query as Record<string, any>)) {
+    return
+  }
+  router.replace({ query: nextQuery }).catch(() => {})
+}
+
+// 同步初始化 URL 查询参数，确保首屏加载及返回列表时精确恢复筛选与页码
+applyRouteQuery()
 
 const getDataScopeTagType = (scope: string) => {
   if (scope === 'ALL') return 'danger'
@@ -335,7 +456,7 @@ const loadResourceGroups = async () => {
     const list = Array.isArray(res.data) ? res.data : []
     availableResourceGroups.value = list.map((rg: any) => rg.groupName).filter(Boolean)
   } catch (e) {
-    availableResourceGroups.value = ['车险承保资源组', '销管系统资源组']
+    availableResourceGroups.value = []
   }
 }
 
@@ -387,25 +508,19 @@ const getInstanceDeptOrSystem = (ticket: any) => {
   if (inst?.instanceConfig) {
     try {
       const conf = JSON.parse(inst.instanceConfig)
-      if (conf.systemName || conf.department) {
-        return `${conf.department || '产险研发中心'} · ${conf.systemName || '核心业务系统'}`
+      const parts = [conf.department, conf.systemName].filter((v: unknown) => typeof v === 'string' && v.trim())
+      if (parts.length > 0) {
+        return parts.join(' · ')
       }
     } catch (e) {}
   }
-  if (inst?.description && (inst.description.includes('系统') || inst.description.includes('部'))) {
-    return inst.description
+  if (inst?.description && String(inst.description).trim()) {
+    return String(inst.description).trim()
   }
-  const rg = getInstanceResourceGroup(ticket)
-  if (rg.includes('车险') || (inst?.name && inst.name.includes('车险'))) {
-    return '产险研发部 · 车险核心承保系统'
+  if (inst?.dbType) {
+    return `${String(inst.dbType).toUpperCase()} · ${inst.env || 'PROD'}`
   }
-  if (rg.includes('销管') || (inst?.name && inst.name.includes('销管'))) {
-    return '渠道营销技术部 · 综合销管业务系统'
-  }
-  if (rg.includes('理赔') || (inst?.name && inst.name.includes('理赔'))) {
-    return '运营理赔技术部 · 智能理赔核心系统'
-  }
-  return '基础架构部 · 企业核心数据中台'
+  return ''
 }
 
 const getPendingApprovalRole = (ticket: any) => {
@@ -443,26 +558,119 @@ const isMySubmittedTicket = (ticket: any) => {
   return app === myIdCard || app === myUsername || app === myRealName
 }
 
+const isPendingMeTicket = (ticket: any) => {
+  if (pendingApprovalsLoaded.value) {
+    return pendingMeTicketIds.value.has(String(ticket.id))
+  }
+  return ticket.status === 'AUDITING' || ticket.status === 'PENDING_APPROVAL' || ticket.status === 'MANUAL_PROCESSING'
+}
+
 const mySubmitCount = computed(() => {
   return tickets.value.filter(isMySubmittedTicket).length
 })
 
 const pendingMeCount = computed(() => {
+  if (pendingApprovalsLoaded.value) {
+    if (tickets.value.length > 0) {
+      return tickets.value.filter(t => pendingMeTicketIds.value.has(String(t.id))).length
+    }
+    return pendingMeTicketIds.value.size
+  }
   return tickets.value.filter((t: any) => {
-    const isAuditing = t.status === 'AUDITING' || t.status === 'PENDING_APPROVAL' || t.status === 'MANUAL_PROCESSING'
-    return isAuditing
+    return t.status === 'AUDITING' || t.status === 'PENDING_APPROVAL' || t.status === 'MANUAL_PROCESSING'
   }).length
 })
 
-const loadTickets = async () => {
+const loadPendingApprovals = async () => {
+  try {
+    const res: any = await request.get('/v1/ticket/pending-approvals', {
+      silentError: true
+    } as any)
+    const list = Array.isArray(res?.data) ? res.data : []
+    pendingMeTicketIds.value = new Set(list.map((item: any) => String(item.id)).filter(Boolean))
+    pendingApprovalsLoaded.value = true
+  } catch {
+    pendingApprovalsLoaded.value = false
+  }
+}
+
+const fetchTicketPage = async () => {
+  const seq = ++pageRequestSeq
   loading.value = true
   try {
-    const res: any = await request.get('/v1/ticket/list')
-    tickets.value = Array.isArray(res.data) ? res.data : []
+    const params: Record<string, any> = {
+      page: currentPage.value,
+      size: pageSize.value
+    }
+    if (activeStatusTab.value !== 'ALL') params.status = activeStatusTab.value
+    if (filterInstanceId.value !== '' && filterInstanceId.value !== null && filterInstanceId.value !== undefined) {
+      params.instanceId = filterInstanceId.value
+    }
+    if (filterType.value) params.type = filterType.value
+    if (searchKeyword.value && searchKeyword.value.trim()) params.keyword = searchKeyword.value.trim()
+
+    const res: any = await request.get('/v1/ticket/page', { params })
+    if (seq !== pageRequestSeq) return
+    const data = res?.data || {}
+    serverRecords.value = Array.isArray(data.records) ? data.records : []
+    serverTotal.value = typeof data.total === 'number' ? data.total : serverRecords.value.length
   } catch (error) {
-    ElMessage.error('加载工单列表失败')
+    if (seq === pageRequestSeq && !(error as any)?.__toastShown) {
+      ElMessage.error('加载工单列表失败')
+    }
   } finally {
-    loading.value = false
+    if (seq === pageRequestSeq) {
+      loading.value = false
+    }
+  }
+}
+
+const fetchTicketList = async (silent = false) => {
+  try {
+    const res: any = await request.get(
+      '/v1/ticket/list',
+      silent ? ({ silentError: true } as any) : undefined
+    )
+    tickets.value = Array.isArray(res?.data) ? res.data : []
+  } catch (error) {
+    if (!silent && !(error as any)?.__toastShown) {
+      ElMessage.error('加载工单列表失败')
+    }
+  }
+}
+
+const scheduleServerPageFetch = () => {
+  if (serverFetchTimer) clearTimeout(serverFetchTimer)
+  serverFetchTimer = setTimeout(() => {
+    serverFetchTimer = null
+    if (isServerPaginated.value) {
+      fetchTicketPage()
+    } else if (tickets.value.length === 0) {
+      loading.value = true
+      fetchTicketList(false).finally(() => {
+        loading.value = false
+      })
+    }
+  }, 0)
+}
+
+const loadTickets = async () => {
+  if (isServerPaginated.value) {
+    await Promise.all([
+      fetchTicketPage(),
+      fetchTicketList(true),
+      loadPendingApprovals()
+    ])
+  } else {
+    loading.value = true
+    try {
+      await Promise.all([
+        fetchTicketList(false),
+        loadPendingApprovals()
+      ])
+    } finally {
+      loading.value = false
+    }
   }
 }
 
@@ -500,6 +708,21 @@ const handleResetFilter = () => {
   filterInstanceId.value = ''
   filterType.value = ''
   searchKeyword.value = ''
+  dateRange.value = null
+  currentPage.value = 1
+}
+
+const sortByTicketId = (a: any, b: any) => {
+  const na = Number(a?.id)
+  const nb = Number(b?.id)
+  if (!Number.isNaN(na) && !Number.isNaN(nb)) return na - nb
+  return String(a?.id || '').localeCompare(String(b?.id || ''))
+}
+
+const sortByCreateTime = (a: any, b: any) => {
+  const ta = String(a?.createTime || formatTicketTime(a?.id) || '')
+  const tb = String(b?.createTime || formatTicketTime(b?.id) || '')
+  return ta.localeCompare(tb)
 }
 
 // 统计各状态工单数量
@@ -529,15 +752,17 @@ const statusCounts = computed(() => {
   return counts
 })
 
-// 多维组合筛选逻辑
+// 多维组合筛选逻辑（复合状态 / 视角 / 资源组 / 日期区间）
 const filteredTickets = computed(() => {
+  const startDate = hasDateRangeFilter.value && dateRange.value ? dateRange.value[0] : ''
+  const endDate = hasDateRangeFilter.value && dateRange.value ? dateRange.value[1] : ''
+
   return tickets.value.filter((item: any) => {
     // 0. 用户视角快捷筛选 (ALL / MY_SUBMIT / PENDING_ME)
     if (userPerspectiveFilter.value === 'MY_SUBMIT') {
       if (!isMySubmittedTicket(item)) return false
     } else if (userPerspectiveFilter.value === 'PENDING_ME') {
-      const isPending = item.status === 'AUDITING' || item.status === 'PENDING_APPROVAL' || item.status === 'MANUAL_PROCESSING'
-      if (!isPending) return false
+      if (!isPendingMeTicket(item)) return false
     }
 
     // 1. 状态 Tab 筛选
@@ -572,6 +797,15 @@ const filteredTickets = computed(() => {
       return false
     }
 
+    // 3.5 提交日期区间筛选
+    if (startDate && endDate) {
+      const timeStr = String(item.createTime || formatTicketTime(item.id) || '')
+      const datePart = timeStr.slice(0, 10)
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(datePart) || datePart < startDate || datePart > endDate) {
+        return false
+      }
+    }
+
     // 4. 关键字搜索
     if (searchKeyword.value && searchKeyword.value.trim()) {
       const q = searchKeyword.value.trim().toLowerCase()
@@ -593,6 +827,18 @@ const pagedTickets = computed(() => {
   const start = (currentPage.value - 1) * pageSize.value
   return filteredTickets.value.slice(start, start + pageSize.value)
 })
+
+const displayedTickets = computed(() =>
+  isServerPaginated.value ? serverRecords.value : pagedTickets.value
+)
+
+const totalTicketCount = computed(() =>
+  isServerPaginated.value ? serverTotal.value : filteredTickets.value.length
+)
+
+const isTrulyEmpty = computed(() =>
+  activeFilterCount.value === 0 && tickets.value.length === 0 && totalTicketCount.value === 0
+)
 
 // 状态快捷筛选标签
 const statusTabs = [
@@ -617,9 +863,9 @@ const kpiCards = computed(() => [
 
 // 视角筛选选项
 const perspectiveOptions = computed(() => [
-  { value: 'ALL', label: '全部权限工单', count: tickets.value.length },
+  { value: 'ALL', label: '全部权限工单', count: tickets.value.length || (activeFilterCount.value === 0 ? serverTotal.value : 0) },
   { value: 'MY_SUBMIT', label: '我发起的', count: mySubmitCount.value },
-  { value: 'PENDING_ME', label: '待处理', count: pendingMeCount.value }
+  { value: 'PENDING_ME', label: '待我审批', count: pendingMeCount.value }
 ])
 
 // 当前生效的筛选条件数量
@@ -630,6 +876,7 @@ const activeFilterCount = computed(() => {
   if (filterResourceGroup.value) n++
   if (filterInstanceId.value) n++
   if (filterType.value) n++
+  if (hasDateRangeFilter.value) n++
   if (searchKeyword.value && searchKeyword.value.trim()) n++
   return n
 })
@@ -651,9 +898,68 @@ const formatRelativeTime = (timeStr: string) => {
   return String(timeStr).slice(0, 10)
 }
 
-watch(() => [activeStatusTab.value, userPerspectiveFilter.value, filterResourceGroup.value, filterInstanceId.value, filterType.value, searchKeyword.value], () => {
-  currentPage.value = 1
-})
+// 筛选条件变化时重置页码至第 1 页
+watch(
+  () => [
+    activeStatusTab.value,
+    userPerspectiveFilter.value,
+    filterResourceGroup.value,
+    filterInstanceId.value,
+    filterType.value,
+    dateRange.value ? dateRange.value.join(',') : ''
+  ],
+  () => {
+    if (isHydratingFromRoute) return
+    if (currentPage.value !== 1) {
+      currentPage.value = 1
+    }
+    syncQueryToUrl()
+    if (hasMounted) {
+      scheduleServerPageFetch()
+    }
+  }
+)
+
+// 关键字输入防抖后再同步 URL 与触发服务端分页查询（清空时立即生效，与重置筛选合并单次请求）
+watch(
+  () => searchKeyword.value,
+  (val) => {
+    if (isHydratingFromRoute) return
+    if (keywordDebounceTimer) {
+      clearTimeout(keywordDebounceTimer)
+      keywordDebounceTimer = null
+    }
+    const run = () => {
+      if (currentPage.value !== 1) {
+        currentPage.value = 1
+      }
+      syncQueryToUrl()
+      if (hasMounted) {
+        scheduleServerPageFetch()
+      }
+    }
+    if (!val || !val.trim()) {
+      run()
+    } else {
+      keywordDebounceTimer = setTimeout(() => {
+        keywordDebounceTimer = null
+        run()
+      }, 250)
+    }
+  }
+)
+
+// 分页页码 / 每页条数变更时同步 URL 并触发服务端分页查询
+watch(
+  () => [currentPage.value, pageSize.value],
+  () => {
+    if (isHydratingFromRoute) return
+    syncQueryToUrl()
+    if (hasMounted && isServerPaginated.value) {
+      scheduleServerPageFetch()
+    }
+  }
+)
 
 const urgingMap = ref<Record<number, boolean>>({})
 const urgeCooldownMap = ref<Record<number, number>>({})
@@ -695,7 +1001,7 @@ const handleUrgeTicket = async (row: any) => {
     ElMessage.success(msg)
     startUrgeCooldown(row.id, 60)
   } catch (err: any) {
-    if (err !== 'cancel') {
+    if (err !== 'cancel' && !err?.__toastShown) {
       ElMessage.error(err?.response?.data?.message || err?.message || '发起催办失败')
     }
   } finally {
@@ -718,7 +1024,7 @@ const handleWithdrawTicket = async (row: any) => {
     ElMessage.success('工单已成功撤回，正在为您加载原数据进入编辑模式...')
     router.push({ path: '/ticket-create', query: { fromTicketId: row.id } })
   } catch (err: any) {
-    if (err !== 'cancel') {
+    if (err !== 'cancel' && !err?.__toastShown) {
       ElMessage.error(err.message || '撤回工单失败')
     }
   }
@@ -819,22 +1125,37 @@ const formatTicketTime = (timeOrId: any) => {
   return str
 }
 
-// 监听路由参数中的 status
+// 监听外部路由参数变化（浏览器前进/后退或外部带参跳转）
 watch(
-  () => route.query.status,
-  (st) => {
-    if (st && typeof st === 'string') {
-      activeStatusTab.value = st
+  () => route.query,
+  () => {
+    const incoming = serializeQueryObj(route.query as Record<string, any>)
+    const current = serializeQueryObj(buildUrlQuery())
+    if (incoming === current) return
+    applyRouteQuery()
+    if (hasMounted) {
+      scheduleServerPageFetch()
     }
-  },
-  { immediate: true }
+  }
 )
 
 onMounted(() => {
+  hasMounted = true
   loadDataScopeInfo()
   loadResourceGroups()
   loadInstances()
   loadTickets()
+})
+
+onBeforeUnmount(() => {
+  if (serverFetchTimer) {
+    clearTimeout(serverFetchTimer)
+    serverFetchTimer = null
+  }
+  if (keywordDebounceTimer) {
+    clearTimeout(keywordDebounceTimer)
+    keywordDebounceTimer = null
+  }
 })
 </script>
 
@@ -1079,6 +1400,11 @@ onMounted(() => {
 
 .filter-select-sm {
   width: 150px;
+}
+
+.filter-date-range {
+  width: 240px !important;
+  flex-shrink: 0;
 }
 
 /* ===== 列表面板 ===== */
@@ -1404,8 +1730,9 @@ onMounted(() => {
   }
   .filter-search,
   .filter-select,
-  .filter-select-sm {
-    width: 100%;
+  .filter-select-sm,
+  .filter-date-range {
+    width: 100% !important;
   }
   .perspective-seg {
     width: 100%;

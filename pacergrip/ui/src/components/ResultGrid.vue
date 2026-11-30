@@ -1639,7 +1639,18 @@ watch(
   { immediate: true },
 );
 
-function toggleSort(col: string) {
+function toggleSort(col: string, ev?: MouseEvent) {
+  const res = currentResult.value;
+  if (ev?.shiftKey && res?.sourceTable) {
+    const qCol = quoteIdentifier(col, res.engineKey);
+    const curOrder = serverOrderByInput.value.trim();
+    const isSameAsc = curOrder.toLowerCase() === `${qCol.toLowerCase()} asc`;
+    serverOrderByInput.value = isSameAsc ? `${qCol} DESC` : `${qCol} ASC`;
+    sortCol.value = null;
+    submitServerQuery(0);
+    emit('notify', `已按服务端 ORDER BY ${serverOrderByInput.value} 重新查询`);
+    return;
+  }
   if (sortCol.value === col) {
     if (sortDir.value === 'asc') sortDir.value = 'desc';
     else sortCol.value = null;
@@ -1713,44 +1724,90 @@ function doExportJson() {
   emit('notify', '已导出 JSON 文件');
 }
 
+function getCopyTargetSlice(): {
+  cols: string[];
+  rows: Record<string, unknown>[];
+  isSelection: boolean;
+} {
+  if (selectedRowIndices.value.length > 0) {
+    const set = new Set(selectedRowIndices.value);
+    const rows = displayedRows.value.filter((r) => set.has(r.origIdx)).map((r) => r.row);
+    if (rows.length > 0) {
+      return { cols: visibleColumns.value, rows, isSelection: true };
+    }
+  }
+  const b = selectionBounds.value;
+  if (b && (b.r2 > b.r1 || b.c2 > b.c1)) {
+    const allCols = orderedDisplayCols.value;
+    const allRows = displayedRows.value;
+    const c1 = Math.max(0, b.c1);
+    const c2 = Math.min(allCols.length - 1, b.c2);
+    const r1 = Math.max(0, b.r1);
+    const r2 = Math.min(allRows.length - 1, b.r2);
+    if (c2 >= c1 && r2 >= r1) {
+      const cols = allCols.slice(c1, c2 + 1);
+      const rows = allRows.slice(r1, r2 + 1).map((r) => r.row);
+      return { cols, rows, isSelection: true };
+    }
+  }
+  return {
+    cols: visibleColumns.value,
+    rows: displayedRows.value.map((r) => r.row),
+    isSelection: false,
+  };
+}
+
+async function copyTextWithNotice(text: string, notice: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    emit('notify', notice);
+  } catch {
+    emit('notify', '剪贴板复制失败');
+  }
+}
+
 function doCopyTsv() {
   const res = currentResult.value;
   if (!res) return;
-  void copyText(toTsv(visibleColumns.value, displayedRows.value.map((r) => r.row)));
+  const target = getCopyTargetSlice();
+  const msg = target.isSelection
+    ? t('copySelectedNotice', { count: target.rows.length, format: 'TSV' })
+    : t('copyAllNotice', { count: target.rows.length, format: 'TSV' });
+  void copyTextWithNotice(toTsv(target.cols, target.rows), msg);
 }
 
 function doCopyMarkdown() {
   const res = currentResult.value;
   if (!res) return;
-  void copyText(toMarkdownTable(visibleColumns.value, displayedRows.value.map((r) => r.row)));
+  const target = getCopyTargetSlice();
+  const msg = target.isSelection
+    ? t('copySelectedNotice', { count: target.rows.length, format: 'Markdown' })
+    : t('copyAllNotice', { count: target.rows.length, format: 'Markdown' });
+  void copyTextWithNotice(toMarkdownTable(target.cols, target.rows), msg);
 }
 
 function doCopyInsertSql() {
   const res = currentResult.value;
   if (!res) return;
   const tableName = effectiveTargetTable.value || 'target_table';
-  void copyText(
-    toInsertSql(
-      tableName,
-      visibleColumns.value,
-      displayedRows.value.map((r) => r.row),
-      res.engineKey,
-    ),
-  );
+  const target = getCopyTargetSlice();
+  const msg = target.isSelection
+    ? t('copySelectedNotice', { count: target.rows.length, format: 'INSERT SQL' })
+    : t('copyAllNotice', { count: target.rows.length, format: 'INSERT SQL' });
+  void copyTextWithNotice(toInsertSql(tableName, target.cols, target.rows, res.engineKey), msg);
 }
 
 function doCopyUpdateSql() {
   const res = currentResult.value;
   if (!res) return;
   const tableName = effectiveTargetTable.value || 'target_table';
-  void copyText(
-    toUpdateSql(
-      tableName,
-      visibleColumns.value,
-      res.primaryKeys,
-      displayedRows.value.map((r) => r.row),
-      res.engineKey,
-    ),
+  const target = getCopyTargetSlice();
+  const msg = target.isSelection
+    ? t('copySelectedNotice', { count: target.rows.length, format: 'UPDATE SQL' })
+    : t('copyAllNotice', { count: target.rows.length, format: 'UPDATE SQL' });
+  void copyTextWithNotice(
+    toUpdateSql(tableName, target.cols, res.primaryKeys, target.rows, res.engineKey),
+    msg,
   );
 }
 
@@ -2009,7 +2066,7 @@ function headerTitle(col: string): string {
     }
     if (meta.comment) parts.push(`注释: ${meta.comment}`);
   }
-  parts.push('点击排序（仅对当前已加载的数据）');
+  parts.push(t('localSortHint'));
   return parts.join('\n');
 }
 
@@ -3786,7 +3843,7 @@ function exportQuickChartSvg() {
                       :class="{ 'pinned-col-last': pIdx === pinnedColItems.length - 1 }"
                       :style="{ left: `${pc.left}px` }"
                       :title="headerTitle(pc.col)"
-                      @click="toggleSort(pc.col)"
+                      @click="toggleSort(pc.col, $event)"
                     >
                       <IdeIcon v-if="currentResult.primaryKeys.includes(pc.col)" name="key" :size="12" style="margin-right: 3px" />
                       <span>{{ pc.col }}</span>
@@ -3807,6 +3864,7 @@ function exportQuickChartSvg() {
                       </button>
                       <span v-if="sortCol === pc.col" style="margin-left: 3px; color: var(--accent)">
                         {{ sortDir === 'asc' ? '▲' : '▼' }}
+                        <span class="local-sort-pill">{{ t('localSortBadge') }}</span>
                       </span>
                       <span
                         class="col-resize-handle"
@@ -3821,7 +3879,7 @@ function exportQuickChartSvg() {
                       v-for="rc in renderedColumns"
                       :key="rc.col"
                       :title="headerTitle(rc.col)"
-                      @click="toggleSort(rc.col)"
+                      @click="toggleSort(rc.col, $event)"
                     >
                       <IdeIcon v-if="currentResult.primaryKeys.includes(rc.col)" name="key" :size="12" style="margin-right: 3px" />
                       <span>{{ rc.col }}</span>
@@ -3842,6 +3900,7 @@ function exportQuickChartSvg() {
                       </button>
                       <span v-if="sortCol === rc.col" style="margin-left: 3px; color: var(--accent)">
                         {{ sortDir === 'asc' ? '▲' : '▼' }}
+                        <span class="local-sort-pill">{{ t('localSortBadge') }}</span>
                       </span>
                       <span
                         class="col-resize-handle"

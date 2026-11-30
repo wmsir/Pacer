@@ -24,6 +24,15 @@ request.interceptors.request.use(
       config.url = config.url.substring(4)
     }
 
+    // 长耗时 SQL 接口（预执行校验 / 在线查询 / 执行计划 / 立即执行）自动放宽超时至 120 秒
+    const normalizedUrl = config.url || ''
+    const isLongRunningSqlEndpoint = ['/dry-run', '/query', '/explain', '/execute'].some(seg =>
+      normalizedUrl.includes(seg)
+    )
+    if (isLongRunningSqlEndpoint && (!config.timeout || config.timeout === 30000)) {
+      config.timeout = 120000
+    }
+
     // 注入多租户上下文，生产环境应从登录信息或域名解析中动态获取
     const tenantId = localStorage.getItem('tenantId') || 'public'
     config.headers['X-Tenant-Id'] = tenantId
@@ -40,24 +49,33 @@ request.interceptors.request.use(
 request.interceptors.response.use(
   response => {
     const res = response.data
+    const silentError = Boolean((response.config as any)?.silentError)
 
     // 如果返回的 code 是 A0220 或 A0200，说明登录失效
     if (res.code === 'A0220' || res.code === 'A0200') {
       const userStore = useUserStore()
       userStore.logout()
-      ElMessage.error(res.message || '登录身份已过期，请重新登录')
+      const authError: any = new Error(res.message || '登录已过期')
+      if (!silentError) {
+        ElMessage.error(res.message || '登录身份已过期，请重新登录')
+        authError.__toastShown = true
+      }
       router.push('/login')
-      return Promise.reject(new Error(res.message || '登录已过期'))
+      return Promise.reject(authError)
     }
 
     // 如果返回的 code 不是 00000 或 200，说明业务接口有异常
     if (res.code && res.code !== 200 && res.code !== '00000') {
-      ElMessage({
-        message: res.message || 'Error',
-        type: 'error',
-        duration: 5 * 1000
-      })
-      return Promise.reject(new Error(res.message || 'Error'))
+      const bizError: any = new Error(res.message || 'Error')
+      if (!silentError) {
+        ElMessage({
+          message: res.message || 'Error',
+          type: 'error',
+          duration: 5 * 1000
+        })
+        bizError.__toastShown = true
+      }
+      return Promise.reject(bizError)
     } else {
       // 成功则直接返回内部 data（处理统一 Response Result 的解包）
       return res.data !== undefined ? res : response
@@ -65,10 +83,12 @@ request.interceptors.response.use(
   },
   error => {
     console.error('Response interceptor error:', error)
+    const silentError = Boolean((error?.config as any)?.silentError)
 
     let message = error.message
     if (error.code === 'ECONNABORTED' || (error.message && error.message.includes('timeout'))) {
-      message = '网络请求超时（>30s），请检查后端服务运行状态或目标数据库连通性'
+      const timeoutSec = Math.max(1, Math.round(((error.config?.timeout as number) || 30000) / 1000))
+      message = `网络请求超时（>${timeoutSec}s），请检查后端服务运行状态或目标数据库连通性`
     } else if (error.response) {
       const status = error.response.status
       if (error.response.data && error.response.data.message) {
@@ -96,11 +116,14 @@ request.interceptors.response.use(
       }
     }
 
-    ElMessage({
-      message: message,
-      type: 'error',
-      duration: 4 * 1000
-    })
+    if (!silentError) {
+      ElMessage({
+        message: message,
+        type: 'error',
+        duration: 4 * 1000
+      })
+      ;(error as any).__toastShown = true
+    }
     return Promise.reject(error)
   }
 )

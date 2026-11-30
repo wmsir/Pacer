@@ -1,0 +1,363 @@
+<template>
+  <div
+    class="pacer-monaco-sql-editor"
+    :class="{ 'is-dark': isDark, 'is-readonly': readOnly }"
+    :style="{ height: height || '180px' }"
+  >
+    <div ref="hostRef" class="pacer-monaco-host"></div>
+    <div v-if="placeholder && !modelValue" class="pacer-monaco-placeholder">
+      {{ placeholder }}
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import * as monaco from 'monaco-editor'
+import {
+  attachSqlCompletionToModel,
+  extractCurrentSqlStatement,
+  type WebTableMeta,
+} from '../utils/monacoSqlCompletion'
+import {
+  findActiveInsertPair,
+  parseInsertStatements,
+  type InsertStatementInfo,
+} from '../utils/insertHints'
+
+const props = withDefaults(
+  defineProps<{
+    modelValue: string
+    height?: string
+    readOnly?: boolean
+    placeholder?: string
+    instanceId?: string | number | null
+    dbName?: string | null
+    tables?: WebTableMeta[]
+    enableInsertHints?: boolean
+  }>(),
+  {
+    height: '180px',
+    readOnly: false,
+    placeholder: '',
+    instanceId: null,
+    dbName: null,
+    tables: () => [],
+    enableInsertHints: true,
+  },
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: string): void
+  (e: 'run-sql', payload: { sql: string; isSelection: boolean }): void
+}>()
+
+const hostRef = ref<HTMLElement | null>(null)
+const isDark = ref(false)
+let editor: monaco.editor.IStandaloneCodeEditor | null = null
+let completionDisposable: monaco.IDisposable | null = null
+let inlayDisposable: monaco.IDisposable | null = null
+let pairDecorations: monaco.editor.IEditorDecorationsCollection | null = null
+let parsedInserts: InsertStatementInfo[] = []
+let themeObserver: MutationObserver | null = null
+const inlayEmitter = new monaco.Emitter<void>()
+
+let themesRegistered = false
+const ensureThemes = () => {
+  if (themesRegistered) return
+  themesRegistered = true
+  monaco.editor.defineTheme('pacer-sql-light', {
+    base: 'vs',
+    inherit: true,
+    rules: [
+      { token: 'keyword', foreground: '0284c7', fontStyle: 'bold' },
+      { token: 'comment', foreground: '64748b', fontStyle: 'italic' },
+      { token: 'string', foreground: '059669' },
+      { token: 'number', foreground: 'd97706' },
+    ],
+    colors: {
+      'editor.background': '#ffffff',
+      'editor.lineHighlightBackground': '#f1f5f9',
+      'editorLineNumber.foreground': '#94a3b8',
+      'editorLineNumber.activeForeground': '#0284c7',
+      'editorGutter.background': '#f8fafc',
+      'editorInlayHint.background': '#eceef2',
+      'editorInlayHint.foreground': '#64748b',
+      'editorInlayHint.parameterBackground': '#eceef2',
+      'editorInlayHint.parameterForeground': '#64748b',
+    },
+  })
+  monaco.editor.defineTheme('pacer-sql-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [
+      { token: 'keyword', foreground: '38bdf8', fontStyle: 'bold' },
+      { token: 'comment', foreground: '94a3b8', fontStyle: 'italic' },
+      { token: 'string', foreground: '34d399' },
+      { token: 'number', foreground: 'fbbf24' },
+    ],
+    colors: {
+      'editor.background': '#0f172a',
+      'editor.lineHighlightBackground': '#1e293b',
+      'editorLineNumber.foreground': '#475569',
+      'editorLineNumber.activeForeground': '#38bdf8',
+      'editorGutter.background': '#0b0f19',
+      'editorInlayHint.background': '#273247',
+      'editorInlayHint.foreground': '#94a3b8',
+      'editorInlayHint.parameterBackground': '#273247',
+      'editorInlayHint.parameterForeground': '#94a3b8',
+    },
+  })
+}
+
+const syncTheme = () => {
+  const dark =
+    document.documentElement.classList.contains('dark') ||
+    (document.documentElement.getAttribute('data-theme') === 'dark')
+  isDark.value = dark
+  monaco.editor.setTheme(dark ? 'pacer-sql-dark' : 'pacer-sql-light')
+}
+
+const refreshInsertDecorations = () => {
+  if (!editor || !props.enableInsertHints) {
+    pairDecorations?.set([])
+    return
+  }
+  const model = editor.getModel()
+  const sel = editor.getSelection()
+  if (!model || !sel || parsedInserts.length === 0) {
+    pairDecorations?.set([])
+    return
+  }
+  const fromOffset = model.getOffsetAt(sel.getStartPosition())
+  const toOffset = model.getOffsetAt(sel.getEndPosition())
+  const pair = findActiveInsertPair(parsedInserts, fromOffset, toOffset)
+  if (!pair) {
+    pairDecorations?.set([])
+    return
+  }
+  const decos: monaco.editor.IModelDeltaDecoration[] = []
+  if (pair.activeSide === 'value' && pair.columnSpan) {
+    const s = model.getPositionAt(pair.columnSpan.from)
+    const e = model.getPositionAt(pair.columnSpan.to)
+    decos.push({
+      range: new monaco.Range(s.lineNumber, s.column, e.lineNumber, e.column),
+      options: { inlineClassName: 'monaco-insert-pair-highlight' },
+    })
+  } else if (pair.activeSide === 'column') {
+    for (const mv of pair.matchingValues) {
+      if (mv.empty || mv.to <= mv.from) continue
+      const s = model.getPositionAt(mv.from)
+      const e = model.getPositionAt(mv.to)
+      decos.push({
+        range: new monaco.Range(s.lineNumber, s.column, e.lineNumber, e.column),
+        options: { inlineClassName: 'monaco-insert-pair-highlight' },
+      })
+    }
+  }
+  pairDecorations?.set(decos)
+}
+
+const refreshInserts = (text: string) => {
+  if (!props.enableInsertHints) return
+  parsedInserts = parseInsertStatements(text)
+  inlayEmitter.fire()
+  refreshInsertDecorations()
+}
+
+const getSelectedOrCurrentStatement = (): { sql: string; isSelection: boolean } => {
+  if (!editor) return { sql: (props.modelValue || '').trim(), isSelection: false }
+  const model = editor.getModel()
+  const sel = editor.getSelection()
+  if (model && sel && !sel.isEmpty()) {
+    const selected = model.getValueInRange(sel).trim()
+    if (selected) return { sql: selected, isSelection: true }
+  }
+  const full = editor.getValue() || ''
+  if (model && sel) {
+    const offset = model.getOffsetAt(sel.getStartPosition())
+    const stmt = extractCurrentSqlStatement(full, offset)
+    if (stmt) return { sql: stmt, isSelection: false }
+  }
+  return { sql: full.trim(), isSelection: false }
+}
+
+const focus = () => editor?.focus()
+const layout = () => editor?.layout()
+
+defineExpose({ getSelectedOrCurrentStatement, focus, layout })
+
+onMounted(() => {
+  ensureThemes()
+  nextTick(() => {
+    if (!hostRef.value) return
+    editor = monaco.editor.create(hostRef.value, {
+      value: props.modelValue || '',
+      language: 'sql',
+      theme: 'pacer-sql-light',
+      readOnly: Boolean(props.readOnly),
+      automaticLayout: true,
+      fontSize: 13,
+      lineNumbers: 'on',
+      fontFamily: "'JetBrains Mono', 'Fira Code', Consolas, monospace",
+      minimap: { enabled: false },
+      scrollBeyondLastLine: false,
+      tabSize: 2,
+      wordWrap: 'on',
+      folding: true,
+      lineDecorationsWidth: 8,
+      renderLineHighlight: 'all',
+      suggestOnTriggerCharacters: true,
+      quickSuggestions: { other: true, comments: false, strings: false },
+      inlayHints: {
+        enabled: props.enableInsertHints ? 'on' : 'off',
+        fontSize: 11.5,
+        padding: true,
+      },
+    })
+
+    syncTheme()
+    themeObserver = new MutationObserver(() => syncTheme())
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'data-theme'],
+    })
+
+    const model = editor.getModel()
+    if (model) {
+      completionDisposable = attachSqlCompletionToModel(model, {
+        getInstanceId: () => props.instanceId,
+        getDbName: () => props.dbName,
+        getTablesOverride: () => props.tables,
+      })
+    }
+
+    pairDecorations = editor.createDecorationsCollection()
+
+    if (props.enableInsertHints) {
+      inlayDisposable = monaco.languages.registerInlayHintsProvider('sql', {
+        onDidChangeInlayHints: inlayEmitter.event,
+        provideInlayHints(m, range) {
+          if (!props.enableInsertHints || m !== editor?.getModel()) {
+            return { hints: [], dispose: () => {} }
+          }
+          const hints: monaco.languages.InlayHint[] = []
+          const rangeStart = m.getOffsetAt(range.getStartPosition())
+          const rangeEnd = m.getOffsetAt(range.getEndPosition())
+          for (const stmt of parsedInserts) {
+            if (stmt.to < rangeStart || stmt.from > rangeEnd) continue
+            for (const row of stmt.rows) {
+              if (row.to < rangeStart || row.from > rangeEnd) continue
+              for (const val of row.values) {
+                if (val.empty || val.from < rangeStart || val.from > rangeEnd) continue
+                if (!val.columnName && !val.isOverflow) continue
+                hints.push({
+                  position: m.getPositionAt(val.from),
+                  label: val.columnName ?? `⚠ #${val.index + 1}`,
+                  kind: monaco.languages.InlayHintKind.Parameter,
+                  paddingRight: true,
+                })
+              }
+            }
+          }
+          return { hints, dispose: () => {} }
+        },
+      })
+    }
+
+    // Ctrl/Cmd + Enter -> run selected SQL or current statement
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+      emit('run-sql', getSelectedOrCurrentStatement())
+    })
+
+    editor.onDidChangeModelContent(() => {
+      const val = editor?.getValue() || ''
+      emit('update:modelValue', val)
+      refreshInserts(val)
+    })
+
+    editor.onDidChangeCursorSelection(() => {
+      refreshInsertDecorations()
+    })
+
+    refreshInserts(props.modelValue || '')
+  })
+})
+
+watch(
+  () => props.modelValue,
+  (next) => {
+    if (editor && editor.getValue() !== (next || '')) {
+      editor.setValue(next || '')
+      refreshInserts(next || '')
+    }
+  },
+)
+
+watch(
+  () => props.readOnly,
+  (ro) => {
+    editor?.updateOptions({ readOnly: Boolean(ro) })
+  },
+)
+
+onBeforeUnmount(() => {
+  themeObserver?.disconnect()
+  themeObserver = null
+  completionDisposable?.dispose()
+  completionDisposable = null
+  inlayDisposable?.dispose()
+  inlayDisposable = null
+  inlayEmitter.dispose()
+  if (editor) {
+    editor.dispose()
+    editor = null
+  }
+})
+</script>
+
+<style scoped>
+.pacer-monaco-sql-editor {
+  position: relative;
+  width: 100%;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--c-surface);
+}
+
+.pacer-monaco-sql-editor.is-dark {
+  border-color: var(--c-ink-bg-2);
+  background: #0f172a;
+}
+
+.pacer-monaco-host {
+  width: 100%;
+  height: 100%;
+}
+
+.pacer-monaco-placeholder {
+  position: absolute;
+  top: 6px;
+  left: 52px;
+  right: 16px;
+  pointer-events: none;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--c-text-4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:deep(.monaco-insert-pair-highlight) {
+  background: rgba(147, 102, 245, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(124, 58, 237, 0.36);
+  border-radius: 3px;
+}
+
+.is-dark :deep(.monaco-insert-pair-highlight) {
+  background: rgba(139, 92, 246, 0.3);
+  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.5);
+}
+</style>
