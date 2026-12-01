@@ -61,7 +61,11 @@
     </div>
 
     <!-- 编辑器与右侧诊断主体分栏 -->
-    <div class="workbench-main" :style="!isFullscreen && height ? { height } : undefined">
+    <div
+      class="workbench-main"
+      :class="{ 'is-fill-height': !isFullscreen && height === '100%' }"
+      :style="!isFullscreen && height && height !== '100%' ? { height } : undefined"
+    >
       <!-- 左侧 Monaco Editor 容器 -->
       <div class="editor-col">
         <div ref="editorContainerRef" class="monaco-host-container"></div>
@@ -1084,6 +1088,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toolbar-left :deep(.el-radio-group) {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .risk-badge-group {
@@ -1102,6 +1113,12 @@ onBeforeUnmount(() => {
   display: flex;
   height: 440px;
   position: relative;
+}
+
+.workbench-main.is-fill-height {
+  flex: 1;
+  min-height: 360px;
+  height: auto;
 }
 
 .is-fullscreen .workbench-main {
@@ -1510,14 +1527,17 @@ onBeforeUnmount(() => {
 :deep(.monaco-insert-pair-tooltip) {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 8px;
+  width: max-content;
+  max-width: none;
+  padding: 5px 10px;
   border-radius: 6px;
   background: #ffffff;
   border: 1px solid rgba(124, 58, 237, 0.36);
   box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
   color: #1e293b;
   font-size: 11.5px;
+  line-height: 1.3;
   white-space: nowrap;
   z-index: 40;
 }
@@ -1530,7 +1550,8 @@ onBeforeUnmount(() => {
 }
 
 :deep(.monaco-insert-tip-idx) {
-  padding: 1px 5px;
+  flex-shrink: 0;
+  padding: 1px 6px;
   border-radius: 4px;
   background: #ede9fe;
   color: #5b21b6;
@@ -1550,22 +1571,33 @@ onBeforeUnmount(() => {
 }
 
 :deep(.monaco-insert-tip-col) {
+  flex-shrink: 0;
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-weight: 700;
 }
 
 :deep(.monaco-insert-tip-table) {
+  flex-shrink: 0;
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-size: 10.5px;
-  opacity: 0.65;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(100, 116, 139, 0.12);
+  color: #475569;
+}
+
+.is-dark :deep(.monaco-insert-tip-table) {
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
 }
 
 :deep(.monaco-insert-tip-jump) {
+  flex-shrink: 0;
   border: 1px solid rgba(124, 58, 237, 0.35);
   background: transparent;
   color: #6d28d9;
   border-radius: 4px;
-  padding: 1px 6px;
+  padding: 2px 7px;
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;

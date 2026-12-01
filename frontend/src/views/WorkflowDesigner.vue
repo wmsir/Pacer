@@ -1143,6 +1143,7 @@ import 'bpmn-js/dist/assets/diagram-js.css'
 import 'bpmn-js/dist/assets/bpmn-js.css'
 import 'bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css'
 import request from '../utils/request'
+import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
 
 const router = useRouter()
 
@@ -2585,11 +2586,17 @@ const handleExportXml = async () => {
   if (!bpmnModeler) return
   try {
     const { xml } = await bpmnModeler.saveXML({ format: true })
+    const filename = `wmdb-${selectedBpmnPreset.value}-workflow.bpmn20.xml`
+    if (isHarmonyRuntime()) {
+      const saved = await saveFileViaHarmony(filename, xml, 'application/xml;charset=utf-8')
+      if (saved) ElMessage.success('BPMN 文件已保存到本地')
+      return
+    }
     const blob = new Blob([xml], { type: 'application/xml' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `wmdb-${selectedBpmnPreset.value}-workflow.bpmn20.xml`
+    a.download = filename
     a.click()
     URL.revokeObjectURL(url)
     ElMessage.success('BPMN 文件已导出')

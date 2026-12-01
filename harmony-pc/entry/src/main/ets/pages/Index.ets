@@ -69,6 +69,13 @@ struct Index {
         this.armReadyTimer();
       }
     });
+    HarmonyRuntimeHolder.setOpenFileCallback(() => {
+      if (this.privacyAccepted && this.pageReady) {
+        this.controller
+          .runJavaScript("window.dispatchEvent(new CustomEvent('pacer-harmony-open-file'))")
+          .catch(() => {});
+      }
+    });
     if (this.privacyAccepted) {
       this.armReadyTimer();
     }
@@ -76,7 +83,22 @@ struct Index {
 
   aboutToDisappear(): void {
     HarmonyRuntimeHolder.setPrivacyChangedCallback(null);
+    HarmonyRuntimeHolder.setOpenFileCallback(null);
     this.clearReadyTimer();
+  }
+
+  onBackPress(): boolean {
+    if (this.privacyAccepted) {
+      try {
+        if (this.controller.accessBackward()) {
+          this.controller.backward();
+          return true;
+        }
+      } catch {
+        // ignore WebView history check error
+      }
+    }
+    return false;
   }
 
   private armReadyTimer(): void {
@@ -412,6 +434,8 @@ struct Index {
           .fileAccess(false)
           .imageAccess(true)
           .onlineImageAccess(true)
+          .zoomAccess(false)
+          .multiWindowAccess(false)
           .mixedMode(MixedMode.None)
           .onInterceptRequest((event) => {
             const requestUrl = event?.request?.getRequestUrl() ?? '';

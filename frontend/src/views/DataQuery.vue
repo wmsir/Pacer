@@ -1419,6 +1419,10 @@ const isQueryExportSupported = computed(() => {
 })
 
 const openInNewWindow = () => {
+  if (isHarmonyRuntime()) {
+    ElMessage.info('当前处于鸿蒙 PC 桌面端，可直接点击上方 + 号新增多个查询标签页')
+    return
+  }
   const href = router.resolve('/data-query').href
   window.open(href, '_blank', 'noopener,noreferrer')
 }

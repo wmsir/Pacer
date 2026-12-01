@@ -532,9 +532,18 @@
           <div style="font-size: 12px; color: #64748b; margin-top: 6px; line-height: 1.5;">
             默认连接官方加密节点 <code>https://fwpt.cn</code>；公网节点强制要求 HTTPS 加密通信，企业内网私有部署支持填写内网地址。
           </div>
+          <div v-if="serverTestStatus" style="margin-top: 10px;">
+            <el-alert
+              :title="serverTestStatus.message"
+              :type="serverTestStatus.ok ? 'success' : 'error'"
+              :closable="false"
+              show-icon
+            />
+          </div>
         </el-form-item>
       </el-form>
       <template #footer>
+        <el-button :loading="serverTesting" @click="testServerOrigin">测试连通性</el-button>
         <el-button @click="resetDefaultServer">恢复默认节点</el-button>
         <el-button @click="serverDialogVisible = false">取消</el-button>
         <el-button type="primary" @click="saveServerOrigin">保存并应用</el-button>
@@ -559,6 +568,8 @@ import {
   consumePendingOpenFileViaHarmony,
   getHarmonyServerOrigin,
   isHarmonyRuntime,
+  normalizeServerOrigin,
+  requestViaHarmony,
   setHarmonyServerOrigin
 } from '../utils/harmony'
 import {
@@ -573,6 +584,8 @@ const inHarmony = computed(() => isHarmonyRuntime())
 const serverDialogVisible = ref(false)
 const serverOriginInput = ref(getHarmonyServerOrigin())
 const currentServerOrigin = ref(getHarmonyServerOrigin())
+const serverTesting = ref(false)
+const serverTestStatus = ref<{ ok: boolean; message: string } | null>(null)
 const currentServerHost = computed(() => {
   try {
     return new URL(currentServerOrigin.value).host
@@ -590,11 +603,56 @@ const openComplianceDialog = (tab: 'privacy' | 'terms' | 'about') => {
 
 const openServerDialog = () => {
   serverOriginInput.value = currentServerOrigin.value
+  serverTestStatus.value = null
   serverDialogVisible.value = true
 }
 
 const resetDefaultServer = () => {
   serverOriginInput.value = DEFAULT_HARMONY_SERVER_ORIGIN
+  serverTestStatus.value = null
+}
+
+const testServerOrigin = async () => {
+  const checked = normalizeServerOrigin(serverOriginInput.value)
+  if (!checked.ok) {
+    serverTestStatus.value = { ok: false, message: checked.message }
+    return
+  }
+  serverTesting.value = true
+  serverTestStatus.value = null
+  const startMs = Date.now()
+  try {
+    const probeUrl = `${checked.origin}/pacer/api/v1/auth/public-key`
+    if (isHarmonyRuntime()) {
+      const res = await requestViaHarmony({ url: probeUrl, method: 'GET', timeoutMs: 8000 })
+      const costMs = Date.now() - startMs
+      if (res.status > 0 && res.status < 500) {
+        serverTestStatus.value = {
+          ok: true,
+          message: `连接成功（HTTP ${res.status}，耗时 ${costMs} ms）：${checked.origin}`
+        }
+      } else {
+        serverTestStatus.value = {
+          ok: false,
+          message: res.error || `节点响应异常（HTTP ${res.status}）`
+        }
+      }
+    } else {
+      const resp = await fetch(probeUrl, { method: 'GET' })
+      const costMs = Date.now() - startMs
+      serverTestStatus.value = {
+        ok: resp.status > 0 && resp.status < 500,
+        message: `连接响应 HTTP ${resp.status}（耗时 ${costMs} ms）`
+      }
+    }
+  } catch (err: any) {
+    serverTestStatus.value = {
+      ok: false,
+      message: err?.message || '无法连接到目标服务端，请检查网络或证书配置'
+    }
+  } finally {
+    serverTesting.value = false
+  }
 }
 
 const saveServerOrigin = () => {

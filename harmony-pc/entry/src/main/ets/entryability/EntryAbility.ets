@@ -23,6 +23,7 @@ export default class EntryAbility extends UIAbility {
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     this.captureIncomingFile(want);
+    HarmonyRuntimeHolder.notifyOpenFile();
     hilog.info(DOMAIN, TAG, 'Pacer HarmonyOS EntryAbility onNewWant');
   }
 

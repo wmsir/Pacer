@@ -7,6 +7,18 @@ export default defineConfig(({ mode }) => ({
   base: mode === 'harmony' ? '/' : '/pacer/',
   plugins: [
     vue(),
+    ...(mode === 'harmony'
+      ? [
+          {
+            name: 'pacer-harmony-strip-web-assistant',
+            transformIndexHtml(html: string) {
+              return html
+                .replace(/<style>[\s\S]*?pacer-assistant-pill[\s\S]*?<\/style>/i, '')
+                .replace(/<div\s+id="pacerGlobalAssistant"[\s\S]*?<\/div>\s*<script>[\s\S]*?btnHidePacerAssistant[\s\S]*?<\/script>/i, '')
+            }
+          }
+        ]
+      : []),
     (monacoEditorPlugin as any).default({
       languageWorkers: mode === 'harmony'
         ? ['editorWorkerService', 'json']

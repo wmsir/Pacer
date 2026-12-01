@@ -8,7 +8,7 @@
     class="harmony-compliance-dialog"
     destroy-on-close
   >
-    <el-tabs v-model="activeTab" class="compliance-tabs">
+    <el-tabs v-if="modelValue" v-model="activeTab" class="compliance-tabs">
       <!-- 隐私政策 -->
       <el-tab-pane label="隐私政策" name="privacy">
         <div class="doc-scroll">

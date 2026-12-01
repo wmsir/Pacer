@@ -512,6 +512,7 @@ import {
 } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import request from '../utils/request'
+import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
 
 const router = useRouter()
 
@@ -781,23 +782,45 @@ const renderPieChart = () => {
   pieChartInstance.setOption(option)
 }
 
-const handleExportCsv = () => {
+const handleExportCsv = async () => {
   exportLoading.value = true
-  const keyword = encodeURIComponent(filters.value.keyword || '')
-  const status = filters.value.status === 'ALL' ? '' : encodeURIComponent(filters.value.status)
-  const url = `/api/v1/audit/export?keyword=${keyword}&status=${status}`
-
-  const link = document.createElement('a')
-  link.href = url
-  link.setAttribute('download', 'pacersql_audit_report.csv')
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-
-  setTimeout(() => {
+  try {
+    const params: Record<string, string> = {}
+    if (filters.value.keyword) params.keyword = filters.value.keyword
+    if (filters.value.status && filters.value.status !== 'ALL') params.status = filters.value.status
+    const res: any = await request.get('/v1/audit/export', {
+      params,
+      responseType: 'text',
+      timeout: 60000
+    })
+    const csvText = typeof res === 'string' ? res : (typeof res?.data === 'string' ? res.data : '')
+    if (!csvText) {
+      ElMessage.warning('暂无可导出的审计日志内容')
+      return
+    }
+    const filename = `pacersql_audit_report_${new Date().toISOString().slice(0, 10)}.csv`
+    if (isHarmonyRuntime()) {
+      const saved = await saveFileViaHarmony(filename, csvText, 'text/csv;charset=utf-8;')
+      if (saved) ElMessage.success(`审计日志报表已保存：${filename}`)
+      return
+    }
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', filename)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    ElMessage.success('审计日志报表已开始下载！')
+  } catch (err: any) {
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.message || '审计日志报表导出失败')
+    }
+  } finally {
     exportLoading.value = false
-    ElMessage.success('审计日志报表导出已触发下载！')
-  }, 800)
+  }
 }
 
 const goToTicket = (ticketId: number | string) => {

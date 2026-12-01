@@ -42,6 +42,7 @@ export class HarmonyRuntimeHolder {
   private static mainWindow: window.Window | null = null;
   private static pendingFileUri: string | null = null;
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
+  private static openFileCallback: (() => void) | null = null;
 
   static setContext(ctx: common.UIAbilityContext): void {
     HarmonyRuntimeHolder.abilityContext = ctx;
@@ -76,6 +77,16 @@ export class HarmonyRuntimeHolder {
   static notifyPrivacyChanged(accepted: boolean): void {
     if (HarmonyRuntimeHolder.privacyChangedCallback) {
       HarmonyRuntimeHolder.privacyChangedCallback(accepted);
+    }
+  }
+
+  static setOpenFileCallback(cb: (() => void) | null): void {
+    HarmonyRuntimeHolder.openFileCallback = cb;
+  }
+
+  static notifyOpenFile(): void {
+    if (HarmonyRuntimeHolder.openFileCallback) {
+      HarmonyRuntimeHolder.openFileCallback();
     }
   }
 }

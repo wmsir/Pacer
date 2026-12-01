@@ -1,5 +1,10 @@
 <template>
-  <div class="local-workbench-page">
+  <div
+    class="local-workbench-page"
+    @dragover.prevent="onDragOver"
+    @dragleave="onDragLeave"
+    @drop.prevent="onFileDrop"
+  >
     <!-- 顶部桌面工作台工具栏 -->
     <header class="wb-topbar">
       <div class="wb-brand">
@@ -10,13 +15,13 @@
             <el-tag size="small" type="success" effect="plain" round>纯本地离线模式</el-tag>
           </div>
           <div class="wb-subtitle">
-            支持 DataGrip 风格 INSERT 字段内联提示、双击字段速查、AST 风险预检与 SQL 规范化对比（零联网）
+            DataGrip 风格 INSERT 字段内联提示 · 双击字段速查 · AST 风险预检 · 原生 .sql 读写（零联网）
           </div>
         </div>
       </div>
 
       <div class="wb-actions">
-        <el-select v-model="dbType" size="small" style="width: 132px" title="SQL 数据库方言">
+        <el-select v-model="activeTab.dbType" size="small" style="width: 124px" title="SQL 数据库方言">
           <el-option label="MySQL 8.0" value="MYSQL" />
           <el-option label="PostgreSQL" value="POSTGRESQL" />
           <el-option label="TiDB" value="TIDB" />
@@ -24,9 +29,25 @@
           <el-option label="Oracle" value="ORACLE" />
         </el-select>
 
-        <el-button size="small" @click="handleOpenLocalSql">打开 .sql 文件</el-button>
-        <el-button size="small" @click="handleSaveLocalSql">保存 .sql</el-button>
-        <el-button size="small" @click="loadSampleSql">加载示例</el-button>
+        <el-dropdown trigger="click" @command="handleInsertTemplate">
+          <el-button size="small">SQL 模板 ▾</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="wide_insert">宽表 INSERT（体验字段内联提示）</el-dropdown-item>
+              <el-dropdown-item command="batch_insert">批量多行 INSERT 映射示例</el-dropdown-item>
+              <el-dropdown-item command="safe_dml">安全 UPDATE / DELETE（含影响行数注释）</el-dropdown-item>
+              <el-dropdown-item command="ddl_standard">标准建表与索引 DDL 规范</el-dropdown-item>
+              <el-dropdown-item command="risk_demo">高危 SQL 风控检出演练</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+
+        <el-button size="small" title="Ctrl+O 打开本地 .sql 文件" @click="handleOpenLocalSql">
+          打开 .sql
+        </el-button>
+        <el-button size="small" title="Ctrl+S 保存到本地 .sql 文件" @click="handleSaveLocalSql">
+          保存 .sql
+        </el-button>
         <el-button size="small" link type="info" @click="openCompliance('privacy')">隐私与关于</el-button>
         <el-button size="small" type="primary" @click="goToLoginOrConsole">
           {{ userStore.isAuthenticated ? '返回控制台' : '登录联机平台' }}
@@ -34,32 +55,77 @@
       </div>
     </header>
 
-    <!-- 快捷使用提示条 -->
-    <div class="wb-tip-strip">
-      <div class="tip-left">
-        <span class="file-pill">当前文档：<strong>{{ currentFileName }}</strong></span>
-        <span class="hint-desc">
-          💡 小技巧：在 <code>INSERT INTO ... VALUES (...)</code> 中可直接看到每个值对应的字段名徽标；<strong>双击任意值或字段</strong>可弹出对应关系浮窗。
-        </span>
+    <!-- 多标签页切换栏 -->
+    <div class="wb-tabbar">
+      <div class="wb-tabs-scroll">
+        <div
+          v-for="tab in tabs"
+          :key="tab.id"
+          class="wb-tab-item"
+          :class="{ active: tab.id === activeTabId }"
+          @click="activeTabId = tab.id"
+        >
+          <span class="tab-dialect-dot" :class="`d-${tab.dbType.toLowerCase()}`"></span>
+          <span class="tab-name" :title="tab.name">{{ tab.name }}</span>
+          <span v-if="tab.dirty" class="tab-dirty-dot" title="已修改（已自动暂存本地）">●</span>
+          <button
+            v-if="tabs.length > 1"
+            type="button"
+            class="tab-close-btn"
+            title="关闭标签页"
+            @click.stop="closeTab(tab.id)"
+          >
+            ×
+          </button>
+        </div>
+        <button type="button" class="wb-new-tab-btn" title="新建空白 SQL 脚本" @click="createBlankTab">
+          + 新建脚本
+        </button>
       </div>
-      <div class="tip-right">
+
+      <div class="wb-tabbar-status">
         <el-tag size="small" type="info" effect="plain">共 {{ sqlStats.statementCount }} 条语句</el-tag>
+        <el-tag size="small" type="info" effect="plain">DML {{ sqlStats.dmlCount }} 条</el-tag>
         <el-tag v-if="sqlStats.highRiskCount > 0" size="small" type="danger" effect="dark">
-          发现 {{ sqlStats.highRiskCount }} 项高危 SQL 风险
+          高危 {{ sqlStats.highRiskCount }}
         </el-tag>
-        <el-tag v-else size="small" type="success" effect="plain">无高危阻断项</el-tag>
+        <el-tag v-else-if="sqlStats.mediumRiskCount > 0" size="small" type="warning" effect="plain">
+          中危 {{ sqlStats.mediumRiskCount }}
+        </el-tag>
+        <el-tag v-else size="small" type="success" effect="plain">语法与风控通过</el-tag>
       </div>
     </div>
 
-    <!-- 主编辑区：复用已具备 DataGrip INSERT 提示 + 风险预检 + SQL 规范化的 Monaco 工作台 -->
-    <main class="wb-editor-stage">
-      <SqlMonacoWorkbench
-        v-model="sqlText"
-        :db-type="dbType"
-        height="100%"
-        placeholder="在此编写、粘贴或打开本地 .sql 脚本..."
-      />
+    <!-- 快捷使用提示条 -->
+    <div class="wb-tip-strip">
+      <div class="tip-left">
+        <span class="hint-desc">
+          💡 <strong>DataGrip 字段提示已开启</strong>：在 <code>INSERT INTO ... VALUES (...)</code> 中每个值前自动显示对应字段名；<strong>双击任意值或字段</strong>弹出映射浮窗；支持直接拖入 <code>.sql</code> 文件，快捷键 <code>Ctrl+O</code> 打开 / <code>Ctrl+S</code> 保存。
+        </span>
+      </div>
+    </div>
+
+    <!-- 主工作区：全高铺满的 Monaco SQL 智能工作台（内置交互式风险诊断与修改建议侧栏） -->
+    <main class="wb-main-split">
+      <section class="wb-editor-stage">
+        <SqlMonacoWorkbench
+          :key="activeTab.id"
+          v-model="activeTab.sql"
+          :db-type="activeTab.dbType"
+          height="100%"
+          placeholder="在此编写、粘贴或拖入本地 .sql 脚本..."
+          @update:model-value="markActiveDirty"
+        />
+      </section>
     </main>
+
+    <!-- 拖拽文件遮罩 -->
+    <div v-if="isDragOver" class="wb-drop-overlay">
+      <div class="wb-drop-card">
+        <div class="drop-title">松开鼠标以在新标签页打开 SQL 脚本</div>
+        <div class="drop-sub">支持 .sql / .ddl / .dml / .md / .txt（纯本地读取，不上传服务器，上限 5 MB）</div>
+      </div>
+    </div>
 
     <!-- 隐藏 Web 文件输入（仅非鸿蒙浏览器兜底使用） -->
     <input
@@ -75,7 +141,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
@@ -89,7 +155,23 @@ import {
   saveFileViaHarmony
 } from '../utils/harmony'
 
-const SAMPLE_SQL = `-- 1) 插入全国级复杂开关主表（体验 DataGrip 风格字段内联提示：每个值前自动显示对应字段名，双击可查看完整映射）
+interface LocalSqlTab {
+  id: string
+  name: string
+  dbType: string
+  sql: string
+  dirty: boolean
+}
+
+const STORAGE_KEY = 'pacer.localWorkbench.tabs.v1'
+const MAX_TABS = 12
+const MAX_PERSIST_SQL_LEN = 32 * 1024
+
+const TEMPLATES: Record<string, { name: string; dbType: string; sql: string }> = {
+  wide_insert: {
+    name: '宽表INSERT示例.sql',
+    dbType: 'MYSQL',
+    sql: `-- 1) 插入全国级复杂开关主表（体验 DataGrip 风格字段内联提示：每个值前自动显示对应字段名，双击任意值弹出映射浮窗）
 INSERT INTO CFG_BUSINESS_SWITCH (
     SEQUENCEID, CREATEDATE, UPDATEDATE,
     CONFIGTYPEID, CONFIGTYPENAME, DESCRIPTION,
@@ -114,98 +196,290 @@ UPDATE cfg_business_switch
 SET status = 'Inactive', updatedate = NOW()
 WHERE sequenceid = 20261201093001;
 `
+  },
+  batch_insert: {
+    name: '批量多行INSERT.sql',
+    dbType: 'MYSQL',
+    sql: `-- 批量多行插入：每行 VALUES 的每个位置都会显示对应列名徽标
+INSERT INTO biz_channel_route (
+    route_id, channel_code, region_code, priority, weight_pct, fallback_node, status
+) VALUES
+    (10001, 'CH_NORTH', 'CN-BJ', 1, 60, 'node-bj-02', 'ENABLED'),
+    (10002, 'CH_EAST', 'CN-SH', 1, 80, 'node-sh-02', 'ENABLED'),
+    (10003, 'CH_SOUTH', 'CN-SZ', 2, 50, 'node-sz-02', 'STANDBY');
+`
+  },
+  safe_dml: {
+    name: '安全DML变更规范.sql',
+    dbType: 'MYSQL',
+    sql: `-- 生产 DML 变更规范：显式声明预期影响行数 + 精准主键 WHERE 条件
+-- 影响行数: 1
+UPDATE order_settlement_config
+SET settle_cycle_days = 3, updated_by = 'dba_review', updated_at = NOW()
+WHERE tenant_id = 'T2026' AND config_code = 'SETTLE_DEFAULT';
+
+-- 影响行数: 2
+DELETE FROM temp_import_staging
+WHERE batch_no = 'BATCH_20261201' AND status = 'EXPIRED';
+`
+  },
+  ddl_standard: {
+    name: '标准建表DDL.sql',
+    dbType: 'MYSQL',
+    sql: `-- 符合企业审计规范的建表与索引定义
+CREATE TABLE IF NOT EXISTS biz_approval_snapshot (
+    id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+    ticket_no VARCHAR(64) NOT NULL COMMENT '变更工单编号',
+    db_name VARCHAR(64) NOT NULL COMMENT '目标数据库名',
+    risk_score INT NOT NULL DEFAULT 0 COMMENT 'AST 风险评分',
+    reviewer_name VARCHAR(64) NOT NULL COMMENT '复核人',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_ticket_no (ticket_no),
+    KEY idx_db_created (db_name, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='SQL 变更审批快照表';
+`
+  },
+  risk_demo: {
+    name: '高危SQL风控演练.sql',
+    dbType: 'MYSQL',
+    sql: `-- 风控检出演练：下方语句刻意包含多类生产禁忌，可观察右侧实时风控面板与编辑器标红告警
+-- 1) 缺失 WHERE 条件的全表更新（高危阻断）
+UPDATE cfg_business_switch SET status = 'Disabled';
+
+-- 2) 生产禁止的 TRUNCATE / DROP 语句（高危阻断）
+TRUNCATE TABLE audit_temp_cache;
+
+-- 3) SELECT * 与小写关键字规范提醒
+select * from cfg_business_switch where kind2 = 'SCW';
+`
+  }
+}
 
 const router = useRouter()
 const userStore = useUserStore()
 
-const dbType = ref('MYSQL')
-const currentFileName = ref('示例变更脚本.sql')
-const sqlText = ref(SAMPLE_SQL)
+function makeTabId(): string {
+  return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+}
+
+function loadInitialTabs(): LocalSqlTab[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.slice(0, MAX_TABS).map((item: any, idx: number) => ({
+          id: typeof item?.id === 'string' ? item.id : makeTabId(),
+          name: typeof item?.name === 'string' && item.name.trim() ? item.name : `脚本_${idx + 1}.sql`,
+          dbType: typeof item?.dbType === 'string' ? item.dbType : 'MYSQL',
+          sql: typeof item?.sql === 'string' ? item.sql : '',
+          dirty: Boolean(item?.dirty)
+        }))
+      }
+    }
+  } catch {
+    // fallback to sample tab
+  }
+  return [
+    {
+      id: 'tab_default_sample',
+      name: TEMPLATES.wide_insert.name,
+      dbType: TEMPLATES.wide_insert.dbType,
+      sql: TEMPLATES.wide_insert.sql,
+      dirty: false
+    }
+  ]
+}
+
+const tabs = ref<LocalSqlTab[]>(loadInitialTabs())
+const activeTabId = ref<string>(tabs.value[0].id)
+const isDragOver = ref(false)
 const webFileInputRef = ref<HTMLInputElement | null>(null)
 const complianceVisible = ref(false)
 const complianceTab = ref<'privacy' | 'terms' | 'about'>('privacy')
 
+const activeTab = computed<LocalSqlTab>(() => {
+  return tabs.value.find(t => t.id === activeTabId.value) || tabs.value[0]
+})
+
 const sqlStats = computed(() => {
-  const analysis = analyzeSqlStatements(sqlText.value || '')
-  const highRiskCount = analysis.risks.filter((r) => r.level === 'HIGH').length
+  const analysis = analyzeSqlStatements(activeTab.value?.sql || '')
+  const highRiskCount = analysis.risks.filter(r => r.level === 'HIGH').length
+  const mediumRiskCount = analysis.risks.filter(r => r.level === 'MEDIUM').length
+  const lowRiskCount = analysis.risks.filter(r => r.level === 'LOW').length
   return {
     statementCount: analysis.stmtCount,
-    highRiskCount
+    dmlCount: analysis.dmlCount,
+    highRiskCount,
+    mediumRiskCount,
+    lowRiskCount,
+    risks: analysis.risks
   }
 })
+
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+const schedulePersistTabs = () => {
+  if (persistTimer) clearTimeout(persistTimer)
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    try {
+      const payload = tabs.value.slice(0, MAX_TABS).map(t => ({
+        id: t.id,
+        name: t.name,
+        dbType: t.dbType,
+        sql: t.sql.length > MAX_PERSIST_SQL_LEN ? t.sql.slice(0, MAX_PERSIST_SQL_LEN) : t.sql,
+        dirty: t.dirty
+      }))
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // ignore localStorage quota
+    }
+  }, 400)
+}
+
+watch(
+  () => [tabs.value.length, activeTabId.value, activeTab.value?.dbType],
+  () => schedulePersistTabs()
+)
+
+const markActiveDirty = () => {
+  if (activeTab.value && !activeTab.value.dirty) {
+    activeTab.value.dirty = true
+  }
+  schedulePersistTabs()
+}
+
+const openInNewOrCurrentTab = (name: string, content: string, dbType = 'MYSQL') => {
+  if (tabs.value.length >= MAX_TABS) {
+    activeTab.value.name = name
+    activeTab.value.sql = content
+    activeTab.value.dbType = dbType
+    activeTab.value.dirty = false
+    schedulePersistTabs()
+    return
+  }
+  const newTab: LocalSqlTab = {
+    id: makeTabId(),
+    name,
+    dbType,
+    sql: content,
+    dirty: false
+  }
+  tabs.value.push(newTab)
+  activeTabId.value = newTab.id
+  schedulePersistTabs()
+}
+
+const createBlankTab = () => {
+  if (tabs.value.length >= MAX_TABS) {
+    ElMessage.warning(`最多同时打开 ${MAX_TABS} 个本地 SQL 标签页`)
+    return
+  }
+  const idx = tabs.value.length + 1
+  openInNewOrCurrentTab(`未命名脚本_${idx}.sql`, '-- 在此编写 SQL 脚本\n', activeTab.value?.dbType || 'MYSQL')
+}
+
+const closeTab = (id: string) => {
+  if (tabs.value.length <= 1) return
+  const idx = tabs.value.findIndex(t => t.id === id)
+  if (idx < 0) return
+  tabs.value.splice(idx, 1)
+  if (activeTabId.value === id) {
+    activeTabId.value = tabs.value[Math.max(0, idx - 1)].id
+  }
+  schedulePersistTabs()
+}
+
+const handleInsertTemplate = (key: string) => {
+  const tpl = TEMPLATES[key]
+  if (!tpl) return
+  openInNewOrCurrentTab(tpl.name, tpl.sql, tpl.dbType)
+  ElMessage.success(`已载入模板：${tpl.name}`)
+}
 
 const openCompliance = (tab: 'privacy' | 'terms' | 'about') => {
   complianceTab.value = tab
   complianceVisible.value = true
 }
 
-const loadSampleSql = () => {
-  sqlText.value = SAMPLE_SQL
-  currentFileName.value = '示例变更脚本.sql'
-  ElMessage.success('已加载 DataGrip 字段提示与风控预检示例脚本')
-}
-
 const handleOpenLocalSql = async () => {
   if (isHarmonyRuntime()) {
     const file = await openTextFileViaHarmony()
     if (!file) return
-    sqlText.value = file.content
-    currentFileName.value = file.name || '本地脚本.sql'
-    ElMessage.success(`已打开本地文件：${currentFileName.value}`)
+    openInNewOrCurrentTab(file.name || '本地脚本.sql', file.content, activeTab.value?.dbType || 'MYSQL')
+    ElMessage.success(`已打开本地文件：${file.name || '本地脚本.sql'}`)
     return
   }
   webFileInputRef.value?.click()
 }
 
-const onWebFilePicked = (e: Event) => {
-  const input = e.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
+const loadLocalFileObject = (file: File) => {
   if (file.size > 5 * 1024 * 1024) {
     ElMessage.error('本地 SQL 文件不能超过 5 MB')
-    input.value = ''
     return
   }
   const reader = new FileReader()
   reader.onload = () => {
-    sqlText.value = String(reader.result || '')
-    currentFileName.value = file.name
+    openInNewOrCurrentTab(file.name, String(reader.result || ''), activeTab.value?.dbType || 'MYSQL')
     ElMessage.success(`已打开本地文件：${file.name}`)
   }
   reader.readAsText(file, 'utf-8')
+}
+
+const onWebFilePicked = (e: Event) => {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (file) {
+    loadLocalFileObject(file)
+  }
   input.value = ''
 }
 
+const onDragOver = () => {
+  isDragOver.value = true
+}
+
+const onDragLeave = (e: DragEvent) => {
+  if (e.currentTarget === e.target) {
+    isDragOver.value = false
+  }
+}
+
+const onFileDrop = (e: DragEvent) => {
+  isDragOver.value = false
+  const file = e.dataTransfer?.files?.[0]
+  if (file) {
+    loadLocalFileObject(file)
+  }
+}
+
 const handleSaveLocalSql = async () => {
-  const filename = currentFileName.value.endsWith('.sql')
-    ? currentFileName.value
-    : `${currentFileName.value || 'pacer-script'}.sql`
+  const tab = activeTab.value
+  if (!tab) return
+  const filename = tab.name.endsWith('.sql') ? tab.name : `${tab.name || 'pacer-script'}.sql`
   if (isHarmonyRuntime()) {
-    const savedUri = await saveFileViaHarmony(filename, sqlText.value || '', 'application/sql')
+    const savedUri = await saveFileViaHarmony(filename, tab.sql || '', 'application/sql')
     if (savedUri) {
+      tab.dirty = false
+      schedulePersistTabs()
       ElMessage.success(`已保存 SQL 脚本：${filename}`)
     }
     return
   }
-  const blob = new Blob([sqlText.value || ''], { type: 'application/sql;charset=utf-8;' })
+  const blob = new Blob([tab.sql || ''], { type: 'application/sql;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
   link.download = filename
   link.click()
   URL.revokeObjectURL(url)
+  tab.dirty = false
+  schedulePersistTabs()
   ElMessage.success(`已导出 SQL 脚本：${filename}`)
 }
 
-const goToLoginOrConsole = () => {
-  if (userStore.isAuthenticated) {
-    router.push(userStore.isAdmin ? '/dashboard' : '/ticket-create')
-  } else {
-    router.push('/login')
-  }
-}
-
-onMounted(() => {
+const consumeIncomingHarmonyFile = () => {
   let pending = consumePendingOpenFileViaHarmony()
   if (!pending) {
     try {
@@ -219,9 +493,41 @@ onMounted(() => {
     }
   }
   if (pending && pending.content) {
-    sqlText.value = pending.content
-    currentFileName.value = pending.name || '打开的脚本.sql'
-    ElMessage.success(`已从系统文件管理器打开：${currentFileName.value}`)
+    openInNewOrCurrentTab(pending.name || '打开的脚本.sql', pending.content, activeTab.value?.dbType || 'MYSQL')
+    ElMessage.success(`已从系统文件管理器打开：${pending.name || '打开的脚本.sql'}`)
+  }
+}
+
+const handleGlobalKeydown = (e: KeyboardEvent) => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    void handleSaveLocalSql()
+  } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'o') {
+    e.preventDefault()
+    void handleOpenLocalSql()
+  }
+}
+
+const goToLoginOrConsole = () => {
+  if (userStore.isAuthenticated) {
+    router.push(userStore.isAdmin ? '/dashboard' : '/ticket-create')
+  } else {
+    router.push('/login')
+  }
+}
+
+onMounted(() => {
+  consumeIncomingHarmonyFile()
+  window.addEventListener('pacer-harmony-open-file', consumeIncomingHarmonyFile)
+  window.addEventListener('keydown', handleGlobalKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pacer-harmony-open-file', consumeIncomingHarmonyFile)
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = null
   }
 })
 </script>
@@ -234,15 +540,16 @@ onMounted(() => {
   flex-direction: column;
   background: var(--el-bg-color-page);
   overflow: hidden;
+  position: relative;
 }
 
 .wb-topbar {
-  height: 58px;
-  padding: 0 20px;
+  height: 56px;
+  padding: 0 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   background: var(--el-bg-color);
   border-bottom: 1px solid var(--el-border-color-lighter);
   flex-shrink: 0;
@@ -251,7 +558,7 @@ onMounted(() => {
 .wb-brand {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   min-width: 0;
 }
 
@@ -297,62 +604,335 @@ onMounted(() => {
   flex-shrink: 0;
 }
 
-.wb-tip-strip {
-  padding: 8px 20px;
-  background: var(--el-fill-color-lighter);
+.wb-tabbar {
+  height: 38px;
+  padding: 0 16px;
+  background: var(--el-bg-color);
   border-bottom: 1px solid var(--el-border-color-lighter);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 12.5px;
-  color: var(--el-text-color-regular);
   flex-shrink: 0;
 }
 
-.tip-left {
+.wb-tabs-scroll {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 4px;
+  overflow-x: auto;
   min-width: 0;
+  flex: 1;
 }
 
-.file-pill {
+.wb-tab-item {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--el-text-color-regular);
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.wb-tab-item:hover {
+  background: var(--el-fill-color-light);
+}
+
+.wb-tab-item.active {
+  background: var(--el-color-primary-light-9);
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+
+.tab-dialect-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+}
+
+.tab-dialect-dot.d-postgresql { background: #2563eb; }
+.tab-dialect-dot.d-tidb { background: #dc2626; }
+.tab-dialect-dot.d-dameng { background: #7c3aed; }
+.tab-dialect-dot.d-oracle { background: #ea580c; }
+
+.tab-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tab-dirty-dot {
+  font-size: 9px;
+  color: #f59e0b;
+}
+
+.tab-close-btn {
+  border: none;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.tab-close-btn:hover {
+  background: var(--el-fill-color-darker);
+  color: var(--el-text-color-primary);
+}
+
+.wb-new-tab-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px dashed var(--el-border-color);
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  cursor: pointer;
   white-space: nowrap;
 }
 
-.hint-desc {
+.wb-new-tab-btn:hover {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
+}
+
+.wb-tabbar-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wb-tip-strip {
+  padding: 6px 18px;
+  background: var(--el-fill-color-lighter);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
   color: var(--el-text-color-secondary);
+  flex-shrink: 0;
+}
+
+.hint-desc code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+}
+
+.wb-main-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+  padding: 12px 16px 14px;
+}
+
+.wb-editor-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-editor-stage :deep(.sql-monaco-workbench) {
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-risk-sidebar {
+  width: 310px;
+  flex-shrink: 0;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.risk-sidebar-header {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.risk-summary-pills {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.summary-pill {
+  padding: 8px 6px;
+  border-radius: 8px;
+  text-align: center;
+  background: var(--el-fill-color-lighter);
+}
+
+.summary-pill.danger .pill-num { color: #ef4444; }
+.summary-pill.warning .pill-num { color: #f59e0b; }
+.summary-pill.info .pill-num { color: #3b82f6; }
+
+.pill-num {
+  display: block;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.pill-label {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.risk-list-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.risk-empty {
+  text-align: center;
+  padding: 36px 14px;
+  color: var(--el-text-color-secondary);
+}
+
+.risk-empty-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  margin: 0 auto 10px;
+  background: #dcfce7;
+  color: #16a34a;
+  font-size: 20px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.risk-empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 6px;
+}
+
+.risk-empty-desc {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.risk-item-card {
+  padding: 10px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-left: 3px solid #94a3b8;
+  background: var(--el-fill-color-blank);
+  font-size: 12px;
+}
+
+.risk-item-card.lvl-high { border-left-color: #ef4444; background: rgba(239, 68, 68, 0.04); }
+.risk-item-card.lvl-medium { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.04); }
+.risk-item-card.lvl-low { border-left-color: #3b82f6; background: rgba(59, 130, 246, 0.04); }
+
+.risk-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.risk-loc {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.risk-reason {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  line-height: 1.5;
+  margin-bottom: 4px;
+}
+
+.risk-suggestion {
+  color: var(--el-text-color-secondary);
+  line-height: 1.5;
+  margin-bottom: 6px;
+}
+
+.risk-snippet {
+  display: block;
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: var(--el-fill-color-light);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 11px;
+  color: var(--el-text-color-regular);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.hint-desc code {
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--el-bg-color);
-}
-
-.tip-right {
+.wb-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 200;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  justify-content: center;
+  pointer-events: none;
 }
 
-.wb-editor-stage {
-  flex: 1;
-  min-height: 0;
-  padding: 12px 16px 16px;
-  display: flex;
-  flex-direction: column;
+.wb-drop-card {
+  padding: 28px 40px;
+  border-radius: 14px;
+  background: #ffffff;
+  border: 2px dashed #4f46e5;
+  text-align: center;
+  box-shadow: 0 20px 40px rgba(15, 23, 42, 0.25);
 }
 
-.wb-editor-stage :deep(.sql-workbench) {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
+.drop-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 6px;
+}
+
+.drop-sub {
+  font-size: 12.5px;
+  color: #64748b;
 }
 </style>

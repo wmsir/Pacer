@@ -1,9 +1,39 @@
 <script setup lang="ts">
 /**
  * 根组件入口
- * 全局挂载了 v-watermark 防止截图泄露，并通过 ElConfigProvider 全局注入中文语言包
+ * 全局挂载了 v-watermark 防止截图泄露，并通过 ElConfigProvider 全局注入中文语言包；
+ * 在华为鸿蒙 PC 运行时同步监听文件管理器双击 .sql 触发的实时打开事件。
  */
+import { onBeforeUnmount, onMounted } from 'vue'
+import { useRouter, useRoute } from 'vue-router'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import { consumePendingOpenFileViaHarmony, isHarmonyRuntime } from './utils/harmony'
+
+const router = useRouter()
+const route = useRoute()
+
+const handleHarmonyOpenFileEvent = () => {
+  if (!isHarmonyRuntime()) return
+  // 若当前已在本地工作台页面，交由 LocalSqlWorkbench 自身的监听直接在新标签页打开
+  if (route.path === '/local-workbench') return
+  const pending = consumePendingOpenFileViaHarmony()
+  if (pending && pending.content) {
+    try {
+      sessionStorage.setItem('pacer_pending_open_file', JSON.stringify(pending))
+    } catch {
+      // ignore
+    }
+    router.push('/local-workbench')
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('pacer-harmony-open-file', handleHarmonyOpenFileEvent)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pacer-harmony-open-file', handleHarmonyOpenFileEvent)
+})
 </script>
 
 <template>

@@ -1189,6 +1189,7 @@ import {
   User, UserFilled, Operation, Setting, Lock
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import { isHarmonyRuntime } from '../utils/harmony'
 import { useUserStore } from '../store/user'
 import { capSqlForStorage, getScopedSqlStorageKey } from '../utils/sqlCompletionCache'
 
@@ -2041,8 +2042,12 @@ const handleBack = () => {
 }
 
 const openInNewWindow = () => {
+  if (isHarmonyRuntime()) {
+    ElMessage.info('当前处于鸿蒙 PC 桌面端单窗口视图')
+    return
+  }
   const href = router.resolve('/ticket-create').href
-  window.open(href, '_blank')
+  window.open(href, '_blank', 'noopener,noreferrer')
 }
 
 const loadUserInfo = () => {

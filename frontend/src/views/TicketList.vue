@@ -300,6 +300,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import request from '../utils/request'
+import { isHarmonyRuntime } from '../utils/harmony'
 import { useUserStore } from '../store/user'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, CopyDocument, Search, RefreshRight, Tickets, Back, Bell } from '@element-plus/icons-vue'
@@ -687,6 +688,10 @@ const handleGoCreate = () => {
 }
 
 const handleOpenNewWindow = () => {
+  if (isHarmonyRuntime()) {
+    router.push('/ticket-create')
+    return
+  }
   const href = router.resolve('/ticket-create').href
   window.open(href, '_blank', 'noopener,noreferrer')
 }

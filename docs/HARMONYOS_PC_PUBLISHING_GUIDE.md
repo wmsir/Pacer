@@ -94,14 +94,16 @@
 | `foreground.png` + `background.png` | `1024 × 1024` | `pacer/harmony-pc/AppScope/resources/base/media/` | 鸿蒙桌面分层图标（已编译入包） |
 | `start_icon.png` | `256 × 256` | `pacer/harmony-pc/entry/src/main/resources/base/media/` | 鸿蒙冷启动图标（通过 `CodeLinter` 性能规范） |
 
-### 2. PC / `2in1` 商店截图要求（必须上传 3～5 张）
+### 2. PC / `2in1` 商店截图（已生成 4 张标准 `1920 × 1080` 高清横屏 PNG，可直接上传）
 
-- **格式要求**：`PNG` 或 `JPG`，标准 **16:9 横屏**，推荐 **`1920 × 1080`**（或 `2560 × 1440`），单张 ≤ 4 MB，不得含第三方平台/竞品水印或系统状态栏隐私信息。
-- **建议截取的 4 张核心展示画面**：
-  1. `pc_01_local_insert_hints.png` — **本地 SQL 智能工作台**：展示 `INSERT INTO CFG_BUSINESS_SWITCH ... VALUES (...)` 中每个值前方的 DataGrip 字段名内联提示与双击字段映射浮窗。
-  2. `pc_02_sql_risk_diff.png` — **SQL 风险预检与规范化对比**：展示语句级高危风险提示条与 SQL 规范化 Diff 弹窗。
-  3. `pc_03_login_workbench.png` — **稳骥 PacerSQL 鸿蒙 PC 登录与节点配置**：展示产品特性矩阵、自定义企业服务端节点配置与「免登录本地 SQL 工作台」入口。
-  4. `pc_04_governance_dashboard.png` — **企业级数据库治理大盘 / 只读查询台**（可参考 `pacer/docs/images/dashboard.png` 或使用测试账号登录后在 1920×1080 下截取真实工作台画面）。
+存放目录：`pacer/harmony-pc/store-assets/pc/`（同步复制于本机 `C:\project\fwpt\secrets\harmony\pacer\store-assets\pc\`）：
+
+| 文件名 | 分辨率 | 展示画面与卖点 |
+|---|---|---|
+| `pc_01_local_insert_hints.png` | `1920 × 1080` | **本地 SQL 智能工作台**：DataGrip 风格 `INSERT` 字段名内联提示、列/值联动高亮与底部字段映射状态栏 |
+| `pc_02_sql_risk_audit.png` | `1920 × 1080` | **多标签 SQL 风险预检与一键修复**：无 `WHERE` 更新 / `TRUNCATE` 高危阻断标红、交互式定位与一键采纳建议 |
+| `pc_03_login_harmony_pc.png` | `1920 × 1080` | **稳骥 PacerSQL 鸿蒙 PC 登录与节点配置**：纯净桌面登录界面、企业私有节点切换与免登录本地工作台入口 |
+| `pc_04_privacy_compliance.png` | `1920 × 1080` | **隐私政策与系统权限透明清单**：内置完整《隐私政策》《用户协议》、`INTERNET` 权限说明与撤回同意/账号注销指引 |
 
 ---
 
@@ -156,7 +158,7 @@
 | 4 | 隐私政策与用户协议可离线在应用内随时复查 | `Index.ets` + `HarmonyComplianceDialog.vue` 均内置完整条款全文 | ✅ 已落实 |
 | 5 | 支持用户随时**撤回隐私政策同意** | `HarmonyComplianceDialog.vue`「关于与账号注销」页提供「撤回同意」按钮，清除登录态并退回原生确认页 | ✅ 已落实 |
 | 6 | 明确提供**账号注销路径**与 15 个工作日响应承诺 | 应用内「隐私政策与关于 → 关于与账号注销」+ 隐私政策正文写明 | ✅ 已落实 |
-| 7 | 不得含站外 APK / 第三方平台安装包下载导流 | `frontend/index.html` 在鸿蒙运行时自动移除 `#pacerGlobalAssistant` APK 悬浮条 | ✅ 已落实 |
+| 7 | 不得含站外 APK / 第三方平台安装包下载导流 | `vite.config.ts` 在 `harmony` 构建期直接物理剥离 `#pacerGlobalAssistant` 源码，产包静态检索零 `.apk` 残留 | ✅ 已落实 |
 | 8 | 仅申请最小必要权限，无冗余权限与受限 ACL | `module.json5` 仅声明 `ohos.permission.INTERNET` | ✅ 已落实 |
 | 9 | 禁止明文 HTTP 公网通信与 WebView 调试残留 | `setWebDebuggingAccess(false)`、`mixedMode(MixedMode.None)`、`fileAccess(false)`、公网强制 HTTPS | ✅ 已落实 |
 | 10 | 鸿蒙 PC（`2in1`）自由窗口/分屏/全屏与最小尺寸适配 | `deviceTypes: ["2in1"]`、`supportWindowMode` 三模式、`1360×860` 初始尺寸、`1024×680` 最小尺寸 | ✅ 已落实 |
@@ -201,8 +203,8 @@
 
 | 产物文件 | 大小 | SHA-256 校验和 | 说明 |
 |---|---|---|---|
-| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.app` | `6,007,133 bytes`（5.73 MB） | `607ed1af7b8d0aad9d554531fcaac80377f5f2bbbd541ffb88895896349676e4` | 鸿蒙正式上架包结构（签名后上传 AGC） |
-| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.hap` | `19,752,140 bytes`（18.84 MB） | `5544744de09fd145e3c73d0dab421ff25d147ba634d15f2fd9fc798e41dbd925` | 鸿蒙 PC 真机/模拟器安装测试包 |
+| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.app` | `6,013,436 bytes`（5.73 MB） | `c522db9c127b05ab4d25e1f17788684b962d560c161fc7368e000c92766b0f8f` | 鸿蒙正式上架包结构（签名后上传 AGC） |
+| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.hap` | `19,766,031 bytes`（18.85 MB） | `8b94da911bd1fb54cb0760ce827476e38d95d9292c898857ff51dd17aed19bff` | 鸿蒙 PC 真机/模拟器安装测试包 |
 
 ### 2. 完成正式签名的两步操作（推荐复用同一开发者发布证书）
 
@@ -255,5 +257,6 @@ python -c "import re,ssl,hashlib,subprocess; txt=open(r'C:\project\fwpt\secrets\
 - [ ] **工信部 APP 备案**：确认 `cn.fwpt.pacer`（HarmonyOS 平台）备案审核通过并同步至 AGC。
 - [ ] **电子版权认证 / 软著**：如上架分类触发版权证明要求，可准备软件著作权登记证书或华为生态电子版权证书（主体需与开发者账号一致）。
 - [ ] **审核测试账号**：在 `https://fwpt.cn/pacer/` 后台创建一个专用演示账号填入 AGC 审核备注（非管理员生产高危权限，具备基础工单与只读查询演示权限即可）。
-- [ ] **PC 16:9 截图**：截取 3～5 张 `1920×1080` 实机/高清画面上传至 AGC「PC/2in1 截图」栏。
+- [x] **PC 16:9 截图**：已生成 4 张标准 `1920×1080` 高清横屏截图（`pacer/harmony-pc/store-assets/pc/`），可直接上传至 AGC「PC/2in1 截图」栏。
+- [x] **在线隐私政策核对**：已在 `https://fwpt.cn/privacy`（`index/privacy.html`）增设 `稳骥 PacerSQL (cn.fwpt.pacer)` 专项隐私与权限合规章节。
 - [ ] **正式签名上传**：放入 `.p7b` 运行一键打包脚本，上传 `PacerSQL-v1.0.0-harmony-pc-signed.app` 并提交审核。

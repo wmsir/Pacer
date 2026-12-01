@@ -1639,6 +1639,12 @@ import request from '../utils/request'
 import { downloadTicketAttachment } from '../api/ticket'
 import { useUserStore } from '../store/user'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
+import {
+  getHarmonyServerOrigin,
+  isHarmonyRuntime,
+  openExternalViaHarmony,
+  saveFileViaHarmony
+} from '../utils/harmony'
 
 const userStore = useUserStore()
 
@@ -1718,6 +1724,10 @@ const openInNewWindow = () => {
   const id = getRouteTicketId()
   if (!id) {
     ElMessage.error('缺少工单 ID，无法执行该操作')
+    return
+  }
+  if (isHarmonyRuntime()) {
+    ElMessage.info('当前处于鸿蒙 PC 桌面端单窗口视图')
     return
   }
   const href = router.resolve(`/ticket/${encodeURIComponent(id)}`).href
@@ -2543,6 +2553,11 @@ const downloadSubmittedSql = async () => {
 
   if (text) {
     const header = `-- ================================================================\n-- 工单编号: #${ticketId}\n-- 目标数据库实例: ${getInstanceName(ticketDetail.value?.ticket?.instanceId || '')}\n-- 目标数据库: ${ticketDetail.value?.ticket?.dbName || 'default'}\n-- 申请人: ${cleanApplicantName(ticketDetail.value?.ticket?.applicantName || ticketDetail.value?.ticket?.applicantIdCard)}\n-- 提交时间: ${ticketDetail.value?.ticket?.createTime || new Date().toLocaleString()}\n-- 说明: 原始提交执行 SQL 脚本\n-- ================================================================\n\n`
+    if (isHarmonyRuntime()) {
+      const saved = await saveFileViaHarmony(filename, header + text, 'application/sql;charset=utf-8')
+      if (saved) ElMessage.success(`提交 SQL 文件【${filename}】已保存`)
+      return
+    }
     const blob = new Blob([header + text], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -2776,7 +2791,7 @@ const formatTimeShort = (timeStr?: string) => {
   return parts.length > 1 ? parts[1] : timeStr
 }
 
-const handleDownloadRollbackSql = () => {
+const handleDownloadRollbackSql = async () => {
   const sql = ticketDetail.value?.detail?.rollbackSqlText
   if (!sql) {
     ElMessage.warning('暂无回滚 SQL 脚本可下载')
@@ -2785,6 +2800,11 @@ const handleDownloadRollbackSql = () => {
   const ticketId = ticketDetail.value?.ticket?.id || 'ticket'
   const filename = `ticket_${ticketId}_rollback_${new Date().toISOString().slice(0, 10)}.sql`
   const header = `-- ================================================================\n-- 工单编号: #${ticketId}\n-- 目标数据库: ${ticketDetail.value?.ticket?.dbName || 'default'}\n-- 导出时间: ${new Date().toLocaleString()}\n-- 说明: 生产应急回滚与数据备份脚本\n-- ================================================================\n\n`
+  if (isHarmonyRuntime()) {
+    const saved = await saveFileViaHarmony(filename, header + sql, 'application/sql;charset=utf-8')
+    if (saved) ElMessage.success(`回滚脚本文件【${filename}】已保存`)
+    return
+  }
   const blob = new Blob([header + sql], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -2823,12 +2843,21 @@ const isSafeDownloadUrl = (rawUrl: unknown): rawUrl is string => {
   }
 }
 
-const openValidatedDownloadUrl = (url: unknown) => {
+const openValidatedDownloadUrl = async (url: unknown) => {
   if (!isSafeDownloadUrl(url)) {
     ElMessage.error('下载链接协议不受信任，已拦截打开')
     return
   }
-  window.open(url.trim(), '_blank', 'noopener,noreferrer')
+  const trimmed = url.trim()
+  if (isHarmonyRuntime()) {
+    const targetUrl = trimmed.startsWith('/') ? `${getHarmonyServerOrigin()}${trimmed}` : trimmed
+    const ok = await openExternalViaHarmony(targetUrl)
+    if (!ok) {
+      ElMessage.warning('未能在系统浏览器中打开下载链接，请检查网络设置')
+    }
+    return
+  }
+  window.open(trimmed, '_blank', 'noopener,noreferrer')
 }
 
 const downloadRollbackAttachment = async () => {
