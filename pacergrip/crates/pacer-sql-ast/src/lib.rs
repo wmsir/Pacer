@@ -611,23 +611,42 @@ fn classify_ast_statement(
             (SqlAccessKind::AdminOrDcl, "DCL".to_string())
         }
         Statement::Pragma { name, value, is_eq } => {
-            let pname = name.to_string().to_ascii_lowercase();
+            let pname = normalize_pragma_name(&name.to_string());
+            let is_readonly_introspection_pragma = matches!(
+                pname.as_str(),
+                "table_info"
+                    | "table_xinfo"
+                    | "index_list"
+                    | "index_info"
+                    | "index_xinfo"
+                    | "foreign_key_list"
+                    | "database_list"
+                    | "compile_options"
+                    | "collation_list"
+                    | "function_list"
+                    | "module_list"
+                    | "pragma_list"
+                    | "table_list"
+            );
+            let is_readonly_zero_arg_pragma = matches!(
+                pname.as_str(),
+                "encoding"
+                    | "journal_mode"
+                    | "foreign_keys"
+                    | "user_version"
+                    | "schema_version"
+                    | "application_id"
+                    | "page_size"
+                    | "page_count"
+                    | "freelist_count"
+                    | "cache_size"
+                    | "synchronous"
+                    | "busy_timeout"
+                    | "query_only"
+            );
             let is_readonly_query_pragma = !*is_eq
-                && (value.is_none()
-                    || matches!(
-                        pname.as_str(),
-                        "table_info"
-                            | "table_xinfo"
-                            | "index_list"
-                            | "index_info"
-                            | "index_xinfo"
-                            | "foreign_key_list"
-                            | "database_list"
-                            | "collation_list"
-                            | "function_list"
-                            | "module_list"
-                            | "pragma_list"
-                    ));
+                && (is_readonly_introspection_pragma
+                    || (value.is_none() && is_readonly_zero_arg_pragma));
             if is_readonly_query_pragma {
                 (SqlAccessKind::ReadOnly, "PRAGMA".to_string())
             } else {
@@ -655,6 +674,13 @@ fn classify_ast_statement(
             }
         }
     }
+}
+
+fn normalize_pragma_name(raw: &str) -> String {
+    let last_part = raw.rsplit('.').next().unwrap_or(raw).trim();
+    last_part
+        .trim_matches(|c: char| matches!(c, '"' | '`' | '[' | ']' | '\''))
+        .to_ascii_lowercase()
 }
 
 fn query_has_wildcard(body: &SetExpr) -> bool {
@@ -782,7 +808,48 @@ fn classify_lexically_with_rules(
             if clean_body.contains('=') {
                 (SqlAccessKind::AdminOrDcl, "PRAGMA_SET".to_string())
             } else {
-                (SqlAccessKind::Unknown, "PRAGMA_UNPARSED".to_string())
+                let raw_name = clean_body
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches(';');
+                let pname = normalize_pragma_name(raw_name);
+                if matches!(
+                    pname.as_str(),
+                    "table_info"
+                        | "table_xinfo"
+                        | "index_list"
+                        | "index_info"
+                        | "index_xinfo"
+                        | "foreign_key_list"
+                        | "database_list"
+                        | "compile_options"
+                        | "collation_list"
+                        | "function_list"
+                        | "module_list"
+                        | "pragma_list"
+                        | "table_list"
+                        | "encoding"
+                        | "journal_mode"
+                        | "foreign_keys"
+                        | "user_version"
+                        | "schema_version"
+                        | "application_id"
+                        | "page_size"
+                        | "page_count"
+                        | "freelist_count"
+                        | "cache_size"
+                        | "synchronous"
+                        | "busy_timeout"
+                        | "query_only"
+                ) {
+                    (SqlAccessKind::Unknown, "PRAGMA_UNPARSED".to_string())
+                } else {
+                    (SqlAccessKind::AdminOrDcl, "PRAGMA_SET".to_string())
+                }
             }
         }
         "INSERT" | "REPLACE" | "MERGE" => (SqlAccessKind::WriteDml, first.to_string()),
@@ -2753,5 +2820,46 @@ GROUP BY customer_id;
         let unclosed_after_select = analyze_sql("SELECT 1 /* unclosed", &DbEngineType::MySql);
         assert_eq!(unclosed_after_select.overall_kind, SqlAccessKind::Unknown);
         assert!(unclosed_after_select.requires_ticket);
+    }
+
+    #[test]
+    fn test_rm3_sqlite_mutating_zero_arg_pragmas_classified_admin_and_readonly_allowlist() {
+        for mutating in [
+            "PRAGMA wal_checkpoint;",
+            "PRAGMA main.wal_checkpoint;",
+            "PRAGMA main.optimize;",
+            "PRAGMA optimize;",
+            "PRAGMA incremental_vacuum;",
+            "PRAGMA shrink_memory;",
+            "PRAGMA query_only(0);",
+            "PRAGMA foreign_keys(0);",
+        ] {
+            let res = analyze_sql(mutating, &DbEngineType::Sqlite);
+            assert_eq!(
+                res.overall_kind,
+                SqlAccessKind::AdminOrDcl,
+                "expected AdminOrDcl for {mutating}"
+            );
+            assert!(res.requires_ticket, "expected requires_ticket for {mutating}");
+        }
+
+        for readonly in [
+            "PRAGMA table_info('users');",
+            "PRAGMA main.table_info('users');",
+            "PRAGMA database_list;",
+            "PRAGMA compile_options;",
+            "PRAGMA table_list;",
+            "PRAGMA query_only;",
+            "PRAGMA journal_mode;",
+            "PRAGMA page_count;",
+        ] {
+            let res = analyze_sql(readonly, &DbEngineType::Sqlite);
+            assert_eq!(
+                res.overall_kind,
+                SqlAccessKind::ReadOnly,
+                "expected ReadOnly for {readonly}"
+            );
+            assert!(!res.requires_ticket, "expected no ticket for {readonly}");
+        }
     }
 }

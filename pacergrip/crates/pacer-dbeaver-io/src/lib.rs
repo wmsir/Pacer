@@ -19,9 +19,9 @@ pub use jdbc::{
 pub use matcher::{match_profiles_with_pacer, MatchKind, MatchResult};
 pub use sql_dump::{
     build_limited_select_sql, build_sql_dump_footer, build_sql_dump_header,
-    format_sql_dump_table, format_sql_value, quote_qualified_table, quote_sql_ident,
-    sanitize_sql_comment_value, write_sql_dump_insert_batch, write_sql_dump_table_header,
-    SqlDumpFormatOptions,
+    format_sql_dump_table, format_sql_value, format_sql_value_for_engine, quote_qualified_table,
+    quote_sql_ident, sanitize_sql_comment_value, write_sql_dump_insert_batch,
+    write_sql_dump_table_header, SqlDumpFormatOptions,
 };
 pub use sql_script::SqlScriptStreamReader;
 pub use xlsx::{

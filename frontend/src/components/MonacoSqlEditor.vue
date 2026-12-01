@@ -13,7 +13,7 @@
 
 <script setup lang="ts">
 import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import * as monaco from 'monaco-editor'
+import { monaco } from '../utils/monacoSql'
 import {
   attachSqlCompletionToModel,
   extractCurrentSqlStatement,
@@ -253,7 +253,7 @@ onMounted(() => {
     pairDecorations = editor.createDecorationsCollection()
 
     if (props.enableInsertHints) {
-      inlayDisposable = monaco.languages.registerInlayHintsProvider('sql', {
+      inlayDisposable = monaco.languages.registerInlayHintsProvider(['sql', 'mysql', 'pgsql'], {
         onDidChangeInlayHints: inlayEmitter.event,
         provideInlayHints(m, range) {
           if (!props.enableInsertHints || m !== editor?.getModel()) {

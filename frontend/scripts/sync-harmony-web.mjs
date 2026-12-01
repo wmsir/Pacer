@@ -22,6 +22,42 @@ if (!fs.existsSync(distDir)) {
   process.exit(1)
 }
 
+const distIndexHtmlPath = path.join(distDir, 'index.html')
+if (!fs.existsSync(distIndexHtmlPath)) {
+  console.error('[sync-harmony-web] frontend/dist/index.html 缺失，中止同步')
+  process.exit(1)
+}
+
+const indexHtml = fs.readFileSync(distIndexHtmlPath, 'utf8')
+const violations = []
+if (/\.apk\b/i.test(indexHtml)) {
+  violations.push('包含 .apk 站外下载链接')
+}
+if (indexHtml.includes('pacerGlobalAssistant')) {
+  violations.push('包含 Web 专属 pacerGlobalAssistant 浮窗代码')
+}
+if (indexHtml.includes('src="/pacer/assets/"') || indexHtml.includes('/pacer/assets/')) {
+  violations.push('包含错误的 Web 资源前缀 /pacer/assets/')
+}
+const scriptTagRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
+let scriptMatch
+while ((scriptMatch = scriptTagRe.exec(indexHtml)) !== null) {
+  const attrs = scriptMatch[1] || ''
+  const body = (scriptMatch[2] || '').trim()
+  if (!/\bsrc\s*=/i.test(attrs) || body.length > 0) {
+    violations.push('包含无 src 的内联 <script> 代码块（违反鸿蒙严格 CSP script-src \'self\' blob:）')
+    break
+  }
+}
+
+if (violations.length > 0) {
+  console.error('[sync-harmony-web] 鸿蒙产物合规校验失败：')
+  for (const v of violations) {
+    console.error(`  - ${v}`)
+  }
+  process.exit(1)
+}
+
 fs.rmSync(targetDir, { recursive: true, force: true })
 fs.mkdirSync(targetDir, { recursive: true })
 fs.cpSync(distDir, targetDir, { recursive: true })
@@ -48,12 +84,14 @@ const bridgePath = path.join(
   'HarmonyBridge.ets'
 )
 if (fs.existsSync(bridgePath)) {
-  let bridgeTxt = fs.readFileSync(bridgePath, 'utf8')
-  bridgeTxt = bridgeTxt.replace(
+  const bridgeTxt = fs.readFileSync(bridgePath, 'utf8')
+  const nextBridgeTxt = bridgeTxt.replace(
     /readonly\s+appVersion\s*:\s*string\s*=\s*'[^']*'/,
     `readonly appVersion: string = '${versionName}'`
   )
-  fs.writeFileSync(bridgePath, bridgeTxt, 'utf8')
+  if (nextBridgeTxt !== bridgeTxt) {
+    fs.writeFileSync(bridgePath, nextBridgeTxt, 'utf8')
+  }
 }
 
 console.log(

@@ -933,8 +933,10 @@ const createQueryTab = (sql: string, nameHint?: string): string => {
 }
 
 // ==================== 查询窗口与实例/库选择的本地持久化（按 tenantId:userId 隔离） ====================
-const MAX_LOCAL_HISTORY = 100
+const MAX_LOCAL_HISTORY = 30
+const MAX_HISTORY_SQL_CHARS = 8 * 1024
 const MAX_PERSISTED_TABS = 20
+const MAX_PERSISTED_TABS_BYTES = 256 * 1024
 
 const scopedLsKey = (suffix: string): string =>
   getScopedSqlStorageKey(suffix, userStore.userInfo?.id ?? userStore.userInfo?.username)
@@ -960,7 +962,7 @@ const loadLocalHistory = (): LocalQueryHistoryItem[] => {
         instanceId: item.instanceId ?? '',
         instanceName: String(item.instanceName || ''),
         dbName: String(item.dbName || ''),
-        sql: capSqlForStorage(String(item.sql)),
+        sql: capSqlForStorage(String(item.sql), MAX_HISTORY_SQL_CHARS),
         success: Boolean(item.success),
         totalRows: Number(item.totalRows) || 0,
         durationMs: Number(item.durationMs) || 0
@@ -1010,7 +1012,7 @@ const saveLocalHistory = () => {
   try {
     const trimmedList = localHistory.value.slice(0, MAX_LOCAL_HISTORY).map(item => ({
       ...item,
-      sql: capSqlForStorage(item.sql)
+      sql: capSqlForStorage(item.sql, MAX_HISTORY_SQL_CHARS)
     }))
     localStorage.setItem(scopedLsKey('dataQuery.history'), JSON.stringify(trimmedList))
   } catch {}
@@ -1022,7 +1024,7 @@ const recordLocalHistory = (entry: {
   totalRows: number
   durationMs: number
 }) => {
-  const trimmedSql = capSqlForStorage((entry.sql || '').trim())
+  const trimmedSql = capSqlForStorage((entry.sql || '').trim(), MAX_HISTORY_SQL_CHARS)
   if (!trimmedSql) return
   const newItem: LocalQueryHistoryItem = {
     id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1203,12 +1205,27 @@ const persistNow = () => {
   }
   if (!userStore.token) return
   try {
-    const persistedTabs = queryTabs.value.slice(0, MAX_PERSISTED_TABS).map(t => ({
-      id: t.id,
-      name: t.name,
-      sql: capSqlForStorage(t.sql)
-    }))
-    localStorage.setItem(scopedLsKey('dataQuery.tabs'), JSON.stringify(persistedTabs))
+    const enc = new TextEncoder()
+    let remainingBudget = MAX_PERSISTED_TABS_BYTES
+    const persistedTabs = queryTabs.value.slice(0, MAX_PERSISTED_TABS).map(t => {
+      const capped = capSqlForStorage(t.sql)
+      const sql = capped.length > remainingBudget ? capped.slice(0, Math.max(0, remainingBudget)) : capped
+      remainingBudget = Math.max(0, remainingBudget - enc.encode(sql).byteLength - 128)
+      return {
+        id: t.id,
+        name: t.name,
+        sql
+      }
+    })
+    let serialized = JSON.stringify(persistedTabs)
+    while (enc.encode(serialized).byteLength > MAX_PERSISTED_TABS_BYTES && persistedTabs.length > 1) {
+      const dropIdx = persistedTabs.findIndex(item => item.id !== activeTabId.value)
+      persistedTabs.splice(dropIdx >= 0 ? dropIdx : persistedTabs.length - 1, 1)
+      serialized = JSON.stringify(persistedTabs)
+    }
+    if (enc.encode(serialized).byteLength <= MAX_PERSISTED_TABS_BYTES) {
+      localStorage.setItem(scopedLsKey('dataQuery.tabs'), serialized)
+    }
     localStorage.setItem(scopedLsKey('dataQuery.activeTabId'), activeTabId.value)
     if (selectedInstanceId.value !== '' && selectedInstanceId.value !== null && selectedInstanceId.value !== undefined) {
       localStorage.setItem(scopedLsKey('dataQuery.lastInstanceId'), String(selectedInstanceId.value))
@@ -2015,12 +2032,16 @@ const handleCopyRowJson = async (row: any) => {
   }
 }
 
+const PURE_FINITE_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/
 const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]/
 
 const escapeCsvCell = (value: unknown): string => {
   if (value === null || value === undefined) return ''
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : ''
+  }
   let s = typeof value === 'object' ? JSON.stringify(value) : String(value)
-  if (CSV_FORMULA_PREFIX_RE.test(s)) {
+  if (!PURE_FINITE_NUMBER_RE.test(s.trim()) && CSV_FORMULA_PREFIX_RE.test(s)) {
     s = `'${s}`
   }
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
@@ -2047,8 +2068,12 @@ const handleExportCsv = async () => {
   const filename = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.csv`
 
   if (isHarmonyRuntime()) {
-    const saved = await saveFileViaHarmony(filename, csvContent, 'text/csv;charset=utf-8;')
-    if (saved) ElMessage.success('CSV 数据已保存到本地')
+    try {
+      const saved = await saveFileViaHarmony(filename, csvContent, 'text/csv;charset=utf-8;')
+      if (saved) ElMessage.success('CSV 数据已保存到本地')
+    } catch (err: any) {
+      ElMessage.error(err?.message || 'CSV 导出保存失败')
+    }
     return
   }
 
@@ -2076,8 +2101,12 @@ const handleExportJson = async () => {
   const filename = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.json`
 
   if (isHarmonyRuntime()) {
-    const saved = await saveFileViaHarmony(filename, jsonStr, 'application/json;charset=utf-8;')
-    if (saved) ElMessage.success('JSON 数据已保存到本地')
+    try {
+      const saved = await saveFileViaHarmony(filename, jsonStr, 'application/json;charset=utf-8;')
+      if (saved) ElMessage.success('JSON 数据已保存到本地')
+    } catch (err: any) {
+      ElMessage.error(err?.message || 'JSON 导出保存失败')
+    }
     return
   }
 

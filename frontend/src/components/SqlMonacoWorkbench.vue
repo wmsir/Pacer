@@ -42,7 +42,7 @@
           <el-tag v-if="riskSummary.low > 0" size="small" type="info" effect="plain" class="risk-pill">
             建议 {{ riskSummary.low }}
           </el-tag>
-          <el-tag v-if="riskSummary.total === 0 && modelValue.trim()" size="small" type="success" effect="light" class="risk-pill">
+          <el-tag v-if="riskSummary.total === 0 && hasSqlContent" size="small" type="success" effect="light" class="risk-pill">
             语法审核安全
           </el-tag>
         </div>
@@ -69,6 +69,9 @@
       <!-- 左侧 Monaco Editor 容器 -->
       <div class="editor-col">
         <div ref="editorContainerRef" class="monaco-host-container"></div>
+        <div v-if="placeholder && liveCharCount === 0" class="workbench-placeholder">
+          {{ placeholder }}
+        </div>
       </div>
 
       <!-- 右侧 风险诊断与修改建议面板 -->
@@ -146,7 +149,7 @@
           <!-- 空状态 -->
           <div v-else class="empty-risk-state">
             <el-empty
-              v-if="!modelValue.trim()"
+              v-if="!hasSqlContent"
               description="请输入 SQL 语句，系统将自动进行静态风险诊断与规范检查"
               :image-size="60"
             />
@@ -204,6 +207,15 @@
         <span>已自动对原始 SQL 进行了安全加固（关键字大写规范化、分号补齐、DML 预期行数标记与危险语句校验）。请比对两栏差异：</span>
       </div>
 
+      <el-alert
+        v-if="isDiffTruncated"
+        type="warning"
+        show-icon
+        :closable="false"
+        style="margin-bottom: 12px;"
+        :title="`SQL 总行数共 ${totalDiffLineCount} 行，为保障页面流畅，并排对比仅预览前 ${MAX_DIFF_LINES} 行；点击下方「采纳并替换」仍会应用完整规范化 SQL。`"
+      />
+
       <div class="side-by-side-diff-grid">
         <!-- 左侧: 原 SQL -->
         <div class="diff-side-col diff-original">
@@ -248,7 +260,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import * as monaco from 'monaco-editor'
+import { monaco } from '../utils/monacoSql'
 import {
   MagicStick,
   DocumentAdd,
@@ -274,12 +286,31 @@ const props = defineProps<{
   height?: string
   instanceId?: string | number | null
   dbName?: string | null
+  dbType?: string
+  placeholder?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'stats-change', stats: any): void
 }>()
+
+const mapDbTypeToMonacoLang = (dbType?: string): 'mysql' | 'pgsql' | 'sql' => {
+  const upper = String(dbType || '').toUpperCase().trim()
+  if (upper === 'MYSQL' || upper === 'TIDB' || upper === 'MARIADB' || upper === 'OCEANBASE') {
+    return 'mysql'
+  }
+  if (
+    upper === 'POSTGRESQL' ||
+    upper === 'POSTGRES' ||
+    upper === 'PGSQL' ||
+    upper === 'OPENGAUSS' ||
+    upper === 'KINGBASE'
+  ) {
+    return 'pgsql'
+  }
+  return 'sql'
+}
 
 const editorContainerRef = ref<HTMLElement | null>(null)
 let editorInstance: monaco.editor.IStandaloneCodeEditor | null = null
@@ -293,8 +324,11 @@ let parsedInsertStmts: InsertStatementInfo[] = []
 let syncingFromProp = false
 let lastEmittedValue = props.modelValue || ''
 let analysisDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let selectionHighlightTimer: ReturnType<typeof setTimeout> | null = null
 const ANALYSIS_DEBOUNCE_MS = 180
+const SELECTION_HIGHLIGHT_DEBOUNCE_MS = 60
 const MAX_PAIRED_HIGHLIGHT_DECOS = 200
+const MAX_DIFF_LINES = 2000
 const inlayHintsChangedEmitter = new monaco.Emitter<void>()
 
 const THEME_STORAGE_KEY = 'pacer.workbenchTheme'
@@ -376,6 +410,7 @@ const countLinesFast = (text: string): number => {
 // 共享单次语句分析统计结果（防抖更新，避免每次击键双跑 analyzeSqlStatements）
 const liveLineCount = ref(countLinesFast(props.modelValue || ''))
 const liveCharCount = ref((props.modelValue || '').length)
+const hasSqlContent = ref(Boolean((props.modelValue || '').trim()))
 const analyzedStmtCount = ref(0)
 const analyzedDmlCount = ref(0)
 
@@ -385,13 +420,20 @@ const editorStats = computed(() => ({
   charCount: liveCharCount.value,
   stmtCount: analyzedStmtCount.value,
   dmlCount: analyzedDmlCount.value,
-  riskCount: riskItems.value.length
+  riskCount: riskItems.value.length,
+  highRiskCount: riskSummary.value.high,
+  mediumRiskCount: riskSummary.value.medium,
+  lowRiskCount: riskSummary.value.low,
 }))
 
-// 比对行（仅在打开并排对比弹窗时计算，避免平时空跑 normalizeSql）
-const originalLines = computed(() => (diffDialogVisible.value ? (props.modelValue || '').split('\n') : []))
+// 比对行（仅在打开并排对比弹窗时计算，最多渲染 2000 行防止大 SQL 冻结 DOM）
+const originalAllLines = computed(() => (diffDialogVisible.value ? (props.modelValue || '').split('\n') : []))
 const modifiedText = computed(() => (diffDialogVisible.value ? generateStandardizedSql(props.modelValue || '') : ''))
-const modifiedLines = computed(() => (diffDialogVisible.value ? modifiedText.value.split('\n') : []))
+const modifiedAllLines = computed(() => (diffDialogVisible.value ? modifiedText.value.split('\n') : []))
+const totalDiffLineCount = computed(() => Math.max(originalAllLines.value.length, modifiedAllLines.value.length))
+const isDiffTruncated = computed(() => totalDiffLineCount.value > MAX_DIFF_LINES)
+const originalLines = computed(() => originalAllLines.value.slice(0, MAX_DIFF_LINES))
+const modifiedLines = computed(() => modifiedAllLines.value.slice(0, MAX_DIFF_LINES))
 
 const isLineDifferent = (idx: number) => {
   const orig = originalLines.value[idx] ?? ''
@@ -491,7 +533,9 @@ const mapRiskSeverity = (level: SqlRiskLevel): monaco.MarkerSeverity => {
 
 // 静态 SQL 风险审查引擎（词法感知语句级规则，单次分析同时产出语句统计与风险项）
 const analyzeSqlRisks = (sql: string) => {
-  if (!sql.trim()) {
+  const nonEmpty = sql.trim().length > 0
+  hasSqlContent.value = nonEmpty
+  if (!nonEmpty) {
     analyzedStmtCount.value = 0
     analyzedDmlCount.value = 0
     riskItems.value = []
@@ -571,7 +615,6 @@ const handleInsertSafetyAnnotation = () => {
   if (!current.trim()) {
     const sample = `-- 1 (声明预期影响 1 行)\nUPDATE users SET status = 'ACTIVE' WHERE id = 1001;`
     replaceEditorContent(sample)
-    emit('update:modelValue', sample)
     ElMessage.success('已插入安全注释范例')
     return
   }
@@ -588,13 +631,16 @@ const handleInsertSafetyAnnotation = () => {
   })
   const res = newLines.join('\n')
   replaceEditorContent(res)
-  emit('update:modelValue', res)
   ElMessage.success('已为 DML 语句自动补齐安全预期行数注释 (-- 1)')
 }
 
-// 以可撤销方式整体替换编辑器内容（支持 Ctrl+Z 撤销）
+// 以可撤销方式整体替换编辑器内容（支持 Ctrl+Z 撤销；executeEdits 会自动触发 onDidChangeModelContent 同步 v-model）
 const replaceEditorContent = (text: string) => {
-  if (!editorInstance) return
+  if (!editorInstance) {
+    lastEmittedValue = text
+    emit('update:modelValue', text)
+    return
+  }
   const model = editorInstance.getModel()
   if (!model || model.getValue() === text) return
   editorInstance.pushUndoStop()
@@ -611,7 +657,6 @@ const handleFormatSql = () => {
   const formatted = generateStandardizedSql(current)
   if (formatted) {
     replaceEditorContent(formatted)
-    emit('update:modelValue', formatted)
     ElMessage.success('已自动规范化 SQL：关键字转为标准大写并补齐分号')
   }
 }
@@ -621,7 +666,6 @@ const applyModifiedSql = () => {
   if (props.disabled) return
   const mod = modifiedText.value
   replaceEditorContent(mod)
-  emit('update:modelValue', mod)
   diffDialogVisible.value = false
   ElMessage.success('已采纳改后规范化 SQL 并应用到表单！')
 }
@@ -749,6 +793,10 @@ const showSelectionInsertTooltip = (
 }
 
 const refreshInsertPairHighlight = () => {
+  if (selectionHighlightTimer) {
+    clearTimeout(selectionHighlightTimer)
+    selectionHighlightTimer = null
+  }
   if (!editorInstance) return
   const model = editorInstance.getModel()
   const sel = editorInstance.getSelection()
@@ -820,6 +868,14 @@ const refreshInsertPairHighlight = () => {
   }
 }
 
+const scheduleRefreshInsertPairHighlight = () => {
+  if (selectionHighlightTimer) clearTimeout(selectionHighlightTimer)
+  selectionHighlightTimer = setTimeout(() => {
+    selectionHighlightTimer = null
+    refreshInsertPairHighlight()
+  }, SELECTION_HIGHLIGHT_DEBOUNCE_MS)
+}
+
 const refreshParsedInserts = (sqlText: string) => {
   parsedInsertStmts = parseInsertStatements(sqlText)
   inlayHintsChangedEmitter.fire()
@@ -886,7 +942,7 @@ onMounted(() => {
 
     editorInstance = monaco.editor.create(editorContainerRef.value, {
       value: props.modelValue || '',
-      language: 'sql',
+      language: mapDbTypeToMonacoLang(props.dbType),
       theme: 'pacer-light',
       readOnly: Boolean(props.disabled),
       automaticLayout: true,
@@ -933,7 +989,7 @@ onMounted(() => {
 
     insertPairDecorations = editorInstance.createDecorationsCollection()
 
-    inlayProviderDisposable = monaco.languages.registerInlayHintsProvider('sql', {
+    inlayProviderDisposable = monaco.languages.registerInlayHintsProvider(['sql', 'mysql', 'pgsql'], {
       onDidChangeInlayHints: inlayHintsChangedEmitter.event,
       provideInlayHints(model, range) {
         if (!showInsertHints.value || model !== editorInstance?.getModel()) {
@@ -978,12 +1034,15 @@ onMounted(() => {
       lastEmittedValue = val
       liveLineCount.value = m ? m.getLineCount() : countLinesFast(val)
       liveCharCount.value = val.length
+      if (val.length === 0) {
+        hasSqlContent.value = false
+      }
       emit('update:modelValue', val)
       scheduleWorkbenchAnalysis(val)
     })
 
     editorInstance.onDidChangeCursorSelection(() => {
-      refreshInsertPairHighlight()
+      scheduleRefreshInsertPairHighlight()
     })
 
     runWorkbenchAnalysisNow(props.modelValue || '')
@@ -1007,6 +1066,13 @@ watch(() => props.modelValue, (newVal) => {
   }
 })
 
+watch(() => props.dbType, (nextDbType) => {
+  const model = editorInstance?.getModel()
+  if (model) {
+    monaco.editor.setModelLanguage(model, mapDbTypeToMonacoLang(nextDbType))
+  }
+})
+
 watch(() => props.disabled, (val) => {
   editorInstance?.updateOptions({ readOnly: Boolean(val) })
 })
@@ -1021,6 +1087,10 @@ onBeforeUnmount(() => {
   if (analysisDebounceTimer) {
     clearTimeout(analysisDebounceTimer)
     analysisDebounceTimer = null
+  }
+  if (selectionHighlightTimer) {
+    clearTimeout(selectionHighlightTimer)
+    selectionHighlightTimer = null
   }
   window.removeEventListener('keydown', handleKeyDown)
   themeObserver?.disconnect()
@@ -1135,6 +1205,20 @@ onBeforeUnmount(() => {
 .monaco-host-container {
   width: 100%;
   height: 100%;
+}
+
+.workbench-placeholder {
+  position: absolute;
+  top: 8px;
+  left: 62px;
+  right: 16px;
+  pointer-events: none;
+  font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+  font-size: 13px;
+  color: var(--c-text-4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 右侧风险建议面板 */

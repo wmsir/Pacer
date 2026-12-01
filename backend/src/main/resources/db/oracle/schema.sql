@@ -31,6 +31,8 @@ CREATE TABLE sys_user (
   dingtalk VARCHAR2(100),
   feishu VARCHAR2(100),
   status NUMBER(5) DEFAULT 1,
+  email_verified NUMBER(5) DEFAULT 0,
+  phone_verified NUMBER(5) DEFAULT 0,
   avatar_url VARCHAR2(255),
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

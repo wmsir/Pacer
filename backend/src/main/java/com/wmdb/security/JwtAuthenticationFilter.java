@@ -52,7 +52,9 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
                 SecurityContextHolder.getContext().setAuthentication(authToken);
                 filterChain.doFilter(request, response);
-            } else if ("/api/v1/auth/logout".equals(request.getRequestURI())) {
+            } else if ("/api/v1/auth/logout".equals(request.getRequestURI())
+                    || "/api/v1/auth/crypto-config".equals(request.getRequestURI())
+                    || "/api/v1/auth/health".equals(request.getRequestURI())) {
                 SecurityContextHolder.clearContext();
                 filterChain.doFilter(request, response);
             } else {

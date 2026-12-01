@@ -1,8 +1,9 @@
 <template>
   <div
     class="local-workbench-page"
+    @dragenter.prevent="onDragEnter"
     @dragover.prevent="onDragOver"
-    @dragleave="onDragLeave"
+    @dragleave.prevent="onDragLeave"
     @drop.prevent="onFileDrop"
   >
     <!-- 顶部桌面工作台工具栏 -->
@@ -109,12 +110,12 @@
     <main class="wb-main-split">
       <section class="wb-editor-stage">
         <SqlMonacoWorkbench
-          :key="activeTab.id"
           v-model="activeTab.sql"
           :db-type="activeTab.dbType"
           height="100%"
           placeholder="在此编写、粘贴或拖入本地 .sql 脚本..."
           @update:model-value="markActiveDirty"
+          @stats-change="handleWorkbenchStatsChange"
         />
       </section>
     </main>
@@ -146,7 +147,6 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
 import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
-import { analyzeSqlStatements } from '../utils/sqlRiskAnalyzer'
 import { useUserStore } from '../store/user'
 import {
   consumePendingOpenFileViaHarmony,
@@ -166,6 +166,8 @@ interface LocalSqlTab {
 const STORAGE_KEY = 'pacer.localWorkbench.tabs.v1'
 const MAX_TABS = 12
 const MAX_PERSIST_SQL_LEN = 32 * 1024
+const MAX_TOTAL_PERSIST_BYTES = 256 * 1024
+const ALLOWED_LOCAL_EXT_RE = /\.(sql|ddl|dml|md|txt)$/i
 
 const TEMPLATES: Record<string, { name: string; dbType: string; sql: string }> = {
   wide_insert: {
@@ -295,6 +297,7 @@ function loadInitialTabs(): LocalSqlTab[] {
 const tabs = ref<LocalSqlTab[]>(loadInitialTabs())
 const activeTabId = ref<string>(tabs.value[0].id)
 const isDragOver = ref(false)
+let dragDepth = 0
 const webFileInputRef = ref<HTMLInputElement | null>(null)
 const complianceVisible = ref(false)
 const complianceTab = ref<'privacy' | 'terms' | 'about'>('privacy')
@@ -303,20 +306,24 @@ const activeTab = computed<LocalSqlTab>(() => {
   return tabs.value.find(t => t.id === activeTabId.value) || tabs.value[0]
 })
 
-const sqlStats = computed(() => {
-  const analysis = analyzeSqlStatements(activeTab.value?.sql || '')
-  const highRiskCount = analysis.risks.filter(r => r.level === 'HIGH').length
-  const mediumRiskCount = analysis.risks.filter(r => r.level === 'MEDIUM').length
-  const lowRiskCount = analysis.risks.filter(r => r.level === 'LOW').length
-  return {
-    statementCount: analysis.stmtCount,
-    dmlCount: analysis.dmlCount,
-    highRiskCount,
-    mediumRiskCount,
-    lowRiskCount,
-    risks: analysis.risks
-  }
+const sqlStats = ref({
+  statementCount: 0,
+  dmlCount: 0,
+  highRiskCount: 0,
+  mediumRiskCount: 0,
+  lowRiskCount: 0
 })
+
+const handleWorkbenchStatsChange = (stats: any) => {
+  if (!stats) return
+  sqlStats.value = {
+    statementCount: Number(stats.stmtCount) || 0,
+    dmlCount: Number(stats.dmlCount) || 0,
+    highRiskCount: Number(stats.highRiskCount) || 0,
+    mediumRiskCount: Number(stats.mediumRiskCount) || 0,
+    lowRiskCount: Number(stats.lowRiskCount) || 0
+  }
+}
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 const schedulePersistTabs = () => {
@@ -324,14 +331,31 @@ const schedulePersistTabs = () => {
   persistTimer = setTimeout(() => {
     persistTimer = null
     try {
-      const payload = tabs.value.slice(0, MAX_TABS).map(t => ({
-        id: t.id,
-        name: t.name,
-        dbType: t.dbType,
-        sql: t.sql.length > MAX_PERSIST_SQL_LEN ? t.sql.slice(0, MAX_PERSIST_SQL_LEN) : t.sql,
-        dirty: t.dirty
-      }))
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
+      const enc = new TextEncoder()
+      let remainingBudget = MAX_TOTAL_PERSIST_BYTES
+      const payload = tabs.value.slice(0, MAX_TABS).map(t => {
+        const cap = Math.min(MAX_PERSIST_SQL_LEN, Math.max(0, remainingBudget))
+        const truncatedSql = t.sql.length > cap ? t.sql.slice(0, cap) : t.sql
+        const usedBytes = enc.encode(truncatedSql).byteLength + 128
+        remainingBudget = Math.max(0, remainingBudget - usedBytes)
+        return {
+          id: t.id,
+          name: t.name,
+          dbType: t.dbType,
+          sql: truncatedSql,
+          dirty: t.dirty
+        }
+      })
+      let serialized = JSON.stringify(payload)
+      while (enc.encode(serialized).byteLength > MAX_TOTAL_PERSIST_BYTES && payload.length > 1) {
+        // 优先保留当前激活标签，淘汰最早的非激活标签
+        const dropIdx = payload.findIndex(item => item.id !== activeTabId.value)
+        payload.splice(dropIdx >= 0 ? dropIdx : payload.length - 1, 1)
+        serialized = JSON.stringify(payload)
+      }
+      if (enc.encode(serialized).byteLength <= MAX_TOTAL_PERSIST_BYTES) {
+        localStorage.setItem(STORAGE_KEY, serialized)
+      }
     } catch {
       // ignore localStorage quota
     }
@@ -407,14 +431,24 @@ const handleOpenLocalSql = async () => {
   if (isHarmonyRuntime()) {
     const file = await openTextFileViaHarmony()
     if (!file) return
-    openInNewOrCurrentTab(file.name || '本地脚本.sql', file.content, activeTab.value?.dbType || 'MYSQL')
-    ElMessage.success(`已打开本地文件：${file.name || '本地脚本.sql'}`)
+    if (file.ok === false || file.error) {
+      ElMessage.error(file.error || '打开本地文件失败')
+      return
+    }
+    if (typeof file.content === 'string') {
+      openInNewOrCurrentTab(file.name || '本地脚本.sql', file.content, activeTab.value?.dbType || 'MYSQL')
+      ElMessage.success(`已打开本地文件：${file.name || '本地脚本.sql'}`)
+    }
     return
   }
   webFileInputRef.value?.click()
 }
 
 const loadLocalFileObject = (file: File) => {
+  if (!ALLOWED_LOCAL_EXT_RE.test(file.name || '')) {
+    ElMessage.warning('仅支持打开 .sql / .ddl / .dml / .md / .txt 文本脚本文件')
+    return
+  }
   if (file.size > 5 * 1024 * 1024) {
     ElMessage.error('本地 SQL 文件不能超过 5 MB')
     return
@@ -423,6 +457,9 @@ const loadLocalFileObject = (file: File) => {
   reader.onload = () => {
     openInNewOrCurrentTab(file.name, String(reader.result || ''), activeTab.value?.dbType || 'MYSQL')
     ElMessage.success(`已打开本地文件：${file.name}`)
+  }
+  reader.onerror = () => {
+    ElMessage.error('读取本地文件失败，请检查文件权限或编码格式')
   }
   reader.readAsText(file, 'utf-8')
 }
@@ -436,17 +473,24 @@ const onWebFilePicked = (e: Event) => {
   input.value = ''
 }
 
+const onDragEnter = () => {
+  dragDepth += 1
+  isDragOver.value = true
+}
+
 const onDragOver = () => {
   isDragOver.value = true
 }
 
-const onDragLeave = (e: DragEvent) => {
-  if (e.currentTarget === e.target) {
+const onDragLeave = () => {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) {
     isDragOver.value = false
   }
 }
 
 const onFileDrop = (e: DragEvent) => {
+  dragDepth = 0
   isDragOver.value = false
   const file = e.dataTransfer?.files?.[0]
   if (file) {
@@ -459,11 +503,15 @@ const handleSaveLocalSql = async () => {
   if (!tab) return
   const filename = tab.name.endsWith('.sql') ? tab.name : `${tab.name || 'pacer-script'}.sql`
   if (isHarmonyRuntime()) {
-    const savedUri = await saveFileViaHarmony(filename, tab.sql || '', 'application/sql')
-    if (savedUri) {
-      tab.dirty = false
-      schedulePersistTabs()
-      ElMessage.success(`已保存 SQL 脚本：${filename}`)
+    try {
+      const savedUri = await saveFileViaHarmony(filename, tab.sql || '', 'application/sql')
+      if (savedUri) {
+        tab.dirty = false
+        schedulePersistTabs()
+        ElMessage.success(`已保存 SQL 脚本：${filename}`)
+      }
+    } catch (err: any) {
+      ElMessage.error(err?.message || '保存本地 SQL 文件失败')
     }
     return
   }
@@ -492,7 +540,11 @@ const consumeIncomingHarmonyFile = () => {
       // ignore
     }
   }
-  if (pending && pending.content) {
+  if (pending && (pending.ok === false || pending.error)) {
+    ElMessage.error(pending.error || '打开本地 SQL 文件失败')
+    return
+  }
+  if (pending && typeof pending.content === 'string') {
     openInNewOrCurrentTab(pending.name || '打开的脚本.sql', pending.content, activeTab.value?.dbType || 'MYSQL')
     ElMessage.success(`已从系统文件管理器打开：${pending.name || '打开的脚本.sql'}`)
   }
@@ -756,151 +808,6 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   flex-direction: column;
-}
-
-.wb-risk-sidebar {
-  width: 310px;
-  flex-shrink: 0;
-  background: var(--el-bg-color);
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 10px;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.risk-sidebar-header {
-  padding: 11px 14px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-}
-
-.risk-summary-pills {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--el-border-color-lighter);
-}
-
-.summary-pill {
-  padding: 8px 6px;
-  border-radius: 8px;
-  text-align: center;
-  background: var(--el-fill-color-lighter);
-}
-
-.summary-pill.danger .pill-num { color: #ef4444; }
-.summary-pill.warning .pill-num { color: #f59e0b; }
-.summary-pill.info .pill-num { color: #3b82f6; }
-
-.pill-num {
-  display: block;
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1.2;
-}
-
-.pill-label {
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-}
-
-.risk-list-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.risk-empty {
-  text-align: center;
-  padding: 36px 14px;
-  color: var(--el-text-color-secondary);
-}
-
-.risk-empty-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 50%;
-  margin: 0 auto 10px;
-  background: #dcfce7;
-  color: #16a34a;
-  font-size: 20px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.risk-empty-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-  margin-bottom: 6px;
-}
-
-.risk-empty-desc {
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.risk-item-card {
-  padding: 10px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-left: 3px solid #94a3b8;
-  background: var(--el-fill-color-blank);
-  font-size: 12px;
-}
-
-.risk-item-card.lvl-high { border-left-color: #ef4444; background: rgba(239, 68, 68, 0.04); }
-.risk-item-card.lvl-medium { border-left-color: #f59e0b; background: rgba(245, 158, 11, 0.04); }
-.risk-item-card.lvl-low { border-left-color: #3b82f6; background: rgba(59, 130, 246, 0.04); }
-
-.risk-item-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
-}
-
-.risk-loc {
-  font-size: 11px;
-  color: var(--el-text-color-secondary);
-}
-
-.risk-reason {
-  font-weight: 600;
-  color: var(--el-text-color-primary);
-  line-height: 1.5;
-  margin-bottom: 4px;
-}
-
-.risk-suggestion {
-  color: var(--el-text-color-secondary);
-  line-height: 1.5;
-  margin-bottom: 6px;
-}
-
-.risk-snippet {
-  display: block;
-  padding: 5px 7px;
-  border-radius: 5px;
-  background: var(--el-fill-color-light);
-  font-family: 'JetBrains Mono', Consolas, monospace;
-  font-size: 11px;
-  color: var(--el-text-color-regular);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .wb-drop-overlay {

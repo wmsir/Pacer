@@ -1,7 +1,10 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.wmdb.config.TenantContextHolder;
 import com.wmdb.engine.*;
 import com.wmdb.event.TicketNotificationEvent;
 import com.wmdb.exception.BusinessException;
@@ -45,6 +48,7 @@ public class TicketService {
 
     private static final int MAX_PAGE_SIZE = 100;
     private static final long URGE_COOLDOWN_MS = 60_000L;
+    private static final Set<String> EXECUTABLE_TICKET_STATUSES = Set.of("APPROVED", "WAITING_EXECUTION", "SCHEDULED");
 
     private final BoundedTtlCache<Long, Long> urgeCooldownTracker = new BoundedTtlCache<>(10_000, URGE_COOLDOWN_MS);
 
@@ -148,7 +152,7 @@ public class TicketService {
                     .operationType(operationType)
                     .nodeName(nodeName)
                     .comment(comment)
-                    .tenantId("1")
+                    .tenantId(TenantContextHolder.getTenantId())
                     .createdTime(now)
                     .build();
             ticketOperationLogMapper.insert(logEntry);
@@ -373,10 +377,10 @@ public class TicketService {
         }
 
         if (rawSqlContent != null && !rawSqlContent.trim().isEmpty() && isSqlTicket) {
-            validateSqlAndRollback(rawSqlContent, rawRollbackSql);
+            validateSqlAndRollback(rawSqlContent, rawRollbackSql, instance.getDbType());
         }
 
-        int totalExpectedRows = computeExpectedRows(expectedRows, rawSqlContent);
+        int totalExpectedRows = computeExpectedRows(expectedRows, rawSqlContent, instance.getDbType());
 
         String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
         String ts14 = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date());
@@ -414,7 +418,7 @@ public class TicketService {
         }
 
         SqlTicketDetail detail = new SqlTicketDetail();
-        detail.setId(System.currentTimeMillis());
+        detail.setId(IdWorker.getId());
         detail.setTicketId(ticketId);
         detail.setSqlText(rawSqlContent);
         if (storageResult != null) detail.setAttachmentOssKey(storageResult.getAttachmentOssKey());
@@ -461,11 +465,13 @@ public class TicketService {
     }
 
     /**
-     * S6: 严格校验审批人角色、当前阶段必需角色、禁止申请人自审及禁止同一审批人连批多阶段
+     * S6/BH3: 事务化 + 行级锁 (SELECT ... FOR UPDATE) 串行化多级审批，严格校验审批人角色、当前阶段必需角色、禁止申请人自审及禁止同一审批人连批多阶段
      */
+    @Transactional(rollbackFor = Exception.class)
     public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorPrincipal,
             String executionMode, String scheduledTime, Integer batchSize, Integer intervalMs, String comment) {
-        SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
+        SqlTicket ticket = sqlTicketMapper.selectOne(
+                new QueryWrapper<SqlTicket>().eq("id", ticketId).last("FOR UPDATE"));
         if (ticket == null) throw new BusinessException("A0400", "工单不存在: #" + ticketId);
         if (!"AUDITING".equals(ticket.getStatus()) && !"WAITING_EXECUTION".equals(ticket.getStatus())) {
             throw new BusinessException("A0400", "当前工单状态为 " + ticket.getStatus() + "，无法进行审批操作");
@@ -592,24 +598,39 @@ public class TicketService {
                 .message("终审通过，已提交后台安全流式执行引擎异步执行").build();
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard, String executionMode, String scheduledTime, String comment) {
         return approveTicket(ticketId, operatorIdCard, executionMode, scheduledTime, null, null, comment);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     public AsyncTicketExecutor.ExecutionResult approveTicket(Long ticketId, String operatorIdCard, String comment) {
         return approveTicket(ticketId, operatorIdCard, "IMMEDIATE", null, comment);
     }
 
+    /**
+     * BH3: 严禁绕过审批直接执行——仅当工单状态严格位于 APPROVED / WAITING_EXECUTION / SCHEDULED 时允许手动触发执行
+     */
+    @Transactional(rollbackFor = Exception.class)
     public AsyncTicketExecutor.ExecutionResult executeNow(Long ticketId, String operatorPrincipal) {
-        SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
-        if (ticket == null) throw new BusinessException("A0400", "ticket not found");
+        SqlTicket ticket = sqlTicketMapper.selectOne(
+                new QueryWrapper<SqlTicket>().eq("id", ticketId).last("FOR UPDATE"));
+        if (ticket == null) throw new BusinessException("A0404", "工单不存在: #" + ticketId);
         SysUser operator = getSysUserByPrincipal(operatorPrincipal);
         if (!isAdminOrDba(operator)) {
             throw new BusinessException("A0403", "仅授权管理员或 DBA 可手动立即触发执行");
         }
-        ticket.setStatus("APPROVED");
-        ticket.setExecutionWindow("立即手动流式执行");
-        sqlTicketMapper.updateById(ticket);
+        String currentStatus = ticket.getStatus();
+        if (currentStatus == null || !EXECUTABLE_TICKET_STATUSES.contains(currentStatus)) {
+            throw new BusinessException("A0400", "当前工单状态为【" + currentStatus + "】，仅已审批通过或待定时执行的工单允许触发立即执行！");
+        }
+        int updated = sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
+                .eq("id", ticketId)
+                .in("status", EXECUTABLE_TICKET_STATUSES)
+                .set("execution_window", "立即手动流式执行"));
+        if (updated != 1) {
+            throw new BusinessException("A0400", "工单状态已发生变化，无法触发立即执行");
+        }
         String opName = operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
         appendLog(ticketId, operatorPrincipal, opName, "EXECUTE", "立即执行调度节点", "管理员/DBA 手动触发立即流式执行");
         dispatchAsyncExecutionAfterCommit(ticketId, null, null);
@@ -895,7 +916,7 @@ public class TicketService {
         boolean canSubmitFeedback = (isAdmin || isDba)
                 && ("MANUAL_PROCESSING".equals(ticket.getStatus()) || "WAITING_EXECUTION".equals(ticket.getStatus()));
         boolean canExecuteNow = (isAdmin || isDba)
-                && ("WAITING_EXECUTION".equals(ticket.getStatus()) || "MANUAL_PROCESSING".equals(ticket.getStatus()) || "APPROVED".equals(ticket.getStatus()));
+                && (ticket.getStatus() != null && EXECUTABLE_TICKET_STATUSES.contains(ticket.getStatus()));
 
         Map<String, Object> result = new HashMap<>();
         result.put("ticket", ticket);
@@ -1312,7 +1333,7 @@ public class TicketService {
 
         validateInstanceOperations(instance, ticket.getType(), rawSql);
         if (!rawSql.trim().isEmpty()) {
-            validateSqlAndRollback(rawSql, rawRollback);
+            validateSqlAndRollback(rawSql, rawRollback, instance.getDbType());
             // S6: resubmit 必须复跑引擎 AST 预检与 SQL Lint 检查，严禁绕过
             String type = ticket.getType();
             if ("SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type) || "DATA_RECOVERY".equals(type)) {
@@ -1321,7 +1342,7 @@ public class TicketService {
             }
         }
 
-        int totalExpectedRows = computeExpectedRows(expectedRows, rawSql);
+        int totalExpectedRows = computeExpectedRows(expectedRows, rawSql, instance.getDbType());
 
         try {
             RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
@@ -1345,7 +1366,7 @@ public class TicketService {
         boolean isNewDetail = (detail == null);
         if (isNewDetail) {
             detail = new SqlTicketDetail();
-            detail.setId(System.currentTimeMillis());
+            detail.setId(IdWorker.getId());
             detail.setTicketId(ticketId);
         }
         detail.setSqlText(rawSql);
@@ -1625,15 +1646,16 @@ public class TicketService {
     // ==========================================
 
     private void dispatchAsyncExecutionAfterCommit(Long ticketId, Integer batchSize, Integer intervalMs) {
+        final String capturedTenantId = TenantContextHolder.peekTenantId();
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs);
+                    asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs, capturedTenantId);
                 }
             });
         } else {
-            asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs);
+            asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs, capturedTenantId);
         }
     }
 
@@ -1706,8 +1728,8 @@ public class TicketService {
         if (!list.contains(name)) list.add(name);
     }
 
-    private static void validateSqlAndRollback(String rawSqlContent, String rawRollbackSql) {
-        List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSqlContent);
+    private static void validateSqlAndRollback(String rawSqlContent, String rawRollbackSql, String dbType) {
+        List<ParsedSqlStatement> parsedStatements = SqlAffectedRowsParser.parseScript(rawSqlContent, dbType);
         for (ParsedSqlStatement st : parsedStatements) {
             if ("UNKNOWN".equals(st.getStatementType())) {
                 String snippet = st.getRawSql().length() > 30 ? st.getRawSql().substring(0, 30) + "..." : st.getRawSql();
@@ -1715,18 +1737,18 @@ public class TicketService {
             }
         }
         if (rawRollbackSql != null && !rawRollbackSql.trim().isEmpty()) {
-            SqlAffectedRowsParser.RollbackValidationResult rbCheck = SqlAffectedRowsParser.validateRollbackSql(rawSqlContent, rawRollbackSql);
+            SqlAffectedRowsParser.RollbackValidationResult rbCheck = SqlAffectedRowsParser.validateRollbackSql(rawSqlContent, rawRollbackSql, dbType);
             if (!rbCheck.isValid()) {
                 throw new BusinessException("A0400", "回滚方案校验失败：" + rbCheck.getMessage());
             }
         }
     }
 
-    private static int computeExpectedRows(Integer expectedRows, String rawSqlContent) {
+    private static int computeExpectedRows(Integer expectedRows, String rawSqlContent, String dbType) {
         if (expectedRows != null && expectedRows > 0) return expectedRows;
         int total = 0;
         if (rawSqlContent != null && !rawSqlContent.trim().isEmpty()) {
-            for (ParsedSqlStatement st : SqlAffectedRowsParser.parseScript(rawSqlContent)) {
+            for (ParsedSqlStatement st : SqlAffectedRowsParser.parseScript(rawSqlContent, dbType)) {
                 if (st.getExpectedAffectedRows() != null && st.getExpectedAffectedRows() > 0) {
                     total += st.getExpectedAffectedRows();
                 }

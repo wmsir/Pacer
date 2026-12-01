@@ -17,10 +17,16 @@ export interface WebColumnMeta {
 export const MAX_CACHED_INSTANCES_DBS = 20
 export const MAX_CACHED_TABLES = 100
 export const MAX_STORED_SQL_CHARS = 32 * 1024
+export const COMPLETION_CACHE_TTL_MS = 5 * 60 * 1000
 
-export const tableListCache = new Map<string, WebTableMeta[]>()
+export interface TimedCacheEntry<V> {
+  data: V
+  expiresAt: number
+}
+
+export const tableListCache = new Map<string, TimedCacheEntry<WebTableMeta[]>>()
 export const tableInFlight = new Map<string, Promise<WebTableMeta[]>>()
-export const columnListCache = new Map<string, WebColumnMeta[]>()
+export const columnListCache = new Map<string, TimedCacheEntry<WebColumnMeta[]>>()
 export const columnInFlight = new Map<string, Promise<WebColumnMeta[]>>()
 
 export function getCurrentTenantId(): string {
@@ -50,6 +56,28 @@ export function lruSet<V>(cache: Map<string, V>, key: string, value: V, maxEntri
     }
   }
   cache.set(key, value)
+}
+
+export function lruGetTimed<V>(cache: Map<string, TimedCacheEntry<V>>, key: string): V | undefined {
+  const entry = cache.get(key)
+  if (!entry) return undefined
+  if (Date.now() >= entry.expiresAt) {
+    cache.delete(key)
+    return undefined
+  }
+  cache.delete(key)
+  cache.set(key, entry)
+  return entry.data
+}
+
+export function lruSetTimed<V>(
+  cache: Map<string, TimedCacheEntry<V>>,
+  key: string,
+  value: V,
+  maxEntries: number,
+  ttlMs = COMPLETION_CACHE_TTL_MS
+): void {
+  lruSet(cache, key, { data: value, expiresAt: Date.now() + ttlMs }, maxEntries)
 }
 
 export function clearSqlCompletionCache(): void {

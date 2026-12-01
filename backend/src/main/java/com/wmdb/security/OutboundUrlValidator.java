@@ -100,7 +100,7 @@ public class OutboundUrlValidator {
 
         if (allowExplicitLocalOllama
                 && ("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host))
-                && (uri.getPort() == -1 || uri.getPort() == 11434)) {
+                && uri.getPort() == 11434) {
             return null;
         }
 

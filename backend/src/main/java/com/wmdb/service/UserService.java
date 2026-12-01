@@ -1,6 +1,7 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.ChangePasswordRequestDTO;
@@ -9,12 +10,15 @@ import com.wmdb.model.SysUser;
 import com.wmdb.model.SysUserDTO;
 import com.wmdb.model.UserProfileUpdateDTO;
 import com.wmdb.security.JwtBlacklistService;
+import com.wmdb.security.JwtTokenResolver;
 import com.wmdb.security.SmUtils;
 import com.wmdb.security.VerificationCodeStore;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 
@@ -87,6 +91,20 @@ public class UserService {
                 if (!existingCols.contains("job_no")) stmt.execute("ALTER TABLE sys_user ADD COLUMN job_no VARCHAR(100);");
                 if (!existingCols.contains("notification_prefs")) stmt.execute("ALTER TABLE sys_user ADD COLUMN notification_prefs VARCHAR(1000);");
                 if (!existingCols.contains("ticket_data_scope")) stmt.execute("ALTER TABLE sys_user ADD COLUMN ticket_data_scope VARCHAR(50);");
+                if (!existingCols.contains("email_verified")) {
+                    try {
+                        stmt.execute("ALTER TABLE sys_user ADD COLUMN email_verified TINYINT DEFAULT 0;");
+                    } catch (Exception ignored) {
+                        try { stmt.execute("ALTER TABLE sys_user ADD COLUMN email_verified INT DEFAULT 0;"); } catch (Exception ignored2) {}
+                    }
+                }
+                if (!existingCols.contains("phone_verified")) {
+                    try {
+                        stmt.execute("ALTER TABLE sys_user ADD COLUMN phone_verified TINYINT DEFAULT 0;");
+                    } catch (Exception ignored) {
+                        try { stmt.execute("ALTER TABLE sys_user ADD COLUMN phone_verified INT DEFAULT 0;"); } catch (Exception ignored2) {}
+                    }
+                }
             }
         } catch (Exception e) {
             log.warn("Init sys_user columns exception: {}", e.getMessage());
@@ -346,45 +364,62 @@ public class UserService {
         return value != null && (value.startsWith("$2a$") || value.startsWith("$2b$") || value.startsWith("$2y$"));
     }
 
+    private boolean verifyStoredPassword(SysUser user, String rawPassword) {
+        if (user == null || rawPassword == null) {
+            return false;
+        }
+        String bcryptCandidate = isBcryptHash(user.getPasswordHash())
+                ? user.getPasswordHash()
+                : (isBcryptHash(user.getPasswordCipher()) ? user.getPasswordCipher() : null);
+        if (bcryptCandidate != null) {
+            try {
+                if (passwordEncoder.matches(rawPassword, bcryptCandidate)) {
+                    return true;
+                }
+            } catch (Exception ex) {
+                log.warn("BCrypt password check failed for user {}: {}", user.getUsername(), ex.getMessage());
+            }
+        }
+        if (user.getPasswordCipher() != null && !user.getPasswordCipher().isEmpty()
+                && !isBcryptHash(user.getPasswordCipher())
+                && SmUtils.sm3Matches(rawPassword, user.getPasswordCipher())) {
+            return true;
+        }
+        if (user.getPasswordHash() != null && !user.getPasswordHash().isEmpty()
+                && !isBcryptHash(user.getPasswordHash())
+                && SmUtils.sm3Matches(rawPassword, user.getPasswordHash())) {
+            return true;
+        }
+        return false;
+    }
+
     public void changeCurrentUserPassword(String username, ChangePasswordRequestDTO req) {
         if (req == null || req.getNewPassword() == null || req.getNewPassword().trim().isEmpty()) {
             throw new BusinessException("A0400", "请输入新密码");
         }
-        if (!req.getNewPassword().equals(req.getConfirmPassword())) {
-            throw new BusinessException("A0400", "两次输入的新密码不一致");
+        if (req.getOldPassword() == null || req.getOldPassword().trim().isEmpty()) {
+            throw new BusinessException("A0400", "请输入原登录密码");
         }
         SysUser user = getUserByIdentifier(username);
         if (user == null) {
             throw new BusinessException("A0404", "用户不存在或登录已失效");
         }
 
-        String oldPwd = req.getOldPassword();
-        try { oldPwd = SmUtils.sm2Decrypt(oldPwd); } catch (Exception ignored) {}
+        String oldPwd = SmUtils.decryptPasswordFailClosed(req.getOldPassword().trim());
+        String newPwd = SmUtils.decryptPasswordFailClosed(req.getNewPassword().trim());
+        String confirmPwd = req.getConfirmPassword() != null
+                ? SmUtils.decryptPasswordFailClosed(req.getConfirmPassword().trim())
+                : null;
 
-        String newPwd = req.getNewPassword();
-        try { newPwd = SmUtils.sm2Decrypt(newPwd); } catch (Exception ignored) {}
+        if (!newPwd.equals(confirmPwd)) {
+            throw new BusinessException("A0400", "两次输入的新密码不一致");
+        }
 
         if (newPwd.length() < 6) {
             throw new BusinessException("A0400", "新密码长度不能少于 6 位");
         }
 
-        boolean matched = false;
-        String bcryptCandidate = isBcryptHash(user.getPasswordHash())
-                ? user.getPasswordHash()
-                : (isBcryptHash(user.getPasswordCipher()) ? user.getPasswordCipher() : null);
-        if (bcryptCandidate != null) {
-            try {
-                matched = passwordEncoder.matches(oldPwd, bcryptCandidate);
-            } catch (Exception ex) {
-                log.warn("BCrypt old password check failed for user {}: {}", user.getUsername(), ex.getMessage());
-            }
-        }
-        if (!matched && user.getPasswordCipher() != null && !user.getPasswordCipher().isEmpty()
-                && !isBcryptHash(user.getPasswordCipher())) {
-            matched = SmUtils.sm3Matches(oldPwd, user.getPasswordCipher());
-        }
-
-        if (!matched) {
+        if (!verifyStoredPassword(user, oldPwd)) {
             throw new BusinessException("A0400", "原登录密码校验错误，请重新输入");
         }
 
@@ -394,6 +429,91 @@ public class UserService {
         sysUserMapper.updateById(user);
         syncUserToFwptAuth(user, newBcryptHash);
         revokeUserSessionsEverywhere(user);
+    }
+
+    /**
+     * 当前登录用户自主注销账号（验证密码 + 防止删除最后一名管理员 + 吊销当前令牌与全平台会话 + 匿名化停用账号）
+     */
+    public void deleteCurrentUserAccount(String username, String password, String reason, String authHeader) {
+        if (password == null || password.trim().isEmpty()) {
+            throw new BusinessException("A0400", "请输入当前登录密码以确认注销账号");
+        }
+        SysUser user = getUserByIdentifier(username);
+        if (user == null) {
+            throw new BusinessException("A0404", "用户不存在或登录已失效");
+        }
+        if (user.getStatus() != null && user.getStatus() == 0) {
+            throw new BusinessException("A0400", "该账号已处于停用或注销状态");
+        }
+
+        String plainPassword = SmUtils.decryptPasswordFailClosed(password.trim());
+        if (!verifyStoredPassword(user, plainPassword)) {
+            throw new BusinessException("A0400", "当前登录密码校验失败，无法注销账号");
+        }
+
+        List<String> roles = userDisplayNameService.parseRoles(user.getRole());
+        boolean isAdmin = roles.contains("ADMIN") || roles.contains("SUPER_ADMIN");
+        if (isAdmin) {
+            List<SysUser> otherActiveAdmins = sysUserMapper.selectList(new QueryWrapper<SysUser>()
+                    .ne("id", user.getId())
+                    .eq("status", 1)
+                    .and(w -> w.like("role", "ADMIN").or().like("role", "SUPER_ADMIN")));
+            long validOtherAdminCount = otherActiveAdmins == null ? 0L : otherActiveAdmins.stream()
+                    .filter(u -> {
+                        List<String> r = userDisplayNameService.parseRoles(u.getRole());
+                        return r.contains("ADMIN") || r.contains("SUPER_ADMIN");
+                    })
+                    .count();
+            if (validOtherAdminCount <= 0L) {
+                throw new BusinessException("A0403", "当前账号是系统最后一个可用管理员，无法自助注销，请先指定其他管理员");
+            }
+        }
+
+        // 先按原始标识吊销全平台会话与当前 JWT 令牌
+        revokeUserSessionsEverywhere(user);
+        Date currentTokenExp = null;
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getDetails() instanceof JwtTokenResolver.ResolvedPrincipal rp) {
+            currentTokenExp = rp.getExpiresAt();
+            if (rp.getJti() != null && !rp.getJti().isEmpty()) {
+                jwtBlacklistService.blacklistJti(rp.getJti(), currentTokenExp);
+            }
+            if (rp.getSid() != null && !rp.getSid().isEmpty()) {
+                revokeFwptAuthSessionBySid(rp.getSid());
+            }
+        }
+        if (authHeader != null && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            String rawToken = authHeader.substring(7).trim();
+            if (!rawToken.isEmpty()) {
+                jwtBlacklistService.addToBlacklist(rawToken, currentTokenExp);
+            }
+        }
+
+        // 停用并匿名化个人 PII 字段（保留 ID 供历史审计追溯，释放原手机号/邮箱/身份证）
+        String anonymizedUsername = "deleted_" + user.getId() + "_" + System.currentTimeMillis();
+        String scrambledHash = passwordEncoder.encode(UUID.randomUUID().toString());
+        sysUserMapper.update(null, new UpdateWrapper<SysUser>()
+                .eq("id", user.getId())
+                .set("status", 0)
+                .set("username", anonymizedUsername)
+                .set("real_name", "已注销用户")
+                .set("phone", null)
+                .set("email", null)
+                .set("id_card", null)
+                .set("wechat", null)
+                .set("work_wechat", null)
+                .set("dingtalk", null)
+                .set("feishu", null)
+                .set("email_verified", 0)
+                .set("phone_verified", 0)
+                .set("password_hash", scrambledHash)
+                .set("password_cipher", scrambledHash));
+
+        disableUserInFwptAuth(user.getId());
+        String safeReason = (reason != null && !reason.trim().isEmpty())
+                ? reason.trim().substring(0, Math.min(reason.trim().length(), 120))
+                : "用户自助申请注销";
+        log.info("[SelfServiceAccountDeletion] User id={} anonymized to {}, reason={}", user.getId(), anonymizedUsername, safeReason);
     }
 
     public List<SysUserDTO> listUsers(String keyword) {
@@ -486,8 +606,7 @@ public class UserService {
         }
 
         if (user.getPasswordCipher() != null && !user.getPasswordCipher().trim().isEmpty()) {
-            String rawPwd = user.getPasswordCipher().trim();
-            try { rawPwd = SmUtils.sm2Decrypt(rawPwd); } catch (Exception ignored) {}
+            String rawPwd = SmUtils.decryptPasswordFailClosed(user.getPasswordCipher().trim());
             String hash = passwordEncoder.encode(rawPwd);
             user.setPasswordHash(hash);
             user.setPasswordCipher(hash);
@@ -547,8 +666,7 @@ public class UserService {
             if (newPassword == null || newPassword.trim().isEmpty()) {
                 throw new BusinessException("A0400", "重置密码不能为空");
             }
-            String pwd = newPassword.trim();
-            try { pwd = SmUtils.sm2Decrypt(pwd); } catch (Exception ignored) {}
+            String pwd = SmUtils.decryptPasswordFailClosed(newPassword.trim());
             if (pwd.length() < 6) {
                 throw new BusinessException("A0400", "新密码长度不能少于 6 位");
             }

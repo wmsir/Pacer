@@ -9,4 +9,7 @@ pub use backend::{DbBackend, DbScriptSession};
 pub use error::{CoreError, CoreResult};
 pub use extension::*;
 pub use model::*;
-pub use vault::{load_vault_passwords, save_vault_passwords, write_atomic_restricted_file};
+pub use vault::{
+    load_vault_passwords, load_vault_passwords_checked, save_vault_passwords,
+    write_atomic_restricted_file, VaultLoadOutcome,
+};

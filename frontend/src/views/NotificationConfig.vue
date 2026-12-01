@@ -134,7 +134,7 @@
                 <el-form-item label="WebService WSDL 地址">
                   <el-input
                     v-model="form.wechat.wsdlEndpoint"
-                    placeholder="http://9.0.17.52:8083/wechat-wbs/services/ExternalDeptMessageService?wsdl"
+                    placeholder="https://notify.example.com/wechat-wbs/services/MessageService?wsdl"
                     clearable
                   />
                   <div class="form-tip">支持 WSDL 描述地址或 SOAP 服务端点 URL（系统会自动去除后缀兼容调用）</div>
@@ -836,27 +836,27 @@ const testResultMap = reactive<Record<string, any>>({
 
 const form = reactive<any>({
   wechat: {
-    enabled: true,
+    enabled: false,
     mode: 'WEBSERVICE',
-    wsdlEndpoint: 'http://9.0.17.52:8083/wechat-wbs/services/ExternalDeptMessageService?wsdl',
-    sysId: 'WMDB_SYSTEM',
-    sysIdPass: 'wmdb_pass_123',
+    wsdlEndpoint: '',
+    sysId: '',
+    sysIdPass: '',
     sysFlag: '1',
     webhookUrl: '',
     retryTimes: 3,
     frequencyLimit: 30
   },
   dingtalk: {
-    enabled: true,
-    webhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=your_token',
-    secret: 'SEC_your_secret',
+    enabled: false,
+    webhookUrl: '',
+    secret: '',
     atAll: false,
     frequencyLimit: 60
   },
   feishu: {
-    enabled: true,
+    enabled: false,
     mode: 'WEBHOOK',
-    webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/your_feishu_token',
+    webhookUrl: '',
     secret: '',
     appId: '',
     appSecret: '',

@@ -26,10 +26,17 @@ const SQLSERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLSERVER_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const SQLSERVER_DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SqlServerEndpoint {
+    /// Original target DB host used for TDS Login7 `server_name` and TLS SNI/hostname verification.
+    tls_host: String,
+    /// Original target DB port.
+    tls_port: u16,
+    /// Actual TCP dial host (`127.0.0.1` when SSH tunnel is active, otherwise `tls_host`).
     connect_host: String,
+    /// Actual TCP dial port (`local_port` when SSH tunnel is active, otherwise `tls_port`).
     connect_port: u16,
+    via_ssh_tunnel: bool,
     username: String,
     password: String,
     default_db: Option<String>,
@@ -43,6 +50,53 @@ struct SqlServerTxState {
     manual_mode: bool,
     in_transaction: bool,
     pending_statements: u32,
+}
+
+/// RAII guard that immediately resets `SqlServerTxState` whenever an active TDS session is
+/// dropped (due to early stream stop, error, or future cancellation) instead of returned to slot.
+struct MssqlSessionGuard<'a> {
+    tx_state: &'a StdMutex<SqlServerTxState>,
+    returned: bool,
+}
+
+impl<'a> MssqlSessionGuard<'a> {
+    fn new(tx_state: &'a StdMutex<SqlServerTxState>) -> Self {
+        Self {
+            tx_state,
+            returned: false,
+        }
+    }
+
+    fn mark_returned(&mut self) {
+        self.returned = true;
+    }
+
+    fn abort_now(&mut self) -> Option<String> {
+        self.returned = true;
+        reset_sqlserver_tx_state_on_drop(self.tx_state)
+    }
+}
+
+impl Drop for MssqlSessionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.returned {
+            let _ = reset_sqlserver_tx_state_on_drop(self.tx_state);
+        }
+    }
+}
+
+fn reset_sqlserver_tx_state_on_drop(tx_state: &StdMutex<SqlServerTxState>) -> Option<String> {
+    if let Ok(mut tx_g) = tx_state.lock() {
+        if tx_g.in_transaction {
+            tx_g.in_transaction = false;
+            tx_g.pending_statements = 0;
+            return Some(
+                "警告：查询提前截断或会话异常导致 SQL Server 连接已重置，当前未提交事务已自动回滚"
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 struct SqlServerSession {
@@ -80,8 +134,11 @@ async fn connect_tiberius(
     db_override: Option<&str>,
 ) -> CoreResult<Client<Compat<TcpStream>>> {
     let mut cfg = Config::new();
-    cfg.host(&ep.connect_host);
-    cfg.port(ep.connect_port);
+    // RH5: Supply the real DB hostname (`tls_host`) to Tiberius so TLS SNI and certificate
+    // hostname verification validate against the target SQL Server rather than `127.0.0.1`
+    // when dialing through a local SSH port-forward.
+    cfg.host(&ep.tls_host);
+    cfg.port(ep.tls_port);
     cfg.authentication(AuthMethod::sql_server(&ep.username, &ep.password));
     if let Some(db) = db_override
         .or(ep.default_db.as_deref())
@@ -102,11 +159,14 @@ async fn connect_tiberius(
         cfg.trust_cert();
     }
 
-    let addr = cfg.get_addr();
-    let tcp = tokio::time::timeout(SQLSERVER_CONNECT_TIMEOUT, TcpStream::connect(&addr))
-        .await
-        .map_err(|_| CoreError::Transport(format!("SQL Server 连接超时 ({addr})")))?
-        .map_err(|e| CoreError::Transport(format!("SQL Server TCP 连接失败 ({addr}): {e}")))?;
+    let dial_display = format!("{}:{}", ep.connect_host, ep.connect_port);
+    let tcp = tokio::time::timeout(
+        SQLSERVER_CONNECT_TIMEOUT,
+        TcpStream::connect((ep.connect_host.as_str(), ep.connect_port)),
+    )
+    .await
+    .map_err(|_| CoreError::Transport(format!("SQL Server 连接超时 ({dial_display})")))?
+    .map_err(|e| CoreError::Transport(format!("SQL Server TCP 连接失败 ({dial_display}): {e}")))?;
     let _ = tcp.set_nodelay(true);
 
     tokio::time::timeout(
@@ -114,8 +174,17 @@ async fn connect_tiberius(
         Client::connect(cfg, tcp.compat_write()),
     )
     .await
-    .map_err(|_| CoreError::Transport(format!("SQL Server TDS 握手/认证超时 ({addr})")))?
-    .map_err(|e| CoreError::Transport(format!("SQL Server TDS 握手/认证失败: {e}")))
+    .map_err(|_| CoreError::Transport(format!("SQL Server TDS 握手/认证超时 ({dial_display})")))?
+    .map_err(|e| {
+        if ep.via_ssh_tunnel && ep.ssl_enabled && !ep.trust_cert {
+            CoreError::Transport(format!(
+                "SQL Server TDS 握手/认证失败: {e}（已通过 SSH 隧道校验证书目标主机 {}；若证书为自签名或使用不同 CN/SAN，请配置 CA 证书或在 SSL 设置中显式调整校验模式）",
+                ep.tls_host
+            ))
+        } else {
+            CoreError::Transport(format!("SQL Server TDS 握手/认证失败: {e}"))
+        }
+    })
 }
 
 async fn connect_tiberius_session(
@@ -125,6 +194,58 @@ async fn connect_tiberius_session(
     let mut client = connect_tiberius(ep, db_override).await?;
     let spid = fetch_scalar_i32(&mut client, "SELECT CAST(@@SPID AS INT) AS spid").await;
     Ok(SqlServerSession { client, spid })
+}
+
+fn build_sqlserver_endpoint(
+    config: &DirectConfig,
+    password: Option<&str>,
+    ssh_local_port: Option<u16>,
+) -> SqlServerEndpoint {
+    let host = config
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost");
+    let port = config.port.unwrap_or(1433);
+    let (connect_host, connect_port, via_ssh_tunnel) = match ssh_local_port {
+        Some(local_port) => ("127.0.0.1".to_string(), local_port, true),
+        None => (host.to_string(), port, false),
+    };
+    let ssl_enabled = config.ssl.as_ref().is_some_and(|s| s.enabled);
+    let trust_cert = should_trust_sqlserver_cert(config);
+    let ca_cert = config
+        .ssl
+        .as_ref()
+        .and_then(|s| s.ca_cert.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    SqlServerEndpoint {
+        tls_host: host.to_string(),
+        tls_port: port,
+        connect_host,
+        connect_port,
+        via_ssh_tunnel,
+        username: config
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sa")
+            .to_string(),
+        password: password.unwrap_or_default().to_string(),
+        default_db: config
+            .database
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ssl_enabled,
+        trust_cert,
+        ca_cert,
+    }
 }
 
 impl SqlServerBackend {
@@ -141,42 +262,11 @@ impl SqlServerBackend {
             Some(ssh_cfg) => Some(open_ssh_tunnel(ssh_cfg, host, port).await?),
             None => None,
         };
-        let (connect_host, connect_port) = match &ssh_tunnel {
-            Some(t) => ("127.0.0.1".to_string(), t.local_port()),
-            None => (host.to_string(), port),
-        };
-
-        let ssl_enabled = config.ssl.as_ref().is_some_and(|s| s.enabled);
-        let trust_cert = should_trust_sqlserver_cert(config);
-        let ca_cert = config
-            .ssl
-            .as_ref()
-            .and_then(|s| s.ca_cert.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-
-        let endpoint = SqlServerEndpoint {
-            connect_host,
-            connect_port,
-            username: config
-                .username
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("sa")
-                .to_string(),
-            password: password.unwrap_or_default().to_string(),
-            default_db: config
-                .database
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            ssl_enabled,
-            trust_cert,
-            ca_cert,
-        };
+        let endpoint = build_sqlserver_endpoint(
+            config,
+            password,
+            ssh_tunnel.as_ref().map(SshTunnelHandle::local_port),
+        );
 
         let session = connect_tiberius_session(&endpoint, None).await?;
 
@@ -213,11 +303,16 @@ impl SqlServerBackend {
     ) -> CoreResult<(Vec<String>, Vec<BTreeMap<String, Value>>)> {
         let mut guard = self.client.lock().await;
         let mut session = self.take_or_connect_session(&mut guard).await?;
+        let mut session_guard = MssqlSessionGuard::new(&self.tx_state);
         let (cols, rows, stopped_early) =
             exec_tiberius_collect(&mut session.client, sql, None, SQLSERVER_METADATA_TIMEOUT)
                 .await?;
         if !stopped_early {
             *guard = Some(session);
+            session_guard.mark_returned();
+        } else {
+            drop(session);
+            let _ = session_guard.abort_now();
         }
         Ok((cols, rows))
     }
@@ -755,6 +850,7 @@ impl DbBackend for SqlServerBackend {
 
         let mut guard = self.client.lock().await;
         let mut session = self.take_or_connect_session(&mut guard).await?;
+        let mut session_guard = MssqlSessionGuard::new(&self.tx_state);
 
         let _guard = if let (Some(ref qid), Some(spid)) = (&req.query_id, session.spid) {
             if let Ok(mut g) = self.running_spids.lock() {
@@ -858,9 +954,16 @@ impl DbBackend for SqlServerBackend {
             }
 
             // Return session to the slot only when the TDS stream finished cleanly.
-            if !stopped_early {
+            // RM7: When dropping `session` on early stop, immediately reset `self.tx_state`
+            // and surface a clear warning if an open transaction was aborted.
+            let aborted_tx_warning = if stopped_early {
+                drop(session);
+                session_guard.abort_now()
+            } else {
                 *guard = Some(session);
-            }
+                session_guard.mark_returned();
+                None
+            };
 
             if !receiver_closed {
                 let _ = tx
@@ -874,6 +977,11 @@ impl DbBackend for SqlServerBackend {
                     .await;
             }
 
+            let route_description = Some(match &aborted_tx_warning {
+                Some(warn) => format!("SQL Server Native TDS ({warn})"),
+                None => "SQL Server Native TDS".to_string(),
+            });
+
             return Ok(QuerySummary {
                 success: true,
                 database: db_label,
@@ -882,9 +990,9 @@ impl DbBackend for SqlServerBackend {
                 is_dml_or_ddl: false,
                 duration_ms: started.elapsed().as_millis() as u64,
                 route_node: None,
-                route_description: Some("SQL Server Native TDS".to_string()),
+                route_description,
                 masked_columns: BTreeMap::new(),
-                error_message: None,
+                error_message: aborted_tx_warning,
             });
         }
 
@@ -898,6 +1006,7 @@ impl DbBackend for SqlServerBackend {
         .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
         let affected = exec_res.total();
         *guard = Some(session);
+        session_guard.mark_returned();
 
         if let Ok(mut tx_g) = self.tx_state.lock() {
             match stmt_kind {
@@ -967,6 +1076,7 @@ impl DbBackend for SqlServerBackend {
         let started = Instant::now();
         let mut guard = self.client.lock().await;
         let mut session = self.take_or_connect_session(&mut guard).await?;
+        let mut session_guard = MssqlSessionGuard::new(&self.tx_state);
         if !db.trim().is_empty() {
             let _ = tokio::time::timeout(
                 SQLSERVER_CONNECT_TIMEOUT,
@@ -1002,6 +1112,10 @@ impl DbBackend for SqlServerBackend {
             Ok((columns, rows, stopped_early)) => {
                 if !stopped_early && showplan_off_ok {
                     *guard = Some(session);
+                    session_guard.mark_returned();
+                } else {
+                    drop(session);
+                    let _ = session_guard.abort_now();
                 }
                 Ok(ExplainResult {
                     success: true,
@@ -1013,6 +1127,8 @@ impl DbBackend for SqlServerBackend {
             }
             Err(err) => {
                 // Drop session on error so a stuck SHOWPLAN_TEXT ON or desynced stream isn't reused.
+                drop(session);
+                let _ = session_guard.abort_now();
                 Ok(ExplainResult {
                     success: false,
                     columns: Vec::new(),
@@ -1214,5 +1330,49 @@ mod tests {
         assert!(!should_trust_sqlserver_cert(&base_ssl(Some("verify_identity"))));
         assert!(should_trust_sqlserver_cert(&base_ssl(Some("insecure"))));
         assert!(should_trust_sqlserver_cert(&base_ssl(Some("disable"))));
+
+        // RH5: SSH-tunneled SQL Server preserves the original remote host for TLS SNI/hostname
+        // verification while dialing the local tunnel endpoint `127.0.0.1:<local_port>`.
+        let ep_ssh = build_sqlserver_endpoint(&base_ssl(None), Some("pwd"), Some(54321));
+        assert_eq!(ep_ssh.tls_host, "db.internal");
+        assert_eq!(ep_ssh.tls_port, 1433);
+        assert_eq!(ep_ssh.connect_host, "127.0.0.1");
+        assert_eq!(ep_ssh.connect_port, 54321);
+        assert!(ep_ssh.via_ssh_tunnel);
+        assert!(ep_ssh.ssl_enabled);
+        assert!(!ep_ssh.trust_cert);
+    }
+
+    #[test]
+    fn test_rm7_sqlserver_session_drop_resets_tx_state_and_emits_warning() {
+        let tx_state = StdMutex::new(SqlServerTxState {
+            manual_mode: true,
+            in_transaction: true,
+            pending_statements: 3,
+        });
+
+        let mut guard = MssqlSessionGuard::new(&tx_state);
+        let warn = guard.abort_now();
+        assert!(warn.is_some());
+        assert!(warn.unwrap().contains("未提交事务已自动回滚"));
+        {
+            let g = tx_state.lock().unwrap();
+            assert!(!g.in_transaction);
+            assert_eq!(g.pending_statements, 0);
+            assert!(g.manual_mode);
+        }
+
+        // Also verify implicit Drop resets tx_state when session was not returned.
+        {
+            let mut g = tx_state.lock().unwrap();
+            g.in_transaction = true;
+            g.pending_statements = 2;
+        }
+        {
+            let _guard = MssqlSessionGuard::new(&tx_state);
+        }
+        let g = tx_state.lock().unwrap();
+        assert!(!g.in_transaction);
+        assert_eq!(g.pending_statements, 0);
     }
 }

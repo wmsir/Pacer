@@ -568,6 +568,7 @@ import {
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type FormRules } from 'element-plus'
 import request from '../utils/request'
+import { encryptPasswordForSubmit } from '../utils/authCrypto'
 import {
   SYSTEM_PERMISSION_TREE,
   PRESET_PERMISSION_PACKAGES,
@@ -1032,12 +1033,16 @@ const handleResetPassword = async () => {
   if (!currentResetUser.value?.id) return
   resetLoading.value = true
   try {
+    const encryptedPassword = await encryptPasswordForSubmit(newPassword.value, true)
     await request.post(`/v1/user/${currentResetUser.value.id}/reset-password`, {
-      newPassword: newPassword.value
+      newPassword: encryptedPassword
     })
-    ElMessage.success(`用户【${currentResetUser.value.realName}】密码已成功重置为: ${newPassword.value}`)
+    ElMessage.success(`用户【${currentResetUser.value.realName}】密码已成功重置`)
     resetDialogVisible.value = false
-  } catch (error) {
+  } catch (error: any) {
+    if (!error?.__toastShown) {
+      ElMessage.error(error?.message || '重置密码失败')
+    }
     console.error('Reset password error', error)
   } finally {
     resetLoading.value = false

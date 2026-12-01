@@ -56,27 +56,50 @@ public class TargetDataSourceManager {
         Long instanceId = instance != null ? instance.getId() : null;
         String cacheKey = (instanceId != null ? instanceId : "adhoc") + "|" + dbType + "|" + safeUrl + "|" + user + "|" + shortHash(pwd);
 
+        HikariDataSource ds = acquirePool(instanceId, dbType, safeUrl, user, pwd, cacheKey);
+        try {
+            return ds.getConnection();
+        } catch (SQLException ex) {
+            if (ds.isClosed() || (ex.getMessage() != null && ex.getMessage().toLowerCase(Locale.ROOT).contains("has been closed"))) {
+                log.debug("Target HikariDataSource was concurrently evicted/closed for instance {}; retrying once", instanceId);
+                HikariDataSource retryDs = acquirePool(instanceId, dbType, safeUrl, user, pwd, cacheKey);
+                return retryDs.getConnection();
+            }
+            throw ex;
+        }
+    }
+
+    private HikariDataSource acquirePool(Long instanceId, String dbType, String safeUrl, String user, String pwd, String cacheKey) {
+        List<HikariDataSource> toClose = new ArrayList<>();
         HikariDataSource ds;
         synchronized (poolCache) {
-            evictIdlePoolsLocked();
+            evictIdlePoolsLocked(toClose);
             PoolEntry existing = poolCache.get(cacheKey);
             if (existing != null && !existing.dataSource.isClosed()) {
                 existing.lastUsedAt = System.currentTimeMillis();
                 ds = existing.dataSource;
             } else {
+                if (existing != null) {
+                    poolCache.remove(cacheKey);
+                    toClose.add(existing.dataSource);
+                }
                 while (poolCache.size() >= MAX_POOLS) {
                     Iterator<Map.Entry<String, PoolEntry>> it = poolCache.entrySet().iterator();
                     if (!it.hasNext()) break;
                     Map.Entry<String, PoolEntry> eldest = it.next();
                     it.remove();
-                    closeQuietly(eldest.getValue().dataSource);
+                    toClose.add(eldest.getValue().dataSource);
                 }
                 HikariDataSource created = createPool(instanceId, dbType, safeUrl, user, pwd);
                 poolCache.put(cacheKey, new PoolEntry(instanceId, created));
                 ds = created;
             }
         }
-        return ds.getConnection();
+        // BM5: 严禁在 synchronized 锁内同步关闭连接池，统一在释放锁后静默关闭
+        for (HikariDataSource old : toClose) {
+            closeQuietly(old);
+        }
+        return ds;
     }
 
     /**
@@ -117,14 +140,14 @@ public class TargetDataSourceManager {
         }
     }
 
-    private void evictIdlePoolsLocked() {
+    private void evictIdlePoolsLocked(List<HikariDataSource> toClose) {
         long now = System.currentTimeMillis();
         Iterator<Map.Entry<String, PoolEntry>> it = poolCache.entrySet().iterator();
         while (it.hasNext()) {
             PoolEntry entry = it.next().getValue();
             if (entry.dataSource.isClosed() || (now - entry.lastUsedAt) > IDLE_EVICT_MILLIS) {
                 it.remove();
-                closeQuietly(entry.dataSource);
+                toClose.add(entry.dataSource);
             }
         }
     }
@@ -135,7 +158,7 @@ public class TargetDataSourceManager {
         config.setJdbcUrl(safeUrl);
         config.setUsername(username);
         config.setPassword(password);
-        config.setDriverClassName(resolveDriverClassName(dbType));
+        config.setDriverClassName(resolveDriverClassName(dbType, safeUrl));
         config.setMaximumPoolSize(4);
         config.setMinimumIdle(0);
         config.setConnectionTimeout(3500L);
@@ -146,16 +169,38 @@ public class TargetDataSourceManager {
     }
 
     public static String resolveDriverClassName(String dbType) {
+        return resolveDriverClassName(dbType, null);
+    }
+
+    public static String resolveDriverClassName(String dbType, String jdbcUrl) {
         if (dbType == null) return "com.mysql.cj.jdbc.Driver";
         return switch (dbType.toLowerCase(Locale.ROOT)) {
             case "dameng" -> "dm.jdbc.driver.DmDriver";
             case "oracle" -> "oracle.jdbc.OracleDriver";
             case "postgresql", "postgres" -> "org.postgresql.Driver";
-            case "opengauss" -> "org.opengauss.Driver";
+            case "opengauss" -> isClassAvailable("org.opengauss.Driver")
+                    ? "org.opengauss.Driver"
+                    : "org.postgresql.Driver";
             case "kingbase" -> "com.kingbase8.Driver";
-            case "oceanbase" -> "com.alipay.oceanbase.jdbc.Driver";
+            case "oceanbase" -> {
+                if (jdbcUrl != null && jdbcUrl.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:mysql://")) {
+                    yield "com.mysql.cj.jdbc.Driver";
+                }
+                yield isClassAvailable("com.alipay.oceanbase.jdbc.Driver")
+                        ? "com.alipay.oceanbase.jdbc.Driver"
+                        : "com.mysql.cj.jdbc.Driver";
+            }
             default -> "com.mysql.cj.jdbc.Driver";
         };
+    }
+
+    private static boolean isClassAvailable(String className) {
+        try {
+            Class.forName(className, false, TargetDataSourceManager.class.getClassLoader());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void closeQuietly(HikariDataSource ds) {

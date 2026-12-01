@@ -37,18 +37,26 @@ public class SqlAffectedRowsParser {
     );
 
     /**
-     * 解析完整 SQL 脚本中的所有语句及预期影响行数
-     *
-     * @param script 包含多条 SQL 的脚本
-     * @return 解析后的语句列表
+     * 解析完整 SQL 脚本中的所有语句及预期影响行数（默认 MySQL 模式）
      */
     public static List<ParsedSqlStatement> parseScript(String script) {
+        return parseScript(script, "mysql");
+    }
+
+    /**
+     * 方言感知解析完整 SQL 脚本中的所有语句及预期影响行数
+     *
+     * @param script 包含多条 SQL 的脚本
+     * @param dbType 目标数据库方言
+     * @return 解析后的语句列表
+     */
+    public static List<ParsedSqlStatement> parseScript(String script, String dbType) {
         List<ParsedSqlStatement> result = new ArrayList<>();
         if (script == null || script.trim().isEmpty()) {
             return result;
         }
 
-        List<String> rawStatements = SqlSplitUtils.split(script);
+        List<String> rawStatements = SqlSplitUtils.split(script, dbType);
         Integer pendingExpectedRows = null;
 
         for (String rawStmt : rawStatements) {
@@ -240,11 +248,15 @@ public class SqlAffectedRowsParser {
      * 严格校验回滚 SQL 文本的合法性以及与执行脚本的目标表关联一致性
      */
     public static RollbackValidationResult validateRollbackSql(String execSql, String rollbackSql) {
+        return validateRollbackSql(execSql, rollbackSql, "mysql");
+    }
+
+    public static RollbackValidationResult validateRollbackSql(String execSql, String rollbackSql, String dbType) {
         if (rollbackSql == null || rollbackSql.trim().isEmpty()) {
             return RollbackValidationResult.builder().valid(true).matched(true).message("未提供回滚 SQL").build();
         }
 
-        List<ParsedSqlStatement> rollbackStmts = parseScript(rollbackSql);
+        List<ParsedSqlStatement> rollbackStmts = parseScript(rollbackSql, dbType);
         for (ParsedSqlStatement st : rollbackStmts) {
             if ("UNKNOWN".equals(st.getStatementType())) {
                 String snippet = st.getRawSql().length() > 30 ? st.getRawSql().substring(0, 30) + "..." : st.getRawSql();

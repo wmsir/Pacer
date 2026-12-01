@@ -141,6 +141,19 @@ public class BoundedTtlCache<K, V> {
         return map.size();
     }
 
+    /**
+     * 返回当前未过期条目的只读快照（用于按租户前缀遍历而不暴露内部锁）
+     */
+    public synchronized Map<K, V> snapshot() {
+        long now = System.currentTimeMillis();
+        evictExpired(now);
+        Map<K, V> copy = new LinkedHashMap<>(map.size());
+        for (Map.Entry<K, Entry<V>> e : map.entrySet()) {
+            copy.put(e.getKey(), e.getValue().value);
+        }
+        return copy;
+    }
+
     private void maybeEvictExpired(long now) {
         if ((++opCounter & 0xFFL) == 0L || map.size() >= maxSize) {
             evictExpired(now);

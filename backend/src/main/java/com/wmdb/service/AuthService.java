@@ -156,7 +156,10 @@ public class AuthService {
 
         boolean codeValid = verificationCodeStore.verifyAndConsumeSmsCode(normalizedPhone, trimmedCode, isDevEnvironment());
         if (!codeValid) {
-            recordLoginFailure(lockoutKey);
+            int failures = recordLoginFailure(lockoutKey);
+            if (failures >= MAX_LOGIN_FAILURES) {
+                verificationCodeStore.invalidateSmsCode(normalizedPhone);
+            }
             throw new BusinessException("A0400", "验证码错误或已过期");
         }
         clearLoginFailures(lockoutKey);
@@ -204,27 +207,12 @@ public class AuthService {
         return token;
     }
 
-    private static boolean isLikelySm2Cipher(String value) {
-        if (value == null) return false;
-        String trimmed = value.trim();
-        if (trimmed.length() < 130) return false;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char c = trimmed.charAt(i);
-            boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!isHex) return false;
-        }
-        return true;
+    public static boolean isLikelySm2Cipher(String value) {
+        return SmUtils.isLikelySm2Cipher(value);
     }
 
-    private static String resolvePlainPassword(String encryptedPassword) {
-        if (!isLikelySm2Cipher(encryptedPassword)) {
-            return encryptedPassword;
-        }
-        try {
-            return SmUtils.sm2Decrypt(encryptedPassword);
-        } catch (Exception e) {
-            return encryptedPassword;
-        }
+    public static String resolvePlainPassword(String encryptedPassword) {
+        return SmUtils.decryptPasswordFailClosed(encryptedPassword);
     }
 
     private static boolean isBcryptHash(String value) {
@@ -507,9 +495,16 @@ public class AuthService {
             if (!EMAIL_PATTERN.matcher(trimEmail).matches()) {
                 throw new BusinessException("A0400", "请输入有效的电子邮箱地址");
             }
+            String resetLockKey = "reset:email:" + trimEmail;
+            checkAccountNotLocked(resetLockKey);
             if (!verificationCodeStore.verifyAndConsumeEmailCode(trimEmail, trimCode, isDevEnvironment())) {
+                int failures = recordLoginFailure(resetLockKey);
+                if (failures >= MAX_LOGIN_FAILURES) {
+                    verificationCodeStore.invalidateEmailCode(trimEmail);
+                }
                 throw new BusinessException("A0400", "邮箱验证码错误或已失效，请重新获取");
             }
+            clearLoginFailures(resetLockKey);
             users = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("email", trimEmail));
             if (users == null || users.isEmpty()) {
                 throw new BusinessException("A0404", "未找到与该邮箱绑定的通行证账号");
@@ -518,9 +513,16 @@ public class AuthService {
             if (!PHONE_PATTERN.matcher(trimTarget).matches()) {
                 throw new BusinessException("A0400", "请输入正确的 11 位手机号码或电子邮箱");
             }
+            String resetLockKey = "reset:phone:" + trimTarget;
+            checkAccountNotLocked(resetLockKey);
             if (!verificationCodeStore.verifyAndConsumeSmsCode(trimTarget, trimCode, isDevEnvironment())) {
+                int failures = recordLoginFailure(resetLockKey);
+                if (failures >= MAX_LOGIN_FAILURES) {
+                    verificationCodeStore.invalidateSmsCode(trimTarget);
+                }
                 throw new BusinessException("A0400", "手机短信验证码错误或已失效，请重新获取");
             }
+            clearLoginFailures(resetLockKey);
             users = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("phone", trimTarget));
             if (users == null || users.isEmpty()) {
                 throw new BusinessException("A0404", "未找到与该手机号绑定的通行证账号");
@@ -674,21 +676,26 @@ public class AuthService {
         }
     }
 
-    private void recordLoginFailure(String key) {
+    private int recordLoginFailure(String key) {
         Integer count = accountFailureCache.merge(key, 1, LOCKOUT_WINDOW_MILLIS, Integer::sum);
+        int effectiveCount = count != null ? count : 1;
         if (redisTemplate != null) {
             try {
                 String rKey = "login_fail:" + key;
                 Long next = redisTemplate.opsForValue().increment(rKey);
-                if (next != null && next == 1L) {
-                    redisTemplate.expire(rKey, 15, TimeUnit.MINUTES);
+                if (next != null) {
+                    if (next == 1L) {
+                        redisTemplate.expire(rKey, 15, TimeUnit.MINUTES);
+                    }
+                    effectiveCount = Math.max(effectiveCount, next.intValue());
                 }
             } catch (Exception ignored) {
             }
         }
-        if (count != null && count >= MAX_LOGIN_FAILURES) {
-            log.warn("[AuthSecurity] Account temporarily locked after {} failed attempts: {}", count, key);
+        if (effectiveCount >= MAX_LOGIN_FAILURES) {
+            log.warn("[AuthSecurity] Account temporarily locked after {} failed attempts: {}", effectiveCount, key);
         }
+        return effectiveCount;
     }
 
     private void clearLoginFailures(String key) {

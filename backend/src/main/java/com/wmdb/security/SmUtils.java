@@ -4,6 +4,7 @@ import cn.hutool.crypto.SmUtil;
 import cn.hutool.crypto.asymmetric.KeyType;
 import cn.hutool.crypto.asymmetric.SM2;
 import cn.hutool.crypto.symmetric.SymmetricCrypto;
+import com.wmdb.exception.BusinessException;
 import org.bouncycastle.crypto.engines.SM2Engine;
 
 import java.nio.charset.StandardCharsets;
@@ -55,10 +56,73 @@ public class SmUtils {
     }
 
     /**
-     * 获取前端使用的 SM2 公钥
+     * 当前环境是否已启用 SM2 传输加密
+     */
+    public static boolean isSm2Enabled() {
+        return sm2Instance != null && activePublicKeyHex != null && !activePublicKeyHex.isEmpty();
+    }
+
+    /**
+     * 获取前端使用的 SM2 公钥（禁用时返回空串）
      */
     public static String getSm2PublicKey() {
-        return activePublicKeyHex != null ? activePublicKeyHex : "";
+        return isSm2Enabled() ? activePublicKeyHex : "";
+    }
+
+    /**
+     * 判断输入值是否疑似前端 SM2 十六进制密文（>= 130 位十六进制字符）
+     */
+    public static boolean isLikelySm2Cipher(String value) {
+        if (value == null) return false;
+        String trimmed = value.trim();
+        if (trimmed.length() < 130) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!isHex) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Fail-Closed 密码解密：若输入为疑似 SM2 密文，必须在 SM2 可用且解密成功时才返回明文；
+     * 若 SM2 未启用或密钥不匹配/密文损坏，直接抛出 BusinessException，绝不回退使用原始密文字符串进行哈希或比对。
+     */
+    public static String decryptPasswordFailClosed(String incomingPassword) {
+        if (incomingPassword == null || incomingPassword.isEmpty()) {
+            return incomingPassword;
+        }
+        if (!isLikelySm2Cipher(incomingPassword)) {
+            return incomingPassword;
+        }
+        if (!isSm2Enabled()) {
+            throw new BusinessException("A0400", "密码加密通道未就绪或密钥不匹配，请刷新页面后重试");
+        }
+        try {
+            String plain = sm2Decrypt(incomingPassword);
+            if (plain == null) {
+                throw new BusinessException("A0400", "密码加密通道未就绪或密钥不匹配，请刷新页面后重试");
+            }
+            return plain;
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new BusinessException("A0400", "密码加密通道未就绪或密钥不匹配，请刷新页面后重试");
+        }
+    }
+
+    /**
+     * SM2 加密（主要用于测试与服务端自检）
+     */
+    public static String sm2Encrypt(String plainText) {
+        if (plainText == null || plainText.isEmpty()) {
+            return plainText;
+        }
+        SM2 instance = sm2Instance;
+        if (instance == null) {
+            throw new IllegalStateException("SM2 transport key is not configured");
+        }
+        return instance.encryptHex(plainText, KeyType.PublicKey);
     }
 
     /**

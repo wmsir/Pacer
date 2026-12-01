@@ -1,6 +1,5 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import monacoEditorPlugin from 'vite-plugin-monaco-editor'
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => ({
@@ -12,18 +11,14 @@ export default defineConfig(({ mode }) => ({
           {
             name: 'pacer-harmony-strip-web-assistant',
             transformIndexHtml(html: string) {
-              return html
-                .replace(/<style>[\s\S]*?pacer-assistant-pill[\s\S]*?<\/style>/i, '')
-                .replace(/<div\s+id="pacerGlobalAssistant"[\s\S]*?<\/div>\s*<script>[\s\S]*?btnHidePacerAssistant[\s\S]*?<\/script>/i, '')
+              return html.replace(
+                /<!--\s*PACER_WEB_ONLY_START\s*-->[\s\S]*?<!--\s*PACER_WEB_ONLY_END\s*-->\s*/g,
+                ''
+              )
             }
           }
         ]
-      : []),
-    (monacoEditorPlugin as any).default({
-      languageWorkers: mode === 'harmony'
-        ? ['editorWorkerService', 'json']
-        : ['editorWorkerService', 'css', 'html', 'json', 'typescript']
-    })
+      : [])
   ],
   server: {
     host: '0.0.0.0',

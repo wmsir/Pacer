@@ -3,14 +3,21 @@ package com.wmdb.service;
 import com.alibaba.druid.DbType;
 import com.alibaba.druid.sql.SQLUtils;
 import com.alibaba.druid.sql.ast.SQLStatement;
+import com.alibaba.druid.sql.ast.statement.SQLCallStatement;
+import com.alibaba.druid.sql.ast.statement.SQLDDLStatement;
+import com.alibaba.druid.sql.ast.statement.SQLDeleteStatement;
 import com.alibaba.druid.sql.ast.statement.SQLDescribeStatement;
+import com.alibaba.druid.sql.ast.statement.SQLExplainAnalyzeStatement;
 import com.alibaba.druid.sql.ast.statement.SQLExplainStatement;
+import com.alibaba.druid.sql.ast.statement.SQLInsertStatement;
+import com.alibaba.druid.sql.ast.statement.SQLMergeStatement;
+import com.alibaba.druid.sql.ast.statement.SQLReplaceStatement;
 import com.alibaba.druid.sql.ast.statement.SQLSelectQueryBlock;
 import com.alibaba.druid.sql.ast.statement.SQLSelectStatement;
 import com.alibaba.druid.sql.ast.statement.SQLShowStatement;
+import com.alibaba.druid.sql.ast.statement.SQLUpdateStatement;
 import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlExplainStatement;
-import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlSelectQueryBlock;
-import com.alibaba.druid.sql.dialect.mysql.visitor.MySqlASTVisitorAdapter;
+import com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter;
 import com.alibaba.druid.sql.visitor.SchemaStatVisitor;
 import com.alibaba.druid.stat.TableStat;
 import com.wmdb.exception.BusinessException;
@@ -87,13 +94,17 @@ public class SqlQueryService {
         if (sql == null || sql.trim().isEmpty()) {
             throw new BusinessException("A0400", "请输入待分析执行计划的 SQL 语句");
         }
+        SysUser currentUser = privilegeGuard.requireAuthenticatedUser();
+        DbInstance instance = dbInstanceService.requireInstanceAccess(instanceId, currentUser);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+
         String stripped = stripLeadingComments(sql.trim());
         String explainSql = stripped;
         if (!explainSql.toUpperCase(Locale.ROOT).startsWith("EXPLAIN")) {
-            validateReadOnlySql(stripped, false);
+            validateReadOnlySql(stripped, false, dbType);
             explainSql = "EXPLAIN " + stripped;
         } else {
-            validateReadOnlySql(stripped, true);
+            validateReadOnlySql(stripped, true, dbType);
         }
         return executeQueryInternal(instanceId, dbName, explainSql, 100, true);
     }
@@ -112,15 +123,15 @@ public class SqlQueryService {
             throw new BusinessException("A0400", "请输入待执行的 SQL 查询语句");
         }
 
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
         String trimmedSql = stripLeadingComments(sql.trim());
-        validateReadOnlySql(trimmedSql, isExplain);
+        validateReadOnlySql(trimmedSql, isExplain, dbType);
 
         int maxLimit = limit != null && limit > 0 && limit <= 1000 ? limit : 200;
         long startTime = System.currentTimeMillis();
 
         String password = dbInstanceService.resolvePassword(instance);
         String targetDb = JdbcUrlSecurityValidator.validateDbName(dbName);
-        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
 
         boolean hasSlave = instance.getReadOnlyJdbcUrl() != null && !instance.getReadOnlyJdbcUrl().trim().isEmpty();
         boolean isRoutedToSlave = hasSlave;
@@ -307,17 +318,38 @@ public class SqlQueryService {
         return s;
     }
 
+    public static DbType resolveDruidDbType(String dbType) {
+        if (dbType == null || dbType.trim().isEmpty()) {
+            return DbType.mysql;
+        }
+        return switch (dbType.trim().toLowerCase(Locale.ROOT)) {
+            case "postgresql", "postgres", "pg", "opengauss", "kingbase" -> DbType.postgresql;
+            case "oracle" -> DbType.oracle;
+            case "dameng", "dm" -> DbType.dm;
+            case "sqlite" -> DbType.sqlite;
+            case "mssql", "sqlserver" -> DbType.sqlserver;
+            default -> DbType.mysql;
+        };
+    }
+
     /**
-     * S5: 严格 Fail-Closed 只读 SQL 校验（词法拆分单语句 + Druid AST 全覆盖校验）
+     * S5/BH2: 严格 Fail-Closed 只读 SQL 校验（默认 MySQL 模式，保持向后兼容）
      */
     public static void validateReadOnlySql(String sql, boolean allowExplain) {
+        validateReadOnlySql(sql, allowExplain, "mysql");
+    }
+
+    /**
+     * S5/BH2: 方言感知严格 Fail-Closed 只读 SQL 校验（方言词法拆分 + 去注释防 EXPLAIN ANALYZE 绕过 + 对应方言 Druid AST 全覆盖校验）
+     */
+    public static void validateReadOnlySql(String sql, boolean allowExplain, String dbType) {
         String clean = stripLeadingComments(sql);
         if (clean.isEmpty()) {
             throw new BusinessException("A0400", "SQL 查询语句不能为空");
         }
 
-        // 1. 使用词法完整的 SqlSplitUtils 切分，防止 /* ' */ 注释脱同步隐藏多语句
-        List<String> splitStmts = SqlSplitUtils.split(clean);
+        // 1. 使用方言感知的 SqlSplitUtils 切分，防止注释引号脱同步或 PostgreSQL \' 逃逸隐藏多语句
+        List<String> splitStmts = SqlSplitUtils.split(clean, dbType);
         if (splitStmts.size() != 1) {
             throw new BusinessException("A0403", "安全管控拦截：只读查询控制台仅允许单条只读语句，禁止多语句拼接执行！");
         }
@@ -332,18 +364,26 @@ public class SqlQueryService {
             throw new BusinessException("A0403", "安全管控拦截：只读查询禁止使用 MySQL 可执行条件注释 /*! ... */！");
         }
 
-        String upper = single.toUpperCase(Locale.ROOT);
-        if (upper.matches("(?is).*\\bINTO\\s+(OUTFILE|DUMPFILE)\\b.*")) {
+        // 剥离所有 SQL 注释（保留字面量内部文本），彻底杜绝 EXPLAIN /*x*/ ANALYZE / EXPLAIN (/*x*/ ANALYZE) 绕过
+        String noComments = SqlSplitUtils.stripComments(single, dbType).trim();
+        String upperNoComments = noComments.toUpperCase(Locale.ROOT);
+        if (upperNoComments.matches("(?is).*\\bINTO\\s+(OUTFILE|DUMPFILE)\\b.*")) {
             throw new BusinessException("A0403", "安全管控拦截：禁止使用 INTO OUTFILE / DUMPFILE！");
         }
-        if (upper.matches("(?is)^EXPLAIN\\s+(?:FORMAT\\s*=\\s*\\w+\\s+)?ANALYZE\\b.*")) {
-            throw new BusinessException("A0403", "安全管控拦截：禁止在只读查询中执行 EXPLAIN ANALYZE！");
+        if (upperNoComments.matches("(?is)^EXPLAIN\\b.*")) {
+            if (!allowExplain) {
+                throw new BusinessException("A0403", "安全管控拦截：当前查询入口禁止直接执行 EXPLAIN 语句，请使用执行计划分析入口！");
+            }
+            if (containsExplainAnalyzeHeader(upperNoComments)) {
+                throw new BusinessException("A0403", "安全管控拦截：禁止在只读查询中执行 EXPLAIN ANALYZE！");
+            }
         }
 
-        // 2. 强制 Druid AST 解析（解析失败或非单条语句一律 fail-closed 拦截）
+        // 2. 强制按目标方言执行 Druid AST 解析（解析失败或非单条语句一律 fail-closed 拦截）
+        DbType druidDbType = resolveDruidDbType(dbType);
         List<SQLStatement> parsed;
         try {
-            parsed = SQLUtils.parseStatements(single, DbType.mysql);
+            parsed = SQLUtils.parseStatements(single, druidDbType);
         } catch (Exception parseEx) {
             throw new BusinessException("A0403", "安全管控拦截：SQL 语法无法通过只读 AST 校验，已拒绝执行！");
         }
@@ -351,25 +391,88 @@ public class SqlQueryService {
             throw new BusinessException("A0403", "安全管控拦截：仅允许单条合法只读 SQL 语句！");
         }
 
-        validateReadOnlyAstStatement(parsed.get(0));
+        validateReadOnlyAstStatement(parsed.get(0), allowExplain, druidDbType, upperNoComments);
     }
 
-    private static void validateReadOnlyAstStatement(SQLStatement stmt) {
-        if (stmt instanceof SQLSelectStatement selectStmt) {
-            selectStmt.accept(new MySqlASTVisitorAdapter() {
-                @Override
-                public boolean visit(MySqlSelectQueryBlock qb) {
-                    checkQueryBlockReadOnly(qb);
-                    return true;
-                }
+    private static boolean containsExplainAnalyzeHeader(String upperNoComments) {
+        if (upperNoComments.matches("(?is)^EXPLAIN\\s+(?:FORMAT\\s*=\\s*\\w+\\s+)?ANALYZE\\b.*")) {
+            return true;
+        }
+        if (upperNoComments.matches("(?is)^EXPLAIN\\s*\\([^)]*\\bANALYZE\\b[^)]*\\).*")) {
+            return true;
+        }
+        // 提取 EXPLAIN 与首个内层查询关键词 (SELECT / WITH / TABLE / VALUES) 之间的头部选项
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\b(SELECT|WITH|TABLE|VALUES)\\b")
+                .matcher(upperNoComments);
+        String header = m.find() ? upperNoComments.substring(0, m.start()) : upperNoComments;
+        return header.matches("(?is)^EXPLAIN\\b.*\\bANALYZE\\b.*");
+    }
 
+    private static boolean isExplainAnalyzeAst(SQLExplainStatement explainStmt) {
+        if (explainStmt == null) {
+            return false;
+        }
+        if ("ANALYZE".equalsIgnoreCase(explainStmt.getType())) {
+            return true;
+        }
+        if (explainStmt.getFormat() != null && explainStmt.getFormat().toUpperCase(Locale.ROOT).contains("ANALYZE")) {
+            return true;
+        }
+        // 兼容可能携带 isAnalyze() 方法的方言子类
+        try {
+            java.lang.reflect.Method m = explainStmt.getClass().getMethod("isAnalyze");
+            Object res = m.invoke(explainStmt);
+            if (Boolean.TRUE.equals(res)) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static void validateReadOnlyAstStatement(SQLStatement stmt, boolean allowExplain, DbType druidDbType, String upperNoComments) {
+        if (stmt instanceof SQLExplainAnalyzeStatement) {
+            throw new BusinessException("A0403", "安全管控拦截：禁止在只读查询中执行 EXPLAIN ANALYZE！");
+        }
+        if (stmt instanceof SQLSelectStatement selectStmt) {
+            selectStmt.accept(new SQLASTVisitorAdapter() {
                 @Override
                 public boolean visit(SQLSelectQueryBlock qb) {
                     checkQueryBlockReadOnly(qb);
                     return true;
                 }
+
+                @Override
+                public boolean visit(SQLInsertStatement x) {
+                    throw new BusinessException("A0403", "安全管控拦截：检测到 SELECT/CTE 子查询包含 INSERT 写入操作！");
+                }
+
+                @Override
+                public boolean visit(SQLUpdateStatement x) {
+                    throw new BusinessException("A0403", "安全管控拦截：检测到 SELECT/CTE 子查询包含 UPDATE 写入操作！");
+                }
+
+                @Override
+                public boolean visit(SQLDeleteStatement x) {
+                    throw new BusinessException("A0403", "安全管控拦截：检测到 SELECT/CTE 子查询包含 DELETE 写入操作！");
+                }
+
+                @Override
+                public boolean visit(SQLReplaceStatement x) {
+                    throw new BusinessException("A0403", "安全管控拦截：检测到 SELECT/CTE 子查询包含 REPLACE 写入操作！");
+                }
+
+                @Override
+                public boolean visit(SQLMergeStatement x) {
+                    throw new BusinessException("A0403", "安全管控拦截：检测到 SELECT/CTE 子查询包含 MERGE 写入操作！");
+                }
+
+                @Override
+                public boolean visit(SQLCallStatement x) {
+                    throw new BusinessException("A0403", "安全管控拦截：检测到只读查询包含存储过程调用！");
+                }
             });
-            SchemaStatVisitor visitor = SQLUtils.createSchemaStatVisitor(DbType.mysql);
+            SchemaStatVisitor visitor = SQLUtils.createSchemaStatVisitor(druidDbType);
             selectStmt.accept(visitor);
             for (TableStat stat : visitor.getTables().values()) {
                 if (stat.getInsertCount() > 0 || stat.getUpdateCount() > 0 || stat.getDeleteCount() > 0
@@ -384,17 +487,29 @@ public class SqlQueryService {
             return;
         }
         if (stmt instanceof SQLExplainStatement explainStmt) {
-            // MySQL 中 DESC table / DESCRIBE table / EXPLAIN table 在 Druid 解析为 MySqlExplainStatement (tableName 非空且 inner statement 为空)
+            if (isExplainAnalyzeAst(explainStmt) || containsExplainAnalyzeHeader(upperNoComments)) {
+                throw new BusinessException("A0403", "安全管控拦截：禁止在只读查询中执行 EXPLAIN ANALYZE！");
+            }
+            // MySQL 中 DESC table / DESCRIBE table 在 Druid 解析为 MySqlExplainStatement (isDescribe=true, tableName 非空且 inner 为空)
             if (explainStmt instanceof MySqlExplainStatement mysqlExplain
                     && mysqlExplain.getStatement() == null
                     && mysqlExplain.getTableName() != null) {
+                if (mysqlExplain.isDescribe() || upperNoComments.startsWith("DESC ") || upperNoComments.startsWith("DESCRIBE ")) {
+                    return;
+                }
+                if (!allowExplain) {
+                    throw new BusinessException("A0403", "安全管控拦截：当前查询入口禁止直接执行 EXPLAIN 语句！");
+                }
                 return;
             }
+            if (!allowExplain) {
+                throw new BusinessException("A0403", "安全管控拦截：当前查询入口禁止直接执行 EXPLAIN 语句，请使用执行计划分析入口！");
+            }
             SQLStatement inner = explainStmt.getStatement();
-            if (!(inner instanceof SQLSelectStatement)) {
+            if (!(inner instanceof SQLSelectStatement) || inner instanceof SQLDDLStatement) {
                 throw new BusinessException("A0403", "安全管控拦截：EXPLAIN 仅允许分析只读 SELECT 查询语句！");
             }
-            validateReadOnlyAstStatement(inner);
+            validateReadOnlyAstStatement(inner, false, druidDbType, upperNoComments);
             return;
         }
 

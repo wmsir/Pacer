@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
@@ -72,26 +73,31 @@ impl ClickHouseBackend {
             .filter(|s| !s.is_empty())
             .unwrap_or("localhost");
         let port = config.port.unwrap_or(8123);
+        let jdbc_low = config.jdbc_url.to_ascii_lowercase();
         let use_ssl = config.ssl.as_ref().is_some_and(|s| s.enabled)
-            || config.jdbc_url.to_ascii_lowercase().contains("ssl=true")
+            || jdbc_low.contains("ssl=true")
+            || jdbc_low.starts_with("https://")
+            || jdbc_low.starts_with("jdbc:clickhouse:https://")
             || port == 8443;
 
         let ssh_tunnel = match config.ssh.as_ref().filter(|s| s.enabled) {
             Some(ssh_cfg) => Some(open_ssh_tunnel(ssh_cfg, host, port).await?),
             None => None,
         };
-        let (connect_host, connect_port) = match &ssh_tunnel {
-            Some(t) => ("127.0.0.1", t.local_port()),
-            None => (host, port),
-        };
-
-        let scheme = if use_ssl { "https" } else { "http" };
-        let base_url = format!("{scheme}://{connect_host}:{connect_port}/");
+        let tunnel_local_port = ssh_tunnel.as_ref().map(SshTunnelHandle::local_port);
         let ssl_mode_low = config
             .ssl
             .as_ref()
             .and_then(|s| s.mode.as_deref())
             .map(|m| m.trim().to_ascii_lowercase());
+        let transport = resolve_clickhouse_transport(
+            host,
+            port,
+            use_ssl,
+            tunnel_local_port,
+            ssl_mode_low.as_deref(),
+        );
+        let base_url = transport.base_url;
         let ca_path = config
             .ssl
             .as_ref()
@@ -102,11 +108,10 @@ impl ClickHouseBackend {
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8));
-        if connect_host.eq_ignore_ascii_case("localhost")
-            || connect_host == "127.0.0.1"
-            || connect_host == "::1"
-            || connect_host == "[::1]"
-        {
+        if let Some((ref resolve_domain, resolve_addr)) = transport.resolve_override {
+            builder = builder.resolve(resolve_domain, resolve_addr);
+        }
+        if transport.bypass_proxy {
             // Never route loopback or SSH-tunnel ClickHouse connections through system HTTP_PROXY.
             builder = builder.no_proxy();
         }
@@ -120,12 +125,11 @@ impl ClickHouseBackend {
                 })?;
                 builder = builder.add_root_certificate(cert);
             }
-            let mode_ref = ssl_mode_low.as_deref();
-            if should_skip_ch_tls_verify(mode_ref) {
+            if transport.skip_cert_verify {
                 builder = builder
                     .danger_accept_invalid_certs(true)
                     .danger_accept_invalid_hostnames(true);
-            } else if should_skip_ch_tls_hostname(mode_ref) {
+            } else if transport.skip_hostname_verify {
                 builder = builder.danger_accept_invalid_hostnames(true);
             }
         }
@@ -299,6 +303,79 @@ fn normalize_ch_value(val: Value) -> Value {
             }
         }
         other => other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClickHouseTransport {
+    base_url: String,
+    resolve_override: Option<(String, SocketAddr)>,
+    bypass_proxy: bool,
+    skip_cert_verify: bool,
+    skip_hostname_verify: bool,
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    host.trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .is_ok()
+}
+
+fn resolve_clickhouse_transport(
+    original_host: &str,
+    original_port: u16,
+    use_ssl: bool,
+    ssh_local_port: Option<u16>,
+    ssl_mode: Option<&str>,
+) -> ClickHouseTransport {
+    let scheme = if use_ssl { "https" } else { "http" };
+    let trimmed_mode = ssl_mode.map(str::trim).filter(|s| !s.is_empty());
+    let skip_cert_verify = should_skip_ch_tls_verify(trimmed_mode);
+    let mut skip_hostname_verify = should_skip_ch_tls_hostname(trimmed_mode);
+
+    if let Some(local_port) = ssh_local_port {
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], local_port));
+        if use_ssl && !is_ip_literal(original_host) {
+            // RH5: Keep the real DB hostname in the HTTPS URL and override DNS resolution to
+            // 127.0.0.1:<local_port> so TLS SNI and hostname verification validate against
+            // `original_host` rather than failing against "127.0.0.1".
+            return ClickHouseTransport {
+                base_url: format!("https://{original_host}:{local_port}/"),
+                resolve_override: Some((original_host.to_string(), local_addr)),
+                bypass_proxy: true,
+                skip_cert_verify,
+                skip_hostname_verify,
+            };
+        }
+        // Plaintext HTTP or IP-literal HTTPS over SSH: dial 127.0.0.1:<local_port> directly.
+        // For IP-literal HTTPS without explicit mode, default to CA-chain verification (VerifyCa).
+        if use_ssl && trimmed_mode.is_none() {
+            skip_hostname_verify = true;
+        }
+        return ClickHouseTransport {
+            base_url: format!("{scheme}://127.0.0.1:{local_port}/"),
+            resolve_override: None,
+            bypass_proxy: true,
+            skip_cert_verify,
+            skip_hostname_verify,
+        };
+    }
+
+    let formatted_host = if original_host.contains(':') && !original_host.starts_with('[') {
+        format!("[{original_host}]")
+    } else {
+        original_host.to_string()
+    };
+    let bypass_proxy = original_host.eq_ignore_ascii_case("localhost")
+        || original_host == "127.0.0.1"
+        || original_host == "::1"
+        || original_host == "[::1]";
+    ClickHouseTransport {
+        base_url: format!("{scheme}://{formatted_host}:{original_port}/"),
+        resolve_override: None,
+        bypass_proxy,
+        skip_cert_verify,
+        skip_hostname_verify,
     }
 }
 
@@ -913,10 +990,11 @@ impl DbBackend for ClickHouseBackend {
         crate::validate_explain_sql(sql, &DbEngineType::ClickHouse, self.read_only)?;
         let started = Instant::now();
         let clean = sql.trim().trim_end_matches(';');
-        let explain_sql = if clean.to_ascii_uppercase().starts_with("EXPLAIN") {
+        let stripped = crate::strip_leading_sql_comments(clean, &DbEngineType::ClickHouse);
+        let explain_sql = if crate::starts_with_sql_keyword_ci(stripped, "EXPLAIN") {
             clean.to_string()
         } else {
-            format!("EXPLAIN {clean}")
+            format!("EXPLAIN {stripped}")
         };
         match self
             .query_compact(&explain_sql, Some(db), None, Some(30))
@@ -1135,6 +1213,42 @@ mod tests {
         assert!(!should_skip_ch_tls_hostname(Some("required")));
         assert!(should_skip_ch_tls_hostname(Some("verify_ca")));
         assert!(!should_skip_ch_tls_hostname(Some("verify_identity")));
+    }
+
+    #[test]
+    fn test_rh5_clickhouse_ssh_https_preserves_original_hostname_via_resolve() {
+        // SSH + HTTPS to a domain name preserves `https://{host}:{local_port}/` + `resolve` to 127.0.0.1
+        // so SNI and hostname verification check the real DB host instead of 127.0.0.1.
+        let t = resolve_clickhouse_transport("ch.prod.internal", 8443, true, Some(54321), None);
+        assert_eq!(t.base_url, "https://ch.prod.internal:54321/");
+        assert_eq!(
+            t.resolve_override,
+            Some((
+                "ch.prod.internal".to_string(),
+                SocketAddr::from(([127, 0, 0, 1], 54321))
+            ))
+        );
+        assert!(t.bypass_proxy);
+        assert!(!t.skip_cert_verify);
+        assert!(!t.skip_hostname_verify);
+
+        // SSH + HTTPS to an IP literal dials 127.0.0.1:<local_port> directly and defaults to CA-chain validation.
+        let t_ip = resolve_clickhouse_transport("10.0.0.9", 8443, true, Some(54322), None);
+        assert_eq!(t_ip.base_url, "https://127.0.0.1:54322/");
+        assert!(t_ip.resolve_override.is_none());
+        assert!(t_ip.bypass_proxy);
+        assert!(!t_ip.skip_cert_verify);
+        assert!(t_ip.skip_hostname_verify);
+
+        // Explicit verify_identity on IP literal still enforces hostname verification.
+        let t_ip_strict = resolve_clickhouse_transport(
+            "10.0.0.9",
+            8443,
+            true,
+            Some(54322),
+            Some("verify_identity"),
+        );
+        assert!(!t_ip_strict.skip_hostname_verify);
     }
 
     #[test]

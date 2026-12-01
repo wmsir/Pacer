@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS sys_user (
   dingtalk varchar(100),
   feishu varchar(100),
   status int DEFAULT 1,
+  email_verified TINYINT DEFAULT 0,
+  phone_verified TINYINT DEFAULT 0,
   avatar_url varchar(255),
   created_at datetime DEFAULT CURRENT_TIMESTAMP,
   updated_at datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

@@ -305,15 +305,24 @@ export function countLines(text: string): number {
   return lines;
 }
 
+const PURE_FINITE_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/;
 const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]/;
+
+function neutralizeSpreadsheetFormula(s: string): string {
+  if (!PURE_FINITE_NUMBER_RE.test(s.trim()) && CSV_FORMULA_PREFIX_RE.test(s)) {
+    return `'${s}`;
+  }
+  return s;
+}
 
 /** Sanitizes a CSV header or cell against spreadsheet formula injection and applies RFC-4180 quoting. */
 export function escapeCsvCell(v: unknown): string {
   if (v === null || v === undefined) return '';
-  let s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-  if (CSV_FORMULA_PREFIX_RE.test(s)) {
-    s = `'${s}`;
+  if (typeof v === 'number') {
+    return Number.isFinite(v) ? String(v) : '';
   }
+  const raw = typeof v === 'object' ? JSON.stringify(v) : String(v);
+  const s = neutralizeSpreadsheetFormula(raw);
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -1569,8 +1578,12 @@ export function toTsv(columns: string[], rows: Record<string, unknown>[]): strin
   if (columns.length === 0) return '';
   const esc = (v: unknown) => {
     if (v === null || v === undefined) return '';
-    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
-    return s.replace(/[\t\r\n]+/g, ' ');
+    if (typeof v === 'number') {
+      return Number.isFinite(v) ? String(v) : '';
+    }
+    const raw = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    const flattened = raw.replace(/[\t\r\n]+/g, ' ');
+    return neutralizeSpreadsheetFormula(flattened);
   };
   return [
     columns.map(esc).join('\t'),

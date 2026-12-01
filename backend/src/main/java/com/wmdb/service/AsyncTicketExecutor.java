@@ -105,6 +105,7 @@ public class AsyncTicketExecutor {
             opLog.setOperationType(action);
             opLog.setNodeName(nodeName);
             opLog.setComment(comment);
+            opLog.setTenantId(TenantContextHolder.getTenantId());
             opLog.setCreatedTime(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date()));
             ticketOperationLogMapper.insert(opLog);
         } catch (Exception e) {
@@ -114,27 +115,45 @@ public class AsyncTicketExecutor {
 
     @Async("ticketExecutionExecutor")
     public void executeTicket(Long ticketId) {
-        executeTicketSync(ticketId, null, null);
+        executeTicketSync(ticketId, null, null, TenantContextHolder.peekTenantId());
+    }
+
+    @Async("ticketExecutionExecutor")
+    public void executeTicket(Long ticketId, String tenantId) {
+        executeTicketSync(ticketId, null, null, tenantId);
     }
 
     @Async("ticketExecutionExecutor")
     public void executeTicketAsync(Long ticketId, Integer batchSize, Integer intervalMs) {
-        executeTicketSync(ticketId, batchSize, intervalMs);
+        executeTicketSync(ticketId, batchSize, intervalMs, TenantContextHolder.peekTenantId());
+    }
+
+    @Async("ticketExecutionExecutor")
+    public void executeTicketAsync(Long ticketId, Integer batchSize, Integer intervalMs, String tenantId) {
+        executeTicketSync(ticketId, batchSize, intervalMs, tenantId);
     }
 
     public ExecutionResult executeTicketSync(Long ticketId) {
-        return executeTicketSync(ticketId, null, null);
+        return executeTicketSync(ticketId, null, null, TenantContextHolder.peekTenantId());
+    }
+
+    public ExecutionResult executeTicketSync(Long ticketId, Integer batchSize, Integer intervalMs) {
+        return executeTicketSync(ticketId, batchSize, intervalMs, TenantContextHolder.peekTenantId());
     }
 
     /**
-     * 执行工单逻辑（先通过数据库原子 CAS 抢占执行权，防止定时轮询与多节点重入重复执行）
+     * 执行工单逻辑（先通过数据库原子 CAS 抢占执行权，防止定时轮询与多节点重入重复执行；显式维护与恢复租户上下文）
      */
-    public ExecutionResult executeTicketSync(Long ticketId, Integer batchSize, Integer intervalMs) {
-        boolean clearedTenant = false;
-        if (TenantContextHolder.getTenantId() == null || "public".equalsIgnoreCase(TenantContextHolder.getTenantId())) {
-            TenantContextHolder.setTenantId("1");
-            clearedTenant = true;
+    public ExecutionResult executeTicketSync(Long ticketId, Integer batchSize, Integer intervalMs, String explicitTenantId) {
+        final String previousTenant = TenantContextHolder.peekTenantId();
+        String effectiveTenant = explicitTenantId;
+        if (effectiveTenant == null || effectiveTenant.trim().isEmpty() || "public".equalsIgnoreCase(effectiveTenant.trim())) {
+            effectiveTenant = previousTenant;
         }
+        if (effectiveTenant == null || effectiveTenant.trim().isEmpty() || "public".equalsIgnoreCase(effectiveTenant.trim())) {
+            effectiveTenant = "1";
+        }
+        TenantContextHolder.setTenantId(effectiveTenant.trim());
         String traceId = UUID.randomUUID().toString().replace("-", "");
         MDC.put("traceId", traceId);
 
@@ -222,7 +241,7 @@ public class AsyncTicketExecutor {
                         } catch (Exception ignored) {}
                     }
 
-                    List<String> statements = SqlSplitUtils.split(sqlContent);
+                    List<String> statements = SqlSplitUtils.split(sqlContent, instance.getDbType());
                     for (String rawSql : statements) {
                         String singleSql = SqlQueryService.stripLeadingComments(rawSql);
                         if (singleSql.isEmpty()) {
@@ -316,25 +335,62 @@ public class AsyncTicketExecutor {
             }
         } finally {
             MDC.clear();
-            if (clearedTenant) {
+            if (previousTenant != null && !previousTenant.isEmpty()) {
+                TenantContextHolder.setTenantId(previousTenant);
+            } else {
                 TenantContextHolder.clear();
             }
         }
     }
 
+    private static String truncateToMaxLen(String text, int maxLen) {
+        if (text == null) {
+            return "";
+        }
+        if (text.length() <= maxLen) {
+            return text;
+        }
+        if (maxLen <= 3) {
+            return text.substring(0, Math.max(0, maxLen));
+        }
+        return text.substring(0, maxLen - 3) + "...";
+    }
+
     private void markTicketFailed(SqlTicket ticket, String reason, long totalDuration, int totalActualRows) {
         ticket.setStatus("FAILED");
-        String safeReason = reason != null ? reason : "执行异常";
-        String shortReason = safeReason.length() > 250 ? safeReason.substring(0, 250) + "..." : safeReason;
-        ticket.setExecutionWindow("执行失败: " + shortReason);
+        String safeReason = (reason != null && !reason.trim().isEmpty()) ? reason.trim() : "执行异常";
+        String execWindow = truncateToMaxLen("执行失败: " + safeReason, 250);
+        ticket.setExecutionWindow(execWindow);
+
         String oldReason = ticket.getReason() != null ? ticket.getReason() : "";
-        if (!oldReason.contains("[执行失败报错]")) {
-            ticket.setReason(oldReason + " | [执行失败报错: " + shortReason + "]");
+        String combinedReason = oldReason.contains("[执行失败报错")
+                ? oldReason
+                : (oldReason.isEmpty()
+                        ? "[执行失败报错: " + safeReason + "]"
+                        : oldReason + " | [执行失败报错: " + safeReason + "]");
+        ticket.setReason(truncateToMaxLen(combinedReason, 250));
+
+        try {
+            sqlTicketMapper.updateById(ticket);
+        } catch (Exception updateEx) {
+            log.error("Full FAILED metadata update failed for ticket #{}, executing minimal status-only FAILED update: {}",
+                    ticket.getId(), updateEx.getMessage());
+            try {
+                sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
+                        .eq("id", ticket.getId())
+                        .set("status", "FAILED"));
+            } catch (Exception fallbackEx) {
+                log.error("Minimal status-only FAILED update failed for ticket #{}: {}", ticket.getId(), fallbackEx.getMessage());
+            }
         }
-        sqlTicketMapper.updateById(ticket);
-        eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
+        try {
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
+        } catch (Exception notifyEx) {
+            log.warn("Publish FAILED notification event error for ticket #{}: {}", ticket.getId(), notifyEx.getMessage());
+        }
+        String shortLogReason = truncateToMaxLen(safeReason, 250);
         appendLog(ticket.getId(), "system_engine", "安全流式调度引擎", "ENGINE_EXECUTE", "SQL 变更执行节点",
-                "安全流式调度引擎执行中断失败: " + shortReason);
+                "安全流式调度引擎执行中断失败: " + shortLogReason);
         appendLog(ticket.getId(), "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点",
                 "工单执行异常终止，已流转至 FAILED 状态并归档记录");
     }

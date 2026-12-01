@@ -16,17 +16,42 @@ function flattenHeaders(rawHeaders: any): Record<string, string> {
   return out
 }
 
+const MAX_HARMONY_HTTP_PAYLOAD_BYTES = 16 * 1024 * 1024
+
+function stripContentTypeHeaders(headers: Record<string, string>) {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'content-type') {
+      delete headers[key]
+    }
+  }
+}
+
+function generateMultipartBoundary(): string {
+  const rand = new Uint8Array(16)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(rand)
+  } else {
+    for (let i = 0; i < rand.length; i += 1) {
+      rand[i] = Math.floor(Math.random() * 256)
+    }
+  }
+  const hex = Array.from(rand, b => b.toString(16).padStart(2, '0')).join('')
+  return `----PacerHarmonyBoundary${hex}`
+}
+
 function buildFullHarmonyUrl(config: InternalAxiosRequestConfig): string {
   const origin = getHarmonyServerOrigin().replace(/\/+$/, '')
   let path = config.url || ''
+  let fullUrl: string
   if (/^https?:\/\//i.test(path)) {
-    return path
+    fullUrl = path
+  } else {
+    const base = (config.baseURL || '/pacer/api').replace(/\/+$/, '')
+    if (!path.startsWith('/')) {
+      path = '/' + path
+    }
+    fullUrl = `${origin}${base}${path}`
   }
-  const base = (config.baseURL || '/pacer/api').replace(/\/+$/, '')
-  if (!path.startsWith('/')) {
-    path = '/' + path
-  }
-  let fullUrl = `${origin}${base}${path}`
   if (config.params && typeof config.params === 'object') {
     const usp = new URLSearchParams()
     for (const [k, v] of Object.entries(config.params)) {
@@ -50,31 +75,42 @@ async function encodeBodyForHarmony(
   headers: Record<string, string>
 ): Promise<{ body?: string; bodyBase64?: string }> {
   if (data === undefined || data === null) return {}
+  const enc = new TextEncoder()
   if (typeof FormData !== 'undefined' && data instanceof FormData) {
-    const boundary = `----PacerHarmonyBoundary${Date.now().toString(36)}`
+    const boundary = generateMultipartBoundary()
     const chunks: Uint8Array[] = []
-    const enc = new TextEncoder()
+    let total = 0
+    const pushChunk = (chunk: Uint8Array) => {
+      total += chunk.byteLength
+      if (total > MAX_HARMONY_HTTP_PAYLOAD_BYTES) {
+        throw new Error('上传内容超过单次安全传输上限（16 MB）')
+      }
+      chunks.push(chunk)
+    }
     for (const [key, val] of data.entries()) {
       const safeKey = key.replace(/[\r\n"]/g, '_')
       if (typeof val === 'string') {
-        chunks.push(
+        pushChunk(
           enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${val}\r\n`)
         )
       } else if (val instanceof Blob) {
-        const fname = ((val as File).name || 'upload.bin').replace(/[\r\n"]/g, '_')
-        const mime = val.type || 'application/octet-stream'
+        const fname = ((val as File).name || 'upload.bin').replace(/[\r\n]/g, '')
+        const safeFname = fname.replace(/["\\]/g, '_')
+        const mime = (val.type || 'application/octet-stream').replace(/[\r\n]/g, '')
+        if (val.size > MAX_HARMONY_HTTP_PAYLOAD_BYTES) {
+          throw new Error('上传内容超过单次安全传输上限（16 MB）')
+        }
         const ab = await val.arrayBuffer()
-        chunks.push(
+        pushChunk(
           enc.encode(
-            `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"; filename="${fname}"\r\nContent-Type: ${mime}\r\n\r\n`
+            `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"; filename="${safeFname}"; filename*=UTF-8''${encodeURIComponent(fname)}\r\nContent-Type: ${mime}\r\n\r\n`
           )
         )
-        chunks.push(new Uint8Array(ab))
-        chunks.push(enc.encode('\r\n'))
+        pushChunk(new Uint8Array(ab))
+        pushChunk(enc.encode('\r\n'))
       }
     }
-    chunks.push(enc.encode(`--${boundary}--\r\n`))
-    const total = chunks.reduce((acc, c) => acc + c.byteLength, 0)
+    pushChunk(enc.encode(`--${boundary}--\r\n`))
     const merged = new Uint8Array(total)
     let offset = 0
     for (const c of chunks) {
@@ -82,19 +118,37 @@ async function encodeBodyForHarmony(
       offset += c.byteLength
     }
     let bin = ''
-    for (let i = 0; i < merged.length; i += 0x8000) {
-      bin += String.fromCharCode(...merged.subarray(i, i + 0x8000))
+    for (let i = 0; i < merged.length; i += 0x2000) {
+      bin += String.fromCharCode(...merged.subarray(i, i + 0x2000))
     }
+    stripContentTypeHeaders(headers)
     headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`
     return { bodyBase64: btoa(bin) }
   }
+  if (typeof URLSearchParams !== 'undefined' && data instanceof URLSearchParams) {
+    const bodyStr = data.toString()
+    if (enc.encode(bodyStr).byteLength > MAX_HARMONY_HTTP_PAYLOAD_BYTES) {
+      throw new Error('请求体超过单次安全传输上限（16 MB）')
+    }
+    if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=utf-8'
+    }
+    return { body: bodyStr }
+  }
   if (typeof data === 'string') {
+    if (enc.encode(data).byteLength > MAX_HARMONY_HTTP_PAYLOAD_BYTES) {
+      throw new Error('请求体超过单次安全传输上限（16 MB）')
+    }
     return { body: data }
+  }
+  const serialized = JSON.stringify(data)
+  if (enc.encode(serialized).byteLength > MAX_HARMONY_HTTP_PAYLOAD_BYTES) {
+    throw new Error('请求体超过单次安全传输上限（16 MB）')
   }
   if (!Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
     headers['Content-Type'] = 'application/json;charset=utf-8'
   }
-  return { body: JSON.stringify(data) }
+  return { body: serialized }
 }
 
 const harmonyHttpAdapter: AxiosAdapter = async (config) => {
@@ -122,7 +176,14 @@ const harmonyHttpAdapter: AxiosAdapter = async (config) => {
   }
 
   let parsedData: any = nativeRes.body ?? ''
-  if (typeof parsedData === 'string' && parsedData.trim().length > 0) {
+  const respHeaders = nativeRes.headers || {}
+  const contentTypeHeader =
+    Object.entries(respHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || ''
+  const isJsonContentType = contentTypeHeader.toLowerCase().includes('application/json')
+  const shouldParseJson =
+    config.responseType !== 'text' || nativeRes.status >= 400 || isJsonContentType
+
+  if (shouldParseJson && typeof parsedData === 'string' && parsedData.trim().length > 0) {
     const trimmed = parsedData.trim()
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
@@ -137,7 +198,7 @@ const harmonyHttpAdapter: AxiosAdapter = async (config) => {
     data: parsedData,
     status: nativeRes.status,
     statusText: String(nativeRes.status),
-    headers: nativeRes.headers || {},
+    headers: respHeaders,
     config
   }
 
@@ -203,35 +264,39 @@ request.interceptors.response.use(
     const res = response.data
     const silentError = Boolean((response.config as any)?.silentError)
 
-    // 如果返回的 code 是 A0220 或 A0200，说明登录失效
-    if (res.code === 'A0220' || res.code === 'A0200') {
-      const userStore = useUserStore()
-      userStore.logout('unauthorized')
-      const authError: any = new Error(res.message || '登录已过期')
-      if (!silentError) {
-        ElMessage.error(res.message || '登录身份已过期，请重新登录')
-        authError.__toastShown = true
+    if (res && typeof res === 'object') {
+      // 如果返回的 code 是 A0220 或 A0200，说明登录失效
+      if (res.code === 'A0220' || res.code === 'A0200') {
+        const userStore = useUserStore()
+        userStore.logout('unauthorized')
+        const authError: any = new Error(res.message || '登录已过期')
+        if (!silentError) {
+          ElMessage.error(res.message || '登录身份已过期，请重新登录')
+          authError.__toastShown = true
+        }
+        router.push('/login')
+        return Promise.reject(authError)
       }
-      router.push('/login')
-      return Promise.reject(authError)
-    }
 
-    // 如果返回的 code 不是 00000 或 200，说明业务接口有异常
-    if (res.code && res.code !== 200 && res.code !== '00000') {
-      const bizError: any = new Error(res.message || 'Error')
-      if (!silentError) {
-        ElMessage({
-          message: res.message || 'Error',
-          type: 'error',
-          duration: 5 * 1000
-        })
-        bizError.__toastShown = true
+      // 如果返回的 code 不是 00000 或 200，说明业务接口有异常
+      if (res.code && res.code !== 200 && res.code !== '00000') {
+        const bizError: any = new Error(res.message || 'Error')
+        if (!silentError) {
+          ElMessage({
+            message: res.message || 'Error',
+            type: 'error',
+            duration: 5 * 1000
+          })
+          bizError.__toastShown = true
+        }
+        return Promise.reject(bizError)
       }
-      return Promise.reject(bizError)
-    } else {
+
       // 成功则直接返回内部 data（处理统一 Response Result 的解包）
       return res.data !== undefined ? res : response
     }
+
+    return response
   },
   error => {
     console.error('Response interceptor error:', error)

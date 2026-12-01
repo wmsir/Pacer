@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex as StdMutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use serde_json::Value as JsonValue;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, Executor, Row, Sqlite, SqliteConnection, TypeInfo, ValueRef};
+use sqlx::{Column, Connection, Executor, Row, Sqlite, SqliteConnection, TypeInfo, ValueRef};
 use tokio::sync::{mpsc, Mutex};
 
 use pacer_core::{
@@ -704,9 +704,37 @@ impl DbBackend for SqliteBackend {
                 )
                 .await;
                 match exec_res {
-                    Ok((summary, stopped_early)) => {
+                    Ok((mut summary, stopped_early)) => {
                         run_guard.disarmed = true;
-                        let conn = run_guard.conn.take().expect("tx conn present");
+                        let mut conn = run_guard.conn.take().expect("tx conn present");
+                        if stopped_early && !in_tx {
+                            // RM7: Consistently close non-transactional connections on early stop.
+                            let _ = conn.close().await;
+                            return Ok(summary);
+                        }
+                        if stopped_early && in_tx {
+                            // RM7: Synchronize the SQLite worker thread after dropping the
+                            // early-stopped cursor stream before returning `conn` to the active tx.
+                            let synced = tokio::time::timeout(Duration::from_secs(3), conn.ping())
+                                .await
+                                .is_ok_and(|r| r.is_ok());
+                            if !synced {
+                                let _ = conn.close().await;
+                                if let Ok(mut g) = self.tx.lock() {
+                                    g.in_transaction = false;
+                                    g.pending_statements = 0;
+                                    g.conn = None;
+                                }
+                                let warn = "警告：查询提前截断导致 SQLite 会话重置，当前未提交事务已自动回滚"
+                                    .to_string();
+                                summary.route_description = Some(format!(
+                                    "{} ({warn})",
+                                    summary.route_description.as_deref().unwrap_or("DIRECT")
+                                ));
+                                summary.error_message = Some(warn);
+                                return Ok(summary);
+                            }
+                        }
                         if let Ok(mut g) = self.tx.lock() {
                             manual_mode = g.manual_mode;
                             g.in_transaction = in_tx;
@@ -747,10 +775,11 @@ impl DbBackend for SqliteBackend {
         crate::validate_explain_sql(sql, &DbEngineType::Sqlite, self.read_only)?;
         let started = Instant::now();
         let trimmed = sql.trim().trim_end_matches(';');
-        let explain_sql = if trimmed.to_ascii_uppercase().starts_with("EXPLAIN") {
+        let stripped = crate::strip_leading_sql_comments(trimmed, &DbEngineType::Sqlite);
+        let explain_sql = if crate::starts_with_sql_keyword_ci(stripped, "EXPLAIN") {
             trimmed.to_string()
         } else {
-            format!("EXPLAIN QUERY PLAN {trimmed}")
+            format!("EXPLAIN QUERY PLAN {stripped}")
         };
 
         let rows = sqlx::query(&explain_sql)

@@ -20,25 +20,65 @@ public final class JdbcUrlSecurityValidator {
 
     private static final Pattern DB_NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_$-]{1,64}$");
     private static final Pattern HOST_PATTERN = Pattern.compile("^[A-Za-z0-9._:\\[\\]-]{1,255}$");
+    private static final Pattern SAFE_PARAM_KEY_PATTERN = Pattern.compile("^[A-Za-z][A-Za-z0-9_.-]{0,63}$");
 
-    private static final Set<String> FORBIDDEN_PARAMS = Set.of(
-            "queryinterceptors",
-            "statementinterceptors",
-            "socketfactory",
-            "socketfactoryarg",
-            "customsocketfactory",
-            "init",
-            "initsql",
-            "logger",
-            "loggerclassname",
-            "authenticationplugins",
-            "defaultauthenticationplugin",
-            "allowloadlocalinfileinpath",
-            "allowurlinlocalinfile",
-            "sslclientcertificatekeystoreurl",
-            "trustcertificatekeystoreurl",
-            "clientcertificatekeystoreurl",
-            "detectcustomcollations"
+    private static final Set<String> EXPLICITLY_BLOCKED_PG_PARAMS = Set.of(
+            "sslfactory",
+            "sslfactoryarg",
+            "sslpasswordcallback",
+            "loggerfile"
+    );
+
+    private static final Set<String> ALLOWED_MYSQL_PARAMS = Set.of(
+            "useunicode",
+            "characterencoding",
+            "servertimezone",
+            "connecttimeout",
+            "sockettimeout",
+            "usessl",
+            "sslmode",
+            "allowpublickeyretrieval",
+            "zerodatetimebehavior",
+            "rewritebatchedstatements",
+            "tinyint1isbit",
+            "useaffectedrows",
+            "tcpkeepalive"
+    );
+
+    private static final Set<String> ALLOWED_PG_PARAMS = Set.of(
+            "ssl",
+            "sslmode",
+            "currentschema",
+            "schema",
+            "connecttimeout",
+            "sockettimeout",
+            "preferquerymode",
+            "applicationname",
+            "tcpkeepalive",
+            "useunicode",
+            "characterencoding"
+    );
+
+    private static final Set<String> ALLOWED_DAMENG_PARAMS = Set.of(
+            "schema",
+            "currentschema",
+            "connecttimeout",
+            "sockettimeout",
+            "useunicode",
+            "characterencoding",
+            "ssl",
+            "sslmode",
+            "tcpkeepalive",
+            "applicationname"
+    );
+
+    private static final Set<String> ALLOWED_ORACLE_PARAMS = Set.of(
+            "connecttimeout",
+            "sockettimeout",
+            "ssl",
+            "sslmode",
+            "tcpkeepalive",
+            "applicationname"
     );
 
     private static final Set<String> FORCED_MYSQL_OVERRIDE_KEYS = Set.of(
@@ -46,6 +86,10 @@ public final class JdbcUrlSecurityValidator {
             "autodeserialize",
             "allowmultiqueries",
             "allowurlinlocalinfile"
+    );
+
+    private static final Set<String> FORCED_PG_OVERRIDE_KEYS = Set.of(
+            "preferquerymode"
     );
 
     private JdbcUrlSecurityValidator() {
@@ -120,7 +164,7 @@ public final class JdbcUrlSecurityValidator {
         return switch (type) {
             case "postgresql", "postgres", "opengauss" -> {
                 String db = !safeDb.isEmpty() ? safeDb : "postgres";
-                yield "jdbc:postgresql://" + safeHost + ":" + safePort + "/" + db + "?ssl=false";
+                yield "jdbc:postgresql://" + safeHost + ":" + safePort + "/" + db + "?ssl=false&preferQueryMode=extended";
             }
             case "oracle" -> {
                 String sid = !safeDb.isEmpty() ? safeDb : "ORCL";
@@ -159,7 +203,7 @@ public final class JdbcUrlSecurityValidator {
         String lowerUrl = url.toLowerCase(Locale.ROOT);
         validateSchemePrefix(type, lowerUrl);
 
-        // 拒绝反斜杠或括号参数注入技巧（如 MySQL address=(...)(...)）
+        // 拒绝反斜杠或井号截断注入技巧
         if (lowerUrl.contains("address=(") || lowerUrl.contains("\\") || lowerUrl.contains("#")) {
             throw new BusinessException("A0403", "安全拦截：JDBC URL 包含非标准高危连接语法");
         }
@@ -168,7 +212,28 @@ public final class JdbcUrlSecurityValidator {
         String base = qIdx >= 0 ? url.substring(0, qIdx) : url;
         String query = qIdx >= 0 ? url.substring(qIdx + 1) : "";
 
-        // 校验 query 中的所有参数
+        // BC3: 非 Oracle 协议严禁在 host/authority 区域出现括号、等号、分号或 URL 编码（彻底封堵 MySQL 主机元组注入 (host=...,queryInterceptors=...)）
+        if (!"oracle".equals(type)) {
+            if (base.indexOf('(') >= 0 || base.indexOf(')') >= 0 || base.indexOf(';') >= 0) {
+                throw new BusinessException("A0403", "安全拦截：非 Oracle JDBC URL 严禁包含主机元组括号或分号语法");
+            }
+            int protoEnd = base.indexOf("://");
+            if (protoEnd >= 0) {
+                int slashAfterHost = base.indexOf('/', protoEnd + 3);
+                String authority = slashAfterHost >= 0 ? base.substring(protoEnd + 3, slashAfterHost) : base.substring(protoEnd + 3);
+                if (authority.indexOf('(') >= 0 || authority.indexOf(')') >= 0
+                        || authority.indexOf('=') >= 0 || authority.indexOf('%') >= 0
+                        || authority.indexOf('@') >= 0) {
+                    throw new BusinessException("A0403", "安全拦截：JDBC URL 主机/权限段包含非法字符或元组注入语法");
+                }
+            }
+        }
+
+        boolean isMysqlFamily = "mysql".equals(type) || "tidb".equals(type) || "oceanbase".equals(type);
+        boolean isPgFamily = "postgresql".equals(type) || "postgres".equals(type) || "opengauss".equals(type);
+        Set<String> allowedParams = getAllowedParamsForDialect(type);
+
+        // BC3: 强制按方言白名单校验 query 中的全部参数，拒绝 % 编码参数名与非白名单/高危驱动参数
         Map<String, String> safeParams = new LinkedHashMap<>();
         if (!query.isEmpty()) {
             for (String pair : query.split("&")) {
@@ -176,34 +241,42 @@ public final class JdbcUrlSecurityValidator {
                 int eq = pair.indexOf('=');
                 String key = eq >= 0 ? pair.substring(0, eq).trim() : pair.trim();
                 String val = eq >= 0 ? pair.substring(eq + 1).trim() : "";
+                if (key.isEmpty()) {
+                    continue;
+                }
+                if (key.indexOf('%') >= 0 || !SAFE_PARAM_KEY_PATTERN.matcher(key).matches()) {
+                    throw new BusinessException("A0403", "安全拦截：JDBC URL 参数名包含非法或 URL 编码字符 [" + key + "]");
+                }
                 String lowerKey = key.toLowerCase(Locale.ROOT);
 
-                if (FORBIDDEN_PARAMS.contains(lowerKey)) {
-                    throw new BusinessException("A0403", "安全拦截：JDBC URL 禁止包含高危参数 [" + key + "]");
+                if (EXPLICITLY_BLOCKED_PG_PARAMS.contains(lowerKey)) {
+                    throw new BusinessException("A0403", "安全拦截：JDBC URL 禁止包含高危 PostgreSQL 驱动参数 [" + key + "]");
                 }
-                // PostgreSQL/OpenGauss socketFactory / loggerLevel / connectionFactory 等高危参数检查
-                if (lowerKey.contains("interceptor") || lowerKey.contains("socketfactory")
-                        || lowerKey.contains("class") || lowerKey.equals("allowmultiqueries")
-                        || lowerKey.equals("allowloadlocalinfile") || lowerKey.equals("autodeserialize")
-                        || lowerKey.equals("allowurlinlocalinfile")) {
-                    if (FORCED_MYSQL_OVERRIDE_KEYS.contains(lowerKey)) {
-                        // Strip and force safe value below
-                        continue;
-                    }
-                    throw new BusinessException("A0403", "安全拦截：JDBC URL 禁止包含危险驱动参数 [" + key + "]");
+                if (isMysqlFamily && FORCED_MYSQL_OVERRIDE_KEYS.contains(lowerKey)) {
+                    // Strip caller value and force safe value below
+                    continue;
                 }
-                if (!key.isEmpty()) {
-                    safeParams.put(key, val);
+                if (isPgFamily && FORCED_PG_OVERRIDE_KEYS.contains(lowerKey)) {
+                    // Strip caller value and force preferQueryMode=extended below
+                    continue;
                 }
+                if (!allowedParams.contains(lowerKey)) {
+                    throw new BusinessException("A0403", "安全拦截：JDBC URL 包含不在 [" + type + "] 方言白名单内的参数 [" + key + "]");
+                }
+                safeParams.put(key, val);
             }
         }
 
         // MySQL 系强制覆写安全属性
-        if ("mysql".equals(type) || "tidb".equals(type) || "oceanbase".equals(type)) {
+        if (isMysqlFamily) {
             safeParams.put("allowLoadLocalInfile", "false");
             safeParams.put("autoDeserialize", "false");
             safeParams.put("allowMultiQueries", "false");
             safeParams.put("allowUrlInLocalInfile", "false");
+        }
+        // PostgreSQL 系强制启用 extended 协议模式，阻断 simple 协议多语句拼接
+        if (isPgFamily) {
+            safeParams.put("preferQueryMode", "extended");
         }
 
         if (safeParams.isEmpty()) {
@@ -244,6 +317,16 @@ public final class JdbcUrlSecurityValidator {
             return base.substring(0, slashAfterHost + 1) + safeDb + params;
         }
         return base + "/" + safeDb + params;
+    }
+
+    private static Set<String> getAllowedParamsForDialect(String type) {
+        return switch (type) {
+            case "mysql", "tidb", "oceanbase" -> ALLOWED_MYSQL_PARAMS;
+            case "postgresql", "postgres", "opengauss", "kingbase" -> ALLOWED_PG_PARAMS;
+            case "dameng" -> ALLOWED_DAMENG_PARAMS;
+            case "oracle" -> ALLOWED_ORACLE_PARAMS;
+            default -> Collections.emptySet();
+        };
     }
 
     private static void validateSchemePrefix(String type, String lowerUrl) {

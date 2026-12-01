@@ -6,6 +6,7 @@
 > - **构建脚本**：`scripts/build_pacer_harmony_app.py`
 > - **当前编译版本**：`v1.0.0`（`versionCode: 1000000`，`compatibleSdkVersion: 5.0.0(12)`）
 > - **华为 `CodeLinter` 静态检查**：`No defects found in your code.`（0 Errors / 0 Warnings / 0 Suggestions）
+> - **自动化安全与 E2E 校验**：严格 CSP（零 `'unsafe-inline'` 脚本）+ Playwright 鸿蒙桥接 E2E（0 控制台错误 / 0 CSP 违规）+ Spring Boot 19 项单测 + Rust 105 项单测与零警告 Clippy 全部通过
 
 ---
 
@@ -144,7 +145,7 @@
 
 | 分类 | 信息项 | 收集场景与目的 | 是否强制 |
 |---|---|---|---|
-| **账号信息** | 用户名、电子邮箱、选填手机号 | 仅在用户主动注册或登录联机治理平台时，用于身份鉴权、角色权限匹配与审批通知 | 仅联机模式需要（离线本地工作台不收集） |
+| **账号信息** | 用户名、真实姓名、电子邮箱、选填手机号及业务资源组 | 仅在用户主动注册或登录联机治理平台时，用于身份鉴权、角色权限匹配与审批通知（个人中心可选维护的企业协同账号信息由用户自愿填写） | 仅联机模式需要（离线本地工作台不收集） |
 | **安全与审计日志** | 操作时间、请求 IP、工单审批记录 | 仅在联机提交/审批数据库工单时，用于满足企业级数据库变更审计与安全回溯要求 | 仅联机模式需要 |
 | **第三方 SDK 清单** | **无** | 本应用未集成任何第三方广告 SDK、统计分析 SDK、推送 SDK 或社交登录 SDK | — |
 
@@ -154,16 +155,16 @@
 |---|---|---|---|
 | 1 | 首次启动明示弹出《隐私政策》与《用户协议》，无默认勾选 | `harmony-pc/entry/src/main/ets/pages/Index.ets` 原生 `PrivacyConsentGate` | ✅ 已落实 |
 | 2 | 弹窗提供对等的「同意并继续」与「暂不同意并退出」（拒绝优雅退出） | `Index.ets` 双等宽按钮，`declinePrivacy()` 调用 `terminateSelf()` | ✅ 已落实 |
-| 3 | 用户点击同意前**严格零联网、零个人信息采集** | 未同意时不挂载 `<Web>` 且 `HarmonyBridge.httpRequest()` 硬拦截 | ✅ 已落实 |
+| 3 | 用户点击同意前**严格零联网、零个人信息采集** | 未同意时不挂载 `<Web>` 且 `HarmonyBridge.httpRequest()` / `probeServerHealth()` 硬拦截，不向 JS 暴露 `writePrivacyAccepted` | ✅ 已落实 |
 | 4 | 隐私政策与用户协议可离线在应用内随时复查 | `Index.ets` + `HarmonyComplianceDialog.vue` 均内置完整条款全文 | ✅ 已落实 |
-| 5 | 支持用户随时**撤回隐私政策同意** | `HarmonyComplianceDialog.vue`「关于与账号注销」页提供「撤回同意」按钮，清除登录态并退回原生确认页 | ✅ 已落实 |
-| 6 | 明确提供**账号注销路径**与 15 个工作日响应承诺 | 应用内「隐私政策与关于 → 关于与账号注销」+ 隐私政策正文写明 | ✅ 已落实 |
-| 7 | 不得含站外 APK / 第三方平台安装包下载导流 | `vite.config.ts` 在 `harmony` 构建期直接物理剥离 `#pacerGlobalAssistant` 源码，产包静态检索零 `.apk` 残留 | ✅ 已落实 |
+| 5 | 支持用户随时**撤回隐私政策同意** | `HarmonyComplianceDialog.vue`「关于与账号注销」页提供「撤回同意」按钮，彻底清空本地会话、本地工作台缓存、WebView Cookie/Storage 与节点配置并退回原生确认页 | ✅ 已落实 |
+| 6 | 明确提供**应用内自助账号注销**与 15 个工作日响应承诺 | 登录后「个人中心 → 账号安全与注销」支持自助提交注销（`POST /v1/user/delete-account`），并同步保留邮箱 `admin@fwpt.cn` 人工注销渠道 | ✅ 已落实 |
+| 7 | 不得含站外 APK / 第三方平台安装包下载导流 | `vite.config.ts` 在 `harmony` 构建期直接物理剥离 `#pacerGlobalAssistant` 源码，产包与 `.hap` 归档静态检索零 `.apk` 残留 | ✅ 已落实 |
 | 8 | 仅申请最小必要权限，无冗余权限与受限 ACL | `module.json5` 仅声明 `ohos.permission.INTERNET` | ✅ 已落实 |
-| 9 | 禁止明文 HTTP 公网通信与 WebView 调试残留 | `setWebDebuggingAccess(false)`、`mixedMode(MixedMode.None)`、`fileAccess(false)`、公网强制 HTTPS | ✅ 已落实 |
-| 10 | 鸿蒙 PC（`2in1`）自由窗口/分屏/全屏与最小尺寸适配 | `deviceTypes: ["2in1"]`、`supportWindowMode` 三模式、`1360×860` 初始尺寸、`1024×680` 最小尺寸 | ✅ 已落实 |
-| 11 | 本地文件导入导出使用系统原生 Picker（无越权全盘访问） | `@kit.CoreFileKit` `DocumentViewPicker` 单次授权打开/保存 | ✅ 已落实 |
-| 12 | 华为官方 `CodeLinter` 静态规范检查通过 | `codelinter` 实测 `No defects found in your code.`（0 缺陷） | ✅ 已通过 |
+| 9 | 禁止明文 HTTP 公网通信、SSRF 与 WebView 调试/XSS 残留 | `setWebDebuggingAccess(false)`、严格无 `'unsafe-inline'` `script-src 'self' blob:` CSP、`onlineImageAccess(false)`/`fileAccess(false)`、原生请求同源锁绑定 `readServerUrl()`、公网强制 HTTPS | ✅ 已落实 |
+| 10 | 鸿蒙 PC（`2in1`）自由窗口/分屏/全屏与 HiDPI 尺寸适配 | `deviceTypes: ["2in1"]`、`supportWindowMode` 三模式、按 `densityPixels` 自适应缩放初始窗口（最小 `1024×680`） | ✅ 已落实 |
+| 11 | 本地文件导入导出使用系统原生 Picker（无越权全盘访问） | `@kit.CoreFileKit` `DocumentViewPicker` 单次授权打开/保存，拒绝访问应用沙箱目录并限制单文件体积上限 | ✅ 已落实 |
+| 12 | 华为官方 `CodeLinter` 静态规范与自动化 E2E 校验通过 | `codelinter` 实测 `No defects found in your code.`（0 缺陷），严格 CSP + Playwright E2E 全部通过 | ✅ 已通过 |
 
 ---
 
@@ -199,12 +200,12 @@
 
 ## 六、签名证书、打包产物与工信部鸿蒙 APP 备案指南
 
-### 1. 本次已编译完成的 Release 产物（已校验）
+### 1. 本次已编译完成的 Release 产物（Monaco 瘦身与二轮安全加固版，已通过归档与 E2E 校验）
 
 | 产物文件 | 大小 | SHA-256 校验和 | 说明 |
 |---|---|---|---|
-| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.app` | `6,013,436 bytes`（5.73 MB） | `c522db9c127b05ab4d25e1f17788684b962d560c161fc7368e000c92766b0f8f` | 鸿蒙正式上架包结构（签名后上传 AGC） |
-| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.hap` | `19,766,031 bytes`（18.85 MB） | `8b94da911bd1fb54cb0760ce827476e38d95d9292c898857ff51dd17aed19bff` | 鸿蒙 PC 真机/模拟器安装测试包 |
+| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.app` | `3,129,634 bytes`（2.98 MB，瘦身 -48.0%） | `b15a92f466aa6d87459c58888e5f57e8e430ee115e2f28bc0aa6dbf260bf4b97` | 鸿蒙正式上架包结构（签名后上传 AGC） |
+| `C:\project\fwpt\secrets\harmony\pacer\release\PacerSQL-v1.0.0-harmony-pc-unsigned.hap` | `9,013,794 bytes`（8.60 MB，瘦身 -54.4%） | `1e2dd6879b9e1d69ae324df4c5e123edc364fbbd54672fa46063427149d22c6f` | 鸿蒙 PC 真机/模拟器安装测试包 |
 
 ### 2. 完成正式签名的两步操作（推荐复用同一开发者发布证书）
 

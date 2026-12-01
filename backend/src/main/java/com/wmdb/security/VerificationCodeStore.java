@@ -114,6 +114,20 @@ public class VerificationCodeStore {
         return false;
     }
 
+    public void invalidateSmsCode(String phone) {
+        if (phone == null || phone.trim().isEmpty()) return;
+        String key = phone.trim();
+        smsCache.remove(key);
+        deleteRedisKey("sms_code:" + key);
+    }
+
+    public void invalidateEmailCode(String email) {
+        if (email == null || email.trim().isEmpty()) return;
+        String key = email.trim().toLowerCase();
+        emailCache.remove(key);
+        deleteRedisKey("email_code:" + key);
+    }
+
     private void deleteRedisKey(String key) {
         if (redisTemplate == null) return;
         try {

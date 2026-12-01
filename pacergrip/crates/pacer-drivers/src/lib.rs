@@ -130,6 +130,86 @@ pub(crate) enum TxStatementKind {
     Other,
 }
 
+/// Strips leading whitespace and SQL comments (`-- ...`, `/* ... */`, and `# ...` on MySQL-family)
+/// without stripping MySQL/MariaDB executable comments (`/*!...*/`, `/*M!...*/`), returning the
+/// slice starting at the first executable SQL token.
+pub(crate) fn strip_leading_sql_comments<'a>(sql: &'a str, engine: &DbEngineType) -> &'a str {
+    let allow_hash = matches!(
+        engine,
+        DbEngineType::MySql | DbEngineType::MariaDb | DbEngineType::TiDb | DbEngineType::OceanBase
+    );
+    let allow_nested = matches!(
+        engine,
+        DbEngineType::PostgreSql
+            | DbEngineType::OpenGauss
+            | DbEngineType::Kingbase
+            | DbEngineType::SqlServer
+    );
+    let mut s = sql.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => s = rest[idx + 1..].trim_start(),
+                None => return "",
+            }
+        } else if allow_hash && s.starts_with('#') {
+            match s.find('\n') {
+                Some(idx) => s = s[idx + 1..].trim_start(),
+                None => return "",
+            }
+        } else if s.starts_with("/*") {
+            if allow_hash && (s.starts_with("/*!") || s.starts_with("/*M!")) {
+                break;
+            }
+            if allow_nested {
+                let bytes = s.as_bytes();
+                let mut depth = 0usize;
+                let mut i = 0usize;
+                let mut closed = None;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            closed = Some(i);
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                match closed {
+                    Some(end) => s = s[end..].trim_start(),
+                    None => break,
+                }
+            } else if let Some(idx) = s[2..].find("*/") {
+                s = s[2 + idx + 2..].trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Returns true if `s` starts with ASCII SQL keyword `kw` followed by EOF or a non-identifier char.
+pub(crate) fn starts_with_sql_keyword_ci(s: &str, kw: &str) -> bool {
+    if s.len() < kw.len() || !s[..kw.len()].eq_ignore_ascii_case(kw) {
+        return false;
+    }
+    match s.as_bytes().get(kw.len()) {
+        None => true,
+        Some(&b) => !(b.is_ascii_alphanumeric() || b == b'_'),
+    }
+}
+
 /// Strips leading `--` and `/* ... */` comments to inspect the opening transaction keyword.
 pub(crate) fn classify_tx_statement(sql: &str) -> TxStatementKind {
     let mut s = sql.trim_start();
@@ -472,6 +552,44 @@ mod tests {
         assert!(explain.success);
         assert!(!explain.columns.is_empty());
         assert!(!explain.rows.is_empty());
+
+        // RL4: Leading comments before EXPLAIN must not cause double-EXPLAIN syntax errors.
+        let explain_commented = backend
+            .explain(
+                "main",
+                "-- inspect query plan\n/* block */\nEXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 1;",
+            )
+            .await
+            .unwrap();
+        assert!(explain_commented.success);
+        assert!(!explain_commented.rows.is_empty());
+
+        let explain_commented_select = backend
+            .explain(
+                "main",
+                "-- inspect query plan\nSELECT * FROM orders WHERE customer_id = 1;",
+            )
+            .await
+            .unwrap();
+        assert!(explain_commented_select.success);
+        assert!(!explain_commented_select.rows.is_empty());
+
+        assert_eq!(
+            strip_leading_sql_comments(
+                "# mysql comment\n/* block */\nEXPLAIN SELECT 1",
+                &DbEngineType::MySql
+            ),
+            "EXPLAIN SELECT 1"
+        );
+        assert_eq!(
+            strip_leading_sql_comments(
+                "/* outer /* inner */ still comment */ EXPLAIN SELECT 1",
+                &DbEngineType::PostgreSql
+            ),
+            "EXPLAIN SELECT 1"
+        );
+        assert!(starts_with_sql_keyword_ci("EXPLAIN SELECT 1", "EXPLAIN"));
+        assert!(!starts_with_sql_keyword_ci("EXPLAIN_LOG", "EXPLAIN"));
 
         drop(backend);
 
@@ -1561,5 +1679,100 @@ mod tests {
         assert_eq!(chunk.rows[0]["result"], serde_json::json!("fresh_reply"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_rm7_sqlite_early_stop_cleans_up_non_tx_and_preserves_active_tx() {
+        let tmp = std::env::temp_dir().join(format!("pacergrip_rm7_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        create_demo_sqlite_db(&tmp).await.unwrap();
+
+        let backend = connect_direct(&sqlite_config(&tmp, false), None)
+            .await
+            .unwrap();
+
+        // Enable manual transaction mode, run an early-stopped SELECT *before* starting a tx.
+        backend.set_manual_transaction(true).await.unwrap();
+        let (tx0, mut rx0) = mpsc::channel(4);
+        let sum0 = backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "SELECT * FROM customers;".to_string(),
+                    limit: Some(1),
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum0.total_rows, 1);
+        while rx0.recv().await.is_some() {}
+        let st0 = backend.transaction_status().await.unwrap();
+        assert!(!st0.in_transaction);
+
+        // Now start a manual tx via INSERT, then run an early-stopped SELECT inside the tx.
+        let (tx1, _rx1) = mpsc::channel(4);
+        backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "INSERT INTO customers (full_name, email, tier, country, created_at) VALUES ('RM7 Test', 'rm7@example.com', 'VIP', 'CN', '2026-06-01');".to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx1,
+            )
+            .await
+            .unwrap();
+        let st1 = backend.transaction_status().await.unwrap();
+        assert!(st1.in_transaction);
+        assert_eq!(st1.pending_statements, 1);
+
+        let (tx2, mut rx2) = mpsc::channel(4);
+        let sum2 = backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "SELECT * FROM customers;".to_string(),
+                    limit: Some(2),
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum2.total_rows, 2);
+        assert!(sum2.error_message.is_none());
+        while rx2.recv().await.is_some() {}
+
+        // Transaction must still be active and cleanly committable after early-stopped SELECT.
+        let st2 = backend.transaction_status().await.unwrap();
+        assert!(st2.in_transaction);
+        backend.commit_transaction().await.unwrap();
+
+        let (tx3, mut rx3) = mpsc::channel(4);
+        backend
+            .execute_query(
+                QueryReq {
+                    database: None,
+                    sql: "SELECT COUNT(*) AS cnt FROM customers WHERE email = 'rm7@example.com';"
+                        .to_string(),
+                    limit: None,
+                    query_id: None,
+                    timeout_sec: None,
+                },
+                tx3,
+            )
+            .await
+            .unwrap();
+        let c3 = rx3.recv().await.unwrap();
+        assert_eq!(c3.rows[0]["cnt"], serde_json::json!(1));
+
+        drop(backend);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

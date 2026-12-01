@@ -559,7 +559,7 @@ const selectedLog = ref<any>(null)
 const fetchAllData = async () => {
   loading.value = true
   try {
-    await Promise.all([fetchDashboardStats(), fetchLogs(), fetchQueryLogs(), loadAllDatabaseOptions()])
+    await Promise.all([fetchDashboardStats(), fetchLogs(), fetchQueryLogs()])
     ElMessage.success('审计合规数据已同步')
   } catch (e: any) {
     ElMessage.error(e.message || '数据加载失败')
@@ -615,31 +615,41 @@ const showQueryDetailModal = (row: any) => {
   queryDetailModalVisible.value = true
 }
 
-// 加载所有实例下的数据库用于策略配置
+// 懒加载所有实例下的数据库用于策略配置（仅在打开配置弹窗时并发拉取）
 const loadAllDatabaseOptions = async () => {
   try {
-    const instRes: any = await request.get('/v1/instance/list')
+    const instRes: any = await request.get('/v1/instance/list', {
+      // @ts-expect-error custom flag supported by request interceptor
+      silentError: true
+    })
     const instList = Array.isArray(instRes.data) ? instRes.data : []
-    const opts: { label: string; value: string }[] = []
-
-    for (const inst of instList) {
-      try {
-        const dbsRes: any = await request.get(`/v1/instance/${inst.id}/databases`)
-        const dbs = Array.isArray(dbsRes.data) ? dbsRes.data : []
-        dbs.forEach((db: string) => {
-          opts.push({
-            label: `${inst.name} / ${db}`,
-            value: `${inst.id}:${db}`
-          })
-          opts.push({
-            label: `${db} (所有实例通用库名)`,
-            value: db
-          })
+    const settled = await Promise.allSettled(
+      instList.map(async (inst: any) => {
+        const dbsRes: any = await request.get(`/v1/instance/${inst.id}/databases`, {
+          // @ts-expect-error custom flag supported by request interceptor
+          silentError: true
         })
-      } catch (e) {}
+        const dbs = Array.isArray(dbsRes.data) ? dbsRes.data : []
+        return { inst, dbs }
+      })
+    )
+    const opts: { label: string; value: string }[] = []
+    for (const item of settled) {
+      if (item.status !== 'fulfilled') continue
+      const { inst, dbs } = item.value
+      dbs.forEach((db: string) => {
+        opts.push({
+          label: `${inst.name} / ${db}`,
+          value: `${inst.id}:${db}`
+        })
+        opts.push({
+          label: `${db} (所有实例通用库名)`,
+          value: db
+        })
+      })
     }
     // 去重
-    const map = new Map()
+    const map = new Map<string, { label: string; value: string }>()
     opts.forEach(it => {
       if (!map.has(it.value)) map.set(it.value, it)
     })
@@ -653,16 +663,17 @@ const loadAllDatabaseOptions = async () => {
 const openQueryAuditConfigModal = async () => {
   auditConfigModalVisible.value = true
   try {
-    const res: any = await request.get('/v1/audit/query-config')
-    if (res.data) {
+    const tasks: Promise<any>[] = [request.get('/v1/audit/query-config')]
+    if (allDatabaseFlatOptions.value.length === 0) {
+      tasks.push(loadAllDatabaseOptions())
+    }
+    const [res] = await Promise.all(tasks)
+    if (res?.data) {
       auditPolicyForm.value = {
         globalEnabled: res.data.globalEnabled ?? true,
         disabledDatabases: res.data.disabledDatabases || [],
         enabledDatabases: res.data.enabledDatabases || []
       }
-    }
-    if (allDatabaseFlatOptions.value.length === 0) {
-      loadAllDatabaseOptions()
     }
   } catch (err) {
     console.error('Load audit config error', err)
@@ -793,10 +804,31 @@ const handleExportCsv = async () => {
       responseType: 'text',
       timeout: 60000
     })
-    const csvText = typeof res === 'string' ? res : (typeof res?.data === 'string' ? res.data : '')
-    if (!csvText) {
+    if (res && typeof res === 'object' && res.code && res.code !== '00000' && res.code !== 200) {
+      ElMessage.error(res.message || '审计日志报表导出失败')
+      return
+    }
+    const rawPayload = typeof res === 'string' ? res : res?.data
+    if (rawPayload && typeof rawPayload === 'object') {
+      ElMessage.error(rawPayload.message || rawPayload.error || '服务端返回异常响应，已取消导出')
+      return
+    }
+    const csvText = typeof rawPayload === 'string' ? rawPayload : ''
+    const trimmedCsv = csvText.trim()
+    if (!trimmedCsv) {
       ElMessage.warning('暂无可导出的审计日志内容')
       return
+    }
+    if (trimmedCsv.startsWith('{') || trimmedCsv.startsWith('[')) {
+      try {
+        const parsedErr = JSON.parse(trimmedCsv)
+        if (parsedErr && typeof parsedErr === 'object') {
+          ElMessage.error(parsedErr.message || parsedErr.error || '服务端返回错误响应，已取消保存 CSV')
+          return
+        }
+      } catch {
+        // 非 JSON 文本，按正常 CSV 处理
+      }
     }
     const filename = `pacersql_audit_report_${new Date().toISOString().slice(0, 10)}.csv`
     if (isHarmonyRuntime()) {

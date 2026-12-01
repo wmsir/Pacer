@@ -19,15 +19,15 @@ use pacer_core::files::{
 };
 
 use pacer_core::{
-    load_vault_passwords, save_vault_passwords, write_atomic_restricted_file, AuditEvent,
+    load_vault_passwords_checked, save_vault_passwords, write_atomic_restricted_file, AuditEvent,
     CapabilityFlags, ColumnMeta, ConnectionFingerprint, ConnectionMode, ConnectionOptionsConfig,
     ConnectionProfile, CoreError, DatabaseMeta, DbBackend, DbEngineType, DbeaverDiscoveryItem,
     DirectConfig, EnvLevel, ExplainResult, ExtensionMeta, ExtensionRegistry, FileStatsDto,
     ForeignKeyMeta, IndexMeta, MarkdownSqlBlock, ObjectSearchHit, OpenedFileDto, PingMetrics,
     PreExecuteDecision, QueryChunk, QueryExportProgress, QueryExportResult, QueryHistoryEntry,
     QueryReq, QuerySummary, RoutineMeta, SqlScriptProgress, SqlScriptRunResult, SshTunnelConfig,
-    SslConfig, TableMeta, TransactionStatus, WorkspaceFileEntry, WorkspaceProject,
-    XlsxSheetPreview,
+    SslConfig, TableMeta, TransactionStatus, VaultLoadOutcome, WorkspaceFileEntry,
+    WorkspaceProject, XlsxSheetPreview,
 };
 use pacer_dbeaver_io::{
     build_jdbc_url, build_limited_select_sql, build_sql_dump_footer, build_sql_dump_header,
@@ -91,6 +91,15 @@ pub struct RunningQueryHandle {
     pub backend: Arc<dyn DbBackend>,
 }
 
+struct DirectPathValidationCtx {
+    storage_base: PathBuf,
+    demo_sqlite: PathBuf,
+    plugins_dir: PathBuf,
+    existing_canon_paths: HashSet<PathBuf>,
+    readable_dirs: Vec<PathBuf>,
+    temp_root: Option<PathBuf>,
+}
+
 pub struct AppState {
     pub projects: RwLock<Vec<WorkspaceProject>>,
     pub connections: RwLock<Vec<ConnectionProfile>>,
@@ -98,6 +107,9 @@ pub struct AppState {
     pub passwords: RwLock<HashMap<String, String>>,
     /// Subset of passwords persisted to disk (`Save: Forever`).
     pub persisted_passwords: RwLock<HashMap<String, String>>,
+    /// Non-empty when an existing `credentials.dat` failed to unlock at startup (RM1).
+    /// While set, `persist_vault()` refuses to overwrite `credentials.dat` to prevent silent data loss.
+    pub vault_locked_error: RwLock<Option<String>>,
     pub active_backends: AsyncRwLock<HashMap<String, CachedBackend>>,
     pub connect_locks: AsyncRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub running_queries: AsyncRwLock<HashMap<String, RunningQueryHandle>>,
@@ -122,7 +134,18 @@ impl AppState {
         let fallback_project_id = valid_project_ids[0].clone();
 
         let mut connections = load_connections_from_disk(&storage_dir);
-        let persisted = load_vault_passwords(&storage_dir, is_portable);
+        let (persisted, vault_locked_error) =
+            match load_vault_passwords_checked(&storage_dir, is_portable) {
+                VaultLoadOutcome::Loaded(map) => (map, None),
+                VaultLoadOutcome::Missing => (HashMap::new(), None),
+                VaultLoadOutcome::UnlockFailed(reason) => {
+                    log::error!(
+                        "Startup vault unlock failed for '{}': {reason}; vault writes locked to avoid data loss",
+                        storage_dir.display()
+                    );
+                    (HashMap::new(), Some(reason))
+                }
+            };
         for profile in &mut connections {
             let needs_project = match profile.project_id.as_deref() {
                 Some(pid) => !valid_project_ids.iter().any(|id| id == pid),
@@ -137,7 +160,9 @@ impl AppState {
             } = profile.mode
             {
                 sanitize_direct_config_in_place(d);
-                d.has_saved_password = persisted.contains_key(&profile.id);
+                if vault_locked_error.is_none() {
+                    d.has_saved_password = persisted.contains_key(&profile.id);
+                }
             }
         }
         let history = load_history_from_disk(&storage_dir);
@@ -162,6 +187,7 @@ impl AppState {
             connections: RwLock::new(connections),
             passwords: RwLock::new(persisted.clone()),
             persisted_passwords: RwLock::new(persisted),
+            vault_locked_error: RwLock::new(vault_locked_error),
             active_backends: AsyncRwLock::new(HashMap::new()),
             connect_locks: AsyncRwLock::new(HashMap::new()),
             running_queries: AsyncRwLock::new(HashMap::new()),
@@ -218,6 +244,7 @@ impl AppState {
     fn protected_storage_paths(&self) -> Vec<PathBuf> {
         let protected_names = [
             "credentials.dat",
+            "credentials.dat.bak",
             "vault.key",
             "vault_v3.key",
             "vault.dpapi",
@@ -457,24 +484,14 @@ impl AppState {
         }
     }
 
-    /// Validates all local filesystem paths embedded in a `DirectConfig` (`sqlite` file path,
-    /// `ssl.*` cert/key paths, `socket_path`, and `ssh.key_file`) against symlink traversal,
-    /// protected app storage/vault paths, and unauthorized host directories (R5).
-    fn validate_direct_config_paths(
+    fn build_direct_path_validation_ctx(
         &self,
-        direct: &DirectConfig,
         existing_profile_id: Option<&str>,
-    ) -> Result<(), String> {
-        let paths = collect_direct_local_paths(direct);
-        if paths.is_empty() {
-            return Ok(());
-        }
-
+    ) -> DirectPathValidationCtx {
         let storage_base = canonicalize_existing_path(&self.storage_dir)
             .unwrap_or_else(|_| self.storage_dir.clone());
         let demo_sqlite = storage_base.join("demo_store.sqlite");
         let plugins_dir = storage_base.join("plugins");
-
         let mut existing_canon_paths = HashSet::new();
         if let Some(saved) = saved_direct_for_id(self, existing_profile_id) {
             for (field, raw) in collect_direct_local_paths(&saved) {
@@ -488,86 +505,207 @@ impl AppState {
                 }
             }
         }
+        DirectPathValidationCtx {
+            storage_base,
+            demo_sqlite,
+            plugins_dir,
+            existing_canon_paths,
+            readable_dirs: self.canonical_readable_dirs(),
+            temp_root: canonicalize_existing_path(&std::env::temp_dir()).ok(),
+        }
+    }
 
-        let readable_dirs = self.canonical_readable_dirs();
-        let temp_root = canonicalize_existing_path(&std::env::temp_dir()).ok();
+    fn validate_single_direct_local_path(
+        &self,
+        field: &str,
+        raw_path: &str,
+        ctx: &DirectPathValidationCtx,
+    ) -> Result<(), String> {
+        if raw_path.contains('\0') {
+            return Err(format!("安全限制：连接配置项 {field} 包含非法空字符"));
+        }
+        reject_traversal_components(Path::new(raw_path)).map_err(map_err)?;
+        let expanded = if field == "ssh.key_file" {
+            expand_tilde_path(raw_path)
+        } else {
+            PathBuf::from(raw_path)
+        };
+        let canon = canonicalize_target_path(&expanded, false).map_err(map_err)?;
 
-        for (field, raw_path) in paths {
-            if raw_path.contains('\0') {
-                return Err(format!("安全限制：连接配置项 {field} 包含非法空字符"));
-            }
-            reject_traversal_components(Path::new(&raw_path)).map_err(map_err)?;
-            let expanded = if field == "ssh.key_file" {
-                expand_tilde_path(&raw_path)
-            } else {
-                PathBuf::from(&raw_path)
-            };
-            let canon = canonicalize_target_path(&expanded, false).map_err(map_err)?;
-
-            if field == "sqlite.database" && canon == demo_sqlite {
-                continue;
-            }
-            if self.is_protected_storage_target(&canon) {
-                return Err(format!(
-                    "安全限制：连接配置项 {field} 禁止指向 Pacer 内部凭据库或状态文件 ({raw_path})"
-                ));
-            }
-            if is_path_within_any_root(&canon, std::slice::from_ref(&plugins_dir)) {
-                return Err(format!(
-                    "安全限制：连接配置项 {field} 禁止指向本地插件目录 ({raw_path})"
-                ));
-            }
-            if field != "sqlite.database"
-                && is_path_within_any_root(&canon, std::slice::from_ref(&storage_base))
-            {
-                return Err(format!(
-                    "安全限制：连接配置项 {field} 禁止指向 Pacer 内部存储目录 ({raw_path})"
-                ));
-            }
-
-            let explicitly_approved = self
-                .approved_config_paths
-                .read()
-                .is_ok_and(|g| g.contains(&canon))
-                || self
-                    .approved_read_paths
-                    .read()
-                    .is_ok_and(|g| g.contains(&canon))
-                || self
-                    .approved_write_paths
-                    .read()
-                    .is_ok_and(|g| g.contains(&canon))
-                || existing_canon_paths.contains(&canon)
-                || is_path_within_any_root(&canon, &readable_dirs);
-            if explicitly_approved {
-                continue;
-            }
-
-            let in_standard_dir = match field {
-                "ssh.key_file" => standard_ssh_key_roots()
-                    .into_iter()
-                    .any(|root| is_path_within_any_root(&canon, &[root])),
-                "socket_path" => standard_socket_roots()
-                    .into_iter()
-                    .any(|root| is_path_within_any_root(&canon, &[root])),
-                "ssl.ca_cert" | "ssl.client_cert" | "ssl.client_key" => standard_ssl_cert_roots()
-                    .into_iter()
-                    .any(|root| is_path_within_any_root(&canon, &[root])),
-                "sqlite.database" => temp_root
-                    .as_ref()
-                    .is_some_and(|t| is_path_within_any_root(&canon, std::slice::from_ref(t))),
-                _ => false,
-            };
-            if in_standard_dir {
-                continue;
-            }
-
+        if field == "sqlite.database" && canon == ctx.demo_sqlite {
+            return Ok(());
+        }
+        if self.is_protected_storage_target(&canon) {
             return Err(format!(
-                "安全限制：连接配置项 {field} 指向未授权的本地路径 ({raw_path})，请先通过系统文件选择对话框选择该文件或将其所在目录挂载到工作区"
+                "安全限制：连接配置项 {field} 禁止指向 Pacer 内部凭据库或状态文件 ({raw_path})"
+            ));
+        }
+        if is_path_within_any_root(&canon, std::slice::from_ref(&ctx.plugins_dir)) {
+            return Err(format!(
+                "安全限制：连接配置项 {field} 禁止指向本地插件目录 ({raw_path})"
+            ));
+        }
+        if field != "sqlite.database"
+            && is_path_within_any_root(&canon, std::slice::from_ref(&ctx.storage_base))
+        {
+            return Err(format!(
+                "安全限制：连接配置项 {field} 禁止指向 Pacer 内部存储目录 ({raw_path})"
             ));
         }
 
+        let explicitly_approved = self
+            .approved_config_paths
+            .read()
+            .is_ok_and(|g| g.contains(&canon))
+            || self
+                .approved_read_paths
+                .read()
+                .is_ok_and(|g| g.contains(&canon))
+            || self
+                .approved_write_paths
+                .read()
+                .is_ok_and(|g| g.contains(&canon))
+            || ctx.existing_canon_paths.contains(&canon)
+            || is_path_within_any_root(&canon, &ctx.readable_dirs);
+        if explicitly_approved {
+            return Ok(());
+        }
+
+        let in_standard_dir = match field {
+            "ssh.key_file" => standard_ssh_key_roots()
+                .into_iter()
+                .any(|root| is_path_within_any_root(&canon, &[root])),
+            "socket_path" => standard_socket_roots()
+                .into_iter()
+                .any(|root| is_path_within_any_root(&canon, &[root])),
+            "ssl.ca_cert" | "ssl.client_cert" | "ssl.client_key" => standard_ssl_cert_roots()
+                .into_iter()
+                .any(|root| is_path_within_any_root(&canon, &[root])),
+            "sqlite.database" => ctx
+                .temp_root
+                .as_ref()
+                .is_some_and(|t| is_path_within_any_root(&canon, std::slice::from_ref(t))),
+            _ => false,
+        };
+        if in_standard_dir {
+            return Ok(());
+        }
+
+        Err(format!(
+            "安全限制：连接配置项 {field} 指向未授权的本地路径 ({raw_path})，请先通过系统文件选择对话框选择该文件或将其所在目录挂载到工作区"
+        ))
+    }
+
+    /// Validates all local filesystem paths embedded in a `DirectConfig` (`sqlite` file path,
+    /// `ssl.*` cert/key paths, `socket_path`, and `ssh.key_file`) against symlink traversal,
+    /// protected app storage/vault paths, and unauthorized host directories (R5).
+    fn validate_direct_config_paths(
+        &self,
+        direct: &DirectConfig,
+        existing_profile_id: Option<&str>,
+    ) -> Result<(), String> {
+        let paths = collect_direct_local_paths(direct);
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let ctx = self.build_direct_path_validation_ctx(existing_profile_id);
+        for (field, raw_path) in paths {
+            self.validate_single_direct_local_path(field, &raw_path, &ctx)?;
+        }
+
         Ok(())
+    }
+
+    /// Strips any auxiliary local paths (`ssl.*`, `ssh.key_file`, `socket_path` / socket props)
+    /// that fall outside the local allowlist during DBeaver batch imports (RM9), returning a list
+    /// of stripped field descriptions so the import batch can continue safely with a warning.
+    fn strip_disallowed_imported_auxiliary_paths(
+        &self,
+        direct: &mut DirectConfig,
+        existing_profile_id: Option<&str>,
+    ) -> Vec<String> {
+        let ctx = self.build_direct_path_validation_ctx(existing_profile_id);
+        let is_allowed = |field: &str, raw: &str| {
+            self.validate_single_direct_local_path(field, raw, &ctx)
+                .is_ok()
+        };
+
+        let mut stripped = Vec::new();
+        if let Some(ref mut ssl) = direct.ssl {
+            if let Some(ca) = ssl.ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !is_allowed("ssl.ca_cert", ca) {
+                    stripped.push(format!("ssl.ca_cert={ca}"));
+                    ssl.ca_cert = None;
+                }
+            }
+            if let Some(cert) = ssl
+                .client_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !is_allowed("ssl.client_cert", cert) {
+                    stripped.push(format!("ssl.client_cert={cert}"));
+                    ssl.client_cert = None;
+                }
+            }
+            if let Some(key) = ssl
+                .client_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !is_allowed("ssl.client_key", key) {
+                    stripped.push(format!("ssl.client_key={key}"));
+                    ssl.client_key = None;
+                }
+            }
+        }
+        if let Some(ref mut ssh) = direct.ssh {
+            if let Some(kf) = ssh
+                .key_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !is_allowed("ssh.key_file", kf) {
+                    stripped.push(format!("ssh.key_file={kf}"));
+                    ssh.key_file = None;
+                }
+            }
+        }
+        if let Some(sock) = direct
+            .socket_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        {
+            if !is_allowed("socket_path", &sock) {
+                stripped.push(format!("socket_path={sock}"));
+                direct.socket_path = None;
+                if direct.connection_type.as_deref() == Some("socket") {
+                    direct.connection_type = Some("default".to_string());
+                }
+            }
+        }
+        let disallowed_sock_keys: Vec<(String, String)> = ["socket", "socketPath", "unixSocket"]
+            .into_iter()
+            .filter_map(|key| {
+                let val = direct.driver_properties.get(key)?.trim();
+                if !val.is_empty() && !is_allowed("socket_path", val) {
+                    Some((key.to_string(), val.to_string()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (key, val) in disallowed_sock_keys {
+            stripped.push(format!("driver_properties.{key}={val}"));
+            direct.driver_properties.remove(&key);
+        }
+        stripped
     }
 
     async fn remove_active_backend(&self, profile_id: &str) -> bool {
@@ -640,6 +778,13 @@ impl AppState {
     }
 
     fn persist_vault(&self) -> Result<(), String> {
+        if let Ok(lock_err) = self.vault_locked_error.read() {
+            if let Some(ref reason) = *lock_err {
+                return Err(format!(
+                    "安全保护：启动时未能解锁现有凭据库 credentials.dat（{reason}），已拒绝覆写以防止历史密码丢失。请解锁系统凭据库（钥匙串/DPAPI）后重启重试。"
+                ));
+            }
+        }
         let snapshot = self
             .persisted_passwords
             .read()
@@ -722,15 +867,35 @@ impl AppState {
         let mut changed_vault = false;
 
         // Validate and sanitize imported configs before mutating state.
+        // RM9: Strip disallowed auxiliary paths (`ssl.*`, `ssh.key_file`, `socket_path`) with a
+        // warning instead of aborting the entire DBeaver import batch.
         let mut sanitized_incoming = Vec::with_capacity(incoming.len());
         for mut item in incoming {
+            let mut stripped_warnings = Vec::new();
             if let ConnectionMode::Direct(ref mut d)
             | ConnectionMode::Hybrid {
                 direct: ref mut d, ..
             } = item.profile.mode
             {
                 sanitize_direct_config_in_place(d);
+                stripped_warnings =
+                    self.strip_disallowed_imported_auxiliary_paths(d, Some(&item.profile.id));
                 self.validate_direct_config_paths(d, Some(&item.profile.id))?;
+            }
+            if !stripped_warnings.is_empty() {
+                log::warn!(
+                    "DBeaver import stripped disallowed auxiliary local paths on '{}': {}",
+                    item.profile.name,
+                    stripped_warnings.join(", ")
+                );
+                let note = format!(
+                    "[安全提示] 导入时已移除未授权本地路径（{}），如需使用请在连接设置中重新选择文件。",
+                    stripped_warnings.join("、")
+                );
+                item.profile.comment = match item.profile.comment.take() {
+                    Some(existing) if !existing.trim().is_empty() => Some(format!("{existing}\n{note}")),
+                    _ => Some(note),
+                };
             }
             sanitized_incoming.push(item);
         }
@@ -1148,10 +1313,253 @@ fn norm_opt_ci(val: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
-fn norm_ssl_endpoint(ssl: Option<&SslConfig>) -> (bool, String) {
-    match ssl {
-        Some(s) if s.enabled => (true, norm_opt_ci(s.mode.as_deref())),
-        _ => (false, String::new()),
+fn norm_path_opt(val: Option<&str>) -> String {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+fn canonical_tls_prop_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_tls_related_prop_key(canon_key: &str) -> bool {
+    matches!(
+        canon_key,
+        "usessl"
+            | "sslmode"
+            | "ssl"
+            | "tls"
+            | "verifyservercertificate"
+            | "encrypt"
+            | "trustservercertificate"
+            | "sslrootcert"
+            | "sslca"
+            | "sslcert"
+            | "sslkey"
+            | "requiressl"
+            | "enabledtlsprotocols"
+            | "tlsprotocol"
+    )
+}
+
+fn canonical_tls_mode_value(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "disable" | "disabled" | "false" | "off" | "none" | "0" => "disabled".to_string(),
+        "allow" => "allow".to_string(),
+        "prefer" | "preferred" => "preferred".to_string(),
+        "require" | "required" | "true" | "1" => "required".to_string(),
+        "verify-ca" | "verify_ca" | "verifyca" => "verify_ca".to_string(),
+        "verify-full" | "verify_full" | "verifyfull" | "verify-identity" | "verify_identity"
+        | "verifyidentity" => "verify_identity".to_string(),
+        "insecure" | "skip-verify" | "skip_verify" | "no-verify" | "noverify" => {
+            "insecure".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn parse_bool_prop(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn insert_if_tls_prop(out: &mut BTreeMap<String, String>, raw_key: &str, raw_val: &str) {
+    let canon = canonical_tls_prop_key(raw_key);
+    if !is_tls_related_prop_key(&canon) {
+        return;
+    }
+    let val = if canon == "sslmode" {
+        canonical_tls_mode_value(raw_val)
+    } else if matches!(
+        canon.as_str(),
+        "sslrootcert" | "sslca" | "sslcert" | "sslkey"
+    ) {
+        norm_path_opt(Some(raw_val))
+    } else if let Some(b) = parse_bool_prop(raw_val) {
+        if b {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        }
+    } else {
+        raw_val.trim().to_ascii_lowercase()
+    };
+    out.insert(canon, val);
+}
+
+fn extract_jdbc_tls_hints(raw_url: &str) -> (bool, BTreeMap<String, String>) {
+    let clean = sanitize_connection_url(raw_url);
+    let trimmed = clean.trim();
+    let after_jdbc = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("jdbc:") {
+        &trimmed[5..]
+    } else {
+        trimmed
+    };
+
+    let mut scheme_tls = false;
+    let tail = if let Some(sep) = after_jdbc.find("://") {
+        let scheme = after_jdbc[..sep].to_ascii_lowercase();
+        if scheme == "rediss" || scheme == "https" || scheme.ends_with(":https") {
+            scheme_tls = true;
+        }
+        let after_scheme = &after_jdbc[sep + 3..];
+        after_scheme
+            .find(['?', ';'])
+            .map(|idx| &after_scheme[idx..])
+            .unwrap_or("")
+    } else {
+        after_jdbc
+            .find(['?', ';'])
+            .map(|idx| &after_jdbc[idx..])
+            .unwrap_or("")
+    };
+
+    let mut props = BTreeMap::new();
+    let (semi_part, query_part) = match tail.find('?') {
+        Some(qidx) => (&tail[..qidx], Some(&tail[qidx + 1..])),
+        None => (tail, None),
+    };
+    if let Some(s) = semi_part.strip_prefix(';') {
+        for pair in s.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                insert_if_tls_prop(&mut props, k, v);
+            }
+        }
+    }
+    if let Some(q) = query_part {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                insert_if_tls_prop(&mut props, k, v);
+            }
+        }
+    }
+    (scheme_tls, props)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EffectiveTlsPosture {
+    enabled: bool,
+    mode: String,
+    ca_cert: String,
+    verify_server_cert: Option<bool>,
+    trust_server_cert: Option<bool>,
+    tls_props: BTreeMap<String, String>,
+}
+
+/// Computes the effective resolved TLS posture combining `config.ssl`, TLS keys in
+/// `config.driver_properties`, and TLS schemes/params in `config.jdbc_url` (RC4).
+fn effective_tls_posture(config: &DirectConfig) -> EffectiveTlsPosture {
+    let (url_scheme_tls, mut tls_props) = extract_jdbc_tls_hints(&config.jdbc_url);
+    for (k, v) in &config.driver_properties {
+        insert_if_tls_prop(&mut tls_props, k, v);
+    }
+
+    let ca_cert = config
+        .ssl
+        .as_ref()
+        .and_then(|s| s.ca_cert.as_deref())
+        .map(|s| norm_path_opt(Some(s)))
+        .filter(|s| !s.is_empty())
+        .or_else(|| tls_props.get("sslrootcert").cloned())
+        .or_else(|| tls_props.get("sslca").cloned())
+        .unwrap_or_default();
+
+    let verify_server_cert = tls_props
+        .get("verifyservercertificate")
+        .and_then(|v| parse_bool_prop(v));
+    let trust_server_cert = tls_props
+        .get("trustservercertificate")
+        .and_then(|v| parse_bool_prop(v));
+
+    let prop_mode = tls_props
+        .get("sslmode")
+        .cloned()
+        .filter(|s| !s.is_empty());
+    let prop_bool = tls_props
+        .get("usessl")
+        .or_else(|| tls_props.get("ssl"))
+        .or_else(|| tls_props.get("tls"))
+        .or_else(|| tls_props.get("encrypt"))
+        .or_else(|| tls_props.get("requiressl"))
+        .and_then(|v| parse_bool_prop(v));
+    let ch_port_tls = matches!(config.db_type, DbEngineType::ClickHouse) && config.port == Some(8443);
+
+    let (enabled, mode) = if let Some(ref ssl) = config.ssl {
+        if ssl.enabled {
+            let resolved_mode = ssl
+                .mode
+                .as_deref()
+                .map(canonical_tls_mode_value)
+                .filter(|s| !s.is_empty())
+                .or(prop_mode)
+                .unwrap_or_else(|| "verify_identity".to_string());
+            (resolved_mode != "disabled", resolved_mode)
+        } else if matches!(config.db_type, DbEngineType::ClickHouse | DbEngineType::Redis)
+            && (url_scheme_tls || ch_port_tls || prop_bool == Some(true))
+        {
+            let resolved_mode = ssl
+                .mode
+                .as_deref()
+                .map(canonical_tls_mode_value)
+                .filter(|s| !s.is_empty())
+                .or(prop_mode)
+                .unwrap_or_else(|| "verify_identity".to_string());
+            (resolved_mode != "disabled", resolved_mode)
+        } else {
+            (false, "disabled".to_string())
+        }
+    } else if let Some(pm) = prop_mode {
+        (pm != "disabled", pm)
+    } else if prop_bool == Some(true) || url_scheme_tls || ch_port_tls {
+        (true, "verify_identity".to_string())
+    } else {
+        (false, "disabled".to_string())
+    };
+
+    EffectiveTlsPosture {
+        enabled,
+        mode,
+        ca_cert,
+        verify_server_cert,
+        trust_server_cert,
+        tls_props,
+    }
+}
+
+fn effective_socket_path(config: &DirectConfig) -> String {
+    let direct = norm_path_opt(config.socket_path.as_deref());
+    if !direct.is_empty() {
+        return direct;
+    }
+    for key in ["socket", "socketPath", "unixSocket"] {
+        if let Some(val) = config.driver_properties.get(key) {
+            let n = norm_path_opt(Some(val));
+            if !n.is_empty() {
+                return n;
+            }
+        }
+    }
+    String::new()
+}
+
+fn ssh_tunnel_equivalent(
+    saved: Option<&SshTunnelConfig>,
+    candidate: Option<&SshTunnelConfig>,
+) -> bool {
+    match (saved.filter(|s| s.enabled), candidate.filter(|s| s.enabled)) {
+        (None, None) => true,
+        (Some(a), Some(b)) => ssh_endpoint_matches(Some(a), Some(b)),
+        _ => false,
     }
 }
 
@@ -1178,9 +1586,9 @@ pub(crate) fn db_endpoint_matches(saved: &DirectConfig, candidate: &DirectConfig
         && saved_port == cand_port
         && saved.username.as_deref().map(str::trim).unwrap_or("")
             == candidate.username.as_deref().map(str::trim).unwrap_or("")
-        && norm_ssl_endpoint(saved.ssl.as_ref()) == norm_ssl_endpoint(candidate.ssl.as_ref())
-        && saved.socket_path.as_deref().map(str::trim).unwrap_or("")
-            == candidate.socket_path.as_deref().map(str::trim).unwrap_or("")
+        && effective_tls_posture(saved) == effective_tls_posture(candidate)
+        && ssh_tunnel_equivalent(saved.ssh.as_ref(), candidate.ssh.as_ref())
+        && effective_socket_path(saved) == effective_socket_path(candidate)
         && saved_conn_type == cand_conn_type
 }
 
@@ -1194,6 +1602,7 @@ pub(crate) fn ssh_endpoint_matches(
                 && a.port == b.port
                 && a.username.trim() == b.username.trim()
                 && a.auth_type.trim().eq_ignore_ascii_case(b.auth_type.trim())
+                && norm_path_opt(a.key_file.as_deref()) == norm_path_opt(b.key_file.as_deref())
         }
         _ => false,
     }
@@ -1855,7 +2264,7 @@ pub async fn save_connection(
             .contains_key(&id);
         if had_saved_pwd {
             return Err(
-                "安全限制：连接引擎、主机、端口、用户名、SSL 或 Socket 配置已变更，禁止沿用原已保存密码，请重新输入新连接密码"
+                "安全限制：连接引擎、主机、端口、用户名、SSL、SSH 隧道或 Socket 配置已变更，禁止沿用原已保存密码，请重新输入新连接密码"
                     .to_string(),
             );
         }
@@ -2073,7 +2482,7 @@ fn resolve_draft_password(
                 }
             }
             return Err(
-                "安全限制：连接引擎、主机、端口、用户名、SSL 或 Socket 配置已变更，禁止复用已保存密码，请重新输入密码后再测试"
+                "安全限制：连接引擎、主机、端口、用户名、SSL、SSH 隧道或 Socket 配置已变更，禁止复用已保存密码，请重新输入密码后再测试"
                     .to_string(),
             );
         }
@@ -4642,5 +5051,325 @@ mod tests {
         let s6 = sanitize_sql_for_history("SELECT 'mysql://root:hunter2@host/db?password=qpass&useSSL=true'");
         assert!(!s6.contains("hunter2"));
         assert!(!s6.contains("qpass"));
+    }
+
+    #[test]
+    fn test_rc4_ssh_tunnel_injection_and_props_or_url_tls_downgrade_blocked() {
+        let dir = std::env::temp_dir().join(format!("pacergrip_rc4_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::new(dir.clone(), false);
+
+        // 1. Saved direct MySQL connection WITHOUT SSH, TLS enabled via driver_properties.
+        let mut props = BTreeMap::new();
+        props.insert("useSSL".to_string(), "true".to_string());
+        props.insert("sslMode".to_string(), "VERIFY_IDENTITY".to_string());
+        let saved_direct = DirectConfig {
+            db_type: DbEngineType::MySql,
+            host: Some("prod-db.internal".to_string()),
+            port: Some(3306),
+            database: Some("orders".to_string()),
+            jdbc_url: "jdbc:mysql://prod-db.internal:3306/orders?useSSL=true&sslMode=VERIFY_IDENTITY"
+                .to_string(),
+            driver_ref: None,
+            driver_class: None,
+            username: Some("app_ro".to_string()),
+            driver_properties: props,
+            ssh: None,
+            ssl: None,
+            read_only: true,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: Some("default".to_string()),
+            auth_type: Some("userPassword".to_string()),
+            password_save_mode: Some("forever".to_string()),
+            socket_path: None,
+            has_saved_password: true,
+        };
+        let profile = ConnectionProfile {
+            id: "rc4-mysql".to_string(),
+            name: "Prod MySQL".to_string(),
+            project_id: None,
+            source_uuid: None,
+            db_type: DbEngineType::MySql,
+            env: EnvLevel::Prod,
+            color: None,
+            comment: None,
+            tags: Vec::new(),
+            resource_groups: Vec::new(),
+            capabilities: CapabilityFlags::direct_full(true),
+            mode: ConnectionMode::Direct(saved_direct.clone()),
+            fingerprint: ConnectionFingerprint {
+                db_type: DbEngineType::MySql,
+                host: Some("prod-db.internal".to_string()),
+                port: Some(3306),
+                database: Some("orders".to_string()),
+            },
+        };
+        state.connections.write().unwrap().push(profile);
+        state
+            .passwords
+            .write()
+            .unwrap()
+            .insert("rc4-mysql".to_string(), "vault_db_secret".to_string());
+
+        // Baseline: unchanged endpoint still allows reusing Vault DB password.
+        assert_eq!(
+            resolve_draft_password(&state, Some("rc4-mysql"), &saved_direct, None)
+                .unwrap()
+                .as_deref(),
+            Some("vault_db_secret")
+        );
+
+        // Attack A: SSH tunnel injection (attacker adds an SSH tunnel while keeping DB host/port same).
+        let mut injected_ssh = saved_direct.clone();
+        injected_ssh.ssh = Some(SshTunnelConfig {
+            id: None,
+            config_name: None,
+            host: "attacker-bastion.evil".to_string(),
+            port: 22,
+            username: "evil".to_string(),
+            auth_type: "password".to_string(),
+            key_file: None,
+            local_port: None,
+            enabled: true,
+            password: Some("attacker_ssh_pwd".to_string()),
+            passphrase: None,
+        });
+        assert!(resolve_draft_password(&state, Some("rc4-mysql"), &injected_ssh, None).is_err());
+
+        // Attack B: `driver_properties` TLS downgrade (`useSSL=false` / `sslMode=DISABLED` / `verifyServerCertificate=false`).
+        let mut downgrade_prop = saved_direct.clone();
+        downgrade_prop
+            .driver_properties
+            .insert("useSSL".to_string(), "false".to_string());
+        assert!(resolve_draft_password(&state, Some("rc4-mysql"), &downgrade_prop, None).is_err());
+
+        let mut downgrade_mode = saved_direct.clone();
+        downgrade_mode
+            .driver_properties
+            .insert("sslMode".to_string(), "PREFERRED".to_string());
+        assert!(resolve_draft_password(&state, Some("rc4-mysql"), &downgrade_mode, None).is_err());
+
+        let mut disable_verify = saved_direct.clone();
+        disable_verify
+            .driver_properties
+            .insert("verifyServerCertificate".to_string(), "false".to_string());
+        assert!(resolve_draft_password(&state, Some("rc4-mysql"), &disable_verify, None).is_err());
+
+        // Attack C: SSH `key_file` change on an SSH-tunneled profile must block both DB & SSH secret reuse.
+        let mut saved_with_ssh = saved_direct.clone();
+        saved_with_ssh.ssh = Some(SshTunnelConfig {
+            id: None,
+            config_name: None,
+            host: "bastion.internal".to_string(),
+            port: 22,
+            username: "ops".to_string(),
+            auth_type: "keypair".to_string(),
+            key_file: Some("~/.ssh/id_ed25519".to_string()),
+            local_port: None,
+            enabled: true,
+            password: None,
+            passphrase: None,
+        });
+        let mut altered_key = saved_with_ssh.clone();
+        altered_key.ssh.as_mut().unwrap().key_file = Some("~/.ssh/other_key".to_string());
+        assert!(!db_endpoint_matches(&saved_with_ssh, &altered_key));
+        assert!(!ssh_endpoint_matches(
+            saved_with_ssh.ssh.as_ref(),
+            altered_key.ssh.as_ref()
+        ));
+
+        // Attack D: `jdbc_url` TLS downgrade (`rediss://` -> `redis://` and ClickHouse `ssl=true` -> removed).
+        let saved_redis = DirectConfig {
+            db_type: DbEngineType::Redis,
+            host: Some("redis.internal".to_string()),
+            port: Some(6380),
+            database: Some("0".to_string()),
+            jdbc_url: "rediss://redis.internal:6380/0".to_string(),
+            driver_ref: None,
+            driver_class: None,
+            username: None,
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: None,
+            read_only: false,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: Some("default".to_string()),
+            auth_type: Some("userPassword".to_string()),
+            password_save_mode: Some("forever".to_string()),
+            socket_path: None,
+            has_saved_password: true,
+        };
+        let mut downgraded_redis = saved_redis.clone();
+        downgraded_redis.jdbc_url = "redis://redis.internal:6380/0".to_string();
+        assert!(!db_endpoint_matches(&saved_redis, &downgraded_redis));
+
+        let saved_ch = DirectConfig {
+            db_type: DbEngineType::ClickHouse,
+            host: Some("ch.internal".to_string()),
+            port: Some(8123),
+            database: Some("default".to_string()),
+            jdbc_url: "jdbc:clickhouse://ch.internal:8123/default?ssl=true".to_string(),
+            driver_ref: None,
+            driver_class: None,
+            username: Some("default".to_string()),
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: None,
+            read_only: true,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: Some("default".to_string()),
+            auth_type: Some("userPassword".to_string()),
+            password_save_mode: Some("forever".to_string()),
+            socket_path: None,
+            has_saved_password: true,
+        };
+        let mut downgraded_ch = saved_ch.clone();
+        downgraded_ch.jdbc_url = "jdbc:clickhouse://ch.internal:8123/default".to_string();
+        assert!(!db_endpoint_matches(&saved_ch, &downgraded_ch));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rm1_locked_or_corrupted_vault_not_silently_wiped_on_persist() {
+        let dir = std::env::temp_dir().join(format!("pacergrip_rm1_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vault_path = dir.join("credentials.dat");
+        let original_bytes = b"PCRV3corrupted_or_keychain_locked_ciphertext_bytes_0123456789".to_vec();
+        std::fs::write(&vault_path, &original_bytes).unwrap();
+
+        let state = AppState::new(dir.clone(), true);
+        assert!(
+            state.vault_locked_error.read().unwrap().is_some(),
+            "AppState must record startup vault_locked_error when credentials.dat fails unlock"
+        );
+
+        // Attempting to persist_vault MUST fail and leave credentials.dat 100% untouched.
+        state
+            .persisted_passwords
+            .write()
+            .unwrap()
+            .insert("new-conn".to_string(), "NewSecret".to_string());
+        let err = state.persist_vault().unwrap_err();
+        assert!(err.contains("拒绝覆写"));
+        assert_eq!(std::fs::read(&vault_path).unwrap(), original_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_rm9_dbeaver_batch_import_strips_disallowed_auxiliary_paths_without_aborting() {
+        let dir = std::env::temp_dir().join(format!("pacergrip_rm9_{}", Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("pacergrip_rm9_out_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let state = AppState::new(dir.clone(), true);
+        let vault_target = dir.join("vault_v3.key").to_string_lossy().to_string();
+        let unapproved_key = outside.join("other_machine_id_rsa").to_string_lossy().to_string();
+
+        let mk_item = |id: &str, name: &str, ca: Option<String>, ssh_key: Option<String>, sock: Option<String>| {
+            let direct = DirectConfig {
+                db_type: DbEngineType::MySql,
+                host: Some("db.internal".to_string()),
+                port: Some(3306),
+                database: Some("app".to_string()),
+                jdbc_url: "jdbc:mysql://db.internal:3306/app".to_string(),
+                driver_ref: None,
+                driver_class: None,
+                username: Some("root".to_string()),
+                driver_properties: BTreeMap::new(),
+                ssh: ssh_key.map(|kf| SshTunnelConfig {
+                    id: None,
+                    config_name: None,
+                    host: "bastion.internal".to_string(),
+                    port: 22,
+                    username: "ops".to_string(),
+                    auth_type: "keypair".to_string(),
+                    key_file: Some(kf),
+                    local_port: None,
+                    enabled: true,
+                    password: None,
+                    passphrase: None,
+                }),
+                ssl: ca.map(|c| SslConfig {
+                    enabled: true,
+                    ca_cert: Some(c),
+                    ..Default::default()
+                }),
+                read_only: false,
+                schema_pattern: None,
+                object_filter: None,
+                options: None,
+                connection_type: Some(if sock.is_some() { "socket" } else { "default" }.to_string()),
+                auth_type: Some("userPassword".to_string()),
+                password_save_mode: Some("session".to_string()),
+                socket_path: sock,
+                has_saved_password: false,
+            };
+            ImportedDbeaverConnection {
+                profile: ConnectionProfile {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    project_id: None,
+                    source_uuid: None,
+                    db_type: DbEngineType::MySql,
+                    env: EnvLevel::Dev,
+                    color: None,
+                    comment: None,
+                    tags: Vec::new(),
+                    resource_groups: Vec::new(),
+                    capabilities: CapabilityFlags::direct_full(false),
+                    mode: ConnectionMode::Direct(direct),
+                    fingerprint: ConnectionFingerprint {
+                        db_type: DbEngineType::MySql,
+                        host: Some("db.internal".to_string()),
+                        port: Some(3306),
+                        database: Some("app".to_string()),
+                    },
+                },
+                password: None,
+                save_password: false,
+            }
+        };
+
+        let batch = vec![
+            mk_item(
+                "imp-1",
+                "With Disallowed Aux Paths",
+                Some(vault_target.clone()),
+                Some(unapproved_key),
+                Some(vault_target),
+            ),
+            mk_item("imp-2", "Clean Connection", None, None, None),
+        ];
+
+        let imported = state.merge_imported_dbeaver(batch, None).await.unwrap();
+        assert_eq!(imported.len(), 2);
+
+        let first = &imported[0];
+        let ConnectionMode::Direct(ref d1) = first.mode else {
+            panic!("expected direct mode");
+        };
+        assert!(d1.ssl.as_ref().unwrap().ca_cert.is_none());
+        assert!(d1.ssh.as_ref().unwrap().key_file.is_none());
+        assert!(d1.socket_path.is_none());
+        assert_eq!(d1.connection_type.as_deref(), Some("default"));
+        assert!(first
+            .comment
+            .as_deref()
+            .is_some_and(|c| c.contains("安全提示")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

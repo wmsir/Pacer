@@ -1,7 +1,9 @@
 package com.wmdb.service;
 
+import com.wmdb.config.TenantContextHolder;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.model.BpmnTemplateDTO;
+import com.wmdb.utils.BoundedTtlCache;
 import lombok.extern.slf4j.Slf4j;
 import org.flowable.engine.RepositoryService;
 import org.flowable.engine.repository.Deployment;
@@ -21,7 +23,9 @@ import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 工作流管理服务
@@ -64,10 +68,10 @@ public class WorkflowService {
       <bpmn2:incoming>Flow_2</bpmn2:incoming>
       <bpmn2:outgoing>Flow_3</bpmn2:outgoing>
     </bpmn2:userTask>
-    <bpmn2:serviceTask id="ServiceTask_AutoExec" name="JDBC安全流式执行">
+    <bpmn2:userTask id="ServiceTask_AutoExec" name="JDBC安全流式执行">
       <bpmn2:incoming>Flow_3</bpmn2:incoming>
       <bpmn2:outgoing>Flow_4</bpmn2:outgoing>
-    </bpmn2:serviceTask>
+    </bpmn2:userTask>
     <bpmn2:endEvent id="EndEvent_Finished" name="变更完成归档">
       <bpmn2:incoming>Flow_4</bpmn2:incoming>
     </bpmn2:endEvent>
@@ -136,10 +140,10 @@ public class WorkflowService {
     <bpmn2:startEvent id="Start_Ddl" name="提交DDL工单">
       <bpmn2:outgoing>Flow_Ddl_1</bpmn2:outgoing>
     </bpmn2:startEvent>
-    <bpmn2:serviceTask id="Task_AiReview" name="AI智能锁表与性能分析">
+    <bpmn2:userTask id="Task_AiReview" name="AI智能锁表与性能分析">
       <bpmn2:incoming>Flow_Ddl_1</bpmn2:incoming>
       <bpmn2:outgoing>Flow_Ddl_2</bpmn2:outgoing>
-    </bpmn2:serviceTask>
+    </bpmn2:userTask>
     <bpmn2:userTask id="Task_SeniorDba" name="资深 DBA 审核">
       <bpmn2:incoming>Flow_Ddl_2</bpmn2:incoming>
       <bpmn2:outgoing>Flow_Ddl_3</bpmn2:outgoing>
@@ -148,10 +152,10 @@ public class WorkflowService {
       <bpmn2:incoming>Flow_Ddl_3</bpmn2:incoming>
       <bpmn2:outgoing>Flow_Ddl_4</bpmn2:outgoing>
     </bpmn2:userTask>
-    <bpmn2:serviceTask id="Task_GhostExec" name="gh-ost 无锁变更执行">
+    <bpmn2:userTask id="Task_GhostExec" name="gh-ost 无锁变更执行">
       <bpmn2:incoming>Flow_Ddl_4</bpmn2:incoming>
       <bpmn2:outgoing>Flow_Ddl_5</bpmn2:outgoing>
-    </bpmn2:serviceTask>
+    </bpmn2:userTask>
     <bpmn2:endEvent id="End_Ddl" name="结构变更成功">
       <bpmn2:incoming>Flow_Ddl_5</bpmn2:incoming>
     </bpmn2:endEvent>
@@ -213,10 +217,10 @@ public class WorkflowService {
       <bpmn2:incoming>Flow_E1</bpmn2:incoming>
       <bpmn2:outgoing>Flow_E2</bpmn2:outgoing>
     </bpmn2:userTask>
-    <bpmn2:serviceTask id="Task_FastExec" name="目标库紧急直连执行">
+    <bpmn2:userTask id="Task_FastExec" name="目标库紧急直连执行">
       <bpmn2:incoming>Flow_E2</bpmn2:incoming>
       <bpmn2:outgoing>Flow_E3</bpmn2:outgoing>
-    </bpmn2:serviceTask>
+    </bpmn2:userTask>
     <bpmn2:userTask id="Task_PostAudit" name="事后部门主管补录审计">
       <bpmn2:incoming>Flow_E3</bpmn2:incoming>
       <bpmn2:outgoing>Flow_E4</bpmn2:outgoing>
@@ -281,10 +285,10 @@ public class WorkflowService {
       <bpmn2:incoming>Flow_X2</bpmn2:incoming>
       <bpmn2:outgoing>Flow_X3</bpmn2:outgoing>
     </bpmn2:userTask>
-    <bpmn2:serviceTask id="Task_MaskExport" name="动态脱敏并上传MinIO">
+    <bpmn2:userTask id="Task_MaskExport" name="动态脱敏并上传MinIO">
       <bpmn2:incoming>Flow_X3</bpmn2:incoming>
       <bpmn2:outgoing>Flow_X4</bpmn2:outgoing>
-    </bpmn2:serviceTask>
+    </bpmn2:userTask>
     <bpmn2:endEvent id="End_Exp" name="发送5分钟预签名链接">
       <bpmn2:incoming>Flow_X4</bpmn2:incoming>
     </bpmn2:endEvent>
@@ -330,7 +334,8 @@ public class WorkflowService {
         return TEMPLATES;
     }
 
-    private static final java.util.Map<String, java.util.Map<String, Object>> DEPLOYMENT_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final BoundedTtlCache<String, Map<String, Object>> DEPLOYMENT_CACHE =
+            new BoundedTtlCache<>(1_000, TimeUnit.HOURS.toMillis(24));
 
     /**
      * 根据 ID 获取流程模板
@@ -342,16 +347,71 @@ public class WorkflowService {
                 .orElse(TEMPLATES.get(0));
     }
 
-    private static final Set<String> FORBIDDEN_BPMN_ELEMENTS = Set.of(
-            "scripttask", "script", "executionlistener", "tasklistener", "eventlistener"
+    /**
+     * BC2: 严格 BPMN 2.0 元素本地名白名单（显式拒绝 serviceTask / sendTask / businessRuleTask / scriptTask /
+     * callActivity / manualTask / field / executionListener / taskListener / eventListener 等可执行或扩展节点）
+     */
+    private static final Set<String> ALLOWED_BPMN_ELEMENTS = Set.of(
+            "definitions",
+            "process",
+            "startevent",
+            "endevent",
+            "usertask",
+            "exclusivegateway",
+            "parallelgateway",
+            "inclusivegateway",
+            "sequenceflow",
+            "conditionexpression",
+            "documentation",
+            "extensionelements",
+            "incoming",
+            "outgoing",
+            "bpmndiagram", "diagram",
+            "bpmnplane", "plane",
+            "bpmnshape", "shape",
+            "bpmnedge", "edge",
+            "bpmnlabel", "label",
+            "bounds",
+            "waypoint",
+            "laneset",
+            "lane",
+            "flownoderef",
+            "textannotation",
+            "text",
+            "association"
     );
 
     private static final Set<String> FORBIDDEN_BPMN_ATTRIBUTES = Set.of(
-            "class", "delegateexpression", "expression", "scriptformat", "skipexpression"
+            "class",
+            "delegateexpression",
+            "expression",
+            "scriptformat",
+            "skipexpression",
+            "resultvariablename",
+            "script",
+            "calledelement",
+            "implementation"
+    );
+
+    private static final Set<String> FORBIDDEN_IDENT_SEGMENTS = Set.of(
+            "class", "new", "this", "super", "return", "import", "throw", "instanceof",
+            "eval", "exec", "runtime", "system", "thread", "processbuilder", "classloader",
+            "forname", "getclass", "jdbctemplate", "datasource", "applicationcontext",
+            "beanfactory", "entitymanager", "scriptenginemanager", "objectmapper",
+            "resttemplate", "webclient", "environment", "properties", "file", "files",
+            "paths", "url", "uri", "socket", "reflect", "method", "constructor", "field",
+            "proxy", "unsafe"
+    );
+
+    private static final List<String> FORBIDDEN_IDENT_SUBSTRINGS = List.of(
+            "template", "service", "mapper", "controller", "repository", "datasource",
+            "beanfactory", "context", "runtime", "classloader", "processbuilder",
+            "scriptengine", "jdbc", "redis", "minio", "crypto", "executor", "manager",
+            "client", "helper", "utils"
     );
 
     /**
-     * S9: 校验 BPMN 2.0 XML，禁用 DOCTYPE/XXE 并彻底拦截可执行脚本、任意类反射、表达式与监听器执行
+     * BC2: 校验 BPMN 2.0 XML，禁用 DOCTYPE/XXE，强制严格元素白名单、禁用危险属性与任意 JUEL/Spring Bean 表达式
      */
     public static void validateBpmnXml(String bpmnXml) {
         if (bpmnXml == null || bpmnXml.trim().isEmpty()) {
@@ -382,6 +442,15 @@ public class WorkflowService {
             throw new BusinessException("A0403", "安全拦截：BPMN XML 解析失败或包含禁止的 DOCTYPE/外部实体声明");
         }
 
+        Element root = doc.getDocumentElement();
+        if (root == null) {
+            throw new BusinessException("A0403", "安全拦截：BPMN XML 缺少根节点");
+        }
+        String rootLocal = stripPrefix(root.getLocalName() != null ? root.getLocalName() : root.getTagName()).toLowerCase(Locale.ROOT);
+        if (!"definitions".equals(rootLocal)) {
+            throw new BusinessException("A0403", "安全拦截：BPMN XML 根节点必须为 <definitions>");
+        }
+
         NodeList allNodes = doc.getElementsByTagName("*");
         for (int i = 0; i < allNodes.getLength(); i++) {
             Node node = allNodes.item(i);
@@ -391,40 +460,342 @@ public class WorkflowService {
             String localName = elem.getLocalName() != null ? elem.getLocalName() : elem.getTagName();
             String lowerElem = stripPrefix(localName).toLowerCase(Locale.ROOT);
 
-            if (FORBIDDEN_BPMN_ELEMENTS.contains(lowerElem)) {
-                throw new BusinessException("A0403", "安全拦截：BPMN 流程严禁包含高危可执行节点 <" + localName + ">");
+            if (!ALLOWED_BPMN_ELEMENTS.contains(lowerElem)) {
+                throw new BusinessException("A0403", "安全拦截：BPMN 流程不允许使用未授权元素 <" + localName + ">");
             }
 
             NamedNodeMap attrs = elem.getAttributes();
             if (attrs != null) {
                 for (int a = 0; a < attrs.getLength(); a++) {
                     Node attr = attrs.item(a);
-                    String attrLocal = attr.getLocalName() != null ? attr.getLocalName() : attr.getNodeName();
+                    String fullAttrRaw = attr.getNodeName() != null ? attr.getNodeName() : "";
+                    String fullAttr = fullAttrRaw.toLowerCase(Locale.ROOT);
+                    if (fullAttr.equals("xmlns") || fullAttr.startsWith("xmlns:")) {
+                        continue;
+                    }
+                    String attrLocal = attr.getLocalName() != null ? attr.getLocalName() : fullAttrRaw;
                     String lowerAttr = stripPrefix(attrLocal).toLowerCase(Locale.ROOT);
-                    String fullAttr = attr.getNodeName() != null ? attr.getNodeName().toLowerCase(Locale.ROOT) : "";
+                    String attrNs = attr.getNamespaceURI() != null ? attr.getNamespaceURI().toLowerCase(Locale.ROOT) : "";
 
                     if (FORBIDDEN_BPMN_ATTRIBUTES.contains(lowerAttr)
                             || fullAttr.endsWith(":class")
                             || fullAttr.endsWith(":delegateexpression")
                             || fullAttr.endsWith(":expression")
-                            || fullAttr.endsWith(":scriptformat")) {
-                        throw new BusinessException("A0403", "安全拦截：BPMN 流程严禁使用可执行属性 [" + attr.getNodeName() + "]");
+                            || fullAttr.endsWith(":scriptformat")
+                            || fullAttr.endsWith(":skipexpression")
+                            || fullAttr.endsWith(":resultvariablename")) {
+                        throw new BusinessException("A0403", "安全拦截：BPMN 流程严禁使用可执行属性 [" + fullAttrRaw + "]");
                     }
 
+                    // 严禁 flowable:type / activiti:type 或任何任务节点上的 type 属性
+                    if ("type".equals(lowerAttr)) {
+                        boolean isFlowableOrActiviti = fullAttr.startsWith("flowable:")
+                                || fullAttr.startsWith("activiti:")
+                                || attrNs.contains("flowable")
+                                || attrNs.contains("activiti");
+                        if (isFlowableOrActiviti || lowerElem.endsWith("task")) {
+                            throw new BusinessException("A0403", "安全拦截：BPMN 流程严禁使用危险类型属性 [" + fullAttrRaw + "]");
+                        }
+                        if ("conditionexpression".equals(lowerElem)) {
+                            String tv = attr.getNodeValue() != null ? stripPrefix(attr.getNodeValue().trim()) : "";
+                            if (!"tFormalExpression".equals(tv)) {
+                                throw new BusinessException("A0403", "安全拦截：conditionExpression 的 type 仅允许 tFormalExpression");
+                            }
+                        } else {
+                            throw new BusinessException("A0403", "安全拦截：BPMN 元素 <" + localName + "> 严禁使用属性 [" + fullAttrRaw + "]");
+                        }
+                    }
+
+                    // 除 conditionExpression 文本外，严禁在任何属性值中出现 ${...} 或 #{...} 表达式
                     String attrVal = attr.getNodeValue();
-                    if (containsDangerousExpression(attrVal)) {
-                        throw new BusinessException("A0403", "安全拦截：BPMN 属性包含危险表达式调用");
+                    if (attrVal != null && (attrVal.contains("${") || attrVal.contains("#{"))) {
+                        throw new BusinessException("A0403", "安全拦截：BPMN 属性 [" + fullAttrRaw + "] 严禁包含 JUEL 表达式");
                     }
                 }
             }
 
-            // 检查 conditionExpression 或文本节点内是否藏匿反射/命令执行表达式
-            if ("conditionexpression".equals(lowerElem) || "expression".equals(lowerElem) || "formalexpression".equals(lowerElem)) {
-                String text = elem.getTextContent();
-                if (containsDangerousExpression(text)) {
-                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式包含危险系统调用");
+            // 校验元素直接文本/CDATA 节点
+            if ("conditionexpression".equals(lowerElem)) {
+                validateSafeConditionExpression(elem.getTextContent());
+            } else {
+                NodeList children = elem.getChildNodes();
+                for (int c = 0; c < children.getLength(); c++) {
+                    Node child = children.item(c);
+                    short type = child.getNodeType();
+                    if (type == Node.TEXT_NODE || type == Node.CDATA_SECTION_NODE) {
+                        String text = child.getNodeValue();
+                        if (text != null && (text.contains("${") || text.contains("#{"))) {
+                            throw new BusinessException("A0403", "安全拦截：非 conditionExpression 元素 <" + localName + "> 严禁包含 JUEL 表达式");
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    /**
+     * BC2: 严格白名单语法校验 conditionExpression：
+     * 仅允许简单变量/属性路径（如 riskScore、env、affectRows、ticketType）、比较/逻辑运算符
+     * (== != > >= < <= && || ! ( )) 与字符串/数字/布尔/null 字面量；
+     * 严禁方法调用 (...)、class/new、索引访问或任何 Spring Bean 调用。
+     */
+    public static void validateSafeConditionExpression(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) {
+            throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式不能为空");
+        }
+        String trimmed = rawText.trim();
+        String expr;
+        if (trimmed.startsWith("${") || trimmed.startsWith("#{")) {
+            if (!trimmed.endsWith("}")) {
+                throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式语法不完整");
+            }
+            expr = trimmed.substring(2, trimmed.length() - 1).trim();
+        } else {
+            expr = trimmed;
+        }
+        if (expr.isEmpty() || expr.contains("${") || expr.contains("#{")) {
+            throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式禁止空表达式或嵌套表达式");
+        }
+        List<CondToken> tokens = lexConditionExpression(expr);
+        CondParser parser = new CondParser(tokens);
+        parser.parseFullExpression();
+    }
+
+    private enum CondTokenType {
+        IDENT, NUMBER, STRING, BOOLEAN, NULL,
+        OP_OR, OP_AND, OP_NOT, OP_CMP,
+        LPAREN, RPAREN, EOF
+    }
+
+    private record CondToken(CondTokenType type, String text) {}
+
+    private static List<CondToken> lexConditionExpression(String expr) {
+        List<CondToken> tokens = new ArrayList<>();
+        int len = expr.length();
+        int i = 0;
+        while (i < len) {
+            char c = expr.charAt(i);
+            if (Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+            char next = (i + 1 < len) ? expr.charAt(i + 1) : '\0';
+            if (c == '&' && next == '&') {
+                tokens.add(new CondToken(CondTokenType.OP_AND, "&&"));
+                i += 2;
+                continue;
+            }
+            if (c == '|' && next == '|') {
+                tokens.add(new CondToken(CondTokenType.OP_OR, "||"));
+                i += 2;
+                continue;
+            }
+            if ((c == '=' && next == '=') || (c == '!' && next == '=')
+                    || (c == '>' && next == '=') || (c == '<' && next == '=')) {
+                tokens.add(new CondToken(CondTokenType.OP_CMP, "" + c + next));
+                i += 2;
+                continue;
+            }
+            if (c == '>' || c == '<') {
+                tokens.add(new CondToken(CondTokenType.OP_CMP, String.valueOf(c)));
+                i++;
+                continue;
+            }
+            if (c == '!') {
+                tokens.add(new CondToken(CondTokenType.OP_NOT, "!"));
+                i++;
+                continue;
+            }
+            if (c == '(') {
+                tokens.add(new CondToken(CondTokenType.LPAREN, "("));
+                i++;
+                continue;
+            }
+            if (c == ')') {
+                tokens.add(new CondToken(CondTokenType.RPAREN, ")"));
+                i++;
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                char quote = c;
+                StringBuilder sb = new StringBuilder();
+                i++;
+                boolean closed = false;
+                while (i < len) {
+                    char sc = expr.charAt(i);
+                    if (sc == '\\' && i + 1 < len) {
+                        sb.append(expr.charAt(i + 1));
+                        i += 2;
+                        continue;
+                    }
+                    if (sc == quote) {
+                        closed = true;
+                        i++;
+                        break;
+                    }
+                    sb.append(sc);
+                    i++;
+                }
+                if (!closed) {
+                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式存在未闭合字符串字面量");
+                }
+                String strVal = sb.toString();
+                if (strVal.contains("${") || strVal.contains("#{")) {
+                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式字符串中禁止嵌套表达式");
+                }
+                tokens.add(new CondToken(CondTokenType.STRING, strVal));
+                continue;
+            }
+            if (Character.isDigit(c) || (c == '-' && Character.isDigit(next))) {
+                int start = i;
+                if (c == '-') i++;
+                boolean seenDot = false;
+                while (i < len) {
+                    char nc = expr.charAt(i);
+                    if (Character.isDigit(nc)) {
+                        i++;
+                    } else if (nc == '.' && !seenDot && i + 1 < len && Character.isDigit(expr.charAt(i + 1))) {
+                        seenDot = true;
+                        i++;
+                    } else {
+                        break;
+                    }
+                }
+                tokens.add(new CondToken(CondTokenType.NUMBER, expr.substring(start, i)));
+                continue;
+            }
+            if (Character.isLetter(c) || c == '_') {
+                int start = i;
+                while (i < len) {
+                    char ic = expr.charAt(i);
+                    if (Character.isLetterOrDigit(ic) || ic == '_' || ic == '.') {
+                        i++;
+                    } else {
+                        break;
+                    }
+                }
+                String rawIdent = expr.substring(start, i);
+                if (rawIdent.startsWith(".") || rawIdent.endsWith(".") || rawIdent.contains("..")) {
+                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式标识符格式非法 [" + rawIdent + "]");
+                }
+                String lower = rawIdent.toLowerCase(Locale.ROOT);
+                switch (lower) {
+                    case "true", "false" -> tokens.add(new CondToken(CondTokenType.BOOLEAN, lower));
+                    case "null" -> tokens.add(new CondToken(CondTokenType.NULL, lower));
+                    case "and" -> tokens.add(new CondToken(CondTokenType.OP_AND, "and"));
+                    case "or" -> tokens.add(new CondToken(CondTokenType.OP_OR, "or"));
+                    case "not" -> tokens.add(new CondToken(CondTokenType.OP_NOT, "not"));
+                    case "eq", "ne", "gt", "ge", "lt", "le" -> tokens.add(new CondToken(CondTokenType.OP_CMP, lower));
+                    default -> {
+                        validateSafeIdentifierPath(rawIdent);
+                        tokens.add(new CondToken(CondTokenType.IDENT, rawIdent));
+                    }
+                }
+                continue;
+            }
+            throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式包含非法字符 [" + c + "]");
+        }
+        tokens.add(new CondToken(CondTokenType.EOF, ""));
+        return tokens;
+    }
+
+    private static void validateSafeIdentifierPath(String identPath) {
+        String[] segments = identPath.split("\\.");
+        if (segments.length == 0 || segments.length > 3) {
+            throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式属性路径过深 [" + identPath + "]");
+        }
+        for (String seg : segments) {
+            if (seg.isEmpty() || (!Character.isLetter(seg.charAt(0)) && seg.charAt(0) != '_')) {
+                throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式标识符非法 [" + identPath + "]");
+            }
+            String lower = seg.toLowerCase(Locale.ROOT);
+            if (FORBIDDEN_IDENT_SEGMENTS.contains(lower)) {
+                throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式禁止引用高危对象或关键字 [" + seg + "]");
+            }
+            for (String bad : FORBIDDEN_IDENT_SUBSTRINGS) {
+                if (lower.contains(bad)) {
+                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式禁止引用受控 Spring Bean 或系统组件 [" + seg + "]");
+                }
+            }
+        }
+    }
+
+    private static final class CondParser {
+        private final List<CondToken> tokens;
+        private int pos = 0;
+
+        CondParser(List<CondToken> tokens) {
+            this.tokens = tokens;
+        }
+
+        private CondToken peek() {
+            return tokens.get(pos);
+        }
+
+        private CondToken consume() {
+            return tokens.get(pos++);
+        }
+
+        void parseFullExpression() {
+            parseOr();
+            if (peek().type() != CondTokenType.EOF) {
+                throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式包含不支持的方法调用或多余语法 [" + peek().text() + "]");
+            }
+        }
+
+        private void parseOr() {
+            parseAnd();
+            while (peek().type() == CondTokenType.OP_OR) {
+                consume();
+                parseAnd();
+            }
+        }
+
+        private void parseAnd() {
+            parseNot();
+            while (peek().type() == CondTokenType.OP_AND) {
+                consume();
+                parseNot();
+            }
+        }
+
+        private void parseNot() {
+            if (peek().type() == CondTokenType.OP_NOT) {
+                consume();
+                parseNot();
+                return;
+            }
+            parseComparison();
+        }
+
+        private void parseComparison() {
+            parsePrimary();
+            if (peek().type() == CondTokenType.OP_CMP) {
+                consume();
+                parsePrimary();
+            }
+        }
+
+        private void parsePrimary() {
+            CondToken t = peek();
+            if (t.type() == CondTokenType.LPAREN) {
+                consume();
+                parseOr();
+                if (peek().type() != CondTokenType.RPAREN) {
+                    throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式缺少右括号");
+                }
+                consume();
+                return;
+            }
+            if (t.type() == CondTokenType.IDENT
+                    || t.type() == CondTokenType.NUMBER
+                    || t.type() == CondTokenType.STRING
+                    || t.type() == CondTokenType.BOOLEAN
+                    || t.type() == CondTokenType.NULL) {
+                consume();
+                return;
+            }
+            throw new BusinessException("A0403", "安全拦截：BPMN 条件表达式语法非法，意外符号 [" + t.text() + "]");
         }
     }
 
@@ -434,17 +805,8 @@ public class WorkflowService {
         return idx >= 0 ? name.substring(idx + 1) : name;
     }
 
-    private static boolean containsDangerousExpression(String text) {
-        if (text == null || text.isEmpty()) return false;
-        String lower = text.toLowerCase(Locale.ROOT);
-        return lower.contains("java.lang.runtime")
-                || lower.contains("processbuilder")
-                || lower.contains("getruntime(")
-                || lower.contains("class.forname")
-                || lower.contains("getclass()")
-                || lower.contains("scriptenginemanager")
-                || lower.contains("javax.script")
-                || lower.contains("new java.");
+    private static String buildDeploymentCacheKey(String processName) {
+        return TenantContextHolder.getTenantId() + ":" + processName;
     }
 
     /**
@@ -485,7 +847,7 @@ public class WorkflowService {
         info.put("deployTime", nowStr);
         info.put("status", "ACTIVE");
         info.put("engine", "Flowable 7.x / BPMN 2.0");
-        DEPLOYMENT_CACHE.put(pName, info);
+        DEPLOYMENT_CACHE.put(buildDeploymentCacheKey(pName), info);
 
         log.info("工作流流程定义部署成功 (ID: {}, Name: {})", deployId, pName);
         return deployId;
@@ -506,7 +868,7 @@ public class WorkflowService {
         }
 
         if (!pName.isEmpty()) {
-            DEPLOYMENT_CACHE.remove(pName);
+            DEPLOYMENT_CACHE.remove(buildDeploymentCacheKey(pName));
         }
         log.info("工作流流程定义终止成功: {}", pName);
     }
@@ -516,7 +878,7 @@ public class WorkflowService {
      */
     public java.util.Map<String, Object> getDeployStatus(String processName) {
         String pName = (processName != null && !processName.trim().isEmpty()) ? processName.trim() : "";
-        java.util.Map<String, Object> cached = DEPLOYMENT_CACHE.get(pName);
+        java.util.Map<String, Object> cached = DEPLOYMENT_CACHE.get(buildDeploymentCacheKey(pName));
         if (cached != null) {
             return cached;
         }
@@ -530,12 +892,15 @@ public class WorkflowService {
     }
 
     /**
-     * 获取最新处于激活部署状态的 BPMN 流程名称
+     * 获取当前租户最新处于激活部署状态的 BPMN 流程名称
      */
     public String getLatestActiveDeployedProcessName() {
-        for (java.util.Map.Entry<String, java.util.Map<String, Object>> entry : DEPLOYMENT_CACHE.entrySet()) {
-            if (entry.getValue() != null && Boolean.TRUE.equals(entry.getValue().get("isDeployed"))) {
-                return entry.getKey();
+        String prefix = TenantContextHolder.getTenantId() + ":";
+        for (Map.Entry<String, Map<String, Object>> entry : DEPLOYMENT_CACHE.snapshot().entrySet()) {
+            if (entry.getKey() != null && entry.getKey().startsWith(prefix)
+                    && entry.getValue() != null && Boolean.TRUE.equals(entry.getValue().get("isDeployed"))) {
+                Object name = entry.getValue().get("processName");
+                return name != null ? String.valueOf(name) : entry.getKey().substring(prefix.length());
             }
         }
         return null;
@@ -547,7 +912,7 @@ public class WorkflowService {
     public boolean isProcessDeployed(String processName) {
         if (processName == null || processName.trim().isEmpty()) return false;
         String pName = processName.trim();
-        java.util.Map<String, Object> cached = DEPLOYMENT_CACHE.get(pName);
+        java.util.Map<String, Object> cached = DEPLOYMENT_CACHE.get(buildDeploymentCacheKey(pName));
         return cached != null && Boolean.TRUE.equals(cached.get("isDeployed"));
     }
 }

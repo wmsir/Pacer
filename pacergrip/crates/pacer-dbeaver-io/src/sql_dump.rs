@@ -64,14 +64,19 @@ pub fn build_limited_select_sql(
     }
 }
 
-/// Formats a JSON cell value as a dialect-safe SQL literal.
+/// Formats a JSON cell value as a SQL literal using MySQL-compatible escaping.
 pub fn format_sql_value(val: &Value) -> String {
+    format_sql_value_for_engine(val, &DbEngineType::MySql)
+}
+
+/// Formats a JSON cell value as a dialect-safe SQL literal for `engine`.
+pub fn format_sql_value_for_engine(val: &Value, engine: &DbEngineType) -> String {
     let mut out = String::new();
-    push_sql_value(&mut out, val);
+    push_sql_value(&mut out, val, engine);
     out
 }
 
-fn push_sql_value(out: &mut String, val: &Value) {
+fn push_sql_value(out: &mut String, val: &Value, engine: &DbEngineType) {
     use std::fmt::Write as _;
     match val {
         Value::Null => out.push_str("NULL"),
@@ -79,24 +84,61 @@ fn push_sql_value(out: &mut String, val: &Value) {
         Value::Number(n) => {
             let _ = write!(out, "{n}");
         }
-        Value::String(s) => push_quoted_sql_string(out, s),
-        Value::Array(_) | Value::Object(_) => push_quoted_sql_string(out, &val.to_string()),
+        Value::String(s) => push_quoted_sql_string(out, s, engine),
+        Value::Array(_) | Value::Object(_) => push_quoted_sql_string(out, &val.to_string(), engine),
     }
 }
 
-fn push_quoted_sql_string(out: &mut String, s: &str) {
-    out.push('\'');
-    for ch in s.chars() {
-        match ch {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            '\0' => out.push_str("\\0"),
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(ch),
+fn push_quoted_sql_string(out: &mut String, s: &str, engine: &DbEngineType) {
+    match engine {
+        DbEngineType::MySql
+        | DbEngineType::MariaDb
+        | DbEngineType::TiDb
+        | DbEngineType::OceanBase
+        | DbEngineType::ClickHouse => {
+            out.push('\'');
+            for ch in s.chars() {
+                match ch {
+                    '\'' => out.push_str("''"),
+                    '\\' => out.push_str("\\\\"),
+                    '\0' => out.push_str("\\0"),
+                    '\r' => out.push_str("\\r"),
+                    '\n' => out.push_str("\\n"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('\'');
+        }
+        DbEngineType::PostgreSql | DbEngineType::OpenGauss | DbEngineType::Kingbase
+            if s.contains(['\r', '\n', '\0']) =>
+        {
+            out.push_str("E'");
+            for ch in s.chars() {
+                match ch {
+                    '\'' => out.push_str("''"),
+                    '\\' => out.push_str("\\\\"),
+                    '\0' => out.push_str("\\x00"),
+                    '\r' => out.push_str("\\r"),
+                    '\n' => out.push_str("\\n"),
+                    _ => out.push(ch),
+                }
+            }
+            out.push('\'');
+        }
+        // Standard SQL (`SQLite`, `SQL Server`, `Oracle`, `Dameng`, etc.):
+        // backslashes are literal characters, only single quotes are doubled (`''`).
+        _ => {
+            out.push('\'');
+            for ch in s.chars() {
+                if ch == '\'' {
+                    out.push_str("''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('\'');
         }
     }
-    out.push('\'');
 }
 
 /// Sanitizes header/metadata text placed inside `-- ...` SQL dump comments so embedded
@@ -220,7 +262,7 @@ pub fn write_sql_dump_insert_batch<W: std::io::Write>(
                     line_buf.push_str(", ");
                 }
                 match row.get(col) {
-                    Some(val) => push_sql_value(&mut line_buf, val),
+                    Some(val) => push_sql_value(&mut line_buf, val, opts.engine),
                     None => line_buf.push_str("NULL"),
                 }
             }
@@ -439,5 +481,60 @@ mod tests {
                 "non-comment line injected into table header: {line}"
             );
         }
+    }
+
+    #[test]
+    fn test_rl5_dialect_aware_sql_string_escaping() {
+        let win_path = json!(r"C:\Users\O'Brien");
+        let multiline = json!("a\\b\nc'd\r\0");
+
+        // MySQL-family escapes backslashes and control characters inside '...'
+        assert_eq!(
+            format_sql_value_for_engine(&win_path, &DbEngineType::MySql),
+            r"'C:\\Users\\O''Brien'"
+        );
+        assert_eq!(
+            format_sql_value_for_engine(&multiline, &DbEngineType::MariaDb),
+            r"'a\\b\nc''d\r\0'"
+        );
+
+        // PostgreSQL uses standard SQL '' doubling (literal \) when no control chars appear,
+        // and E'...' when \r / \n / \0 appear.
+        assert_eq!(
+            format_sql_value_for_engine(&win_path, &DbEngineType::PostgreSql),
+            r"'C:\Users\O''Brien'"
+        );
+        assert_eq!(
+            format_sql_value_for_engine(&multiline, &DbEngineType::PostgreSql),
+            r"E'a\\b\nc''d\r\x00'"
+        );
+
+        // SQLite / MSSQL / Oracle keep backslashes literal and only double single quotes.
+        for engine in [
+            DbEngineType::Sqlite,
+            DbEngineType::SqlServer,
+            DbEngineType::Oracle,
+        ] {
+            assert_eq!(
+                format_sql_value_for_engine(&win_path, &engine),
+                r"'C:\Users\O''Brien'",
+                "engine={engine:?}"
+            );
+        }
+
+        // Verify write_sql_dump_insert_batch uses dialect-aware escaping end-to-end.
+        let cols = vec!["path".to_string(), "note".to_string()];
+        let mut row = BTreeMap::new();
+        row.insert("path".to_string(), win_path);
+        row.insert("note".to_string(), json!("line1\nline2"));
+        let dump_pg = format_sql_dump_table(
+            "public",
+            "docs",
+            "CREATE TABLE \"docs\" (path TEXT, note TEXT);",
+            &cols,
+            &[row],
+            SqlDumpFormatOptions::new(&DbEngineType::PostgreSql, true),
+        );
+        assert!(dump_pg.contains(r"('C:\Users\O''Brien', E'line1\nline2');"));
     }
 }

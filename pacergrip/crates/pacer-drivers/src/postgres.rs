@@ -246,6 +246,16 @@ impl PostgresBackend {
 }
 
 fn resolve_pg_ssl_mode(config: &DirectConfig) -> Option<PgSslMode> {
+    let ssh_enabled = config.ssh.as_ref().is_some_and(|s| s.enabled);
+    let default_strict_mode = if ssh_enabled {
+        // RH5: SSH tunnels bind locally on 127.0.0.1:<local_port>, so default VerifyFull
+        // against "127.0.0.1" fails hostname verification. Default to VerifyCa to still verify
+        // the server's CA chain unless the user explicitly selects another SSL mode.
+        PgSslMode::VerifyCa
+    } else {
+        PgSslMode::VerifyFull
+    };
+
     if let Some(ref ssl) = config.ssl {
         if !ssl.enabled {
             return Some(PgSslMode::Disable);
@@ -255,8 +265,7 @@ fn resolve_pg_ssl_mode(config: &DirectConfig) -> Option<PgSslMode> {
                 return Some(parsed);
             }
         }
-        // R9: When TLS is enabled without an explicit downgrade mode, require strict verification.
-        return Some(PgSslMode::VerifyFull);
+        return Some(default_strict_mode);
     }
     for key in ["sslmode", "sslMode", "ssl-mode"] {
         if let Some(val) = config.driver_properties.get(key) {
@@ -270,7 +279,7 @@ fn resolve_pg_ssl_mode(config: &DirectConfig) -> Option<PgSslMode> {
             return Some(PgSslMode::Disable);
         }
         if ssl.eq_ignore_ascii_case("true") || ssl == "1" {
-            return Some(PgSslMode::VerifyFull);
+            return Some(default_strict_mode);
         }
     }
     None
@@ -1035,12 +1044,37 @@ impl DbBackend for PostgresBackend {
                     .await
                 };
                 match exec_res {
-                    Ok((summary, stopped_early)) => {
+                    Ok((mut summary, stopped_early)) => {
                         run_guard.disarmed = true;
-                        let conn = run_guard.conn.take().expect("tx conn present");
+                        let mut conn = run_guard.conn.take().expect("tx conn present");
                         if stopped_early && !in_tx {
                             let _ = conn.close().await;
                             return Ok(summary);
+                        }
+                        if stopped_early && in_tx {
+                            // RM7: Drain/resynchronize any unread result-set wire frames before
+                            // reusing the connection inside an active manual transaction.
+                            let synced = tokio::time::timeout(Duration::from_secs(3), conn.ping())
+                                .await
+                                .is_ok_and(|r| r.is_ok());
+                            if !synced {
+                                let _ = conn.close().await;
+                                if let Ok(mut g) = self.tx.lock() {
+                                    g.in_transaction = false;
+                                    g.pending_statements = 0;
+                                    g.conn = None;
+                                }
+                                let warn = format!(
+                                    "警告：查询提前截断导致 {} 连接协议流重置，当前未提交事务已自动回滚",
+                                    self.engine_label
+                                );
+                                summary.route_description = Some(format!(
+                                    "{} ({warn})",
+                                    summary.route_description.as_deref().unwrap_or("DIRECT")
+                                ));
+                                summary.error_message = Some(warn);
+                                return Ok(summary);
+                            }
                         }
                         if let Ok(mut g) = self.tx.lock() {
                             manual_mode = g.manual_mode;
@@ -1141,10 +1175,11 @@ impl DbBackend for PostgresBackend {
             let _ = conn.execute(set_path.as_str()).await;
         }
         let trimmed = sql.trim().trim_end_matches(';');
-        let explain_sql = if trimmed.to_ascii_uppercase().starts_with("EXPLAIN") {
+        let stripped = crate::strip_leading_sql_comments(trimmed, &self.engine_type);
+        let explain_sql = if crate::starts_with_sql_keyword_ci(stripped, "EXPLAIN") {
             trimmed.to_string()
         } else {
-            format!("EXPLAIN {trimmed}")
+            format!("EXPLAIN {stripped}")
         };
 
         let rows = conn
@@ -1602,6 +1637,41 @@ mod tests {
         ));
         assert!(matches!(
             resolve_pg_ssl_mode(&cfg(false, None)),
+            Some(PgSslMode::Disable)
+        ));
+
+        // RH5: SSH-tunneled TLS with unset/empty mode defaults to VerifyCa while respecting explicit modes.
+        let ssh_cfg = |mode: Option<&str>| {
+            let mut c = cfg(true, mode);
+            c.ssh = Some(pacer_core::SshTunnelConfig {
+                id: None,
+                config_name: None,
+                host: "bastion.internal".to_string(),
+                port: 22,
+                username: "ops".to_string(),
+                auth_type: "password".to_string(),
+                key_file: None,
+                local_port: None,
+                enabled: true,
+                password: None,
+                passphrase: None,
+            });
+            c
+        };
+        assert!(matches!(
+            resolve_pg_ssl_mode(&ssh_cfg(None)),
+            Some(PgSslMode::VerifyCa)
+        ));
+        assert!(matches!(
+            resolve_pg_ssl_mode(&ssh_cfg(Some(""))),
+            Some(PgSslMode::VerifyCa)
+        ));
+        assert!(matches!(
+            resolve_pg_ssl_mode(&ssh_cfg(Some("verify-full"))),
+            Some(PgSslMode::VerifyFull)
+        ));
+        assert!(matches!(
+            resolve_pg_ssl_mode(&ssh_cfg(Some("disable"))),
             Some(PgSslMode::Disable)
         ));
     }

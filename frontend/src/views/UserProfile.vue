@@ -295,16 +295,83 @@
             </div>
           </el-form>
         </el-card>
+
+        <!-- 账号安全与注销 -->
+        <el-card shadow="hover" class="form-card danger-zone-card" style="margin-top: 20px;">
+          <template #header>
+            <div class="card-title-row">
+              <div class="card-title">
+                <el-icon style="color: var(--c-danger);"><WarningFilled /></el-icon>
+                <span>账号安全与注销</span>
+              </div>
+              <el-tag size="small" type="danger" effect="plain">不可逆操作</el-tag>
+            </div>
+          </template>
+
+          <p class="danger-zone-desc">
+            根据《个人信息保护法》及隐私政策，您可随时自主注销当前账号。注销后将立即吊销所有登录令牌与全平台会话、停用账号并对个人资料执行匿名化处理（系统最后一名活跃管理员不可直接注销）。
+          </p>
+          <div style="text-align: right; margin-top: 12px;">
+            <el-button type="danger" plain @click="openDeleteAccountDialog">
+              申请注销账号
+            </el-button>
+          </div>
+        </el-card>
       </el-col>
     </el-row>
+
+    <!-- 自主注销账号密码确认弹窗 -->
+    <el-dialog
+      v-model="deleteDialogVisible"
+      title="确认注销当前账号"
+      width="460px"
+      destroy-on-close
+    >
+      <el-alert
+        title="注销后账号将被永久停用且无法恢复，个人资料将匿名化处理，所有登录会话立即失效。"
+        type="error"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 16px;"
+      />
+      <el-form ref="deleteFormRef" :model="deleteForm" :rules="deleteRules" label-position="top">
+        <el-form-item label="请输入当前登录密码以验证身份" prop="password">
+          <el-input
+            v-model="deleteForm.password"
+            type="password"
+            show-password
+            placeholder="请输入当前账号密码"
+            @keyup.enter="handleDeleteAccount"
+          />
+        </el-form-item>
+        <el-form-item label="注销原因（选填）" prop="reason">
+          <el-input
+            v-model="deleteForm.reason"
+            type="textarea"
+            :rows="2"
+            maxlength="200"
+            show-word-limit
+            placeholder="如：不再使用本平台 / 更换企业账号等"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="deleteDialogVisible = false">取消</el-button>
+        <el-button type="danger" :loading="deletingAccount" @click="handleDeleteAccount">
+          确认永久注销
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
+import { encryptPasswordWithConfig, fetchAuthCryptoConfig } from '../utils/authCrypto'
 import {
   User,
   UserFilled,
@@ -315,13 +382,17 @@ import {
   Check,
   CircleCheckFilled,
   OfficeBuilding,
-  Postcard
+  Postcard,
+  WarningFilled
 } from '@element-plus/icons-vue'
 
+const router = useRouter()
 const userStore = useUserStore()
 const loading = ref(false)
 const savingProfile = ref(false)
 const changingPwd = ref(false)
+const deleteDialogVisible = ref(false)
+const deletingAccount = ref(false)
 
 const userProfile = ref<any>({})
 const dataScopeInfo = ref<any>({
@@ -382,6 +453,22 @@ const pwdRules = {
 
 const profileFormRef = ref()
 const pwdFormRef = ref()
+const deleteFormRef = ref()
+
+const deleteForm = reactive({
+  password: '',
+  reason: ''
+})
+
+const deleteRules = {
+  password: [{ required: true, message: '请输入当前登录密码以确认注销', trigger: 'blur' }]
+}
+
+const openDeleteAccountDialog = () => {
+  deleteForm.password = ''
+  deleteForm.reason = ''
+  deleteDialogVisible.value = true
+}
 
 const getRoleTagType = (role: string) => {
   if (!role) return 'info'
@@ -476,16 +563,50 @@ const handleChangePassword = async () => {
     if (!valid) return
     changingPwd.value = true
     try {
-      await request.post('/v1/user/change-password', pwdForm)
+      const cryptoCfg = await fetchAuthCryptoConfig(true)
+      const payload = {
+        oldPassword: encryptPasswordWithConfig(pwdForm.oldPassword, cryptoCfg),
+        newPassword: encryptPasswordWithConfig(pwdForm.newPassword, cryptoCfg),
+        confirmPassword: encryptPasswordWithConfig(pwdForm.confirmPassword, cryptoCfg)
+      }
+      await request.post('/v1/user/change-password', payload)
       ElMessage.success('登录密码已成功修改，请牢记新密码！')
       pwdForm.oldPassword = ''
       pwdForm.newPassword = ''
       pwdForm.confirmPassword = ''
       if (pwdFormRef.value) pwdFormRef.value.resetFields()
     } catch (err: any) {
-      ElMessage.error(err.message || '修改密码失败')
+      if (!err?.__toastShown) {
+        ElMessage.error(err.message || '修改密码失败')
+      }
     } finally {
       changingPwd.value = false
+    }
+  })
+}
+
+const handleDeleteAccount = async () => {
+  if (!deleteFormRef.value) return
+  await deleteFormRef.value.validate(async (valid: boolean) => {
+    if (!valid) return
+    deletingAccount.value = true
+    try {
+      const cryptoCfg = await fetchAuthCryptoConfig(true)
+      const encryptedPassword = encryptPasswordWithConfig(deleteForm.password, cryptoCfg)
+      await request.post('/v1/user/delete-account', {
+        password: encryptedPassword,
+        reason: deleteForm.reason.trim()
+      })
+      deleteDialogVisible.value = false
+      ElMessage.success('账号已安全注销并退出登录')
+      userStore.logout('explicit')
+      await router.replace('/login')
+    } catch (err: any) {
+      if (!err?.__toastShown) {
+        ElMessage.error(err.message || '账号注销失败，请检查当前密码是否正确')
+      }
+    } finally {
+      deletingAccount.value = false
     }
   })
 }
@@ -668,5 +789,16 @@ onMounted(() => {
   font-weight: 600;
   color: var(--c-text-2);
   margin-bottom: 8px;
+}
+
+.danger-zone-card {
+  border-color: var(--el-color-danger-light-7);
+}
+
+.danger-zone-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--c-text-3);
 }
 </style>

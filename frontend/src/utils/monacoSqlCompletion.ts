@@ -1,14 +1,15 @@
-import * as monaco from 'monaco-editor'
+import { monaco } from './monacoSql'
 import request from './request'
 import {
+  COMPLETION_CACHE_TTL_MS,
   MAX_CACHED_INSTANCES_DBS,
   MAX_CACHED_TABLES,
   clearSqlCompletionCache,
   columnInFlight,
   columnListCache,
   getCurrentTenantId,
-  lruGet,
-  lruSet,
+  lruGetTimed,
+  lruSetTimed,
   tableInFlight,
   tableListCache,
   type WebColumnMeta,
@@ -68,7 +69,7 @@ export function seedWebTablesCache(instanceId: string | number, dbName: string, 
   const key = buildTablesCacheKey(instanceId, dbName)
   const normalized = (rawList || []).map(normalizeTableRow).filter((x): x is WebTableMeta => Boolean(x))
   if (normalized.length > 0) {
-    lruSet(tableListCache, key, normalized, MAX_CACHED_INSTANCES_DBS)
+    lruSetTimed(tableListCache, key, normalized, MAX_CACHED_INSTANCES_DBS, COMPLETION_CACHE_TTL_MS)
   }
 }
 
@@ -77,14 +78,14 @@ export function seedWebColumnsCache(instanceId: string | number, dbName: string,
   const key = buildColumnsCacheKey(instanceId, dbName, tableName)
   const normalized = (rawList || []).map(normalizeColumnRow).filter((x): x is WebColumnMeta => Boolean(x))
   if (normalized.length > 0) {
-    lruSet(columnListCache, key, normalized, MAX_CACHED_TABLES)
+    lruSetTimed(columnListCache, key, normalized, MAX_CACHED_TABLES, COMPLETION_CACHE_TTL_MS)
   }
 }
 
 export async function fetchWebTablesCached(instanceId: string | number, dbName: string): Promise<WebTableMeta[]> {
   if (!instanceId || !dbName) return []
   const key = buildTablesCacheKey(instanceId, dbName)
-  const cached = lruGet(tableListCache, key)
+  const cached = lruGetTimed(tableListCache, key)
   if (cached) return cached
   const pending = tableInFlight.get(key)
   if (pending) return pending
@@ -95,11 +96,13 @@ export async function fetchWebTablesCached(instanceId: string | number, dbName: 
       silentError: true,
     })
     .then((res: any) => {
-      const list: any[] = Array.isArray(res?.data) ? res.data : []
-      const normalized = list
+      if (!Array.isArray(res?.data)) return [] as WebTableMeta[]
+      const normalized = res.data
         .map(normalizeTableRow)
         .filter((x: WebTableMeta | null): x is WebTableMeta => Boolean(x))
-      lruSet(tableListCache, key, normalized, MAX_CACHED_INSTANCES_DBS)
+      if (normalized.length > 0) {
+        lruSetTimed(tableListCache, key, normalized, MAX_CACHED_INSTANCES_DBS, COMPLETION_CACHE_TTL_MS)
+      }
       return normalized
     })
     .catch(() => [] as WebTableMeta[])
@@ -118,7 +121,7 @@ export async function fetchWebColumnsCached(
 ): Promise<WebColumnMeta[]> {
   if (!instanceId || !dbName || !tableName) return []
   const key = buildColumnsCacheKey(instanceId, dbName, tableName)
-  const cached = lruGet(columnListCache, key)
+  const cached = lruGetTimed(columnListCache, key)
   if (cached) return cached
   const pending = columnInFlight.get(key)
   if (pending) return pending
@@ -132,11 +135,13 @@ export async function fetchWebColumnsCached(
       },
     )
     .then((res: any) => {
-      const list: any[] = Array.isArray(res?.data) ? res.data : []
-      const normalized = list
+      if (!Array.isArray(res?.data)) return [] as WebColumnMeta[]
+      const normalized = res.data
         .map(normalizeColumnRow)
         .filter((x: WebColumnMeta | null): x is WebColumnMeta => Boolean(x))
-      lruSet(columnListCache, key, normalized, MAX_CACHED_TABLES)
+      if (normalized.length > 0) {
+        lruSetTimed(columnListCache, key, normalized, MAX_CACHED_TABLES, COMPLETION_CACHE_TTL_MS)
+      }
       return normalized
     })
     .catch(() => [] as WebColumnMeta[])
@@ -300,7 +305,7 @@ const SPACE_TRIGGER_CLAUSE_RE =
 
 function ensureGlobalSqlCompletionProvider() {
   if (globalProviderDisposable) return
-  globalProviderDisposable = monaco.languages.registerCompletionItemProvider('sql', {
+  globalProviderDisposable = monaco.languages.registerCompletionItemProvider(['sql', 'mysql', 'pgsql'], {
     triggerCharacters: ['.', ' ', '`', '"'],
     async provideCompletionItems(model, position, context) {
       const cfg = modelConfigs.get(model.uri.toString())
@@ -347,9 +352,11 @@ function ensureGlobalSqlCompletionProvider() {
         return fetchWebTablesCached(instanceId!, dbName!)
       }
 
-      const resolveCanonicalTable = (name: string, tables: WebTableMeta[]): string => {
-        const found = tables.find((t) => t.tableName.toLowerCase() === name.toLowerCase())
-        return found ? found.tableName : name
+      const resolveKnownTable = (name: string, tables: WebTableMeta[]): string | null => {
+        if (tables.length === 0) return name
+        const lower = name.toLowerCase()
+        const found = tables.find((t) => t.tableName.toLowerCase() === lower)
+        return found ? found.tableName : null
       }
 
       const buildColSuggestion = (
@@ -373,18 +380,25 @@ function ensureGlobalSqlCompletionProvider() {
         }
       }
 
-      // 1. Qualified `alias.` or `table.` column completion
-      const qualMatch = /(?:[`"]?([A-Za-z0-9_$]+)[`"]?)\.\s*([A-Za-z0-9_$]*)$/.exec(lineBefore)
+      // 1. Qualified `alias.` or `table.` column completion (require unquoted qualifier to start with [A-Za-z_] so decimals like `10.` never trigger)
+      const qualMatch =
+        /(?:^|[^A-Za-z0-9_$])(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*))\.\s*([A-Za-z0-9_$]*)$/.exec(
+          lineBefore,
+        )
       if (qualMatch && hasContext) {
-        const qual = qualMatch[1]
-        const { aliases } = extractSqlTableReferences(currentStmt)
-        const tables = await getTables()
-        const targetRaw = aliases[qual.toLowerCase()] ?? qual
-        const targetTable = resolveCanonicalTable(targetRaw, tables)
-        const cols = await fetchWebColumnsCached(instanceId!, dbName!, targetTable)
-        if (cols.length > 0) {
-          return {
-            suggestions: cols.map((c) => buildColSuggestion(targetTable, c, '0')),
+        const qual = qualMatch[1] || qualMatch[2] || qualMatch[3] || ''
+        if (qual) {
+          const { aliases } = extractSqlTableReferences(currentStmt)
+          const tables = await getTables()
+          const targetRaw = aliases[qual.toLowerCase()] ?? qual
+          const targetTable = resolveKnownTable(targetRaw, tables)
+          if (targetTable) {
+            const cols = await fetchWebColumnsCached(instanceId!, dbName!, targetTable)
+            if (cols.length > 0) {
+              return {
+                suggestions: cols.map((c) => buildColSuggestion(targetTable, c, '0')),
+              }
+            }
           }
         }
       }
@@ -411,11 +425,13 @@ function ensureGlobalSqlCompletionProvider() {
       const updateTarget = detectUpdateSetTarget(beforeCursor)
       if (updateTarget && hasContext) {
         const tables = await getTables()
-        const targetTable = resolveCanonicalTable(updateTarget, tables)
-        const cols = await fetchWebColumnsCached(instanceId!, dbName!, targetTable)
-        if (cols.length > 0) {
-          return {
-            suggestions: cols.map((c) => buildColSuggestion(targetTable, c, '0')),
+        const targetTable = resolveKnownTable(updateTarget, tables)
+        if (targetTable) {
+          const cols = await fetchWebColumnsCached(instanceId!, dbName!, targetTable)
+          if (cols.length > 0) {
+            return {
+              suggestions: cols.map((c) => buildColSuggestion(targetTable, c, '0')),
+            }
           }
         }
       }
@@ -426,10 +442,22 @@ function ensureGlobalSqlCompletionProvider() {
         const { tables: refTables } = extractSqlTableReferences(currentStmt)
         const allTables = await getTables()
 
-        const seenCols = new Set<string>()
+        const resolvedTargets: string[] = []
         for (const rt of refTables.slice(0, 4)) {
-          const canon = resolveCanonicalTable(rt, allTables)
-          const cols = await fetchWebColumnsCached(instanceId!, dbName!, canon)
+          const canon = resolveKnownTable(rt, allTables)
+          if (canon && !resolvedTargets.some((t) => t.toLowerCase() === canon.toLowerCase())) {
+            resolvedTargets.push(canon)
+          }
+        }
+
+        const fetchedLists = await Promise.all(
+          resolvedTargets.map((canon) => fetchWebColumnsCached(instanceId!, dbName!, canon)),
+        )
+
+        const seenCols = new Set<string>()
+        for (let i = 0; i < resolvedTargets.length; i += 1) {
+          const canon = resolvedTargets[i]
+          const cols = fetchedLists[i]
           for (const c of cols) {
             const k = `${canon}.${c.columnName}`.toLowerCase()
             if (seenCols.has(k)) continue

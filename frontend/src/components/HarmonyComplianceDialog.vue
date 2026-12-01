@@ -26,7 +26,7 @@
               <strong>本地离线 SQL 工作台（零个人信息收集）</strong>：使用本地 SQL 工作台进行 SQL 编辑、DataGrip 风格 INSERT 字段内联提示、SQL 规范化与风险预检时，全部解析与计算均在您的鸿蒙电脑本机完成，不向任何服务器上传 SQL 文本或个人数据。
             </li>
             <li>
-              <strong>企业联机治理模式（您主动登录后触发）</strong>：当您主动配置服务端地址（默认 <code>https://fwpt.cn</code> 或您所在企业私有部署的 Pacer 服务端）并登录账号时，为完成身份认证、审批流转与操作审计，服务端仅收集您主动提交的账号标识（用户名/手机号/邮箱）、身份令牌及必要的工单操作日志（操作时间、请求 IP、审批记录）。
+              <strong>企业联机治理模式（您主动登录后触发）</strong>：当您主动配置服务端地址（默认 <code>https://fwpt.cn</code> 或您所在企业私有部署的 Pacer 服务端）并注册/登录账号时，为完成身份认证、角色权限分发、工单审批流转与安全审计，服务端仅收集您主动提交的账号资料（<strong>用户名、真实姓名、电子邮箱、选填手机号、业务资源组</strong>）及必要的<strong>工单审批日志</strong>（操作时间、请求 IP、审批记录）；个人中心可选维护的企业协同账号信息亦由您自愿填写。
             </li>
             <li>
               <strong>本地文件打开与导出</strong>：当您主动打开本地 <code>.sql</code> 脚本或导出查询结果（CSV / JSON / SQL）时，本应用调用鸿蒙系统 <code>DocumentViewPicker</code> 文件选择器，仅读写您单次明确授权的单个文件，绝不扫描或访问您设备中的其他文件。
@@ -113,9 +113,9 @@
 
           <h4>账号注销指引</h4>
           <p>
-            如需注销您在 FWPT 统一通行证 / 稳骥 PacerSQL 的账号及关联个人信息，请使用注册邮箱发送主题为「稳骥 PacerSQL 账号注销申请」的邮件至
+            您可随时在登录后前往<strong>「个人中心 → 账号安全与注销」</strong>通过密码验证自助永久注销账号（立即停用并匿名化个人资料，吊销全部登录令牌与会话）；亦可使用注册邮箱发送主题为「稳骥 PacerSQL 账号注销申请」的邮件至
             <code>admin@fwpt.cn</code>（附带您的用户名），或在企业私有部署场景下联系所在企业系统管理员。我们将在核实身份后的
-            <strong>15 个工作日</strong>内完成账号注销及个人数据删除或匿名化处理。
+            <strong>15 个工作日</strong>内完成处理。
           </p>
 
           <div v-if="inHarmony" class="revoke-box">
@@ -171,18 +171,19 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref<'privacy' | 'terms' | 'about'>(props.initialTab)
+const currentServerOrigin = ref(getHarmonyServerOrigin())
 watch(
   () => props.modelValue,
   (open) => {
     if (open) {
       activeTab.value = props.initialTab || 'privacy'
+      currentServerOrigin.value = getHarmonyServerOrigin()
     }
   }
 )
 
 const inHarmony = computed(() => isHarmonyRuntime())
 const appVersion = computed(() => getHarmonyAppVersion())
-const currentServerOrigin = computed(() => getHarmonyServerOrigin())
 
 const permissionRows = [
   {
@@ -216,6 +217,16 @@ const handleRevokeConsent = async () => {
     )
     const userStore = useUserStore()
     userStore.logout('explicit')
+    try {
+      localStorage.clear()
+    } catch {
+      // ignore storage clear error
+    }
+    try {
+      sessionStorage.clear()
+    } catch {
+      // ignore storage clear error
+    }
     revokeHarmonyPrivacyConsent()
     emit('update:modelValue', false)
   } catch {

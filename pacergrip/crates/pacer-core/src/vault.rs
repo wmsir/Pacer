@@ -22,6 +22,20 @@ const LEGACY_VAULT_KEY: [u8; 16] = [
 const VAULT_V2_MAGIC: &[u8; 5] = b"PCRV2";
 const VAULT_V3_MAGIC: &[u8; 5] = b"PCRV3";
 const VAULT_DATA_FILE: &str = "credentials.dat";
+const VAULT_BACKUP_FILE: &str = "credentials.dat.bak";
+
+/// Result of attempting to load persisted passwords from `storage_dir/credentials.dat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultLoadOutcome {
+    /// Vault file existed and decrypted/verified cleanly.
+    Loaded(HashMap<String, String>),
+    /// Vault file does not exist yet (fresh installation or intentionally cleared).
+    Missing,
+    /// Vault file exists on disk but could not be read, unlocked, or verified
+    /// (e.g. locked OS keychain, DPAPI failure, missing key, or corrupted ciphertext).
+    /// Callers MUST NOT silently overwrite `credentials.dat` in this state.
+    UnlockFailed(String),
+}
 #[cfg(target_os = "windows")]
 const VAULT_DPAPI_KEY_FILE: &str = "vault.dpapi";
 #[cfg(target_os = "windows")]
@@ -495,19 +509,57 @@ fn decrypt_vault_payload_v3(
     parsed
 }
 
-/// Loads persisted connection passwords from `storage_dir/credentials.dat`.
-/// Automatically migrates pre-`0.10.0` legacy (`v1`) and `PCRV2` vaults onto authenticated `PCRV3`.
-pub fn load_vault_passwords(storage_dir: &Path, is_portable: bool) -> HashMap<String, String> {
-    let path = storage_dir.join(VAULT_DATA_FILE);
-    let Ok(raw) = std::fs::read(&path) else {
-        return HashMap::new();
+fn backup_existing_vault(storage_dir: &Path, vault_path: &Path) -> Result<(), String> {
+    let existing = match std::fs::read(vault_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "读取现有凭据库以创建备份 credentials.dat.bak 失败: {e}"
+            ));
+        }
     };
+    if !existing.is_empty() {
+        write_atomic_restricted_file(&storage_dir.join(VAULT_BACKUP_FILE), &existing)?;
+    }
+    Ok(())
+}
+
+/// Loads persisted connection passwords from `storage_dir/credentials.dat`, distinguishing
+/// between a fresh missing vault and a transient unlock / integrity failure so callers never
+/// silently wipe saved credentials on startup unlock errors.
+/// Automatically migrates pre-`0.10.0` legacy (`v1`) and `PCRV2` vaults onto authenticated `PCRV3`.
+pub fn load_vault_passwords_checked(storage_dir: &Path, is_portable: bool) -> VaultLoadOutcome {
+    let path = storage_dir.join(VAULT_DATA_FILE);
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VaultLoadOutcome::Missing,
+        Err(e) => {
+            return VaultLoadOutcome::UnlockFailed(format!(
+                "读取凭据库文件 credentials.dat 失败: {e}"
+            ));
+        }
+    };
+
+    if raw.is_empty() {
+        return VaultLoadOutcome::UnlockFailed(
+            "凭据库文件 credentials.dat 为空或已损坏".to_string(),
+        );
+    }
 
     if let Some(rest) = raw.strip_prefix(VAULT_V3_MAGIC) {
         let Some(mut master_key) = try_load_existing_master_key_v3(storage_dir, is_portable) else {
-            return HashMap::new();
+            return VaultLoadOutcome::UnlockFailed(
+                "无法从操作系统安全凭据库 (DPAPI/Keychain) 或主密钥文件读取主密钥，请解锁系统钥匙串后重试"
+                    .to_string(),
+            );
         };
-        let out = decrypt_vault_payload_v3(&master_key, rest).unwrap_or_default();
+        let Some(out) = decrypt_vault_payload_v3(&master_key, rest) else {
+            master_key.zeroize();
+            return VaultLoadOutcome::UnlockFailed(
+                "凭据库 (PCRV3) 完整性校验或解密失败（主密钥不匹配或文件受损）".to_string(),
+            );
+        };
         if !is_portable && try_load_os_master_key_v3(storage_dir).is_none() {
             if let Ok(true) = try_store_os_master_key_v3(storage_dir, &master_key) {
                 let _ = std::fs::remove_file(storage_dir.join(VAULT_PLAIN_V3_KEY_FILE));
@@ -515,34 +567,53 @@ pub fn load_vault_passwords(storage_dir: &Path, is_portable: bool) -> HashMap<St
             }
         }
         master_key.zeroize();
-        return out;
+        return VaultLoadOutcome::Loaded(out);
     }
 
     if let Some(rest) = raw.strip_prefix(VAULT_V2_MAGIC) {
         let Some(mut v2_key) = try_load_existing_master_key_v2(storage_dir, is_portable) else {
-            return HashMap::new();
+            return VaultLoadOutcome::UnlockFailed(
+                "无法读取旧版凭据库 (PCRV2) 主密钥，请解锁系统钥匙串后重试".to_string(),
+            );
         };
-        let migrated = decrypt_vault_payload_v1_or_v2(&v2_key, rest).unwrap_or_default();
+        let Some(migrated) = decrypt_vault_payload_v1_or_v2(&v2_key, rest) else {
+            v2_key.zeroize();
+            return VaultLoadOutcome::UnlockFailed(
+                "旧版凭据库 (PCRV2) 解密失败（密钥不匹配或文件受损）".to_string(),
+            );
+        };
         v2_key.zeroize();
         if !migrated.is_empty() {
             let _ = save_vault_passwords(storage_dir, is_portable, &migrated);
         }
-        return migrated;
+        return VaultLoadOutcome::Loaded(migrated);
     }
 
     // Legacy v1 compatibility path -> upgrade automatically to PCRV3 on success
     let Some(legacy_map) = decrypt_vault_payload_v1_or_v2(&LEGACY_VAULT_KEY, &raw) else {
-        return HashMap::new();
+        return VaultLoadOutcome::UnlockFailed(
+            "凭据库格式无法识别或解密失败（文件可能已损坏）".to_string(),
+        );
     };
     if !legacy_map.is_empty() {
         let _ = save_vault_passwords(storage_dir, is_portable, &legacy_map);
     }
-    legacy_map
+    VaultLoadOutcome::Loaded(legacy_map)
+}
+
+/// Loads persisted connection passwords from `storage_dir/credentials.dat`.
+/// Automatically migrates pre-`0.10.0` legacy (`v1`) and `PCRV2` vaults onto authenticated `PCRV3`.
+pub fn load_vault_passwords(storage_dir: &Path, is_portable: bool) -> HashMap<String, String> {
+    match load_vault_passwords_checked(storage_dir, is_portable) {
+        VaultLoadOutcome::Loaded(map) => map,
+        VaultLoadOutcome::Missing | VaultLoadOutcome::UnlockFailed(_) => HashMap::new(),
+    }
 }
 
 /// Encrypts and authenticates persisted connection passwords to `storage_dir/credentials.dat`
 /// (`PCRV3`: AES-256-CBC + HMAC-SHA256) using a 256-bit per-installation master key protected by
 /// Windows DPAPI / macOS Keychain (via stdin) or `0600` `vault_v3.key` in portable mode.
+/// Creates a `0600` atomic backup (`credentials.dat.bak`) before replacing an existing non-empty vault.
 pub fn save_vault_passwords(
     storage_dir: &Path,
     is_portable: bool,
@@ -551,6 +622,7 @@ pub fn save_vault_passwords(
     std::fs::create_dir_all(storage_dir).map_err(|e| e.to_string())?;
     let path = storage_dir.join(VAULT_DATA_FILE);
     if map.is_empty() {
+        backup_existing_vault(storage_dir, &path)?;
         let _ = std::fs::remove_file(path);
         return Ok(());
     }
@@ -606,6 +678,7 @@ pub fn save_vault_passwords(
     out.extend_from_slice(&tag);
     buf.zeroize();
 
+    backup_existing_vault(storage_dir, &path)?;
     write_atomic_restricted_file(&path, &out)
 }
 
@@ -717,6 +790,61 @@ mod tests {
         assert!(dir.join(VAULT_DPAPI_V3_KEY_FILE).is_file());
         assert!(!dir.join(VAULT_PLAIN_V3_KEY_FILE).exists());
         assert_eq!(load_vault_passwords(&dir, false), secrets);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rm1_vault_load_checked_outcomes_and_backup_on_replace() {
+        let dir = std::env::temp_dir().join(format!("pacer_vault_rm1_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> Missing
+        assert_eq!(
+            load_vault_passwords_checked(&dir, true),
+            VaultLoadOutcome::Missing
+        );
+
+        // Save initial vault -> Loaded
+        let mut s1 = HashMap::new();
+        s1.insert("conn-1".to_string(), "SecretOne!".to_string());
+        save_vault_passwords(&dir, true, &s1).unwrap();
+        let first_bytes = std::fs::read(dir.join(VAULT_DATA_FILE)).unwrap();
+        assert!(!dir.join(VAULT_BACKUP_FILE).exists());
+        assert_eq!(
+            load_vault_passwords_checked(&dir, true),
+            VaultLoadOutcome::Loaded(s1.clone())
+        );
+
+        // Replacing non-empty vault creates credentials.dat.bak with previous ciphertext
+        let mut s2 = s1.clone();
+        s2.insert("conn-2".to_string(), "SecretTwo!".to_string());
+        save_vault_passwords(&dir, true, &s2).unwrap();
+        let bak_bytes = std::fs::read(dir.join(VAULT_BACKUP_FILE)).unwrap();
+        assert_eq!(bak_bytes, first_bytes);
+        assert_eq!(
+            load_vault_passwords_checked(&dir, true),
+            VaultLoadOutcome::Loaded(s2)
+        );
+
+        // Missing key while credentials.dat exists -> UnlockFailed (not Missing!)
+        let saved_key = std::fs::read(dir.join(VAULT_PLAIN_V3_KEY_FILE)).unwrap();
+        std::fs::remove_file(dir.join(VAULT_PLAIN_V3_KEY_FILE)).unwrap();
+        assert!(matches!(
+            load_vault_passwords_checked(&dir, true),
+            VaultLoadOutcome::UnlockFailed(_)
+        ));
+        std::fs::write(dir.join(VAULT_PLAIN_V3_KEY_FILE), saved_key).unwrap();
+
+        // Tampered ciphertext -> UnlockFailed
+        let mut tampered = std::fs::read(dir.join(VAULT_DATA_FILE)).unwrap();
+        tampered[VAULT_V3_MAGIC.len() + 18] ^= 0xFF;
+        std::fs::write(dir.join(VAULT_DATA_FILE), tampered).unwrap();
+        assert!(matches!(
+            load_vault_passwords_checked(&dir, true),
+            VaultLoadOutcome::UnlockFailed(_)
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

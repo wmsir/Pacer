@@ -6,6 +6,7 @@ import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.UserService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.*;
@@ -101,5 +102,26 @@ public class UserController {
         String identifier = (String) org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication().getPrincipal();
         userService.changeCurrentUserPassword(identifier, req);
         return Result.success(null);
+    }
+
+    @Operation(summary = "当前登录用户自主注销账号", description = "校验当前账号密码后停用并匿名化个人数据，立即吊销所有登录令牌与会话")
+    @PostMapping("/delete-account")
+    public Result<Map<String, Object>> deleteAccount(
+            @RequestBody(required = false) DeleteAccountRequest req,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        String identifier = (String) org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        userService.deleteCurrentUserAccount(
+                identifier,
+                req != null ? req.getPassword() : null,
+                req != null ? req.getReason() : null,
+                authHeader
+        );
+        return Result.success(Map.of("message", "账号已安全注销并退出登录"));
+    }
+
+    @Data
+    public static class DeleteAccountRequest {
+        private String password;
+        private String reason;
     }
 }

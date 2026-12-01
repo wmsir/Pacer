@@ -19,7 +19,7 @@
         <el-button size="small" link @click="openComplianceDialog('privacy')">
           隐私政策与关于
         </el-button>
-        <router-link v-if="!inHarmony" to="/portal" class="portal-link">返回门户</router-link>
+        <a v-if="!isHarmonyMode" href="/" class="portal-link">返回门户</a>
       </div>
     </header>
 
@@ -110,6 +110,7 @@
               <span>手机验证码</span>
             </button>
             <button
+              v-if="!isHarmonyMode"
               class="tab-pill-btn"
               :class="{ active: activeTab === 'qrcode' }"
               @click="handleTabChange('qrcode')"
@@ -131,7 +132,7 @@
               <el-form-item label="登录凭证账号" prop="account">
                 <el-input
                   v-model="accountForm.account"
-                  placeholder="用户名 / 手机号 / 企业邮箱 / 身份证号"
+                  :placeholder="isHarmonyMode ? '用户名 / 手机号 / 企业邮箱' : '用户名 / 手机号 / 企业邮箱 / 身份证号'"
                   clearable
                   size="large"
                   :prefix-icon="User"
@@ -224,8 +225,8 @@
             </el-form>
           </div>
 
-          <!-- Tab 3: APP 扫码登录 (企微/钉钉/飞书/统一SSO) -->
-          <div v-show="activeTab === 'qrcode'" class="tab-content-fade">
+          <!-- Tab 3: APP 扫码登录 (企微/钉钉/飞书/统一SSO，鸿蒙 PC 版隐藏未启用的静态占位入口) -->
+          <div v-if="!isHarmonyMode" v-show="activeTab === 'qrcode'" class="tab-content-fade">
             <div class="qr-login-container">
               <!-- 渠道选择器 -->
               <div class="qr-channel-selector">
@@ -417,7 +418,11 @@
       class="custom-register-dialog"
     >
       <el-alert
-        title="重要说明：姓名必填，系统支持同名同姓智能消歧（将自动匹配显示身份证后6位/手机尾号）"
+        :title="
+          isHarmonyMode
+            ? '说明：请填写您的真实姓名、登录账号/邮箱/手机号与归属业务组，我们遵循最小必要原则收集信息'
+            : '重要说明：姓名必填，系统支持同名同姓智能消歧（将自动匹配显示身份证后6位/手机尾号）'
+        "
         type="info"
         :closable="false"
         show-icon
@@ -469,7 +474,7 @@
           </div>
         </el-form-item>
 
-        <el-form-item label="身份证号" prop="idCard">
+        <el-form-item v-if="!isHarmonyMode" label="身份证号" prop="idCard">
           <el-input v-model="registerForm.idCard" placeholder="选填，用于重名消歧识别（后6位展示）" maxlength="18" />
         </el-form-item>
 
@@ -561,15 +566,20 @@ import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { User, Lock, Iphone, Key, Refresh, Check, Cellphone } from '@element-plus/icons-vue'
 import request from '../utils/request'
-import { sm2 } from 'sm-crypto'
+import {
+  encryptPasswordForSubmit,
+  fetchAuthCryptoConfig,
+  resetAuthCryptoConfigCache
+} from '../utils/authCrypto'
 import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
 import {
   DEFAULT_HARMONY_SERVER_ORIGIN,
   consumePendingOpenFileViaHarmony,
   getHarmonyServerOrigin,
+  isHarmonyBuildMode,
   isHarmonyRuntime,
   normalizeServerOrigin,
-  requestViaHarmony,
+  probeServerHealthViaHarmony,
   setHarmonyServerOrigin
 } from '../utils/harmony'
 import {
@@ -581,6 +591,7 @@ import {
 
 const isDev = import.meta.env.DEV
 const inHarmony = computed(() => isHarmonyRuntime())
+const isHarmonyMode = computed(() => isHarmonyBuildMode())
 const serverDialogVisible = ref(false)
 const serverOriginInput = ref(getHarmonyServerOrigin())
 const currentServerOrigin = ref(getHarmonyServerOrigin())
@@ -622,33 +633,73 @@ const testServerOrigin = async () => {
   serverTestStatus.value = null
   const startMs = Date.now()
   try {
-    const probeUrl = `${checked.origin}/pacer/api/v1/auth/public-key`
+    const probeUrl = `${checked.origin}/pacer/api/v1/auth/health`
     if (isHarmonyRuntime()) {
-      const res = await requestViaHarmony({ url: probeUrl, method: 'GET', timeoutMs: 8000 })
+      const res = await probeServerHealthViaHarmony(checked.origin)
       const costMs = Date.now() - startMs
-      if (res.status > 0 && res.status < 500) {
+      let body: any = null
+      try {
+        body = res.body ? JSON.parse(res.body) : null
+      } catch {
+        body = null
+      }
+      const isHealthy =
+        res.status === 200 &&
+        body?.data?.status === 'UP' &&
+        body?.data?.service === 'wmdb-backend'
+      if (isHealthy) {
         serverTestStatus.value = {
           ok: true,
-          message: `连接成功（HTTP ${res.status}，耗时 ${costMs} ms）：${checked.origin}`
+          message: `连接成功（HTTP 200 · wmdb-backend，耗时 ${costMs} ms）：${checked.origin}`
         }
       } else {
         serverTestStatus.value = {
           ok: false,
-          message: res.error || `节点响应异常（HTTP ${res.status}）`
+          message:
+            res.error ||
+            `目标地址不是有效的稳骥 PacerSQL 服务端（HTTP ${res.status || 0}）`
         }
       }
     } else {
-      const resp = await fetch(probeUrl, { method: 'GET' })
-      const costMs = Date.now() - startMs
-      serverTestStatus.value = {
-        ok: resp.status > 0 && resp.status < 500,
-        message: `连接响应 HTTP ${resp.status}（耗时 ${costMs} ms）`
+      const controller = new AbortController()
+      const timeoutId = window.setTimeout(() => controller.abort(), 8000)
+      try {
+        const resp = await fetch(probeUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal
+        })
+        const costMs = Date.now() - startMs
+        let body: any = null
+        try {
+          body = await resp.json()
+        } catch {
+          body = null
+        }
+        const isHealthy =
+          resp.status === 200 &&
+          body?.data?.status === 'UP' &&
+          body?.data?.service === 'wmdb-backend'
+        serverTestStatus.value = isHealthy
+          ? {
+              ok: true,
+              message: `连接成功（HTTP 200 · wmdb-backend，耗时 ${costMs} ms）：${checked.origin}`
+            }
+          : {
+              ok: false,
+              message: `目标地址不是有效的稳骥 PacerSQL 服务端（HTTP ${resp.status}）`
+            }
+      } finally {
+        clearTimeout(timeoutId)
       }
     }
   } catch (err: any) {
+    const isAbort = err?.name === 'AbortError'
     serverTestStatus.value = {
       ok: false,
-      message: err?.message || '无法连接到目标服务端，请检查网络或证书配置'
+      message: isAbort
+        ? '连接超时（>8s），请检查服务端地址与网络连通性'
+        : err?.message || '无法连接到目标服务端，请检查网络或证书配置'
     }
   } finally {
     serverTesting.value = false
@@ -662,11 +713,11 @@ const saveServerOrigin = () => {
     return
   }
   currentServerOrigin.value = res.origin
+  resetAuthCryptoConfigCache()
+  void fetchAuthCryptoConfig(true)
   serverDialogVisible.value = false
   ElMessage.success(`服务端节点已切换为 ${res.origin}`)
 }
-const sm2EncryptionDisabled = import.meta.env.VITE_SM2_ENCRYPTION_ENABLED === 'false'
-const PUBLIC_KEY = import.meta.env.VITE_SM2_PUBLIC_KEY || '04fea943c0bb2c03cefbf0e26eab00b5c7266c3fb7f47e8e80401a2b614315f2b89b0ba40eea69d3322e9942b317a7ecf8415ed7c73b026c02e3f568f0acdcc94e'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -740,11 +791,34 @@ const getChannelIcon = (key: string) => {
   return c ? c.icon : '📱'
 }
 
-const copyQrKey = (key: string) => {
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(key)
-    ElMessage.success('授权码已复制，可在移动审批端粘贴快速授权')
+const copyQrKey = async (key: string) => {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(key)
+      ElMessage.success('授权码已复制，可在移动审批端粘贴快速授权')
+      return
+    }
+  } catch {
+    // fall through to execCommand fallback
   }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = key
+    ta.setAttribute('readonly', 'readonly')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const copied = document.execCommand('copy')
+    document.body.removeChild(ta)
+    if (copied) {
+      ElMessage.success('授权码已复制，可在移动审批端粘贴快速授权')
+      return
+    }
+  } catch {
+    // fall through
+  }
+  ElMessage.warning('当前环境不支持自动复制，请手动选择上方授权密钥复制')
 }
 
 // 统一登录成功后角色路由分发
@@ -769,6 +843,7 @@ const handleLoginSuccess = async (token: string, welcomeMsg?: string) => {
 }
 
 const handleTabChange = (tabName: 'account' | 'phone' | 'qrcode') => {
+  if (isHarmonyMode.value && tabName === 'qrcode') return
   activeTab.value = tabName
   if (tabName === 'qrcode') {
     refreshQr()
@@ -870,24 +945,13 @@ const handleAccountLogin = async () => {
     if (!valid) return
     loading.value = true
     try {
-      let encryptedPassword = accountForm.password
-      if (!sm2EncryptionDisabled) {
-        if (!PUBLIC_KEY) {
-          ElMessage.error('未配置 SM2 加密公钥，已拒绝明文提交密码')
-          return
-        }
-        try {
-          const pk = PUBLIC_KEY.startsWith('04') ? PUBLIC_KEY.substring(2) : PUBLIC_KEY
-          const cipher = sm2.doEncrypt(accountForm.password, pk, 1)
-          if (!cipher) {
-            throw new Error('SM2 密文生成为空')
-          }
-          encryptedPassword = cipher.startsWith('04') ? cipher : '04' + cipher
-        } catch (e) {
-          console.error('SM2 encryption failed:', e)
-          ElMessage.error('密码安全加密失败，已中止登录（禁止明文回退），请刷新页面重试')
-          return
-        }
+      let encryptedPassword: string
+      try {
+        encryptedPassword = await encryptPasswordForSubmit(accountForm.password)
+      } catch (e: any) {
+        console.error('SM2 encryption failed:', e)
+        ElMessage.error(e?.message || '密码安全加密失败，已中止登录，请刷新页面重试')
+        return
       }
 
       const payload = {
@@ -1039,8 +1103,11 @@ const handleRegisterSubmit = async () => {
     if (!valid) return
     registerLoading.value = true
     try {
+      const encryptedPassword = await encryptPasswordForSubmit(registerForm.password)
       const payload = {
         ...registerForm,
+        idCard: isHarmonyMode.value ? '' : registerForm.idCard,
+        password: encryptedPassword,
         resourceGroup: (registerForm.resourceGroups || []).join(', ')
       }
       const res: any = await request.post('/v1/auth/register', payload)
@@ -1050,7 +1117,9 @@ const handleRegisterSubmit = async () => {
         await handleLoginSuccess(token, `账号注册成功！已为【${registerForm.realName}】自动登入系统`)
       }
     } catch (error: any) {
-      ElMessage.error(error.message || '注册失败')
+      if (!error?.__toastShown) {
+        ElMessage.error(error.message || '注册失败')
+      }
     } finally {
       registerLoading.value = false
     }
@@ -1074,7 +1143,9 @@ onMounted(async () => {
   // 0. 若通过鸿蒙 PC 文件关联直接打开了 .sql/.md 文件，自动进入本地 SQL 工作台打开该文件
   if (isHarmonyRuntime()) {
     const pendingFile = consumePendingOpenFileViaHarmony()
-    if (pendingFile && pendingFile.content) {
+    if (pendingFile && (pendingFile.ok === false || pendingFile.error)) {
+      ElMessage.error(pendingFile.error || '打开本地 SQL 文件失败')
+    } else if (pendingFile && typeof pendingFile.content === 'string') {
       // 将待打开文件暂存到 sessionStorage 给 LocalSqlWorkbench 使用，避免重复消费丢失
       try {
         sessionStorage.setItem('pacer_pending_open_file', JSON.stringify(pendingFile))
@@ -1083,6 +1154,9 @@ onMounted(async () => {
       return
     }
   }
+
+  // 动态预取当前服务端节点的 SM2 加密配置（无硬编码生产密钥回退）
+  void fetchAuthCryptoConfig(true)
 
   // 1. 尝试从 URL 查询参数/Hash 消费并立即擦除 sso_token，或从本地恢复未过期的 FWPT 通行证
   try {
@@ -1146,7 +1220,7 @@ onMounted(async () => {
     }
   } catch (err) {}
 
-  if (activeTab.value === 'qrcode') {
+  if (!isHarmonyMode.value && activeTab.value === 'qrcode') {
     refreshQr()
   }
 })

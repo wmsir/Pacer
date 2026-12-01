@@ -25,22 +25,33 @@ use crate::types::{
 pub struct PacerClient {
     http: Client,
     base_url: String,
+    allow_insecure_lan_http: bool,
     token: Arc<RwLock<Option<String>>>,
     tenant_id: Arc<RwLock<String>>,
 }
 
 impl PacerClient {
     pub fn new(base_url: impl Into<String>) -> CoreResult<Self> {
-        let normalized_url = validate_base_url(&base_url.into())?;
-        let is_loopback = Url::parse(&normalized_url)
-            .ok()
-            .is_some_and(|u| is_loopback_url(&u));
+        Self::new_with_options(base_url, false)
+    }
+
+    /// Creates a `PacerClient` with an explicit opt-in for plaintext HTTP strictly to RFC1918
+    /// private IPv4 literals (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) for on-premise
+    /// intranet Pacer deployments. Public IPs and non-loopback domains always require HTTPS.
+    pub fn new_with_options(
+        base_url: impl Into<String>,
+        allow_insecure_lan_http: bool,
+    ) -> CoreResult<Self> {
+        let normalized_url = validate_base_url(&base_url.into(), allow_insecure_lan_http)?;
+        let bypass_proxy = Url::parse(&normalized_url).ok().is_some_and(|u| {
+            is_loopback_url(&u) || (allow_insecure_lan_http && is_rfc1918_ipv4_url(&u))
+        });
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(8));
-        if is_loopback {
-            // Never send loopback/local Pacer traffic (and Bearer tokens) through system HTTP_PROXY.
+        if bypass_proxy {
+            // Never send loopback or opted-in LAN Pacer traffic (and Bearer tokens) through system HTTP_PROXY.
             builder = builder.no_proxy();
         }
         let http = builder
@@ -50,9 +61,14 @@ impl PacerClient {
         Ok(Self {
             http,
             base_url: normalized_url,
+            allow_insecure_lan_http,
             token: Arc::new(RwLock::new(None)),
             tenant_id: Arc::new(RwLock::new("1".to_string())),
         })
+    }
+
+    pub fn allow_insecure_lan_http(&self) -> bool {
+        self.allow_insecure_lan_http
     }
 
     pub fn base_url(&self) -> &str {
@@ -584,7 +600,17 @@ fn is_loopback_url(parsed: &Url) -> bool {
     }
 }
 
-fn validate_base_url(raw: &str) -> CoreResult<String> {
+fn is_rfc1918_ipv4_url(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => {
+            let [a, b, _, _] = ip.octets();
+            a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+        }
+        _ => false,
+    }
+}
+
+fn validate_base_url(raw: &str, allow_insecure_lan_http: bool) -> CoreResult<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed)
         .map_err(|e| CoreError::InvalidConfig(format!("无效的 Pacer 服务端 URL: {e}")))?;
@@ -601,9 +627,17 @@ fn validate_base_url(raw: &str) -> CoreResult<String> {
     match parsed.scheme() {
         "https" => {}
         "http" => {
-            if !is_loopback_url(&parsed) {
+            let allowed = is_loopback_url(&parsed)
+                || (allow_insecure_lan_http && is_rfc1918_ipv4_url(&parsed));
+            if !allowed {
+                if allow_insecure_lan_http {
+                    return Err(CoreError::InvalidConfig(
+                        "安全限制：启用内网 HTTP 选项时仅允许本机回环或 RFC1918 私有 IPv4 地址 (10.x / 172.16-31.x / 192.168.x)，公网 IP 与域名必须使用 HTTPS"
+                            .to_string(),
+                    ));
+                }
                 return Err(CoreError::InvalidConfig(
-                    "安全限制：非本机 Pacer 服务端必须使用 HTTPS 协议（仅 localhost/127.0.0.1/[::1] 允许 HTTP）"
+                    "安全限制：非本机 Pacer 服务端必须使用 HTTPS 协议（仅 localhost/127.0.0.1/[::1] 默认允许 HTTP）"
                         .to_string(),
                 ));
             }
@@ -703,11 +737,34 @@ mod tests {
         assert!(PacerClient::new("http://127.0.0.1:8080").is_ok());
         assert!(PacerClient::new("http://[::1]:8080").is_ok());
 
-        // Plaintext HTTP to remote hosts and embedded credentials must be rejected.
+        // Plaintext HTTP to remote hosts and embedded credentials must be rejected by default.
         assert!(PacerClient::new("http://pacer.internal.example.com").is_err());
         assert!(PacerClient::new("http://10.0.0.5:8080").is_err());
         assert!(PacerClient::new("https://user:pass@pacer.internal.example.com").is_err());
         assert!(PacerClient::new("ftp://pacer.internal.example.com").is_err());
+    }
+
+    #[test]
+    fn test_rm9_explicit_lan_http_opt_in_restricted_to_rfc1918_ipv4() {
+        // Explicit opt-in allows RFC1918 private IPv4 literals only.
+        let c10 = PacerClient::new_with_options("http://10.0.0.5:8080", true).unwrap();
+        assert!(c10.allow_insecure_lan_http());
+        assert!(PacerClient::new_with_options("http://172.16.0.10:8080", true).is_ok());
+        assert!(PacerClient::new_with_options("http://172.31.255.1:8080", true).is_ok());
+        assert!(PacerClient::new_with_options("http://192.168.1.50:8080", true).is_ok());
+
+        // Opt-in disabled still rejects RFC1918 plaintext HTTP.
+        assert!(PacerClient::new_with_options("http://10.0.0.5:8080", false).is_err());
+        assert!(PacerClient::new_with_options("http://192.168.1.50:8080", false).is_err());
+
+        // Non-RFC1918 IPs (public, link-local IMDS, 172.15/172.32, IPv6-mapped) and domains
+        // remain strictly rejected over plaintext HTTP even with opt-in enabled.
+        assert!(PacerClient::new_with_options("http://172.15.0.1:8080", true).is_err());
+        assert!(PacerClient::new_with_options("http://172.32.0.1:8080", true).is_err());
+        assert!(PacerClient::new_with_options("http://169.254.169.254/latest", true).is_err());
+        assert!(PacerClient::new_with_options("http://8.8.8.8:8080", true).is_err());
+        assert!(PacerClient::new_with_options("http://pacer.internal.example.com", true).is_err());
+        assert!(PacerClient::new_with_options("http://[::ffff:10.0.0.5]:8080", true).is_err());
     }
 
     #[test]

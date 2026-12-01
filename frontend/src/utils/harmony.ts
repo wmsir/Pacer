@@ -27,9 +27,11 @@ export interface PacerNativeHttpResponse {
 }
 
 export interface PacerOpenedLocalFile {
-  name: string
-  content: string
+  ok?: boolean
+  name?: string
+  content?: string
   uri?: string
+  error?: string
 }
 
 export interface PacerHarmonyBridgeApi {
@@ -38,11 +40,11 @@ export interface PacerHarmonyBridgeApi {
   getPlatform?: () => string
   getAppVersion?: () => string
   readPrivacyAccepted?: () => boolean
-  writePrivacyAccepted?: (accepted: boolean) => boolean
   revokePrivacyConsent?: () => boolean
   readServerUrl?: () => string
   writeServerUrl?: (url: string) => boolean
   consumePendingOpenFile?: () => string
+  probeServerHealth?: (origin: string) => Promise<string> | string
   httpRequest?: (requestJson: string) => Promise<string> | string
   saveFile?: (filename: string, contentBase64: string, mimeType: string) => Promise<string> | string
   openTextFile?: () => Promise<string> | string
@@ -93,10 +95,22 @@ export function getHarmonyAppVersion(): string {
   return '1.0.0'
 }
 
+const IPV4_PRIVATE_10_RE =
+  /^10\.(25[0-5]|2[0-4]\d|1?\d?\d)\.(25[0-5]|2[0-4]\d|1?\d?\d)\.(25[0-5]|2[0-4]\d|1?\d?\d)$/
+const IPV4_PRIVATE_192_RE =
+  /^192\.168\.(25[0-5]|2[0-4]\d|1?\d?\d)\.(25[0-5]|2[0-4]\d|1?\d?\d)$/
+const IPV4_PRIVATE_172_RE =
+  /^172\.(1[6-9]|2\d|3[0-1])\.(25[0-5]|2[0-4]\d|1?\d?\d)\.(25[0-5]|2[0-4]\d|1?\d?\d)$/
+
+const MAX_HARMONY_SAVE_BYTES = 20 * 1024 * 1024
+
 export function normalizeServerOrigin(raw: string): { ok: true; origin: string } | { ok: false; message: string } {
   const trimmed = String(raw || '').trim().replace(/\/+$/, '')
   if (!trimmed) {
     return { ok: true, origin: DEFAULT_HARMONY_SERVER_ORIGIN }
+  }
+  if (/[\u0000-\u001f\u007f\\]/.test(trimmed)) {
+    return { ok: false, message: '服务端地址包含非法控制字符或反斜杠，请重新输入' }
   }
   let parsed: URL
   try {
@@ -107,19 +121,26 @@ export function normalizeServerOrigin(raw: string): { ok: true; origin: string }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return { ok: false, message: '仅支持 HTTPS 或局域网 HTTP 协议地址' }
   }
+  if (parsed.username || parsed.password) {
+    return { ok: false, message: '服务端地址不允许包含内嵌账号或密码凭据' }
+  }
   const host = parsed.hostname.toLowerCase()
+  if (!host || host === '0.0.0.0' || host.startsWith('169.254.')) {
+    return { ok: false, message: '禁止使用链路本地地址（169.254.*）或通配地址（0.0.0.0）作为服务端节点' }
+  }
   const isPrivateOrLocal =
     host === 'localhost' ||
     host === '127.0.0.1' ||
+    host === '[::1]' ||
     host === '::1' ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    IPV4_PRIVATE_10_RE.test(host) ||
+    IPV4_PRIVATE_192_RE.test(host) ||
+    IPV4_PRIVATE_172_RE.test(host)
   if (parsed.protocol === 'http:' && !isPrivateOrLocal) {
     return { ok: false, message: '公网服务端地址必须使用 HTTPS 加密协议以保障数据安全' }
   }
   // 去掉尾部可能误填的 /pacer 或 /pacer/api，只保留规范源地址
-  const origin = `${parsed.protocol}//${parsed.host}`
+  const origin = `${parsed.protocol}//${parsed.host.toLowerCase()}`
   return { ok: true, origin }
 }
 
@@ -166,8 +187,11 @@ export function setHarmonyServerOrigin(raw: string): { ok: true; origin: string 
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength > MAX_HARMONY_SAVE_BYTES) {
+    throw new Error('保存的文件体积超过单次安全上限（20 MB），请缩小导出范围后重试')
+  }
   let bin = ''
-  const chunk = 0x8000
+  const chunk = 0x2000
   for (let i = 0; i < bytes.length; i += chunk) {
     const slice = bytes.subarray(i, i + chunk)
     bin += String.fromCharCode(...slice)
@@ -188,15 +212,24 @@ export async function saveFileViaHarmony(
   return typeof res === 'string' && res.length > 0 ? res : null
 }
 
-export async function openTextFileViaHarmony(): Promise<PacerOpenedLocalFile | null> {
-  const bridge = getHarmonyBridge()
-  if (!bridge?.openTextFile) return null
+function parseOpenedLocalFile(raw: unknown): PacerOpenedLocalFile | null {
+  if (!raw || typeof raw !== 'string') return null
   try {
-    const raw = await bridge.openTextFile()
-    if (!raw || typeof raw !== 'string') return null
     const parsed = JSON.parse(raw) as PacerOpenedLocalFile
-    if (parsed && typeof parsed.content === 'string') {
-      return parsed
+    if (!parsed || typeof parsed !== 'object') return null
+    if (parsed.ok === false || (typeof parsed.error === 'string' && parsed.error.length > 0)) {
+      return {
+        ok: false,
+        error: parsed.error || '读取本地文件失败'
+      }
+    }
+    if (typeof parsed.content === 'string') {
+      return {
+        ok: true,
+        name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name : 'script.sql',
+        content: parsed.content,
+        uri: typeof parsed.uri === 'string' ? parsed.uri : undefined
+      }
     }
   } catch {
     // user cancelled or parse error
@@ -204,20 +237,29 @@ export async function openTextFileViaHarmony(): Promise<PacerOpenedLocalFile | n
   return null
 }
 
+export async function openTextFileViaHarmony(): Promise<PacerOpenedLocalFile | null> {
+  const bridge = getHarmonyBridge()
+  if (!bridge?.openTextFile) return null
+  try {
+    const raw = await bridge.openTextFile()
+    return parseOpenedLocalFile(raw)
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || '打开系统文件选择器失败'
+    }
+  }
+}
+
 export function consumePendingOpenFileViaHarmony(): PacerOpenedLocalFile | null {
   const bridge = getHarmonyBridge()
   if (!bridge?.consumePendingOpenFile) return null
   try {
     const raw = bridge.consumePendingOpenFile()
-    if (!raw || typeof raw !== 'string') return null
-    const parsed = JSON.parse(raw) as PacerOpenedLocalFile
-    if (parsed && typeof parsed.content === 'string') {
-      return parsed
-    }
+    return parseOpenedLocalFile(raw)
   } catch {
-    // ignore
+    return null
   }
-  return null
 }
 
 export async function openExternalViaHarmony(url: string): Promise<boolean> {
@@ -259,6 +301,26 @@ export async function exitAppViaHarmony(): Promise<boolean> {
     }
   }
   return false
+}
+
+export async function probeServerHealthViaHarmony(origin: string): Promise<PacerNativeHttpResponse> {
+  const bridge = getHarmonyBridge()
+  if (!bridge?.probeServerHealth) {
+    return { ok: false, status: 0, error: '当前运行环境不支持鸿蒙原生节点健康探测' }
+  }
+  try {
+    const raw = await bridge.probeServerHealth(origin)
+    if (!raw || typeof raw !== 'string') {
+      return { ok: false, status: 0, error: '节点健康探测未返回有效响应' }
+    }
+    return JSON.parse(raw) as PacerNativeHttpResponse
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 0,
+      error: err?.message || '鸿蒙原生节点健康探测失败，请检查网络连接或服务端地址'
+    }
+  }
 }
 
 export async function requestViaHarmony(payload: PacerNativeHttpRequest): Promise<PacerNativeHttpResponse> {

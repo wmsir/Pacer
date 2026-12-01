@@ -2,6 +2,7 @@ package com.wmdb.controller;
 
 import com.wmdb.common.Result;
 import com.wmdb.common.annotation.RateLimit;
+import com.wmdb.security.SmUtils;
 import com.wmdb.service.AuthService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -216,6 +217,17 @@ public class AuthController {
     @GetMapping("/health")
     public Result<Map<String, Object>> health() {
         return Result.success(Map.of("status", "UP", "service", "wmdb-backend"));
+    }
+
+    @Operation(summary = "获取登录密码传输加密配置", description = "动态返回当前服务端 SM2 加密开关状态与公钥，未配置生产密钥时返回 sm2Enabled=false")
+    @GetMapping("/crypto-config")
+    public Result<Map<String, Object>> getCryptoConfig() {
+        boolean sm2Enabled = SmUtils.isSm2Enabled();
+        String publicKey = sm2Enabled ? SmUtils.getSm2PublicKey() : "";
+        Map<String, Object> resp = new HashMap<>();
+        resp.put("sm2Enabled", sm2Enabled);
+        resp.put("publicKey", publicKey);
+        return Result.success(resp);
     }
 
     /**

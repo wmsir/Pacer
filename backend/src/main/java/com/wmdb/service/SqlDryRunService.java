@@ -34,7 +34,8 @@ public class SqlDryRunService {
     private final TargetDataSourceManager targetDataSourceManager;
 
     public DryRunResult executeDryRun(DbInstance instance, String dbName, String script) {
-        List<ParsedSqlStatement> statements = SqlAffectedRowsParser.parseScript(script);
+        String dbType = instance != null ? instance.getDbType() : "mysql";
+        List<ParsedSqlStatement> statements = SqlAffectedRowsParser.parseScript(script, dbType);
         if (statements.isEmpty()) {
             return DryRunResult.builder()
                     .passed(true)

@@ -7,6 +7,20 @@ const DOMAIN = 0x0000;
 const TAG = 'PacerWeb';
 const APP_ORIGIN = 'https://app.pacer.local';
 const APP_ENTRY_URL = `${APP_ORIGIN}/index.html`;
+const MAX_RENDER_RETRIES = 3;
+const RENDER_RETRY_WINDOW_MS = 30000;
+
+const APP_CSP_HEADER =
+  "default-src 'self' https://app.pacer.local; " +
+  "script-src 'self' blob:; " +
+  "worker-src 'self' blob:; " +
+  "style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob:; " +
+  "font-src 'self' data:; " +
+  "connect-src 'self' https://app.pacer.local; " +
+  "frame-ancestors 'none'; " +
+  "object-src 'none'; " +
+  "base-uri 'self'";
 
 const PRIVACY_FULL_TEXT = `稳骥 PacerSQL 鸿蒙 PC 版隐私政策（生效日期：2026 年 12 月 1 日）
 
@@ -15,8 +29,8 @@ const PRIVACY_FULL_TEXT = `稳骥 PacerSQL 鸿蒙 PC 版隐私政策（生效日
 
 二、信息收集与使用（最小必要原则）
 1. 本地离线 SQL 工作台（零个人信息收集）：您无需注册或登录即可使用 SQL 编辑器、DataGrip 风格 INSERT 字段内联提示、AST 静态风险预检与本地 .sql 文件编辑，所有计算均在鸿蒙电脑本地完成，绝不上传您的 SQL 文本。
-2. 企业联机治理模式（您主动登录后生效）：当您主动连接官方云节点（https://fwpt.cn）或企业自建 Pacer 服务端并登录账号时，为完成身份鉴权、工单审批流转与安全审计，服务端仅收集您提交的账号标识（用户名/邮箱/手机号）及必要操作日志（时间、IP、审批状态）。
-3. 本地文件读写：仅在您主动选择打开或导出 .sql / .csv / .json 文件时调用系统 DocumentViewPicker，仅访问您单次授权的指定文件。
+2. 企业联机治理模式（您主动登录后生效）：当您主动连接官方云节点（https://fwpt.cn）或企业自建 Pacer 服务端并注册/登录账号时，为完成身份鉴权、角色路由、工单审批流转与安全审计，服务端仅收集您主动提交的账号资料（用户名、真实姓名、电子邮箱、选填手机号及所属业务资源组）及必要操作日志（时间、请求 IP、审批记录）；个人中心可选维护的企业协同账号信息亦由您自愿填写。
+3. 本地文件读写：仅在您主动选择打开或导出 .sql / .csv / .json / .xml 文件时调用系统 DocumentViewPicker，仅访问您单次授权的指定文件。
 
 三、系统权限说明
 本应用仅申请网络访问权限（ohos.permission.INTERNET），用于您同意本政策并主动使用联机治理功能时与服务端加密通信。本应用不申请通讯录、定位、相机、麦克风、短信、剪贴板后台监听或广告标识符（OAID）等敏感权限。
@@ -25,12 +39,12 @@ const PRIVACY_FULL_TEXT = `稳骥 PacerSQL 鸿蒙 PC 版隐私政策（生效日
 本应用未集成任何第三方商业广告 SDK、用户行为统计追踪 SDK 或大数据画像 SDK，零广告打扰。
 
 五、您的权利与联系方式
-您可随时在应用内「隐私政策与关于」中再次查阅本政策、撤回隐私同意，或发送邮件至 admin@fwpt.cn 申请账号注销与数据删除（15 个工作日内完成处理）。在线隐私政策地址：https://fwpt.cn/privacy`;
+您可随时在应用内「隐私政策与关于」中再次查阅本政策或点击「撤回同意」（撤回后将清除本地会话、缓存、Cookie 及本地配置并停止联网），亦可在「个人中心」自助注销账号或发送邮件至 admin@fwpt.cn 申请注销与数据删除（15 个工作日内完成处理）。在线隐私政策地址：https://fwpt.cn/privacy`;
 
 const TERMS_FULL_TEXT = `稳骥 PacerSQL 用户服务协议（更新日期：2026 年 12 月 1 日）
 
 1. 服务说明
-稳骥 PacerSQL 为研发人员、DBA 与企业运维团队提供离线 SQL 编辑与风险预检工具，以及联机数据库变更工单、BPMN 多级审批流、只读数据查询和审计闭环服务。
+稳骥 PacerSQL（cn.fwpt.pacer，由包头市青山区精诚科创网络科技工作室开发与运营）为研发人员、DBA 与企业运维团队提供离线 SQL 编辑与风险预检工具，以及联机数据库变更工单、BPMN 多级审批流、只读数据查询和审计闭环服务。
 
 2. 合规使用规范
 用户应妥善保管个人登录凭据与访问令牌，不得利用本软件对未经授权的数据库系统实施越权访问、恶意破坏或违规数据导出。在生产环境提交或执行变更前，请结合 AST 预检与 Dry-Run 影响行数校验进行人工核验。
@@ -47,9 +61,12 @@ struct Index {
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: HarmonyBridge = new HarmonyBridge();
   private readyTimer: number = -1;
+  private renderRetryTimestamps: number[] = [];
   @State private privacyAccepted: boolean = false;
+  @State private consentErrorText: string = '';
   @State private legalTab: 'summary' | 'privacy' | 'terms' = 'summary';
   @State private pageReady: boolean = false;
+  @State private renderCrashed: boolean = false;
 
   aboutToAppear(): void {
     if (!HarmonyRuntimeHolder.getContext()) {
@@ -61,16 +78,20 @@ struct Index {
     webview.WebviewController.setWebDebuggingAccess(false);
     this.privacyAccepted = this.bridge.readPrivacyAccepted();
     HarmonyRuntimeHolder.setPrivacyChangedCallback((accepted: boolean) => {
-      this.privacyAccepted = accepted;
       if (!accepted) {
+        this.clearWebResidueAndResetController();
+        this.privacyAccepted = false;
         this.pageReady = false;
+        this.renderCrashed = false;
         this.legalTab = 'summary';
       } else {
+        this.privacyAccepted = true;
+        this.renderCrashed = false;
         this.armReadyTimer();
       }
     });
     HarmonyRuntimeHolder.setOpenFileCallback(() => {
-      if (this.privacyAccepted && this.pageReady) {
+      if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
         this.controller
           .runJavaScript("window.dispatchEvent(new CustomEvent('pacer-harmony-open-file'))")
           .catch(() => {});
@@ -88,7 +109,7 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.privacyAccepted) {
+    if (this.privacyAccepted && !this.renderCrashed) {
       try {
         if (this.controller.accessBackward()) {
           this.controller.backward();
@@ -99,6 +120,25 @@ struct Index {
       }
     }
     return false;
+  }
+
+  private clearWebResidueAndResetController(): void {
+    try {
+      this.controller.removeCache(true);
+    } catch {
+      // ignore
+    }
+    try {
+      webview.WebCookieManager.clearAllCookiesSync();
+    } catch {
+      // ignore
+    }
+    try {
+      webview.WebStorage.deleteAllData();
+    } catch {
+      // ignore
+    }
+    this.controller = new webview.WebviewController();
   }
 
   private armReadyTimer(): void {
@@ -123,14 +163,28 @@ struct Index {
   }
 
   private acceptPrivacy(): void {
+    this.consentErrorText = '';
+    const saved = this.bridge.writePrivacyAcceptedInternal(true);
+    if (!saved) {
+      this.consentErrorText = '保存隐私协议确认状态失败，请检查设备存储空间后重试。';
+      return;
+    }
     this.pageReady = false;
-    this.bridge.writePrivacyAccepted(true);
+    this.renderCrashed = false;
     this.privacyAccepted = true;
     this.armReadyTimer();
   }
 
   private declinePrivacy(): void {
     void this.bridge.exitApp();
+  }
+
+  private recoverFromCrash(): void {
+    this.renderRetryTimestamps = [];
+    this.clearWebResidueAndResetController();
+    this.renderCrashed = false;
+    this.pageReady = false;
+    this.armReadyTimer();
   }
 
   private isAppOriginUrl(url: string): boolean {
@@ -206,13 +260,16 @@ struct Index {
     response.setResponseEncoding('utf-8');
     response.setResponseCode(code);
     response.setReasonMessage(reason);
+    response.setResponseHeader([
+      { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' }
+    ]);
     response.setResponseIsReady(true);
     return response;
   }
 
   /**
    * 通过虚拟 HTTPS 源托管 rawfile 中的 Vite ES Module 与 Monaco Worker 资源，
-   * 避免 resource://rawfile/ 下 ES Module / Worker 被 CORS 拦截导致白屏。
+   * 并附加严格 CSP / X-Content-Type-Options / X-Frame-Options 安全响应头。
    */
   private serveLocalAsset(rawPath: string): WebResourceResponse {
     if (!rawPath) {
@@ -229,31 +286,38 @@ struct Index {
         effectivePath = 'web/index.html';
         try {
           bytes = ctx.resourceManager.getRawFileContentSync(effectivePath);
-        } catch (err) {
-          hilog.warn(DOMAIN, TAG, 'SPA fallback index.html missing: %{public}s', String(err));
+        } catch {
+          hilog.warn(DOMAIN, TAG, 'SPA fallback index.html missing');
           return this.buildStatusResponse(404, 'Not Found', 'Not Found');
         }
       } else {
-        hilog.warn(DOMAIN, TAG, 'Local rawfile not found: %{public}s', rawPath);
+        hilog.warn(DOMAIN, TAG, 'Local rawfile not found: %{private}s', rawPath);
         return this.buildStatusResponse(404, 'Not Found', 'Not Found');
       }
     }
 
-    const buffer: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const buffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(buffer).set(bytes);
     const mime = this.getMimeType(effectivePath);
+    const headers: Array<Header> = [
+      { headerKey: 'Access-Control-Allow-Origin', headerValue: APP_ORIGIN },
+      { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' },
+      {
+        headerKey: 'Cache-Control',
+        headerValue: effectivePath.startsWith('web/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache'
+      }
+    ];
+    if (mime === 'text/html') {
+      headers.push({ headerKey: 'Content-Security-Policy', headerValue: APP_CSP_HEADER });
+      headers.push({ headerKey: 'X-Frame-Options', headerValue: 'DENY' });
+    }
     const response = new WebResourceResponse();
     response.setResponseData(buffer);
     response.setResponseMimeType(mime);
     response.setResponseEncoding(this.isTextMime(mime) ? 'utf-8' : '');
     response.setResponseCode(200);
     response.setReasonMessage('OK');
-    response.setResponseHeader([
-      { headerKey: 'Access-Control-Allow-Origin', headerValue: APP_ORIGIN },
-      {
-        headerKey: 'Cache-Control',
-        headerValue: effectivePath.startsWith('web/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache'
-      }
-    ]);
+    response.setResponseHeader(headers);
     response.setResponseIsReady(true);
     return response;
   }
@@ -344,7 +408,7 @@ struct Index {
                 .lineHeight(21)
                 .fontColor('#475569')
 
-              Text('3. 零第三方广告与追踪 SDK：无开屏广告、无商业追踪 SDK。您可随时在应用内再次查看政策、撤回同意或联系 admin@fwpt.cn 注销账号。')
+              Text('3. 零第三方广告与追踪 SDK：无开屏广告、无商业追踪 SDK。您可随时在应用内再次查看政策、一键撤回同意（清除全部本地缓存），或在「个人中心」/联系 admin@fwpt.cn 注销账号。')
                 .fontSize(13)
                 .lineHeight(21)
                 .fontColor('#475569')
@@ -369,6 +433,13 @@ struct Index {
         .backgroundColor('#F8FAFC')
         .borderRadius(10)
         .border({ width: 1, color: '#E2E8F0' })
+
+        if (this.consentErrorText.length > 0) {
+          Text(this.consentErrorText)
+            .fontSize(12.5)
+            .fontColor('#DC2626')
+            .width('100%')
+        }
 
         Row({ space: 12 }) {
           Button('暂不同意并退出')
@@ -416,9 +487,51 @@ struct Index {
     .backgroundColor('#F1F5F9')
   }
 
+  @Builder
+  private RenderCrashFallback() {
+    Column({ space: 14 }) {
+      Text('渲染引擎发生异常中断')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#0F172A')
+      Text('检测到工作台渲染进程连续异常退出，已暂停自动重载以保护系统资源。')
+        .fontSize(13.5)
+        .fontColor('#64748B')
+      Row({ space: 12 }) {
+        Button('清理缓存并重新加载')
+          .type(ButtonType.Normal)
+          .height(38)
+          .borderRadius(8)
+          .backgroundColor('#4F46E5')
+          .fontColor('#FFFFFF')
+          .fontSize(13.5)
+          .onClick(() => {
+            this.recoverFromCrash();
+          })
+        Button('退出应用')
+          .type(ButtonType.Normal)
+          .height(38)
+          .borderRadius(8)
+          .backgroundColor('#F1F5F9')
+          .fontColor('#475569')
+          .fontSize(13.5)
+          .onClick(() => {
+            void this.bridge.exitApp();
+          })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor('#F8FAFC')
+  }
+
   build() {
     if (!this.privacyAccepted) {
       this.PrivacyConsentGate();
+    } else if (this.renderCrashed) {
+      this.RenderCrashFallback();
     } else {
       Stack() {
         Web({
@@ -430,10 +543,11 @@ struct Index {
           .backgroundColor('#FFFFFF')
           .javaScriptAccess(true)
           .domStorageAccess(true)
-          .databaseAccess(true)
+          .databaseAccess(false)
+          .geolocationAccess(false)
           .fileAccess(false)
           .imageAccess(true)
-          .onlineImageAccess(true)
+          .onlineImageAccess(false)
           .zoomAccess(false)
           .multiWindowAccess(false)
           .mixedMode(MixedMode.None)
@@ -443,19 +557,18 @@ struct Index {
             if (rawPath !== null) {
               return this.serveLocalAsset(rawPath);
             }
+            // 所有外部 HTTP/HTTPS 流量必须走经过隐私闸门与同源校验的原生 HarmonyBridge，直接阻断 ArkWeb 旁路直连
+            if (/^https?:\/\//i.test(requestUrl)) {
+              hilog.warn(DOMAIN, TAG, 'Blocked direct external WebView request');
+              return this.buildStatusResponse(403, 'Forbidden', 'Direct external requests are blocked');
+            }
             return null;
           })
           .onLoadIntercept((event) => {
             const req = event?.data;
             const url = req?.getRequestUrl() ?? '';
-            if (!url) return false;
-            if (
-              this.isAppOriginUrl(url) ||
-              url.startsWith('resource://rawfile/') ||
-              url === 'about:blank' ||
-              url.startsWith('blob:') ||
-              url.startsWith('data:')
-            ) {
+            if (!url) return true;
+            if (this.isAppOriginUrl(url) || url === 'about:blank' || url.startsWith('blob:')) {
               return false;
             }
             const isMain = req ? req.isMainFrame() : true;
@@ -463,7 +576,8 @@ struct Index {
               void this.bridge.openExternalUrl(url);
               return true;
             }
-            return isMain;
+            // 严禁外部子框架与顶层 data:/file: 跳转
+            return true;
           })
           .onFirstContentfulPaint(() => {
             this.markPageReady();
@@ -472,29 +586,42 @@ struct Index {
             this.markPageReady();
           })
           .onErrorReceive((event) => {
-            const reqUrl = event?.request?.getRequestUrl() ?? '';
             const errInfo = event?.error?.getErrorInfo() ?? '';
-            hilog.error(DOMAIN, TAG, 'Web error: %{public}s url=%{public}s', errInfo, reqUrl);
+            hilog.error(DOMAIN, TAG, 'Web error: %{private}s', errInfo);
             this.markPageReady();
           })
           .onHttpErrorReceive((event) => {
-            const reqUrl = event?.request?.getRequestUrl() ?? '';
             const code = event?.response?.getResponseCode() ?? 0;
-            hilog.warn(DOMAIN, TAG, 'Web HTTP %{public}d url=%{public}s', code, reqUrl);
+            hilog.warn(DOMAIN, TAG, 'Web HTTP %{public}d', code);
           })
           .onConsole((event) => {
             const msg = event?.message;
             if (msg && msg.getMessageLevel() === MessageLevel.Error) {
-              hilog.error(DOMAIN, TAG, 'WebConsole: %{public}s', msg.getMessage());
+              hilog.error(DOMAIN, TAG, 'WebConsole error: %{private}s', msg.getMessage());
             }
             return false;
           })
           .onRenderExited((event) => {
-            hilog.error(DOMAIN, TAG, 'Web render exited (reason=%{public}d); reloading app', event?.renderExitReason ?? -1);
+            const now = Date.now();
+            this.renderRetryTimestamps = this.renderRetryTimestamps.filter(
+              (ts: number) => now - ts < RENDER_RETRY_WINDOW_MS
+            );
+            this.renderRetryTimestamps.push(now);
+            hilog.error(
+              DOMAIN,
+              TAG,
+              'Web render exited (reason=%{public}d, retries=%{public}d)',
+              event?.renderExitReason ?? -1,
+              this.renderRetryTimestamps.length
+            );
+            if (this.renderRetryTimestamps.length > MAX_RENDER_RETRIES) {
+              this.renderCrashed = true;
+              return;
+            }
             try {
               this.controller.loadUrl(APP_ENTRY_URL);
             } catch {
-              // ignore reload error
+              this.renderCrashed = true;
             }
           })
           .javaScriptProxy({
@@ -504,7 +631,6 @@ struct Index {
               'getPlatform',
               'getAppVersion',
               'readPrivacyAccepted',
-              'writePrivacyAccepted',
               'revokePrivacyConsent',
               'readServerUrl',
               'writeServerUrl',
@@ -512,6 +638,7 @@ struct Index {
             ],
             asyncMethodList: [
               'httpRequest',
+              'probeServerHealth',
               'saveFile',
               'openTextFile',
               'openExternalUrl',

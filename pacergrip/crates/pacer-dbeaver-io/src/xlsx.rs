@@ -328,15 +328,76 @@ impl StreamingXlsxWriter {
     }
 }
 
-/// Writes one RFC 4180 CSV record with CRLF line ending into `writer`.
+fn is_pure_finite_csv_number(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        int_digits += 1;
+        i += 1;
+    }
+    let mut frac_digits = 0usize;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let mut exp_digits = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits += 1;
+            i += 1;
+        }
+        if exp_digits == 0 {
+            return false;
+        }
+    }
+    i == bytes.len() && t.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn needs_csv_formula_neutralization(field: &str) -> bool {
+    let rest = field.trim_start_matches(|c: char| c.is_whitespace() && !matches!(c, '\t' | '\r'));
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    match first {
+        '=' | '@' | '\t' | '\r' => true,
+        '+' | '-' => !is_pure_finite_csv_number(rest),
+        _ => false,
+    }
+}
+
+/// Writes one RFC 4180 CSV record with CRLF line ending into `writer`, neutralizing
+/// spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r` after optional leading
+/// whitespace) by prefixing `'`, while exempting pure finite numbers (`-42`, `-19.95`, `+100`).
 pub fn write_csv_row<W: Write>(writer: &mut W, fields: &[&str]) -> std::io::Result<()> {
     for (idx, field) in fields.iter().enumerate() {
         if idx > 0 {
             writer.write_all(b",")?;
         }
+        let neutralize = needs_csv_formula_neutralization(field);
         let needs_quote = field.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
         if needs_quote {
             writer.write_all(b"\"")?;
+            if neutralize {
+                writer.write_all(b"'")?;
+            }
             let mut first = true;
             for part in field.split('"') {
                 if !first {
@@ -347,6 +408,9 @@ pub fn write_csv_row<W: Write>(writer: &mut W, fields: &[&str]) -> std::io::Resu
             }
             writer.write_all(b"\"")?;
         } else {
+            if neutralize {
+                writer.write_all(b"'")?;
+            }
             writer.write_all(field.as_bytes())?;
         }
     }
@@ -1286,5 +1350,33 @@ mod tests {
         assert!(preview.rows.len() < 80);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_rm4_csv_formula_neutralization_and_finite_number_exemption() {
+        let mut buf = Vec::new();
+        write_csv_row(
+            &mut buf,
+            &[
+                "=cmd|' /C calc'!A0",
+                "+1+1",
+                "-42.5",
+                "@SUM(A1)",
+                "-42",
+                "-19.95",
+                "+100",
+                "  =HYPERLINK(\"http://evil\")",
+                "\t=1+2",
+                "\r=2+2",
+                "-1+2",
+                "=SUM(A1,B1)",
+            ],
+        )
+        .unwrap();
+        let line = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            line,
+            "'=cmd|' /C calc'!A0,'+1+1,-42.5,'@SUM(A1),-42,-19.95,+100,\"'  =HYPERLINK(\"\"http://evil\"\")\",'\t=1+2,\"'\r=2+2\",'-1+2,\"'=SUM(A1,B1)\"\r\n"
+        );
     }
 }

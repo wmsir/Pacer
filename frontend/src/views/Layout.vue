@@ -565,14 +565,45 @@ const handleKeyDown = (e: KeyboardEvent) => {
   }
 }
 
+let pendingApprovalsInFlight = false
+
 const fetchPendingApprovals = async () => {
   if (!userStore.token) return
   if (typeof document !== 'undefined' && document.hidden) return
+  if (pendingApprovalsInFlight) return
+  pendingApprovalsInFlight = true
   try {
-    const res: any = await request.get('/v1/ticket/pending-approvals')
+    const res: any = await request.get('/v1/ticket/pending-approvals', {
+      // @ts-expect-error custom flag supported by request interceptor
+      silentError: true
+    })
     pendingApprovals.value = Array.isArray(res.data) ? res.data : []
-  } catch (error) {
-    // ignore
+  } catch {
+    // ignore background polling errors
+  } finally {
+    pendingApprovalsInFlight = false
+  }
+}
+
+const startApprovalPolling = () => {
+  if (pollTimer !== null) return
+  pollTimer = window.setInterval(fetchPendingApprovals, 15000)
+}
+
+const stopApprovalPolling = () => {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+const handleVisibilityChange = () => {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    stopApprovalPolling()
+  } else {
+    void fetchPendingApprovals()
+    startApprovalPolling()
   }
 }
 
@@ -661,16 +692,17 @@ onMounted(() => {
   userStore.fetchUserInfo()
   handleResponsiveSidebar()
   fetchPendingApprovals()
-  pollTimer = window.setInterval(fetchPendingApprovals, 15000)
+  if (typeof document === 'undefined' || !document.hidden) {
+    startApprovalPolling()
+  }
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   window.addEventListener('keydown', handleKeyDown)
   window.addEventListener('resize', handleResponsiveSidebar)
 })
 
 onUnmounted(() => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
+  stopApprovalPolling()
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   window.removeEventListener('keydown', handleKeyDown)
   window.removeEventListener('resize', handleResponsiveSidebar)
 })

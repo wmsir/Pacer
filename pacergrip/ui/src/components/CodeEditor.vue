@@ -1941,7 +1941,10 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
       return {
         from: context.pos - typedRaw.length,
         options: buildTableCompletions(schema, 85, typedClean),
-        validFor: /^[`"']?[A-Za-z0-9_$]*$/,
+        validFor:
+          metadataIndex.value.tableKeys.length > MAX_TABLE_COMPLETIONS
+            ? undefined
+            : /^[`"']?[A-Za-z0-9_$]*$/,
       };
     }
   }

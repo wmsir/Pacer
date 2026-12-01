@@ -1,6 +1,7 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.wmdb.config.TenantContextHolder;
 import com.wmdb.mapper.SqlTicketMapper;
 import com.wmdb.model.SqlTicket;
 import lombok.extern.slf4j.Slf4j;
@@ -37,7 +38,11 @@ public class TicketScheduleService {
 
     @Scheduled(fixedDelay = 15000)
     public void scanAndExecuteScheduledTickets() {
+        final String previousTenant = TenantContextHolder.peekTenantId();
         try {
+            if (previousTenant == null || previousTenant.trim().isEmpty()) {
+                TenantContextHolder.setTenantId("1");
+            }
             List<SqlTicket> waitingTickets = sqlTicketMapper.selectList(
                     new QueryWrapper<SqlTicket>()
                             .in("status", "WAITING_EXECUTION", "SCHEDULED")
@@ -51,18 +56,30 @@ public class TicketScheduleService {
             LocalDateTime now = LocalDateTime.now();
             for (SqlTicket ticket : waitingTickets) {
                 if (isTimeDue(ticket.getExecutionWindow(), now)) {
-                    log.info("⏰ Scheduled ticket #{} execution window arrived: [{}]. Dispatching async execution...",
-                            ticket.getId(), ticket.getExecutionWindow());
+                    String ticketTenant = (ticket.getTenantId() != null && !ticket.getTenantId().trim().isEmpty())
+                            ? ticket.getTenantId().trim()
+                            : "1";
+                    log.info("⏰ Scheduled ticket #{} (tenant={}) execution window arrived: [{}]. Dispatching async execution...",
+                            ticket.getId(), ticketTenant, ticket.getExecutionWindow());
                     try {
+                        TenantContextHolder.setTenantId(ticketTenant);
                         // 异步投递至有界执行池，内部采用 SQL 原子 CAS 抢占防止多轮询/多节点重复执行
-                        asyncTicketExecutor.executeTicket(ticket.getId());
+                        asyncTicketExecutor.executeTicket(ticket.getId(), ticketTenant);
                     } catch (Exception e) {
                         log.error("Failed to dispatch scheduled ticket #{}: {}", ticket.getId(), e.getMessage());
+                    } finally {
+                        TenantContextHolder.clear();
                     }
                 }
             }
         } catch (Exception e) {
             log.warn("Scheduled ticket scanner encountered an issue: {}", e.getMessage());
+        } finally {
+            if (previousTenant != null && !previousTenant.isEmpty()) {
+                TenantContextHolder.setTenantId(previousTenant);
+            } else {
+                TenantContextHolder.clear();
+            }
         }
     }
 

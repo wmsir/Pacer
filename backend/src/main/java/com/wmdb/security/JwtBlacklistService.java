@@ -4,6 +4,7 @@ import com.wmdb.model.SysUser;
 import com.wmdb.utils.BoundedTtlCache;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
@@ -23,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 @Service
 public class JwtBlacklistService {
 
-    private static final long DEFAULT_EXPIRATION_MILLIS = 24L * 60 * 60 * 1000;
+    private static final long MIN_MAX_BLACKLIST_TTL_MILLIS = 7L * 24 * 3600 * 1000;
     private static final long MIN_BLACKLIST_TTL_MILLIS = 60L * 1000;
     private static final int MAX_BLACKLIST_ENTRIES = 50_000;
     private static final int MAX_USER_REVOCATION_ENTRIES = 20_000;
@@ -33,19 +34,31 @@ public class JwtBlacklistService {
     private static final String REDIS_LOGIN_TOKEN_PREFIX = "login_token:";
     private static final String REDIS_AUTH_SSO_PREFIX = "auth:sso:";
 
-    private final BoundedTtlCache<String, Long> blacklist =
-            new BoundedTtlCache<>(MAX_BLACKLIST_ENTRIES, DEFAULT_EXPIRATION_MILLIS);
-    private final BoundedTtlCache<String, Long> userRevokedBefore =
-            new BoundedTtlCache<>(MAX_USER_REVOCATION_ENTRIES, DEFAULT_EXPIRATION_MILLIS);
+    private final long maxBlacklistTtlMillis;
+    private final BoundedTtlCache<String, Long> blacklist;
+    private final BoundedTtlCache<String, Long> userRevokedBefore;
     private final StringRedisTemplate stringRedisTemplate;
 
     public JwtBlacklistService() {
-        this(null);
+        this(null, MIN_MAX_BLACKLIST_TTL_MILLIS);
+    }
+
+    public JwtBlacklistService(StringRedisTemplate stringRedisTemplate) {
+        this(stringRedisTemplate, MIN_MAX_BLACKLIST_TTL_MILLIS);
     }
 
     @Autowired
-    public JwtBlacklistService(@Autowired(required = false) StringRedisTemplate stringRedisTemplate) {
+    public JwtBlacklistService(
+            @Autowired(required = false) StringRedisTemplate stringRedisTemplate,
+            @Value("${wmdb.jwt.expiration:7200000}") long configuredExpirationMillis) {
         this.stringRedisTemplate = stringRedisTemplate;
+        this.maxBlacklistTtlMillis = Math.max(configuredExpirationMillis, MIN_MAX_BLACKLIST_TTL_MILLIS);
+        this.blacklist = new BoundedTtlCache<>(MAX_BLACKLIST_ENTRIES, this.maxBlacklistTtlMillis);
+        this.userRevokedBefore = new BoundedTtlCache<>(MAX_USER_REVOCATION_ENTRIES, this.maxBlacklistTtlMillis);
+    }
+
+    public long getMaxBlacklistTtlMillis() {
+        return maxBlacklistTtlMillis;
     }
 
     public void addToBlacklist(String token) {
@@ -101,13 +114,13 @@ public class JwtBlacklistService {
             String normalized = raw.trim();
             if (normalized.isEmpty()) continue;
             String keyHash = sha256Hex("uid:" + normalized);
-            userRevokedBefore.merge(keyHash, revokedAtMillis, DEFAULT_EXPIRATION_MILLIS, Math::max);
+            userRevokedBefore.merge(keyHash, revokedAtMillis, maxBlacklistTtlMillis, Math::max);
             if (stringRedisTemplate != null) {
                 try {
                     stringRedisTemplate.opsForValue().set(
                             REDIS_USER_REVOKED_PREFIX + keyHash,
                             String.valueOf(revokedAtMillis),
-                            DEFAULT_EXPIRATION_MILLIS,
+                            maxBlacklistTtlMillis,
                             TimeUnit.MILLISECONDS
                     );
                 } catch (Exception ex) {
@@ -140,7 +153,7 @@ public class JwtBlacklistService {
                     if (redisVal != null && !redisVal.isEmpty()) {
                         long redisTs = Long.parseLong(redisVal);
                         revokedAtMs = (revokedAtMs == null) ? redisTs : Math.max(revokedAtMs, redisTs);
-                        userRevokedBefore.merge(keyHash, redisTs, DEFAULT_EXPIRATION_MILLIS, Math::max);
+                        userRevokedBefore.merge(keyHash, redisTs, maxBlacklistTtlMillis, Math::max);
                     }
                 } catch (Exception ex) {
                     log.debug("Failed to read user token revocation from Redis: {}", ex.getMessage());
@@ -202,13 +215,13 @@ public class JwtBlacklistService {
 
     private void addRawKeyToBlacklist(String keyHash, Date expiresAt) {
         long now = System.currentTimeMillis();
-        long ttlMillis = DEFAULT_EXPIRATION_MILLIS;
+        long ttlMillis = maxBlacklistTtlMillis;
         if (expiresAt != null) {
             long remaining = expiresAt.getTime() - now;
             if (remaining <= 0) {
                 return; // 已过期令牌无需入黑名单
             }
-            ttlMillis = Math.min(Math.max(remaining, MIN_BLACKLIST_TTL_MILLIS), DEFAULT_EXPIRATION_MILLIS);
+            ttlMillis = Math.min(Math.max(remaining, MIN_BLACKLIST_TTL_MILLIS), maxBlacklistTtlMillis);
         }
         long expireAtMillis = now + ttlMillis;
         blacklist.merge(keyHash, expireAtMillis, ttlMillis, Math::max);

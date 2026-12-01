@@ -63,15 +63,15 @@ public class DbInstanceService {
         return h;
     }
 
-    private String sanitizeSqlPasswordLiteral(String pwd) {
+    public static String sanitizeSqlPasswordLiteral(String pwd) {
         if (pwd == null || pwd.trim().isEmpty()) {
             throw new BusinessException("A0400", "数据库账号密码不能为空");
         }
         String p = pwd.trim();
-        if (p.indexOf('\0') >= 0 || p.indexOf('\r') >= 0 || p.indexOf('\n') >= 0) {
-            throw new BusinessException("A0400", "密码包含非法控制字符");
+        if (p.indexOf('\0') >= 0 || p.indexOf('\r') >= 0 || p.indexOf('\n') >= 0 || p.indexOf('\\') >= 0) {
+            throw new BusinessException("A0400", "数据库账号密码禁止包含反斜杠或非法控制字符");
         }
-        return p.replace("\\", "\\\\").replace("'", "\\'");
+        return p.replace("'", "''");
     }
 
     private static final Set<String> SYSTEM_DATABASES = new HashSet<>(Arrays.asList(
@@ -352,11 +352,14 @@ public class DbInstanceService {
             instance.setReadOnlyJdbcUrl(JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeDbType, instance.getReadOnlyJdbcUrl()));
         }
 
-        // S4: 保护既有加密凭证；新密码强制使用 AES-256-GCM 加密，严禁吞掉加密异常或落明文
+        // S4/BM8: 保护既有加密凭证；若变更了 host/port/jdbcUrl/readOnlyJdbcUrl/username，强制要求重新输入密码，严禁复用旧凭证
         DbInstance existing = (instance.getId() != null) ? dbInstanceMapper.selectById(instance.getId()) : null;
         String incomingPwd = instance.getPasswordCipher();
         if (incomingPwd == null || incomingPwd.trim().isEmpty() || incomingPwd.contains("****")) {
             if (existing != null) {
+                if (hasConnectionTargetChanged(existing, instance)) {
+                    throw new BusinessException("A0400", "修改数据库连接地址、主机、端口、只读从库或账号后，必须重新输入数据库密码，禁止复用旧凭证");
+                }
                 instance.setPasswordCipher(existing.getPasswordCipher());
             } else {
                 instance.setPasswordCipher("");
@@ -371,6 +374,64 @@ public class DbInstanceService {
             dbInstanceMapper.updateById(instance);
             targetDataSourceManager.evictInstance(instance.getId());
             dbListCache.remove(instance.getId());
+        }
+    }
+
+    private boolean hasConnectionTargetChanged(DbInstance existing, DbInstance incoming) {
+        if (existing == null || incoming == null) {
+            return false;
+        }
+        DbInstance existingView = new DbInstance();
+        existingView.setDbType(existing.getDbType());
+        existingView.setJdbcUrl(existing.getJdbcUrl());
+        existingView.setHost(existing.getHost());
+        existingView.setPort(existing.getPort());
+        if (existingView.getHost() == null || existingView.getHost().trim().isEmpty()) {
+            parseStructuredFromJdbcUrl(existingView);
+        }
+
+        DbInstance incomingView = new DbInstance();
+        incomingView.setDbType(incoming.getDbType());
+        incomingView.setJdbcUrl(incoming.getJdbcUrl());
+        incomingView.setHost(incoming.getHost());
+        incomingView.setPort(incoming.getPort());
+        if (incomingView.getHost() == null || incomingView.getHost().trim().isEmpty()) {
+            parseStructuredFromJdbcUrl(incomingView);
+        }
+
+        String oldHost = existingView.getHost() != null ? existingView.getHost().trim().toLowerCase(Locale.ROOT) : "";
+        String newHost = incomingView.getHost() != null ? incomingView.getHost().trim().toLowerCase(Locale.ROOT) : "";
+        if (!oldHost.equals(newHost)) {
+            return true;
+        }
+        if (!Objects.equals(existingView.getPort(), incomingView.getPort())) {
+            return true;
+        }
+        String oldUser = existing.getUsername() != null ? existing.getUsername().trim() : "";
+        String newUser = incoming.getUsername() != null ? incoming.getUsername().trim() : "";
+        if (!oldUser.equals(newUser)) {
+            return true;
+        }
+
+        String oldJdbc = normalizeUrlForCompare(existing.getDbType(), existing.getJdbcUrl());
+        String newJdbc = normalizeUrlForCompare(incoming.getDbType(), incoming.getJdbcUrl());
+        if (!oldJdbc.equals(newJdbc)) {
+            return true;
+        }
+
+        String oldRoJdbc = normalizeUrlForCompare(existing.getDbType(), existing.getReadOnlyJdbcUrl());
+        String newRoJdbc = normalizeUrlForCompare(incoming.getDbType(), incoming.getReadOnlyJdbcUrl());
+        return !oldRoJdbc.equals(newRoJdbc);
+    }
+
+    private String normalizeUrlForCompare(String dbType, String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return "";
+        }
+        try {
+            return JdbcUrlSecurityValidator.sanitizeJdbcUrl(dbType, rawUrl).trim();
+        } catch (Exception ignored) {
+            return rawUrl.trim();
         }
     }
 

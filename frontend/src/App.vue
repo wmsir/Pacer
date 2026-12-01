@@ -6,6 +6,7 @@
  */
 import { onBeforeUnmount, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { consumePendingOpenFileViaHarmony, isHarmonyRuntime } from './utils/harmony'
 
@@ -17,7 +18,11 @@ const handleHarmonyOpenFileEvent = () => {
   // 若当前已在本地工作台页面，交由 LocalSqlWorkbench 自身的监听直接在新标签页打开
   if (route.path === '/local-workbench') return
   const pending = consumePendingOpenFileViaHarmony()
-  if (pending && pending.content) {
+  if (pending && (pending.ok === false || pending.error)) {
+    ElMessage.error(pending.error || '打开本地 SQL 文件失败')
+    return
+  }
+  if (pending && typeof pending.content === 'string') {
     try {
       sessionStorage.setItem('pacer_pending_open_file', JSON.stringify(pending))
     } catch {

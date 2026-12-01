@@ -147,15 +147,20 @@ public class NotificationConfigService {
             }
         }
 
-        // VoiceCall
-        if (newConfig.getVoiceCall() != null && old != null && old.getVoiceCall() != null) {
+        // VoiceCall: 强制校验出口 URL + 修改端点时禁止沿用掩码密钥
+        if (newConfig.getVoiceCall() != null) {
             String newEp = trimOrEmpty(newConfig.getVoiceCall().getEndpoint());
-            String oldEp = trimOrEmpty(old.getVoiceCall().getEndpoint());
+            String oldEp = (old != null && old.getVoiceCall() != null) ? trimOrEmpty(old.getVoiceCall().getEndpoint()) : "";
+            if (!newEp.isEmpty()) {
+                outboundUrlValidator.validateOrThrow(newEp);
+            }
             if (isMasked(newConfig.getVoiceCall().getAccessKeySecret())) {
                 if (!newEp.equalsIgnoreCase(oldEp)) {
                     throw new BusinessException("A0400", "修改语音网关地址后请重新输入密钥，禁止复用脱敏密钥");
                 }
-                newConfig.getVoiceCall().setAccessKeySecret(old.getVoiceCall().getAccessKeySecret());
+                if (old != null && old.getVoiceCall() != null) {
+                    newConfig.getVoiceCall().setAccessKeySecret(old.getVoiceCall().getAccessKeySecret());
+                }
             }
         }
 
@@ -571,7 +576,8 @@ public class NotificationConfigService {
             }
             return copy;
         } catch (Exception e) {
-            return source;
+            log.error("[消息通知配置] 配置密钥脱敏克隆失败，严禁返回未脱敏对象: {}", e.getMessage());
+            throw new BusinessException("B0500", "通知配置安全脱敏处理失败，请稍后重试");
         }
     }
 
