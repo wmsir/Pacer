@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod files;
+pub mod updater;
 
 use std::path::Path;
 use tauri::Manager;
@@ -331,6 +332,8 @@ pub fn run() {
             commands::list_extensions_cmd,
             commands::search_objects_cmd,
             commands::export_sql_dump_cmd,
+            commands::check_app_update_cmd,
+            commands::open_external_url_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

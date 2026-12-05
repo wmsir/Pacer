@@ -114,6 +114,7 @@ public class SecurityConfig {
             .authorizeHttpRequests(authz -> authz
                 .requestMatchers(HttpMethod.GET, "/api/v1/auth/crypto-config", "/api/v1/auth/health").permitAll()
                 .requestMatchers("/api/v1/auth/**").permitAll()
+                .requestMatchers("/api/v1/client/check-update", "/api/v1/client/latest").permitAll()
                 .requestMatchers("/api/v1/openapi/**").permitAll()
                 .requestMatchers("/api/v1/admin/**").authenticated()
                 .requestMatchers("/api/v1/workflow/callback").authenticated()

@@ -87,6 +87,14 @@ wmdb:
     password: ${WMDB_MAIL_PASSWORD:}
     sender-name: ${WMDB_MAIL_SENDER_NAME:FWPT 官方支持}
     enabled: ${WMDB_MAIL_ENABLED:true}
+  client:
+    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.6}
+    min-version: ${WMDB_CLIENT_MIN_VERSION:0.0.0}
+    download-url: ${WMDB_CLIENT_DOWNLOAD_URL:https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.6}
+    github-repo: ${WMDB_CLIENT_GITHUB_REPO:wmsir/Pacer}
+    github-tag-prefix: ${WMDB_CLIENT_GITHUB_TAG_PREFIX:pacer-v}
+    github-sync-enabled: ${WMDB_CLIENT_GITHUB_SYNC_ENABLED:true}
+    github-cache-seconds: ${WMDB_CLIENT_GITHUB_CACHE_SECONDS:600}
 
 # 生产默认关闭 OpenAPI / Swagger 文档界面
 springdoc:

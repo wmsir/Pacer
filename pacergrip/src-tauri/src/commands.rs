@@ -3678,6 +3678,7 @@ pub struct WorkspaceInfoDto {
     pub consoles_dir: String,
     pub plugins_dir: String,
     pub is_portable: bool,
+    pub app_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3761,6 +3762,7 @@ pub fn get_workspace_info_cmd(state: State<'_, AppState>) -> WorkspaceInfoDto {
         consoles_dir: normalize_display_path(&consoles),
         plugins_dir: normalize_display_path(&plugins),
         is_portable: state.is_portable,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 
@@ -4745,6 +4747,23 @@ pub async fn export_query_to_file_cmd(
         exported_rows,
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[tauri::command]
+pub async fn check_app_update_cmd(
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+    locale: Option<String>,
+    trigger: Option<String>,
+) -> Result<crate::updater::UpdateCheckResultDto, String> {
+    Ok(crate::updater::check_app_update(&state.storage_dir, server_url, locale, trigger).await)
+}
+
+#[tauri::command]
+pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || crate::updater::open_external_url(&url))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]

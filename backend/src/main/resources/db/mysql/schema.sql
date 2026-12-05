@@ -201,6 +201,27 @@ CREATE TABLE IF NOT EXISTS workflow_template (
   KEY idx_wf_tpl_tenant_type (tenant_id, flow_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 12. 桌面端启动版本检测与使用者 IP 记录表
+CREATE TABLE IF NOT EXISTS client_startup_log (
+  id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  install_id varchar(64) NOT NULL,
+  app_name varchar(64) NOT NULL,
+  app_version varchar(32) NOT NULL,
+  os_name varchar(32),
+  arch varchar(32),
+  client_ip varchar(64) NOT NULL,
+  local_ip varchar(64),
+  locale varchar(24),
+  trigger_type varchar(24),
+  latest_version varchar(32),
+  has_update tinyint DEFAULT 0,
+  user_agent varchar(255),
+  created_at datetime DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_client_startup_ip (client_ip),
+  KEY idx_client_startup_install (install_id),
+  KEY idx_client_startup_created (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- 基础初始化种子数据 (MySQL)
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (1, '1', 'ADMIN', '系统管理员', '拥有系统最高权限');
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (2, '1', 'DBA', '数据库管理员', '负责数据库运维及审批');

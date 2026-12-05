@@ -899,6 +899,26 @@ export interface WorkspaceInfoDto {
   consolesDir: string;
   pluginsDir: string;
   isPortable: boolean;
+  appVersion?: string;
+}
+
+export interface UpdateCheckResultDto {
+  currentVersion: string;
+  latestVersion: string;
+  minVersion: string;
+  hasUpdate: boolean;
+  forceUpdate: boolean;
+  downloadUrl: string;
+  releaseNotes: string;
+  publishedAt: string;
+  source: 'server' | 'github-fallback' | 'offline' | string;
+  serverReported: boolean;
+  serverUrl: string;
+  reportedIp?: string | null;
+  localIp?: string | null;
+  installId: string;
+  checkedAt: string;
+  error?: string | null;
 }
 
 export interface PluginSnippetItem {
@@ -929,6 +949,27 @@ export interface LocalPluginManifest {
 export async function getWorkspaceInfo(): Promise<WorkspaceInfoDto | null> {
   if (!isTauriRuntime()) return null;
   return invoke('get_workspace_info_cmd');
+}
+
+export async function checkAppUpdate(options?: {
+  serverUrl?: string;
+  locale?: string;
+  trigger?: 'startup' | 'manual' | string;
+}): Promise<UpdateCheckResultDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke('check_app_update_cmd', {
+    serverUrl: options?.serverUrl ?? null,
+    locale: options?.locale ?? null,
+    trigger: options?.trigger ?? 'startup',
+  });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  await invoke('open_external_url_cmd', { url });
 }
 
 export async function saveConsoleScratch(

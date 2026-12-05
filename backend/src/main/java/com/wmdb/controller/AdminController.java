@@ -7,6 +7,7 @@ import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.JwtTokenResolver;
 import com.wmdb.security.JwtTokenResolver.ResolvedPrincipal;
+import com.wmdb.service.ClientVersionService;
 import com.wmdb.service.UserService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -46,6 +47,7 @@ public class AdminController {
     private final JwtTokenResolver jwtTokenResolver;
     private final UserService userService;
     private final PasswordEncoder passwordEncoder;
+    private final ClientVersionService clientVersionService;
 
     private static final DateTimeFormatter DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -571,6 +573,28 @@ public class AdminController {
         } catch (Exception ignored) {}
 
         return Result.success("用户【" + targetName + "】账号已成功永久删除");
+    }
+
+    /**
+     * 6. 分页查看桌面端启动版本检测与使用者 IP 记录
+     */
+    @Operation(summary = "客户端启动 IP 与版本上报列表", description = "超级管理员查看各端启动上报的 IP、本地内网 IP、系统架构及版本号")
+    @GetMapping("/client-startups")
+    public Result<Map<String, Object>> listClientStartups(
+            @RequestParam(value = "page", defaultValue = "1") Integer page,
+            @RequestParam(value = "size", defaultValue = "30") Integer size,
+            @RequestParam(value = "ip", required = false) String ip,
+            @RequestParam(value = "version", required = false) String version,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        if (!checkAdminPrivilege(authHeader)) {
+            return Result.error("A0301", "权限不足，仅超级管理员可查阅客户端启动与 IP 记录");
+        }
+        return Result.success(clientVersionService.listRecentStartups(
+                page != null ? page : 1,
+                size != null ? size : 30,
+                ip,
+                version
+        ));
     }
 
     @Data

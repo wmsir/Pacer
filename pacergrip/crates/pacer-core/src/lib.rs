@@ -3,6 +3,7 @@ pub mod error;
 pub mod extension;
 pub mod files;
 pub mod model;
+pub mod update_check;
 pub mod vault;
 
 pub use backend::{DbBackend, DbScriptSession};

@@ -5,6 +5,7 @@ import {
   analyzeSql,
   assignConnectionProject,
   cancelQuery,
+  checkAppUpdate,
   commitTransaction,
   createDemoMarkdownFile,
   createDemoSqliteConnection,
@@ -42,6 +43,7 @@ import {
   listRoutines,
   listTables,
   listWorkspaceFiles,
+  openExternalUrl,
   openTextFile,
   pickDirectoryToMount,
   pickExportFolderPath,
@@ -79,6 +81,7 @@ import {
   type ScriptAnalysis,
   type TableMeta,
   type TransactionStatus,
+  type UpdateCheckResultDto,
   type WorkspaceFileEntry,
   type WorkspaceInfoDto,
   type WorkspaceProject,
@@ -170,6 +173,7 @@ import ErDiagramModal from './components/ErDiagramModal.vue';
 import CommercialToolsModals, {
   type CommercialModalKind,
 } from './components/CommercialToolsModals.vue';
+import UpdateModal from './components/UpdateModal.vue';
 
 interface EditorTab {
   id: string;
@@ -903,6 +907,96 @@ let toastTimer: number | null = null;
 // Modals State
 const activeModal = ref<ActiveModalKind>('none');
 const shortcutsInitialTab = ref<'keymap' | 'templates'>('keymap');
+const autoCheckUpdate = ref<boolean>(localStorage.getItem('pacer.autoCheckUpdate.v1') !== '0');
+const updateServerUrl = ref<string>(
+  localStorage.getItem('pacer.updateServerUrl.v1') || 'https://fwpt.cn/pacer/api',
+);
+const ignoredUpdateVersion = ref<string>(
+  localStorage.getItem('pacer.ignoredUpdateVersion.v1') || '',
+);
+const updateCheckResult = ref<UpdateCheckResultDto | null>(null);
+const checkingUpdate = ref(false);
+const updateModalOpen = ref(false);
+let startupUpdateTimer: number | null = null;
+
+async function runAppUpdateCheck(trigger: 'startup' | 'manual' = 'manual', openOnNew = false) {
+  if (!isTauriRuntime() || checkingUpdate.value) return;
+  checkingUpdate.value = true;
+  try {
+    const res = await checkAppUpdate({
+      serverUrl: updateServerUrl.value,
+      locale: locale.value,
+      trigger,
+    });
+    if (!res) return;
+    updateCheckResult.value = res;
+    const ipSummary = res.reportedIp
+      ? `出口 IP=${res.reportedIp}${res.localIp ? ` / 内网 IP=${res.localIp}` : ''}`
+      : res.localIp
+        ? `内网 IP=${res.localIp}`
+        : 'IP 未上报';
+    pushProjectLog({
+      profileName: '系统版本检测',
+      level: res.source === 'offline' ? 'warn' : 'info',
+      summary: res.hasUpdate
+        ? `发现 Pacer 新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`
+        : `版本检测完成: 当前 v${res.currentVersion} / 最新 v${res.latestVersion}`,
+      detail: `来源=${res.source} · 上报=${res.serverReported ? '已记录' : '未记录'} · ${ipSummary}${res.error ? ` · ${res.error}` : ''}`,
+    });
+
+    if (res.hasUpdate && (trigger === 'manual' || res.latestVersion !== ignoredUpdateVersion.value || res.forceUpdate)) {
+      if (res.forceUpdate) {
+        updateModalOpen.value = true;
+      } else if (openOnNew) {
+        updateModalOpen.value = true;
+      } else if (trigger === 'startup') {
+        showToast(`发现 Pacer 新版本 v${res.latestVersion}，点击右下角版本号查看并更新`, 'info', 6000);
+      }
+    } else if (trigger === 'manual') {
+      if (res.source === 'offline') {
+        showToast('未能连接更新服务器，请检查网络或服务器地址配置', 'warn', 4500);
+      } else if (!res.hasUpdate) {
+        setStatus(`当前 Pacer v${res.currentVersion} 已是最新版本`);
+      }
+    }
+  } catch (err) {
+    if (trigger === 'manual') {
+      showToast(`检查更新失败: ${String(err)}`, 'warn', 4500);
+    }
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+function handleOpenUpdateModal(recheck = true) {
+  updateModalOpen.value = true;
+  if (recheck && isTauriRuntime()) {
+    void runAppUpdateCheck('manual');
+  }
+}
+
+function handleUpdateSettings(payload: { autoCheck: boolean; serverUrl: string }) {
+  autoCheckUpdate.value = payload.autoCheck;
+  updateServerUrl.value = payload.serverUrl.trim() || 'https://fwpt.cn/pacer/api';
+  localStorage.setItem('pacer.autoCheckUpdate.v1', autoCheckUpdate.value ? '1' : '0');
+  localStorage.setItem('pacer.updateServerUrl.v1', updateServerUrl.value);
+  setStatus('已保存启动检测与上报服务器设置');
+}
+
+function handleIgnoreUpdateVersion(ver: string) {
+  ignoredUpdateVersion.value = ver;
+  localStorage.setItem('pacer.ignoredUpdateVersion.v1', ver);
+  updateModalOpen.value = false;
+  setStatus(`已暂时忽略 v${ver} 更新提醒`);
+}
+
+async function handleOpenDownloadUrl(url: string) {
+  try {
+    await openExternalUrl(url);
+  } catch (err) {
+    showToast(`打开下载页失败: ${String(err)}`, 'warn', 5000);
+  }
+}
 const liveTemplatesStore = useLiveTemplates();
 const quickLiveTemplates = computed(() => {
   const priority = ['sel', 'selw', 'selc', 'selo', 'selg', 'ins', 'upd', 'del'];
@@ -6225,10 +6319,20 @@ onMounted(async () => {
     }
   }
   scheduleAstInspect();
+  if (autoCheckUpdate.value && isTauriRuntime()) {
+    startupUpdateTimer = window.setTimeout(() => {
+      startupUpdateTimer = null;
+      void runAppUpdateCheck('startup', false);
+    }, 1200);
+  }
 });
 
 onBeforeUnmount(() => {
   stopQueryTimer();
+  if (startupUpdateTimer !== null) {
+    window.clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
     toastTimer = null;
@@ -6573,6 +6677,11 @@ onBeforeUnmount(() => {
               </button>
               <button class="dropdown-item" @click="openMenu = null; setShowDemoManual(!showDemoManual)">
                 <span>{{ showDemoManual ? t('hideDemoManual') : t('showDemoManual') }}</span>
+              </button>
+              <div class="dropdown-sep" />
+              <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
+                <span>🔄 检查更新与版本信息...</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
               </button>
             </div>
           </div>
@@ -8533,6 +8642,30 @@ onBeforeUnmount(() => {
           <IdeIcon :name="activeTab.readOnly ? 'lock' : 'unlock'" :size="12" />
           {{ activeTab.readOnly ? t('statusReadOnly') : t('statusEditable') }}
         </button>
+
+        <span class="status-divider" />
+
+        <!-- App Version & Update Status Indicator -->
+        <button
+          class="status-widget"
+          :style="
+            updateCheckResult?.hasUpdate
+              ? { color: 'var(--accent)', fontWeight: 700 }
+              : undefined
+          "
+          :title="
+            updateCheckResult?.hasUpdate
+              ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.6'}（点击检查更新与服务器上报状态）`
+          "
+          @click="handleOpenUpdateModal(true)"
+        >
+          <span v-if="checkingUpdate">⟳ 检测更新中...</span>
+          <span v-else-if="updateCheckResult?.hasUpdate">
+            ⬆ 新版本 v{{ updateCheckResult.latestVersion }}
+          </span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
+        </button>
       </div>
     </footer>
 
@@ -8687,6 +8820,20 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <UpdateModal
+      :visible="updateModalOpen"
+      :checking="checkingUpdate"
+      :current-version="workspaceInfo?.appVersion || '0.10.6'"
+      :result="updateCheckResult"
+      :auto-check-enabled="autoCheckUpdate"
+      :server-url="updateServerUrl"
+      @close="updateModalOpen = false"
+      @recheck="runAppUpdateCheck('manual', false)"
+      @open-download="handleOpenDownloadUrl"
+      @ignore-version="handleIgnoreUpdateVersion"
+      @update-settings="handleUpdateSettings"
+    />
 
     <!-- Editor Tab Right-Click Context Menu -->
     <div
