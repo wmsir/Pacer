@@ -246,7 +246,7 @@ public class DashboardService {
 
         // 主从读写分离拓扑提示
         monitorStats.put("readWriteSplittingActive", true);
-        monitorStats.put("masterHost", "rm-uf6ab...mysql.rds.aliyuncs.com:3306");
+        monitorStats.put("masterHost", "rm-bp1p9...mysql.rds.aliyuncs.com:3306");
         monitorStats.put("routingMode", "DYNAMIC_AUTO_ROUTING");
 
         return monitorStats;

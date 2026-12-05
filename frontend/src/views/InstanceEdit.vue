@@ -83,7 +83,7 @@
               <el-form-item label="数据库主机 / IP 地址" prop="host">
                 <el-input
                   v-model="form.host"
-                  placeholder="如: rm-uf6ab...mysql.rds.aliyuncs.com 或 127.0.0.1"
+                  placeholder="如: rm-bp1p9...mysql.rds.aliyuncs.com 或 127.0.0.1"
                   @input="syncStructuredToJdbcUrl"
                 />
               </el-form-item>
