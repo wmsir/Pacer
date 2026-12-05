@@ -2431,22 +2431,85 @@ function handleNewConsoleForDb(profile: ConnectionProfile, dbName: string) {
 
 // ==================== High-Frequency Table Productivity Handlers ====================
 
-function handleOpenCreateTable(profile: ConnectionProfile, dbName: string) {
+function handleOpenCreateDatabase(profile: ConnectionProfile) {
+  if (isRedisProfile(profile)) {
+    const msg = 'Redis 为固定逻辑库（db0-db15），无需新建数据库';
+    setStatus(msg, true);
+    showToast(msg, 'warn');
+    return;
+  }
+  const rawType = typeof profile.dbType === 'string' ? profile.dbType : Object.values(profile.dbType)[0] ?? '';
+  if (rawType.toLowerCase().includes('sqlite')) {
+    const msg = 'SQLite 为单文件数据库，请通过右键「新建数据源实例...」创建新库文件';
+    setStatus(msg, true);
+    showToast(msg, 'warn');
+    return;
+  }
+  syncActiveProjectForProfile(profile);
+  selectedProfileId.value = profile.id;
+  toolDbContext.value = {
+    profileId: profile.id,
+    profileName: profile.name,
+    profileEnv: profile.env,
+    engineKey: engineKeyOf(profile),
+    dbName: '',
+  };
+  activeToolModal.value = 'create-database';
+}
+
+async function resolveTargetDbContext(
+  profile: ConnectionProfile,
+  dbName: string,
+): Promise<string | null> {
+  if (!databasesByProfile[profile.id]) {
+    await loadDatabasesForProfile(profile, false);
+  }
+  const availableDbs = (databasesByProfile[profile.id] ?? []).map((d) => d.name);
+  const targetDb =
+    dbName ||
+    (selectedDbName.value && availableDbs.includes(selectedDbName.value)
+      ? selectedDbName.value
+      : availableDbs[0] || '');
+  if (!targetDb) {
+    const msg = '当前实例暂无可用数据库，请先右键「新建数据库 / Schema」';
+    setStatus(msg, true);
+    showToast(msg, 'warn');
+    return null;
+  }
+  selectedDbName.value = targetDb;
+  toolDbContext.value = {
+    profileId: profile.id,
+    profileName: profile.name,
+    profileEnv: profile.env,
+    engineKey: engineKeyOf(profile),
+    dbName: targetDb,
+    availableDatabases: availableDbs,
+  };
+  return targetDb;
+}
+
+async function handleOpenCreateTable(profile: ConnectionProfile, dbName: string) {
   if (isRedisProfile(profile)) {
     setStatus('Redis 为键值数据库，请在控制台直接执行 SET / HSET / LPUSH / ZADD 创建键值', true);
     return;
   }
   syncActiveProjectForProfile(profile);
   selectedProfileId.value = profile.id;
-  selectedDbName.value = dbName;
-  toolDbContext.value = {
-    profileId: profile.id,
-    profileName: profile.name,
-    profileEnv: profile.env,
-    engineKey: engineKeyOf(profile),
-    dbName,
-  };
+  const resolved = await resolveTargetDbContext(profile, dbName);
+  if (!resolved) return;
   activeToolModal.value = 'create-table';
+}
+
+async function handleOpenCreateView(profile: ConnectionProfile, dbName: string) {
+  if (isRedisProfile(profile)) {
+    setStatus('Redis 不支持视图对象', true);
+    return;
+  }
+  syncActiveProjectForProfile(profile);
+  selectedProfileId.value = profile.id;
+  const resolved = await resolveTargetDbContext(profile, dbName);
+  if (!resolved) return;
+  activeToolModal.value = 'create-view';
 }
 
 function openCreateTableFromToolbar() {
@@ -2641,6 +2704,7 @@ async function handleRunToolStatements(
   profileId: string,
   dbName: string,
   refreshDb = false,
+  refreshProfile = false,
 ) {
   activeToolModal.value = 'none';
   const prof = connections.value.find((c) => c.id === profileId);
@@ -2649,7 +2713,9 @@ async function handleRunToolStatements(
     return;
   }
   await runStatementsWithGuard(statements, label, prof, dbName, true);
-  if (refreshDb) {
+  if (refreshProfile) {
+    await loadDatabasesForProfile(prof, false);
+  } else if (refreshDb && dbName) {
     await loadTablesForDb(prof, dbName);
   }
 }
@@ -6884,7 +6950,9 @@ onBeforeUnmount(() => {
           @duplicate-profile="handleDuplicateProfile"
           @refresh-database="handleRefreshDatabase"
           @new-console-for-db="handleNewConsoleForDb"
+          @create-database="handleOpenCreateDatabase"
           @create-table="handleOpenCreateTable"
+          @create-view="handleOpenCreateView"
           @export-db-ddl="handleExportDbDdl"
           @import-table-data="handleOpenImportTableData"
           @gen-entity-code="handleOpenGenEntityCode"

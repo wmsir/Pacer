@@ -2416,6 +2416,82 @@ export function buildDropViewSql(
   return isMaterialized ? `DROP MATERIALIZED VIEW IF EXISTS ${full}` : `DROP VIEW IF EXISTS ${full}`;
 }
 
+export interface CreateDatabaseOptions {
+  name: string;
+  engineKey: string;
+  kind?: 'database' | 'schema';
+  charset?: string;
+  collation?: string;
+  ifNotExists?: boolean;
+}
+
+export function buildCreateDatabaseSql(opts: CreateDatabaseOptions): string {
+  const name = opts.name.trim() || 'new_db';
+  const eng = (opts.engineKey || 'mysql').toLowerCase();
+  const qName = quoteIdentifier(name, opts.engineKey);
+  const ine = opts.ifNotExists !== false;
+
+  if (eng.includes('postgres') || eng.includes('kingbase') || eng.includes('gauss')) {
+    if (opts.kind === 'database') {
+      return `CREATE DATABASE ${qName};`;
+    }
+    return `CREATE SCHEMA ${ine ? 'IF NOT EXISTS ' : ''}${qName};`;
+  }
+
+  if (eng.includes('sqlserver') || eng.includes('mssql')) {
+    if (opts.kind === 'schema') {
+      return `CREATE SCHEMA ${qName};`;
+    }
+    const lit = name.replace(/'/g, "''");
+    return ine
+      ? `IF DB_ID(N'${lit}') IS NULL CREATE DATABASE ${qName};`
+      : `CREATE DATABASE ${qName};`;
+  }
+
+  if (eng.includes('clickhouse')) {
+    return `CREATE DATABASE ${ine ? 'IF NOT EXISTS ' : ''}${qName};`;
+  }
+
+  const charset = (opts.charset ?? '').trim();
+  const collation = (opts.collation ?? '').trim();
+  const charsetPart = charset ? ` DEFAULT CHARACTER SET ${charset}` : '';
+  const collationPart = collation ? ` COLLATE ${collation}` : '';
+  return `CREATE DATABASE ${ine ? 'IF NOT EXISTS ' : ''}${qName}${charsetPart}${collationPart};`;
+}
+
+export interface CreateViewOptions {
+  dbName?: string;
+  viewName: string;
+  selectSql: string;
+  engineKey: string;
+  orReplace?: boolean;
+  materialized?: boolean;
+}
+
+export function buildCreateViewSql(opts: CreateViewOptions): string {
+  const viewName = opts.viewName.trim() || 'v_new_view';
+  const body = (opts.selectSql || '').trim().replace(/;+$/, '') || 'SELECT 1';
+  const q = (id: string) => quoteIdentifier(id, opts.engineKey);
+  const hasDb = Boolean(opts.dbName && opts.dbName !== 'main' && opts.dbName !== 'default');
+  const full = hasDb ? `${q(opts.dbName!)}.${q(viewName)}` : q(viewName);
+  const eng = (opts.engineKey || 'mysql').toLowerCase();
+  const orReplace = opts.orReplace !== false;
+
+  if (opts.materialized) {
+    return `CREATE MATERIALIZED VIEW IF NOT EXISTS ${full} AS\n${body};`;
+  }
+  if (eng.includes('sqlserver') || eng.includes('mssql')) {
+    return `${orReplace ? 'CREATE OR ALTER VIEW' : 'CREATE VIEW'} ${full} AS\n${body};`;
+  }
+  if (eng.includes('sqlite')) {
+    if (orReplace) {
+      return `DROP VIEW IF EXISTS ${full};\nCREATE VIEW ${full} AS\n${body};`;
+    }
+    return `CREATE VIEW IF NOT EXISTS ${full} AS\n${body};`;
+  }
+  return `CREATE ${orReplace ? 'OR REPLACE ' : ''}VIEW ${full} AS\n${body};`;
+}
+
 export function isViewTableType(tableType?: string | null): boolean {
   return (tableType ?? '').toUpperCase().includes('VIEW');
 }

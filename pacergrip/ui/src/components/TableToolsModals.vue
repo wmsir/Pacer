@@ -11,6 +11,8 @@ import {
 import IdeIcon from './IdeIcon.vue';
 import {
   buildBatchInsertStatements,
+  buildCreateDatabaseSql,
+  buildCreateViewSql,
   buildRenameTableSql,
   downloadTextFile,
   generateCreateTableDdl,
@@ -27,7 +29,9 @@ export type ActiveToolModalKind =
   | 'import-data'
   | 'codegen'
   | 'create-table'
-  | 'rename-table';
+  | 'rename-table'
+  | 'create-database'
+  | 'create-view';
 
 export interface TableToolContext {
   profileId: string;
@@ -45,6 +49,7 @@ export interface DbToolContext {
   profileEnv: EnvLevel;
   engineKey: string;
   dbName: string;
+  availableDatabases?: string[];
 }
 
 const props = defineProps<{
@@ -63,6 +68,7 @@ const emit = defineEmits<{
     profileId: string,
     dbName: string,
     refreshDb?: boolean,
+    refreshProfile?: boolean,
   ): void;
   (e: 'send-sql-to-editor', sql: string, profileId?: string, dbName?: string): void;
   (e: 'notify', message: string): void;
@@ -319,6 +325,7 @@ function downloadGeneratedCode() {
 }
 
 // ==================== 3. Visual Create Table Designer ====================
+const designerDbName = ref('');
 const designerTableName = ref('new_table');
 const designerComment = ref('');
 const designerColumns = ref<CreateTableColumnDraft[]>([]);
@@ -391,9 +398,15 @@ watch(
   () => props.activeToolModal,
   (kind) => {
     if (kind === 'create-table') {
+      designerDbName.value =
+        props.dbContext?.dbName || props.dbContext?.availableDatabases?.[0] || '';
       resetTableDesigner();
     } else if (kind === 'rename-table' && props.tableContext) {
       renameNewTable.value = `${props.tableContext.tableName}_new`;
+    } else if (kind === 'create-database' && props.dbContext) {
+      resetCreateDbForm(props.dbContext.engineKey);
+    } else if (kind === 'create-view' && props.dbContext) {
+      resetCreateViewForm(props.dbContext);
     }
   },
 );
@@ -427,12 +440,16 @@ function addDesignerIndex() {
   });
 }
 
+const effectiveDesignerDb = computed(
+  () => designerDbName.value.trim() || props.dbContext?.dbName || '',
+);
+
 const generatedCreateDdl = computed(() => {
   const ctx = props.dbContext;
   if (!ctx) return '';
   return generateCreateTableDdl(
     {
-      dbName: ctx.dbName,
+      dbName: effectiveDesignerDb.value,
       tableName: designerTableName.value,
       comment: designerComment.value,
       columns: designerColumns.value,
@@ -454,7 +471,12 @@ async function copyCreateDdl() {
 function sendCreateDdlToEditor() {
   const ctx = props.dbContext;
   if (!ctx) return;
-  emit('send-sql-to-editor', `${generatedCreateDdl.value}\n`, ctx.profileId, ctx.dbName);
+  emit(
+    'send-sql-to-editor',
+    `${generatedCreateDdl.value}\n`,
+    ctx.profileId,
+    effectiveDesignerDb.value,
+  );
   emit('close');
 }
 
@@ -475,8 +497,177 @@ function executeCreateDdl() {
     stmts,
     `建表 ${designerTableName.value.trim()}`,
     ctx.profileId,
-    ctx.dbName,
+    effectiveDesignerDb.value,
     true,
+    false,
+  );
+  emit('close');
+}
+
+// ==================== 5. Create Database / Schema Modal ====================
+const newDbName = ref('app_db');
+const newDbKind = ref<'database' | 'schema'>('database');
+const newDbCharset = ref('utf8mb4');
+const newDbCollation = ref('utf8mb4_unicode_ci');
+const newDbIfNotExists = ref(true);
+
+const isPgLikeDbEngine = computed(() => {
+  const eng = (props.dbContext?.engineKey || '').toLowerCase();
+  return eng.includes('postgres') || eng.includes('kingbase') || eng.includes('gauss');
+});
+
+const isMysqlLikeDbEngine = computed(() => {
+  const eng = (props.dbContext?.engineKey || '').toLowerCase();
+  return (
+    eng.includes('mysql') ||
+    eng.includes('tidb') ||
+    eng.includes('maria') ||
+    eng.includes('oceanbase')
+  );
+});
+
+function resetCreateDbForm(engineKey: string) {
+  const eng = (engineKey || '').toLowerCase();
+  const isPg = eng.includes('postgres') || eng.includes('kingbase') || eng.includes('gauss');
+  newDbKind.value = isPg ? 'schema' : 'database';
+  newDbName.value = isPg ? 'app_schema' : 'app_db';
+  newDbCharset.value = 'utf8mb4';
+  newDbCollation.value = 'utf8mb4_unicode_ci';
+  newDbIfNotExists.value = true;
+}
+
+const generatedCreateDbSql = computed(() => {
+  const ctx = props.dbContext;
+  if (!ctx) return '';
+  return buildCreateDatabaseSql({
+    name: newDbName.value,
+    engineKey: ctx.engineKey,
+    kind: newDbKind.value,
+    charset: isMysqlLikeDbEngine.value ? newDbCharset.value : undefined,
+    collation: isMysqlLikeDbEngine.value ? newDbCollation.value : undefined,
+    ifNotExists: newDbIfNotExists.value,
+  });
+});
+
+async function copyCreateDbSql() {
+  try {
+    await navigator.clipboard.writeText(generatedCreateDbSql.value);
+    emit('notify', '已复制创建数据库 SQL');
+  } catch {
+    emit('notify', '复制 SQL 失败');
+  }
+}
+
+function sendCreateDbToEditor() {
+  const ctx = props.dbContext;
+  if (!ctx) return;
+  emit('send-sql-to-editor', `${generatedCreateDbSql.value}\n`, ctx.profileId, ctx.dbName);
+  emit('close');
+}
+
+function executeCreateDatabase() {
+  const ctx = props.dbContext;
+  if (!ctx) return;
+  if (!newDbName.value.trim()) {
+    emit('notify', '请填写数据库 / Schema 名称');
+    return;
+  }
+  const stmt = generatedCreateDbSql.value.replace(/;+\s*$/, '').trim();
+  if (!stmt) return;
+  emit(
+    'run-statements',
+    [stmt],
+    `创建 ${newDbKind.value === 'schema' ? 'Schema' : '数据库'} ${newDbName.value.trim()}`,
+    ctx.profileId,
+    ctx.dbName || '',
+    false,
+    true,
+  );
+  emit('close');
+}
+
+// ==================== 6. Create View Modal ====================
+const newViewDbName = ref('');
+const newViewName = ref('v_new_view');
+const newViewOrReplace = ref(true);
+const newViewMaterialized = ref(false);
+const newViewSelectSql = ref('SELECT 1 AS id');
+
+const supportsMaterializedView = computed(() => {
+  const eng = (props.dbContext?.engineKey || '').toLowerCase();
+  return (
+    eng.includes('postgres') ||
+    eng.includes('kingbase') ||
+    eng.includes('gauss') ||
+    eng.includes('clickhouse')
+  );
+});
+
+function resetCreateViewForm(ctx: DbToolContext) {
+  newViewDbName.value = ctx.dbName || ctx.availableDatabases?.[0] || '';
+  newViewName.value = 'v_new_view';
+  newViewOrReplace.value = true;
+  newViewMaterialized.value = false;
+  newViewSelectSql.value = 'SELECT 1 AS id';
+}
+
+const effectiveViewDb = computed(
+  () => newViewDbName.value.trim() || props.dbContext?.dbName || '',
+);
+
+const generatedCreateViewSql = computed(() => {
+  const ctx = props.dbContext;
+  if (!ctx) return '';
+  return buildCreateViewSql({
+    dbName: effectiveViewDb.value,
+    viewName: newViewName.value,
+    selectSql: newViewSelectSql.value,
+    engineKey: ctx.engineKey,
+    orReplace: newViewOrReplace.value,
+    materialized: supportsMaterializedView.value && newViewMaterialized.value,
+  });
+});
+
+async function copyCreateViewSql() {
+  try {
+    await navigator.clipboard.writeText(generatedCreateViewSql.value);
+    emit('notify', '已复制 CREATE VIEW SQL');
+  } catch {
+    emit('notify', '复制 SQL 失败');
+  }
+}
+
+function sendCreateViewToEditor() {
+  const ctx = props.dbContext;
+  if (!ctx) return;
+  emit('send-sql-to-editor', `${generatedCreateViewSql.value}\n`, ctx.profileId, effectiveViewDb.value);
+  emit('close');
+}
+
+function executeCreateView() {
+  const ctx = props.dbContext;
+  if (!ctx) return;
+  if (!newViewName.value.trim()) {
+    emit('notify', '请填写新视图名称');
+    return;
+  }
+  if (!newViewSelectSql.value.trim()) {
+    emit('notify', '请填写视图定义的 SELECT 查询语句');
+    return;
+  }
+  const stmts = generatedCreateViewSql.value
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (stmts.length === 0) return;
+  emit(
+    'run-statements',
+    stmts,
+    `创建视图 ${newViewName.value.trim()}`,
+    ctx.profileId,
+    effectiveViewDb.value,
+    true,
+    false,
   );
   emit('close');
 }
@@ -806,7 +997,7 @@ function executeRenameTable() {
       <div class="modal-header">
         <span>
           ✨ 可视化建表设计器 ·
-          <span style="font-family: var(--font-mono)">{{ dbContext.dbName }}</span>
+          <span style="font-family: var(--font-mono)">{{ effectiveDesignerDb }}</span>
           <span class="pill pill-neutral" style="margin-left: 6px">
             {{ getEngineDisplayName(dbContext.engineKey) }}
           </span>
@@ -814,7 +1005,28 @@ function executeRenameTable() {
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px">
+      <div
+        :style="{
+          display: 'grid',
+          gridTemplateColumns:
+            dbContext.availableDatabases && dbContext.availableDatabases.length > 0
+              ? '180px 1fr 1fr'
+              : '1fr 1fr',
+          gap: '10px',
+          marginBottom: '10px',
+        }"
+      >
+        <div
+          v-if="dbContext.availableDatabases && dbContext.availableDatabases.length > 0"
+          class="form-field"
+        >
+          <label>目标数据库</label>
+          <select v-model="designerDbName" class="field" style="font-family: var(--font-mono)">
+            <option v-for="dbOpt in dbContext.availableDatabases" :key="dbOpt" :value="dbOpt">
+              {{ dbOpt }}
+            </option>
+          </select>
+        </div>
         <div class="form-field">
           <label>新数据表名</label>
           <input
@@ -990,6 +1202,195 @@ function executeRenameTable() {
           @click="executeRenameTable"
         >
           确认重命名
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Create Database / Schema Modal -->
+  <div
+    v-else-if="activeToolModal === 'create-database' && dbContext"
+    class="modal-backdrop"
+    @click.self="emit('close')"
+  >
+    <div class="modal-card" style="width: min(560px, 94vw)">
+      <div class="modal-header">
+        <span>
+          🗄️ 新建数据库 / Schema ·
+          <span style="font-family: var(--font-mono)">{{ dbContext.profileName }}</span>
+          <span class="pill pill-neutral" style="margin-left: 6px">
+            {{ getEngineDisplayName(dbContext.engineKey) }}
+          </span>
+        </span>
+        <button class="icon-btn compact" @click="emit('close')">×</button>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 150px; gap: 10px; margin-bottom: 10px">
+        <div class="form-field">
+          <label>{{ newDbKind === 'schema' ? '新 Schema 名称' : '新数据库名称' }}</label>
+          <input
+            v-model="newDbName"
+            class="field"
+            style="font-family: var(--font-mono)"
+            :placeholder="newDbKind === 'schema' ? '例如：app_schema' : '例如：app_db'"
+            @keydown.enter.prevent="executeCreateDatabase"
+          />
+        </div>
+        <div v-if="isPgLikeDbEngine" class="form-field">
+          <label>创建对象类型</label>
+          <select v-model="newDbKind" class="field">
+            <option value="schema">Schema (推荐)</option>
+            <option value="database">Database</option>
+          </select>
+        </div>
+        <div v-else class="form-field">
+          <label>安全选项</label>
+          <label style="display: inline-flex; align-items: center; gap: 6px; padding-top: 6px; font-size: 12px; cursor: pointer">
+            <input v-model="newDbIfNotExists" type="checkbox" /> IF NOT EXISTS
+          </label>
+        </div>
+      </div>
+
+      <div
+        v-if="isMysqlLikeDbEngine"
+        style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px"
+      >
+        <div class="form-field">
+          <label>字符集 (CHARACTER SET)</label>
+          <select v-model="newDbCharset" class="field" style="font-family: var(--font-mono)">
+            <option value="utf8mb4">utf8mb4 (推荐)</option>
+            <option value="utf8">utf8</option>
+            <option value="latin1">latin1</option>
+            <option value="">默认</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>排序规则 (COLLATE)</label>
+          <select v-model="newDbCollation" class="field" style="font-family: var(--font-mono)">
+            <option value="utf8mb4_unicode_ci">utf8mb4_unicode_ci</option>
+            <option value="utf8mb4_general_ci">utf8mb4_general_ci</option>
+            <option value="utf8mb4_0900_ai_ci">utf8mb4_0900_ai_ci</option>
+            <option value="utf8mb4_bin">utf8mb4_bin</option>
+            <option value="">默认</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="font-size: 11.5px; font-weight: 600; margin-bottom: 4px">
+        实时生成 SQL 预览（{{ getEngineDisplayName(dbContext.engineKey) }} 方言）
+      </div>
+      <pre class="code-viewer" style="margin-bottom: 12px">{{ generatedCreateDbSql }}</pre>
+
+      <div style="display: flex; justify-content: flex-end; gap: 8px">
+        <button class="btn" @click="emit('close')">取消</button>
+        <button class="btn" @click="copyCreateDbSql">
+          <IdeIcon name="copy" :size="12" /> 复制 SQL
+        </button>
+        <button class="btn" @click="sendCreateDbToEditor">发送到编辑器</button>
+        <button
+          class="btn btn-primary"
+          :disabled="busy || !newDbName.trim()"
+          @click="executeCreateDatabase"
+        >
+          <IdeIcon name="run" :size="12" /> 立即创建
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. Create View Modal -->
+  <div
+    v-else-if="activeToolModal === 'create-view' && dbContext"
+    class="modal-backdrop"
+    @click.self="emit('close')"
+  >
+    <div class="modal-card" style="width: min(720px, 95vw)">
+      <div class="modal-header">
+        <span>
+          👁️ 新建视图 ·
+          <span style="font-family: var(--font-mono)">{{ effectiveViewDb || dbContext.profileName }}</span>
+          <span class="pill pill-neutral" style="margin-left: 6px">
+            {{ getEngineDisplayName(dbContext.engineKey) }}
+          </span>
+        </span>
+        <button class="icon-btn compact" @click="emit('close')">×</button>
+      </div>
+
+      <div
+        :style="{
+          display: 'grid',
+          gridTemplateColumns:
+            dbContext.availableDatabases && dbContext.availableDatabases.length > 0
+              ? '180px 1fr'
+              : '1fr',
+          gap: '10px',
+          marginBottom: '10px',
+        }"
+      >
+        <div
+          v-if="dbContext.availableDatabases && dbContext.availableDatabases.length > 0"
+          class="form-field"
+        >
+          <label>所属数据库</label>
+          <select v-model="newViewDbName" class="field" style="font-family: var(--font-mono)">
+            <option v-for="dbOpt in dbContext.availableDatabases" :key="dbOpt" :value="dbOpt">
+              {{ dbOpt }}
+            </option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>新视图名称</label>
+          <input
+            v-model="newViewName"
+            class="field"
+            style="font-family: var(--font-mono)"
+            placeholder="例如：v_active_users"
+          />
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 16px; margin-bottom: 10px; font-size: 12px">
+        <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer">
+          <input v-model="newViewOrReplace" type="checkbox" :disabled="newViewMaterialized" />
+          存在时覆盖 (OR REPLACE / CREATE OR ALTER)
+        </label>
+        <label
+          v-if="supportsMaterializedView"
+          style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer"
+        >
+          <input v-model="newViewMaterialized" type="checkbox" />
+          物化视图 (MATERIALIZED VIEW)
+        </label>
+      </div>
+
+      <div class="form-field" style="margin-bottom: 10px">
+        <label>视图查询定义 (SELECT 语句)</label>
+        <textarea
+          v-model="newViewSelectSql"
+          class="field"
+          rows="5"
+          style="font-family: var(--font-mono); font-size: 12px"
+          placeholder="SELECT id, name FROM users WHERE status = 1"
+        />
+      </div>
+
+      <div style="font-size: 11.5px; font-weight: 600; margin-bottom: 4px">
+        实时生成 SQL 预览（{{ getEngineDisplayName(dbContext.engineKey) }} 方言）
+      </div>
+      <pre class="code-viewer" style="max-height: 150px; margin-bottom: 12px">{{ generatedCreateViewSql }}</pre>
+
+      <div style="display: flex; justify-content: flex-end; gap: 8px">
+        <button class="btn" @click="emit('close')">取消</button>
+        <button class="btn" @click="copyCreateViewSql">
+          <IdeIcon name="copy" :size="12" /> 复制 SQL
+        </button>
+        <button class="btn" @click="sendCreateViewToEditor">发送到编辑器</button>
+        <button
+          class="btn btn-primary"
+          :disabled="busy || !newViewName.trim() || !newViewSelectSql.trim()"
+          @click="executeCreateView"
+        >
+          <IdeIcon name="run" :size="12" /> 立即创建视图
         </button>
       </div>
     </div>

@@ -77,7 +77,9 @@ const emit = defineEmits<{
   (e: 'delete-profile', profile: ConnectionProfile): void;
   (e: 'refresh-database', profile: ConnectionProfile, dbName: string): void;
   (e: 'new-console-for-db', profile: ConnectionProfile, dbName: string): void;
+  (e: 'create-database', profile: ConnectionProfile): void;
   (e: 'create-table', profile: ConnectionProfile, dbName: string): void;
+  (e: 'create-view', profile: ConnectionProfile, dbName: string): void;
   (e: 'export-db-ddl', profile: ConnectionProfile, dbName: string): void;
   (e: 'count-table', profile: ConnectionProfile, dbName: string, tableName: string): void;
   (e: 'copy-table-columns', profile: ConnectionProfile, dbName: string, tableName: string): void;
@@ -222,7 +224,7 @@ const ctxMenu = ref<{
   visible: boolean;
   x: number;
   y: number;
-  kind: 'project' | 'profile' | 'database' | 'table' | 'redis-folder';
+  kind: 'project' | 'profile' | 'database' | 'tables-group' | 'views-group' | 'table' | 'redis-folder';
   project?: WorkspaceProject;
   profile?: ConnectionProfile;
   dbName?: string;
@@ -353,12 +355,31 @@ function filterViewTables(profileId: string, dbName: string): TableMeta[] {
   );
 }
 
+function isSqliteProfile(profile?: ConnectionProfile | null): boolean {
+  if (!profile) return false;
+  const raw =
+    typeof profile.dbType === 'string'
+      ? profile.dbType
+      : Object.values(profile.dbType)[0] ?? '';
+  return raw.toLowerCase().includes('sqlite');
+}
+
+function clampContextPos(ev: MouseEvent, estHeight = 340): { x: number; y: number } {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  return {
+    x: Math.max(8, Math.min(ev.clientX, Math.max(8, vw - 248))),
+    y: Math.max(8, Math.min(ev.clientY, Math.max(8, vh - estHeight))),
+  };
+}
+
 function openProjectContext(ev: MouseEvent, project: WorkspaceProject) {
   ev.preventDefault();
+  const pos = clampContextPos(ev, 240);
   ctxMenu.value = {
     visible: true,
-    x: ev.clientX,
-    y: ev.clientY,
+    x: pos.x,
+    y: pos.y,
     kind: 'project',
     project,
   };
@@ -366,10 +387,11 @@ function openProjectContext(ev: MouseEvent, project: WorkspaceProject) {
 
 function openProfileContext(ev: MouseEvent, profile: ConnectionProfile) {
   ev.preventDefault();
+  const pos = clampContextPos(ev, 420);
   ctxMenu.value = {
     visible: true,
-    x: ev.clientX,
-    y: ev.clientY,
+    x: pos.x,
+    y: pos.y,
     kind: 'profile',
     profile,
   };
@@ -377,11 +399,38 @@ function openProfileContext(ev: MouseEvent, profile: ConnectionProfile) {
 
 function openDatabaseContext(ev: MouseEvent, profile: ConnectionProfile, dbName: string) {
   ev.preventDefault();
+  const pos = clampContextPos(ev, 420);
   ctxMenu.value = {
     visible: true,
-    x: ev.clientX,
-    y: ev.clientY,
+    x: pos.x,
+    y: pos.y,
     kind: 'database',
+    profile,
+    dbName,
+  };
+}
+
+function openTablesGroupContext(ev: MouseEvent, profile: ConnectionProfile, dbName: string) {
+  ev.preventDefault();
+  const pos = clampContextPos(ev, 160);
+  ctxMenu.value = {
+    visible: true,
+    x: pos.x,
+    y: pos.y,
+    kind: 'tables-group',
+    profile,
+    dbName,
+  };
+}
+
+function openViewsGroupContext(ev: MouseEvent, profile: ConnectionProfile, dbName: string) {
+  ev.preventDefault();
+  const pos = clampContextPos(ev, 160);
+  ctxMenu.value = {
+    visible: true,
+    x: pos.x,
+    y: pos.y,
+    kind: 'views-group',
     profile,
     dbName,
   };
@@ -394,10 +443,11 @@ function openTableContext(
   tableName: string,
 ) {
   ev.preventDefault();
+  const pos = clampContextPos(ev, 480);
   ctxMenu.value = {
     visible: true,
-    x: ev.clientX,
-    y: ev.clientY,
+    x: pos.x,
+    y: pos.y,
     kind: 'table',
     profile,
     dbName,
@@ -413,10 +463,11 @@ function openRedisFolderContext(
   prefix: string,
 ) {
   ev.preventDefault();
+  const pos = clampContextPos(ev, 200);
   ctxMenu.value = {
     visible: true,
-    x: ev.clientX,
-    y: ev.clientY,
+    x: pos.x,
+    y: pos.y,
     kind: 'redis-folder',
     profile,
     dbName,
@@ -840,6 +891,7 @@ function closeContext() {
                         class="tree-row tree-group-row"
                         style="padding-left: 44px"
                         @click="toggleTablesGroup(`${p.id}:${db.name}`)"
+                        @contextmenu="openTablesGroupContext($event, p, db.name)"
                       >
                         <span class="tree-chevron">
                           <IdeIcon
@@ -967,6 +1019,7 @@ function closeContext() {
                         class="tree-row tree-group-row tree-group-view"
                         style="padding-left: 44px"
                         @click="toggleViewsGroup(`${p.id}:${db.name}`)"
+                        @contextmenu="openViewsGroupContext($event, p, db.name)"
                       >
                         <span class="tree-chevron">
                           <IdeIcon
@@ -1129,6 +1182,46 @@ function closeContext() {
       </template>
 
       <template v-else-if="ctxMenu.kind === 'profile' && ctxMenu.profile">
+        <button
+          class="dropdown-item"
+          @click="emit('new-connection', ctxMenu.profile.projectId || activeProjectId)"
+        >
+          <span>➕ 新建数据源实例...</span>
+        </button>
+        <button
+          v-if="!isRedisProfile(ctxMenu.profile) && !isSqliteProfile(ctxMenu.profile)"
+          class="dropdown-item"
+          @click="emit('create-database', ctxMenu.profile)"
+        >
+          <span>🗄️ 新建数据库 / Schema...</span>
+        </button>
+        <button
+          v-if="!isRedisProfile(ctxMenu.profile)"
+          class="dropdown-item"
+          @click="emit('create-table', ctxMenu.profile, '')"
+        >
+          <span>✨ 可视化新建数据表...</span>
+        </button>
+        <button
+          v-if="!isRedisProfile(ctxMenu.profile)"
+          class="dropdown-item"
+          @click="emit('create-view', ctxMenu.profile, '')"
+        >
+          <span>👁️ 新建视图 (CREATE VIEW)...</span>
+        </button>
+        <button
+          class="dropdown-item"
+          @click="
+            emit(
+              'new-console-for-db',
+              ctxMenu.profile,
+              databasesByProfile[ctxMenu.profile.id]?.[0]?.name || '',
+            )
+          "
+        >
+          <span>💻 新建查询控制台</span>
+        </button>
+        <div class="dropdown-sep" />
         <button class="dropdown-item" @click="emit('refresh-profile', ctxMenu.profile)">
           <span>刷新数据库列表</span>
         </button>
@@ -1200,6 +1293,16 @@ function closeContext() {
           <button class="dropdown-item" @click="emit('create-table', ctxMenu.profile, ctxMenu.dbName)">
             <span>✨ 可视化新建数据表...</span>
           </button>
+          <button class="dropdown-item" @click="emit('create-view', ctxMenu.profile, ctxMenu.dbName)">
+            <span>👁️ 新建视图 (CREATE VIEW)...</span>
+          </button>
+          <button
+            v-if="!isSqliteProfile(ctxMenu.profile)"
+            class="dropdown-item"
+            @click="emit('create-database', ctxMenu.profile)"
+          >
+            <span>🗄️ 在此实例新建数据库 / Schema...</span>
+          </button>
           <button class="dropdown-item" @click="emit('open-er-diagram', ctxMenu.profile, ctxMenu.dbName)">
             <span>🗺️ 查看数据库 ER 关系图...</span>
           </button>
@@ -1226,6 +1329,30 @@ function closeContext() {
         <div class="dropdown-sep" />
         <button class="dropdown-item" @click="emit('copy-text', ctxMenu.dbName)">
           <span>{{ isRedisProfile(ctxMenu.profile) ? '复制逻辑库名称' : '复制数据库名' }}</span>
+        </button>
+      </template>
+
+      <template v-else-if="ctxMenu.kind === 'tables-group' && ctxMenu.profile && ctxMenu.dbName">
+        <button class="dropdown-item" @click="emit('create-table', ctxMenu.profile, ctxMenu.dbName)">
+          <span>✨ 可视化新建数据表...</span>
+        </button>
+        <button class="dropdown-item" @click="emit('refresh-database', ctxMenu.profile, ctxMenu.dbName)">
+          <span>🔄 刷新数据表列表</span>
+        </button>
+        <button class="dropdown-item" @click="emit('new-console-for-db', ctxMenu.profile, ctxMenu.dbName)">
+          <span>💻 新建此库 SQL 查询控制台</span>
+        </button>
+      </template>
+
+      <template v-else-if="ctxMenu.kind === 'views-group' && ctxMenu.profile && ctxMenu.dbName">
+        <button class="dropdown-item" @click="emit('create-view', ctxMenu.profile, ctxMenu.dbName)">
+          <span>👁️ 新建视图 (CREATE VIEW)...</span>
+        </button>
+        <button class="dropdown-item" @click="emit('refresh-database', ctxMenu.profile, ctxMenu.dbName)">
+          <span>🔄 刷新视图列表</span>
+        </button>
+        <button class="dropdown-item" @click="emit('new-console-for-db', ctxMenu.profile, ctxMenu.dbName)">
+          <span>💻 新建此库 SQL 查询控制台</span>
         </button>
       </template>
 
