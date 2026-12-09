@@ -16,7 +16,7 @@
           <p class="doc-meta">更新日期：2026 年 12 月 1 日 ｜ 生效日期：2026 年 12 月 1 日</p>
           <p>
             欢迎使用 <strong>稳骥 PacerSQL</strong>（应用包名：<code>cn.fwpt.pacer</code>，以下简称“本应用”）。本应用由
-            <strong>包头市青山区精诚科创网络科技工作室</strong>（统一社会信用代码：<code>92150204MA7N301753</code>）开发并运营，
+            <strong>FWPT.CN</strong>（主体备案号：<code>陕ICP备2026025219号-1</code>）开发并运营，
             是一款面向研发与 DBA 团队的企业级数据库协同治理、SQL AST 智能预检与离线 SQL 编辑工作台。
           </p>
 
@@ -57,10 +57,10 @@
 
           <h4>五、运营主体与联系方式</h4>
           <ul>
-            <li>运营主体：包头市青山区精诚科创网络科技工作室</li>
-            <li>主体备案号：陕ICP备2026025219号</li>
+            <li>运营主体：FWPT.CN</li>
+            <li>主体备案号：陕ICP备2026025219号-1</li>
             <li>官方网站：<a href="https://fwpt.cn/pacer/" @click.prevent="openExternal('https://fwpt.cn/pacer/')">https://fwpt.cn/pacer/</a></li>
-            <li>在线隐私政策：<a href="https://fwpt.cn/privacy" @click.prevent="openExternal('https://fwpt.cn/privacy')">https://fwpt.cn/privacy</a></li>
+            <li>在线隐私政策参考地址：<code>https://fwpt.cn/privacy</code>（完整条款已内置于本窗口离线查阅）</li>
             <li>客服与隐私保护邮箱：<code>admin@fwpt.cn</code></li>
           </ul>
         </div>
@@ -72,7 +72,7 @@
           <h3>稳骥 PacerSQL 用户服务协议</h3>
           <p class="doc-meta">更新日期：2026 年 12 月 1 日</p>
           <p>
-            本协议由您与稳骥 PacerSQL 运营团队（包头市青山区精诚科创网络科技工作室，域名 <code>fwpt.cn</code>）共同缔结。
+            本协议由您与稳骥 PacerSQL 运营团队（FWPT.CN，域名 <code>fwpt.cn</code>）共同缔结。
             使用本应用即表示您已充分阅读并同意本协议条款。
           </p>
           <h4>1. 服务内容</h4>
@@ -91,8 +91,7 @@
           </p>
           <h4>4. 争议解决与联系方式</h4>
           <p>
-            本协议适用中华人民共和国法律。在线完整版本请访问
-            <a href="https://fwpt.cn/terms" @click.prevent="openExternal('https://fwpt.cn/terms')">https://fwpt.cn/terms</a>，
+            本协议适用中华人民共和国法律。在线条款参考地址：<code>https://fwpt.cn/terms</code>（完整条款已内置于本窗口离线查阅），
             如有疑问请联系 <code>admin@fwpt.cn</code>。
           </p>
         </div>
@@ -106,8 +105,8 @@
             <div class="about-kv"><span>版本号</span><code>v{{ appVersion }}</code></div>
             <div class="about-kv"><span>应用包名</span><code>cn.fwpt.pacer</code></div>
             <div class="about-kv"><span>当前服务端节点</span><code>{{ currentServerOrigin }}</code></div>
-            <div class="about-kv"><span>运营主体</span><span>包头市青山区精诚科创网络科技工作室</span></div>
-            <div class="about-kv"><span>ICP 备案主体</span><span>陕ICP备2026025219号</span></div>
+            <div class="about-kv"><span>运营主体</span><span>FWPT.CN</span></div>
+            <div class="about-kv"><span>ICP 备案主体</span><span>陕ICP备2026025219号-1</span></div>
             <div class="about-kv"><span>隐私与技术支持</span><span>admin@fwpt.cn</span></div>
           </div>
 
@@ -135,9 +134,7 @@
 
     <template #footer>
       <div class="dialog-footer-bar">
-        <el-button link type="primary" @click="openExternal('https://fwpt.cn/privacy')">
-          在浏览器打开在线隐私政策 ↗
-        </el-button>
+        <span class="doc-meta">FWPT.CN · 陕ICP备2026025219号-1 · 内置离线完整条款</span>
         <el-button type="primary" @click="emit('update:modelValue', false)">我知道了</el-button>
       </div>
     </template>

@@ -25,7 +25,7 @@ const APP_CSP_HEADER =
 const PRIVACY_FULL_TEXT = `稳骥 PacerSQL 鸿蒙 PC 版隐私政策（生效日期：2026 年 12 月 1 日）
 
 一、运营主体
-本应用（包名：cn.fwpt.pacer）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
+本应用（包名：cn.fwpt.pacer）由 FWPT.CN（主体备案号：陕ICP备2026025219号-1）开发与运营。
 
 二、信息收集与使用（最小必要原则）
 1. 本地离线 SQL 工作台（零个人信息收集）：您无需注册或登录即可使用 SQL 编辑器、DataGrip 风格 INSERT 字段内联提示、AST 静态风险预检与本地 .sql 文件编辑，所有计算均在鸿蒙电脑本地完成，绝不上传您的 SQL 文本。
@@ -44,7 +44,7 @@ const PRIVACY_FULL_TEXT = `稳骥 PacerSQL 鸿蒙 PC 版隐私政策（生效日
 const TERMS_FULL_TEXT = `稳骥 PacerSQL 用户服务协议（更新日期：2026 年 12 月 1 日）
 
 1. 服务说明
-稳骥 PacerSQL（cn.fwpt.pacer，由包头市青山区精诚科创网络科技工作室开发与运营）为研发人员、DBA 与企业运维团队提供离线 SQL 编辑与风险预检工具，以及联机数据库变更工单、BPMN 多级审批流、只读数据查询和审计闭环服务。
+稳骥 PacerSQL（cn.fwpt.pacer，由 FWPT.CN 开发与运营）为研发人员、DBA 与企业运维团队提供离线 SQL 编辑与风险预检工具，以及联机数据库变更工单、BPMN 多级审批流、只读数据查询和审计闭环服务。
 
 2. 合规使用规范
 用户应妥善保管个人登录凭据与访问令牌，不得利用本软件对未经授权的数据库系统实施越权访问、恶意破坏或违规数据导出。在生产环境提交或执行变更前，请结合 AST 预检与 Dry-Run 影响行数校验进行人工核验。
@@ -469,7 +469,7 @@ struct Index {
         }
         .width('100%')
 
-        Text('运营主体：包头市青山区精诚科创网络科技工作室 · 陕ICP备2026025219号 · admin@fwpt.cn')
+        Text('运营主体：FWPT.CN · 陕ICP备2026025219号-1 · admin@fwpt.cn')
           .fontSize(11.5)
           .fontColor('#94A3B8')
       }
