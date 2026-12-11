@@ -1,14 +1,19 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg_attr(target_env = "ohos", allow(unused_imports))]
 use std::process::{Child, Command, Stdio};
+#[cfg_attr(target_env = "ohos", allow(unused_imports))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+#[cfg_attr(target_env = "ohos", allow(unused_imports))]
 use std::time::{Duration, Instant};
 
+#[cfg_attr(target_env = "ohos", allow(unused_imports))]
 use tokio::net::TcpStream;
 
 use pacer_core::{CoreError, CoreResult, SshTunnelConfig};
 
+#[cfg_attr(target_env = "ohos", allow(dead_code))]
 static ASKPASS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Active SSH local port-forwarding tunnel (`ssh -N -L 127.0.0.1:<local>:<remote_host>:<remote_port>`).
@@ -162,6 +167,7 @@ pub fn build_ssh_args(
     Ok(args)
 }
 
+#[cfg_attr(target_env = "ohos", allow(dead_code))]
 fn resolve_ssh_executable() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -181,8 +187,10 @@ fn configure_subprocess_platform(cmd: &mut Command) {
 }
 
 #[cfg(not(target_os = "windows"))]
+#[cfg_attr(target_env = "ohos", allow(dead_code))]
 fn configure_subprocess_platform(_cmd: &mut Command) {}
 
+#[cfg_attr(target_env = "ohos", allow(dead_code))]
 fn create_askpass_script(env_var: &str) -> CoreResult<PathBuf> {
     let seq = ASKPASS_SEQ.fetch_add(1, Ordering::Relaxed);
     let rand_id = uuid::Uuid::new_v4();
@@ -229,6 +237,16 @@ pub async fn open_ssh_tunnel(
     remote_host: &str,
     remote_port: u16,
 ) -> CoreResult<SshTunnelHandle> {
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = (ssh, remote_host, remote_port);
+        return Err(CoreError::InvalidConfig(
+            "HarmonyOS 沙箱应用环境不支持调用系统 ssh 子进程建立跳板机隧道，请使用直连地址或通过网络侧安全网关连接。".to_string(),
+        ));
+    }
+
+    #[cfg(not(target_env = "ohos"))]
+    {
     let local_port = allocate_local_port(ssh.local_port)?;
     let args = build_ssh_args(ssh, local_port, remote_host, remote_port)?;
     let ssh_bin = resolve_ssh_executable();
@@ -340,6 +358,7 @@ pub async fn open_ssh_tunnel(
         }
 
         tokio::time::sleep(Duration::from_millis(80)).await;
+    }
     }
 }
 

@@ -7,6 +7,7 @@ import {
   cancelQuery,
   checkAppUpdate,
   commitTransaction,
+  consumeOhosPendingOpenFile,
   createDemoMarkdownFile,
   createDemoSqliteConnection,
   createSamplePlugin,
@@ -24,11 +25,14 @@ import {
   exportSqlDump,
   extractStatementAtCursor,
   formatSql,
+  getOhosPlatformInfo,
   getTableDdl,
   getTransactionStatus,
   getWorkspaceInfo,
   importDbeaverPath,
   importDbeaverText,
+  installOhosClipboardBridge,
+  isOhosRuntime,
   isTauriRuntime,
   listActiveConnections,
   listColumns,
@@ -43,6 +47,7 @@ import {
   listRoutines,
   listTables,
   listWorkspaceFiles,
+  onOhosEvent,
   openExternalUrl,
   openTextFile,
   pickDirectoryToMount,
@@ -55,13 +60,16 @@ import {
   pickSqlScriptFile,
   pickTextFileToOpen,
   revealInExplorer,
+  revokeOhosPrivacyConsent,
   rollbackTransaction,
   runSqlFileStream,
   saveConnection,
   saveConsoleScratch,
   saveProject,
   saveTextFile,
+  setOhosCanConsumeBack,
   setTransactionMode,
+  syncOhosWindowTheme,
   testConnection,
   toggleHistoryPin,
   type ColumnMeta,
@@ -211,6 +219,137 @@ function applyTheme(next: AppTheme) {
   theme.value = next;
   document.documentElement.setAttribute('data-theme', next);
   localStorage.setItem('pacergrip.theme', next);
+  syncOhosWindowTheme(next);
+}
+
+// HarmonyOS & Responsive PC / Tablet / Phone State
+const isOhosEnv = isOhosRuntime();
+const ohosPlatformInfo = getOhosPlatformInfo();
+const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1380);
+const isPhoneViewport = computed(() => viewportWidth.value < 768);
+const isTabletViewport = computed(() => viewportWidth.value >= 768 && viewportWidth.value < 1080);
+const mobilePane = ref<'database' | 'editor' | 'results' | 'files'>('editor');
+const ohosPrivacyModalOpen = ref(false);
+const ohosLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
+let disposeOhosOpenFileSub: (() => void) | null = null;
+
+function handleWindowResize() {
+  if (typeof window !== 'undefined') {
+    viewportWidth.value = window.innerWidth;
+  }
+}
+
+function selectMobilePane(pane: 'database' | 'editor' | 'results' | 'files') {
+  mobilePane.value = pane;
+  if (pane === 'database') {
+    leftTool.value = 'database';
+    rightTool.value = null;
+  } else if (pane === 'files') {
+    if (filesDockSide.value === 'left') {
+      leftTool.value = 'files';
+      rightTool.value = null;
+    } else {
+      rightTool.value = 'files';
+      leftTool.value = null;
+    }
+  } else if (pane === 'results') {
+    leftTool.value = null;
+    rightTool.value = null;
+    setBottomVisible(true);
+    editorCollapsed.value = false;
+  } else {
+    leftTool.value = null;
+    rightTool.value = null;
+    editorCollapsed.value = false;
+  }
+}
+
+function handleOhosWithdrawPrivacy() {
+  try {
+    localStorage.clear();
+  } catch {
+    // Ignore storage error
+  }
+  ohosPrivacyModalOpen.value = false;
+  revokeOhosPrivacyConsent();
+}
+
+function handleOhosBackPress(): boolean {
+  if (ohosPrivacyModalOpen.value) {
+    ohosPrivacyModalOpen.value = false;
+    return true;
+  }
+  if (openMenu.value !== null) {
+    openMenu.value = null;
+    return true;
+  }
+  if (tabCtxMenu.visible) {
+    tabCtxMenu.visible = false;
+    return true;
+  }
+  if (updateModalOpen.value) {
+    updateModalOpen.value = false;
+    return true;
+  }
+  if (redisExpireModal.visible) {
+    redisExpireModal.visible = false;
+    return true;
+  }
+  if (commercialModalKind.value !== 'none') {
+    commercialModalKind.value = 'none';
+    return true;
+  }
+  if (erDiagramVisible.value) {
+    erDiagramVisible.value = false;
+    return true;
+  }
+  if (serverMonitorVisible.value) {
+    serverMonitorVisible.value = false;
+    return true;
+  }
+  if (advancedModalKind.value !== 'none') {
+    advancedModalKind.value = 'none';
+    return true;
+  }
+  if (activeToolModal.value !== 'none') {
+    activeToolModal.value = 'none';
+    return true;
+  }
+  if (activeModal.value !== 'none') {
+    pendingCloseTabId.value = null;
+    pendingParamExec.value = null;
+    unsavedContext.value = null;
+    activeModal.value = 'none';
+    return true;
+  }
+  if (isPhoneViewport.value && mobilePane.value !== 'editor') {
+    selectMobilePane('editor');
+    return true;
+  }
+  if (isTabletViewport.value && (leftTool.value !== null || rightTool.value !== null)) {
+    leftTool.value = null;
+    rightTool.value = null;
+    return true;
+  }
+  return false;
+}
+
+async function handleIncomingOhosFile(explicitPath?: string | null) {
+  const target = (explicitPath || consumeOhosPendingOpenFile() || '').trim();
+  if (!target) return;
+  try {
+    await openLocalFileByPath(target);
+    if (isPhoneViewport.value) {
+      selectMobilePane('editor');
+    }
+  } catch (err) {
+    setStatus(`打开鸿蒙传入文件失败: ${String(err)}`, true);
+  }
+}
+
+function onOhosWindowOpenFileEvent(ev: Event) {
+  const detail = (ev as CustomEvent<{ path?: string }>).detail;
+  void handleIncomingOhosFile(detail?.path ?? null);
 }
 
 function cycleTheme() {
@@ -6287,7 +6426,63 @@ watch(activeTabId, () => {
   scheduleAstInspect();
 });
 
+watch(
+  [
+    ohosPrivacyModalOpen,
+    openMenu,
+    () => tabCtxMenu.visible,
+    updateModalOpen,
+    () => redisExpireModal.visible,
+    commercialModalKind,
+    erDiagramVisible,
+    serverMonitorVisible,
+    advancedModalKind,
+    activeToolModal,
+    activeModal,
+    isPhoneViewport,
+    isTabletViewport,
+    mobilePane,
+    leftTool,
+    rightTool,
+  ],
+  () => {
+    if (!isOhosEnv) return;
+    const canConsume =
+      ohosPrivacyModalOpen.value ||
+      openMenu.value !== null ||
+      tabCtxMenu.visible ||
+      updateModalOpen.value ||
+      redisExpireModal.visible ||
+      commercialModalKind.value !== 'none' ||
+      erDiagramVisible.value ||
+      serverMonitorVisible.value ||
+      advancedModalKind.value !== 'none' ||
+      activeToolModal.value !== 'none' ||
+      activeModal.value !== 'none' ||
+      (isPhoneViewport.value && mobilePane.value !== 'editor') ||
+      (isTabletViewport.value && (leftTool.value !== null || rightTool.value !== null));
+    setOhosCanConsumeBack(canConsume);
+  },
+  { immediate: true },
+);
+
 onMounted(async () => {
+  if (isOhosEnv) {
+    installOhosClipboardBridge();
+    window.__PACER_HANDLE_BACK__ = handleOhosBackPress;
+    window.addEventListener('pacer-ohos-open-file', onOhosWindowOpenFileEvent);
+    disposeOhosOpenFileSub = onOhosEvent('pacer-ohos-open-file', (payload) => {
+      const p = payload as { path?: string } | null;
+      void handleIncomingOhosFile(p?.path ?? null);
+    });
+  }
+  window.addEventListener('resize', handleWindowResize);
+  if (isPhoneViewport.value) {
+    leftTool.value = null;
+    rightTool.value = null;
+  } else if (isTabletViewport.value) {
+    rightTool.value = null;
+  }
   applyTheme(theme.value);
   window.addEventListener('keydown', onGlobalKeydown, { capture: true });
   window.addEventListener('keyup', onGlobalKeyup);
@@ -6318,6 +6513,9 @@ onMounted(async () => {
       await loadDirectory(dirToMount);
     }
   }
+  if (isOhosEnv) {
+    await handleIncomingOhosFile();
+  }
   scheduleAstInspect();
   if (autoCheckUpdate.value && isTauriRuntime()) {
     startupUpdateTimer = window.setTimeout(() => {
@@ -6328,6 +6526,15 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (disposeOhosOpenFileSub) {
+    disposeOhosOpenFileSub();
+    disposeOhosOpenFileSub = null;
+  }
+  if (isOhosEnv) {
+    window.removeEventListener('pacer-ohos-open-file', onOhosWindowOpenFileEvent);
+    delete window.__PACER_HANDLE_BACK__;
+  }
+  window.removeEventListener('resize', handleWindowResize);
   stopQueryTimer();
   if (startupUpdateTimer !== null) {
     window.clearTimeout(startupUpdateTimer);
@@ -6366,7 +6573,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="ide-shell">
+  <div
+    class="ide-shell"
+    :class="{
+      'is-ohos': isOhosEnv,
+      'is-tablet': isTabletViewport,
+      'is-phone': isPhoneViewport,
+    }"
+    :data-mobile-pane="mobilePane"
+  >
     <div
       v-if="toastNotice"
       class="pacer-toast"
@@ -6682,6 +6897,18 @@ onBeforeUnmount(() => {
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>🔄 检查更新与版本信息...</span>
                 <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
+              </button>
+              <button
+                v-if="isOhosEnv"
+                class="dropdown-item"
+                @click="
+                  openMenu = null;
+                  ohosLegalTab = 'summary';
+                  ohosPrivacyModalOpen = true;
+                "
+              >
+                <span>🛡️ 隐私政策与鸿蒙合规说明...</span>
+                <span class="shortcut-hint">{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }}</span>
               </button>
             </div>
           </div>
@@ -8460,7 +8687,59 @@ onBeforeUnmount(() => {
           <IdeIcon name="extensions" :size="16" />
         </button>
       </aside>
+      <!-- Tablet / Phone Slide-over Backdrop -->
+      <div
+        v-if="isTabletViewport && (leftTool !== null || rightTool !== null)"
+        class="responsive-drawer-backdrop"
+        @click="
+          leftTool = null;
+          rightTool = null;
+        "
+      />
     </div>
+
+    <!-- ==================== 2.5 Mobile Bottom Navigation Bar (< 768px) ==================== -->
+    <nav v-if="isPhoneViewport" class="mobile-bottom-nav" aria-label="移动端视图切换">
+      <button
+        class="mobile-nav-btn"
+        :class="{ active: mobilePane === 'database' }"
+        @click="selectMobilePane('database')"
+      >
+        <IdeIcon name="database" :size="16" />
+        <span>数据库</span>
+      </button>
+      <button
+        class="mobile-nav-btn"
+        :class="{ active: mobilePane === 'editor' }"
+        @click="selectMobilePane('editor')"
+      >
+        <IdeIcon name="sql-file" :size="16" />
+        <span>编辑器</span>
+      </button>
+      <button
+        class="mobile-nav-btn"
+        :class="{ active: mobilePane === 'results' }"
+        @click="selectMobilePane('results')"
+      >
+        <IdeIcon name="table" :size="16" />
+        <span>结果集</span>
+      </button>
+      <button
+        class="mobile-nav-btn"
+        :class="{ active: mobilePane === 'files' }"
+        @click="selectMobilePane('files')"
+      >
+        <IdeIcon name="folder-open" :size="16" />
+        <span>文件</span>
+      </button>
+      <button
+        class="mobile-nav-btn"
+        @click="openConnectionModal(null)"
+      >
+        <IdeIcon name="plus" :size="16" />
+        <span>连接</span>
+      </button>
+    </nav>
 
     <!-- ==================== 3. Bottom 24px JetBrains Status Bar ==================== -->
     <footer class="ide-statusbar">
@@ -8834,6 +9113,102 @@ onBeforeUnmount(() => {
       @ignore-version="handleIgnoreUpdateVersion"
       @update-settings="handleUpdateSettings"
     />
+
+    <!-- HarmonyOS In-App Privacy Policy & Consent Withdrawal Modal -->
+    <div
+      v-if="ohosPrivacyModalOpen"
+      class="modal-backdrop"
+      @click.self="ohosPrivacyModalOpen = false"
+    >
+      <div class="modal-card" style="width: min(620px, 94vw); max-height: 86vh">
+        <div class="modal-header">
+          <span>🛡️ 隐私政策、用户协议与鸿蒙合规声明</span>
+          <button class="icon-btn" @click="ohosPrivacyModalOpen = false">✕</button>
+        </div>
+        <div class="modal-body" style="display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; gap: 6px; flex-wrap: wrap">
+            <button
+              class="btn btn-sm"
+              :class="{ 'btn-primary': ohosLegalTab === 'summary' }"
+              @click="ohosLegalTab = 'summary'"
+            >
+              合规摘要
+            </button>
+            <button
+              class="btn btn-sm"
+              :class="{ 'btn-primary': ohosLegalTab === 'privacy' }"
+              @click="ohosLegalTab = 'privacy'"
+            >
+              《隐私政策》全文
+            </button>
+            <button
+              class="btn btn-sm"
+              :class="{ 'btn-primary': ohosLegalTab === 'terms' }"
+              @click="ohosLegalTab = 'terms'"
+            >
+              《用户协议》全文
+            </button>
+          </div>
+          <div
+            style="
+              max-height: 340px;
+              overflow: auto;
+              padding: 12px;
+              border: 1px solid var(--border);
+              border-radius: 6px;
+              background: var(--bg-editor);
+              font-size: 12.5px;
+              line-height: 1.7;
+              white-space: pre-wrap;
+            "
+          >
+            <template v-if="ohosLegalTab === 'summary'">
+              <strong>Pacer 鸿蒙原生数据库 IDE（包名：cn.fwpt.pacer）</strong>
+              {{ '\n' }}运营主体：包头市青山区精诚科创网络科技工作室（FWPT.CN · 陕ICP备2026025219号-1）
+              {{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 原生 Rust N-API 数据库引擎
+
+              {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在鸿蒙应用沙箱中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
+              {{ '\n' }}2. 最小必要权限：仅声明基础网络访问权限（INTERNET / GET_NETWORK_INFO），不申请定位、通讯录、相机、麦克风、剪贴板后台监听或广告标识符（OAID）。
+              {{ '\n' }}3. 零广告、零追踪 SDK：未集成任何商业广告或用户行为统计 SDK，您可随时点击下方「撤回隐私同意」清空本地缓存并返回首次启动授权页。
+            </template>
+            <template v-else-if="ohosLegalTab === 'privacy'">
+              Pacer 鸿蒙客户端隐私政策（生效日期：2026 年 12 月 10 日）
+
+              一、运营主体
+              本应用（包名：cn.fwpt.pacer）由包头市青山区精诚科创网络科技工作室（FWPT.CN，主体备案号：陕ICP备2026025219号-1）研发与运营。
+
+              二、本地数据处理与最小必要联网
+              1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您设备的应用沙箱目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过 Rust 原生驱动直接与您指定的目标数据库通信。
+              2. 文件选择与导出：仅在您主动触发打开或导出 .sql / .md / .dbp / .xlsx / .csv / .json 文件时调用鸿蒙系统 DocumentViewPicker，仅访问您单次明确授权的文件。
+              3. 版本检查（可选）：若您开启自动检查更新或手动点击检查更新，应用仅发送当前版本号、操作系统与架构信息以检测新版本，不上传任何数据库凭据、SQL 或业务表数据。
+
+              三、权限与第三方 SDK 声明
+              仅申请 ohos.permission.INTERNET 与 ohos.permission.GET_NETWORK_INFO。不申请敏感个人权限，零第三方广告与追踪 SDK。
+
+              四、撤回同意与联系方式
+              您可随时在此页面点击「撤回隐私同意」以清除本地界面缓存并退回首次启动隐私授权页。联系邮箱：admin@fwpt.cn。
+            </template>
+            <template v-else>
+              Pacer 用户服务协议（更新日期：2026 年 12 月 10 日）
+
+              1. 授权范围：本软件采用 PolyForm Noncommercial License 1.0.0（个人非商业学习/自用免费）；商业与企业内部使用需向版权方（FWPT.CN / admin@fwpt.cn）获取商业授权。
+              2. 安全使用义务：用户应妥善保管数据库账号密码与私钥，仅对拥有合法授权的数据库实例进行查询和变更，在生产环境执行写操作前务必结合 AST 风险提示进行人工复核。
+              3. 免责声明：因目标数据库故障、网络中断或用户误操作引发的业务影响，运营方在合理范围内提供技术协助但不承担间接损失责任。
+            </template>
+          </div>
+        </div>
+        <div class="modal-footer" style="justify-content: space-between">
+          <button
+            class="btn"
+            style="color: var(--stop-red); border-color: var(--stop-red)"
+            @click="handleOhosWithdrawPrivacy"
+          >
+            撤回隐私同意
+          </button>
+          <button class="btn btn-primary" @click="ohosPrivacyModalOpen = false">我知道了</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Editor Tab Right-Click Context Menu -->
     <div

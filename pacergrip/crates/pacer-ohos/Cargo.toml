@@ -1,0 +1,25 @@
+[package]
+name = "pacer-ohos"
+version = "0.10.6"
+edition = "2021"
+authors = ["Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN) <admin@fwpt.cn>"]
+license = "PolyForm-Noncommercial-1.0.0"
+
+[workspace]
+
+[lib]
+name = "pacer_ohos"
+crate-type = ["cdylib"]
+
+[dependencies]
+pacer-runtime = { path = "../pacer-runtime", default-features = false, features = ["tls-rustls"] }
+napi-ohos = "1.2"
+napi-derive-ohos = "1.2"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = true

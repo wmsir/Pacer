@@ -1,6 +1,5 @@
 pub mod commands;
-pub mod files;
-pub mod updater;
+pub use pacer_runtime::{files, updater};
 
 use std::path::Path;
 use tauri::Manager;

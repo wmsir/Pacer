@@ -6,7 +6,11 @@ members = [
   "crates/pacer-sql-ast",
   "crates/pacer-drivers",
   "crates/pacer-client",
+  "crates/pacer-runtime",
   "src-tauri",
+]
+exclude = [
+  "crates/pacer-ohos",
 ]
 
 [workspace.package]
@@ -29,8 +33,8 @@ log = { version = "0.4", features = ["release_max_level_off"] }
 quick-xml = "0.37"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sqlparser = "0.53"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "native-tls"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-native-tls", "mysql", "postgres", "sqlite", "json", "chrono"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "mysql", "postgres", "sqlite", "json", "chrono"] }
 encoding_rs = "0.8"
 chardetng = "0.1"
 aes = "0.8"

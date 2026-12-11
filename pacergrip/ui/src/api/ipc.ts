@@ -1,4 +1,43 @@
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { Channel, invoke as tauriInvoke } from '@tauri-apps/api/core';
+
+export interface OhosPlatformInfo {
+  platform: 'harmonyos';
+  deviceType: string;
+  clientId: string;
+  appVersion: string;
+  dataDir: string;
+  exportsDir: string;
+  cacheDir: string;
+}
+
+interface PacerOhosBridge {
+  startCommand: (requestId: string, cmd: string, payloadJson: string) => string;
+  invokeCommand: (cmd: string, payloadJson: string) => string;
+  pollEvents: () => string;
+  getPlatformInfo: () => string;
+  setWindowTheme?: (theme: string) => void;
+  copyText?: (text: string) => boolean;
+  openUrl?: (url: string) => boolean;
+  setCanConsumeBack?: (canConsume: boolean) => void;
+  startPickPath?: (
+    requestId: string,
+    kind: string,
+    defaultPath: string,
+    filtersJson: string,
+  ) => string;
+  startCommitSavedFile?: (requestId: string, stagedPath: string) => string;
+  consumePendingOpenFile?: () => string;
+  revokePrivacyConsent?: () => boolean;
+  exitApp?: () => void;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+    __PACER_OHOS__?: PacerOhosBridge;
+    __PACER_HANDLE_BACK__?: () => boolean;
+  }
+}
 
 export type EnvLevel = 'DEV' | 'TEST' | 'PROD' | 'UNKNOWN';
 export type SqlAccessKind = 'READ_ONLY' | 'WRITE_DML' | 'WRITE_DDL' | 'ADMIN_OR_DCL' | 'UNKNOWN';
@@ -346,16 +385,340 @@ export interface WorkspaceFileEntry {
   extension?: string | null;
 }
 
+export function isTauriOnlyRuntime(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__);
+}
+
+export function isOhosRuntime(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.__PACER_OHOS__);
+}
+
+export function isNativeRuntime(): boolean {
+  return isTauriOnlyRuntime() || isOhosRuntime();
+}
+
 export function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__)
-  );
+  return isNativeRuntime();
+}
+
+export function getOhosPlatformInfo(): OhosPlatformInfo | null {
+  if (!isOhosRuntime() || !window.__PACER_OHOS__?.getPlatformInfo) {
+    return null;
+  }
+  try {
+    const raw = window.__PACER_OHOS__.getPlatformInfo();
+    return raw ? (JSON.parse(raw) as OhosPlatformInfo) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isOhosTouchDevice(): boolean {
+  const info = getOhosPlatformInfo();
+  if (!info) return false;
+  const dt = (info.deviceType || '').toLowerCase();
+  return dt === 'default' || dt === 'phone' || dt === 'tablet';
+}
+
+export function syncOhosWindowTheme(theme: string): void {
+  if (isOhosRuntime()) {
+    try {
+      window.__PACER_OHOS__?.setWindowTheme?.(theme);
+    } catch {
+      // Ignore host window theme error
+    }
+  }
+}
+
+export function setOhosCanConsumeBack(canConsume: boolean): void {
+  if (isOhosRuntime()) {
+    try {
+      window.__PACER_OHOS__?.setCanConsumeBack?.(canConsume);
+    } catch {
+      // Ignore host back flag error
+    }
+  }
+}
+
+export function consumeOhosPendingOpenFile(): string | null {
+  if (!isOhosRuntime() || !window.__PACER_OHOS__?.consumePendingOpenFile) {
+    return null;
+  }
+  try {
+    const path = window.__PACER_OHOS__.consumePendingOpenFile();
+    return path && path.trim().length > 0 ? path.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function revokeOhosPrivacyConsent(): boolean {
+  if (!isOhosRuntime() || !window.__PACER_OHOS__?.revokePrivacyConsent) {
+    return false;
+  }
+  try {
+    return Boolean(window.__PACER_OHOS__.revokePrivacyConsent());
+  } catch {
+    return false;
+  }
+}
+
+export function exitOhosApp(): void {
+  if (isOhosRuntime()) {
+    try {
+      window.__PACER_OHOS__?.exitApp?.();
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+export function installOhosClipboardBridge(): void {
+  if (!isOhosRuntime() || typeof navigator === 'undefined') return;
+  const ohos = window.__PACER_OHOS__;
+  if (!ohos?.copyText) return;
+  const origWriteText = navigator.clipboard?.writeText?.bind(navigator.clipboard);
+  try {
+    const bridgeWriteText = async (text: string): Promise<void> => {
+      const ok = ohos.copyText?.(text);
+      if (ok) return;
+      if (origWriteText) {
+        await origWriteText(text);
+        return;
+      }
+      throw new Error('鸿蒙系统剪贴板写入失败');
+    };
+    if (navigator.clipboard) {
+      Object.defineProperty(navigator.clipboard, 'writeText', {
+        configurable: true,
+        value: bridgeWriteText,
+      });
+    } else {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: bridgeWriteText },
+      });
+    }
+  } catch {
+    // Ignore read-only clipboard property on restricted engines
+  }
+}
+
+interface PendingOhosPromise {
+  resolve: (data: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+const ohosPendingCommands = new Map<string, PendingOhosPromise>();
+const ohosPendingDialogs = new Map<string, PendingOhosPromise>();
+const ohosStreamHandlers = new Map<string, (data: unknown) => void>();
+const ohosEventSubscribers = new Map<string, Set<(payload: unknown) => void>>();
+let ohosPollTimer: ReturnType<typeof setInterval> | null = null;
+let ohosReqSeq = 0;
+
+function nextOhosReqId(prefix: string): string {
+  ohosReqSeq += 1;
+  return `${prefix}-${Date.now().toString(36)}-${ohosReqSeq}`;
+}
+
+function countOhosEventSubscribers(): number {
+  let total = 0;
+  ohosEventSubscribers.forEach((set) => {
+    total += set.size;
+  });
+  return total;
+}
+
+function maybeStopOhosPump(): void {
+  if (
+    ohosPollTimer !== null &&
+    ohosPendingCommands.size === 0 &&
+    ohosPendingDialogs.size === 0 &&
+    ohosStreamHandlers.size === 0 &&
+    countOhosEventSubscribers() === 0
+  ) {
+    clearInterval(ohosPollTimer);
+    ohosPollTimer = null;
+  }
+}
+
+function drainOhosEvents(): void {
+  const raw = window.__PACER_OHOS__?.pollEvents?.();
+  if (!raw || raw === '[]') return;
+  try {
+    const events = JSON.parse(raw) as Array<{ type: string; payload: unknown }>;
+    for (const ev of events) {
+      if (ev.type === 'stream-event') {
+        const p = (ev.payload || {}) as { id?: string; channel?: string; data?: unknown };
+        if (p.id) {
+          ohosStreamHandlers.get(p.id)?.(p.data);
+        }
+        continue;
+      }
+      if (ev.type === 'cmd-result') {
+        const p = (ev.payload || {}) as {
+          id?: string;
+          ok?: boolean;
+          data?: unknown;
+          error?: string;
+        };
+        if (p.id && ohosPendingCommands.has(p.id)) {
+          const pending = ohosPendingCommands.get(p.id)!;
+          ohosPendingCommands.delete(p.id);
+          ohosStreamHandlers.delete(p.id);
+          if (p.ok) {
+            pending.resolve(p.data);
+          } else {
+            pending.reject(new Error(p.error || '鸿蒙原生命令执行失败'));
+          }
+          maybeStopOhosPump();
+        }
+        continue;
+      }
+      if (ev.type === 'ohos-dialog-result') {
+        const p = (ev.payload || {}) as {
+          id?: string;
+          ok?: boolean;
+          path?: string | null;
+          error?: string;
+        };
+        if (p.id && ohosPendingDialogs.has(p.id)) {
+          const pending = ohosPendingDialogs.get(p.id)!;
+          ohosPendingDialogs.delete(p.id);
+          if (p.ok) {
+            pending.resolve(p.path ?? null);
+          } else {
+            pending.reject(new Error(p.error || '鸿蒙文件对话框操作失败'));
+          }
+          maybeStopOhosPump();
+        }
+        continue;
+      }
+      ohosEventSubscribers.get(ev.type)?.forEach((fn) => fn(ev.payload));
+    }
+  } catch {
+    // Ignore malformed event payload
+  }
+}
+
+function ensureOhosPump(): void {
+  if (ohosPollTimer === null && isOhosRuntime()) {
+    ohosPollTimer = setInterval(drainOhosEvents, 16);
+  }
+}
+
+export function onOhosEvent(
+  eventType: string,
+  handler: (payload: unknown) => void,
+): () => void {
+  if (!ohosEventSubscribers.has(eventType)) {
+    ohosEventSubscribers.set(eventType, new Set());
+  }
+  ohosEventSubscribers.get(eventType)!.add(handler);
+  ensureOhosPump();
+  return () => {
+    ohosEventSubscribers.get(eventType)?.delete(handler);
+    maybeStopOhosPump();
+  };
+}
+
+function startOhosCommand<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+  onStream?: (data: unknown) => void,
+): Promise<T> {
+  const ohos = window.__PACER_OHOS__;
+  if (!ohos) {
+    return Promise.reject(new Error('鸿蒙原生运行桥未就绪'));
+  }
+  if (typeof ohos.startCommand === 'function') {
+    return new Promise<T>((resolve, reject) => {
+      const reqId = nextOhosReqId('cmd');
+      ohosPendingCommands.set(reqId, {
+        resolve: resolve as (data: unknown) => void,
+        reject,
+      });
+      if (onStream) {
+        ohosStreamHandlers.set(reqId, onStream);
+      }
+      ensureOhosPump();
+      try {
+        const ackRaw = ohos.startCommand(reqId, cmd, JSON.stringify(args));
+        if (ackRaw) {
+          const ack = JSON.parse(ackRaw) as { ok?: boolean; error?: string };
+          if (ack.ok === false) {
+            ohosPendingCommands.delete(reqId);
+            ohosStreamHandlers.delete(reqId);
+            maybeStopOhosPump();
+            reject(new Error(ack.error || `鸿蒙命令启动失败: ${cmd}`));
+          }
+        }
+      } catch (err) {
+        ohosPendingCommands.delete(reqId);
+        ohosStreamHandlers.delete(reqId);
+        maybeStopOhosPump();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+  try {
+    const raw = ohos.invokeCommand(cmd, JSON.stringify(args));
+    const parsed = JSON.parse(raw) as { ok?: boolean; data?: T; error?: string };
+    if (parsed.ok) {
+      return Promise.resolve(parsed.data as T);
+    }
+    return Promise.reject(new Error(parsed.error || `鸿蒙命令执行失败: ${cmd}`));
+  } catch (err) {
+    return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+  }
+}
+
+function runOhosDialog(starter: (reqId: string) => string): Promise<string | null> {
+  return new Promise<string | null>((resolve, reject) => {
+    const reqId = nextOhosReqId('dlg');
+    ohosPendingDialogs.set(reqId, {
+      resolve: resolve as (data: unknown) => void,
+      reject,
+    });
+    ensureOhosPump();
+    try {
+      const ackRaw = starter(reqId);
+      if (ackRaw) {
+        const ack = JSON.parse(ackRaw) as { ok?: boolean; error?: string };
+        if (ack.ok === false) {
+          ohosPendingDialogs.delete(reqId);
+          maybeStopOhosPump();
+          reject(new Error(ack.error || '鸿蒙原生对话框调用失败'));
+        }
+      }
+    } catch (err) {
+      ohosPendingDialogs.delete(reqId);
+      maybeStopOhosPump();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+async function commitOhosSavedFileIfNeeded(path: string): Promise<void> {
+  if (!isOhosRuntime() || !window.__PACER_OHOS__?.startCommitSavedFile || !path) {
+    return;
+  }
+  await runOhosDialog((reqId) => window.__PACER_OHOS__!.startCommitSavedFile!(reqId, path));
+}
+
+async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (isTauriOnlyRuntime()) {
+    return tauriInvoke<T>(cmd, args);
+  }
+  if (isOhosRuntime()) {
+    return startOhosCommand<T>(cmd, args);
+  }
+  throw new Error('当前运行在纯浏览器视图，请运行桌面端或鸿蒙客户端以启用原生 SQL 驱动与文件系统能力。');
 }
 
 function assertTauri(): void {
-  if (!isTauriRuntime()) {
-    throw new Error('当前运行在纯浏览器视图，请运行桌面端以启用原生 SQL 驱动与文件系统能力。');
+  if (!isNativeRuntime()) {
+    throw new Error('当前运行在纯浏览器视图，请运行桌面端或鸿蒙客户端以启用原生 SQL 驱动与文件系统能力。');
   }
 }
 
@@ -370,7 +733,21 @@ async function pickViaBackendDialog(
   filters?: DialogFilterArg[],
 ): Promise<string | null> {
   assertTauri();
-  return invoke<string | null>('pick_dialog_path_cmd', {
+  if (isOhosRuntime()) {
+    const ohos = window.__PACER_OHOS__;
+    if (!ohos?.startPickPath) {
+      throw new Error('当前鸿蒙宿主未提供系统文件选择器桥接');
+    }
+    return runOhosDialog((reqId) =>
+      ohos.startPickPath!(
+        reqId,
+        kind,
+        defaultPath ?? '',
+        JSON.stringify(filters ?? []),
+      ),
+    );
+  }
+  return tauriInvoke<string | null>('pick_dialog_path_cmd', {
     kind,
     defaultPath: defaultPath ?? null,
     filters: filters ?? null,
@@ -590,11 +967,13 @@ export async function exportDbeaverDbp(
   profileIds?: string[],
 ): Promise<ExportResultDto> {
   assertTauri();
-  return invoke('export_dbeaver_dbp_cmd', {
+  const res = await invoke<ExportResultDto>('export_dbeaver_dbp_cmd', {
     path,
     includePasswords,
     profileIds: profileIds ?? null,
   });
+  await commitOhosSavedFileIfNeeded(path);
+  return res;
 }
 
 export async function exportDbeaverFolder(
@@ -616,11 +995,13 @@ export async function exportConnectionsXlsx(
   profileIds?: string[],
 ): Promise<ExportResultDto> {
   assertTauri();
-  return invoke('export_connections_xlsx_cmd', {
+  const res = await invoke<ExportResultDto>('export_connections_xlsx_cmd', {
     path,
     includePasswords,
     profileIds: profileIds ?? null,
   });
+  await commitOhosSavedFileIfNeeded(path);
+  return res;
 }
 
 export async function exportRowsXlsx(
@@ -630,12 +1011,14 @@ export async function exportRowsXlsx(
   rows: Record<string, unknown>[],
 ): Promise<number> {
   assertTauri();
-  return invoke('export_rows_xlsx_cmd', {
+  const res = await invoke<number>('export_rows_xlsx_cmd', {
     path,
     sheetName,
     columns,
     rows,
   });
+  await commitOhosSavedFileIfNeeded(path);
+  return res;
 }
 
 export async function listDatabases(
@@ -754,6 +1137,26 @@ export async function executeSql(
   skipHistory?: boolean,
 ): Promise<QuerySummary> {
   assertTauri();
+  if (isOhosRuntime()) {
+    return startOhosCommand<QuerySummary>(
+      'execute_sql_cmd',
+      {
+        profileId,
+        dbName,
+        sql,
+        limit,
+        queryId: queryId ?? null,
+        timeoutSec: timeoutSec ?? null,
+        skipHistory: skipHistory ?? false,
+      },
+      (chunk) => {
+        if (chunk) {
+          onData(chunk as QueryChunk);
+        }
+      },
+    );
+  }
+
   const onChunk = new Channel<QueryChunk>();
   let sawLastChunk = false;
   let receivedRows = 0;
@@ -771,7 +1174,7 @@ export async function executeSql(
     }
   };
 
-  const summary = await invoke<QuerySummary>('execute_sql_cmd', {
+  const summary = await tauriInvoke<QuerySummary>('execute_sql_cmd', {
     profileId,
     dbName,
     sql,
@@ -860,13 +1263,15 @@ export async function saveTextFile(
   withBom: boolean,
 ): Promise<FileStatsDto> {
   assertTauri();
-  return invoke('save_text_file_cmd', {
+  const stats = await invoke<FileStatsDto>('save_text_file_cmd', {
     path,
     content,
     encoding,
     lineEnding,
     withBom,
   });
+  await commitOhosSavedFileIfNeeded(path);
+  return stats;
 }
 
 export async function listWorkspaceFiles(dirPath: string): Promise<WorkspaceFileEntry[]> {
@@ -965,11 +1370,15 @@ export async function checkAppUpdate(options?: {
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
-  if (!isTauriRuntime()) {
+  if (isOhosRuntime() && window.__PACER_OHOS__?.openUrl) {
+    window.__PACER_OHOS__.openUrl(url);
+    return;
+  }
+  if (!isTauriOnlyRuntime()) {
     window.open(url, '_blank', 'noopener,noreferrer');
     return;
   }
-  await invoke('open_external_url_cmd', { url });
+  await tauriInvoke('open_external_url_cmd', { url });
 }
 
 export async function saveConsoleScratch(
@@ -1088,9 +1497,24 @@ export async function runSqlFileStream(
   queryId?: string,
 ): Promise<SqlScriptRunResult> {
   assertTauri();
+  if (isOhosRuntime()) {
+    return startOhosCommand<SqlScriptRunResult>(
+      'run_sql_file_cmd',
+      {
+        profileId,
+        dbName,
+        path,
+        continueOnError,
+        queryId: queryId ?? null,
+      },
+      (p) => {
+        if (p) onProgressUpdate(p as SqlScriptProgress);
+      },
+    );
+  }
   const onProgress = new Channel<SqlScriptProgress>();
   onProgress.onmessage = (p) => onProgressUpdate(p);
-  return invoke('run_sql_file_cmd', {
+  return tauriInvoke('run_sql_file_cmd', {
     profileId,
     dbName,
     path,
@@ -1111,9 +1535,28 @@ export async function exportQueryToFile(req: {
   onProgressUpdate?: (progress: QueryExportProgress) => void;
 }): Promise<QueryExportResult> {
   assertTauri();
+  if (isOhosRuntime()) {
+    const res = await startOhosCommand<QueryExportResult>(
+      'export_query_to_file_cmd',
+      {
+        profileId: req.profileId,
+        dbName: req.dbName,
+        sql: req.sql,
+        format: req.format,
+        path: req.path,
+        sheetName: req.sheetName ?? null,
+        queryId: req.queryId ?? null,
+      },
+      (p) => {
+        if (p) req.onProgressUpdate?.(p as QueryExportProgress);
+      },
+    );
+    await commitOhosSavedFileIfNeeded(req.path);
+    return res;
+  }
   const onProgress = new Channel<QueryExportProgress>();
   onProgress.onmessage = (p) => req.onProgressUpdate?.(p);
-  return invoke('export_query_to_file_cmd', {
+  return tauriInvoke('export_query_to_file_cmd', {
     profileId: req.profileId,
     dbName: req.dbName,
     sql: req.sql,
@@ -1134,5 +1577,7 @@ export async function exportSqlDump(req: {
   path: string;
 }): Promise<SqlDumpResultDto> {
   assertTauri();
-  return invoke('export_sql_dump_cmd', { req });
+  const res = await invoke<SqlDumpResultDto>('export_sql_dump_cmd', { req });
+  await commitOhosSavedFileIfNeeded(req.path);
+  return res;
 }

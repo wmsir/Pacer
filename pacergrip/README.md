@@ -41,12 +41,15 @@ Pacer/
 └── pacergrip/                 # Rust + Tauri v2 Native DataGrip 桌面 IDE
     ├── crates/
     │   ├── pacer-core/        # ConnectionProfile, DbBackend trait, 文件/索引 DTO 与扩展插槽
-    │   ├── pacer-drivers/     # 原生异步 sqlx 驱动 (SQLite, MySQL/MariaDB/TiDB/OceanBase, PostgreSQL/openGauss/Kingbase)
+    │   ├── pacer-drivers/     # 原生异步驱动 (SQLite, MySQL/MariaDB/TiDB/OceanBase, PostgreSQL/openGauss/Kingbase, Redis, SQL Server, ClickHouse；支持 native-tls / rustls)
     │   ├── pacer-dbeaver-io/  # DBeaver data-sources.json / .dbp / credentials-config.json / XML 导入导出与 URL 解析
     │   ├── pacer-sql-ast/     # sqlparser-rs AST 拆分、光标语句提取、Markdown SQL 块提取、格式化与风险检测
+    │   ├── pacer-runtime/     # 跨平台业务状态机与异步桥接引擎 (Tauri Desktop 与 HarmonyOS 共用)
+    │   ├── pacer-ohos/        # HarmonyOS arm64 Rust N-API 原生库 (libpacer_ohos.so)
     │   └── pacer-client/      # 可选 wmsir/Pacer REST SDK（由 Cargo feature `pacer-extension` 控制）
-    ├── src-tauri/             # Tauri v2 原生宿主（连接管理、流式查询、多编码文件读写、系统弹窗）
-    └── ui/                    # Vue 3 + TypeScript + CodeMirror 6 + Vite DataGrip New UI 桌面工作台
+    ├── src-tauri/             # Tauri v2 桌面宿主（Windows / macOS）
+    ├── harmonyos/             # HarmonyOS 5+ Stage Model 鸿蒙客户端（PC `2in1` / 平板 / 手机全端）
+    └── ui/                    # Vue 3 + TypeScript + CodeMirror 6 + Vite 响应式数据库工作台
 ```
 
 ## 本地构建与验证
@@ -68,10 +71,11 @@ cargo clippy -p pacergrip-app --features pacer-extension --all-targets -- -D war
 .\ui\node_modules\.bin\tauri.cmd dev
 ```
 
-## GitHub Actions 自动编译 Windows `.exe`
+## GitHub Actions 自动编译全平台安装包（Windows / macOS / HarmonyOS）
 
-仓库内置 [`../.github/workflows/build-pacergrip-windows.yml`](../.github/workflows/build-pacergrip-windows.yml) 与 [`../.github/workflows/release-pacergrip.yml`](../.github/workflows/release-pacergrip.yml)，在 `windows-latest` 上编译生产级 Windows 64 位二进制：
+仓库内置 [`../.github/workflows/build-pacergrip-windows.yml`](../.github/workflows/build-pacergrip-windows.yml)、[`../.github/workflows/build-pacergrip-macos.yml`](../.github/workflows/build-pacergrip-macos.yml)、[`../.github/workflows/build-pacergrip-harmonyos.yml`](../.github/workflows/build-pacergrip-harmonyos.yml) 与统一发布流水线 [`../.github/workflows/release-pacergrip.yml`](../.github/workflows/release-pacergrip.yml)：
 
-- **`Pacer-windows-x64-portable.exe`**：绿色单文件便携版（无需安装，双击即用）
-- **`Pacer_*_x64-setup.exe`**：Windows 安装包（支持简中/英文安装界面，按当前用户安装并自动引导安装缺失的 WebView2 Runtime）
-- **`SHA256SUMS.txt`**：对应二进制 SHA-256 校验和
+- **`Pacer-windows-x64-portable.exe` / `Pacer_*_x64-setup.exe`**：Windows x64 便携版与 NSIS 安装版
+- **`Pacer_*_aarch64.dmg` / `Pacer_*_x64.dmg`**：macOS Apple Silicon 与 Intel 原生镜像
+- **`Pacer-*-harmonyos-arm64-unsigned.hap` / `.app`**：纯血鸿蒙 `arm64`（PC `2in1` / 平板 / 手机全端）原生 Rust N-API 数据库引擎包（详见 [`harmonyos/README.md`](harmonyos/README.md)）
+- **`SHA256SUMS.txt`**：全平台资产统一 SHA-256 校验和

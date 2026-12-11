@@ -1,0 +1,10 @@
+.hvigor/
+build/
+entry/build/
+entry/libs/
+entry/src/main/resources/rawfile/web/
+oh_modules/
+local.properties
+*.hap
+*.app
+*.hsp

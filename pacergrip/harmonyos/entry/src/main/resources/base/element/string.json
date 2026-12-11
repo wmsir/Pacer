@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Pacer 原生多引擎数据库 IDE 鸿蒙入口模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Pacer 原生数据库 IDE 主窗口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Pacer 数据库 IDE"
+    }
+  ]
+}

@@ -78,6 +78,14 @@ struct GitHubReleaseItem {
     prerelease: Option<bool>,
 }
 
+fn current_platform_os() -> &'static str {
+    if cfg!(target_env = "ohos") {
+        "harmonyos"
+    } else {
+        std::env::consts::OS
+    }
+}
+
 async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
@@ -95,6 +103,7 @@ async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Res
 }
 
 fn build_http_client(target_url: &str) -> Result<Client, String> {
+    pacer_drivers::ensure_tls_provider();
     let bypass_proxy = Url::parse(target_url).ok().is_some_and(|u| {
         matches!(
             u.host(),
@@ -199,7 +208,7 @@ pub async fn check_app_update(
     let install_id = load_or_create_install_id(workspace_dir);
     let local_ip = detect_local_ipv4();
     let checked_at = chrono::Utc::now().to_rfc3339();
-    let os_name = std::env::consts::OS.to_string();
+    let os_name = current_platform_os().to_string();
     let arch = std::env::consts::ARCH.to_string();
 
     let safe_locale = locale
@@ -236,7 +245,11 @@ pub async fn check_app_update(
     };
 
     let payload = ClientCheckRequestPayload {
-        app: "pacer-desktop".to_string(),
+        app: if cfg!(target_env = "ohos") {
+            "pacer-harmonyos".to_string()
+        } else {
+            "pacer-desktop".to_string()
+        },
         version: current_version.clone(),
         os: os_name,
         arch,
@@ -367,7 +380,13 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             .map_err(|e| format!("无法打开系统浏览器: {e}"))?;
     }
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = safe_url;
+        return Err("请在鸿蒙宿主桥接层调用系统浏览器打开链接".to_string());
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(target_env = "ohos")))]
     {
         std::process::Command::new("xdg-open")
             .arg(&safe_url)

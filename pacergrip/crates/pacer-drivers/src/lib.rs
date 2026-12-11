@@ -22,6 +22,15 @@ pub use sqlite::{create_demo_sqlite_db, SqliteBackend};
 pub use sqlserver::SqlServerBackend;
 pub use ssh_tunnel::SshTunnelHandle;
 
+/// Installs the default rustls crypto provider (`ring`) once when `tls-rustls` is active.
+pub fn ensure_tls_provider() {
+    #[cfg(feature = "tls-rustls")]
+    {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 pub(crate) const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 /// Encodes signed 64-bit integers losslessly for JavaScript / Excel consumers:

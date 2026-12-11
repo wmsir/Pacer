@@ -4,12 +4,16 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+#[cfg(feature = "tls-native")]
 use native_tls::{Certificate, TlsConnector as NativeTlsConnector};
 use serde_json::Value as JsonValue;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
+#[cfg(feature = "tls-native")]
 use tokio_native_tls::{TlsConnector, TlsStream};
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+use tokio_rustls::client::TlsStream as RustlsTlsStream;
 
 use pacer_core::{
     CapabilityFlags, ColumnMeta, CoreError, CoreResult, DatabaseMeta, DbBackend, DbEngineType,
@@ -32,7 +36,10 @@ const DEFAULT_ARRAY_ROW_LIMIT: usize = 1000;
 
 enum RawRedisStream {
     Plain(TcpStream),
+    #[cfg(feature = "tls-native")]
     Tls(Box<TlsStream<TcpStream>>),
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+    Tls(Box<RustlsTlsStream<TcpStream>>),
 }
 
 impl AsyncRead for RawRedisStream {
@@ -147,6 +154,221 @@ fn decode_bytes_display(bytes: &[u8]) -> String {
     }
 }
 
+#[cfg(feature = "tls-native")]
+async fn connect_redis_tls(tcp: TcpStream, endpoint: &RedisEndpoint) -> CoreResult<RawRedisStream> {
+    let mut tls_builder = NativeTlsConnector::builder();
+    if let Some(ref ca_path) = endpoint.ca_cert {
+        let pem = std::fs::read(ca_path).map_err(|e| {
+            CoreError::InvalidConfig(format!("Failed reading Redis SSL CA file '{ca_path}': {e}"))
+        })?;
+        let cert = Certificate::from_pem(&pem).map_err(|e| {
+            CoreError::InvalidConfig(format!("Invalid Redis SSL CA PEM certificate: {e}"))
+        })?;
+        tls_builder.add_root_certificate(cert);
+    }
+    let tls_mode = resolve_redis_tls_mode(endpoint.ssl_mode.as_deref());
+    match tls_mode {
+        RedisTlsVerify::VerifyFull => {}
+        RedisTlsVerify::VerifyCa => {
+            tls_builder.danger_accept_invalid_hostnames(true);
+        }
+        RedisTlsVerify::Insecure => {
+            tls_builder.danger_accept_invalid_certs(true);
+            tls_builder.danger_accept_invalid_hostnames(true);
+        }
+    }
+    let connector = tls_builder
+        .build()
+        .map_err(|e| CoreError::Transport(format!("Redis TLS initialization failed: {e}")))?;
+    let async_tls = TlsConnector::from(connector);
+    let tls_stream = tokio::time::timeout(IO_TIMEOUT, async_tls.connect(&endpoint.host, tcp))
+        .await
+        .map_err(|_| CoreError::Transport("Redis TLS handshake timed out".to_string()))?
+        .map_err(|e| CoreError::Transport(format!("Redis TLS handshake failed: {e}")))?;
+    Ok(RawRedisStream::Tls(Box::new(tls_stream)))
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+#[derive(Debug)]
+struct RustlsNoCertVerifier(std::sync::Arc<rustls::crypto::CryptoProvider>);
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+impl rustls::client::danger::ServerCertVerifier for RustlsNoCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+#[derive(Debug)]
+struct RustlsVerifyCaOnlyVerifier {
+    inner: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+impl rustls::client::danger::ServerCertVerifier for RustlsVerifyCaOnlyVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. },
+            )) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+#[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+async fn connect_redis_tls(tcp: TcpStream, endpoint: &RedisEndpoint) -> CoreResult<RawRedisStream> {
+    crate::ensure_tls_provider();
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ref ca_path) = endpoint.ca_cert {
+        let pem = std::fs::read(ca_path).map_err(|e| {
+            CoreError::InvalidConfig(format!("Failed reading Redis SSL CA file '{ca_path}': {e}"))
+        })?;
+        let mut cursor = std::io::Cursor::new(pem);
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cursor)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                CoreError::InvalidConfig(format!("Invalid Redis SSL CA PEM certificate: {e}"))
+            })?;
+        if certs.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "Invalid Redis SSL CA PEM certificate: no certificates found".to_string(),
+            ));
+        }
+        let (added, _) = root_store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(CoreError::InvalidConfig(
+                "Invalid Redis SSL CA PEM certificate: unable to parse certificate".to_string(),
+            ));
+        }
+    }
+
+    let tls_mode = resolve_redis_tls_mode(endpoint.ssl_mode.as_deref());
+    let tls_config = match tls_mode {
+        RedisTlsVerify::VerifyFull => rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CoreError::Transport(format!("Redis TLS initialization failed: {e}")))?
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+        RedisTlsVerify::VerifyCa => {
+            let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                std::sync::Arc::new(root_store),
+                std::sync::Arc::clone(&provider),
+            )
+            .build()
+            .map_err(|e| CoreError::Transport(format!("Redis TLS verifier failed: {e}")))?;
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| CoreError::Transport(format!("Redis TLS initialization failed: {e}")))?
+                .dangerous()
+                .with_custom_certificate_verifier(std::sync::Arc::new(
+                    RustlsVerifyCaOnlyVerifier { inner },
+                ))
+                .with_no_client_auth()
+        }
+        RedisTlsVerify::Insecure => rustls::ClientConfig::builder_with_provider(
+            std::sync::Arc::clone(&provider),
+        )
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CoreError::Transport(format!("Redis TLS initialization failed: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(RustlsNoCertVerifier(provider)))
+        .with_no_client_auth(),
+    };
+
+    let server_name = rustls::pki_types::ServerName::try_from(endpoint.host.clone())
+        .map_err(|e| CoreError::InvalidConfig(format!("Invalid Redis TLS server name '{}': {e}", endpoint.host)))?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
+    let tls_stream = tokio::time::timeout(IO_TIMEOUT, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| CoreError::Transport("Redis TLS handshake timed out".to_string()))?
+        .map_err(|e| CoreError::Transport(format!("Redis TLS handshake failed: {e}")))?;
+    Ok(RawRedisStream::Tls(Box::new(tls_stream)))
+}
+
 struct RedisConn {
     stream: BufStream<RawRedisStream>,
     current_db: u32,
@@ -172,39 +394,7 @@ impl RedisConn {
         let _ = tcp.set_nodelay(true);
 
         let raw = if endpoint.use_tls {
-            let mut tls_builder = NativeTlsConnector::builder();
-            if let Some(ref ca_path) = endpoint.ca_cert {
-                let pem = std::fs::read(ca_path).map_err(|e| {
-                    CoreError::InvalidConfig(format!("Failed reading Redis SSL CA file '{ca_path}': {e}"))
-                })?;
-                let cert = Certificate::from_pem(&pem).map_err(|e| {
-                    CoreError::InvalidConfig(format!("Invalid Redis SSL CA PEM certificate: {e}"))
-                })?;
-                tls_builder.add_root_certificate(cert);
-            }
-            let tls_mode = resolve_redis_tls_mode(endpoint.ssl_mode.as_deref());
-            match tls_mode {
-                RedisTlsVerify::VerifyFull => {}
-                RedisTlsVerify::VerifyCa => {
-                    tls_builder.danger_accept_invalid_hostnames(true);
-                }
-                RedisTlsVerify::Insecure => {
-                    tls_builder.danger_accept_invalid_certs(true);
-                    tls_builder.danger_accept_invalid_hostnames(true);
-                }
-            }
-            let connector = tls_builder.build().map_err(|e| {
-                CoreError::Transport(format!("Redis TLS initialization failed: {e}"))
-            })?;
-            let async_tls = TlsConnector::from(connector);
-            let tls_stream = tokio::time::timeout(
-                IO_TIMEOUT,
-                async_tls.connect(&endpoint.host, tcp),
-            )
-            .await
-            .map_err(|_| CoreError::Transport("Redis TLS handshake timed out".to_string()))?
-            .map_err(|e| CoreError::Transport(format!("Redis TLS handshake failed: {e}")))?;
-            RawRedisStream::Tls(Box::new(tls_stream))
+            connect_redis_tls(tcp, endpoint).await?
         } else {
             RawRedisStream::Plain(tcp)
         };

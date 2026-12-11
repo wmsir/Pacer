@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.5",
+  "description": "Pacer Native Database IDE for HarmonyOS (PC / Tablet / Phone)",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}

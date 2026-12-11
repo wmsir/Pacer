@@ -1,0 +1,148 @@
+name: Build Pacer HarmonyOS App
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'pacergrip/**'
+      - '.github/workflows/build-pacergrip-harmonyos.yml'
+  pull_request:
+    paths:
+      - 'pacergrip/**'
+      - '.github/workflows/build-pacergrip-harmonyos.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-harmonyos:
+    name: Build Pacer HarmonyOS (arm64 HAP & APP - PC/Tablet/Phone)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: pacergrip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1-mesa-dev
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: pacergrip/ui/package-lock.json
+
+      - name: Build UI bundle and stage into HarmonyOS rawfile
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./ui/package.json').version")
+          echo "PACER_VERSION=$VERSION" >> "$GITHUB_ENV"
+          (cd ui && npm ci && npm run build)
+          rm -rf harmonyos/entry/src/main/resources/rawfile/web
+          mkdir -p harmonyos/entry/src/main/resources/rawfile/web
+          cp -r ui/dist/* harmonyos/entry/src/main/resources/rawfile/web/
+          ls -lh harmonyos/entry/src/main/resources/rawfile/web/
+
+      - name: Setup Rust toolchain (host + aarch64-unknown-linux-ohos)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+          components: clippy
+
+      - name: Cache Rust dependencies (workspace + OHOS)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            pacergrip -> target
+            pacergrip/crates/pacer-ohos -> target
+          shared-key: pacergrip-ohos
+
+      - name: Run rustls runtime tests & Clippy checks
+        run: |
+          set -euo pipefail
+          cargo test -p pacer-runtime --no-default-features --features tls-rustls
+          cargo test -p pacer-drivers --no-default-features --features tls-rustls
+          cargo clippy -p pacer-runtime --no-default-features --features tls-rustls --all-targets -- -D warnings
+
+      - name: Setup HarmonyOS NEXT CLI & SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: '6.1.1.280'
+          cache: true
+
+      - name: Cross-compile Rust N-API Engine (libpacer_ohos.so)
+        run: |
+          set -euo pipefail
+          WRAPPER_DIR="$PWD/.ohos-cc"
+          mkdir -p "$WRAPPER_DIR"
+          cat > "$WRAPPER_DIR/ohos-clang" <<EOF
+          #!/usr/bin/env bash
+          exec "$OHOS_NDK_HOME/native/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$OHOS_NDK_HOME/native/sysroot" "\$@"
+          EOF
+          cat > "$WRAPPER_DIR/ohos-clang++" <<EOF
+          #!/usr/bin/env bash
+          exec "$OHOS_NDK_HOME/native/llvm/bin/clang++" --target=aarch64-linux-ohos --sysroot="$OHOS_NDK_HOME/native/sysroot" "\$@"
+          EOF
+          chmod +x "$WRAPPER_DIR/ohos-clang" "$WRAPPER_DIR/ohos-clang++"
+
+          export CC_aarch64_unknown_linux_ohos="$WRAPPER_DIR/ohos-clang"
+          export CXX_aarch64_unknown_linux_ohos="$WRAPPER_DIR/ohos-clang++"
+          export AR_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/native/llvm/bin/llvm-ar"
+          export RANLIB_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/native/llvm/bin/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$WRAPPER_DIR/ohos-clang"
+
+          cargo build \
+            --manifest-path crates/pacer-ohos/Cargo.toml \
+            --target-dir crates/pacer-ohos/target \
+            --release \
+            --target aarch64-unknown-linux-ohos
+
+          mkdir -p harmonyos/entry/libs/arm64-v8a
+          cp crates/pacer-ohos/target/aarch64-unknown-linux-ohos/release/libpacer_ohos.so \
+             harmonyos/entry/libs/arm64-v8a/libpacer_ohos.so
+          ls -lh harmonyos/entry/libs/arm64-v8a/libpacer_ohos.so
+
+      - name: Build HarmonyOS Release HAP & APP packages
+        run: |
+          set -euo pipefail
+          cd harmonyos
+          ohpm install --all || true
+          hvigorw --no-daemon assembleHap --mode module -p product=default -p buildMode=release
+          hvigorw --no-daemon assembleApp --mode project -p product=default -p buildMode=release
+
+      - name: Collect HarmonyOS artifacts & SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist-ohos
+          HAP_FILE=$(find harmonyos/entry/build -type f -name "*.hap" | head -n 1)
+          if [ -z "$HAP_FILE" ]; then
+            echo "Expected .hap package not found under harmonyos/entry/build" >&2
+            exit 1
+          fi
+          cp -v "$HAP_FILE" "dist-ohos/Pacer-${PACER_VERSION}-harmonyos-arm64-unsigned.hap"
+
+          APP_FILE=$(find harmonyos/build -type f -name "*.app" | head -n 1 || true)
+          if [ -n "$APP_FILE" ]; then
+            cp -v "$APP_FILE" "dist-ohos/Pacer-${PACER_VERSION}-harmonyos-arm64-unsigned.app"
+          fi
+
+          (cd dist-ohos && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -lh dist-ohos/
+
+      - name: Upload HarmonyOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pacer-harmonyos-arm64
+          path: pacergrip/dist-ohos/*
+          retention-days: 30
+          if-no-files-found: error

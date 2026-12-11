@@ -1,6 +1,7 @@
-name: Release Pacer (Windows & macOS)
+name: Release Pacer (Windows, macOS & HarmonyOS)
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'pacer-v*'
@@ -175,13 +176,130 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  build-harmonyos:
+    name: Build Pacer (HarmonyOS arm64 HAP & APP - PC/Tablet/Phone)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: pacergrip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1-mesa-dev
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: pacergrip/ui/package-lock.json
+
+      - name: Build UI bundle and stage into HarmonyOS rawfile
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./ui/package.json').version")
+          echo "PACER_VERSION=$VERSION" >> "$GITHUB_ENV"
+          (cd ui && npm ci && npm run build)
+          rm -rf harmonyos/entry/src/main/resources/rawfile/web
+          mkdir -p harmonyos/entry/src/main/resources/rawfile/web
+          cp -r ui/dist/* harmonyos/entry/src/main/resources/rawfile/web/
+
+      - name: Setup Rust toolchain (aarch64-unknown-linux-ohos)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
+
+      - name: Cache Rust dependencies (OHOS)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: pacergrip/crates/pacer-ohos -> target
+          shared-key: pacergrip-ohos-release
+
+      - name: Setup HarmonyOS NEXT CLI & SDK
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: '6.1.1.280'
+          cache: true
+
+      - name: Cross-compile Rust N-API Engine (libpacer_ohos.so)
+        run: |
+          set -euo pipefail
+          WRAPPER_DIR="$PWD/.ohos-cc"
+          mkdir -p "$WRAPPER_DIR"
+          cat > "$WRAPPER_DIR/ohos-clang" <<EOF
+          #!/usr/bin/env bash
+          exec "$OHOS_NDK_HOME/native/llvm/bin/clang" --target=aarch64-linux-ohos --sysroot="$OHOS_NDK_HOME/native/sysroot" "\$@"
+          EOF
+          cat > "$WRAPPER_DIR/ohos-clang++" <<EOF
+          #!/usr/bin/env bash
+          exec "$OHOS_NDK_HOME/native/llvm/bin/clang++" --target=aarch64-linux-ohos --sysroot="$OHOS_NDK_HOME/native/sysroot" "\$@"
+          EOF
+          chmod +x "$WRAPPER_DIR/ohos-clang" "$WRAPPER_DIR/ohos-clang++"
+
+          export CC_aarch64_unknown_linux_ohos="$WRAPPER_DIR/ohos-clang"
+          export CXX_aarch64_unknown_linux_ohos="$WRAPPER_DIR/ohos-clang++"
+          export AR_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/native/llvm/bin/llvm-ar"
+          export RANLIB_aarch64_unknown_linux_ohos="$OHOS_NDK_HOME/native/llvm/bin/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$WRAPPER_DIR/ohos-clang"
+
+          cargo build \
+            --manifest-path crates/pacer-ohos/Cargo.toml \
+            --target-dir crates/pacer-ohos/target \
+            --release \
+            --target aarch64-unknown-linux-ohos
+
+          mkdir -p harmonyos/entry/libs/arm64-v8a
+          cp crates/pacer-ohos/target/aarch64-unknown-linux-ohos/release/libpacer_ohos.so \
+             harmonyos/entry/libs/arm64-v8a/libpacer_ohos.so
+          ls -lh harmonyos/entry/libs/arm64-v8a/libpacer_ohos.so
+
+      - name: Build HarmonyOS Release HAP & APP packages
+        run: |
+          set -euo pipefail
+          cd harmonyos
+          ohpm install --all || true
+          hvigorw --no-daemon assembleHap --mode module -p product=default -p buildMode=release
+          hvigorw --no-daemon assembleApp --mode project -p product=default -p buildMode=release
+
+      - name: Collect HarmonyOS HAP & APP artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist-ohos
+          HAP_FILE=$(find harmonyos/entry/build -type f -name "*.hap" | head -n 1)
+          if [ -z "$HAP_FILE" ]; then
+            echo "Expected .hap package not found under harmonyos/entry/build" >&2
+            exit 1
+          fi
+          cp -v "$HAP_FILE" "dist-ohos/Pacer-${PACER_VERSION}-harmonyos-arm64-unsigned.hap"
+
+          APP_FILE=$(find harmonyos/build -type f -name "*.app" | head -n 1 || true)
+          if [ -n "$APP_FILE" ]; then
+            cp -v "$APP_FILE" "dist-ohos/Pacer-${PACER_VERSION}-harmonyos-arm64-unsigned.app"
+          fi
+          ls -lh dist-ohos/
+
+      - name: Upload HarmonyOS Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-harmonyos-arm64
+          path: pacergrip/dist-ohos/*
+          retention-days: 30
+          if-no-files-found: error
+
   publish-release:
     name: Publish Unified Multi-Platform GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-harmonyos]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Windows & macOS Release artifacts
+      - name: Download Windows, macOS & HarmonyOS Release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -191,29 +309,30 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          sha256sum *.exe *.dmg *.hap *.app > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Pacer ${{ github.ref_name }} (Windows & macOS)"
+          name: "Pacer ${{ github.ref_name }} (Windows, macOS & HarmonyOS)"
           draft: false
           prerelease: false
           generate_release_notes: true
           body: |
-            ## Pacer `${{ github.ref_name }}` — 原生多平台数据库桌面 IDE (Windows & macOS)
+            ## Pacer `${{ github.ref_name }}` — 原生多平台数据库桌面与鸿蒙 IDE (Windows / macOS / HarmonyOS)
 
             ### 下载说明 / Downloads
 
             | 平台 / Platform | 安装包 / Artifact | 说明 / Notes |
             | :--- | :--- | :--- |
+            | **HarmonyOS 鸿蒙（PC / 平板 / 手机）** | `Pacer-*-harmonyos-arm64-unsigned.hap` / `.app` | 纯血鸿蒙 `arm64` 原生 Rust N-API 数据库引擎包（支持直连 SQLite/MySQL/PG/Redis/SQL Server/ClickHouse；正式签名上架包通过华为 AGC 发布） |
             | **macOS Apple Silicon (M1–M4)** | `Pacer_*_aarch64.dmg` | 原生 ARM64 `.app` 镜像，拖入「应用程序 / Applications」即可 |
             | **macOS Intel (x86_64)** | `Pacer_*_x64.dmg` | Intel Mac 原生镜像，拖入「应用程序 / Applications」即可 |
             | **Windows x64（安装版）** | `Pacer_*_x64-setup.exe` | NSIS 安装包（简中/英文向导，自动引导安装 WebView2） |
             | **Windows x64（绿色便携版）** | `Pacer-windows-x64-portable.exe` | 免安装单文件版，双击即用 |
-            | **完整性校验 / Checksums** | `SHA256SUMS.txt` | Windows & macOS 全量资产 SHA-256 校验清单 |
+            | **完整性校验 / Checksums** | `SHA256SUMS.txt` | Windows / macOS / HarmonyOS 全量资产 SHA-256 校验清单 |
 
             > **macOS 首次启动提示（未经过 Apple 公证的开源构建）**：
             > 若 macOS 提示“无法验证开发者”或“已损坏，无法打开”，请在终端执行以下命令解除隔离属性后重新打开：

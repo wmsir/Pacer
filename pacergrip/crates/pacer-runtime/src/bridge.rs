@@ -1,0 +1,1070 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::runtime::Runtime;
+
+use pacer_core::DbEngineType;
+
+use crate::commands::{
+    self, AppState, ConnectionDraft, EventSink, ProjectDraft, SqlDumpRequest,
+};
+
+const MAX_STREAM_QUEUE: usize = 8192;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub payload: Value,
+}
+
+#[derive(Default)]
+struct ClientQueue {
+    /// Stream chunks & progress events (bounded to avoid unbounded memory growth if UI stalls).
+    stream: VecDeque<BridgeEvent>,
+    /// Control events (`cmd-result`, `ohos-dialog-result`, `open-file`, etc.) — never dropped.
+    control: VecDeque<BridgeEvent>,
+}
+
+impl ClientQueue {
+    fn push_stream(&mut self, event: BridgeEvent) {
+        if self.stream.len() >= MAX_STREAM_QUEUE {
+            self.stream.pop_front();
+        }
+        self.stream.push_back(event);
+    }
+
+    fn push_control(&mut self, event: BridgeEvent) {
+        self.control.push_back(event);
+    }
+
+    fn drain(&mut self) -> Vec<BridgeEvent> {
+        let mut out = Vec::with_capacity(self.stream.len() + self.control.len());
+        // Always drain stream chunks before control results so final `cmd-result` arrives strictly
+        // after all `stream-event` chunks for the same request.
+        while let Some(ev) = self.stream.pop_front() {
+            out.push(ev);
+        }
+        while let Some(ev) = self.control.pop_front() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+pub struct BridgeRuntime {
+    pub rt: Runtime,
+    pub state: Arc<AppState>,
+    pub data_dir: PathBuf,
+    pub exports_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    clients: Arc<StdMutex<HashMap<String, ClientQueue>>>,
+}
+
+static GLOBAL_BRIDGE_RUNTIME: OnceLock<Result<BridgeRuntime, String>> = OnceLock::new();
+
+fn push_event_to_clients(
+    clients: &Arc<StdMutex<HashMap<String, ClientQueue>>>,
+    target_client: Option<&str>,
+    event_type: &str,
+    payload: Value,
+    is_stream: bool,
+) {
+    let ev = BridgeEvent {
+        event_type: event_type.to_string(),
+        payload,
+    };
+    if let Ok(mut map) = clients.lock() {
+        let push = |q: &mut ClientQueue, item: BridgeEvent| {
+            if is_stream {
+                q.push_stream(item);
+            } else {
+                q.push_control(item);
+            }
+        };
+        if let Some(cid) = target_client {
+            if let Some(q) = map.get_mut(cid) {
+                push(q, ev);
+            } else if let Some(main_q) = map.get_mut("main") {
+                push(main_q, ev);
+            } else {
+                let mut q = ClientQueue::default();
+                push(&mut q, ev);
+                map.insert("main".to_string(), q);
+            }
+        } else {
+            if map.is_empty() {
+                map.insert("main".to_string(), ClientQueue::default());
+            }
+            for q in map.values_mut() {
+                push(q, ev.clone());
+            }
+        }
+    }
+}
+
+impl BridgeRuntime {
+    pub fn new(
+        data_dir: PathBuf,
+        exports_dir: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Result<Self, String> {
+        pacer_drivers::ensure_tls_provider();
+        let rt = Runtime::new().map_err(|e| format!("初始化 Tokio 运行时失败: {e}"))?;
+        let _ = std::fs::create_dir_all(&data_dir);
+        for sub in ["consoles", "plugins", "docs", "exports"] {
+            let _ = std::fs::create_dir_all(data_dir.join(sub));
+        }
+        let _ = std::fs::create_dir_all(&exports_dir);
+        let _ = std::fs::create_dir_all(&cache_dir);
+
+        let state = Arc::new(AppState::new(data_dir.clone(), false));
+        let clients: Arc<StdMutex<HashMap<String, ClientQueue>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        if let Ok(mut map) = clients.lock() {
+            map.insert("main".to_string(), ClientQueue::default());
+        }
+
+        // Background maintenance loop: flush dirty query history & evict idle DB pools.
+        let bg_state = Arc::clone(&state);
+        rt.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ticks: u32 = 0;
+            loop {
+                interval.tick().await;
+                ticks = ticks.wrapping_add(1);
+                bg_state.flush_dirty_history().await;
+                if ticks.is_multiple_of(30) {
+                    let _ = bg_state.evict_idle_backends().await;
+                }
+            }
+        });
+
+        Ok(Self {
+            rt,
+            state,
+            data_dir,
+            exports_dir,
+            cache_dir,
+            clients,
+        })
+    }
+
+    pub fn register_client(&self, client_id: &str) {
+        let cid = if client_id.trim().is_empty() {
+            "main"
+        } else {
+            client_id.trim()
+        };
+        if let Ok(mut map) = self.clients.lock() {
+            map.entry(cid.to_string()).or_default();
+        }
+    }
+
+    pub fn unregister_client(&self, client_id: &str) {
+        let cid = client_id.trim();
+        if cid.is_empty() || cid == "main" {
+            return;
+        }
+        if let Ok(mut map) = self.clients.lock() {
+            map.remove(cid);
+        }
+    }
+
+    pub fn emit_event(&self, target_client: Option<&str>, event_type: &str, payload: Value) {
+        push_event_to_clients(&self.clients, target_client, event_type, payload, false);
+    }
+
+    pub fn approve_external_path(&self, kind: &str, raw_path: &str) -> Result<String, String> {
+        self.state.approve_dialog_path(kind, Path::new(raw_path))
+    }
+
+    pub fn poll_events_for(&self, client_id: &str) -> String {
+        let cid = if client_id.trim().is_empty() {
+            "main"
+        } else {
+            client_id.trim()
+        };
+        let events = if let Ok(mut map) = self.clients.lock() {
+            map.get_mut(cid).map(ClientQueue::drain).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn start_command(
+        &self,
+        client_id: &str,
+        request_id: &str,
+        cmd: &str,
+        payload_json: &str,
+    ) {
+        let cid = if client_id.trim().is_empty() {
+            "main".to_string()
+        } else {
+            client_id.trim().to_string()
+        };
+        let req_id = request_id.to_string();
+        let cmd_name = cmd.to_string();
+        let payload_str = payload_json.to_string();
+        let state = Arc::clone(&self.state);
+        let clients = Arc::clone(&self.clients);
+
+        self.rt.spawn(async move {
+            let result = dispatch_command(
+                &state,
+                &clients,
+                &cid,
+                &req_id,
+                &cmd_name,
+                &payload_str,
+            )
+            .await;
+
+            let payload = match result {
+                Ok(data) => json!({ "id": req_id, "ok": true, "data": data }),
+                Err(error) => json!({ "id": req_id, "ok": false, "error": error }),
+            };
+            push_event_to_clients(&clients, Some(&cid), "cmd-result", payload, false);
+        });
+    }
+
+    pub fn invoke_command_sync(&self, client_id: &str, cmd: &str, payload_json: &str) -> String {
+        let cid = if client_id.trim().is_empty() {
+            "main"
+        } else {
+            client_id.trim()
+        };
+        let state = Arc::clone(&self.state);
+        let clients = Arc::clone(&self.clients);
+        let res = self.rt.block_on(dispatch_command(
+            &state,
+            &clients,
+            cid,
+            "sync",
+            cmd,
+            payload_json,
+        ));
+        match res {
+            Ok(data) => json!({ "ok": true, "data": data }).to_string(),
+            Err(error) => json!({ "ok": false, "error": error }).to_string(),
+        }
+    }
+}
+
+pub fn init_global_runtime(
+    data_dir: Option<String>,
+    exports_dir: Option<String>,
+    cache_dir: Option<String>,
+) -> Result<(), String> {
+    let res = GLOBAL_BRIDGE_RUNTIME.get_or_init(|| {
+        let base_data = data_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("pacer-ohos"));
+        let base_exports = exports_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base_data.join("exports"));
+        let base_cache = cache_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base_data.join("cache"));
+        BridgeRuntime::new(base_data, base_exports, base_cache)
+    });
+    match res {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+pub fn get_global_runtime() -> Result<&'static BridgeRuntime, String> {
+    match GLOBAL_BRIDGE_RUNTIME.get() {
+        Some(Ok(rt)) => Ok(rt),
+        Some(Err(e)) => Err(e.clone()),
+        None => Err("Pacer native runtime is not initialized".to_string()),
+    }
+}
+
+fn parse_args<T: for<'de> Deserialize<'de>>(payload_json: &str) -> Result<T, String> {
+    let trimmed = payload_json.trim();
+    let json_src = if trimmed.is_empty() { "{}" } else { trimmed };
+    serde_json::from_str::<T>(json_src).map_err(|e| format!("参数解析失败: {e}"))
+}
+
+fn to_value<T: Serialize>(v: T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| format!("结果序列化失败: {e}"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveProjectArgs {
+    draft: ProjectDraft,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectIdArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssignConnProjectArgs {
+    profile_id: String,
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveConnectionArgs {
+    draft: ConnectionDraft,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileIdArgs {
+    profile_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfilePasswordArgs {
+    profile_id: String,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DemoSqliteArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportDbeaverPathArgs {
+    path: String,
+    #[serde(default)]
+    include_passwords: Option<bool>,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportDbeaverTextArgs {
+    text: String,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportDbeaverJsonArgs {
+    #[serde(default)]
+    profile_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportDbeaverDbpArgs {
+    path: String,
+    #[serde(default = "default_true")]
+    include_passwords: bool,
+    #[serde(default)]
+    profile_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportDbeaverFolderArgs {
+    dir_path: String,
+    #[serde(default = "default_true")]
+    include_passwords: bool,
+    #[serde(default)]
+    profile_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportConnectionsXlsxArgs {
+    path: String,
+    #[serde(default)]
+    include_passwords: Option<bool>,
+    #[serde(default)]
+    profile_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportRowsXlsxArgs {
+    path: String,
+    sheet_name: String,
+    columns: Vec<String>,
+    rows: Vec<BTreeMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileDbArgs {
+    profile_id: String,
+    db_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileDbTableArgs {
+    profile_id: String,
+    db_name: String,
+    table_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecuteSqlArgs {
+    profile_id: String,
+    #[serde(default)]
+    db_name: Option<String>,
+    sql: String,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    query_id: Option<String>,
+    #[serde(default)]
+    timeout_sec: Option<u32>,
+    #[serde(default)]
+    skip_history: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExplainSqlArgs {
+    profile_id: String,
+    db_name: String,
+    sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalyzeSqlArgs {
+    sql: String,
+    db_type: DbEngineType,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryIdArgs {
+    query_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetTxModeArgs {
+    profile_id: String,
+    manual: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormatSqlArgs {
+    sql: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractCursorArgs {
+    sql: String,
+    cursor_offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtractMarkdownArgs {
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenTextFileArgs {
+    path: String,
+    #[serde(default)]
+    encoding_override: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveTextFileArgs {
+    path: String,
+    content: String,
+    encoding: String,
+    line_ending: String,
+    with_bom: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirPathArgs {
+    dir_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PathArgs {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveConsoleScratchArgs {
+    file_name: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchObjectsArgs {
+    profile_id: String,
+    db_name: String,
+    query: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportSqlDumpArgs {
+    req: SqlDumpRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryIdArgs {
+    history_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadXlsxSheetArgs {
+    path: String,
+    #[serde(default)]
+    sheet_name: Option<String>,
+    #[serde(default)]
+    max_rows: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunSqlFileArgs {
+    profile_id: String,
+    #[serde(default)]
+    db_name: Option<String>,
+    path: String,
+    continue_on_error: bool,
+    #[serde(default)]
+    query_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportQueryToFileArgs {
+    profile_id: String,
+    #[serde(default)]
+    db_name: Option<String>,
+    sql: String,
+    format: String,
+    path: String,
+    #[serde(default)]
+    sheet_name: Option<String>,
+    #[serde(default)]
+    query_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckAppUpdateArgs {
+    #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default)]
+    locale: Option<String>,
+    #[serde(default)]
+    trigger: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenExternalUrlArgs {
+    url: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn dispatch_command(
+    state: &Arc<AppState>,
+    clients: &Arc<StdMutex<HashMap<String, ClientQueue>>>,
+    client_id: &str,
+    request_id: &str,
+    cmd: &str,
+    payload_json: &str,
+) -> Result<Value, String> {
+    match cmd {
+        "get_workspace_info_cmd" => to_value(commands::get_workspace_info_cmd(state)),
+        "save_console_scratch_cmd" => {
+            let a: SaveConsoleScratchArgs = parse_args(payload_json)?;
+            to_value(commands::save_console_scratch_cmd(state, a.file_name, a.content).await?)
+        }
+        "list_local_plugins_cmd" => to_value(commands::list_local_plugins_cmd(state).await?),
+        "create_sample_plugin_cmd" => to_value(commands::create_sample_plugin_cmd(state).await?),
+        "list_projects_cmd" => to_value(commands::list_projects_cmd(state)?),
+        "save_project_cmd" => {
+            let a: SaveProjectArgs = parse_args(payload_json)?;
+            to_value(commands::save_project_cmd(state, a.draft)?)
+        }
+        "delete_project_cmd" => {
+            let a: ProjectIdArgs = parse_args(payload_json)?;
+            to_value(commands::delete_project_cmd(state, a.project_id)?)
+        }
+        "assign_connection_project_cmd" => {
+            let a: AssignConnProjectArgs = parse_args(payload_json)?;
+            to_value(commands::assign_connection_project_cmd(
+                state,
+                a.profile_id,
+                a.project_id,
+            )?)
+        }
+        "list_connections" => to_value(commands::list_connections(state)?),
+        "save_connection" => {
+            let a: SaveConnectionArgs = parse_args(payload_json)?;
+            to_value(commands::save_connection(state, a.draft, a.password).await?)
+        }
+        "delete_connection" => {
+            let a: ProfileIdArgs = parse_args(payload_json)?;
+            commands::delete_connection(state, a.profile_id).await?;
+            Ok(Value::Null)
+        }
+        "test_connection_cmd" => {
+            let a: ProfilePasswordArgs = parse_args(payload_json)?;
+            to_value(commands::test_connection_cmd(state, a.profile_id, a.password).await?)
+        }
+        "disconnect_connection_cmd" => {
+            let a: ProfileIdArgs = parse_args(payload_json)?;
+            to_value(commands::disconnect_connection_cmd(state, a.profile_id).await?)
+        }
+        "list_active_connections_cmd" => {
+            to_value(commands::list_active_connections_cmd(state).await?)
+        }
+        "test_connection_draft_cmd" => {
+            let a: SaveConnectionArgs = parse_args(payload_json)?;
+            to_value(commands::test_connection_draft_cmd(state, a.draft, a.password).await?)
+        }
+        "create_demo_sqlite_connection" => {
+            let a: DemoSqliteArgs = parse_args(payload_json)?;
+            to_value(commands::create_demo_sqlite_connection(state, a.project_id).await?)
+        }
+        "discover_dbeaver_cmd" => to_value(commands::discover_dbeaver_cmd().await),
+        "import_dbeaver_path_cmd" => {
+            let a: ImportDbeaverPathArgs = parse_args(payload_json)?;
+            to_value(
+                commands::import_dbeaver_path_cmd(state, a.path, a.include_passwords, a.project_id)
+                    .await?,
+            )
+        }
+        "import_dbeaver_text_cmd" => {
+            let a: ImportDbeaverTextArgs = parse_args(payload_json)?;
+            to_value(commands::import_dbeaver_text_cmd(state, a.text, a.project_id).await?)
+        }
+        "export_dbeaver_json_cmd" => {
+            let a: ExportDbeaverJsonArgs = parse_args(payload_json)?;
+            to_value(commands::export_dbeaver_json_cmd(state, a.profile_ids).await?)
+        }
+        "export_dbeaver_dbp_cmd" => {
+            let a: ExportDbeaverDbpArgs = parse_args(payload_json)?;
+            to_value(
+                commands::export_dbeaver_dbp_cmd(state, a.path, a.include_passwords, a.profile_ids)
+                    .await?,
+            )
+        }
+        "export_dbeaver_folder_cmd" => {
+            let a: ExportDbeaverFolderArgs = parse_args(payload_json)?;
+            to_value(
+                commands::export_dbeaver_folder_cmd(
+                    state,
+                    a.dir_path,
+                    a.include_passwords,
+                    a.profile_ids,
+                )
+                .await?,
+            )
+        }
+        "export_connections_xlsx_cmd" => {
+            let a: ExportConnectionsXlsxArgs = parse_args(payload_json)?;
+            to_value(
+                commands::export_connections_xlsx_cmd(
+                    state,
+                    a.path,
+                    a.include_passwords,
+                    a.profile_ids,
+                )
+                .await?,
+            )
+        }
+        "export_rows_xlsx_cmd" => {
+            let a: ExportRowsXlsxArgs = parse_args(payload_json)?;
+            to_value(
+                commands::export_rows_xlsx_cmd(state, a.path, a.sheet_name, a.columns, a.rows)
+                    .await?,
+            )
+        }
+        "list_databases_cmd" => {
+            let a: ProfilePasswordArgs = parse_args(payload_json)?;
+            to_value(commands::list_databases_cmd(state, a.profile_id, a.password).await?)
+        }
+        "list_databases_draft_cmd" => {
+            let a: SaveConnectionArgs = parse_args(payload_json)?;
+            to_value(commands::list_databases_draft_cmd(state, a.draft, a.password).await?)
+        }
+        "list_tables_cmd" => {
+            let a: ProfileDbArgs = parse_args(payload_json)?;
+            to_value(commands::list_tables_cmd(state, a.profile_id, a.db_name).await?)
+        }
+        "list_columns_cmd" => {
+            let a: ProfileDbTableArgs = parse_args(payload_json)?;
+            to_value(
+                commands::list_columns_cmd(state, a.profile_id, a.db_name, a.table_name).await?,
+            )
+        }
+        "list_indexes_cmd" => {
+            let a: ProfileDbTableArgs = parse_args(payload_json)?;
+            to_value(
+                commands::list_indexes_cmd(state, a.profile_id, a.db_name, a.table_name).await?,
+            )
+        }
+        "list_foreign_keys_cmd" => {
+            let a: ProfileDbTableArgs = parse_args(payload_json)?;
+            to_value(
+                commands::list_foreign_keys_cmd(state, a.profile_id, a.db_name, a.table_name)
+                    .await?,
+            )
+        }
+        "list_routines_cmd" => {
+            let a: ProfileDbArgs = parse_args(payload_json)?;
+            to_value(commands::list_routines_cmd(state, a.profile_id, a.db_name).await?)
+        }
+        "get_table_ddl_cmd" => {
+            let a: ProfileDbTableArgs = parse_args(payload_json)?;
+            to_value(
+                commands::get_table_ddl_cmd(state, a.profile_id, a.db_name, a.table_name).await?,
+            )
+        }
+        "execute_sql_cmd" => {
+            let a: ExecuteSqlArgs = parse_args(payload_json)?;
+            let clients_c = Arc::clone(clients);
+            let cid = client_id.to_string();
+            let rid = request_id.to_string();
+            let sink = EventSink::new(move |chunk| {
+                let data = serde_json::to_value(chunk).map_err(|e| e.to_string())?;
+                push_event_to_clients(
+                    &clients_c,
+                    Some(&cid),
+                    "stream-event",
+                    json!({ "id": rid, "channel": "query-chunk", "data": data }),
+                    true,
+                );
+                Ok(())
+            });
+            to_value(
+                commands::execute_sql_cmd(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.sql,
+                    a.limit,
+                    a.query_id,
+                    a.timeout_sec,
+                    a.skip_history,
+                    sink,
+                )
+                .await?,
+            )
+        }
+        "run_sql_file_cmd" => {
+            let a: RunSqlFileArgs = parse_args(payload_json)?;
+            let clients_c = Arc::clone(clients);
+            let cid = client_id.to_string();
+            let rid = request_id.to_string();
+            let sink = EventSink::new(move |progress| {
+                let data = serde_json::to_value(progress).map_err(|e| e.to_string())?;
+                push_event_to_clients(
+                    &clients_c,
+                    Some(&cid),
+                    "stream-event",
+                    json!({ "id": rid, "channel": "sql-file-progress", "data": data }),
+                    true,
+                );
+                Ok(())
+            });
+            to_value(
+                commands::run_sql_file_cmd(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.path,
+                    a.continue_on_error,
+                    a.query_id,
+                    sink,
+                )
+                .await?,
+            )
+        }
+        "export_query_to_file_cmd" => {
+            let a: ExportQueryToFileArgs = parse_args(payload_json)?;
+            let clients_c = Arc::clone(clients);
+            let cid = client_id.to_string();
+            let rid = request_id.to_string();
+            let sink = EventSink::new(move |progress| {
+                let data = serde_json::to_value(progress).map_err(|e| e.to_string())?;
+                push_event_to_clients(
+                    &clients_c,
+                    Some(&cid),
+                    "stream-event",
+                    json!({ "id": rid, "channel": "query-export-progress", "data": data }),
+                    true,
+                );
+                Ok(())
+            });
+            to_value(
+                commands::export_query_to_file_cmd(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.sql,
+                    a.format,
+                    a.path,
+                    a.sheet_name,
+                    a.query_id,
+                    sink,
+                )
+                .await?,
+            )
+        }
+        "cancel_query_cmd" => {
+            let a: QueryIdArgs = parse_args(payload_json)?;
+            to_value(commands::cancel_query_cmd(state, a.query_id).await?)
+        }
+        "get_transaction_status_cmd" => {
+            let a: ProfileIdArgs = parse_args(payload_json)?;
+            to_value(commands::get_transaction_status_cmd(state, a.profile_id).await?)
+        }
+        "set_transaction_mode_cmd" => {
+            let a: SetTxModeArgs = parse_args(payload_json)?;
+            to_value(commands::set_transaction_mode_cmd(state, a.profile_id, a.manual).await?)
+        }
+        "commit_transaction_cmd" => {
+            let a: ProfileIdArgs = parse_args(payload_json)?;
+            to_value(commands::commit_transaction_cmd(state, a.profile_id).await?)
+        }
+        "rollback_transaction_cmd" => {
+            let a: ProfileIdArgs = parse_args(payload_json)?;
+            to_value(commands::rollback_transaction_cmd(state, a.profile_id).await?)
+        }
+        "explain_sql_cmd" => {
+            let a: ExplainSqlArgs = parse_args(payload_json)?;
+            to_value(commands::explain_sql_cmd(state, a.profile_id, a.db_name, a.sql).await?)
+        }
+        "analyze_sql_cmd" => {
+            let a: AnalyzeSqlArgs = parse_args(payload_json)?;
+            to_value(commands::analyze_sql_cmd(a.sql, a.db_type).await?)
+        }
+        "format_sql_cmd" => {
+            let a: FormatSqlArgs = parse_args(payload_json)?;
+            to_value(commands::format_sql_cmd(a.sql).await?)
+        }
+        "extract_statement_at_cursor_cmd" => {
+            let a: ExtractCursorArgs = parse_args(payload_json)?;
+            to_value(commands::extract_statement_at_cursor_cmd(a.sql, a.cursor_offset).await?)
+        }
+        "extract_markdown_sql_blocks_cmd" => {
+            let a: ExtractMarkdownArgs = parse_args(payload_json)?;
+            to_value(commands::extract_markdown_sql_blocks_cmd(a.content).await?)
+        }
+        "open_text_file_cmd" => {
+            let a: OpenTextFileArgs = parse_args(payload_json)?;
+            to_value(commands::open_text_file_cmd(state, a.path, a.encoding_override).await?)
+        }
+        "save_text_file_cmd" => {
+            let a: SaveTextFileArgs = parse_args(payload_json)?;
+            to_value(
+                commands::save_text_file_cmd(
+                    state,
+                    a.path,
+                    a.content,
+                    a.encoding,
+                    a.line_ending,
+                    a.with_bom,
+                )
+                .await?,
+            )
+        }
+        "list_workspace_files_cmd" => {
+            let a: DirPathArgs = parse_args(payload_json)?;
+            to_value(commands::list_workspace_files_cmd(state, a.dir_path).await?)
+        }
+        "create_demo_markdown_file_cmd" => {
+            to_value(commands::create_demo_markdown_file_cmd(state).await?)
+        }
+        "reveal_in_explorer_cmd" => {
+            let a: PathArgs = parse_args(payload_json)?;
+            commands::reveal_in_explorer_cmd(state, a.path).await?;
+            Ok(Value::Null)
+        }
+        "list_query_history_cmd" => to_value(commands::list_query_history_cmd(state)?),
+        "toggle_history_pin_cmd" => {
+            let a: HistoryIdArgs = parse_args(payload_json)?;
+            to_value(commands::toggle_history_pin_cmd(state, a.history_id).await?)
+        }
+        "delete_history_entry_cmd" => {
+            let a: HistoryIdArgs = parse_args(payload_json)?;
+            to_value(commands::delete_history_entry_cmd(state, a.history_id).await?)
+        }
+        "list_extensions_cmd" => to_value(commands::list_extensions_cmd(state)),
+        "search_objects_cmd" => {
+            let a: SearchObjectsArgs = parse_args(payload_json)?;
+            to_value(
+                commands::search_objects_cmd(state, a.profile_id, a.db_name, a.query).await?,
+            )
+        }
+        "export_sql_dump_cmd" => {
+            let a: ExportSqlDumpArgs = parse_args(payload_json)?;
+            to_value(commands::export_sql_dump_cmd(state, a.req).await?)
+        }
+        "read_xlsx_sheet_cmd" => {
+            let a: ReadXlsxSheetArgs = parse_args(payload_json)?;
+            to_value(
+                commands::read_xlsx_sheet_cmd(state, a.path, a.sheet_name, a.max_rows).await?,
+            )
+        }
+        "check_app_update_cmd" => {
+            let a: CheckAppUpdateArgs = parse_args(payload_json)?;
+            to_value(
+                commands::check_app_update_cmd(state, a.server_url, a.locale, a.trigger).await?,
+            )
+        }
+        "open_external_url_cmd" => {
+            let a: OpenExternalUrlArgs = parse_args(payload_json)?;
+            commands::open_external_url_cmd(a.url).await?;
+            Ok(Value::Null)
+        }
+        other => Err(format!("未知原生命令: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_bridge_runtime_demo_sqlite_async_streaming_and_approvals() {
+        let base = std::env::temp_dir().join(format!("pacer_ohos_bridge_{}", Uuid::new_v4()));
+        let exports = base.join("exports");
+        let cache = base.join("cache");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let rt = BridgeRuntime::new(base.clone(), exports, cache).expect("bridge runtime init");
+        rt.register_client("main");
+
+        // 1. Create Demo SQLite connection via sync invocation
+        let demo_raw = rt.invoke_command_sync("main", "create_demo_sqlite_connection", "{}");
+        let demo_val: Value = serde_json::from_str(&demo_raw).unwrap();
+        assert_eq!(demo_val["ok"], json!(true), "demo create failed: {demo_raw}");
+        let profile_id = demo_val["data"]["id"].as_str().unwrap().to_string();
+
+        // 2. Execute SQL via non-blocking start_command and verify chunk + cmd-result order
+        let req_id = "req-sql-1";
+        let args = json!({
+            "profileId": profile_id,
+            "dbName": "main",
+            "sql": "SELECT id, full_name FROM customers ORDER BY id LIMIT 5;",
+            "limit": 100
+        })
+        .to_string();
+        rt.start_command("main", req_id, "execute_sql_cmd", &args);
+
+        let mut all_events = Vec::new();
+        for _ in 0..100 {
+            let polled: Vec<BridgeEvent> =
+                serde_json::from_str(&rt.poll_events_for("main")).unwrap();
+            let got_done = polled.iter().any(|e| {
+                e.event_type == "cmd-result" && e.payload["id"].as_str() == Some(req_id)
+            });
+            all_events.extend(polled);
+            if got_done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let stream_pos = all_events
+            .iter()
+            .position(|e| {
+                e.event_type == "stream-event"
+                    && e.payload["id"].as_str() == Some(req_id)
+                    && e.payload["channel"].as_str() == Some("query-chunk")
+            })
+            .expect("expected at least one query-chunk stream event");
+        let done_pos = all_events
+            .iter()
+            .position(|e| {
+                e.event_type == "cmd-result" && e.payload["id"].as_str() == Some(req_id)
+            })
+            .expect("expected cmd-result event");
+        assert!(
+            stream_pos < done_pos,
+            "stream chunks must arrive strictly before cmd-result"
+        );
+        assert_eq!(all_events[done_pos].payload["ok"], json!(true));
+        assert!(
+            all_events[done_pos].payload["data"]["totalRows"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+
+        // 3. Approve an external staged file and read/save via runtime commands
+        let staged = base.join("cache").join("sample.sql");
+        std::fs::write(&staged, "SELECT 42 AS answer;\n").unwrap();
+        let approved = rt
+            .approve_external_path("openTextFile", &staged.to_string_lossy())
+            .expect("approve staged file");
+        let opened_raw = rt.invoke_command_sync(
+            "main",
+            "open_text_file_cmd",
+            &json!({ "path": approved }).to_string(),
+        );
+        let opened: Value = serde_json::from_str(&opened_raw).unwrap();
+        assert_eq!(opened["ok"], json!(true));
+        assert!(opened["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("SELECT 42"));
+
+        // 4. Reject protected storage files in approve_external_path
+        let cred = base.join("credentials.dat");
+        std::fs::write(&cred, b"secret").unwrap();
+        assert!(rt
+            .approve_external_path("openTextFile", &cred.to_string_lossy())
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -4438,3 +4438,197 @@ table.dg-grid-fixed th.virtual-spacer-cell {
   color: var(--accent);
   vertical-align: middle;
 }
+
+/* ==================== HarmonyOS & PC / Tablet / Phone Responsive Layout ==================== */
+.responsive-drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.36);
+  z-index: 44;
+  backdrop-filter: blur(1px);
+}
+
+.mobile-bottom-nav {
+  display: none;
+}
+
+.ide-shell.is-ohos {
+  height: 100dvh;
+}
+
+/* Tablet layout (768px - 1079px): slide-over drawers + compact top chrome */
+.ide-shell.is-tablet .ide-body {
+  position: relative;
+}
+
+.ide-shell.is-tablet .ide-header {
+  height: auto;
+  min-height: 40px;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 8px;
+}
+
+.ide-shell.is-tablet .header-center {
+  order: 3;
+  flex: 1 1 100%;
+  justify-content: flex-start;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ide-shell.is-tablet .tool-window.left,
+.ide-shell.is-tablet .tool-window.right {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 46;
+  width: min(320px, 78vw) !important;
+  box-shadow: var(--shadow-popup);
+}
+
+.ide-shell.is-tablet .tool-window.left {
+  left: 38px;
+}
+
+.ide-shell.is-tablet .tool-window.right {
+  right: 38px;
+}
+
+.ide-shell.is-tablet .resizer-v {
+  display: none;
+}
+
+.ide-shell.is-tablet .modal-card {
+  max-width: 94vw !important;
+  max-height: 90dvh !important;
+}
+
+/* Phone layout (< 768px): focused single-pane IDE with bottom navigation tabs */
+.ide-shell.is-phone .ide-header {
+  height: auto;
+  min-height: 44px;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.ide-shell.is-phone .header-left .top-menubar,
+.ide-shell.is-phone .header-right {
+  display: none;
+}
+
+.ide-shell.is-phone .header-left {
+  flex: 0 0 auto;
+}
+
+.ide-shell.is-phone .header-center {
+  flex: 1 1 100%;
+  min-width: 0;
+  justify-content: flex-start;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ide-shell.is-phone .run-widget {
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ide-shell.is-phone .tool-stripe,
+.ide-shell.is-phone .resizer-v,
+.ide-shell.is-phone .resizer-h {
+  display: none;
+}
+
+.ide-shell.is-phone .ide-body {
+  position: relative;
+  overflow: hidden;
+}
+
+.ide-shell.is-phone .tool-window.left,
+.ide-shell.is-phone .tool-window.right {
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  z-index: 30;
+  border: none;
+}
+
+.ide-shell.is-phone[data-mobile-pane='database'] .center-col,
+.ide-shell.is-phone[data-mobile-pane='files'] .center-col {
+  display: none;
+}
+
+.ide-shell.is-phone[data-mobile-pane='editor'] .tool-window,
+.ide-shell.is-phone[data-mobile-pane='results'] .tool-window {
+  display: none;
+}
+
+.ide-shell.is-phone[data-mobile-pane='editor'] .services-panel {
+  display: none;
+}
+
+.ide-shell.is-phone[data-mobile-pane='results'] .editor-tabs-bar,
+.ide-shell.is-phone[data-mobile-pane='results'] .editor-workspace-wrap,
+.ide-shell.is-phone[data-mobile-pane='results'] .center-both-minimized {
+  display: none;
+}
+
+.ide-shell.is-phone[data-mobile-pane='results'] .services-panel {
+  flex: 1 1 auto !important;
+  height: 100% !important;
+  min-height: 0;
+}
+
+.ide-shell.is-phone .mobile-bottom-nav {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  align-items: stretch;
+  height: calc(50px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: var(--bg-chrome);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 50;
+}
+
+.mobile-nav-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 4px 2px;
+  min-height: 44px;
+}
+
+.mobile-nav-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 700;
+}
+
+.ide-shell.is-phone .ide-statusbar {
+  display: none;
+}
+
+.ide-shell.is-phone .modal-card {
+  width: 96vw !important;
+  max-width: 96vw !important;
+  max-height: 92dvh !important;
+}
+
+.ide-shell.is-phone .btn,
+.ide-shell.is-phone .icon-btn,
+.ide-shell.is-tablet .btn,
+.ide-shell.is-tablet .icon-btn {
+  min-height: 30px;
+}

@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["tls-native"]
+tls-native = ["reqwest/native-tls"]
+tls-rustls = ["reqwest/rustls-tls-webpki-roots"]
+
 [dependencies]
 pacer-core = { path = "../pacer-core" }
 serde.workspace = true

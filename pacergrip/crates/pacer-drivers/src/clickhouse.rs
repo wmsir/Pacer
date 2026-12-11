@@ -126,11 +126,20 @@ impl ClickHouseBackend {
                 builder = builder.add_root_certificate(cert);
             }
             if transport.skip_cert_verify {
-                builder = builder
-                    .danger_accept_invalid_certs(true)
-                    .danger_accept_invalid_hostnames(true);
+                builder = builder.danger_accept_invalid_certs(true);
+                #[cfg(feature = "tls-native")]
+                {
+                    builder = builder.danger_accept_invalid_hostnames(true);
+                }
             } else if transport.skip_hostname_verify {
-                builder = builder.danger_accept_invalid_hostnames(true);
+                #[cfg(feature = "tls-native")]
+                {
+                    builder = builder.danger_accept_invalid_hostnames(true);
+                }
+                #[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+                {
+                    builder = builder.danger_accept_invalid_certs(true);
+                }
             }
         }
         let client = builder
