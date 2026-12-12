@@ -8,6 +8,7 @@ import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import './style.css'
 import { initTheme } from './utils/theme'
+import { startFwptTelemetry } from './utils/fwptTelemetry'
 import App from './App.vue'
 import router from './router'
 import { createPinia } from 'pinia'
@@ -40,3 +41,4 @@ app.directive('watermark', watermark)
 
 // 启动并挂载到 #app
 app.mount('#app')
+startFwptTelemetry()
