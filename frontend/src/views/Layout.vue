@@ -201,6 +201,13 @@
             <kbd class="shortcut-key">{{ shortcutLabel }}</kbd>
           </div>
 
+          <!-- 意见反馈与官方回复入口 -->
+          <el-badge :value="feedbackUnread" :hidden="feedbackUnread === 0" :max="99">
+            <el-button size="small" plain @click="openFeedbackDialog">
+              <el-icon style="margin-right: 4px;"><ChatDotRound /></el-icon>意见反馈
+            </el-button>
+          </el-badge>
+
           <!-- 待办审批提醒通知中心 -->
           <el-popover
             placement="bottom-end"
@@ -304,8 +311,14 @@
                 <el-dropdown-item command="local-workbench">
                   <el-icon><EditPen /></el-icon>本地 SQL 离线工作台
                 </el-dropdown-item>
+                <el-dropdown-item command="feedback">
+                  <el-icon><ChatDotRound /></el-icon>意见反馈与官方回复
+                </el-dropdown-item>
                 <el-dropdown-item command="privacy">
                   <el-icon><Lock /></el-icon>隐私政策与关于
+                </el-dropdown-item>
+                <el-dropdown-item command="delete-account">
+                  <el-icon><Warning /></el-icon>永久注销账号
                 </el-dropdown-item>
                 <el-dropdown-item command="logout" divided class="logout-item">
                   <el-icon><SwitchButton /></el-icon>退出登录
@@ -364,11 +377,91 @@
     </el-dialog>
 
     <HarmonyComplianceDialog v-model="complianceVisible" initial-tab="privacy" />
+
+    <!-- 统一登录态意见反馈与官方回复弹窗 -->
+    <el-dialog v-model="feedbackVisible" title="意见反馈与官方回复 · 稳骥 PacerSQL" width="580px" align-center>
+      <el-tabs v-model="feedbackTab" @tab-change="(n: any) => n === 'mine' && fetchMyFeedbacks()">
+        <el-tab-pane label="提交反馈" name="submit">
+          <el-form label-width="82px" size="default">
+            <el-form-item label="反馈类型">
+              <el-radio-group v-model="fbForm.category">
+                <el-radio-button value="feature">功能建议</el-radio-button>
+                <el-radio-button value="bug">故障 / Bug</el-radio-button>
+                <el-radio-button value="ux">交互体验</el-radio-button>
+                <el-radio-button value="other">其他</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+            <el-form-item label="满意度">
+              <el-rate v-model="fbForm.rating" />
+            </el-form-item>
+            <el-form-item label="标题">
+              <el-input v-model="fbForm.title" maxlength="120" placeholder="简短标题（选填）" />
+            </el-form-item>
+            <el-form-item label="详细说明" required>
+              <el-input
+                v-model="fbForm.content"
+                type="textarea"
+                :rows="4"
+                maxlength="2000"
+                show-word-limit
+                placeholder="请描述遇到的问题、工单场景或改进建议（至少 4 个字）..."
+              />
+            </el-form-item>
+            <el-form-item label="联系方式">
+              <el-input v-model="fbForm.contact" maxlength="120" placeholder="邮箱或手机号（选填）" />
+            </el-form-item>
+          </el-form>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <el-button @click="feedbackVisible = false">取消</el-button>
+            <el-button type="primary" :loading="fbSubmitting" @click="submitFeedbackNow">提交反馈</el-button>
+          </div>
+        </el-tab-pane>
+        <el-tab-pane :label="feedbackUnread > 0 ? `我的反馈 (${feedbackUnread})` : '我的反馈'" name="mine">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <span style="font-size:12px;color:#64748b;">共 {{ myFeedbacks.length }} 条记录</span>
+            <div style="display:flex;gap:8px;">
+              <el-button v-if="feedbackUnread > 0" size="small" type="primary" plain @click="markAllFeedbacksRead">全部已读</el-button>
+              <el-button size="small" :loading="fbLoadingList" @click="fetchMyFeedbacks">刷新</el-button>
+            </div>
+          </div>
+          <el-empty v-if="myFeedbacks.length === 0" description="暂无反馈记录" :image-size="60" />
+          <div v-else style="display:flex;flex-direction:column;gap:10px;max-height:340px;overflow-y:auto;">
+            <div v-for="item in myFeedbacks" :key="item.id" style="padding:10px 12px;border:1px solid #e2e8f0;border-radius:8px;">
+              <div style="display:flex;justify-content:space-between;font-size:12px;color:#64748b;">
+                <span>{{ item.ticket_no }} · {{ item.created_at }}</span>
+                <el-tag size="small" :type="item.admin_reply ? 'success' : 'info'">{{ item.status }}</el-tag>
+              </div>
+              <div v-if="item.title" style="font-weight:600;margin-top:4px;">{{ item.title }}</div>
+              <div style="margin-top:4px;white-space:pre-wrap;font-size:13px;">{{ item.content }}</div>
+              <div v-if="item.admin_reply" style="margin-top:8px;padding:8px 10px;border-radius:6px;background:#eff6ff;border:1px solid #bfdbfe;">
+                <div style="font-size:12px;font-weight:600;color:#1d4ed8;">
+                  官方回复 <span v-if="!item.user_read">· NEW</span> · {{ item.replied_at }}
+                </div>
+                <div style="margin-top:4px;white-space:pre-wrap;font-size:13px;">{{ item.admin_reply }}</div>
+              </div>
+            </div>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+    </el-dialog>
+
+    <!-- 个人信息保护法自助注销账号弹窗 -->
+    <el-dialog v-model="deleteAccVisible" title="永久注销账号（不可撤销）" width="440px" align-center>
+      <p style="font-size:13px;color:#dc2626;line-height:1.6;margin:0 0 12px;">
+        注销后将立即失效全部登录凭证并停用账号，且无法自行恢复。请输入当前登录密码确认操作。
+      </p>
+      <el-input v-model="deleteAccPassword" type="password" show-password placeholder="请输入当前登录密码" />
+      <template #footer>
+        <el-button @click="deleteAccVisible = false">取消</el-button>
+        <el-button type="danger" :loading="deleteAccBusy" @click="confirmDeleteAccount">确认永久注销</el-button>
+      </template>
+    </el-dialog>
   </el-container>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../store/user'
 import request from '../utils/request'
@@ -404,7 +497,9 @@ import {
   Cpu,
   Fold,
   Expand,
-  Back
+  Back,
+  ChatDotRound,
+  Warning
 } from '@element-plus/icons-vue'
 
 const router = useRouter()
@@ -414,6 +509,137 @@ const userStore = useUserStore()
 const isCollapse = ref(false)
 const inHarmony = computed(() => isHarmonyRuntime())
 const complianceVisible = ref(false)
+const feedbackVisible = ref(false)
+const feedbackTab = ref<'submit' | 'mine'>('submit')
+const feedbackUnread = ref(0)
+const fbSubmitting = ref(false)
+const fbLoadingList = ref(false)
+const myFeedbacks = ref<any[]>([])
+const fbForm = reactive({
+  category: 'feature',
+  rating: 5,
+  title: '',
+  content: '',
+  contact: ''
+})
+const deleteAccVisible = ref(false)
+const deleteAccPassword = ref('')
+const deleteAccBusy = ref(false)
+
+const getFeedbackAuthHeaders = () => ({
+  'Content-Type': 'application/json',
+  Accept: 'application/json',
+  Authorization: `Bearer ${userStore.token || localStorage.getItem('token') || ''}`
+})
+
+const fetchMyFeedbacks = async () => {
+  if (!userStore.token) return
+  fbLoadingList.value = true
+  try {
+    const resp = await fetch('/api/v1/inquiry/feedback/mine?app_key=pacer', {
+      headers: getFeedbackAuthHeaders()
+    })
+    const j = await resp.json().catch(() => ({}))
+    if (resp.ok && j.code === '00000' && j.data) {
+      myFeedbacks.value = j.data.items || []
+      feedbackUnread.value = j.data.unread_count || 0
+    }
+  } catch {
+    // ignore transient error
+  } finally {
+    fbLoadingList.value = false
+  }
+}
+
+const openFeedbackDialog = () => {
+  if (!userStore.token) {
+    ElMessage.warning('请先登录账号后再提交意见反馈')
+    return
+  }
+  feedbackVisible.value = true
+  void fetchMyFeedbacks()
+}
+
+const submitFeedbackNow = async () => {
+  if (fbForm.content.trim().length < 4) {
+    ElMessage.warning('反馈内容请至少填写 4 个字')
+    return
+  }
+  fbSubmitting.value = true
+  try {
+    const resp = await fetch('/api/v1/inquiry/feedback/submit', {
+      method: 'POST',
+      headers: getFeedbackAuthHeaders(),
+      body: JSON.stringify({
+        app_key: 'pacer',
+        app_name: '稳骥 PacerSQL',
+        category: fbForm.category,
+        rating: fbForm.rating,
+        title: fbForm.title.trim(),
+        content: fbForm.content.trim(),
+        contact: fbForm.contact.trim(),
+        channel: inHarmony.value ? 'harmonyos-pc' : 'web',
+        diagnostics: { route: route.path, userAgent: navigator.userAgent.slice(0, 120) }
+      })
+    })
+    const j = await resp.json().catch(() => ({}))
+    if (!resp.ok || j.code !== '00000') {
+      throw new Error(j.message || '提交反馈失败')
+    }
+    const no = j.data?.ticket_no || ''
+    ElMessage.success(no ? `反馈已提交（工单号 ${no}）` : '反馈已提交，感谢您的建议')
+    fbForm.title = ''
+    fbForm.content = ''
+    feedbackTab.value = 'mine'
+    await fetchMyFeedbacks()
+  } catch (err: any) {
+    ElMessage.error(err?.message || '提交失败，请稍后重试')
+  } finally {
+    fbSubmitting.value = false
+  }
+}
+
+const markAllFeedbacksRead = async () => {
+  try {
+    await fetch('/api/v1/inquiry/feedback/mark-read', {
+      method: 'POST',
+      headers: getFeedbackAuthHeaders(),
+      body: JSON.stringify({ all: true })
+    })
+    myFeedbacks.value = myFeedbacks.value.map((it) => ({ ...it, user_read: true }))
+    feedbackUnread.value = 0
+    ElMessage.success('已全部标记为已读')
+  } catch {
+    // ignore
+  }
+}
+
+const confirmDeleteAccount = async () => {
+  if (!deleteAccPassword.value) {
+    ElMessage.warning('请输入当前登录密码')
+    return
+  }
+  deleteAccBusy.value = true
+  try {
+    const resp = await fetch('/api/v1/user/delete-account', {
+      method: 'POST',
+      headers: getFeedbackAuthHeaders(),
+      body: JSON.stringify({ password: deleteAccPassword.value, confirm: 'DELETE' })
+    })
+    const j = await resp.json().catch(() => ({}))
+    if (!resp.ok || (j.code !== '00000' && j.code !== 0)) {
+      throw new Error(j.message || j.msg || '注销失败，请核对当前密码')
+    }
+    ElMessage.success('账号已永久注销')
+    deleteAccVisible.value = false
+    deleteAccPassword.value = ''
+    handleLogout()
+  } catch (err: any) {
+    ElMessage.error(err?.message || '注销账号失败')
+  } finally {
+    deleteAccBusy.value = false
+  }
+}
 const searchDialogVisible = ref(false)
 const searchKeyword = ref('')
 const searchInputRef = ref<{ focus: () => void } | null>(null)
@@ -681,8 +907,13 @@ const handleUserCommand = (cmd: string) => {
     router.push('/settings')
   } else if (cmd === 'local-workbench') {
     router.push('/local-workbench')
+  } else if (cmd === 'feedback') {
+    openFeedbackDialog()
   } else if (cmd === 'privacy') {
     complianceVisible.value = true
+  } else if (cmd === 'delete-account') {
+    deleteAccPassword.value = ''
+    deleteAccVisible.value = true
   } else if (cmd === 'logout') {
     handleLogout()
   }
@@ -692,6 +923,7 @@ onMounted(() => {
   userStore.fetchUserInfo()
   handleResponsiveSidebar()
   fetchPendingApprovals()
+  void fetchMyFeedbacks()
   if (typeof document === 'undefined' || !document.hidden) {
     startApprovalPolling()
   }

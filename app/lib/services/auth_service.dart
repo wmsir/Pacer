@@ -79,26 +79,7 @@ class AuthService extends ChangeNotifier {
         return true;
       }
     } catch (e) {
-      debugPrint('后端登录失败，进入本地离线兜底验证: $e');
-    }
-
-    // 离线/Demo 兼容：只要输入合法即可体验
-    if (account.trim().isNotEmpty && password.trim().isNotEmpty) {
-      _currentUser = UserProfile(
-        username: account,
-        nickname: '生产环境 DBA ($account)',
-        role: 'DBA',
-        phone: '138****8888',
-        email: '$account@fwpt.cn',
-        dataScope: '全集群排他审批权',
-        token: 'local_token_${DateTime.now().millisecondsSinceEpoch}',
-        isDemo: true,
-      );
-      await _saveUserToLocal();
-      ApiService().setAuthToken(_currentUser!.token);
-      _isLoading = false;
-      notifyListeners();
-      return true;
+      debugPrint('后端登录失败: $e');
     }
 
     _isLoading = false;
@@ -157,25 +138,8 @@ class AuthService extends ChangeNotifier {
         notifyListeners();
         return true;
       }
-    } catch (_) {}
-
-    // 本地兼容验证码
-    if (code == '8888' || code == '123456' || code.length >= 4) {
-      _currentUser = UserProfile(
-        username: phone,
-        nickname: '技术审批架构师 ($phone)',
-        role: 'TECH_LEADER',
-        phone: phone,
-        email: 'leader@fwpt.cn',
-        dataScope: '微服务业务分库',
-        token: 'sms_token_${DateTime.now().millisecondsSinceEpoch}',
-        isDemo: true,
-      );
-      await _saveUserToLocal();
-      ApiService().setAuthToken(_currentUser!.token);
-      _isLoading = false;
-      notifyListeners();
-      return true;
+    } catch (e) {
+      debugPrint('手机验证码登录失败: $e');
     }
 
     _isLoading = false;

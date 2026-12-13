@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../config/app_config.dart';
 import '../services/auth_service.dart';
@@ -204,10 +206,26 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             const Divider(height: 1, indent: 16),
             ListTile(
+              leading: const Icon(Icons.feedback_outlined, color: PacerTheme.primaryBlue, size: 20),
+              title: const Text('意见反馈与官方回复', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
+              subtitle: const Text('需使用正式账号登录，支持查看官方工单回复', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+              trailing: const Icon(Icons.chevron_right, size: 20, color: Color(0xFF94A3B8)),
+              onTap: _showFeedbackDialog,
+            ),
+            const Divider(height: 1, indent: 16),
+            ListTile(
               leading: const Icon(Icons.info_outline, color: Color(0xFF64748B), size: 20),
               title: const Text('关于稳骥 PacerSQL', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
               trailing: const Text(AppConfig.appVersion, style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8))),
               onTap: _showAboutDialog,
+            ),
+            const Divider(height: 1, indent: 16),
+            ListTile(
+              leading: const Icon(Icons.person_off_outlined, color: Color(0xFFDC2626), size: 20),
+              title: const Text('永久注销账号', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: Color(0xFFDC2626))),
+              subtitle: const Text('个人信息保护法自助注销通道（不可撤销）', style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8))),
+              trailing: const Icon(Icons.chevron_right, size: 20, color: Color(0xFF94A3B8)),
+              onTap: _showDeleteAccountDialog,
             ),
           ]),
           const SizedBox(height: 24),
@@ -269,6 +287,290 @@ class _ProfileScreenState extends State<ProfileScreen> {
         border: Border.all(color: const Color(0xFFE2E8F0)),
       ),
       child: Column(children: children),
+    );
+  }
+
+  void _showFeedbackDialog() {
+    final user = AuthService().currentUser;
+    if (user == null || user.isDemo || user.token.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先使用正式 FWPT 账号登录后再提交意见反馈或查看官方回复')),
+      );
+      return;
+    }
+    final titleCtrl = TextEditingController();
+    final contentCtrl = TextEditingController();
+    final contactCtrl = TextEditingController(text: user.email);
+    String category = 'feature';
+    int rating = 5;
+    bool submitting = false;
+    bool showMine = false;
+    bool loadingMine = false;
+    List<dynamic> myItems = [];
+
+    Future<void> loadMine(void Function(void Function()) setDlg) async {
+      setDlg(() => loadingMine = true);
+      try {
+        final resp = await http.get(
+          Uri.parse('https://fwpt.cn/api/v1/inquiry/feedback/mine?app_key=pacer'),
+          headers: {'Authorization': 'Bearer ${user.token}', 'Accept': 'application/json'},
+        ).timeout(const Duration(seconds: 12));
+        if (resp.statusCode == 200) {
+          final parsed = jsonDecode(resp.body) as Map<String, dynamic>;
+          final data = parsed['data'];
+          if (data is Map && data['items'] is List) {
+            setDlg(() => myItems = List<dynamic>.from(data['items'] as List));
+          }
+        }
+      } catch (_) {} finally {
+        setDlg(() => loadingMine = false);
+      }
+    }
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Row(
+            children: [
+              const Expanded(child: Text('意见反馈与官方回复', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+              TextButton(
+                onPressed: () {
+                  setDlg(() => showMine = !showMine);
+                  if (showMine) loadMine(setDlg);
+                },
+                child: Text(showMine ? '去提交' : '我的反馈'),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 360,
+            child: SingleChildScrollView(
+              child: showMine
+                  ? (loadingMine
+                      ? const Padding(padding: EdgeInsets.all(20), child: Center(child: CircularProgressIndicator()))
+                      : myItems.isEmpty
+                          ? const Padding(padding: EdgeInsets.all(16), child: Text('暂无历史反馈记录'))
+                          : Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: myItems.map((it) {
+                                final m = it as Map<String, dynamic>;
+                                final reply = (m['admin_reply'] ?? '').toString();
+                                return Container(
+                                  width: double.infinity,
+                                  margin: const EdgeInsets.only(bottom: 8),
+                                  padding: const EdgeInsets.all(10),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFF8FAFC),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                                  ),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text('${m['ticket_no'] ?? ''} · ${m['status'] ?? ''}', style: const TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                                      const SizedBox(height: 4),
+                                      Text((m['content'] ?? '').toString(), style: const TextStyle(fontSize: 13)),
+                                      if (reply.isNotEmpty) ...[
+                                        const SizedBox(height: 6),
+                                        Container(
+                                          width: double.infinity,
+                                          padding: const EdgeInsets.all(8),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFEFF6FF),
+                                            borderRadius: BorderRadius.circular(6),
+                                          ),
+                                          child: Text('官方回复：$reply', style: const TextStyle(fontSize: 12, color: Color(0xFF1D4ED8))),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                );
+                              }).toList(),
+                            ))
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        DropdownButtonFormField<String>(
+                          value: category,
+                          decoration: const InputDecoration(labelText: '反馈类型', isDense: true),
+                          items: const [
+                            DropdownMenuItem(value: 'feature', child: Text('功能建议')),
+                            DropdownMenuItem(value: 'bug', child: Text('故障 / Bug')),
+                            DropdownMenuItem(value: 'ux', child: Text('交互体验')),
+                            DropdownMenuItem(value: 'other', child: Text('其他')),
+                          ],
+                          onChanged: (v) => setDlg(() => category = v ?? 'feature'),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            const Text('满意度：', style: TextStyle(fontSize: 12)),
+                            ...List.generate(5, (i) => IconButton(
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                              icon: Icon(i < rating ? Icons.star : Icons.star_border, color: Colors.amber, size: 20),
+                              onPressed: () => setDlg(() => rating = i + 1),
+                            )),
+                          ],
+                        ),
+                        TextField(
+                          controller: titleCtrl,
+                          decoration: const InputDecoration(labelText: '标题（选填）', isDense: true),
+                        ),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: contentCtrl,
+                          maxLines: 4,
+                          decoration: const InputDecoration(labelText: '详细说明（至少 4 个字）', border: OutlineInputBorder()),
+                        ),
+                        const SizedBox(height: 8),
+                        TextField(
+                          controller: contactCtrl,
+                          decoration: const InputDecoration(labelText: '联系方式（选填）', isDense: true),
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('关闭')),
+            if (!showMine)
+              ElevatedButton(
+                onPressed: submitting
+                    ? null
+                    : () async {
+                        if (contentCtrl.text.trim().length < 4) {
+                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('反馈内容请至少填写 4 个字')));
+                          return;
+                        }
+                        setDlg(() => submitting = true);
+                        try {
+                          final resp = await http.post(
+                            Uri.parse('https://fwpt.cn/api/v1/inquiry/feedback/submit'),
+                            headers: {
+                              'Authorization': 'Bearer ${user.token}',
+                              'Content-Type': 'application/json',
+                            },
+                            body: jsonEncode({
+                              'app_key': 'pacer',
+                              'app_name': '稳骥 PacerSQL',
+                              'category': category,
+                              'rating': rating,
+                              'title': titleCtrl.text.trim(),
+                              'content': contentCtrl.text.trim(),
+                              'contact': contactCtrl.text.trim(),
+                              'app_version': AppConfig.appVersion,
+                              'channel': 'mobile-flutter',
+                            }),
+                          ).timeout(const Duration(seconds: 15));
+                          final j = jsonDecode(resp.body) as Map<String, dynamic>;
+                          if (resp.statusCode == 200 && j['code'] == '00000') {
+                            contentCtrl.clear();
+                            titleCtrl.clear();
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('反馈已提交（工单号 ${j['data']?['ticket_no'] ?? ''}）')),
+                              );
+                            }
+                            setDlg(() => showMine = true);
+                            await loadMine(setDlg);
+                          } else {
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text((j['message'] ?? '提交失败').toString())),
+                              );
+                            }
+                          }
+                        } catch (e) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('提交失败: $e')));
+                          }
+                        } finally {
+                          setDlg(() => submitting = false);
+                        }
+                      },
+                child: Text(submitting ? '提交中...' : '提交反馈'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showDeleteAccountDialog() {
+    final user = AuthService().currentUser;
+    if (user == null || user.isDemo || user.token.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前为演示账号，无需注销；直接退出登录即可')),
+      );
+      return;
+    }
+    final pwdCtrl = TextEditingController();
+    bool busy = false;
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('永久注销账号（不可撤销）', style: TextStyle(color: Color(0xFFDC2626), fontSize: 16, fontWeight: FontWeight.bold)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('注销后将立即撤销所有登录令牌并停用账号。请输入当前密码以确认操作：', style: TextStyle(fontSize: 13)),
+              const SizedBox(height: 10),
+              TextField(
+                controller: pwdCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: '当前登录密码', border: OutlineInputBorder()),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('取消')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFDC2626)),
+              onPressed: busy
+                  ? null
+                  : () async {
+                      if (pwdCtrl.text.isEmpty) return;
+                      setDlg(() => busy = true);
+                      try {
+                        final resp = await http.post(
+                          Uri.parse('https://fwpt.cn/api/v1/user/delete-account'),
+                          headers: {
+                            'Authorization': 'Bearer ${user.token}',
+                            'Content-Type': 'application/json',
+                          },
+                          body: jsonEncode({'password': pwdCtrl.text, 'confirm': 'DELETE'}),
+                        ).timeout(const Duration(seconds: 15));
+                        final j = jsonDecode(resp.body) as Map<String, dynamic>;
+                        if (resp.statusCode == 200 && (j['code'] == '00000' || j['code'] == 0)) {
+                          await AuthService().logout();
+                          if (!mounted) return;
+                          Navigator.of(ctx).pop();
+                          Navigator.of(context).pushAndRemoveUntil(
+                            MaterialPageRoute(builder: (_) => const LoginScreen()),
+                            (route) => false,
+                          );
+                        } else if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text((j['message'] ?? j['msg'] ?? '注销失败').toString())),
+                          );
+                        }
+                      } catch (e) {
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('注销失败: $e')));
+                        }
+                      } finally {
+                        setDlg(() => busy = false);
+                      }
+                    },
+              child: Text(busy ? '注销中...' : '确认注销', style: const TextStyle(color: Colors.white)),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
