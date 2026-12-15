@@ -30,6 +30,14 @@
       title="当前构建未内置授权公钥，只能以社区版运行。"
       class="state-alert"
     />
+    <el-alert
+      v-if="status.edition === 'COMMUNITY'"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="社区版仅限非商业使用。企业内部生产等任何商业使用，都需要导入专业版或企业版授权码。"
+      class="state-alert"
+    />
 
     <div class="license-grid" v-loading="loading">
       <el-card shadow="never">

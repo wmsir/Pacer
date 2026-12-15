@@ -128,7 +128,7 @@ docker compose up -d --build
 
 **生产环境没有任何默认账号。** 首次启动后端时，日志里会打印一个一次性**安装口令**（同时保存在数据目录的 `setup-token` 文件）。打开登录页，按提示点击「初始化管理员」，输入安装口令即可创建第一个管理员；创建成功后口令立即失效。也可以用环境变量 `WMDB_SETUP_TOKEN` 预先指定口令。
 
-没有授权码时系统以**社区版**运行（3 个数据库实例、10 个启用用户）。管理员在「授权管理」页导入授权码即可升级到专业版或企业版，详见 [docs/LICENSING.md](docs/LICENSING.md) 与 [docs/PRICING.md](docs/PRICING.md)。
+没有授权码时系统以**社区版**运行（3 个数据库实例、10 个启用用户）。社区版**仅限非商业使用**，企业内部生产等任何商业使用都需要专业版或企业版授权。管理员在「授权管理」页导入授权码即可升级到专业版或企业版，详见 [docs/LICENSING.md](docs/LICENSING.md) 与 [docs/PRICING.md](docs/PRICING.md)。
 
 <details>
 <summary>本地开发演练账号（仅限 dev/local 配置且开启 <code>wmdb.seed-test-data.enabled=true</code>）</summary>
