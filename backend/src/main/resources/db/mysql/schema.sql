@@ -258,7 +258,7 @@ ALTER TABLE db_instance ADD COLUMN instance_config TEXT;
 ALTER TABLE sql_ticket ADD COLUMN business_key VARCHAR(64);
 ALTER TABLE sql_ticket ADD COLUMN risk_level VARCHAR(20);
 ALTER TABLE sql_ticket ADD COLUMN flow_instance_id VARCHAR(64);
-ALTER TABLE sql_ticket ADD COLUMN execution_window VARCHAR(100);
+ALTER TABLE sql_ticket ADD COLUMN execution_window TEXT;
 ALTER TABLE sql_ticket_detail ADD COLUMN rollback_sql_text LONGTEXT;
 ALTER TABLE sql_ticket_detail ADD COLUMN rollback_oss_key VARCHAR(255);
 ALTER TABLE sql_ticket_detail ADD COLUMN custom_field_values TEXT;
