@@ -10,6 +10,7 @@ import com.wmdb.model.DbInstance;
 import com.wmdb.model.RoutingPreviewDTO;
 import com.wmdb.model.RoutingPreviewRequestDTO;
 import com.wmdb.model.WorkflowTemplate;
+import com.wmdb.utils.DeployEnv;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -70,6 +71,7 @@ public class WorkflowTemplateService {
                             "trigger_condition VARCHAR(255)," +
                             "default_execution_mode VARCHAR(255) DEFAULT '[\"IMMEDIATE\"]'," +
                             "status INT NOT NULL DEFAULT 1," +
+                            "auto_execute_non_prod TINYINT(1) NOT NULL DEFAULT 0," +
                             "description VARCHAR(500)," +
                             "create_time DATETIME," +
                             "update_time DATETIME" +
@@ -96,6 +98,13 @@ public class WorkflowTemplateService {
                     try {
                         stmt.execute("ALTER TABLE workflow_template ADD COLUMN target_databases TEXT;");
                     } catch (Exception ignored) {}
+                    if (!hasColumn(md, catalog, schema, "workflow_template", "auto_execute_non_prod")) {
+                        stmt.execute("ALTER TABLE workflow_template ADD COLUMN auto_execute_non_prod TINYINT(1) NOT NULL DEFAULT 0;");
+                        // 升级兼容：旧版本对测试类环境的工单一律免审直通执行。为不改变已有部署的行为，
+                        // 首次加列时把已有审批流全部标记为开启，管理员可在审批流列表里逐条关闭。
+                        int migrated = stmt.executeUpdate("UPDATE workflow_template SET auto_execute_non_prod = 1");
+                        log.info("Added workflow_template.auto_execute_non_prod; kept legacy non-prod auto execution on {} existing templates.", migrated);
+                    }
                 }
             }
 
@@ -152,6 +161,7 @@ public class WorkflowTemplateService {
                             .resourceGroups("[\"默认核心业务资源组\",\"全部业务资源组通用\"]")
                             .nodeConfig("[{\"step\":1,\"nodeName\":\"测试环境SQL预校验 (系统自动审批)\",\"role\":\"SYSTEM\",\"condition\":\"auto_pass\"},{\"step\":2,\"nodeName\":\"测试环境免审直通放行 (系统自动审批)\",\"role\":\"SYSTEM\",\"condition\":\"auto_pass\"},{\"step\":3,\"nodeName\":\"JDBC流式执行与防篡改归档\",\"role\":\"SERVICE\"}]")
                             .triggerCondition("测试与开发环境专属：提交预校验通过后全自动免审放行并立即触发流式执行与归档")
+                            .autoExecuteNonProd(true)
                             .defaultExecutionMode("[\"IMMEDIATE\"]")
                             .status(1)
                             .description("专为测试与研发自测环境设计的极速审批流：预校验通过后系统全自动放行并直接执行，零人工等待")
@@ -160,15 +170,8 @@ public class WorkflowTemplateService {
                             .build()
             );
 
-            // 清理删除所有不再使用的多余历史模板，仅保留这 4 个正在使用的模板
-            List<String> retainedNames = defaults.stream().map(WorkflowTemplate::getTemplateName).toList();
-            try {
-                workflowTemplateMapper.delete(new QueryWrapper<WorkflowTemplate>().notIn("template_name", retainedNames));
-                log.info("Cleaned obsolete workflow templates, retaining 4 active templates: {}", retainedNames);
-            } catch (Exception e) {
-                log.warn("Clean obsolete workflow templates exception: {}", e.getMessage());
-            }
-
+            // 只同步 4 个内置模板；管理员自建的审批流不再在启动时被删除（否则配置好的流程重启即丢失）。
+            // 内置模板的“测试环境自动通过并执行”开关以管理员的设置为准，启动同步不覆盖。
             for (WorkflowTemplate tpl : defaults) {
                 WorkflowTemplate exist = workflowTemplateMapper.selectOne(new QueryWrapper<WorkflowTemplate>().eq("template_name", tpl.getTemplateName()));
                 if (exist == null) {
@@ -183,7 +186,6 @@ public class WorkflowTemplateService {
                     exist.setDefaultExecutionMode(tpl.getDefaultExecutionMode());
                     exist.setResourceGroups(tpl.getResourceGroups());
                     exist.setDescription(tpl.getDescription());
-                    exist.setStatus(1);
                     exist.setAffectRowsThreshold(tpl.getAffectRowsThreshold());
                     exist.setConditionDimension(tpl.getConditionDimension());
                     exist.setHighRiskRole(tpl.getHighRiskRole());
@@ -192,7 +194,7 @@ public class WorkflowTemplateService {
                     workflowTemplateMapper.updateById(exist);
                 }
             }
-            log.info("Initialized exactly 4 active default workflow templates successfully.");
+            log.info("Synchronized 4 built-in workflow templates.");
         } catch (Exception e) {
             log.warn("Init workflow_template table exception: {}", e.getMessage());
         }
@@ -240,6 +242,9 @@ public class WorkflowTemplateService {
         if (template.getStatus() == null) {
             template.setStatus(1);
         }
+        if (template.getId() == null && template.getAutoExecuteNonProd() == null) {
+            template.setAutoExecuteNonProd(false);
+        }
         if (template.getDefaultExecutionMode() == null) {
             template.setDefaultExecutionMode("IMMEDIATE");
         }
@@ -282,6 +287,20 @@ public class WorkflowTemplateService {
         workflowTemplateMapper.deleteById(id);
     }
 
+    /**
+     * 打开或关闭某条审批流的“测试环境自动通过并执行”。
+     */
+    public WorkflowTemplate setAutoExecuteNonProd(Long id, boolean enabled) {
+        WorkflowTemplate template = workflowTemplateMapper.selectById(id);
+        if (template == null) {
+            throw new BusinessException("A0404", "审批流不存在: " + id);
+        }
+        template.setAutoExecuteNonProd(enabled);
+        template.setUpdateTime(new Date());
+        workflowTemplateMapper.updateById(template);
+        return template;
+    }
+
     public void toggleStatus(Long id) {
         WorkflowTemplate template = workflowTemplateMapper.selectById(id);
         if (template != null) {
@@ -298,6 +317,45 @@ public class WorkflowTemplateService {
         if (request == null) {
             request = new RoutingPreviewRequestDTO();
         }
+        DbInstance instance = request.getInstanceId() != null ? dbInstanceMapper.selectById(request.getInstanceId()) : null;
+        RoutingPreviewDTO dto = resolveTemplateRouting(request);
+        return applyNonProdAutoExecute(dto, instance);
+    }
+
+    /**
+     * 命中的审批流开启了“测试环境自动通过并执行”，且目标实例属于测试类环境时，标记为自动执行并把节点链路改为自动放行。
+     * 生产（含未识别环境）一律 autoExecute=false。
+     */
+    private RoutingPreviewDTO applyNonProdAutoExecute(RoutingPreviewDTO dto, DbInstance instance) {
+        if (dto == null) {
+            return null;
+        }
+        dto.setAutoExecute(false);
+        if (instance == null || !DeployEnv.isNonProd(instance.getEnv())) {
+            return dto;
+        }
+        String envName = instance.getEnv().trim().toUpperCase(java.util.Locale.ROOT);
+        WorkflowTemplate tpl = dto.getTemplateId() != null && dto.getTemplateId() > 0
+                ? workflowTemplateMapper.selectById(dto.getTemplateId()) : null;
+        String baseReason = dto.getRoutingReason() != null ? dto.getRoutingReason() : "";
+        if (tpl == null || !Boolean.TRUE.equals(tpl.getAutoExecuteNonProd())) {
+            dto.setRoutingReason(baseReason + "；目标实例属于【" + envName + "】测试类环境，但该审批流未开启「测试环境自动通过并执行」，按流程人工审批");
+            return dto;
+        }
+        dto.setAutoExecute(true);
+        dto.setRoutingReason(baseReason + "；目标实例属于【" + envName + "】测试类环境，且该审批流开启了「测试环境自动通过并执行」：提交并通过预检后自动审批通过并执行，无需人工审核");
+        dto.setHighRiskRole("系统自动通过");
+        dto.setLowRiskRole("系统自动通过");
+        dto.setNodes(List.of(
+                RoutingPreviewDTO.PreviewNodeDTO.builder().step(1).nodeName("申请人发起工单").role("START").approverRole("工单发起人").eligibleApprovers(List.of("当前登录申请人")).build(),
+                RoutingPreviewDTO.PreviewNodeDTO.builder().step(2).nodeName("SQL 语法与影响行数预检").role("SYSTEM").approverRole("系统预检引擎").eligibleApprovers(List.of("静态语法与事务预检")).build(),
+                RoutingPreviewDTO.PreviewNodeDTO.builder().step(3).nodeName("测试环境自动审批通过").role("SYSTEM").approverRole("系统自动放行").eligibleApprovers(List.of("无需人工审核")).build(),
+                RoutingPreviewDTO.PreviewNodeDTO.builder().step(4).nodeName("自动执行并归档").role("SERVICE").approverRole("异步执行引擎").eligibleApprovers(List.of("系统自动执行")).build()
+        ));
+        return dto;
+    }
+
+    private RoutingPreviewDTO resolveTemplateRouting(RoutingPreviewRequestDTO request) {
 
         DbInstance instance = request.getInstanceId() != null ? dbInstanceMapper.selectById(request.getInstanceId()) : null;
         String resourceGroup = request.getResourceGroup() != null ? request.getResourceGroup().trim() : "";
@@ -341,36 +399,6 @@ public class WorkflowTemplateService {
                     } catch (Exception ignored) {}
                 }
             }
-        }
-
-        // 0. 优先判定：测试/开发环境免审批直通执行（测试环境无需多级审批流转，预校验通过后直接自动执行）
-        boolean isTestOrDev = instance != null && instance.getEnv() != null
-                && ("TEST".equalsIgnoreCase(instance.getEnv()) || "DEV".equalsIgnoreCase(instance.getEnv()) || "UAT".equalsIgnoreCase(instance.getEnv()) || "SIT".equalsIgnoreCase(instance.getEnv()) || "LOCAL".equalsIgnoreCase(instance.getEnv()));
-
-        if (isTestOrDev) {
-            String envName = instance.getEnv().toUpperCase();
-            RoutingPreviewDTO testDto = RoutingPreviewDTO.builder()
-                    .templateId(999L)
-                    .templateName("测试/开发环境免审批直通执行流")
-                    .isPinned(true)
-                    .routingReason("检测到目标数据库实例【" + instance.getName() + "】所属环境为【" + envName + "】测试环境，系统开启免审批直通模式，提交预校验通过后直接自动执行上线。")
-                    .triggerCondition("测试环境 (env == '" + envName + "') 免审批直接执行")
-                    .flowType(ticketType)
-                    .highRiskRole("系统免审直通")
-                    .lowRiskRole("系统免审直通")
-                    .affectRowsThreshold(999999)
-                    .spelExpression("#{env == 'TEST' || env == 'DEV'}")
-                    .conditionDimension("ENV")
-                    .enforceDryRun(enforceDryRun)
-                    .enableStep3Rollback(enableStep3Rollback)
-                    .enableStep4DryRun(enableStep4DryRun)
-                    .nodes(List.of(
-                            RoutingPreviewDTO.PreviewNodeDTO.builder().step(1).nodeName("SQL 语法与影响行数预校验").approverRole("系统预检引擎").eligibleApprovers(List.of("静态语法与事务预检")).build(),
-                            RoutingPreviewDTO.PreviewNodeDTO.builder().step(2).nodeName("测试环境免审批自动放行").approverRole("系统自动放行网关").eligibleApprovers(List.of("测试环境免审直通")).build(),
-                            RoutingPreviewDTO.PreviewNodeDTO.builder().step(3).nodeName("JDBC 流式安全执行并归档").approverRole("异步流式执行引擎").eligibleApprovers(List.of("执行归档引擎")).build()
-                    ))
-                    .build();
-            return testDto;
         }
 
         List<WorkflowTemplate> allTemplates = workflowTemplateMapper.selectList(
@@ -506,6 +534,10 @@ public class WorkflowTemplateService {
                 if (tags.contains("测试") && tpl.getTemplateName().contains("测试")) {
                     score += 35;
                 }
+            }
+            // 测试类环境优先命中开启了“测试环境自动通过并执行”的审批流
+            if (instance != null && DeployEnv.isNonProd(instance.getEnv()) && Boolean.TRUE.equals(tpl.getAutoExecuteNonProd())) {
+                score += 35;
             }
 
             // 阈值与条件判定加权
@@ -699,6 +731,14 @@ public class WorkflowTemplateService {
                 .spelExpression(spel)
                 .nodes(nodes)
                 .build();
+    }
+
+    private static boolean hasColumn(DatabaseMetaData md, String catalog, String schema, String table, String column) {
+        try (ResultSet rs = md.getColumns(catalog, schema, table, column)) {
+            return rs.next();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private boolean isFlowTypeMatched(String flowType, String ticketType) {

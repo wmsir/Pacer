@@ -9,6 +9,7 @@ import com.wmdb.engine.*;
 import com.wmdb.event.TicketNotificationEvent;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.*;
+import com.wmdb.utils.DeployEnv;
 import com.wmdb.model.*;
 import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.wmdb.utils.BoundedTtlCache;
@@ -400,6 +401,7 @@ public class TicketService {
         ticket.setBusinessKey(UUID.randomUUID().toString());
         ticket.setCreateTime(now);
 
+        boolean autoExecute = false;
         try {
             RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
                     .instanceId(instanceId).ticketType(type).expectedRows(totalExpectedRows).sqlSnippet(rawSqlContent).build());
@@ -407,15 +409,15 @@ public class TicketService {
                 ticket.setWorkflowTemplateId(preview.getTemplateId());
                 ticket.setWorkflowTemplateName(preview.getTemplateName());
             }
+            autoExecute = isAutoExecute(preview, instance);
         } catch (Exception e) {
+            // 路由失败时按人工审批处理，绝不自动执行
             log.warn("Resolve workflow template failed: {}", e.getMessage());
         }
 
-        boolean isTestOrDev = isNonProdEnv(instance.getEnv());
-        if (isTestOrDev) {
+        if (autoExecute) {
             ticket.setStatus("APPROVED");
-            ticket.setExecutionWindow("测试环境免审批直通执行");
-            ticket.setWorkflowTemplateName("测试/开发环境免审批直通执行流");
+            ticket.setExecutionWindow(AUTO_EXECUTE_WINDOW);
         }
 
         SqlTicketDetail detail = new SqlTicketDetail();
@@ -432,10 +434,8 @@ public class TicketService {
         sqlTicketDetailMapper.insert(detail);
         appendLog(ticketId, principal, applicantName, "SUBMIT", "工单提交节点", "提交工单 类型:" + type + (reason != null ? " 原因:" + reason : ""));
 
-        if (isTestOrDev) {
-            String envStr = instance.getEnv().toUpperCase(Locale.ROOT);
-            appendLog(ticketId, "SYSTEM", "系统自动决策网关", "AUTO_APPROVE", "测试环境免审批直通节点",
-                    "目标数据库实例【" + instance.getName() + "】属于【" + envStr + "】测试/开发环境，SQL 预校验通过后自动放行，已提交异步执行队列！");
+        if (autoExecute) {
+            appendAutoExecuteLog(ticket, instance);
             dispatchAsyncExecutionAfterCommit(ticketId, null, null);
             // S11: 发布事务后异步通知事件，绝不在 @Transactional 内同步阻塞发送外部 HTTP
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
@@ -1050,7 +1050,8 @@ public class TicketService {
         List<String> applicantGroups = applicantUser != null ? userDisplayNameService.parseResourceGroups(applicantUser.getResourceGroup()) : Collections.emptyList();
 
         DbInstance instance = dbInstanceMapper.selectById(ticket.getInstanceId());
-        if (instance != null && isNonProdEnv(instance.getEnv())) {
+        if (instance != null && isNonProdEnv(instance.getEnv())
+                && (AUTO_EXECUTE_WINDOW.equals(ticket.getExecutionWindow()) || "测试环境免审批直通执行".equals(ticket.getExecutionWindow()))) {
             info.nodeName = "测试环境免审批直通 (自动放行执行)";
             info.roleDesc = "系统自动化免审直通网关";
             info.targetRole = "SYSTEM";
@@ -1345,6 +1346,7 @@ public class TicketService {
 
         int totalExpectedRows = computeExpectedRows(expectedRows, rawSql, instance.getDbType());
 
+        boolean autoExecute = false;
         try {
             RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
                     .instanceId(ticket.getInstanceId()).ticketType(ticket.getType())
@@ -1353,11 +1355,15 @@ public class TicketService {
                 ticket.setWorkflowTemplateId(preview.getTemplateId());
                 ticket.setWorkflowTemplateName(preview.getTemplateName());
             }
+            autoExecute = isAutoExecute(preview, instance);
         } catch (Exception e) {
             log.warn("Resolve workflow template on resubmit failed: {}", e.getMessage());
         }
 
-        ticket.setStatus("AUDITING");
+        ticket.setStatus(autoExecute ? "APPROVED" : "AUDITING");
+        if (autoExecute) {
+            ticket.setExecutionWindow(AUTO_EXECUTE_WINDOW);
+        }
         if (reason != null && !reason.trim().isEmpty()) {
             ticket.setReason(reason);
         }
@@ -1381,6 +1387,13 @@ public class TicketService {
 
         appendLog(ticketId, operatorPrincipal, operatorName, "RESUBMIT", "修改并重新提交",
                 "操作人【" + operatorName + "】修改了工单内容与 SQL 脚本，通过 AST/Lint 校验后重新提交审批流。");
+
+        if (autoExecute) {
+            appendAutoExecuteLog(ticket, instance);
+            dispatchAsyncExecutionAfterCommit(ticketId, null, null);
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
+            return ticket;
+        }
 
         Map<String, Object> variables = new HashMap<>();
         variables.put("applicant", ticket.getApplicantIdCard());
@@ -1661,9 +1674,26 @@ public class TicketService {
     }
 
     private static boolean isNonProdEnv(String env) {
-        if (env == null) return false;
-        return "TEST".equalsIgnoreCase(env) || "DEV".equalsIgnoreCase(env)
-                || "UAT".equalsIgnoreCase(env) || "SIT".equalsIgnoreCase(env) || "LOCAL".equalsIgnoreCase(env);
+        return DeployEnv.isNonProd(env);
+    }
+
+    /** 自动执行的工单在 executionWindow 上打的标记，详情页据此展示“测试环境自动通过”节点 */
+    static final String AUTO_EXECUTE_WINDOW = "测试环境自动通过并执行";
+
+    /**
+     * 只有路由结果标记自动执行、且目标实例确实是测试类环境时才自动执行（双重校验，生产环境永远不会自动执行）。
+     */
+    static boolean isAutoExecute(RoutingPreviewDTO preview, DbInstance instance) {
+        return preview != null && Boolean.TRUE.equals(preview.getAutoExecute())
+                && instance != null && DeployEnv.isNonProd(instance.getEnv());
+    }
+
+    private void appendAutoExecuteLog(SqlTicket ticket, DbInstance instance) {
+        String envStr = instance.getEnv() != null ? instance.getEnv().trim().toUpperCase(Locale.ROOT) : "";
+        String flowName = ticket.getWorkflowTemplateName() != null ? ticket.getWorkflowTemplateName() : "";
+        appendLog(ticket.getId(), "SYSTEM", "系统自动审批", "AUTO_APPROVE", "测试环境自动通过",
+                "目标实例【" + instance.getName() + "】属于【" + envStr + "】测试类环境，审批流【" + flowName
+                        + "】开启了「测试环境自动通过并执行」，预检通过后自动审批通过，已提交执行队列。");
     }
 
     private static boolean hasAnyRole(List<String> userRoles, String... allowed) {

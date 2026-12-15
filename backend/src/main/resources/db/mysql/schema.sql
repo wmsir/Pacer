@@ -274,6 +274,7 @@ ALTER TABLE workflow_template ADD COLUMN default_execution_mode VARCHAR(50) DEFA
 ALTER TABLE workflow_template ADD COLUMN status INT DEFAULT 1;
 ALTER TABLE workflow_template ADD COLUMN create_time DATETIME DEFAULT CURRENT_TIMESTAMP;
 ALTER TABLE workflow_template ADD COLUMN update_time DATETIME DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE workflow_template ADD COLUMN auto_execute_non_prod TINYINT(1) NOT NULL DEFAULT 0;
 
 -- 查询台收藏 SQL（个人可见，所有版本）
 CREATE TABLE IF NOT EXISTS saved_query (

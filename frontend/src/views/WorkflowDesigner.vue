@@ -140,6 +140,21 @@
               </template>
             </el-table-column>
 
+            <el-table-column width="150" align="center">
+              <template #header>
+                <el-tooltip content="开启后，目标实例为测试类环境（TEST/DEV/UAT/SIT/LOCAL）且命中这条审批流的工单，提交并通过预检后自动通过并执行，无需人工审核。生产环境不受影响。" placement="top">
+                  <span>测试环境自动执行</span>
+                </el-tooltip>
+              </template>
+              <template #default="scope">
+                <el-switch
+                  :model-value="!!scope.row.autoExecuteNonProd"
+                  :loading="autoExecSwitching === scope.row.id"
+                  @change="(val: string | number | boolean) => handleToggleAutoExecute(scope.row, !!val)"
+                />
+              </template>
+            </el-table-column>
+
             <el-table-column label="操作" width="220" fixed="right" align="center">
               <template #default="scope">
                 <el-button size="small" link type="primary" :icon="View" @click="viewTemplateInBpmn(scope.row)">
@@ -773,6 +788,13 @@
 
         <el-form-item label="业务用途描述">
           <el-input v-model="form.description" type="textarea" :rows="2" placeholder="说明该审批流的适用范围与合规要求" />
+        </el-form-item>
+
+        <el-form-item label="测试环境自动执行">
+          <el-switch v-model="form.autoExecuteNonProd" />
+          <span style="margin-left: 10px; font-size: 12px; color: var(--c-text-secondary, #909399);">
+            目标实例为测试类环境（TEST/DEV/UAT/SIT/LOCAL）时，命中本流程的工单提交并通过预检后自动通过并执行；生产环境始终人工审批
+          </span>
         </el-form-item>
 
         <el-form-item label="模板状态">
@@ -1419,6 +1441,7 @@ interface WorkflowTemplateItem {
   triggerCondition?: string
   defaultExecutionMode: string
   status: number
+  autoExecuteNonProd?: boolean
   description?: string
 }
 
@@ -1571,6 +1594,7 @@ const form = ref<{
   triggerCondition: string
   description: string
   status: number
+  autoExecuteNonProd?: boolean
 }>({
   id: null,
   templateName: '',
@@ -1592,7 +1616,8 @@ const form = ref<{
   selectedExecModes: ['IMMEDIATE', 'SCHEDULED'],
   triggerCondition: '',
   description: '',
-  status: 1
+  status: 1,
+  autoExecuteNonProd: false
 })
 
 const formRules = ref<FormRules>({
@@ -1979,7 +2004,8 @@ const handleOpenCreateModal = () => {
     selectedExecModes: ['IMMEDIATE', 'SCHEDULED'],
     triggerCondition: '常规 UPDATE / INSERT / DELETE 变更',
     description: '',
-    status: 1
+    status: 1,
+    autoExecuteNonProd: false
   }
   modalVisible.value = true
 }
@@ -2027,7 +2053,8 @@ const handleOpenEditModal = (row: WorkflowTemplateItem) => {
     selectedExecModes: modes.length > 0 ? modes : ['IMMEDIATE'],
     triggerCondition: row.triggerCondition || '',
     description: row.description || '',
-    status: row.status
+    status: row.status,
+    autoExecuteNonProd: !!row.autoExecuteNonProd
   }
   if (isCond && (!row.triggerCondition || row.triggerCondition.trim() === '')) {
     updateTriggerConditionFromGateway()
@@ -2128,7 +2155,8 @@ const handleSaveTemplate = async () => {
         defaultExecutionMode: JSON.stringify(form.value.selectedExecModes),
         triggerCondition: finalCond,
         description: form.value.description,
-        status: form.value.status
+        status: form.value.status,
+        autoExecuteNonProd: !!form.value.autoExecuteNonProd
       }
       await request.post('/v1/workflow/template/save', payload)
       ElMessage.success(isEdit.value ? '修改成功！' : '创建成功！')
@@ -2143,6 +2171,22 @@ const handleSaveTemplate = async () => {
       saveLoading.value = false
     }
   })
+}
+
+const autoExecSwitching = ref<number | null>(null)
+const handleToggleAutoExecute = async (row: WorkflowTemplateItem, enabled: boolean) => {
+  autoExecSwitching.value = row.id
+  try {
+    await request.post(`/v1/workflow/template/${row.id}/auto-execute-non-prod`, null, { params: { enabled } })
+    row.autoExecuteNonProd = enabled
+    ElMessage.success(enabled
+      ? `已开启：测试环境命中【${row.templateName}】的工单将自动通过并执行`
+      : `已关闭：测试环境命中【${row.templateName}】的工单需人工审批`)
+  } catch (e) {
+    // 请求拦截器已提示错误
+  } finally {
+    autoExecSwitching.value = null
+  }
 }
 
 const handleDeleteTemplate = async (row: WorkflowTemplateItem) => {
