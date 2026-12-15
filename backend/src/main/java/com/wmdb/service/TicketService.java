@@ -129,6 +129,7 @@ public class TicketService {
             try { stmt.execute("ALTER TABLE sql_ticket_detail ADD COLUMN rollback_sql_text LONGTEXT;"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE sql_ticket_detail ADD COLUMN rollback_oss_key VARCHAR(255);"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE sql_ticket_detail ADD COLUMN custom_field_values TEXT;"); } catch (Exception ignored) {}
+            try { stmt.execute("ALTER TABLE sql_ticket_detail ADD COLUMN auto_rollback_sql LONGTEXT;"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE sql_ticket ADD COLUMN workflow_template_id BIGINT;"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE sql_ticket ADD COLUMN workflow_template_name VARCHAR(100);"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE sql_ticket ADD COLUMN applicant_name VARCHAR(100);"); } catch (Exception ignored) {}

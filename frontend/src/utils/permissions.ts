@@ -52,6 +52,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
       { id: '/instance-databases', name: '数据库管理', description: 'Schema 数据库清单与字符集空间管理' },
       { id: '/instance-accounts', name: '账号权限管理', description: '数据库原生用户账号与特权授权管理' },
       { id: '/instance-sessions', name: '会话监控与强杀', description: '活跃连接监控、慢查询排查与会话强杀' },
+      { id: '/schema-compare', name: '表结构对比', description: '对比两个库的表结构并生成同步 DDL（专业版）' },
       { id: '/instance-params', name: '全局参数查看', description: '数据库全局运行变量 (SHOW VARIABLES) 与平台安全策略' },
       { id: '/instance-config', name: '安全参数策略', description: '实例执行安全参数、工单定制扩展字段与必填约束配置' }
     ]
@@ -185,6 +186,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/instance-sessions',
       '/instance-params',
       '/instance-config',
+      '/schema-compare',
       '/workflow-designer',
       '/ai-config',
       '/notification-config'

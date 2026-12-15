@@ -1181,6 +1181,7 @@ import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox, ElNotification, genFileId } from 'element-plus'
 import type { UploadInstance, UploadFile, UploadRawFile } from 'element-plus'
 import { normalizeSql } from '../utils/sqlNormalize'
+import { takeTicketPrefill } from '../utils/ticketPrefill'
 import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
   UploadFilled, VideoPlay,
@@ -3016,6 +3017,24 @@ const loadTicketForClone = async (ticketId: number | string) => {
   }
 }
 
+// 由表结构对比、自动回滚脚本等页面带过来的预填内容
+const applyTicketPrefill = async (p: { instanceId: number | string; dbName: string; sqlText: string; reason?: string; type?: string }) => {
+  form.value.instanceId = p.instanceId
+  await loadDatabasesForInstance(p.instanceId)
+  form.value.dbName = p.dbName || ''
+  if (p.type === 'DDL_CHANGE' || p.type === 'DML_CHANGE') form.value.sqlSubtype = p.type
+  form.value.reason = p.reason || ''
+  sqlInputMode.value = 'TEXT'
+  form.value.sqlText = p.sqlText || ''
+  await fetchRoutingPreview()
+  ElNotification({
+    title: '已预填工单内容',
+    message: '请核对目标库与 SQL 后再提交审批。',
+    type: 'success',
+    duration: 4000
+  })
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', handleKeyDown)
   window.addEventListener('beforeunload', handleBeforeUnload)
@@ -3025,7 +3044,10 @@ onMounted(async () => {
     await loadResourceGroups()
     await loadInstances()
     const fromTicketId = route.query.fromTicketId
-    if (fromTicketId) {
+    const prefill = route.query.prefill ? takeTicketPrefill() : null
+    if (prefill) {
+      await applyTicketPrefill(prefill)
+    } else if (fromTicketId) {
       await loadTicketForClone(fromTicketId as string)
     } else {
       await tryRestoreDraft()

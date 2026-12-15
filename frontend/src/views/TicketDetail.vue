@@ -1287,6 +1287,35 @@
       </el-card>
     </div>
 
+    <!-- 10.1 执行前自动备份生成的回滚脚本（专业版） -->
+    <div class="section-card-wrapper" v-if="ticketDetail?.detail?.autoRollbackSql">
+      <el-card shadow="hover">
+        <template #header>
+          <div class="table-actions-bar">
+            <div class="section-title-wrap">
+              <el-icon style="color: var(--c-success);"><Check /></el-icon>
+              <span>执行前自动备份的回滚脚本</span>
+              <el-tag size="small" type="success" effect="light" style="margin-left: 8px;">系统自动生成</el-tag>
+            </div>
+            <div class="right-actions">
+              <el-button size="small" type="primary" @click="submitAutoRollbackTicket">提交回滚工单</el-button>
+              <el-button size="small" plain :icon="Download" @click="downloadAutoRollbackSql">下载 .sql</el-button>
+              <el-button size="small" :icon="CopyDocument" @click="copyAutoRollbackSql">复制</el-button>
+            </div>
+          </div>
+        </template>
+        <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px;"
+          title="执行 UPDATE / DELETE 前，系统在同一事务里读取了改动前的数据。回滚前请确认这些行在变更后没有被其他业务再次修改。" />
+        <MonacoSqlEditor
+          :model-value="ticketDetail.detail.autoRollbackSql"
+          :read-only="true"
+          height="320px"
+          :instance-id="ticketDetail?.ticket?.instanceId"
+          :db-name="ticketDetail?.ticket?.dbName"
+        />
+      </el-card>
+    </div>
+
     <!-- 11. 工单操作日志 (默认横向流水线摘要，点击展开全量审计日志) -->
     <div class="section-card-wrapper">
       <el-card shadow="hover" class="operation-log-card">
@@ -1639,6 +1668,7 @@ import request from '../utils/request'
 import { downloadTicketAttachment } from '../api/ticket'
 import { useUserStore } from '../store/user'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
+import { setTicketPrefill } from '../utils/ticketPrefill'
 import {
   getHarmonyServerOrigin,
   isHarmonyRuntime,
@@ -2828,6 +2858,49 @@ const copyRollbackSql = async () => {
   } else {
     ElMessage.error('复制失败：浏览器拒绝访问剪贴板，请手动选择文本复制')
   }
+}
+
+const downloadAutoRollbackSql = async () => {
+  const sql = ticketDetail.value?.detail?.autoRollbackSql
+  if (!sql) return
+  const ticketId = ticketDetail.value?.ticket?.id || 'ticket'
+  const filename = `ticket_${ticketId}_auto_rollback.sql`
+  if (isHarmonyRuntime()) {
+    const saved = await saveFileViaHarmony(filename, sql, 'application/sql;charset=utf-8')
+    if (saved) ElMessage.success(`已保存【${filename}】`)
+    return
+  }
+  const blob = new Blob([sql], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
+
+const copyAutoRollbackSql = async () => {
+  const sql = ticketDetail.value?.detail?.autoRollbackSql
+  if (!sql) return
+  const ok = await copyTextToClipboard(sql)
+  if (ok) ElMessage.success('回滚脚本已复制')
+  else ElMessage.error('复制失败：浏览器拒绝访问剪贴板，请手动选择文本复制')
+}
+
+const submitAutoRollbackTicket = () => {
+  const t = ticketDetail.value?.ticket
+  const sql = ticketDetail.value?.detail?.autoRollbackSql
+  if (!t || !sql) return
+  setTicketPrefill({
+    instanceId: t.instanceId,
+    dbName: t.dbName || '',
+    sqlText: sql,
+    type: 'DML_CHANGE',
+    reason: `回滚工单 #${t.id} 的数据变更`
+  })
+  router.push({ path: '/ticket-create', query: { prefill: '1' } })
 }
 
 const isSafeDownloadUrl = (rawUrl: unknown): rawUrl is string => {

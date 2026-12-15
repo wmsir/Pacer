@@ -262,6 +262,7 @@ ALTER TABLE sql_ticket ADD COLUMN execution_window TEXT;
 ALTER TABLE sql_ticket_detail ADD COLUMN rollback_sql_text LONGTEXT;
 ALTER TABLE sql_ticket_detail ADD COLUMN rollback_oss_key VARCHAR(255);
 ALTER TABLE sql_ticket_detail ADD COLUMN custom_field_values TEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN auto_rollback_sql LONGTEXT;
 ALTER TABLE workflow_template ADD COLUMN condition_dimension VARCHAR(50) DEFAULT 'AFFECT_ROWS';
 ALTER TABLE workflow_template ADD COLUMN affect_rows_threshold INT DEFAULT 1000;
 ALTER TABLE workflow_template ADD COLUMN high_risk_role VARCHAR(50) DEFAULT 'DBA';

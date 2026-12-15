@@ -10,6 +10,7 @@ import com.wmdb.mapper.SqlTicketDetailMapper;
 import com.wmdb.mapper.SqlTicketMapper;
 import com.wmdb.mapper.TicketOperationLogMapper;
 import com.wmdb.model.*;
+import com.wmdb.rollback.DmlBackupService;
 import com.wmdb.security.DbCredentialCrypto;
 import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.wmdb.security.SmUtils;
@@ -63,6 +64,7 @@ public class AsyncTicketExecutor {
     private final DbCredentialCrypto dbCredentialCrypto;
     private final TargetDataSourceManager targetDataSourceManager;
     private final ApplicationEventPublisher eventPublisher;
+    private final DmlBackupService dmlBackupService;
 
     private String extractDbName(String reason) {
         if (reason == null) return null;
@@ -188,6 +190,7 @@ public class AsyncTicketExecutor {
                     ticketId, instance.getId(), isBatch ? "CANARY_BATCH" : "IMMEDIATE");
 
             long totalStartTime = System.currentTimeMillis();
+            DmlBackupService.Session backupSession = null;
             int totalActualRows = 0;
             boolean executionSuccess = true;
             String failureReason = null;
@@ -234,6 +237,7 @@ public class AsyncTicketExecutor {
                     sqlContent = "SELECT 1;";
                 }
 
+                backupSession = dmlBackupService.openSession(instance.getDbType());
                 try (Connection conn = targetDataSourceManager.getConnection(instance, finalJdbcUrl, instance.getUsername(), pwd)) {
                     if (!safeTargetDb.isEmpty()) {
                         try {
@@ -248,11 +252,18 @@ public class AsyncTicketExecutor {
                             continue;
                         }
                         long stmtStart = System.currentTimeMillis();
-                        try (Statement stmt = conn.createStatement()) {
-                            stmt.setQueryTimeout(EXECUTION_QUERY_TIMEOUT_SEC);
-                            boolean isResultSet = stmt.execute(singleSql);
-                            int updateCount = stmt.getUpdateCount();
-                            if (!isResultSet && updateCount > 0) {
+                        try {
+                            int updateCount;
+                            if (backupSession != null) {
+                                updateCount = backupSession.execute(conn, singleSql, EXECUTION_QUERY_TIMEOUT_SEC);
+                            } else {
+                                try (Statement stmt = conn.createStatement()) {
+                                    stmt.setQueryTimeout(EXECUTION_QUERY_TIMEOUT_SEC);
+                                    boolean isResultSet = stmt.execute(singleSql);
+                                    updateCount = isResultSet ? -1 : stmt.getUpdateCount();
+                                }
+                            }
+                            if (updateCount > 0) {
                                 totalActualRows += updateCount;
                             } else if (updateCount == 0) {
                                 totalActualRows += 1;
@@ -282,6 +293,7 @@ public class AsyncTicketExecutor {
                 }
 
                 long totalDuration = System.currentTimeMillis() - totalStartTime;
+                saveAutoRollback(ticketId, detail, backupSession);
 
                 if (executionSuccess) {
                     ticket.setStatus("EXECUTED");
@@ -325,6 +337,7 @@ public class AsyncTicketExecutor {
                 String errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
                 log.error("Failed to connect or execute ticket #{}: {}", ticketId, errorMsg, e);
                 saveAuditLog(ticketId, "CONNECT_TARGET_DB", totalDuration, "FAILED", errorMsg);
+                saveAutoRollback(ticketId, detail, backupSession);
                 markTicketFailed(ticket, "连接或执行异常: " + errorMsg, totalDuration, totalActualRows);
                 return ExecutionResult.builder()
                         .success(false)
@@ -340,6 +353,28 @@ public class AsyncTicketExecutor {
             } else {
                 TenantContextHolder.clear();
             }
+        }
+    }
+
+    /**
+     * 保存自动生成的回滚脚本。执行中途失败时，已提交语句的回滚同样有用，所以成功和失败都保存。
+     */
+    private void saveAutoRollback(Long ticketId, SqlTicketDetail detail, DmlBackupService.Session session) {
+        if (session == null || !session.hasContent() || detail == null) {
+            return;
+        }
+        try {
+            String script = session.buildScript(ticketId);
+            detail.setAutoRollbackSql(script);
+            sqlTicketDetailMapper.update(null, new UpdateWrapper<SqlTicketDetail>()
+                    .eq("id", detail.getId())
+                    .set("auto_rollback_sql", script));
+            appendLog(ticketId, "system_engine", "自动备份引擎", "AUTO_BACKUP", "SQL 变更执行节点",
+                    "执行前自动备份 " + session.getBackedUpStatements() + " 条语句共 " + session.getTotalRows()
+                            + " 行，已生成回滚脚本" + (session.getSkippedStatements() > 0
+                            ? "（" + session.getSkippedStatements() + " 条语句未备份）" : ""));
+        } catch (Exception e) {
+            log.warn("Save auto rollback script for ticket #{} failed: {}", ticketId, e.getMessage());
         }
     }
 

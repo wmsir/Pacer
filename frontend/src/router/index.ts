@@ -108,6 +108,11 @@ const routes = [
         redirect: '/instance-databases'
       },
       {
+        path: 'schema-compare',
+        name: 'SchemaCompare',
+        component: () => import('../views/SchemaCompare.vue')
+      },
+      {
         path: 'instance-sessions',
         name: 'SessionManage',
         component: () => import('../views/SessionManage.vue')

@@ -18,6 +18,10 @@ public enum LicenseFeature {
     NOTIFICATIONS("消息通知集成"),
     /** 审计日志导出 */
     AUDIT_EXPORT("审计日志导出"),
+    /** 执行 UPDATE / DELETE 前自动备份受影响的行并生成回滚脚本 */
+    AUTO_ROLLBACK("DML 自动备份与回滚"),
+    /** 跨库表结构对比与同步 DDL 生成 */
+    SCHEMA_COMPARE("表结构对比与同步"),
     /** 带签名的 OpenAPI 对外接口 */
     OPEN_API("OpenAPI 开放接口"),
     /** LDAP / OIDC / 外部组织架构同步 */
