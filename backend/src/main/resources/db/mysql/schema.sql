@@ -268,6 +268,7 @@ ALTER TABLE workflow_template ADD COLUMN high_risk_role VARCHAR(50) DEFAULT 'DBA
 ALTER TABLE workflow_template ADD COLUMN low_risk_role VARCHAR(50) DEFAULT 'DEV_LEAD';
 ALTER TABLE workflow_template ADD COLUMN spel_expression VARCHAR(255) DEFAULT '#{affectRows > 1000}';
 ALTER TABLE workflow_template ADD COLUMN trigger_condition VARCHAR(500);
+ALTER TABLE workflow_template ADD COLUMN target_databases TEXT;
 ALTER TABLE workflow_template ADD COLUMN default_execution_mode VARCHAR(50) DEFAULT 'IMMEDIATE';
 ALTER TABLE workflow_template ADD COLUMN status INT DEFAULT 1;
 ALTER TABLE workflow_template ADD COLUMN create_time DATETIME DEFAULT CURRENT_TIMESTAMP;
