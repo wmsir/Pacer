@@ -285,6 +285,14 @@
               >
                 查询历史{{ localHistory.length > 0 ? ` (${localHistory.length})` : '' }}
               </el-button>
+              <el-button
+                size="small"
+                :icon="Star"
+                :disabled="!currentTab.sql || !currentTab.sql.trim()"
+                @click="openSaveQueryDialog"
+              >
+                收藏
+              </el-button>
               <el-button size="small" link @click="currentTab.sql = ''">清空语句</el-button>
             </div>
           </div>
@@ -610,7 +618,7 @@
     <!-- SQL 查询历史抽屉 -->
     <el-drawer
       v-model="historyDrawerVisible"
-      title="SQL 查询历史"
+      title="查询历史与收藏"
       size="480px"
       append-to-body
     >
@@ -773,8 +781,114 @@
             </div>
           </div>
         </el-tab-pane>
+
+        <!-- 我的查询记录：服务端审计日志中本人的记录，换电脑或浏览器也能找回 -->
+        <el-tab-pane v-if="!canViewServerHistory" label="我的查询记录" name="mine">
+          <div class="history-toolbar">
+            <el-input
+              v-model="myHistoryKeyword"
+              placeholder="搜索 SQL、实例或数据库名..."
+              size="small"
+              clearable
+              :prefix-icon="Search"
+              style="flex: 1;"
+              @keyup.enter="fetchMyHistory"
+              @clear="fetchMyHistory"
+            />
+            <el-button size="small" :icon="Refresh" :loading="myHistoryLoading" @click="fetchMyHistory">刷新</el-button>
+          </div>
+          <div v-loading="myHistoryLoading" class="server-history-body">
+            <div v-if="!myHistoryLoading && myHistoryList.length === 0" class="history-empty-wrap">
+              <el-empty description="暂无查询记录" :image-size="68" />
+            </div>
+            <div v-else class="history-list">
+              <div v-for="item in myHistoryList" :key="item.id" class="history-card">
+                <div class="history-card-meta">
+                  <div class="history-meta-left">
+                    <el-tag size="small" :type="item.status === 'SUCCESS' ? 'success' : 'danger'" effect="plain">
+                      {{ item.status === 'SUCCESS' ? '成功' : (item.status || '失败') }}
+                    </el-tag>
+                    <span class="history-target" :title="`${item.instanceName || '-'} / ${item.dbName || '-'}`">
+                      {{ item.instanceName || '未知实例' }} / {{ item.dbName || '-' }}
+                    </span>
+                  </div>
+                  <span class="history-time">{{ formatHistoryTime(item.createTime) }}</span>
+                </div>
+                <pre class="history-card-sql">{{ item.sqlText || '' }}</pre>
+                <div class="history-card-footer">
+                  <span class="history-stats">{{ item.resultRows ?? 0 }} 行 · {{ item.costMs ?? 0 }}ms</span>
+                  <div class="history-card-actions">
+                    <el-button size="small" link type="primary" :disabled="!item.sqlText" @click="applyHistorySql(item.sqlText || '', 'current')">载入编辑器</el-button>
+                    <el-button size="small" link :icon="Plus" :disabled="!item.sqlText" @click="applyHistorySql(item.sqlText || '', 'new')">新窗口</el-button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </el-tab-pane>
+
+        <!-- 我的收藏 -->
+        <el-tab-pane :label="`我的收藏${savedQueries.length ? ` (${savedQueries.length})` : ''}`" name="saved">
+          <div class="history-toolbar">
+            <el-input
+              v-model="savedKeyword"
+              placeholder="搜索名称或 SQL..."
+              size="small"
+              clearable
+              :prefix-icon="Search"
+              style="flex: 1;"
+            />
+            <el-button size="small" :icon="Refresh" :loading="savedLoading" @click="fetchSavedQueries">刷新</el-button>
+          </div>
+          <div v-loading="savedLoading" class="server-history-body">
+            <div v-if="!savedLoading && filteredSavedQueries.length === 0" class="history-empty-wrap">
+              <el-empty
+                :description="savedQueries.length === 0 ? '还没有收藏，在编辑器上方点「收藏」即可保存常用 SQL' : '未匹配到相关收藏'"
+                :image-size="68"
+              />
+            </div>
+            <div v-else class="history-list">
+              <div v-for="item in filteredSavedQueries" :key="item.id" class="history-card">
+                <div class="history-card-meta">
+                  <div class="history-meta-left">
+                    <el-icon color="var(--el-color-warning)"><Star /></el-icon>
+                    <b class="history-target" :title="item.title">{{ item.title }}</b>
+                  </div>
+                  <span class="history-time">{{ formatHistoryTime(item.updateTime) }}</span>
+                </div>
+                <pre class="history-card-sql">{{ item.sqlText }}</pre>
+                <div class="history-card-footer">
+                  <span class="history-stats">{{ savedTargetLabel(item) }}</span>
+                  <div class="history-card-actions">
+                    <el-button size="small" link type="primary" @click="applySavedQuery(item, 'current')">载入编辑器</el-button>
+                    <el-button size="small" link :icon="Plus" @click="applySavedQuery(item, 'new')">新窗口</el-button>
+                    <el-button size="small" link :icon="EditPen" @click="renameSavedQuery(item)">改名</el-button>
+                    <el-button size="small" link type="danger" :icon="Delete" @click="deleteSavedQuery(item)">删除</el-button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </el-tab-pane>
       </el-tabs>
     </el-drawer>
+
+    <!-- 收藏 SQL 对话框 -->
+    <el-dialog v-model="saveQueryDialogVisible" title="收藏 SQL" width="520px" append-to-body>
+      <el-form label-width="60px" @submit.prevent>
+        <el-form-item label="名称">
+          <el-input v-model="saveQueryTitle" maxlength="100" show-word-limit placeholder="不填则用 SQL 开头作为名称" @keyup.enter="submitSaveQuery" />
+        </el-form-item>
+        <el-form-item label="位置">
+          <span class="history-stats">{{ currentSelectedInstance?.name || '未选择实例' }} / {{ selectedDbName || '-' }}（载入时自动切换）</span>
+        </el-form-item>
+      </el-form>
+      <pre class="history-card-sql" style="max-height: 200px;">{{ currentTab?.sql }}</pre>
+      <template #footer>
+        <el-button @click="saveQueryDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saveQuerySubmitting" @click="submitSaveQuery">收藏</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -785,7 +899,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   CopyDocument, DocumentCopy, VideoPlay, Download, Grid,
   Tickets, Refresh, Search, EditPen, Hide, Document, Fold, Expand,
-  Clock, Delete, CaretRight, Plus
+  Clock, Delete, CaretRight, Plus, Star
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
@@ -973,7 +1087,7 @@ const loadLocalHistory = (): LocalQueryHistoryItem[] => {
 }
 
 const historyDrawerVisible = ref(false)
-const historyActiveTab = ref<'local' | 'server'>('local')
+const historyActiveTab = ref<'local' | 'server' | 'mine' | 'saved'>('local')
 const localHistory = ref<LocalQueryHistoryItem[]>(loadLocalHistory())
 const localHistoryKeyword = ref('')
 
@@ -1127,12 +1241,166 @@ const openHistoryDrawer = () => {
   historyDrawerVisible.value = true
   if (historyActiveTab.value === 'server' && canViewServerHistory.value) {
     fetchServerHistory()
+  } else if (historyActiveTab.value === 'mine') {
+    fetchMyHistory()
+  } else if (historyActiveTab.value === 'saved') {
+    fetchSavedQueries()
   }
 }
 
 const handleHistoryTabChange = (tabName: string | number) => {
   if (tabName === 'server' && canViewServerHistory.value && !serverHistoryLoaded.value) {
     fetchServerHistory()
+  } else if (tabName === 'mine' && !myHistoryLoaded.value) {
+    fetchMyHistory()
+  } else if (tabName === 'saved') {
+    fetchSavedQueries()
+  }
+}
+
+// ========== 我的查询记录（服务端审计日志中本人的记录） ==========
+const myHistoryList = ref<any[]>([])
+const myHistoryLoading = ref(false)
+const myHistoryLoaded = ref(false)
+const myHistoryKeyword = ref('')
+let myHistorySeq = 0
+const fetchMyHistory = async () => {
+  const seq = ++myHistorySeq
+  myHistoryLoading.value = true
+  try {
+    const params: Record<string, any> = { page: 1, size: 50 }
+    if (myHistoryKeyword.value.trim()) params.keyword = myHistoryKeyword.value.trim()
+    const res: any = await request.get('/v1/query/my-history', { params })
+    if (seq !== myHistorySeq) return
+    myHistoryList.value = Array.isArray(res?.data?.records) ? res.data.records : []
+    myHistoryLoaded.value = true
+  } catch {
+    if (seq === myHistorySeq) myHistoryList.value = []
+  } finally {
+    if (seq === myHistorySeq) myHistoryLoading.value = false
+  }
+}
+
+// ========== 收藏 SQL ==========
+interface SavedQueryItem {
+  id: number
+  title: string
+  sqlText: string
+  instanceId?: number | null
+  dbName?: string | null
+  updateTime?: string
+}
+const savedQueries = ref<SavedQueryItem[]>([])
+const savedLoading = ref(false)
+const savedKeyword = ref('')
+const saveQueryDialogVisible = ref(false)
+const saveQueryTitle = ref('')
+const saveQuerySubmitting = ref(false)
+
+const filteredSavedQueries = computed(() => {
+  const kw = savedKeyword.value.trim().toLowerCase()
+  if (!kw) return savedQueries.value
+  return savedQueries.value.filter(q =>
+    (q.title || '').toLowerCase().includes(kw) || (q.sqlText || '').toLowerCase().includes(kw)
+  )
+})
+
+const fetchSavedQueries = async () => {
+  savedLoading.value = true
+  try {
+    const res: any = await request.get('/v1/query/saved')
+    savedQueries.value = Array.isArray(res?.data) ? res.data : []
+  } catch {
+    // 拦截器已提示
+  } finally {
+    savedLoading.value = false
+  }
+}
+
+const savedTargetLabel = (q: SavedQueryItem) => {
+  if (!q.instanceId) return '未指定实例'
+  const inst = instances.value.find((i: any) => String(i.id) === String(q.instanceId))
+  return `${inst?.name || `实例 #${q.instanceId}`} / ${q.dbName || '-'}`
+}
+
+const openSaveQueryDialog = () => {
+  if (!currentTab.value?.sql?.trim()) return
+  saveQueryTitle.value = ''
+  saveQueryDialogVisible.value = true
+}
+
+const submitSaveQuery = async () => {
+  const sql = currentTab.value?.sql?.trim()
+  if (!sql || saveQuerySubmitting.value) return
+  saveQuerySubmitting.value = true
+  try {
+    await request.post('/v1/query/saved', {
+      title: saveQueryTitle.value.trim(),
+      sqlText: sql,
+      instanceId: selectedInstanceId.value || null,
+      dbName: selectedDbName.value || null
+    })
+    saveQueryDialogVisible.value = false
+    ElMessage.success('已收藏，可在「查询历史 → 我的收藏」里找到')
+    fetchSavedQueries()
+  } catch {
+    // 拦截器已提示
+  } finally {
+    saveQuerySubmitting.value = false
+  }
+}
+
+const applySavedQuery = async (q: SavedQueryItem, target: 'current' | 'new') => {
+  if (q.instanceId && String(q.instanceId) !== String(selectedInstanceId.value)) {
+    const inst = instances.value.find((i: any) => String(i.id) === String(q.instanceId))
+    if (inst) {
+      selectedInstanceId.value = inst.id
+      resetTabResultState(currentTab.value)
+      await loadDatabases(inst.id, q.dbName || null)
+    } else {
+      ElMessage.warning('收藏时所在的实例已不可用，SQL 仍会载入到当前实例')
+    }
+  } else if (q.dbName && q.dbName !== selectedDbName.value && availableDatabases.value.includes(q.dbName)) {
+    selectedDbName.value = q.dbName
+    resetTabResultState(currentTab.value)
+    await loadTablesForDb(q.dbName)
+  }
+  applyHistorySql(q.sqlText, target)
+}
+
+const renameSavedQuery = async (q: SavedQueryItem) => {
+  try {
+    const { value } = await ElMessageBox.prompt('新的名称', '改名', {
+      inputValue: q.title,
+      inputValidator: (v: string) => (v && v.trim().length > 0 && v.trim().length <= 100) || '名称为 1～100 个字',
+      confirmButtonText: '保存',
+      cancelButtonText: '取消'
+    })
+    await request.put(`/v1/query/saved/${q.id}`, {
+      title: value.trim(),
+      sqlText: q.sqlText,
+      instanceId: q.instanceId ?? null,
+      dbName: q.dbName ?? null
+    })
+    ElMessage.success('已改名')
+    fetchSavedQueries()
+  } catch {
+    // 取消或拦截器已提示
+  }
+}
+
+const deleteSavedQuery = async (q: SavedQueryItem) => {
+  try {
+    await ElMessageBox.confirm(`确定删除收藏「${q.title}」吗？`, '删除收藏', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning'
+    })
+    await request.delete(`/v1/query/saved/${q.id}`)
+    savedQueries.value = savedQueries.value.filter(item => item.id !== q.id)
+    ElMessage.success('已删除')
+  } catch {
+    // 取消或拦截器已提示
   }
 }
 
