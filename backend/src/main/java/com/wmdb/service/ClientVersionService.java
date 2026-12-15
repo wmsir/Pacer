@@ -243,23 +243,22 @@ public class ClientVersionService {
         if (request == null) {
             return "unknown";
         }
-        String candidate = firstNonEmpty(
+        // 按优先级逐个取候选值，只接受格式合法的 IP 字面量；被注入或伪造的非法值直接丢弃，回退到下一个来源
+        String[] candidates = {
                 request.getHeader("X-Real-IP"),
                 firstForwardedHop(request.getHeader("X-Forwarded-For")),
                 request.getRemoteAddr()
-        );
-        if (candidate == null || candidate.isEmpty()) {
-            return "unknown";
+        };
+        for (String candidate : candidates) {
+            if (candidate == null) {
+                continue;
+            }
+            String trimmed = candidate.trim();
+            if (!trimmed.isEmpty() && trimmed.length() <= 64 && SAFE_IP_PATTERN.matcher(trimmed).matches()) {
+                return trimmed;
+            }
         }
-        String trimmed = candidate.trim();
-        if (SAFE_IP_PATTERN.matcher(trimmed).matches()) {
-            return trimmed;
-        }
-        String stripped = trimmed.replaceAll("[^0-9a-fA-F.:%-]", "");
-        if (stripped.isEmpty()) {
-            return "unknown";
-        }
-        return stripped.length() > 64 ? stripped.substring(0, 64) : stripped;
+        return "unknown";
     }
 
     /**
@@ -325,18 +324,6 @@ public class ClientVersionService {
         }
         int comma = xff.indexOf(',');
         return (comma >= 0 ? xff.substring(0, comma) : xff).trim();
-    }
-
-    private static String firstNonEmpty(String... candidates) {
-        if (candidates == null) {
-            return null;
-        }
-        for (String c : candidates) {
-            if (c != null && !c.trim().isEmpty() && !"unknown".equalsIgnoreCase(c.trim())) {
-                return c.trim();
-            }
-        }
-        return null;
     }
 
     public static String sanitizeToken(String raw, int maxLen, String fallback) {

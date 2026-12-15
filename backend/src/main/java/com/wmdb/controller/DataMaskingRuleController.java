@@ -1,5 +1,7 @@
 package com.wmdb.controller;
 
+import com.wmdb.license.LicenseFeature;
+import com.wmdb.license.RequiresFeature;
 import com.wmdb.common.Result;
 import com.wmdb.model.DataMaskingRule;
 import com.wmdb.model.MaskingAlgorithmDTO;
@@ -61,6 +63,7 @@ public class DataMaskingRuleController {
     }
 
     @Operation(summary = "保存/批量保存表字段的脱敏规则")
+    @RequiresFeature(LicenseFeature.DATA_MASKING)
     @PostMapping("/save")
     public Result<Void> saveRules(@RequestBody List<DataMaskingRule> rules) {
         privilegeGuard.requireAdminOrDba();

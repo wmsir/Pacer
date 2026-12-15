@@ -434,7 +434,7 @@
           <el-table-column prop="resourceGroup" label="归属资源组" min-width="140" show-overflow-tooltip>
             <template #default="scope">
               <el-tag size="small" type="warning" effect="plain">
-                {{ scope.row.resourceGroup || '车险承保资源组' }}
+                {{ scope.row.resourceGroup || '—' }}
               </el-tag>
             </template>
           </el-table-column>

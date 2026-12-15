@@ -110,6 +110,16 @@ services:
       - WMDB_JWT_SECRET=${WMDB_JWT_SECRET:?WMDB_JWT_SECRET is required}
       - WMDB_RSA_PRIVATE_KEY=${WMDB_RSA_PRIVATE_KEY}
       - WMDB_DB_AES_KEY=${WMDB_DB_AES_KEY}
+      # 授权码、安装 ID、首次安装口令都保存在这个目录，必须挂载持久卷
+      - WMDB_DATA_DIR=/app/data
+      # 可选：直接用环境变量提供授权码（优先于控制台导入的授权）
+      - WMDB_LICENSE_KEY=${WMDB_LICENSE_KEY:-}
+      # 可选：预先指定首次安装口令；不填则启动时自动生成并打印在日志里
+      - WMDB_SETUP_TOKEN=${WMDB_SETUP_TOKEN:-}
+      # 私有化部署默认不接入外部统一认证中心
+      - WMDB_AUTH_CENTER_ENABLED=${WMDB_AUTH_CENTER_ENABLED:-false}
+    volumes:
+      - wmdb-data:/app/data
     ports:
       - "127.0.0.1:8088:8088"
     depends_on:
@@ -163,6 +173,7 @@ services:
 volumes:
   mysql-data:
   minio-data:
+  wmdb-data:
 
 networks:
   wmdb-network:

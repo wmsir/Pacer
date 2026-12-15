@@ -58,7 +58,7 @@ public class SysUser {
     private String email;
 
     /**
-     * 所属业务资源组（如：车险承保资源组）
+     * 所属业务资源组（如：交易与订单资源组）
      */
     private String resourceGroup;
 

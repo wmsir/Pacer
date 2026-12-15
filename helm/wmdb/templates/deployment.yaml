@@ -24,12 +24,41 @@ spec:
               protocol: TCP
           env:
             - name: WMDB_JWT_SECRET
-              value: {{ .Values.env.WMDB_JWT_SECRET | quote }}
+              value: {{ required "env.WMDB_JWT_SECRET is required" .Values.env.WMDB_JWT_SECRET | quote }}
             - name: MINIO_ENDPOINT
               value: {{ .Values.env.MINIO_ENDPOINT | quote }}
             - name: MINIO_ACCESS_KEY
-              value: {{ .Values.env.MINIO_ACCESS_KEY | quote }}
+              value: {{ required "env.MINIO_ACCESS_KEY is required" .Values.env.MINIO_ACCESS_KEY | quote }}
             - name: MINIO_SECRET_KEY
-              value: {{ .Values.env.MINIO_SECRET_KEY | quote }}
+              value: {{ required "env.MINIO_SECRET_KEY is required" .Values.env.MINIO_SECRET_KEY | quote }}
+            - name: WMDB_AUTH_CENTER_ENABLED
+              value: {{ .Values.env.WMDB_AUTH_CENTER_ENABLED | quote }}
+            - name: WMDB_DATA_DIR
+              value: /app/data
+            {{- if or .Values.license.key .Values.license.existingSecret }}
+            - name: WMDB_LICENSE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.license.existingSecret | default (printf "%s-license" (include "wmdb.fullname" .)) }}
+                  key: license-key
+            {{- end }}
+            {{- if .Values.setupToken }}
+            - name: WMDB_SETUP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "wmdb.fullname" . }}-license
+                  key: setup-token
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ required "persistence.existingClaim is required when persistence.enabled" .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

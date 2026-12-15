@@ -96,7 +96,7 @@
         </el-form-item>
 
         <el-form-item label="授权数据库">
-          <el-input v-model="createForm.databaseName" placeholder="如: huiqitong_erp (留空则默认为全部库 *)" />
+          <el-input v-model="createForm.databaseName" placeholder="如: app_db (留空则默认为全部库 *)" />
         </el-form-item>
 
         <el-form-item label="权限类型" prop="privilegeType">

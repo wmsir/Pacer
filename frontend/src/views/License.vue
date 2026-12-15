@@ -1,348 +1,396 @@
 <template>
   <div class="license-container page-container">
     <div class="license-hero">
-      <div class="hero-left">
-        <div>
-          <div class="hero-title-row">
-            <h2 class="hero-title">商业授权证书管理 (Enterprise License)</h2>
-            <el-tag :type="licenseData.valid ? 'success' : 'danger'" effect="dark" round size="small">
-              {{ licenseData.valid ? '✓ 商业授权已激活' : '授权待激活' }}
-            </el-tag>
-          </div>
-          <p class="hero-sub">管理 PaceSQL 数据库安全变更与智能审计平台的企业级商业授权证书、配额与功能模块矩阵</p>
+      <div>
+        <div class="hero-title-row">
+          <h2 class="hero-title">授权管理</h2>
+          <el-tag :type="stateTagType" effect="dark" round size="small">{{ stateLabel }}</el-tag>
         </div>
+        <p class="hero-sub">查看当前版本、配额用量与功能开关；导入授权码即可升级到专业版或企业版。</p>
       </div>
       <div class="hero-actions">
-        <el-button :icon="Refresh" @click="fetchLicenseStatus" :loading="loading">刷新校验</el-button>
-        <el-button type="primary" :icon="Upload" @click="uploadDialogVisible = true">更新 / 导入授权证书</el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="fetchStatus">刷新</el-button>
+        <el-button v-if="isAdmin" type="primary" :icon="Upload" @click="openActivate">导入授权码</el-button>
       </div>
     </div>
 
+    <el-alert
+      v-if="status.message"
+      :type="alertType"
+      :closable="false"
+      show-icon
+      :title="status.message"
+      class="state-alert"
+    />
+    <el-alert
+      v-if="status.publicKeyPresent === false"
+      type="info"
+      :closable="false"
+      show-icon
+      title="当前构建未内置授权公钥，只能以社区版运行。"
+      class="state-alert"
+    />
+
     <div class="license-grid" v-loading="loading">
-      <!-- 左侧：证书主体详情 -->
-      <el-card shadow="never" class="cert-card">
+      <el-card shadow="never">
         <template #header>
           <div class="card-hdr">
-            <span class="card-hdr-title">授权证书核心凭证</span>
-            <span class="cert-serial">证书编号：{{ licenseData.serialNo }}</span>
+            <span class="card-hdr-title">授权信息</span>
+            <span v-if="status.licenseId" class="muted">授权编号：{{ status.licenseId }}</span>
           </div>
         </template>
-
-        <el-descriptions :column="2" border class="cert-descriptions">
-          <el-descriptions-item label="授权版本">{{ licenseData.edition }}</el-descriptions-item>
-          <el-descriptions-item label="授权状态">
-            <el-tag :type="licenseData.valid ? 'success' : 'danger'" size="small">
-              {{ licenseData.valid ? '正常有效 (Active)' : '无效或已过期' }}
-            </el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="被授权组织">{{ licenseData.organization }}</el-descriptions-item>
-          <el-descriptions-item label="签发日期">{{ licenseData.issuedAt }}</el-descriptions-item>
-          <el-descriptions-item label="授权到期时间">
-            <span style="font-weight: 700; color: var(--c-success);">{{ licenseData.expiresAt }}</span>
-          </el-descriptions-item>
-          <el-descriptions-item label="实例接入配额">
-            <el-tag type="primary" size="small" effect="plain">{{ licenseData.maxInstances }}</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="集群机器指纹" :span="2">
-            <div class="machine-code-row">
-              <code>{{ licenseData.machineCode }}</code>
-              <el-button size="small" link type="primary" @click="copyMachineCode">复制指纹</el-button>
+        <el-descriptions :column="2" border>
+          <el-descriptions-item label="版本">{{ status.editionName || '社区版' }}</el-descriptions-item>
+          <el-descriptions-item label="授权来源">{{ sourceLabel }}</el-descriptions-item>
+          <el-descriptions-item label="被授权方">{{ status.licensee || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="签发日期">{{ status.issuedAt || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="到期日期">{{ status.expiresAt || (status.licenseId ? '永久' : '—') }}</el-descriptions-item>
+          <el-descriptions-item label="绑定本安装">{{ status.boundToInstallation ? '是' : '否' }}</el-descriptions-item>
+          <el-descriptions-item label="安装 ID" :span="2">
+            <div class="code-row">
+              <code>{{ status.installationId || '—' }}</code>
+              <el-button size="small" link type="primary" @click="copyInstallationId">复制</el-button>
             </div>
+            <div class="muted small">购买或续费时请把安装 ID 发给销售，用于签发绑定本安装的授权码。</div>
           </el-descriptions-item>
         </el-descriptions>
+
+        <div class="usage-block">
+          <div class="usage-row">
+            <span>数据库实例</span>
+            <span class="muted">{{ usageText(status.instanceCount, status.maxInstances) }}</span>
+          </div>
+          <el-progress
+            v-if="status.maxInstances > 0"
+            :percentage="percent(status.instanceCount, status.maxInstances)"
+            :status="percent(status.instanceCount, status.maxInstances) >= 100 ? 'exception' : undefined"
+          />
+          <div class="usage-row">
+            <span>启用用户</span>
+            <span class="muted">{{ usageText(status.userCount, status.maxUsers) }}</span>
+          </div>
+          <el-progress
+            v-if="status.maxUsers > 0"
+            :percentage="percent(status.userCount, status.maxUsers)"
+            :status="percent(status.userCount, status.maxUsers) >= 100 ? 'exception' : undefined"
+          />
+        </div>
+
+        <div v-if="isAdmin && status.source === 'file'" class="danger-zone">
+          <el-button type="danger" plain size="small" @click="handleDeactivate">移除授权码</el-button>
+          <span class="muted small">移除后回到社区版，已有数据不会丢失。</span>
+        </div>
       </el-card>
 
-      <!-- 右侧：已激活企业级特性矩阵 -->
-      <el-card shadow="never" class="feature-card">
+      <el-card shadow="never">
         <template #header>
           <div class="card-hdr">
-            <span class="card-hdr-title">已激活企业级功能矩阵</span>
-            <el-tag size="small" type="success" effect="plain">全模块已解锁</el-tag>
+            <span class="card-hdr-title">功能</span>
+            <span class="muted">{{ enabledCount }} / {{ (status.features || []).length }} 已启用</span>
           </div>
         </template>
-
         <div class="feature-list">
-          <div v-for="feat in enterpriseFeatures" :key="feat.name" class="feature-item">
-            <span class="feat-check">✓</span>
-            <div class="feat-text">
-              <div class="feat-name">{{ feat.name }}</div>
-              <div class="feat-desc">{{ feat.desc }}</div>
-            </div>
+          <div v-for="f in status.features || []" :key="f.code" class="feature-item">
+            <el-icon :class="f.enabled ? 'on' : 'off'">
+              <CircleCheckFilled v-if="f.enabled" />
+              <Lock v-else />
+            </el-icon>
+            <span class="feat-name">{{ f.name }}</span>
+            <el-tag v-if="!f.enabled" size="small" type="info" effect="plain">需升级</el-tag>
           </div>
         </div>
       </el-card>
     </div>
 
-    <!-- 导入/更新授权证书弹窗 -->
-    <el-dialog v-model="uploadDialogVisible" title="导入 / 更新商业授权证书" width="540px" destroy-on-close>
-      <el-form :model="importForm" label-position="top">
-        <el-form-item label="被授权企业/组织名称">
-          <el-input v-model="importForm.organization" placeholder="例如：集团核心数据中心" />
-        </el-form-item>
-        <el-form-item label="授权证书密钥 (License Key)" required>
-          <el-input
-            v-model="importForm.licenseKey"
-            type="textarea"
-            :rows="4"
-            placeholder="请粘贴 PACESQL-ENT-... 格式的商业授权签名串"
-          />
-        </el-form-item>
-      </el-form>
+    <el-dialog v-model="activateVisible" title="导入授权码" width="560px" destroy-on-close>
+      <el-input
+        v-model="licenseKey"
+        type="textarea"
+        :rows="6"
+        placeholder="粘贴以 PACER1. 开头的授权码"
+      />
+      <div class="muted small" style="margin-top: 8px;">
+        授权码在服务器本地校验，不会上传到任何外部服务。
+      </div>
       <template #footer>
-        <el-button @click="uploadDialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="handleApplyLicense">验证并激活证书</el-button>
+        <el-button @click="activateVisible = false">取消</el-button>
+        <el-button type="primary" :loading="activating" :disabled="!licenseKey.trim()" @click="handleActivate">
+          激活
+        </el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { CircleCheckFilled, Lock, Refresh, Upload } from '@element-plus/icons-vue'
 import request from '../utils/request'
-import { ElMessage } from 'element-plus'
-import { Refresh, Upload } from '@element-plus/icons-vue'
+import { useUserStore } from '../store/user'
 
-const STORAGE_KEY = 'pacer_enterprise_license_v1'
-
-const defaultLicense = {
-  valid: true,
-  serialNo: 'PACESQL-ENT-2026-889201',
-  edition: 'PaceSQL 企业旗舰版 (Enterprise Flagship v2.6)',
-  organization: '企业级研发与数据库安全治理中心',
-  issuedAt: '2026-01-01',
-  expiresAt: '2029-12-31 23:59:59 (长期商业授权)',
-  maxInstances: '无限制 (Unlimited Instances)',
-  machineCode: 'NODE-CLUSTER-SHA256-9F8E2A7C41D0B3E6'
+interface FeatureState {
+  code: string
+  name: string
+  enabled: boolean
 }
 
-const loading = ref(false)
-const uploadDialogVisible = ref(false)
-const licenseData = ref({ ...defaultLicense })
+interface LicenseStatus {
+  state: string
+  valid: boolean
+  edition: string
+  editionName: string
+  message: string
+  installationId: string
+  publicKeyPresent: boolean
+  source: string
+  graceDays: number
+  licenseId?: string
+  licensee?: string
+  issuedAt?: string
+  expiresAt?: string
+  boundToInstallation?: boolean
+  maxInstances: number
+  maxUsers: number
+  instanceCount: number
+  userCount: number
+  features: FeatureState[]
+}
 
-const importForm = ref({
-  organization: defaultLicense.organization,
-  licenseKey: ''
+const userStore = useUserStore()
+const isAdmin = computed(() => userStore.isAdmin)
+
+const loading = ref(false)
+const activating = ref(false)
+const activateVisible = ref(false)
+const licenseKey = ref('')
+const status = ref<LicenseStatus>({
+  state: 'COMMUNITY',
+  valid: true,
+  edition: 'COMMUNITY',
+  editionName: '社区版',
+  message: '',
+  installationId: '',
+  publicKeyPresent: true,
+  source: '',
+  graceDays: 14,
+  maxInstances: 0,
+  maxUsers: 0,
+  instanceCount: 0,
+  userCount: 0,
+  features: []
 })
 
-const enterpriseFeatures = [
-  { name: '异构数据库引擎全兼容', desc: '支持 MySQL / PostgreSQL / Oracle / SQLServer / 达梦 DM8 / ClickHouse' },
-  { name: 'BPMN 2.0 排他网关动态审批', desc: '基于 SpEL 表达式、影响行数与 DDL/DML 类型自动智能路由' },
-  { name: 'DML 事务级预执行与回滚审计', desc: '真实连接沙箱回滚预检，精准校验实际影响行数与逆向回滚脚本' },
-  { name: '敏感数据动态脱敏与水印追踪', desc: '在线 SQL 查询结果实时脱敏拦截、全屏防泄密暗水印保护' },
-  { name: 'AI SQL 专家深度评审工作台', desc: '执行计划推演、索引优化建议与高危慢 SQL 自动拦截' }
-]
+const STATE_LABELS: Record<string, string> = {
+  COMMUNITY: '社区版',
+  ACTIVE: '授权有效',
+  GRACE: '已过期（宽限期内）',
+  EXPIRED: '授权已过期',
+  INVALID: '授权码无效'
+}
 
-const fetchLicenseStatus = async () => {
+const stateLabel = computed(() => STATE_LABELS[status.value.state] || status.value.state)
+const stateTagType = computed(() => {
+  switch (status.value.state) {
+    case 'ACTIVE':
+      return 'success'
+    case 'GRACE':
+      return 'warning'
+    case 'EXPIRED':
+    case 'INVALID':
+      return 'danger'
+    default:
+      return 'info'
+  }
+})
+const alertType = computed(() => {
+  switch (status.value.state) {
+    case 'ACTIVE':
+      return 'success'
+    case 'GRACE':
+      return 'warning'
+    case 'EXPIRED':
+    case 'INVALID':
+      return 'error'
+    default:
+      return 'info'
+  }
+})
+const sourceLabel = computed(() => {
+  switch (status.value.source) {
+    case 'env':
+      return '环境变量 WMDB_LICENSE_KEY'
+    case 'file':
+      return '控制台导入'
+    default:
+      return '未导入'
+  }
+})
+const enabledCount = computed(() => (status.value.features || []).filter(f => f.enabled).length)
+
+const usageText = (used: number, max: number) => {
+  if (max === -1 || max === undefined || max === null) return `${used ?? 0} / 不限`
+  return `${used ?? 0} / ${max}`
+}
+const percent = (used: number, max: number) => {
+  if (!max || max <= 0) return 0
+  return Math.min(100, Math.round(((used || 0) / max) * 100))
+}
+
+const fetchStatus = async () => {
   loading.value = true
   try {
-    const saved = localStorage.getItem(STORAGE_KEY)
-    if (saved) {
-      licenseData.value = { ...defaultLicense, ...JSON.parse(saved), valid: true }
-    }
-    const res: any = await request.get('/v1/license/check')
-    if (res && res.data && res.data.valid) {
-      licenseData.value = { ...licenseData.value, ...res.data }
-    }
-  } catch {
-    // 后端未独立部署 license 微服务时采用本地企业级旗舰授权兜底
-    if (!licenseData.value.edition) {
-      licenseData.value = { ...defaultLicense }
-    }
+    const res: any = await request.get('/v1/license/status')
+    if (res?.data) status.value = res.data
   } finally {
     loading.value = false
   }
 }
 
-const copyMachineCode = async () => {
+const copyInstallationId = async () => {
+  if (!status.value.installationId) return
   try {
-    await navigator.clipboard.writeText(licenseData.value.machineCode)
-    ElMessage.success('已复制集群机器指纹')
+    await navigator.clipboard.writeText(status.value.installationId)
+    ElMessage.success('安装 ID 已复制')
   } catch {
-    ElMessage.info(`机器指纹：${licenseData.value.machineCode}`)
+    ElMessage.warning('复制失败，请手动选中复制')
   }
 }
 
-const handleApplyLicense = () => {
-  if (!importForm.value.licenseKey.trim()) {
-    ElMessage.warning('请输入有效的授权证书密钥')
+const openActivate = () => {
+  licenseKey.value = ''
+  activateVisible.value = true
+}
+
+const handleActivate = async () => {
+  activating.value = true
+  try {
+    const res: any = await request.post('/v1/license/activate', { licenseKey: licenseKey.value.trim() })
+    if (res?.data) status.value = res.data
+    activateVisible.value = false
+    ElMessage.success('授权码已激活')
+  } finally {
+    activating.value = false
+  }
+}
+
+const handleDeactivate = async () => {
+  try {
+    await ElMessageBox.confirm('移除后系统回到社区版，超出社区版配额的实例和用户仍保留，但不能再新增。确定移除吗？', '移除授权码', {
+      type: 'warning',
+      confirmButtonText: '移除',
+      cancelButtonText: '取消'
+    })
+  } catch {
     return
   }
-  const updated = {
-    ...defaultLicense,
-    organization: importForm.value.organization.trim() || defaultLicense.organization,
-    serialNo: `PACESQL-ENT-${Date.now().toString().slice(-6)}`,
-    valid: true
-  }
-  licenseData.value = updated
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(updated))
-  uploadDialogVisible.value = false
-  importForm.value.licenseKey = ''
-  ElMessage.success('商业授权证书验证通过并已成功激活！')
+  const res: any = await request.delete('/v1/license')
+  if (res?.data) status.value = res.data
+  ElMessage.success('授权码已移除')
 }
 
-onMounted(() => {
-  fetchLicenseStatus()
-})
+onMounted(fetchStatus)
 </script>
 
 <style scoped>
-.license-container {
-  min-height: 100%;
-  height: auto;
-  width: 100%;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
 .license-hero {
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  padding: 18px 22px;
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: 12px;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 16px;
 }
-
-.hero-left {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.hero-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: var(--c-accent);
-  color: #fff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 22px;
-  box-shadow: var(--shadow-sm);
-}
-
 .hero-title-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
 }
-
 .hero-title {
   margin: 0;
-  font-size: 19px;
-  font-weight: 800;
+  font-size: 20px;
   color: var(--c-text);
 }
-
 .hero-sub {
-  margin: 4px 0 0 0;
-  font-size: 12.5px;
-  color: var(--c-text-3);
+  margin: 6px 0 0;
+  color: var(--c-text-3, #64748b);
+  font-size: 13px;
 }
-
 .hero-actions {
   display: flex;
-  gap: 10px;
+  gap: 8px;
+  flex-shrink: 0;
 }
-
+.state-alert {
+  margin-bottom: 12px;
+}
 .license-grid {
   display: grid;
-  grid-template-columns: 1.3fr 1fr;
+  grid-template-columns: 3fr 2fr;
   gap: 16px;
 }
-
 @media (max-width: 960px) {
   .license-grid {
     grid-template-columns: 1fr;
   }
 }
-
-.cert-card,
-.feature-card {
-  border-radius: 12px;
-  border: 1px solid var(--c-border);
-}
-
 .card-hdr {
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
-
 .card-hdr-title {
-  font-size: 14.5px;
-  font-weight: 700;
-  color: var(--c-text);
+  font-weight: 600;
 }
-
-.cert-serial {
+.muted {
+  color: var(--c-text-3, #64748b);
+  font-size: 13px;
+}
+.small {
   font-size: 12px;
-  font-family: monospace;
-  color: var(--c-text-3);
+  margin-top: 4px;
 }
-
-.machine-code-row {
+.code-row {
   display: flex;
   align-items: center;
+  gap: 8px;
+}
+.code-row code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.usage-block {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.usage-row {
+  display: flex;
   justify-content: space-between;
+  font-size: 13px;
+}
+.danger-zone {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
   gap: 10px;
 }
-
-.machine-code-row code {
-  background: var(--c-subtle);
-  padding: 3px 8px;
-  border-radius: 4px;
-  font-size: 12px;
-  color: var(--c-text-2);
-}
-
 .feature-list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
-
 .feature-item {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  background: var(--c-muted-bg);
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-}
-
-.feat-check {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--c-success);
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 800;
-  display: flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  margin-top: 2px;
+  gap: 8px;
 }
-
+.feature-item .on {
+  color: var(--el-color-success);
+}
+.feature-item .off {
+  color: var(--c-text-4, #94a3b8);
+}
 .feat-name {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--c-text);
-}
-
-.feat-desc {
-  font-size: 12px;
-  color: var(--c-text-3);
-  margin-top: 2px;
+  flex: 1;
 }
 </style>

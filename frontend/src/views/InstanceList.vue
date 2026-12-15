@@ -572,7 +572,7 @@
                   </el-col>
                   <el-col :span="6">
                     <el-form-item label="默认数据库名 (Schema)">
-                      <el-input v-model="tab.form.databaseName" placeholder="如 huiqitong_erp" />
+                      <el-input v-model="tab.form.databaseName" placeholder="如 app_db" />
                     </el-form-item>
                   </el-col>
                 </el-row>

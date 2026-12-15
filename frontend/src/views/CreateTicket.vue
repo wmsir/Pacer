@@ -2125,7 +2125,7 @@ const loadResourceGroups = async () => {
 
     // 超级管理员展示系统维护的全部真实业务资源组；普通用户展示其所属的真实业务资源组
     if (isAdmin || myGroups.length === 0) {
-      availableResourceGroups.value = allRealNames.length > 0 ? allRealNames : ['车险承保资源组', '销管系统资源组']
+      availableResourceGroups.value = allRealNames.length > 0 ? allRealNames : ['默认核心业务资源组']
     } else {
       const filteredMyGroups = myGroups.filter(g => allRealNames.includes(g))
       availableResourceGroups.value = filteredMyGroups.length > 0 ? filteredMyGroups : allRealNames
@@ -2139,7 +2139,7 @@ const loadResourceGroups = async () => {
     }
   } catch (e) {
     console.error('Failed to load resource groups', e)
-    availableResourceGroups.value = ['车险承保资源组', '销管系统资源组']
+    availableResourceGroups.value = ['默认核心业务资源组']
     if (!form.value.resourceGroup && availableResourceGroups.value.length > 0) {
       form.value.resourceGroup = availableResourceGroups.value[0]
     }
@@ -2193,17 +2193,18 @@ const loadDatabasesForInstance = async (instanceId: number | string) => {
   try {
     const res: any = await request.get(`/v1/instance/${encodeURIComponent(String(instanceId))}/databases`)
     if (seq !== dbLoadSeq || String(form.value.instanceId) !== String(instanceId)) return
-    const dbs = Array.isArray(res.data) && res.data.length > 0 ? res.data : ['huiqitong_erp']
+    const dbs: string[] = Array.isArray(res.data) ? res.data : []
     availableDatabases.value = dbs
     if (!form.value.dbName || !dbs.includes(form.value.dbName)) {
-      form.value.dbName = dbs[0]
+      form.value.dbName = dbs[0] || ''
     }
   } catch (err) {
     if (seq !== dbLoadSeq || String(form.value.instanceId) !== String(instanceId)) return
     console.error('Failed to load databases', err)
     const inst = instances.value.find(i => String(i.id) === String(instanceId))
-    const fallbackDb = inst?.databaseName || 'huiqitong_erp'
-    availableDatabases.value = [fallbackDb]
+    // 读不到库列表时只回落到实例上登记的默认库，不再填入虚构的库名
+    const fallbackDb = inst?.databaseName || ''
+    availableDatabases.value = fallbackDb ? [fallbackDb] : []
     form.value.dbName = fallbackDb
   } finally {
     if (seq === dbLoadSeq) {

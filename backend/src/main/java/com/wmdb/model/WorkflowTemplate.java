@@ -44,7 +44,7 @@ public class WorkflowTemplate {
     private String flowType;
 
     /**
-     * 绑定的业务资源组列表 (JSON 数组字符串，如 '["车险承保资源组","销管系统资源组"]')
+     * 绑定的业务资源组列表 (JSON 数组字符串，如 '["交易与订单资源组","数据分析与报表资源组"]')
      */
     private String resourceGroups;
 

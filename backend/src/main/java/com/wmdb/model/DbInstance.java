@@ -90,7 +90,7 @@ public class DbInstance {
     private String status;
 
     /**
-     * 关联资源组 (JSON / 逗号列表，如 ["车险承保资源组", "销管系统资源组"])
+     * 关联资源组 (JSON / 逗号列表，如 ["交易与订单资源组", "数据分析与报表资源组"])
      */
     private String resourceGroups;
 

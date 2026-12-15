@@ -1,4 +1,4 @@
-# Default values for wmdb.
+# Default values for wmdb (Pacer).
 replicaCount: 2
 
 image:
@@ -9,7 +9,7 @@ image:
 
 service:
   type: ClusterIP
-  backendPort: 8080
+  backendPort: 8088
   frontendPort: 80
 
 resources:
@@ -20,8 +20,26 @@ resources:
     cpu: 500m
     memory: 512Mi
 
+# 以下密钥没有默认值，安装时必须通过 --set 或单独的 values 文件提供。
 env:
-  WMDB_JWT_SECRET: "changeme1234567890abcdef"
+  WMDB_JWT_SECRET: ""
   MINIO_ENDPOINT: "http://minio:9000"
-  MINIO_ACCESS_KEY: "minioadmin"
-  MINIO_SECRET_KEY: "minioadmin"
+  MINIO_ACCESS_KEY: ""
+  MINIO_SECRET_KEY: ""
+  # 私有化部署默认不接入外部统一认证中心
+  WMDB_AUTH_CENTER_ENABLED: "false"
+
+license:
+  # 多副本部署时建议用环境变量提供授权码，所有副本共用同一份授权。
+  # 二选一：直接填 key（会生成一个 Secret），或引用已有 Secret（键名 license-key）。
+  key: ""
+  existingSecret: ""
+
+# 首次安装口令（可选）。不填时由后端启动时生成并打印在日志里。
+setupToken: ""
+
+persistence:
+  # 数据目录保存授权文件、安装 ID 和首次安装口令。
+  # 多副本时请使用 ReadWriteMany 存储，或改用 license.key 提供授权。
+  enabled: false
+  existingClaim: ""

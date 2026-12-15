@@ -1,5 +1,6 @@
 package com.wmdb.controller;
 
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import com.wmdb.common.Result;
 import com.wmdb.service.DataAssetService;
 import org.springframework.web.bind.annotation.*;
@@ -12,6 +13,8 @@ import java.util.Map;
  *
  * @author wm
  */
+/* 预览功能：当前返回的是演示数据，默认不对外暴露。设置 wmdb.preview-features.enabled=true 才会注册这些接口。 */
+@ConditionalOnProperty(name = "wmdb.preview-features.enabled", havingValue = "true")
 @RestController
 @RequestMapping("/api/v1/asset")
 public class DataAssetController {

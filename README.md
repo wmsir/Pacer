@@ -124,21 +124,33 @@ docker compose up -d --build
 
 ---
 
-## 🔑 默认测试登录凭证
+## 🔑 首次登录与授权
 
-| 登录模式 | 登录账号 / 手机号 | 密码 / 验证码 | 角色权限 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| **用户名密码登录** | `testadmin1` | `123456` | `ADMIN` (系统超级管理员) | 拥有全节点最高特权审批与全量配置权限 |
-| **用户名密码登录** | `testadmin2` | `123456` | `DEV_LEAD` / `ADMIN` | 业务开发组长 / 备用管理账号 |
-| **用户名密码登录** | `testadmin3` | `123456` | `DBA` (核心安全运维) | 拥有复核、执行窗口控制与线下执行确认权限 |
-| **身份证号登录** | `310101199001011234` | `123456` | `ADMIN` (系统管理员) | 实名制安全认证演示账号 |
-| **手机验证码登录** | `13800000001` | `123456` (测试验证码) | `DEV` (开发工程师) | 点击“获取验证码”后输入即可登录 |
+**生产环境没有任何默认账号。** 首次启动后端时，日志里会打印一个一次性**安装口令**（同时保存在数据目录的 `setup-token` 文件）。打开登录页，按提示点击「初始化管理员」，输入安装口令即可创建第一个管理员；创建成功后口令立即失效。也可以用环境变量 `WMDB_SETUP_TOKEN` 预先指定口令。
+
+没有授权码时系统以**社区版**运行（3 个数据库实例、10 个启用用户）。管理员在「授权管理」页导入授权码即可升级到专业版或企业版，详见 [docs/LICENSING.md](docs/LICENSING.md) 与 [docs/PRICING.md](docs/PRICING.md)。
+
+<details>
+<summary>本地开发演练账号（仅限 dev/local 配置且开启 <code>wmdb.seed-test-data.enabled=true</code>）</summary>
+
+| 登录模式 | 登录账号 / 手机号 | 密码 / 验证码 | 角色权限 |
+| :--- | :--- | :--- | :--- |
+| 用户名密码登录 | `testadmin1` | `123456` | `ADMIN` |
+| 用户名密码登录 | `testadmin2` | `123456` | `DEV_LEAD` / `ADMIN` |
+| 用户名密码登录 | `testadmin3` | `123456` | `DBA` |
+| 手机验证码登录 | `13800000001` | `123456`（测试验证码） | `DEV` |
+
+这些账号只在本地开发环境由 `TestDataInitializerRunner` 写入，生产构建不会创建。
+</details>
 
 ---
 
 ## 📚 详细文档导航
 
 - 📖 [商业版操作手册与工作流指南 (`docs/USER_MANUAL.md`)](docs/USER_MANUAL.md)
+- 🔐 [授权码签发、激活与运维 (`docs/LICENSING.md`)](docs/LICENSING.md)
+- 💰 [版本与价格 (`docs/PRICING.md`)](docs/PRICING.md)
+- 🛡️ [隐私与数据说明 (`docs/PRIVACY.md`)](docs/PRIVACY.md) ｜ [最终用户许可协议 (`docs/EULA.md`)](docs/EULA.md)
 - 🛠️ [生产环境部署与运维操作手册 (`docs/DEPLOYMENT_GUIDE.md`)](docs/DEPLOYMENT_GUIDE.md)
 - 🗄️ [多数据库与国产信创数据库实战教程 (`docs/MULTI_DATABASE_GUIDE.md`)](docs/MULTI_DATABASE_GUIDE.md)
 - 🗺️ [产品演进规划与架构蓝图 (`docs/ROADMAP.md`)](docs/ROADMAP.md)

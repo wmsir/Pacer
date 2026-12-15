@@ -1,5 +1,7 @@
 package com.wmdb.controller;
 
+import com.wmdb.license.LicenseFeature;
+import com.wmdb.license.RequiresFeature;
 import com.wmdb.common.Result;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.ExternalSyncService;
@@ -39,6 +41,7 @@ public class SyncController {
      * @param request 外部推送的用户信息数据包
      * @return 同步结果
      */
+    @RequiresFeature(LicenseFeature.ENTERPRISE_SSO)
     @PostMapping("/users")
     public Result<String> syncUsers(@RequestBody UserSyncRequest request) {
         privilegeGuard.requireAdmin();

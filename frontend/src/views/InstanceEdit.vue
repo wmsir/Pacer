@@ -36,7 +36,7 @@
         <el-row :gutter="16">
           <el-col :xs="24" :sm="12" :md="8">
             <el-form-item label="实例名称" prop="name">
-              <el-input v-model="form.name" placeholder="如：车险核心生产库 / 营销管理达梦集群" />
+              <el-input v-model="form.name" placeholder="如：订单核心生产库 / 报表分析集群" />
             </el-form-item>
           </el-col>
           <el-col :xs="24" :sm="12" :md="5">
@@ -104,7 +104,7 @@
               <el-form-item label="默认数据库名 (Schema / Catalog)" prop="databaseName">
                 <el-input
                   v-model="form.databaseName"
-                  placeholder="如: huiqitong_erp (用于探测和初始化连接)"
+                  placeholder="如: app_db (用于探测和初始化连接)"
                   @input="syncStructuredToJdbcUrl"
                 />
               </el-form-item>

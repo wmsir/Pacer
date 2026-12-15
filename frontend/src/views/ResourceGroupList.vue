@@ -185,7 +185,7 @@
                   <el-form-item label="业务资源组名称" prop="groupName">
                     <el-input
                       v-model="tab.form.groupName"
-                      placeholder="如：车险承保资源组 / 水险财产险资源组"
+                      placeholder="如：交易与订单资源组 / 数据分析资源组"
                       @change="() => handleGroupNameChanged(tab)"
                     />
                   </el-form-item>
@@ -193,7 +193,7 @@
 
                 <el-col :xs="24" :sm="12" :md="8">
                   <el-form-item label="所属部门 / 业务线" prop="deptName">
-                    <el-input v-model="tab.form.deptName" placeholder="如：车险事业部 / 理赔运营中心" />
+                    <el-input v-model="tab.form.deptName" placeholder="如：电商事业部 / 运营中心" />
                   </el-form-item>
                 </el-col>
 

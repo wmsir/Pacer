@@ -13,11 +13,11 @@ import java.util.function.BiFunction;
  */
 public class BoundedTtlCache<K, V> {
 
-    private static final class Entry<V> {
+    private static final class CacheEntry<V> {
         final V value;
         final long expireAtMillis;
 
-        Entry(V value, long expireAtMillis) {
+        CacheEntry(V value, long expireAtMillis) {
             this.value = value;
             this.expireAtMillis = expireAtMillis;
         }
@@ -29,7 +29,7 @@ public class BoundedTtlCache<K, V> {
 
     private final int maxSize;
     private final long defaultTtlMillis;
-    private final LinkedHashMap<K, Entry<V>> map;
+    private final LinkedHashMap<K, CacheEntry<V>> map;
     private long opCounter = 0L;
 
     public BoundedTtlCache(int maxSize, long defaultTtlMillis) {
@@ -43,7 +43,7 @@ public class BoundedTtlCache<K, V> {
         this.defaultTtlMillis = defaultTtlMillis;
         this.map = new LinkedHashMap<>(Math.min(maxSize, 256), 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<K, Entry<V>> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<K, CacheEntry<V>> eldest) {
                 return size() > BoundedTtlCache.this.maxSize;
             }
         };
@@ -60,7 +60,7 @@ public class BoundedTtlCache<K, V> {
         long ttl = ttlMillis > 0 ? ttlMillis : defaultTtlMillis;
         long now = System.currentTimeMillis();
         maybeEvictExpired(now);
-        map.put(key, new Entry<>(value, now + ttl));
+        map.put(key, new CacheEntry<>(value, now + ttl));
     }
 
     /**
@@ -72,12 +72,12 @@ public class BoundedTtlCache<K, V> {
         }
         long now = System.currentTimeMillis();
         maybeEvictExpired(now);
-        Entry<V> existing = map.get(key);
+        CacheEntry<V> existing = map.get(key);
         if (existing != null && !existing.isExpired(now)) {
             return false;
         }
         long ttl = ttlMillis > 0 ? ttlMillis : defaultTtlMillis;
-        map.put(key, new Entry<>(value, now + ttl));
+        map.put(key, new CacheEntry<>(value, now + ttl));
         return true;
     }
 
@@ -85,7 +85,7 @@ public class BoundedTtlCache<K, V> {
         if (key == null) {
             return null;
         }
-        Entry<V> entry = map.get(key);
+        CacheEntry<V> entry = map.get(key);
         if (entry == null) {
             return null;
         }
@@ -105,7 +105,7 @@ public class BoundedTtlCache<K, V> {
         if (key == null) {
             return null;
         }
-        Entry<V> removed = map.remove(key);
+        CacheEntry<V> removed = map.remove(key);
         return removed != null ? removed.value : null;
     }
 
@@ -115,7 +115,7 @@ public class BoundedTtlCache<K, V> {
         }
         long now = System.currentTimeMillis();
         maybeEvictExpired(now);
-        Entry<V> existing = map.get(key);
+        CacheEntry<V> existing = map.get(key);
         V nextVal;
         long nextExpire = now + (ttlMillis > 0 ? ttlMillis : defaultTtlMillis);
         if (existing != null && !existing.isExpired(now)) {
@@ -127,7 +127,7 @@ public class BoundedTtlCache<K, V> {
         if (nextVal == null) {
             map.remove(key);
         } else {
-            map.put(key, new Entry<>(nextVal, nextExpire));
+            map.put(key, new CacheEntry<>(nextVal, nextExpire));
         }
         return nextVal;
     }
@@ -148,7 +148,7 @@ public class BoundedTtlCache<K, V> {
         long now = System.currentTimeMillis();
         evictExpired(now);
         Map<K, V> copy = new LinkedHashMap<>(map.size());
-        for (Map.Entry<K, Entry<V>> e : map.entrySet()) {
+        for (Map.Entry<K, CacheEntry<V>> e : map.entrySet()) {
             copy.put(e.getKey(), e.getValue().value);
         }
         return copy;
@@ -161,7 +161,7 @@ public class BoundedTtlCache<K, V> {
     }
 
     private void evictExpired(long now) {
-        Iterator<Map.Entry<K, Entry<V>>> it = map.entrySet().iterator();
+        Iterator<Map.Entry<K, CacheEntry<V>>> it = map.entrySet().iterator();
         while (it.hasNext()) {
             if (it.next().getValue().isExpired(now)) {
                 it.remove();

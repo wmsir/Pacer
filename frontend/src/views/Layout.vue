@@ -149,7 +149,7 @@
             </el-menu-item>
             <el-menu-item index="/license" v-if="userStore.hasPermission('/license')">
               <el-icon><Key /></el-icon>
-              <template #title><span>授权证书</span></template>
+              <template #title><span>授权管理</span></template>
             </el-menu-item>
             <el-menu-item index="/settings" v-if="userStore.hasPermission('/settings')">
               <el-icon><Brush /></el-icon>
@@ -695,7 +695,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/workflow-designer': { module: '系统与配置', page: '流程设计与模板' },
   '/ai-config': { module: '系统与配置', page: 'AI 模型配置' },
   '/notification-config': { module: '系统与配置', page: '消息通知与告警配置' },
-  '/license': { module: '系统与配置', page: '授权证书' },
+  '/license': { module: '系统与配置', page: '授权管理' },
   '/settings': { module: '系统与配置', page: '自定义主题与水印' },
   '/user-profile': { module: '个人中心', page: '个人设置' }
 }
@@ -734,7 +734,7 @@ const quickNavItems = [
   { name: '角色权限', desc: '系统角色定义与页签权限矩阵', path: '/role-list', icon: '🔐', category: '用户与权限' },
   { name: '自定义主题与水印', desc: '系统外观风格、主色调与防泄密水印', path: '/settings', icon: '🎨', category: '系统配置' },
   { name: '安全参数策略', desc: '实例级执行策略与安全阈值', path: '/instance-config', icon: '', category: '实例与资源' },
-  { name: '授权证书', desc: '查看与更新商业授权', path: '/license', icon: '', category: '系统配置' },
+  { name: '授权管理', desc: '查看版本、配额并导入授权码', path: '/license', icon: '', category: '系统配置' },
   { name: '个人中心', desc: '个人资料、联系方式与修改密码', path: '/user-profile', icon: '', category: '个人' }
 ]
 

@@ -36,6 +36,9 @@ public class GlobalExceptionHandler {
             status = HttpStatus.FORBIDDEN;
         } else if ("A0404".equals(code)) {
             status = HttpStatus.NOT_FOUND;
+        } else if ("A0402".equals(code)) {
+            // 当前授权版本未开放该功能或已达配额
+            status = HttpStatus.PAYMENT_REQUIRED;
         } else if ("A0429".equals(code)) {
             status = HttpStatus.TOO_MANY_REQUESTS;
         }

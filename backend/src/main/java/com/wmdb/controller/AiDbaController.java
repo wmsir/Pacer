@@ -1,14 +1,14 @@
 package com.wmdb.controller;
 
 import com.wmdb.common.Result;
-import com.wmdb.model.SysUser;
+import com.wmdb.exception.BusinessException;
+import com.wmdb.license.LicenseFeature;
+import com.wmdb.license.RequiresFeature;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.AiDbaService;
-import com.wmdb.service.DbInstanceService;
 import lombok.Data;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.Map;
 
 /**
  * AI DBA 控制器
@@ -21,27 +21,22 @@ public class AiDbaController {
 
     private final AiDbaService aiDbaService;
     private final PrivilegeGuard privilegeGuard;
-    private final DbInstanceService dbInstanceService;
 
     public AiDbaController(AiDbaService aiDbaService,
-                           PrivilegeGuard privilegeGuard,
-                           DbInstanceService dbInstanceService) {
+                           PrivilegeGuard privilegeGuard) {
         this.aiDbaService = aiDbaService;
         this.privilegeGuard = privilegeGuard;
-        this.dbInstanceService = dbInstanceService;
     }
 
     @PostMapping("/ask")
+    @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     public Result<String> askQuestion(@RequestBody DbaQuestionRequest request) {
         privilegeGuard.requireAuthenticatedUser();
-        return Result.success(aiDbaService.askDatabaseQuestion(request.getQuestion()));
-    }
-
-    @GetMapping("/capacity-predict")
-    public Result<Map<String, Object>> predictCapacity(@RequestParam("instanceId") Long instanceId) {
-        SysUser user = privilegeGuard.requireAuthenticatedUser();
-        dbInstanceService.requireInstanceAccess(instanceId, user);
-        return Result.success(aiDbaService.predictCapacity(instanceId));
+        String question = request.getQuestion() == null ? "" : request.getQuestion().trim();
+        if (question.isEmpty() || question.length() > 4000) {
+            throw new BusinessException("A0400", "问题不能为空，且不超过 4000 字");
+        }
+        return Result.success(aiDbaService.askDatabaseQuestion(question));
     }
 
     @Data

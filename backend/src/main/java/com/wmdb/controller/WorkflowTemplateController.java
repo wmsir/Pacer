@@ -1,5 +1,7 @@
 package com.wmdb.controller;
 
+import com.wmdb.license.LicenseFeature;
+import com.wmdb.license.RequiresFeature;
 import com.wmdb.common.Result;
 import com.wmdb.model.WorkflowTemplate;
 import com.wmdb.security.PrivilegeGuard;
@@ -44,6 +46,7 @@ public class WorkflowTemplateController {
     }
 
     @Operation(summary = "保存审批流模板（新建或编辑）")
+    @RequiresFeature(LicenseFeature.CUSTOM_WORKFLOW)
     @PostMapping("/save")
     public Result<Void> saveTemplate(@RequestBody WorkflowTemplate template) {
         privilegeGuard.requireAdminOrDba();

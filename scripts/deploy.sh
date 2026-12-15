@@ -24,7 +24,8 @@ echo "[1/4] Building backend..."
 mvn clean package -DskipTests -f backend/pom.xml
 
 echo "[2/4] Building frontend..."
-(cd frontend && npm ci && npm run build)
+# 自有站点保留匿名使用统计；交付给客户的构建默认关闭（见 docs/PRIVACY.md）
+(cd frontend && npm ci && VITE_FWPT_TELEMETRY="${VITE_FWPT_TELEMETRY:-on}" npm run build)
 
 echo "[3/4] Uploading artifacts to ${SERVER_USER}@${SERVER_IP}:${SERVER_PORT}..."
 sshpass -p "${SERVER_PASS}" ssh -o StrictHostKeyChecking=no -p "${SERVER_PORT}" "${SERVER_USER}@${SERVER_IP}" "mkdir -p /opt/wmdb/backend /opt/wmdb/frontend"

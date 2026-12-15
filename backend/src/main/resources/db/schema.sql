@@ -70,9 +70,6 @@ CREATE TABLE IF NOT EXISTS sys_role (
   UNIQUE KEY uk_tenant_role (tenant_id, role_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-INSERT IGNORE INTO db_instance (id, tenant_id, name, db_type, jdbc_url, username, password_cipher, env, status)
-VALUES (1, '1', '默认RDS测试数据库', 'mysql', 'jdbc:mysql://127.0.0.1:3306/huiqitong_erp?useSSL=false&allowPublicKeyRetrieval=true', 'root', 'CHANGE_ME_IN_PROD', 'PROD', 'APPROVED');
-
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (1, '1', 'ADMIN', '系统管理员', '拥有系统最高权限');
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (2, '1', 'DBA', '数据库管理员', '负责数据库运维及审批');
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (3, '1', 'DEV', '开发工程师', '负责提交SQL工单');
