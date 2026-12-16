@@ -1,9 +1,9 @@
 package com.wmdb.controller;
 
+import com.wmdb.common.Result;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.DbInstanceMapper;
 import com.wmdb.model.DbInstance;
-import com.wmdb.model.Result;
 import com.wmdb.model.SqlAuditRule;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.SqlAuditRuleEngine;
