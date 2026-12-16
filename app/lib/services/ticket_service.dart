@@ -36,13 +36,11 @@ class TicketService extends ChangeNotifier {
       } else if (resp is Map && resp['data'] is List) {
         _tickets = (resp['data'] as List).map((item) => SqlTicket.fromJson(item)).toList();
       } else {
-        _tickets = MockDataService.getMockTickets();
+        _tickets = [];
       }
     } catch (e) {
-      debugPrint('获取线上工单失败，降级为本地增强工单池: $e');
-      if (_tickets.isEmpty) {
-        _tickets = MockDataService.getMockTickets();
-      }
+      _errorMessage = '获取工单列表失败，请检查网络连接或服务地址：$e';
+      debugPrint(_errorMessage);
     } finally {
       _isLoading = false;
       notifyListeners();

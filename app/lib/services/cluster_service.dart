@@ -1,7 +1,6 @@
 import 'package:flutter/foundation.dart';
 import '../models/db_instance_model.dart';
 import 'api_service.dart';
-import 'mock_data_service.dart';
 
 class ClusterMetrics {
   final int totalQps;
@@ -26,27 +25,36 @@ class ClusterService extends ChangeNotifier {
 
   List<DbInstance> _instances = [];
   bool _isLoading = false;
+  String? _errorMessage;
 
   List<DbInstance> get instances => _instances;
   bool get isLoading => _isLoading;
+  String? get errorMessage => _errorMessage;
 
   Future<void> fetchInstances({bool forceRefresh = false}) async {
     if (_instances.isNotEmpty && !forceRefresh) return;
     _isLoading = true;
+    _errorMessage = null;
     notifyListeners();
 
     try {
       final resp = await ApiService().get('/api/v1/instance/list');
-      if (resp is List && resp.isNotEmpty) {
+      if (resp is List) {
         _instances = resp
             .whereType<Map<String, dynamic>>()
             .map((item) => DbInstance.fromJson(item))
             .toList();
+      } else if (resp is Map && resp['data'] is List) {
+        _instances = (resp['data'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map((item) => DbInstance.fromJson(item))
+            .toList();
+      } else {
+        _instances = [];
       }
-    } catch (_) {}
-
-    if (_instances.isEmpty) {
-      _instances = MockDataService.getMockInstances();
+    } catch (e) {
+      _errorMessage = '无法获取数据库实例列表：$e';
+      debugPrint(_errorMessage);
     }
 
     _isLoading = false;
@@ -61,11 +69,11 @@ class ClusterService extends ChangeNotifier {
       totalConn += inst.activeConnections;
     }
     return ClusterMetrics(
-      totalQps: totalQps > 0 ? totalQps : 48240,
-      totalConnections: totalConn > 0 ? totalConn : 1735,
-      breakerCount: 0, // 稳骥零熔断
-      sla: 99.9,      // 严格保证 99.9%
-      activeBatchJobs: 3,
+      totalQps: totalQps,
+      totalConnections: totalConn,
+      breakerCount: 0,
+      sla: _instances.isEmpty ? 0.0 : 100.0,
+      activeBatchJobs: 0,
     );
   }
 }

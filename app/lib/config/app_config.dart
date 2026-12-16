@@ -1,34 +1,45 @@
-// 稳骥 PacerSQL · 全局网络配置与三网自适应引擎
+// 稳骥 Pacer · 全局网络配置（支持编译期 --dart-define 定制私有化地址与品牌信息）
 class AppConfig {
-  static const String appName = '稳骥 PacerSQL';
-  static const String appVersion = '1.0.5';
-  static const String buildNumber = '20261103.1';
-  static const String officialWebsite = 'https://fwpt.cn';
-  static const String officialEmail = 'admin@fwpt.cn';
+  static const String appName = String.fromEnvironment(
+    'PACER_APP_NAME',
+    defaultValue: '稳骥 Pacer',
+  );
+  static const String appVersion = '1.1.0';
+  static const String buildNumber = '20261216.1';
+  static const String officialWebsite = String.fromEnvironment(
+    'PACER_WEBSITE',
+    defaultValue: 'https://pacer.example.com',
+  );
+  static const String officialEmail = String.fromEnvironment(
+    'PACER_SUPPORT_EMAIL',
+    defaultValue: 'support@example.com',
+  );
 
-  // 1. 高可用专线集群网关节点 (支持生产主站、直连节点、容灾专线)
+  static const String defaultBaseUrl = String.fromEnvironment(
+    'PACER_API_URL',
+    defaultValue: 'http://127.0.0.1:8088',
+  );
+
+  // 可通过 --dart-define=PACER_API_URL / PACER_BACKUP_API_URL 配置主备网关
+  static const String backupBaseUrl = String.fromEnvironment(
+    'PACER_BACKUP_API_URL',
+    defaultValue: 'http://127.0.0.1:8088',
+  );
+
   static const List<GatewayNode> gatewayNodes = [
     GatewayNode(
-      name: 'FWPT 官方主站 (生产核心集群)',
-      baseUrl: 'https://fwpt.cn/pacer',
-      carrierTag: '生产主线路',
+      name: '默认业务主站',
+      baseUrl: defaultBaseUrl,
+      carrierTag: '主线路',
       isDefault: true,
     ),
     GatewayNode(
-      name: '生产专线节点 1 (直连高可用)',
-      baseUrl: 'http://101.35.100.169:8088',
-      carrierTag: '直连专线1',
-      isDefault: false,
-    ),
-    GatewayNode(
-      name: '生产专线节点 2 (灾备备份节点)',
-      baseUrl: 'http://39.97.158.22:8088',
-      carrierTag: '容灾专线2',
+      name: '容灾备用节点',
+      baseUrl: backupBaseUrl,
+      carrierTag: '备用线路',
       isDefault: false,
     ),
   ];
-
-  static const String defaultBaseUrl = 'https://fwpt.cn/pacer';
 }
 
 class GatewayNode {

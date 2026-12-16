@@ -12,14 +12,20 @@
       </div>
 
       <div class="welcome-actions">
-        <el-button type="primary" :icon="Plus" @click="router.push('/ticket-create')">新建工单</el-button>
-        <el-button :icon="Search" @click="router.push('/data-query')">数据查询</el-button>
-        <el-button :icon="MagicStick" @click="router.push('/ai-sql-review')">AI 审核</el-button>
-        <el-tooltip content="刷新数据" placement="bottom">
-          <el-button :icon="Refresh" :loading="loading" circle aria-label="刷新数据" @click="loadStats" />
+        <el-button type="primary" :icon="Plus" @click="router.push('/ticket-create')">{{ $t('dashboard.newTicket') }}</el-button>
+        <el-button :icon="Search" @click="router.push('/data-query')">{{ $t('dashboard.dataQuery') }}</el-button>
+        <el-button :icon="MagicStick" @click="router.push('/ai-sql-review')">{{ $t('dashboard.aiReview') }}</el-button>
+        <el-tooltip :content="$t('dashboard.refresh')" placement="bottom">
+          <el-button :icon="Refresh" :loading="loading" circle :aria-label="$t('dashboard.refresh')" @click="loadStats" />
         </el-tooltip>
       </div>
     </div>
+
+    <!-- 1.5 首次使用快速上手引导清单（U5：自动检测 4 步进度，完成后自动收起） -->
+    <OnboardingChecklistCard
+      :total-instances="monitorStats.totalInstances ?? stats.instancesCount ?? 0"
+      :total-tickets="stats.totalTickets ?? 0"
+    />
 
     <!-- 2. 核心指标：全部为真实数据库统计 -->
     <div class="metric-strip">
@@ -234,6 +240,7 @@ import {
   Operation,
   Bell
 } from '@element-plus/icons-vue'
+import OnboardingChecklistCard from '../components/OnboardingChecklistCard.vue'
 
 const router = useRouter()
 const userStore = useUserStore()

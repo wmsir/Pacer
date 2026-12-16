@@ -24,7 +24,7 @@
           <el-menu-item index="/dashboard" v-if="userStore.isAdmin || userStore.hasPermission('/dashboard')">
             <el-icon class="menu-icon"><Odometer /></el-icon>
             <template #title>
-              <span class="menu-title">平台总览</span>
+              <span class="menu-title">{{ $t('menu.dashboard') }}</span>
               <el-tag size="small" effect="dark" type="danger" class="menu-badge" v-if="pendingApprovals.length > 0">
                 {{ pendingApprovals.length }}
               </el-tag>
@@ -35,27 +35,27 @@
           <el-sub-menu index="/tickets" v-if="hasAnyPermission(['/ticket-list', '/ticket-create', '/batch-release', '/ai-sql-review', '/sql-audit-rules'])">
             <template #title>
               <el-icon class="menu-icon"><Document /></el-icon>
-              <span>工单中心</span>
+              <span>{{ $t('menu.tickets') }}</span>
             </template>
             <el-menu-item index="/ticket-list" v-if="userStore.hasPermission('/ticket-list')">
               <el-icon><Tickets /></el-icon>
-              <template #title><span>工单列表</span></template>
+              <template #title><span>{{ $t('menu.ticketList') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/ticket-create" v-if="userStore.hasPermission('/ticket-create')">
               <el-icon><EditPen /></el-icon>
-              <template #title><span>新建工单</span></template>
+              <template #title><span>{{ $t('menu.ticketCreate') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/batch-release" v-if="userStore.hasPermission('/batch-release')">
               <el-icon><CopyDocument /></el-icon>
-              <template #title><span>多库批量发布</span></template>
+              <template #title><span>{{ $t('menu.batchRelease') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/ai-sql-review" v-if="userStore.hasPermission('/ai-sql-review')">
               <el-icon><MagicStick /></el-icon>
-              <template #title><span>AI 智能审核</span></template>
+              <template #title><span>{{ $t('menu.aiSqlReview') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/sql-audit-rules" v-if="userStore.hasPermission('/sql-audit-rules')">
               <el-icon><Setting /></el-icon>
-              <template #title><span>SQL 审核规则库</span></template>
+              <template #title><span>{{ $t('menu.sqlAuditRules') }}</span></template>
             </el-menu-item>
           </el-sub-menu>
 
@@ -63,27 +63,27 @@
           <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/query-access', '/data-export', '/data-masking', '/audit-dashboard'])">
             <template #title>
               <el-icon class="menu-icon"><Search /></el-icon>
-              <span>数据操作与安全</span>
+              <span>{{ $t('menu.dataSecurity') }}</span>
             </template>
             <el-menu-item index="/data-query" v-if="userStore.hasPermission('/data-query')">
               <el-icon><Search /></el-icon>
-              <template #title><span>数据查询控制台</span></template>
+              <template #title><span>{{ $t('menu.dataQuery') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/query-access" v-if="userStore.hasPermission('/query-access')">
               <el-icon><Key /></el-icon>
-              <template #title><span>查询权限申请</span></template>
+              <template #title><span>{{ $t('menu.queryAccess') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/data-export" v-if="userStore.hasPermission('/data-export')">
               <el-icon><Download /></el-icon>
-              <template #title><span>异步数据导出</span></template>
+              <template #title><span>{{ $t('menu.dataExport') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/data-masking" v-if="userStore.hasPermission('/data-masking')">
               <el-icon><Hide /></el-icon>
-              <template #title><span>动态脱敏配置</span></template>
+              <template #title><span>{{ $t('menu.dataMasking') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/audit-dashboard" v-if="userStore.hasPermission('/audit-dashboard')">
               <el-icon><DataAnalysis /></el-icon>
-              <template #title><span>SQL 审计大盘</span></template>
+              <template #title><span>{{ $t('menu.auditDashboard') }}</span></template>
             </el-menu-item>
           </el-sub-menu>
 
@@ -91,45 +91,45 @@
           <el-sub-menu index="/instances" v-if="hasAnyPermission(['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/slow-query', '/instance-params', '/instance-config', '/schema-compare'])">
             <template #title>
               <el-icon class="menu-icon"><Coin /></el-icon>
-              <span>实例与资源管理</span>
+              <span>{{ $t('menu.instances') }}</span>
             </template>
             <el-menu-item index="/instance-list" v-if="userStore.hasPermission('/instance-list')">
               <el-icon><List /></el-icon>
-              <template #title><span>实例列表</span></template>
+              <template #title><span>{{ $t('menu.instanceList') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/resource-group-list" v-if="userStore.hasPermission('/resource-group-list')">
               <el-icon><Suitcase /></el-icon>
               <template #title>
-                <span>业务资源组</span>
+                <span>{{ $t('menu.resourceGroups') }}</span>
               </template>
             </el-menu-item>
             <el-menu-item index="/instance-databases" v-if="userStore.hasPermission('/instance-databases')">
               <el-icon><FolderOpened /></el-icon>
-              <template #title><span>数据库管理</span></template>
+              <template #title><span>{{ $t('menu.instanceDatabases') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/instance-accounts" v-if="userStore.hasPermission('/instance-accounts')">
               <el-icon><User /></el-icon>
-              <template #title><span>账号权限管理</span></template>
+              <template #title><span>{{ $t('menu.instanceAccounts') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/schema-compare" v-if="userStore.hasPermission('/schema-compare')">
               <el-icon><Switch /></el-icon>
-              <template #title><span>表结构对比</span></template>
+              <template #title><span>{{ $t('menu.schemaCompare') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/instance-sessions" v-if="userStore.hasPermission('/instance-sessions')">
               <el-icon><DataLine /></el-icon>
-              <template #title><span>会话监控与强杀</span></template>
+              <template #title><span>{{ $t('menu.instanceSessions') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/slow-query" v-if="userStore.hasPermission('/slow-query')">
               <el-icon><Timer /></el-icon>
-              <template #title><span>慢查询分析</span></template>
+              <template #title><span>{{ $t('menu.slowQuery') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/instance-params" v-if="userStore.hasPermission('/instance-params')">
               <el-icon><Monitor /></el-icon>
-              <template #title><span>全局参数查看</span></template>
+              <template #title><span>{{ $t('menu.instanceParams') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/instance-config" v-if="userStore.hasPermission('/instance-config') || userStore.hasPermission('/instance-list')">
               <el-icon><Setting /></el-icon>
-              <template #title><span>安全参数策略</span></template>
+              <template #title><span>{{ $t('menu.instanceConfig') }}</span></template>
             </el-menu-item>
           </el-sub-menu>
 
@@ -137,15 +137,15 @@
           <el-sub-menu index="/perms" v-if="hasAnyPermission(['/user-list', '/role-list'])">
             <template #title>
               <el-icon class="menu-icon"><UserFilled /></el-icon>
-              <span>用户与权限</span>
+              <span>{{ $t('menu.usersPerms') }}</span>
             </template>
             <el-menu-item index="/user-list" v-if="userStore.hasPermission('/user-list')">
               <el-icon><User /></el-icon>
-              <template #title><span>用户管理</span></template>
+              <template #title><span>{{ $t('menu.userList') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/role-list" v-if="userStore.hasPermission('/role-list')">
               <el-icon><Lock /></el-icon>
-              <template #title><span>角色与权限</span></template>
+              <template #title><span>{{ $t('menu.roleList') }}</span></template>
             </el-menu-item>
           </el-sub-menu>
 
@@ -153,35 +153,35 @@
           <el-sub-menu index="/system" v-if="hasAnyPermission(['/workflow-designer', '/time-windows', '/ai-config', '/notification-config', '/license', '/settings'])">
             <template #title>
               <el-icon class="menu-icon"><Operation /></el-icon>
-              <span>系统与配置</span>
+              <span>{{ $t('menu.system') }}</span>
             </template>
             <el-menu-item index="/workflow-designer" v-if="userStore.hasPermission('/workflow-designer')">
               <el-icon><Share /></el-icon>
-              <template #title><span>流程设计与模板</span></template>
+              <template #title><span>{{ $t('menu.workflowDesigner') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/time-windows" v-if="userStore.hasPermission('/time-windows')">
               <el-icon><Clock /></el-icon>
-              <template #title><span>时间窗口与封网</span></template>
+              <template #title><span>{{ $t('menu.timeWindows') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/ai-config" v-if="userStore.hasPermission('/ai-config') || userStore.hasPermission('/settings')">
               <el-icon><Cpu /></el-icon>
               <template #title>
-                <span>AI 模型配置</span>
+                <span>{{ $t('menu.aiConfig') }}</span>
               </template>
             </el-menu-item>
             <el-menu-item index="/notification-config" v-if="userStore.hasPermission('/notification-config') || userStore.hasPermission('/settings')">
               <el-icon><Bell /></el-icon>
               <template #title>
-                <span>消息通知与告警</span>
+                <span>{{ $t('menu.notificationConfig') }}</span>
               </template>
             </el-menu-item>
             <el-menu-item index="/license" v-if="userStore.hasPermission('/license')">
               <el-icon><Key /></el-icon>
-              <template #title><span>授权管理</span></template>
+              <template #title><span>{{ $t('menu.license') }}</span></template>
             </el-menu-item>
             <el-menu-item index="/settings" v-if="userStore.hasPermission('/settings')">
               <el-icon><Brush /></el-icon>
-              <template #title><span>自定义主题与水印</span></template>
+              <template #title><span>{{ $t('menu.settings') }}</span></template>
             </el-menu-item>
           </el-sub-menu>
         </el-menu>
@@ -228,6 +228,13 @@
             <span>搜索页面</span>
             <kbd class="shortcut-key">{{ shortcutLabel }}</kbd>
           </div>
+
+          <!-- 中/英文语言切换（U8） -->
+          <el-tooltip :content="$t('header.switchLang')" placement="bottom">
+            <el-button size="small" plain @click="toggleLocale">
+              {{ locale === 'en' ? '中文' : 'EN' }}
+            </el-button>
+          </el-tooltip>
 
           <!-- 意见反馈与官方回复入口 -->
           <el-badge :value="feedbackUnread" :hidden="feedbackUnread === 0" :max="99">
@@ -490,6 +497,8 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
+import { useI18n } from 'vue-i18n'
+import { setAppLocale } from '../i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../store/user'
 import request from '../utils/request'
@@ -538,6 +547,12 @@ import {
 
 const router = useRouter()
 const route = useRoute()
+const { locale } = useI18n()
+const toggleLocale = () => {
+  const next = locale.value === 'en' ? 'zh' : 'en'
+  setAppLocale(next)
+  ElMessage.success(next === 'en' ? 'Switched to English' : '已切换为简体中文')
+}
 const userStore = useUserStore()
 
 const isCollapse = ref(false)

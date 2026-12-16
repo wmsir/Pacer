@@ -734,137 +734,18 @@
       </div>
     </el-card>
 
-    <!-- 4.5 实时执行控制与逐条 SQL 执行进度面板 (S2 / S6 / F8 / B19) -->
-    <div
-      v-if="['APPROVED', 'EXECUTING', 'EXECUTED', 'FAILED', 'CANCELLED'].includes(ticketDetail?.ticket?.status) || executionProgress.statements.length > 0 || executionProgress.queuePosition > 0"
-      class="section-card-wrapper"
-    >
-      <el-card shadow="hover">
-        <template #header>
-          <div class="table-actions-bar">
-            <div class="section-title-wrap">
-              <el-icon style="color: var(--c-accent);"><Operation /></el-icon>
-              <span>执行控制与逐条 SQL 执行进度</span>
-              <el-tag
-                v-if="executionProgress.queuePosition > 0"
-                type="warning"
-                size="small"
-                effect="dark"
-                style="margin-left: 8px;"
-              >
-                队列排队中：第 {{ executionProgress.queuePosition }} 位
-              </el-tag>
-              <el-tag
-                v-else-if="ticketDetail?.ticket?.status === 'EXECUTING'"
-                type="primary"
-                size="small"
-                effect="dark"
-                style="margin-left: 8px;"
-              >
-                正在数据库执行中...
-              </el-tag>
-              <el-tag
-                v-if="executionProgress.queue"
-                type="info"
-                size="small"
-                effect="plain"
-                style="margin-left: 8px;"
-              >
-                执行池：活跃 {{ executionProgress.queue.activeCount }}/{{ executionProgress.queue.maxPoolSize }} · 排队 {{ executionProgress.queue.queueSize }}/{{ executionProgress.queue.queueCapacity }}
-              </el-tag>
-            </div>
-            <div class="right-actions" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-              <el-button
-                v-if="canControlExecution && ticketDetail?.ticket?.status === 'EXECUTING'"
-                type="danger"
-                size="small"
-                :loading="execControlLoading"
-                @click="handleCancelExecution"
-              >
-                实时取消执行
-              </el-button>
-              <el-button
-                v-if="canControlExecution && ['FAILED', 'CANCELLED'].includes(ticketDetail?.ticket?.status)"
-                type="primary"
-                size="small"
-                :loading="execControlLoading"
-                @click="handleResumeExecution(false)"
-              >
-                从失败语句续跑
-              </el-button>
-              <el-button
-                v-if="canControlExecution && ['FAILED', 'CANCELLED'].includes(ticketDetail?.ticket?.status)"
-                type="warning"
-                plain
-                size="small"
-                :loading="execControlLoading"
-                @click="handleResumeExecution(true)"
-              >
-                跳过失败语句继续
-              </el-button>
-              <el-button size="small" :icon="Refresh" @click="fetchExecutionProgress(getRouteTicketId() || '')">
-                刷新进度
-              </el-button>
-            </div>
-          </div>
-        </template>
-
-        <el-alert
-          v-if="ticketDetail?.ticket?.status === 'CANCELLED'"
-          type="warning"
-          show-icon
-          :closable="false"
-          title="执行已被实时取消，您可核对每条 SQL 的实际状态后选择「从失败/取消语句续跑」或「跳过该语句继续」。"
-          style="margin-bottom: 12px;"
-        />
-
-        <el-table
-          v-if="executionProgress.statements.length > 0"
-          :data="executionProgress.statements"
-          size="small"
-          border
-          stripe
-          style="width: 100%;"
-        >
-          <el-table-column prop="stmtIndex" label="#" width="56" align="center" />
-          <el-table-column prop="sqlText" label="SQL 语句" min-width="320" show-overflow-tooltip>
-            <template #default="{ row }">
-              <code style="font-size: 12px; white-space: pre-wrap;">{{ row.sqlText }}</code>
-            </template>
-          </el-table-column>
-          <el-table-column prop="execMode" label="执行方式" min-width="150" align="center" show-overflow-tooltip>
-            <template #default="{ row }">
-              <el-tag size="small" :type="String(row.execMode || '').startsWith('PK_CHUNKED') ? 'success' : 'info'" effect="plain">
-                {{ formatExecModeLabel(row.execMode) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="status" label="执行状态" width="105" align="center">
-            <template #default="{ row }">
-              <el-tag size="small" :type="getStmtStatusType(row.status)" effect="dark">
-                {{ getStmtStatusLabel(row.status) }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column prop="affectedRows" label="影响行数" width="95" align="center">
-            <template #default="{ row }">{{ row.affectedRows ?? 0 }}</template>
-          </el-table-column>
-          <el-table-column prop="costTimeMs" label="耗时" width="90" align="center">
-            <template #default="{ row }">{{ row.costTimeMs ?? row.durationMs ?? 0 }}ms</template>
-          </el-table-column>
-          <el-table-column prop="errorMessage" label="执行说明 / 错误信息" min-width="200" show-overflow-tooltip>
-            <template #default="{ row }">
-              <span :style="{ color: row.status === 'FAILED' ? 'var(--c-danger)' : 'var(--c-text-3)', fontSize: '12px' }">
-                {{ row.errorMessage || '-' }}
-              </span>
-            </template>
-          </el-table-column>
-        </el-table>
-        <div v-else style="font-size: 13px; color: var(--c-text-3); padding: 6px 2px;">
-          {{ executionProgress.queuePosition > 0 ? `工单已进入异步执行队列（第 ${executionProgress.queuePosition} 位），等待空闲线程调度...` : '暂无逐条语句执行记录（待开始执行或由历史版本执行）。' }}
-        </div>
-      </el-card>
-    </div>
+    <!-- 4.5 实时执行控制与逐条 SQL 执行进度面板 (S2 / S6 / F8 / B19 / S7 独立组件) -->
+    <ExecutionProgressPanel
+      :ticket-status="ticketDetail?.ticket?.status || ''"
+      :statements="executionProgress.statements"
+      :queue-position="executionProgress.queuePosition"
+      :queue="executionProgress.queue"
+      :can-control="canControlExecution"
+      :loading="execControlLoading"
+      @cancel="handleCancelExecution"
+      @resume="handleResumeExecution"
+      @refresh="fetchExecutionProgress(getRouteTicketId() || '')"
+    />
 
     <!-- 5. 执行结果与审计记录卡片 (当工单已执行 EXECUTED 或 失败 FAILED 或 取消 CANCELLED 时展示) -->
     <div v-if="['EXECUTED', 'FAILED', 'CANCELLED'].includes(ticketDetail?.ticket?.status)" class="section-card-wrapper">
@@ -1838,6 +1719,7 @@ import request from '../utils/request'
 import { downloadTicketAttachment } from '../api/ticket'
 import { useUserStore } from '../store/user'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
+import ExecutionProgressPanel from '../components/ExecutionProgressPanel.vue'
 import { setTicketPrefill } from '../utils/ticketPrefill'
 import {
   getHarmonyServerOrigin,
@@ -2060,41 +1942,6 @@ const handleResumeExecution = async (skipFailed: boolean) => {
   } finally {
     execControlLoading.value = false
   }
-}
-
-const formatExecModeLabel = (mode?: string) => {
-  const m = String(mode || '')
-  if (m.startsWith('PK_CHUNKED')) return m.replace('PK_CHUNKED_BATCH', '主键分批')
-  if (m.startsWith('SINGLE_STATEMENT (')) return m.replace('SINGLE_STATEMENT ', '单句顺序 ')
-  if (m === 'SINGLE_STATEMENT') return '标准执行'
-  if (m === 'CANARY_BATCH') return '灰度分批'
-  if (m === 'SKIPPED') return '已跳过'
-  if (m === 'CANCELLED') return '已取消'
-  if (m === 'PENDING') return '等待中'
-  return m || '标准执行'
-}
-
-const getStmtStatusType = (status?: string) => {
-  switch (String(status || '').toUpperCase()) {
-    case 'SUCCESS': return 'success'
-    case 'RUNNING': return 'primary'
-    case 'FAILED': return 'danger'
-    case 'CANCELLED': return 'warning'
-    case 'SKIPPED': return 'info'
-    default: return 'info'
-  }
-}
-
-const getStmtStatusLabel = (status?: string) => {
-  const map: Record<string, string> = {
-    PENDING: '待执行',
-    RUNNING: '执行中',
-    SUCCESS: '已成功',
-    FAILED: '失败',
-    CANCELLED: '已取消',
-    SKIPPED: '已跳过'
-  }
-  return map[String(status || '').toUpperCase()] || status || '-'
 }
 
 const fetchOperationLogs = async (id: string) => {

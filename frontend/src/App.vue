@@ -1,21 +1,24 @@
 <script setup lang="ts">
 /**
  * 根组件入口
- * 全局挂载了 v-watermark 防止截图泄露，并通过 ElConfigProvider 全局注入中文语言包；
+ * 全局挂载了 v-watermark 防止截图泄露，并通过 ElConfigProvider 动态同步中/英文语言包；
  * 在华为鸿蒙 PC 运行时同步监听文件管理器双击 .sql 触发的实时打开事件。
  */
-import { onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
+import enUs from 'element-plus/es/locale/lang/en'
 import { consumePendingOpenFileViaHarmony, isHarmonyRuntime } from './utils/harmony'
 
 const router = useRouter()
 const route = useRoute()
+const { locale } = useI18n()
+const elementLocale = computed(() => (locale.value === 'en' ? enUs : zhCn))
 
 const handleHarmonyOpenFileEvent = () => {
   if (!isHarmonyRuntime()) return
-  // 若当前已在本地工作台页面，交由 LocalSqlWorkbench 自身的监听直接在新标签页打开
   if (route.path === '/local-workbench') return
   const pending = consumePendingOpenFileViaHarmony()
   if (pending && (pending.ok === false || pending.error)) {
@@ -42,7 +45,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <el-config-provider :locale="zhCn">
+  <el-config-provider :locale="elementLocale">
     <div v-watermark class="app-root">
       <router-view></router-view>
     </div>
