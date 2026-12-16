@@ -45,6 +45,9 @@ public class DatabaseAutoInitializerRunner implements ApplicationRunner {
     @Value("${wmdb.database.continue-on-error:true}")
     private boolean continueOnError;
 
+    @Value("${spring.flyway.enabled:true}")
+    private boolean flywayEnabled;
+
     public DatabaseAutoInitializerRunner(DataSource dataSource) {
         this.dataSource = dataSource;
     }
@@ -75,7 +78,13 @@ public class DatabaseAutoInitializerRunner implements ApplicationRunner {
             resolvedDbType = resolveDatabaseType(configuredDbType, detectedProductName, jdbcUrl);
             log.info("[DB-AUTO-INIT] 🎯 最终决策匹配的数据库方言目录为: 【{}】", resolvedDbType);
 
-            // 2. 执行表结构脚本 schema.sql
+            if ("mysql".equals(resolvedDbType) && flywayEnabled) {
+                log.info("[DB-AUTO-INIT] ✅ MySQL/TiDB 元数据库已交由 Flyway 版本化迁移管理，跳过旧版 schema.sql 重复执行");
+                log.info("================================================================================");
+                return;
+            }
+
+            // 2. 非 MySQL 信创/商业方言执行专属表结构脚本 schema.sql
             executeScriptIfExists(resolvedDbType, "schema.sql");
 
             // 3. 执行初始数据脚本 data.sql (如果存在)

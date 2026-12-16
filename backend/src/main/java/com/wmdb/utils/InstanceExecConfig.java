@@ -44,6 +44,12 @@ public class InstanceExecConfig {
     /** 专用预执行测试/沙箱库 JDBC URL（可选，供生产实例隔离执行事务回滚预检） */
     private String dryRunJdbcUrl;
 
+    /** 在线只读查询超时（秒，S3）；null 表示使用系统默认 */
+    private Integer readQueryTimeoutSec;
+
+    /** 在线只读查询单次最大行数上限（S3）；null 表示使用系统默认 */
+    private Integer maxQueryRows;
+
     public static InstanceExecConfig parse(DbInstance instance) {
         InstanceExecConfig.InstanceExecConfigBuilder builder = InstanceExecConfig.builder();
         if (instance == null || instance.getInstanceConfig() == null || instance.getInstanceConfig().isBlank()) {
@@ -64,13 +70,17 @@ public class InstanceExecConfig {
             Boolean blockFullScan = readBool(exec, "blockFullTableScan");
             Integer dryRunMaxRows = readInt(exec, "dryRunMaxRows");
             String dryRunJdbcUrl = readText(exec, "dryRunJdbcUrl");
+            Integer readQueryTimeoutSec = readInt(exec, "readQueryTimeoutSec", "selectTimeoutSec");
+            Integer maxQueryRows = readInt(exec, "maxQueryRows", "maxSelectRows");
 
             builder.dmlTimeoutSec(dmlTimeout)
                     .ddlTimeoutSec(ddlTimeout)
                     .maxAffectRows(maxAffectRows)
                     .blockFullTableScan(blockFullScan)
                     .dryRunMaxRows(dryRunMaxRows)
-                    .dryRunJdbcUrl(dryRunJdbcUrl);
+                    .dryRunJdbcUrl(dryRunJdbcUrl)
+                    .readQueryTimeoutSec(readQueryTimeoutSec)
+                    .maxQueryRows(maxQueryRows);
         } catch (Exception ignored) {
             // 非合法 JSON 时安全回退默认配置
         }

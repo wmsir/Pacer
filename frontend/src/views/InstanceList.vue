@@ -388,6 +388,21 @@
                     </el-form-item>
                   </el-col>
                 </el-row>
+
+                <el-row :gutter="24" style="margin-top: 10px;">
+                  <el-col :span="8">
+                    <el-form-item label="只读查询台 SQL 超时 (秒)">
+                      <el-input-number v-model="tab.execParams.readQueryTimeoutSec" :min="1" :max="300" :step="5" style="width: 100%;" />
+                      <div class="form-item-tip">数据查询台单条只读 SQL 默认超时上限（默认 15 秒，可按角色进一步管控）</div>
+                    </el-form-item>
+                  </el-col>
+                  <el-col :span="8">
+                    <el-form-item label="只读查询台最大返回行数 (行)">
+                      <el-input-number v-model="tab.execParams.maxQueryRows" :min="10" :max="20000" :step="100" style="width: 100%;" />
+                      <div class="form-item-tip">单次只读查询允许返回的最大行数上限（默认 1000 行）</div>
+                    </el-form-item>
+                  </el-col>
+                </el-row>
               </el-form>
             </el-card>
 
@@ -671,6 +686,8 @@ interface FormFieldConfig {
 interface ExecParamsConfig {
   queryTimeout: number
   ddlTimeout: number
+  readQueryTimeoutSec: number
+  maxQueryRows: number
   maxAffectRows: number
   dryRunMaxRows: number
   dryRunJdbcUrl: string
@@ -900,6 +917,8 @@ const handleOpenConfigTab = (row: InstanceItem) => {
   let execParams: ExecParamsConfig = {
     queryTimeout: 300,
     ddlTimeout: 0,
+    readQueryTimeoutSec: 15,
+    maxQueryRows: 1000,
     maxAffectRows: 5000,
     dryRunMaxRows: 1000,
     dryRunJdbcUrl: '',
@@ -965,6 +984,8 @@ const handleOpenEditTab = (row: InstanceItem) => {
     execParams: {
       queryTimeout: 300,
       ddlTimeout: 0,
+      readQueryTimeoutSec: 15,
+      maxQueryRows: 1000,
       maxAffectRows: 5000,
       dryRunMaxRows: 1000,
       dryRunJdbcUrl: '',
@@ -1018,6 +1039,8 @@ const handleOpenCreateTab = () => {
     execParams: {
       queryTimeout: 300,
       ddlTimeout: 0,
+      readQueryTimeoutSec: 15,
+      maxQueryRows: 1000,
       maxAffectRows: 5000,
       dryRunMaxRows: 1000,
       dryRunJdbcUrl: '',

@@ -174,3 +174,110 @@ CREATE TABLE IF NOT EXISTS workflow_template (
   description VARCHAR(255),
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+
+-- ================================================================
+-- B21: openGauss / PostgreSQL 全量扩展列与新增业务表同步（与 MySQL Flyway V1-V2 对齐）
+-- ================================================================
+ALTER TABLE sys_role ADD COLUMN IF NOT EXISTS permissions TEXT;
+ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS department VARCHAR(100);
+ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS job_no VARCHAR(100);
+ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS notification_prefs VARCHAR(1000);
+ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS permissions TEXT;
+ALTER TABLE sys_user ADD COLUMN IF NOT EXISTS ticket_data_scope VARCHAR(50);
+ALTER TABLE resource_group ADD COLUMN IF NOT EXISTS workflow_templates TEXT;
+ALTER TABLE resource_group ADD COLUMN IF NOT EXISTS form_config TEXT;
+ALTER TABLE resource_group ADD COLUMN IF NOT EXISTS status INT DEFAULT 1;
+ALTER TABLE resource_group ADD COLUMN IF NOT EXISTS create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS host VARCHAR(255);
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS port INT;
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS database_name VARCHAR(100);
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS resource_groups TEXT;
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS tags VARCHAR(500);
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS supported_ops VARCHAR(500);
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS connection_tunnel TEXT;
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS fixed_workflow_template_id BIGINT;
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS fixed_workflow_template_name VARCHAR(100);
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS description VARCHAR(500);
+ALTER TABLE db_instance ADD COLUMN IF NOT EXISTS instance_config TEXT;
+ALTER TABLE sql_ticket ADD COLUMN IF NOT EXISTS business_key VARCHAR(64);
+ALTER TABLE sql_ticket ADD COLUMN IF NOT EXISTS risk_level VARCHAR(20);
+ALTER TABLE sql_ticket ADD COLUMN IF NOT EXISTS flow_instance_id VARCHAR(64);
+ALTER TABLE sql_ticket ADD COLUMN IF NOT EXISTS execution_window TEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN IF NOT EXISTS rollback_sql_text TEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN IF NOT EXISTS rollback_oss_key VARCHAR(255);
+ALTER TABLE sql_ticket_detail ADD COLUMN IF NOT EXISTS custom_field_values TEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN IF NOT EXISTS auto_rollback_sql TEXT;
+ALTER TABLE sql_audit_log ADD COLUMN IF NOT EXISTS executor VARCHAR(100);
+ALTER TABLE sql_audit_log ADD COLUMN IF NOT EXISTS execute_time VARCHAR(32);
+ALTER TABLE sql_audit_log ADD COLUMN IF NOT EXISTS hash_version INT DEFAULT 2;
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS condition_dimension VARCHAR(50) DEFAULT 'AFFECT_ROWS';
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS affect_rows_threshold INT DEFAULT 1000;
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS high_risk_role VARCHAR(50) DEFAULT 'DBA';
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS low_risk_role VARCHAR(50) DEFAULT 'DEV_LEAD';
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS spel_expression VARCHAR(255) DEFAULT '#{affectRows > 1000}';
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS trigger_condition VARCHAR(500);
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS default_execution_mode VARCHAR(255) DEFAULT 'IMMEDIATE';
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS status INT DEFAULT 1;
+ALTER TABLE workflow_template ADD COLUMN IF NOT EXISTS auto_execute_non_prod SMALLINT DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS saved_query (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) DEFAULT '1',
+  user_id BIGINT NOT NULL,
+  title VARCHAR(100) NOT NULL,
+  sql_text TEXT NOT NULL,
+  instance_id BIGINT,
+  db_name VARCHAR(100),
+  create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS open_api_key (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  name VARCHAR(100) NOT NULL,
+  access_key VARCHAR(64) NOT NULL,
+  secret_key_cipher VARCHAR(512) NOT NULL,
+  principal VARCHAR(100) NOT NULL,
+  scopes VARCHAR(255) DEFAULT 'instances:read,tickets:read,tickets:write',
+  ip_whitelist VARCHAR(500),
+  status INT DEFAULT 1,
+  expires_at TIMESTAMP,
+  last_used_at TIMESTAMP,
+  created_by VARCHAR(100),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT uk_og_openapi_ak UNIQUE (access_key)
+);
+
+CREATE TABLE IF NOT EXISTS ticket_statement_result (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  ticket_id BIGINT NOT NULL,
+  stmt_index INT NOT NULL,
+  sql_text TEXT,
+  exec_mode VARCHAR(64),
+  status VARCHAR(20) NOT NULL,
+  affected_rows BIGINT DEFAULT 0,
+  cost_time_ms BIGINT DEFAULT 0,
+  error_message TEXT,
+  executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS client_startup_log (
+  id BIGSERIAL PRIMARY KEY,
+  install_id VARCHAR(64) NOT NULL,
+  app_name VARCHAR(64) NOT NULL,
+  app_version VARCHAR(32) NOT NULL,
+  os_name VARCHAR(32),
+  arch VARCHAR(32),
+  client_ip VARCHAR(64) NOT NULL,
+  local_ip VARCHAR(64),
+  locale VARCHAR(24),
+  trigger_type VARCHAR(24),
+  latest_version VARCHAR(32),
+  has_update SMALLINT DEFAULT 0,
+  user_agent VARCHAR(255),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);

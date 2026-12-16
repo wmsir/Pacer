@@ -4,16 +4,11 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.wmdb.config.TenantContextHolder;
 import com.wmdb.event.TicketNotificationEvent;
-import com.wmdb.mapper.DbInstanceMapper;
-import com.wmdb.mapper.SqlAuditLogMapper;
-import com.wmdb.mapper.SqlTicketDetailMapper;
-import com.wmdb.mapper.SqlTicketMapper;
-import com.wmdb.mapper.TicketOperationLogMapper;
+import com.wmdb.mapper.*;
 import com.wmdb.model.*;
 import com.wmdb.rollback.DmlBackupService;
 import com.wmdb.security.DbCredentialCrypto;
 import com.wmdb.security.JdbcUrlSecurityValidator;
-import com.wmdb.security.SmUtils;
 import com.wmdb.utils.InstanceExecConfig;
 import com.wmdb.utils.SqlSplitUtils;
 import lombok.AllArgsConstructor;
@@ -26,6 +21,7 @@ import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
@@ -36,19 +32,17 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.text.SimpleDateFormat;
-import java.util.Date;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 异步与同步工单执行引擎
+ * 异步与同步工单执行引擎（B2 / B3 / B13 / B14 / B19 / S2 / S6 / S9 / F8）
  * <p>
- * 1. 数据库原子 CAS 抢占 (status IN ('APPROVED','SCHEDULED','WAITING_EXECUTION') -> 'EXECUTING') 杜绝并发/多节点重复执行；
- * 2. 专用有界线程池 (@Async("ticketExecutionExecutor")) 执行，避免长 SQL 阻塞 HTTP 线程；
- * 3. 复用 TargetDataSourceManager 连接池 + 统一 setQueryTimeout + SqlSplitUtils 安全拆分；
- * 4. 通知改由 ApplicationEvent 异步发送。
+ * 1. 数据库原子 CAS 抢占执行权，杜绝并发/多节点重复执行；
+ * 2. 支持实时取消（JDBC Statement.cancel()）、逐条语句进度落库、从失败语句续跑或跳过失败语句继续执行；
+ * 3. 灰度分批模式采用 CanaryBatchExecutor 真单主键 Keyset 拆批执行，不可拆批语句如实标注；
+ * 4. 全程接入防篡改哈希链 AuditChainService、滞留恢复追踪 TicketRecoveryService 与 Prometheus 指标。
  * </p>
  */
 @Slf4j
@@ -56,11 +50,9 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class AsyncTicketExecutor {
 
-    /** 默认 DML 变更超时时间（秒，0 表示不限时；可按实例 instanceConfig 或工单 customFieldValues 覆盖） */
     @Value("${wmdb.execution.dml-timeout-sec:300}")
     private int defaultDmlTimeoutSec = 300;
 
-    /** 默认 DDL 结构变更超时时间（秒，0 表示不限时，避免大表加索引/改字段被中途掐断） */
     @Value("${wmdb.execution.ddl-timeout-sec:0}")
     private int defaultDdlTimeoutSec = 0;
 
@@ -80,6 +72,16 @@ public class AsyncTicketExecutor {
 
     @Autowired(required = false)
     private TicketRecoveryService ticketRecoveryService;
+
+    @Autowired(required = false)
+    private TicketExecutionRegistry executionRegistry;
+
+    @Autowired(required = false)
+    private TicketStatementResultMapper statementResultMapper;
+
+    @Lazy
+    @Autowired(required = false)
+    private PacerMetricsService pacerMetricsService;
 
     private String extractDbName(String reason) {
         if (reason == null) return null;
@@ -162,6 +164,12 @@ public class AsyncTicketExecutor {
         executeTicketSync(ticketId, batchSize, intervalMs, tenantId);
     }
 
+    @Async("ticketExecutionExecutor")
+    public void executeTicketFromIndexAsync(Long ticketId, int startFromIndex, boolean skipStartIndex,
+                                            Integer batchSize, Integer intervalMs, String tenantId) {
+        executeTicketInternal(ticketId, startFromIndex, skipStartIndex, batchSize, intervalMs, tenantId, true);
+    }
+
     public ExecutionResult executeTicketSync(Long ticketId) {
         return executeTicketSync(ticketId, null, null, TenantContextHolder.peekTenantId());
     }
@@ -170,10 +178,16 @@ public class AsyncTicketExecutor {
         return executeTicketSync(ticketId, batchSize, intervalMs, TenantContextHolder.peekTenantId());
     }
 
-    /**
-     * 执行工单逻辑（先通过数据库原子 CAS 抢占执行权，防止定时轮询与多节点重入重复执行；显式维护与恢复租户上下文）
-     */
     public ExecutionResult executeTicketSync(Long ticketId, Integer batchSize, Integer intervalMs, String explicitTenantId) {
+        return executeTicketInternal(ticketId, 1, false, batchSize, intervalMs, explicitTenantId, false);
+    }
+
+    /**
+     * 核心执行逻辑：支持首次执行及失败/取消后的断点续跑与跳过失败语句继续执行。
+     */
+    public ExecutionResult executeTicketInternal(Long ticketId, int startFromIndex, boolean skipStartIndex,
+                                                 Integer batchSize, Integer intervalMs,
+                                                 String explicitTenantId, boolean allowResumeStates) {
         final String previousTenant = TenantContextHolder.peekTenantId();
         String effectiveTenant = explicitTenantId;
         if (effectiveTenant == null || effectiveTenant.trim().isEmpty() || "public".equalsIgnoreCase(effectiveTenant.trim())) {
@@ -186,14 +200,18 @@ public class AsyncTicketExecutor {
         String traceId = UUID.randomUUID().toString().replace("-", "");
         MDC.put("traceId", traceId);
 
+        TicketExecutionRegistry.ExecutionHandle execHandle = null;
         try {
-            // S14: 原子 SQL CAS 抢占执行权（UPDATE sql_ticket SET status='EXECUTING' WHERE id=? AND status IN ('APPROVED','SCHEDULED','WAITING_EXECUTION')）
+            List<String> claimableStatuses = allowResumeStates
+                    ? List.of("APPROVED", "SCHEDULED", "WAITING_EXECUTION", "FAILED", "CANCELLED")
+                    : List.of("APPROVED", "SCHEDULED", "WAITING_EXECUTION");
+
             int claimed = sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
                     .eq("id", ticketId)
-                    .in("status", "APPROVED", "SCHEDULED", "WAITING_EXECUTION")
+                    .in("status", claimableStatuses)
                     .set("status", "EXECUTING"));
             if (claimed != 1) {
-                log.info("Ticket #{} skipped execution: atomic CAS did not claim row (already EXECUTING/EXECUTED or not approved).", ticketId);
+                log.info("Ticket #{} skipped execution: atomic CAS did not claim row.", ticketId);
                 return ExecutionResult.builder()
                         .success(false)
                         .message("工单 #" + ticketId + " 当前非可执行状态或正在执行中，已跳过重复执行")
@@ -202,6 +220,10 @@ public class AsyncTicketExecutor {
             if (ticketRecoveryService != null) {
                 ticketRecoveryService.markExecutionStarted(ticketId);
             }
+            if (executionRegistry != null) {
+                execHandle = executionRegistry.registerExecution(ticketId);
+            }
+            final TicketExecutionRegistry.ExecutionHandle activeHandle = execHandle;
 
             SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
             if (ticket == null) {
@@ -219,13 +241,17 @@ public class AsyncTicketExecutor {
             }
 
             boolean isBatch = batchSize != null && batchSize > 0;
-            log.info("Starting execution for ticket #{} on instance #{} (Mode: {})",
-                    ticketId, instance.getId(), isBatch ? "CANARY_BATCH" : "IMMEDIATE");
+            int effectiveInterval = intervalMs != null && intervalMs > 0 ? Math.min(intervalMs, 5000) : 0;
+            log.info("Starting execution for ticket #{} on instance #{} (Mode: {}, startFromIndex={}, skipStart={})",
+                    ticketId, instance.getId(), isBatch ? "CANARY_BATCH" : "IMMEDIATE", startFromIndex, skipStartIndex);
 
             long totalStartTime = System.currentTimeMillis();
             DmlBackupService.Session backupSession = null;
             int totalActualRows = 0;
+            int realChunkedCount = 0;
+            int nonChunkedBatchFallbackCount = 0;
             boolean executionSuccess = true;
+            boolean wasCancelled = false;
             String failureReason = null;
 
             try {
@@ -246,11 +272,26 @@ public class AsyncTicketExecutor {
                         ? dbCredentialCrypto.decrypt(instance.getPasswordCipher())
                         : "";
 
-                // 提取待执行 SQL 文本（若存在 MinIO 附件则强制读取完整附件，绝不回退截断摘要或 SELECT 1）
                 String sqlContent = resolveExecutableSqlContent(ticketId, detail);
-                List<String> statements = SqlSplitUtils.split(sqlContent, instance.getDbType());
+                List<String> rawStatements = SqlSplitUtils.split(sqlContent, instance.getDbType());
+                List<String> executableStatements = new ArrayList<>();
+                for (String raw : rawStatements) {
+                    String single = SqlQueryService.stripLeadingComments(raw);
+                    if (!single.isEmpty()) {
+                        executableStatements.add(single);
+                    }
+                }
+                if (executableStatements.isEmpty()) {
+                    throw new IllegalStateException("工单未包含任何可执行的 SQL 语句，已拒绝标记为执行成功");
+                }
+
+                // 首次执行清空旧进度并预置全部 PENDING 行；续跑模式保留已成功语句记录
+                if (!allowResumeStates) {
+                    resetStatementResults(ticketId, executableStatements);
+                }
+
                 int socketTimeoutSec = InstanceExecConfig.resolveSocketTimeoutSec(
-                        statements, instance, detail, defaultDmlTimeoutSec, defaultDdlTimeoutSec);
+                        executableStatements, instance, detail, defaultDmlTimeoutSec, defaultDdlTimeoutSec);
 
                 backupSession = dmlBackupService.openSession(instance.getDbType());
                 try (Connection conn = targetDataSourceManager.getConnection(
@@ -261,57 +302,95 @@ public class AsyncTicketExecutor {
                         } catch (Exception ignored) {}
                     }
 
-                    int executedStatements = 0;
-                    for (String rawSql : statements) {
-                        String singleSql = SqlQueryService.stripLeadingComments(rawSql);
-                        if (singleSql.isEmpty()) {
+                    int effectiveStart = Math.max(1, startFromIndex);
+                    for (int idx = 1; idx <= executableStatements.size(); idx++) {
+                        String singleSql = executableStatements.get(idx - 1);
+
+                        if (idx < effectiveStart) {
                             continue;
                         }
-                        executedStatements++;
+                        if (idx == effectiveStart && skipStartIndex) {
+                            upsertStatementResult(ticketId, idx, singleSql, "SKIPPED", "SKIPPED", 0L, 0L, "由操作人显式跳过该失败语句");
+                            appendLog(ticketId, auditExecutor, "断点续跑引擎", "SKIP_STATEMENT", "SQL 变更执行节点",
+                                    "已跳过第 " + idx + " 条语句并继续执行后续语句");
+                            continue;
+                        }
+
+                        if (activeHandle != null && activeHandle.isCancelRequested()) {
+                            wasCancelled = true;
+                            executionSuccess = false;
+                            failureReason = "工单在第 " + idx + " 条语句开始前已被管理员手动取消";
+                            upsertStatementResult(ticketId, idx, singleSql, "CANCELLED", "CANCELLED", 0L, 0L, failureReason);
+                            break;
+                        }
+
                         int stmtTimeoutSec = InstanceExecConfig.resolveStatementTimeoutSec(
                                 singleSql, instance, detail, defaultDmlTimeoutSec, defaultDdlTimeoutSec);
                         long stmtStart = System.currentTimeMillis();
+                        upsertStatementResult(ticketId, idx, singleSql, isBatch ? "CANARY_BATCH" : "SINGLE_STATEMENT", "RUNNING", 0L, 0L, null);
+
                         try {
-                            int updateCount;
-                            if (backupSession != null) {
-                                updateCount = backupSession.execute(conn, singleSql, stmtTimeoutSec);
-                            } else {
-                                try (Statement stmt = conn.createStatement()) {
-                                    stmt.setQueryTimeout(stmtTimeoutSec);
-                                    boolean isResultSet = stmt.execute(singleSql);
-                                    updateCount = isResultSet ? -1 : stmt.getUpdateCount();
+                            long affectedRows;
+                            String modeLabel;
+
+                            if (isBatch) {
+                                CanaryBatchExecutor.BatchExecOutcome batchRes = CanaryBatchExecutor.tryExecuteChunked(
+                                        conn,
+                                        safeTargetDb,
+                                        singleSql,
+                                        instance.getDbType(),
+                                        batchSize,
+                                        effectiveInterval,
+                                        stmtTimeoutSec,
+                                        activeHandle != null ? activeHandle::isCancelRequested : () -> false,
+                                        stmt -> {
+                                            if (activeHandle != null) activeHandle.setActiveStatement(stmt);
+                                        }
+                                );
+                                if (batchRes.isChunked()) {
+                                    realChunkedCount++;
+                                    affectedRows = batchRes.getTotalAffectedRows();
+                                    modeLabel = "PK_CHUNKED_BATCH (" + batchRes.getChunksExecuted() + "批×" + batchSize + "行)";
+                                } else {
+                                    nonChunkedBatchFallbackCount++;
+                                    affectedRows = executeSingleStatement(conn, backupSession, singleSql, stmtTimeoutSec, activeHandle);
+                                    modeLabel = "SINGLE_STATEMENT (不支持按单主键拆批，已顺序执行)";
+                                    if (effectiveInterval > 0) {
+                                        Thread.sleep(effectiveInterval);
+                                    }
                                 }
+                            } else {
+                                affectedRows = executeSingleStatement(conn, backupSession, singleSql, stmtTimeoutSec, activeHandle);
+                                modeLabel = "SINGLE_STATEMENT";
                             }
-                            if (updateCount > 0) {
-                                totalActualRows += updateCount;
-                            } else if (updateCount == 0) {
+
+                            if (affectedRows > 0) {
+                                totalActualRows += (int) Math.min(affectedRows, Integer.MAX_VALUE - totalActualRows);
+                            } else if (affectedRows == 0) {
                                 totalActualRows += 1;
                             }
                             long stmtCost = System.currentTimeMillis() - stmtStart;
+                            upsertStatementResult(ticketId, idx, singleSql, modeLabel, "SUCCESS", Math.max(0L, affectedRows), stmtCost, null);
                             saveAuditLog(ticketId, auditExecutor, singleSql, stmtCost, "SUCCESS", null);
                         } catch (Exception ex) {
                             long stmtCost = System.currentTimeMillis() - stmtStart;
                             String exMsg = ex.getMessage() != null ? ex.getMessage() : ex.toString();
-                            saveAuditLog(ticketId, auditExecutor, singleSql, stmtCost, "FAILED", exMsg);
-                            executionSuccess = false;
-                            failureReason = "SQL 执行错误 [" + singleSql.substring(0, Math.min(singleSql.length(), 60)) + "...]: " + exMsg;
+                            boolean cancelledNow = (activeHandle != null && activeHandle.isCancelRequested())
+                                    || ex instanceof InterruptedException;
+                            if (cancelledNow) {
+                                wasCancelled = true;
+                                executionSuccess = false;
+                                failureReason = "第 " + idx + " 条 SQL 执行已被取消: " + exMsg;
+                                upsertStatementResult(ticketId, idx, singleSql, "CANCELLED", "CANCELLED", 0L, stmtCost, failureReason);
+                                saveAuditLog(ticketId, auditExecutor, singleSql, stmtCost, "CANCELLED", failureReason);
+                            } else {
+                                executionSuccess = false;
+                                failureReason = "第 " + idx + " 条 SQL 执行错误 [" + singleSql.substring(0, Math.min(singleSql.length(), 60)) + "...]: " + exMsg;
+                                upsertStatementResult(ticketId, idx, singleSql, isBatch ? "CANARY_BATCH" : "SINGLE_STATEMENT", "FAILED", 0L, stmtCost, exMsg);
+                                saveAuditLog(ticketId, auditExecutor, singleSql, stmtCost, "FAILED", exMsg);
+                            }
                             break;
                         }
-
-                        if (isBatch && intervalMs != null && intervalMs > 0) {
-                            try {
-                                Thread.sleep(Math.min(intervalMs, 5000));
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                executionSuccess = false;
-                                failureReason = "分批执行被中断";
-                                break;
-                            }
-                        }
-                    }
-                    if (executionSuccess && executedStatements == 0) {
-                        executionSuccess = false;
-                        failureReason = "工单未包含任何可执行的 SQL 语句，已拒绝标记为执行成功";
                     }
                 }
 
@@ -320,13 +399,23 @@ public class AsyncTicketExecutor {
 
                 if (executionSuccess) {
                     ticket.setStatus("EXECUTED");
-                    String windowMsg = isBatch
-                            ? "灰度分批流式执行 (每批: " + batchSize + "行, 间隔: " + (intervalMs != null ? intervalMs : 0) + "ms, 成功)"
-                            : "立即流式执行 (已成功)";
+                    String windowMsg;
+                    if (isBatch) {
+                        if (realChunkedCount > 0 && nonChunkedBatchFallbackCount == 0) {
+                            windowMsg = "按主键分批执行成功 (每批上限 " + batchSize + " 行, 间隔 " + effectiveInterval + "ms)";
+                        } else if (realChunkedCount > 0) {
+                            windowMsg = "混合分批执行成功 (" + realChunkedCount + " 条按主键每批 " + batchSize + " 行, " + nonChunkedBatchFallbackCount + " 条单语句顺序执行)";
+                        } else {
+                            windowMsg = "单语句顺序执行成功 (所含语句无单数值主键，未按行拆批)";
+                        }
+                    } else {
+                        windowMsg = allowResumeStates ? "断点续跑执行成功" : "立即流式执行 (已成功)";
+                    }
                     ticket.setExecutionWindow(windowMsg);
                     detail.setAffectRowsEstimate(totalActualRows > 0 ? totalActualRows : (detail.getAffectRowsEstimate() != null ? detail.getAffectRowsEstimate() : 1));
                     sqlTicketMapper.updateById(ticket);
                     sqlTicketDetailMapper.updateById(detail);
+                    if (pacerMetricsService != null) pacerMetricsService.recordTicketExecuted();
 
                     log.info("Ticket #{} executed successfully in {}ms! Total affected rows: {}", ticketId, totalDuration, totalActualRows);
                     eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "EXECUTED"));
@@ -336,15 +425,19 @@ public class AsyncTicketExecutor {
                     appendLog(ticketId, "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点",
                             "工单全流程执行完毕，已生成审计存证并完成合规归档");
 
-                    String resMsg = isBatch
-                            ? "工单已通过灰度分批模式安全执行完毕，实际影响 " + totalActualRows + " 行，耗时 " + totalDuration + "ms"
-                            : "工单在目标数据库安全执行完毕，实际影响 " + totalActualRows + " 行，耗时 " + totalDuration + "ms";
-
                     return ExecutionResult.builder()
                             .success(true)
                             .totalActualRows(totalActualRows)
                             .durationMs(totalDuration)
-                            .message(resMsg)
+                            .message(windowMsg + "，实际影响 " + totalActualRows + " 行，耗时 " + totalDuration + "ms")
+                            .build();
+                } else if (wasCancelled) {
+                    markTicketCancelled(ticket, failureReason, totalDuration, totalActualRows);
+                    return ExecutionResult.builder()
+                            .success(false)
+                            .totalActualRows(totalActualRows)
+                            .durationMs(totalDuration)
+                            .message("工单执行已取消: " + failureReason)
                             .build();
                 } else {
                     markTicketFailed(ticket, failureReason, totalDuration, totalActualRows);
@@ -370,6 +463,9 @@ public class AsyncTicketExecutor {
                         .build();
             }
         } finally {
+            if (executionRegistry != null) {
+                executionRegistry.unregisterExecution(ticketId);
+            }
             if (ticketRecoveryService != null) {
                 ticketRecoveryService.markExecutionFinished(ticketId);
             }
@@ -382,13 +478,84 @@ public class AsyncTicketExecutor {
         }
     }
 
-    /**
-     * 解析工单待执行的完整 SQL 文本。
-     * <p>
-     * 1. 若工单关联了 MinIO SQL 附件（如 >1MB 大脚本，此时 sqlText 仅存截断摘要），必须从对象存储读取完整附件；读取失败直接抛异常中止执行；
-     * 2. 若无附件且 sqlText 为空、仅空白或含截断标记，直接抛异常拒绝执行，严禁回退 SELECT 1 误标成功。
-     * </p>
-     */
+    private long executeSingleStatement(Connection conn, DmlBackupService.Session backupSession,
+                                        String singleSql, int stmtTimeoutSec,
+                                        TicketExecutionRegistry.ExecutionHandle activeHandle) throws Exception {
+        if (backupSession != null) {
+            return backupSession.execute(conn, singleSql, stmtTimeoutSec);
+        }
+        try (Statement stmt = conn.createStatement()) {
+            if (activeHandle != null) activeHandle.setActiveStatement(stmt);
+            try {
+                stmt.setQueryTimeout(stmtTimeoutSec);
+                boolean isResultSet = stmt.execute(singleSql);
+                return isResultSet ? -1L : stmt.getUpdateCount();
+            } finally {
+                if (activeHandle != null) activeHandle.setActiveStatement(null);
+            }
+        }
+    }
+
+    private void resetStatementResults(Long ticketId, List<String> statements) {
+        if (statementResultMapper == null) return;
+        try {
+            statementResultMapper.delete(new QueryWrapper<TicketStatementResult>().eq("ticket_id", ticketId));
+            String tenantId = TenantContextHolder.getTenantId();
+            for (int i = 0; i < statements.size(); i++) {
+                TicketStatementResult row = TicketStatementResult.builder()
+                        .tenantId(tenantId)
+                        .ticketId(ticketId)
+                        .stmtIndex(i + 1)
+                        .sqlText(statements.get(i))
+                        .execMode("PENDING")
+                        .status("PENDING")
+                        .affectedRows(0L)
+                        .costTimeMs(0L)
+                        .build();
+                statementResultMapper.insert(row);
+            }
+        } catch (Exception e) {
+            log.debug("Init ticket_statement_result skipped: {}", e.getMessage());
+        }
+    }
+
+    private void upsertStatementResult(Long ticketId, int stmtIndex, String sql, String execMode,
+                                       String status, long affectedRows, long costMs, String errorMsg) {
+        if (statementResultMapper == null) return;
+        try {
+            TicketStatementResult existing = statementResultMapper.selectOne(
+                    new QueryWrapper<TicketStatementResult>()
+                            .eq("ticket_id", ticketId)
+                            .eq("stmt_index", stmtIndex)
+                            .last("LIMIT 1"));
+            if (existing == null) {
+                TicketStatementResult row = TicketStatementResult.builder()
+                        .tenantId(TenantContextHolder.getTenantId())
+                        .ticketId(ticketId)
+                        .stmtIndex(stmtIndex)
+                        .sqlText(sql)
+                        .execMode(execMode)
+                        .status(status)
+                        .affectedRows(affectedRows)
+                        .costTimeMs(costMs)
+                        .errorMessage(errorMsg)
+                        .executedAt(new Date())
+                        .build();
+                statementResultMapper.insert(row);
+            } else {
+                existing.setExecMode(execMode);
+                existing.setStatus(status);
+                existing.setAffectedRows(affectedRows);
+                existing.setCostTimeMs(costMs);
+                existing.setErrorMessage(errorMsg);
+                existing.setExecutedAt(new Date());
+                statementResultMapper.updateById(existing);
+            }
+        } catch (Exception e) {
+            log.debug("Upsert ticket_statement_result skipped: {}", e.getMessage());
+        }
+    }
+
     String resolveExecutableSqlContent(Long ticketId, SqlTicketDetail detail) {
         if (detail == null) {
             throw new IllegalStateException("工单 #" + ticketId + " 缺少 SQL 明细记录，拒绝执行");
@@ -432,9 +599,6 @@ public class AsyncTicketExecutor {
         return sqlText;
     }
 
-    /**
-     * 保存自动生成的回滚脚本。执行中途失败时，已提交语句的回滚同样有用，所以成功和失败都保存。
-     */
     private void saveAutoRollback(Long ticketId, SqlTicketDetail detail, DmlBackupService.Session session) {
         if (session == null || !session.hasContent() || detail == null) {
             return;
@@ -455,16 +619,28 @@ public class AsyncTicketExecutor {
     }
 
     private static String truncateToMaxLen(String text, int maxLen) {
-        if (text == null) {
-            return "";
-        }
-        if (text.length() <= maxLen) {
-            return text;
-        }
-        if (maxLen <= 3) {
-            return text.substring(0, Math.max(0, maxLen));
-        }
+        if (text == null) return "";
+        if (text.length() <= maxLen) return text;
+        if (maxLen <= 3) return text.substring(0, Math.max(0, maxLen));
         return text.substring(0, maxLen - 3) + "...";
+    }
+
+    private void markTicketCancelled(SqlTicket ticket, String reason, long totalDuration, int totalActualRows) {
+        ticket.setStatus("CANCELLED");
+        String safeReason = (reason != null && !reason.trim().isEmpty()) ? reason.trim() : "管理员手动取消执行";
+        ticket.setExecutionWindow(truncateToMaxLen("执行已取消: " + safeReason, 250));
+        try {
+            sqlTicketMapper.updateById(ticket);
+        } catch (Exception e) {
+            sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>().eq("id", ticket.getId()).set("status", "CANCELLED"));
+        }
+        if (pacerMetricsService != null) pacerMetricsService.recordTicketCancelled();
+        try {
+            eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
+        } catch (Exception ignored) {
+        }
+        appendLog(ticket.getId(), "system_engine", "安全流式调度引擎", "CANCEL_EXECUTION", "SQL 变更执行节点",
+                "执行已实时取消（累计已影响 " + totalActualRows + " 行，耗时 " + totalDuration + "ms）：" + truncateToMaxLen(safeReason, 200));
     }
 
     private void markTicketFailed(SqlTicket ticket, String reason, long totalDuration, int totalActualRows) {
@@ -494,6 +670,7 @@ public class AsyncTicketExecutor {
                 log.error("Minimal status-only FAILED update failed for ticket #{}: {}", ticket.getId(), fallbackEx.getMessage());
             }
         }
+        if (pacerMetricsService != null) pacerMetricsService.recordTicketFailed();
         try {
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
         } catch (Exception notifyEx) {
@@ -503,7 +680,7 @@ public class AsyncTicketExecutor {
         appendLog(ticket.getId(), "system_engine", "安全流式调度引擎", "ENGINE_EXECUTE", "SQL 变更执行节点",
                 "安全流式调度引擎执行中断失败: " + shortLogReason);
         appendLog(ticket.getId(), "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点",
-                "工单执行异常终止，已流转至 FAILED 状态并归档记录");
+                "工单执行异常终止，已流转至 FAILED 状态并归档记录（支持从失败语句断点续跑或跳过继续）");
     }
 
     @Data

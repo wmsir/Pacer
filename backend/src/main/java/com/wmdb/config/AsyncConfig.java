@@ -1,6 +1,7 @@
 package com.wmdb.config;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.TaskDecorator;
@@ -56,12 +57,21 @@ public class AsyncConfig {
         return executor;
     }
 
+    @Value("${wmdb.execution.pool-core:4}")
+    private int execCorePoolSize = 4;
+
+    @Value("${wmdb.execution.pool-max:16}")
+    private int execMaxPoolSize = 16;
+
+    @Value("${wmdb.execution.queue-capacity:100}")
+    private int execQueueCapacity = 100;
+
     @Bean(name = "ticketExecutionExecutor")
     public Executor ticketExecutionExecutor() {
         ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setCorePoolSize(4);
-        executor.setMaxPoolSize(16);
-        executor.setQueueCapacity(100);
+        executor.setCorePoolSize(Math.max(1, execCorePoolSize));
+        executor.setMaxPoolSize(Math.max(execCorePoolSize, execMaxPoolSize));
+        executor.setQueueCapacity(Math.max(10, execQueueCapacity));
         executor.setKeepAliveSeconds(60);
         executor.setThreadNamePrefix("wmdb-ticket-exec-");
         executor.setTaskDecorator(tenantContextTaskDecorator());

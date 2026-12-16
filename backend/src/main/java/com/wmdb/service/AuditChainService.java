@@ -45,6 +45,9 @@ public class AuditChainService {
     private final SqlAuditLogMapper sqlAuditLogMapper;
     private final JdbcTemplate jdbcTemplate;
 
+    @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
+    private boolean flywayEnabled = true;
+
     public AuditChainService(SqlAuditLogMapper sqlAuditLogMapper,
                              @Autowired(required = false) JdbcTemplate jdbcTemplate) {
         this.sqlAuditLogMapper = sqlAuditLogMapper;
@@ -53,7 +56,7 @@ public class AuditChainService {
 
     @PostConstruct
     public void ensureColumns() {
-        if (jdbcTemplate == null) return;
+        if (flywayEnabled || jdbcTemplate == null) return;
         for (String ddl : List.of(
                 "ALTER TABLE sql_audit_log ADD COLUMN executor VARCHAR(100)",
                 "ALTER TABLE sql_audit_log ADD COLUMN execute_time VARCHAR(32)",

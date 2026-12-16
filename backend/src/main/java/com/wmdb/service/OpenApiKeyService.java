@@ -37,6 +37,9 @@ public class OpenApiKeyService {
     private final DbCredentialCrypto dbCredentialCrypto;
     private final JdbcTemplate jdbcTemplate;
 
+    @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
+    private boolean flywayEnabled = true;
+
     public OpenApiKeyService(OpenApiKeyMapper openApiKeyMapper,
                              DbCredentialCrypto dbCredentialCrypto,
                              @Autowired(required = false) JdbcTemplate jdbcTemplate) {
@@ -47,7 +50,7 @@ public class OpenApiKeyService {
 
     @PostConstruct
     public void ensureTable() {
-        if (jdbcTemplate == null) return;
+        if (flywayEnabled || jdbcTemplate == null) return;
         try {
             jdbcTemplate.execute("""
                     CREATE TABLE IF NOT EXISTS open_api_key (

@@ -5,27 +5,34 @@ import com.wmdb.config.TenantContextHolder;
 import com.wmdb.mapper.SqlTicketMapper;
 import com.wmdb.model.SqlTicket;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 工单自动化定时调度与窗口执行服务
- * <p>
- * 定时轮询到期工单并异步派发至有界执行线程池，由 AsyncTicketExecutor 的数据库原子 CAS 抢占保证单次精确执行。
- * </p>
+ * 工单自动化定时调度与窗口执行服务（S5 多节点分布式锁防重复扫描）
  */
 @Slf4j
 @Service
 public class TicketScheduleService {
 
+    private static final String REDIS_SCAN_LOCK_KEY = "pacer:scheduler:ticket_scan_lock";
+
     private final SqlTicketMapper sqlTicketMapper;
     private final AsyncTicketExecutor asyncTicketExecutor;
+    private final String nodeId = UUID.randomUUID().toString().substring(0, 8);
+
+    @Autowired(required = false)
+    private StringRedisTemplate stringRedisTemplate;
 
     private static final Pattern TIME_PATTERN = Pattern.compile("(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}(?::\\d{2})?)");
     private static final DateTimeFormatter FMT_SEC = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
@@ -36,8 +43,25 @@ public class TicketScheduleService {
         this.asyncTicketExecutor = asyncTicketExecutor;
     }
 
+    private boolean tryAcquireClusterScanLock() {
+        if (stringRedisTemplate == null) {
+            return true;
+        }
+        try {
+            Boolean acquired = stringRedisTemplate.opsForValue()
+                    .setIfAbsent(REDIS_SCAN_LOCK_KEY, nodeId, Duration.ofSeconds(12));
+            return acquired == null || acquired;
+        } catch (Exception e) {
+            log.debug("[TicketSchedule] Redis 分布式锁不可用，回退单节点扫描（仍有 DB 原子 CAS 兜底）: {}", e.getMessage());
+            return true;
+        }
+    }
+
     @Scheduled(fixedDelay = 15000)
     public void scanAndExecuteScheduledTickets() {
+        if (!tryAcquireClusterScanLock()) {
+            return;
+        }
         final String previousTenant = TenantContextHolder.peekTenantId();
         try {
             if (previousTenant == null || previousTenant.trim().isEmpty()) {

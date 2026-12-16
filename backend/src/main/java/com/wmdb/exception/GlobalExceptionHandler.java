@@ -2,12 +2,14 @@ package com.wmdb.exception;
 
 import com.wmdb.common.Result;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 import java.util.Locale;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * 全局异常处理类
@@ -18,6 +20,13 @@ import java.util.Locale;
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+
+    @ExceptionHandler({TaskRejectedException.class, RejectedExecutionException.class})
+    public ResponseEntity<Result<Void>> handleTaskRejected(Exception e) {
+        log.warn("执行线程池队列已满，拒绝新任务: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(Result.error("B0503", "当前 SQL 变更执行队列繁忙已满，请稍后重试或选择定时维护窗口执行"));
+    }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Result<Void>> handleException(Exception e) {

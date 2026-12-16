@@ -323,6 +323,9 @@
                     </span>
                     <span v-if="currentTab.result" class="meta-text">
                       目标库：<b>{{ currentTab.result.databaseName }}</b> | 返回：<b>{{ currentTab.result.totalRows }}</b> 行 | 耗时：<b>{{ currentTab.result.durationMs }}ms</b>
+                      <span v-if="currentTab.result.effectiveMaxRows" style="margin-left: 6px; color: var(--c-text-3);">
+                        (上限 {{ currentTab.result.effectiveMaxRows }} 行 · 超时 {{ currentTab.result.effectiveTimeoutSec || 15 }}s)
+                      </span>
                       <el-tag
                         v-if="currentTab.result.routeNode"
                         size="small"
@@ -333,6 +336,36 @@
                       >
                         {{ currentTab.result.routeNode === 'SLAVE' ? '只读从库 (Slave)' : '核心主库 (Master)' }}
                       </el-tag>
+                      <el-tag
+                        v-if="currentTab.result.truncatedCellsCount > 0"
+                        size="small"
+                        type="warning"
+                        effect="plain"
+                        style="margin-left: 6px;"
+                        title="大文本或二进制列已在服务端安全截断以保护浏览器性能"
+                      >
+                        已截断 {{ currentTab.result.truncatedCellsCount }} 个大字段/二进制值
+                      </el-tag>
+                      <el-tag
+                        v-if="currentTab.result.page && currentTab.result.page > 1"
+                        size="small"
+                        type="info"
+                        effect="plain"
+                        style="margin-left: 6px;"
+                      >
+                        服务端第 {{ currentTab.result.page }} 页
+                      </el-tag>
+                      <el-button
+                        v-if="currentTab.result.hasMore"
+                        size="small"
+                        type="primary"
+                        link
+                        style="margin-left: 8px;"
+                        :loading="currentTab.loading"
+                        @click="handleLoadNextServerPage"
+                      >
+                        还有更多行 · 加载服务端下一页 →
+                      </el-button>
                     </span>
                     <span v-else class="meta-text">
                       点击左侧表名或在上方输入 SQL 点击【执行查询】
@@ -1947,7 +1980,7 @@ const populateResultColumnMeta = async (
 }
 
 // 执行只读查询（sqlOverride：仅执行选中的 SQL 片段或当前语句）
-const handleExecuteQuery = async (sqlOverride?: string) => {
+const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
   const sqlToRun = typeof sqlOverride === 'string' && sqlOverride.trim() ? sqlOverride : (currentTab.value?.sql || '')
   if (!selectedInstanceId.value) {
     ElMessage.warning('请先选择目标数据库实例')
@@ -1980,11 +2013,15 @@ const handleExecuteQuery = async (sqlOverride?: string) => {
   tab.sortOrder = null
   tab.resultVersion++
   try {
-    const payload = {
+    const payload: Record<string, any> = {
       instanceId: instanceIdSnapshot,
       dbName: dbNameSnapshot,
       sql: sqlToRun,
       limit: queryLimit.value
+    }
+    if (serverPage > 1) {
+      payload.page = serverPage
+      payload.pageSize = queryLimit.value
     }
     const res: any = await request.post('/v1/ticket/query', payload)
     if (tabQuerySeqMap.get(tab.id) !== querySeq) return
@@ -2030,6 +2067,12 @@ const handleExecuteQuery = async (sqlOverride?: string) => {
       tab.loading = false
     }
   }
+}
+
+// 加载服务端下一页结果 (S4)
+const handleLoadNextServerPage = () => {
+  const curPage = Number(currentTab.value?.result?.page || 1)
+  handleExecuteQuery(undefined, curPage + 1)
 }
 
 // 执行 SQL 执行计划 (EXPLAIN) 分析

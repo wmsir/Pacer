@@ -1,6 +1,7 @@
 package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.QrLoginDTO;
@@ -10,12 +11,15 @@ import com.wmdb.security.DevProfileSafetyGuard;
 import com.wmdb.security.JwtUtils;
 import com.wmdb.utils.BoundedTtlCache;
 import jakarta.servlet.http.HttpServletRequest;
+import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -40,6 +44,14 @@ public class QrLoginService {
     @Autowired(required = false)
     private DevProfileSafetyGuard devProfileSafetyGuard;
 
+    @Autowired(required = false)
+    private StringRedisTemplate stringRedisTemplate;
+
+    @Autowired(required = false)
+    private ObjectMapper objectMapper;
+
+    private static final String REDIS_QR_PREFIX = "pacer:qr:session:";
+
     private boolean isDevEnvironment() {
         if (activeProfile == null) return false;
         return Arrays.stream(activeProfile.split(","))
@@ -56,7 +68,39 @@ public class QrLoginService {
 
     private final BoundedTtlCache<String, QrSession> qrCache = new BoundedTtlCache<>(10_000, QR_TTL_MILLIS);
 
-    private static class QrSession {
+    private void saveSession(QrSession session) {
+        if (session == null || session.qrKey == null) return;
+        long remainMs = Math.max(1000L, session.expireTime - System.currentTimeMillis());
+        qrCache.put(session.qrKey, session, remainMs);
+        if (stringRedisTemplate != null && objectMapper != null) {
+            try {
+                stringRedisTemplate.opsForValue().set(
+                        REDIS_QR_PREFIX + session.qrKey,
+                        objectMapper.writeValueAsString(session),
+                        Duration.ofMillis(remainMs));
+            } catch (Exception e) {
+                log.debug("[QrLogin] Redis 写入扫码会话不可用，已回退本地缓存: {}", e.getMessage());
+            }
+        }
+    }
+
+    private QrSession loadSession(String qrKey) {
+        if (qrKey == null || qrKey.isBlank()) return null;
+        if (stringRedisTemplate != null && objectMapper != null) {
+            try {
+                String json = stringRedisTemplate.opsForValue().get(REDIS_QR_PREFIX + qrKey);
+                if (json != null && !json.isBlank()) {
+                    return objectMapper.readValue(json, QrSession.class);
+                }
+            } catch (Exception e) {
+                log.debug("[QrLogin] Redis 读取扫码会话不可用，已回退本地缓存: {}", e.getMessage());
+            }
+        }
+        return qrCache.get(qrKey);
+    }
+
+    @Data
+    public static class QrSession {
         String qrKey;
         String channel;
         String channelName;
@@ -95,7 +139,7 @@ public class QrLoginService {
         session.createTime = now;
         session.expireTime = expireAt;
 
-        qrCache.put(qrKey, session, QR_TTL_MILLIS);
+        saveSession(session);
 
         String qrUrl = switch (channel) {
             case "WECOM" -> "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?appid=ww_demo_enterprise&agentid=1000002&redirect_uri=http%3A%2F%2Fwmdb.local%2Fqr%2Fcallback&state=" + qrKey;
@@ -117,7 +161,7 @@ public class QrLoginService {
     }
 
     public QrLoginDTO checkStatus(String qrKey) {
-        QrSession session = qrKey != null ? qrCache.get(qrKey) : null;
+        QrSession session = loadSession(qrKey);
         if (session == null) {
             return QrLoginDTO.builder()
                     .qrKey(qrKey)
@@ -158,7 +202,7 @@ public class QrLoginService {
         if (!isDevShortcutAllowed(request)) {
             throw new BusinessException("A0301", "生产环境或非本机来源已禁用模拟扫码授权");
         }
-        QrSession session = qrKey != null ? qrCache.get(qrKey) : null;
+        QrSession session = loadSession(qrKey);
         if (session == null) {
             throw new BusinessException("A0400", "二维码已过期或不存在");
         }
@@ -202,6 +246,7 @@ public class QrLoginService {
         session.statusMsg = session.channelName + " 扫码授权成功，正在进入系统...";
         session.token = token;
         session.user = userDTO;
+        saveSession(session);
 
         log.info("QR Login Confirmed via {}: user={}", session.channel, canonicalUsername);
         return checkStatus(qrKey);

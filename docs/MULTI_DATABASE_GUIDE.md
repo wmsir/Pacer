@@ -1,8 +1,7 @@
-# WMdb 智能云平台 - 多数据库与国产数据库部署使用实战教程
+# 稳骥 Pacer - 多数据库纳管与元数据库部署指南
 
-> **版本**：v2.8 Enterprise  
-> **适用数据库**：MySQL 8.0 / 阿里云 RDS / 腾讯云 CDB、国产达梦数据库 (DM8/DM7)、国产人大金仓 (KingbaseES V8/V9)、国产华为 openGauss / MogDB、企业级 Oracle (12c/19c/21c)、国产分布式 TiDB / OceanBase  
-> **编写时间**：2026-09-05  
+> **适用纳管数据库**：MySQL 5.7/8.0、PostgreSQL、达梦 DM8、人大金仓 KingbaseES、华为 openGauss、Oracle 12c+、TiDB、OceanBase  
+> **平台自身元数据库说明（B21 / S1）**：平台元数据库**正式推荐 MySQL 8.0 / TiDB / OceanBase(MySQL 模式)**，已全面采用 **Flyway 版本化数据库迁移**（`classpath:db/migration/V1__*.sql`, `V2__*.sql` ...）。达梦、金仓、openGauss、Oracle 同步提供了完整的元数据库建表参考脚本（`db/{dameng,kingbase,opengauss,oracle}/schema.sql`），部署信创元数据库时需关闭 MySQL Flyway（`WMDB_FLYWAY_ENABLED=false`）并由 `DatabaseAutoInitializerRunner` 加载对应方言脚本。
 
 ---
 

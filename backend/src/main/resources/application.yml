@@ -18,6 +18,12 @@ spring:
   sql:
     init:
       mode: never
+  flyway:
+    enabled: ${WMDB_FLYWAY_ENABLED:true}
+    baseline-on-migrate: true
+    baseline-version: 0
+    locations: classpath:db/migration
+    validate-on-migrate: true
   datasource:
     url: ${WMDB_DB_URL:jdbc:mysql://127.0.0.1:3306/huiqitong_erp?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true}
     username: ${WMDB_DB_USERNAME:root}
@@ -117,6 +123,15 @@ wmdb:
     recovery-enabled: ${WMDB_EXEC_RECOVERY_ENABLED:true}
     stuck-timeout-minutes: ${WMDB_EXEC_STUCK_TIMEOUT_MIN:60}
     recovery-interval-ms: ${WMDB_EXEC_RECOVERY_INTERVAL_MS:120000}
+    pool-core: ${WMDB_EXEC_POOL_CORE:4}
+    pool-max: ${WMDB_EXEC_POOL_MAX:16}
+    queue-capacity: ${WMDB_EXEC_QUEUE_CAPACITY:100}
+  query:
+    default-timeout-sec: ${WMDB_QUERY_TIMEOUT_SEC:15}
+    max-rows: ${WMDB_QUERY_MAX_ROWS:1000}
+    max-cell-chars: ${WMDB_QUERY_MAX_CELL_CHARS:4096}
+  metrics:
+    prometheus-public: ${WMDB_PROMETHEUS_PUBLIC:false}
   lint:
     # EXPLAIN 预估最大影响行数默认阈值（0 或负数表示不限；实例配置 maxAffectRows 优先）
     max-explain-rows: ${WMDB_LINT_MAX_EXPLAIN_ROWS:1000}
@@ -144,6 +159,16 @@ wmdb:
     github-tag-prefix: ${WMDB_CLIENT_GITHUB_TAG_PREFIX:pacer-v}
     github-sync-enabled: ${WMDB_CLIENT_GITHUB_SYNC_ENABLED:true}
     github-cache-seconds: ${WMDB_CLIENT_GITHUB_CACHE_SECONDS:600}
+
+# Prometheus / Actuator 监控暴露（S9）
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
 
 # 生产默认关闭 OpenAPI / Swagger 文档界面
 springdoc:

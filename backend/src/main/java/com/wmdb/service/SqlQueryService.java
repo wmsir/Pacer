@@ -29,13 +29,19 @@ import com.wmdb.model.SqlQueryResult;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.wmdb.security.PrivilegeGuard;
+import com.wmdb.utils.InstanceExecConfig;
 import com.wmdb.utils.SqlSplitUtils;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import javax.sql.DataSource;
+import java.io.Reader;
+import java.sql.Blob;
+import java.sql.Clob;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -59,8 +65,26 @@ public class SqlQueryService {
     private final TargetDataSourceManager targetDataSourceManager;
     private final PrivilegeGuard privilegeGuard;
 
+    @Autowired(required = false)
+    private SystemConfigService systemConfigService;
+
+    @Value("${wmdb.query.default-timeout-sec:15}")
+    private int defaultQueryTimeoutSec = 15;
+
+    @Value("${wmdb.query.max-rows:1000}")
+    private int defaultMaxQueryRows = 1000;
+
+    @Value("${wmdb.query.max-cell-chars:4096}")
+    private int maxCellChars = 4096;
+
+    @Value("${spring.flyway.enabled:true}")
+    private boolean flywayEnabled = true;
+
     @PostConstruct
     public void initAuditTable() {
+        if (flywayEnabled) {
+            return;
+        }
         try (Connection conn = dataSource.getConnection();
              Statement stmt = conn.createStatement()) {
             stmt.execute("CREATE TABLE IF NOT EXISTS query_audit_log (" +
@@ -87,7 +111,11 @@ public class SqlQueryService {
     }
 
     public SqlQueryResult executeQuery(Long instanceId, String dbName, String sql, Integer limit) {
-        return executeQueryInternal(instanceId, dbName, sql, limit, false);
+        return executeQuery(instanceId, dbName, sql, limit, null, null);
+    }
+
+    public SqlQueryResult executeQuery(Long instanceId, String dbName, String sql, Integer limit, Integer page, Integer pageSize) {
+        return executeQueryInternal(instanceId, dbName, sql, limit, page, pageSize, false);
     }
 
     public SqlQueryResult executeExplain(Long instanceId, String dbName, String sql) {
@@ -106,10 +134,88 @@ public class SqlQueryService {
         } else {
             validateReadOnlySql(stripped, true, dbType);
         }
-        return executeQueryInternal(instanceId, dbName, explainSql, 100, true);
+        return executeQueryInternal(instanceId, dbName, explainSql, 100, null, null, true);
     }
 
-    private SqlQueryResult executeQueryInternal(Long instanceId, String dbName, String sql, Integer limit, boolean isExplain) {
+    /**
+     * S3: 解析按实例与角色可配置的查询超时与最大行数上限。
+     */
+    int resolveEffectiveMaxRows(DbInstance instance, SysUser user) {
+        int base = defaultMaxQueryRows > 0 ? defaultMaxQueryRows : 1000;
+        if (systemConfigService != null && systemConfigService.getMaxQueryRows() > 0) {
+            base = systemConfigService.getMaxQueryRows();
+        }
+        InstanceExecConfig cfg = InstanceExecConfig.parse(instance);
+        if (cfg.getMaxQueryRows() != null && cfg.getMaxQueryRows() > 0) {
+            base = cfg.getMaxQueryRows();
+        }
+        boolean privileged = privilegeGuard != null && privilegeGuard.hasAnyRole(user, "ADMIN", "SUPER_ADMIN", "DBA");
+        if (!privileged) {
+            return Math.min(base, 5000);
+        }
+        return Math.min(base, 10000);
+    }
+
+    int resolveEffectiveQueryTimeout(DbInstance instance, SysUser user) {
+        int base = defaultQueryTimeoutSec > 0 ? defaultQueryTimeoutSec : 15;
+        InstanceExecConfig cfg = InstanceExecConfig.parse(instance);
+        if (cfg.getReadQueryTimeoutSec() != null && cfg.getReadQueryTimeoutSec() > 0) {
+            base = cfg.getReadQueryTimeoutSec();
+        }
+        boolean privileged = privilegeGuard != null && privilegeGuard.hasAnyRole(user, "ADMIN", "SUPER_ADMIN", "DBA");
+        int cap = privileged ? 300 : 60;
+        return Math.max(3, Math.min(base, cap));
+    }
+
+    /**
+     * S4: 安全格式化单元格值（二进制/Blob 转为大小摘要，大文本/Clob 截断防止响应与浏览器内存飙升）。
+     */
+    public static FormattedCell formatCellValue(Object val, int maxChars) {
+        if (val == null) {
+            return new FormattedCell("NULL", false);
+        }
+        int limit = maxChars > 64 ? maxChars : 4096;
+        if (val instanceof byte[] bytes) {
+            return new FormattedCell("<BINARY " + bytes.length + " bytes>", true);
+        }
+        if (val instanceof Blob blob) {
+            try {
+                return new FormattedCell("<BLOB " + blob.length() + " bytes>", true);
+            } catch (Exception e) {
+                return new FormattedCell("<BLOB>", true);
+            }
+        }
+        if (val instanceof Clob clob) {
+            try {
+                long len = clob.length();
+                if (len <= limit) {
+                    return new FormattedCell(clob.getSubString(1, (int) len), false);
+                }
+                String prefix = clob.getSubString(1, limit);
+                return new FormattedCell(prefix + "...[已截断，总长 " + len + " 字符]", true);
+            } catch (Exception e) {
+                try (Reader reader = clob.getCharacterStream()) {
+                    char[] buf = new char[limit];
+                    int read = reader != null ? reader.read(buf) : 0;
+                    String s = read > 0 ? new String(buf, 0, read) : "";
+                    return new FormattedCell(s + "...[已截断]", true);
+                } catch (Exception ignored) {
+                    return new FormattedCell("<CLOB>", true);
+                }
+            }
+        }
+        String raw = String.valueOf(val);
+        if (raw.length() > limit) {
+            return new FormattedCell(raw.substring(0, limit) + "...[已截断，总长 " + raw.length() + " 字符]", true);
+        }
+        return new FormattedCell(raw, false);
+    }
+
+    public record FormattedCell(String text, boolean truncated) {
+    }
+
+    private SqlQueryResult executeQueryInternal(Long instanceId, String dbName, String sql, Integer limit,
+                                                Integer page, Integer pageSize, boolean isExplain) {
         SysUser currentUser = privilegeGuard.requireAuthenticatedUser();
         DbInstance instance = dbInstanceService.requireInstanceAccess(instanceId, currentUser);
 
@@ -127,7 +233,14 @@ public class SqlQueryService {
         String trimmedSql = stripLeadingComments(sql.trim());
         validateReadOnlySql(trimmedSql, isExplain, dbType);
 
-        int maxLimit = limit != null && limit > 0 && limit <= 1000 ? limit : 200;
+        int effectiveMaxRows = resolveEffectiveMaxRows(instance, currentUser);
+        int effectiveTimeoutSec = resolveEffectiveQueryTimeout(instance, currentUser);
+        boolean paged = !isExplain && page != null && page > 0 && pageSize != null && pageSize > 0;
+        int safePage = paged ? page : 1;
+        int safePageSize = paged ? Math.min(pageSize, Math.min(500, effectiveMaxRows)) : 0;
+        int offset = paged ? (safePage - 1) * safePageSize : 0;
+        int requestedLimit = (limit != null && limit > 0) ? Math.min(limit, effectiveMaxRows) : Math.min(200, effectiveMaxRows);
+        int jdbcMaxRows = paged ? Math.min(offset + safePageSize + 1, effectiveMaxRows + 1) : requestedLimit;
         long startTime = System.currentTimeMillis();
 
         String password = dbInstanceService.resolvePassword(instance);
@@ -146,17 +259,19 @@ public class SqlQueryService {
         List<Map<String, Object>> rows = new ArrayList<>();
         Map<String, String> maskedColumnsMap = new LinkedHashMap<>();
         String opType = isExplain ? "EXPLAIN" : resolveOpType(trimmedSql);
+        int truncatedCellsCount = 0;
+        boolean hasMore = false;
 
         try {
             Connection conn;
             try {
-                conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password);
+                conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, effectiveTimeoutSec);
             } catch (Exception connEx) {
                 if (hasSlave) {
                     log.warn("只读从库连接异常，触发自动降级至主库: {}", connEx.getMessage());
                     isRoutedToSlave = false;
                     jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), targetDb);
-                    conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password);
+                    conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, effectiveTimeoutSec);
                 } else {
                     throw connEx;
                 }
@@ -176,8 +291,8 @@ public class SqlQueryService {
                         } catch (Exception ignored) {}
                     }
 
-                    stmt.setMaxRows(maxLimit);
-                    stmt.setQueryTimeout(15);
+                    stmt.setMaxRows(jdbcMaxRows);
+                    stmt.setQueryTimeout(effectiveTimeoutSec);
 
                     try (ResultSet rs = stmt.executeQuery(trimmedSql)) {
                         ResultSetMetaData metaData = rs.getMetaData();
@@ -205,12 +320,27 @@ public class SqlQueryService {
                                 ? Collections.emptyMap()
                                 : SqlMaskingResolver.resolveColumnMasks(trimmedSql, dbType, targetDb, activeRuleList, colMetas);
 
+                        int seenRows = 0;
                         while (rs.next()) {
+                            seenRows++;
+                            if (paged) {
+                                if (seenRows <= offset) {
+                                    continue;
+                                }
+                                if (rows.size() >= safePageSize) {
+                                    hasMore = true;
+                                    break;
+                                }
+                            }
                             Map<String, Object> row = new LinkedHashMap<>();
                             for (int i = 1; i <= columnCount; i++) {
                                 String colName = columns.get(i - 1);
                                 Object val = rs.getObject(i);
-                                String rawStr = val != null ? String.valueOf(val) : "NULL";
+                                FormattedCell cell = formatCellValue(val, maxCellChars);
+                                if (cell.truncated()) {
+                                    truncatedCellsCount++;
+                                }
+                                String rawStr = cell.text();
 
                                 SqlMaskingResolver.ResolvedMask resolvedMask = resolvedMasks.get(i - 1);
                                 if (!isExplain && resolvedMask != null && !"NULL".equals(rawStr)) {
@@ -246,6 +376,12 @@ public class SqlQueryService {
                             .durationMs(duration)
                             .routeNode(routeNode)
                             .routeDescription(routeDesc)
+                            .page(paged ? safePage : 1)
+                            .pageSize(paged ? safePageSize : requestedLimit)
+                            .hasMore(hasMore)
+                            .truncatedCellsCount(truncatedCellsCount)
+                            .effectiveMaxRows(effectiveMaxRows)
+                            .effectiveTimeoutSec(effectiveTimeoutSec)
                             .build();
 
                     recordAuditLog(currentUser, instance, targetDb, opType, trimmedSql, duration, rows.size(), "SUCCESS", null);

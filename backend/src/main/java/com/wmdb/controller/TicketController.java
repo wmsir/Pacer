@@ -55,10 +55,12 @@ public class TicketController {
     /**
      * SQL 在线只读查询控制台
      */
-    @Operation(summary = "SQL 在线只读安全查询", description = "支持在指定数据库实例与库上执行 SELECT/SHOW/DESC/EXPLAIN 查询，自带 MaxRows 保护与只读拦截")
+    @Operation(summary = "SQL 在线只读安全查询", description = "支持在指定数据库实例与库上执行 SELECT/SHOW/DESC/EXPLAIN 查询，支持按实例/角色配额、大字段安全截断与服务端分页")
     @PostMapping("/query")
     public Result<SqlQueryResult> executeQuery(@RequestBody QueryRequest request) {
-        SqlQueryResult result = sqlQueryService.executeQuery(request.getInstanceId(), request.getDbName(), request.getSql(), request.getLimit());
+        SqlQueryResult result = sqlQueryService.executeQuery(
+                request.getInstanceId(), request.getDbName(), request.getSql(),
+                request.getLimit(), request.getPage(), request.getPageSize());
         return Result.success(result);
     }
 
@@ -155,6 +157,44 @@ public class TicketController {
         String operatorIdCard = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
         com.wmdb.service.AsyncTicketExecutor.ExecutionResult result = ticketService.executeNow(id, operatorIdCard);
         return Result.success(result);
+    }
+
+    @Operation(summary = "实时取消正在执行中的 SQL 工单 (S2 / F8)")
+    @PostMapping("/{id}/cancel")
+    public Result<Map<String, Object>> cancelExecution(@PathVariable("id") Long id) {
+        privilegeGuard.requireAdminOrDba();
+        String operator = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        return Result.success(ticketService.cancelExecutingTicket(id, operator));
+    }
+
+    @Operation(summary = "从失败/取消语句位置断点续跑工单 (S2 / F8)")
+    @PostMapping("/{id}/resume")
+    public Result<com.wmdb.service.AsyncTicketExecutor.ExecutionResult> resumeExecution(@PathVariable("id") Long id) {
+        privilegeGuard.requireAdminOrDba();
+        String operator = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        return Result.success(ticketService.resumeOrSkipTicket(id, operator, false));
+    }
+
+    @Operation(summary = "跳过失败语句并继续执行工单后续语句 (S2 / F8)")
+    @PostMapping("/{id}/skip-and-resume")
+    public Result<com.wmdb.service.AsyncTicketExecutor.ExecutionResult> skipAndResumeExecution(@PathVariable("id") Long id) {
+        privilegeGuard.requireAdminOrDba();
+        String operator = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        return Result.success(ticketService.resumeOrSkipTicket(id, operator, true));
+    }
+
+    @Operation(summary = "获取工单逐条语句执行进度与排队状态 (S2 / S6 / F8)")
+    @GetMapping("/{id}/execution-progress")
+    public Result<Map<String, Object>> getExecutionProgress(@PathVariable("id") Long id) {
+        String principal = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        return Result.success(ticketService.getExecutionProgress(id, principal));
+    }
+
+    @Operation(summary = "获取全局 SQL 变更执行线程池与队列实时状态 (S6)")
+    @GetMapping("/execution-queue")
+    public Result<com.wmdb.service.TicketExecutionRegistry.QueueSnapshot> getExecutionQueue() {
+        privilegeGuard.requireAuthenticatedUser();
+        return Result.success(ticketService.getExecutionQueueSnapshot());
     }
 
     /**
@@ -296,6 +336,8 @@ public class TicketController {
         private String dbName;
         private String sql;
         private Integer limit;
+        private Integer page;
+        private Integer pageSize;
     }
 
     /**

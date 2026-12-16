@@ -77,4 +77,22 @@ public class SqlQueryResult {
      * 路由说明 (例如: 已自动路由至只读从库 (Slave) 执行，保护核心主库)
      */
     private String routeDescription;
+
+    /** 服务端分页页码（从 1 开始，S4） */
+    private Integer page;
+
+    /** 服务端分页每页条数（S4） */
+    private Integer pageSize;
+
+    /** 是否存在下一页数据（S4） */
+    private Boolean hasMore;
+
+    /** 本次结果中被截断的大文本或二进制单元格数量（S4） */
+    private Integer truncatedCellsCount;
+
+    /** 本次查询生效的最大行数上限（S3） */
+    private Integer effectiveMaxRows;
+
+    /** 本次查询生效的超时时间（秒，S3） */
+    private Integer effectiveTimeoutSec;
 }

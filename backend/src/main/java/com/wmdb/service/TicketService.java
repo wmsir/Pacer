@@ -91,6 +91,15 @@ public class TicketService {
     @Autowired(required = false)
     private AuditChainService auditChainService;
 
+    @Autowired(required = false)
+    private TicketExecutionRegistry executionRegistry;
+
+    @Autowired(required = false)
+    private TicketStatementResultMapper statementResultMapper;
+
+    @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
+    private boolean flywayEnabled = true;
+
     public TicketService(StorageService storageService, MysqlEngineImpl mysqlEnginePlugin,
                          DmEngineImpl dmEnginePlugin, OracleEngineImpl oracleEnginePlugin,
                          OceanBaseEngineImpl oceanBaseEnginePlugin, KingbaseEngineImpl kingbaseEnginePlugin,
@@ -139,6 +148,9 @@ public class TicketService {
 
     @jakarta.annotation.PostConstruct
     public void initTableColumns() {
+        if (flywayEnabled) {
+            return;
+        }
         try (java.sql.Connection conn = dataSource.getConnection(); java.sql.Statement stmt = conn.createStatement()) {
             try { stmt.execute("ALTER TABLE sql_ticket_detail ADD COLUMN rollback_sql_text LONGTEXT;"); } catch (Exception ignored) {}
             try { stmt.execute("ALTER TABLE sql_ticket_detail ADD COLUMN rollback_oss_key VARCHAR(255);"); } catch (Exception ignored) {}
@@ -793,6 +805,130 @@ public class TicketService {
         dispatchAsyncExecutionAfterCommit(ticketId, null, null);
         return AsyncTicketExecutor.ExecutionResult.builder().success(true).totalActualRows(0).durationMs(0)
                 .message("已提交后台安全流式执行引擎异步执行").build();
+    }
+
+    /**
+     * S2 / F8: 实时取消正在执行中的 SQL 工单（调用 JDBC Statement.cancel()）
+     */
+    public Map<String, Object> cancelExecutingTicket(Long ticketId, String operatorPrincipal) {
+        SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
+        if (ticket == null) {
+            throw new BusinessException("A0404", "工单不存在: #" + ticketId);
+        }
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        if (!isAdminOrDba(operator)) {
+            throw new BusinessException("A0403", "仅管理员或 DBA 可取消正在执行中的工单");
+        }
+        DbInstance targetInst = ticket.getInstanceId() != null ? dbInstanceMapper.selectById(ticket.getInstanceId()) : null;
+        requireTicketResourceGroupPermission(ticket, targetInst, operator, "取消执行工单");
+        if (!"EXECUTING".equalsIgnoreCase(ticket.getStatus())) {
+            throw new BusinessException("A0400", "当前工单状态为【" + ticket.getStatus() + "】，仅 EXECUTING 状态支持实时取消");
+        }
+        boolean signalled = executionRegistry != null && executionRegistry.cancelExecution(ticketId);
+        String opName = operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
+        appendLog(ticketId, operatorPrincipal, opName, "CANCEL_REQUEST", "SQL 变更执行节点",
+                signalled ? "已向正在运行的 JDBC 语句发送实时中断信号" : "已登记取消请求（当前节点未持有活跃句柄，已标记为 CANCELLED）");
+        if (!signalled) {
+            sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
+                    .eq("id", ticketId)
+                    .eq("status", "EXECUTING")
+                    .set("status", "CANCELLED")
+                    .set("execution_window", "已由管理员手动取消"));
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ticketId", ticketId);
+        res.put("signalled", signalled);
+        res.put("message", signalled ? "已向数据库发送取消指令，请稍候刷新查看最新进度" : "已强制标记工单为 CANCELLED");
+        return res;
+    }
+
+    /**
+     * S2 / F8: 从失败/取消语句位置断点续跑，或跳过失败语句继续执行后续语句。
+     */
+    public AsyncTicketExecutor.ExecutionResult resumeOrSkipTicket(Long ticketId, String operatorPrincipal, boolean skipFailedStatement) {
+        SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
+        if (ticket == null) {
+            throw new BusinessException("A0404", "工单不存在: #" + ticketId);
+        }
+        SysUser operator = getSysUserByPrincipal(operatorPrincipal);
+        if (!isAdminOrDba(operator)) {
+            throw new BusinessException("A0403", "仅管理员或 DBA 可对失败工单执行断点续跑或跳过操作");
+        }
+        DbInstance targetInst = ticket.getInstanceId() != null ? dbInstanceMapper.selectById(ticket.getInstanceId()) : null;
+        requireTicketResourceGroupPermission(ticket, targetInst, operator, skipFailedStatement ? "跳过失败语句继续执行" : "断点续跑工单");
+        if (!"FAILED".equalsIgnoreCase(ticket.getStatus()) && !"CANCELLED".equalsIgnoreCase(ticket.getStatus())) {
+            throw new BusinessException("A0400", "当前工单状态为【" + ticket.getStatus() + "】，仅 FAILED 或 CANCELLED 状态支持续跑/跳过");
+        }
+
+        int resumeFromIndex = 1;
+        if (statementResultMapper != null) {
+            List<TicketStatementResult> results = statementResultMapper.selectList(
+                    new QueryWrapper<TicketStatementResult>()
+                            .eq("ticket_id", ticketId)
+                            .orderByAsc("stmt_index"));
+            if (results != null && !results.isEmpty()) {
+                for (TicketStatementResult r : results) {
+                    if ("FAILED".equalsIgnoreCase(r.getStatus()) || "CANCELLED".equalsIgnoreCase(r.getStatus())
+                            || "PENDING".equalsIgnoreCase(r.getStatus()) || "RUNNING".equalsIgnoreCase(r.getStatus())) {
+                        resumeFromIndex = r.getStmtIndex() != null ? r.getStmtIndex() : 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        String opName = operator.getRealName() != null ? operator.getRealName() : operatorPrincipal;
+        appendLog(ticketId, operatorPrincipal, opName, skipFailedStatement ? "SKIP_AND_RESUME" : "RESUME", "SQL 变更执行节点",
+                skipFailedStatement
+                        ? ("管理员/DBA 跳过第 " + resumeFromIndex + " 条失败语句并继续执行后续语句")
+                        : ("管理员/DBA 从第 " + resumeFromIndex + " 条语句重新续跑"));
+
+        if (executionRegistry != null) {
+            executionRegistry.markQueued(ticketId);
+        }
+        String tenantId = TenantContextHolder.getTenantId();
+        asyncTicketExecutor.executeTicketFromIndexAsync(
+                ticketId, resumeFromIndex, skipFailedStatement, null, null, tenantId);
+
+        return AsyncTicketExecutor.ExecutionResult.builder()
+                .success(true)
+                .message(skipFailedStatement
+                        ? ("已跳过第 " + resumeFromIndex + " 条语句，正在异步继续执行后续语句")
+                        : ("已从第 " + resumeFromIndex + " 条语句发起异步断点续跑"))
+                .build();
+    }
+
+    /**
+     * S2 / S6 / F8: 获取工单逐条语句执行进度与实时队列排队状态。
+     */
+    public Map<String, Object> getExecutionProgress(Long ticketId, String currentPrincipal) {
+        Map<String, Object> detail = getTicketDetail(ticketId, currentPrincipal);
+        if (detail == null || detail.get("ticket") == null) {
+            throw new BusinessException("A0403", "拒绝访问或工单不存在");
+        }
+        SqlTicket ticket = (SqlTicket) detail.get("ticket");
+        List<TicketStatementResult> statements = statementResultMapper != null
+                ? statementResultMapper.selectList(new QueryWrapper<TicketStatementResult>()
+                .eq("ticket_id", ticketId)
+                .orderByAsc("stmt_index"))
+                : Collections.emptyList();
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ticketId", ticketId);
+        out.put("status", ticket.getStatus());
+        out.put("executionWindow", ticket.getExecutionWindow());
+        out.put("statements", statements != null ? statements : Collections.emptyList());
+        out.put("queuePosition", executionRegistry != null ? executionRegistry.getQueuePosition(ticketId) : -1);
+        out.put("queue", executionRegistry != null ? executionRegistry.getQueueSnapshot() : null);
+        return out;
+    }
+
+    public TicketExecutionRegistry.QueueSnapshot getExecutionQueueSnapshot() {
+        return executionRegistry != null
+                ? executionRegistry.getQueueSnapshot()
+                : TicketExecutionRegistry.QueueSnapshot.builder()
+                .activeCount(0).corePoolSize(4).maxPoolSize(16).queueSize(0).queueCapacity(100)
+                .activeTicketIds(Collections.emptyList()).queuedTicketIds(Collections.emptyList()).build();
     }
 
     /**
@@ -1888,15 +2024,21 @@ public class TicketService {
 
     private void dispatchAsyncExecutionAfterCommit(Long ticketId, Integer batchSize, Integer intervalMs) {
         final String capturedTenantId = TenantContextHolder.peekTenantId();
+        Runnable submitter = () -> {
+            if (executionRegistry != null) {
+                executionRegistry.markQueued(ticketId);
+            }
+            asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs, capturedTenantId);
+        };
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs, capturedTenantId);
+                    submitter.run();
                 }
             });
         } else {
-            asyncTicketExecutor.executeTicketAsync(ticketId, batchSize, intervalMs, capturedTenantId);
+            submitter.run();
         }
     }
 

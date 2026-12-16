@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -37,6 +38,10 @@ public class TicketRecoveryService {
     private final TicketOperationLogMapper ticketOperationLogMapper;
     private final ApplicationEventPublisher eventPublisher;
     private final AuditChainService auditChainService;
+
+    @Lazy
+    @Autowired(required = false)
+    private PacerMetricsService pacerMetricsService;
 
     /** 本 JVM 当前正在真实执行的工单集合：ticketId -> 开始时间戳 */
     private final ConcurrentHashMap<Long, Long> activeExecutions = new ConcurrentHashMap<>();
@@ -150,6 +155,9 @@ public class TicketRecoveryService {
                 if (updated == 1) {
                     recovered++;
                     totalRecoveredCount.incrementAndGet();
+                    if (pacerMetricsService != null) {
+                        pacerMetricsService.recordStuckRecovered(1);
+                    }
                     ticket.setStatus("FAILED");
                     ticket.setExecutionWindow(recoveryNote);
                     appendRecoveryLog(ticket, recoveryNote);
