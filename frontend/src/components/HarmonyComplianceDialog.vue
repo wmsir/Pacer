@@ -12,12 +12,12 @@
       <!-- 隐私政策 -->
       <el-tab-pane label="隐私政策" name="privacy">
         <div class="doc-scroll">
-          <h3>稳骥 PacerSQL 鸿蒙 PC 客户端隐私政策</h3>
+          <h3>{{ brandName }} 隐私政策</h3>
           <p class="doc-meta">更新日期：2026 年 12 月 1 日 ｜ 生效日期：2026 年 12 月 1 日</p>
           <p>
-            欢迎使用 <strong>稳骥 PacerSQL</strong>（应用包名：<code>cn.fwpt.pacer</code>，以下简称“本应用”）。本应用由
-            <strong>FWPT.CN</strong>（主体备案号：<code>陕ICP备2026025219号-1</code>）开发并运营，
-            是一款面向研发与 DBA 团队的企业级数据库协同治理、SQL AST 智能预检与离线 SQL 编辑工作台。
+            欢迎使用 <strong>{{ brandName }}</strong>（以下简称“本应用”）。本应用由
+            <strong>{{ companyLabel }}</strong><template v-if="brandingState.icpRecord">（备案号：<code>{{ brandingState.icpRecord }}</code>）</template>提供服务，
+            是一款面向研发与 DBA 团队的企业级数据库协同治理、SQL 审核与数据安全工作台。
           </p>
 
           <h4>一、信息收集与使用说明（最小必要原则）</h4>
@@ -26,7 +26,7 @@
               <strong>本地离线 SQL 工作台（零个人信息收集）</strong>：使用本地 SQL 工作台进行 SQL 编辑、DataGrip 风格 INSERT 字段内联提示、SQL 规范化与风险预检时，全部解析与计算均在您的鸿蒙电脑本机完成，不向任何服务器上传 SQL 文本或个人数据。
             </li>
             <li>
-              <strong>企业联机治理模式（您主动登录后触发）</strong>：当您主动配置服务端地址（默认 <code>https://fwpt.cn</code> 或您所在企业私有部署的 Pacer 服务端）并注册/登录账号时，为完成身份认证、角色权限分发、工单审批流转与安全审计，服务端仅收集您主动提交的账号资料（<strong>用户名、真实姓名、电子邮箱、选填手机号、业务资源组</strong>）及必要的<strong>工单审批日志</strong>（操作时间、请求 IP、审批记录）；个人中心可选维护的企业协同账号信息亦由您自愿填写。
+              <strong>企业联机治理模式（您主动登录后触发）</strong>：当您主动配置您所在企业私有部署或云端的 {{ brandName }} 服务端地址并登录账号时，为完成身份认证、角色权限分发、工单审批流转与安全审计，服务端仅收集您主动提交的账号资料（<strong>用户名、真实姓名、电子邮箱、选填手机号、业务资源组</strong>）及必要的<strong>工单审批日志</strong>（操作时间、请求 IP、审批记录）；个人中心可选维护的企业协同账号信息亦由您自愿填写。
             </li>
             <li>
               <strong>本地文件打开与导出</strong>：当您主动打开本地 <code>.sql</code> 脚本或导出查询结果（CSV / JSON / SQL）时，本应用调用鸿蒙系统 <code>DocumentViewPicker</code> 文件选择器，仅读写您单次明确授权的单个文件，绝不扫描或访问您设备中的其他文件。
@@ -52,16 +52,15 @@
           <ul>
             <li>本地配置与临时草稿存储于鸿蒙系统分配的应用专属沙盒目录中，退出登录时自动清除敏感会话与 SQL 缓存，卸载应用时系统自动彻底删除沙盒数据。</li>
             <li>联机通信采用 HTTPS / TLS 加密通道与国密 SM2/SM3/SM4 安全规范，数据库受管凭证采用 AES-256-GCM 加密存储且永不向客户端明文回传。</li>
-            <li><strong>查阅、更正、撤回同意与账号注销</strong>：您可随时在应用内查阅本政策、撤回隐私同意（撤回后将清除本地会话并停止一切联网功能），或前往「个人中心」/联系官方邮箱 <a href="mailto:admin@fwpt.cn" @click.prevent="openExternal('mailto:admin@fwpt.cn')">admin@fwpt.cn</a> 申请账号注销。我们将在 <strong>15 个工作日</strong>内完成核实与处理。</li>
+            <li><strong>查阅、更正、撤回同意与账号注销</strong>：您可随时在应用内查阅本政策、撤回隐私同意（撤回后将清除本地会话并停止一切联网功能），或前往「个人中心」自助处理<template v-if="supportEmailLabel">，亦可联系支持邮箱 <a :href="`mailto:${supportEmailLabel}`" @click.prevent="openExternal(`mailto:${supportEmailLabel}`)">{{ supportEmailLabel }}</a></template>。</li>
           </ul>
 
           <h4>五、运营主体与联系方式</h4>
           <ul>
-            <li>运营主体：FWPT.CN</li>
-            <li>主体备案号：陕ICP备2026025219号-1</li>
-            <li>官方网站：<a href="https://fwpt.cn/pacer/" @click.prevent="openExternal('https://fwpt.cn/pacer/')">https://fwpt.cn/pacer/</a></li>
-            <li>在线隐私政策参考地址：<code>https://fwpt.cn/privacy</code>（完整条款已内置于本窗口离线查阅）</li>
-            <li>客服与隐私保护邮箱：<code>admin@fwpt.cn</code></li>
+            <li>运营主体：{{ companyLabel }}</li>
+            <li v-if="brandingState.icpRecord">主体备案号：{{ brandingState.icpRecord }}</li>
+            <li v-if="brandingState.website">官方网站：<a :href="brandingState.website" @click.prevent="openExternal(brandingState.website)">{{ brandingState.website }}</a></li>
+            <li v-if="supportEmailLabel">客服与隐私保护邮箱：<code>{{ supportEmailLabel }}</code></li>
           </ul>
         </div>
       </el-tab-pane>
@@ -69,15 +68,15 @@
       <!-- 用户协议 -->
       <el-tab-pane label="用户协议" name="terms">
         <div class="doc-scroll">
-          <h3>稳骥 PacerSQL 用户服务协议</h3>
+          <h3>{{ brandName }} 用户服务协议</h3>
           <p class="doc-meta">更新日期：2026 年 12 月 1 日</p>
           <p>
-            本协议由您与稳骥 PacerSQL 运营团队（FWPT.CN，域名 <code>fwpt.cn</code>）共同缔结。
+            本协议由您与 {{ brandName }} 运营方（{{ companyLabel }}）共同缔结。
             使用本应用即表示您已充分阅读并同意本协议条款。
           </p>
           <h4>1. 服务内容</h4>
           <p>
-            本应用为您提供本地离线 SQL 智能编辑、DataGrip 风格 INSERT 字段内联提示、SQL 静态风险预检，以及连接稳骥 PacerSQL 服务端后的企业级数据库变更工单、BPMN 多级审批、只读数据查询与安全审计能力。
+            本应用为您提供本地离线 SQL 智能编辑、字段内联提示、SQL 静态风险预检，以及连接 {{ brandName }} 服务端后的企业级数据库变更工单、多级审批、只读数据查询与安全审计能力。
           </p>
           <h4>2. 账号与合规使用规范</h4>
           <ul>
@@ -91,8 +90,7 @@
           </p>
           <h4>4. 争议解决与联系方式</h4>
           <p>
-            本协议适用中华人民共和国法律。在线条款参考地址：<code>https://fwpt.cn/terms</code>（完整条款已内置于本窗口离线查阅），
-            如有疑问请联系 <code>admin@fwpt.cn</code>。
+            本协议适用中华人民共和国法律。<template v-if="supportEmailLabel">如有疑问请联系 <code>{{ supportEmailLabel }}</code>。</template><template v-else>如有疑问请联系所在企业系统管理员。</template>
           </p>
         </div>
       </el-tab-pane>
@@ -101,20 +99,17 @@
       <el-tab-pane label="关于与账号注销" name="about">
         <div class="doc-scroll">
           <div class="about-card">
-            <div class="about-title">稳骥 PacerSQL · 鸿蒙 PC 客户端</div>
+            <div class="about-title">{{ brandName }}</div>
             <div class="about-kv"><span>版本号</span><code>v{{ appVersion }}</code></div>
-            <div class="about-kv"><span>应用包名</span><code>cn.fwpt.pacer</code></div>
             <div class="about-kv"><span>当前服务端节点</span><code>{{ currentServerOrigin }}</code></div>
-            <div class="about-kv"><span>运营主体</span><span>FWPT.CN</span></div>
-            <div class="about-kv"><span>ICP 备案主体</span><span>陕ICP备2026025219号-1</span></div>
-            <div class="about-kv"><span>隐私与技术支持</span><span>admin@fwpt.cn</span></div>
+            <div class="about-kv"><span>运营主体</span><span>{{ companyLabel }}</span></div>
+            <div v-if="brandingState.icpRecord" class="about-kv"><span>ICP 备案主体</span><span>{{ brandingState.icpRecord }}</span></div>
+            <div v-if="supportEmailLabel" class="about-kv"><span>隐私与技术支持</span><span>{{ supportEmailLabel }}</span></div>
           </div>
 
           <h4>账号注销指引</h4>
           <p>
-            您可随时在登录后前往<strong>「个人中心 → 账号安全与注销」</strong>通过密码验证自助永久注销账号（立即停用并匿名化个人资料，吊销全部登录令牌与会话）；亦可使用注册邮箱发送主题为「稳骥 PacerSQL 账号注销申请」的邮件至
-            <code>admin@fwpt.cn</code>（附带您的用户名），或在企业私有部署场景下联系所在企业系统管理员。我们将在核实身份后的
-            <strong>15 个工作日</strong>内完成处理。
+            您可随时在登录后前往<strong>「个人中心 → 账号安全与注销」</strong>通过密码验证自助永久注销账号（立即停用并匿名化个人资料，吊销全部登录令牌与会话），或在企业私有部署场景下联系所在企业系统管理员处理。
           </p>
 
           <div v-if="inHarmony" class="revoke-box">
@@ -134,7 +129,7 @@
 
     <template #footer>
       <div class="dialog-footer-bar">
-        <span class="doc-meta">FWPT.CN · 陕ICP备2026025219号-1 · 内置离线完整条款</span>
+        <span class="doc-meta">{{ companyLabel }}<template v-if="brandingState.icpRecord"> · {{ brandingState.icpRecord }}</template> · 内置离线完整条款</span>
         <el-button type="primary" @click="emit('update:modelValue', false)">我知道了</el-button>
       </div>
     </template>
@@ -145,6 +140,7 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useUserStore } from '../store/user'
+import { brandingState } from '../utils/branding'
 import {
   getHarmonyAppVersion,
   getHarmonyServerOrigin,
@@ -181,6 +177,9 @@ watch(
 
 const inHarmony = computed(() => isHarmonyRuntime())
 const appVersion = computed(() => getHarmonyAppVersion())
+const brandName = computed(() => brandingState.productName || '稳骥 Pacer')
+const companyLabel = computed(() => brandingState.companyName || brandingState.productName || '稳骥 Pacer')
+const supportEmailLabel = computed(() => brandingState.supportEmail || '')
 
 const permissionRows = [
   {

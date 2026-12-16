@@ -2,6 +2,7 @@ package com.wmdb.controller;
 
 import com.wmdb.common.Result;
 import com.wmdb.security.PrivilegeGuard;
+import com.wmdb.service.BrandingService;
 import com.wmdb.service.SystemConfigService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -10,8 +11,6 @@ import org.springframework.web.bind.annotation.*;
 
 /**
  * 平台全局安全与审计策略控制器
- *
- * @author wm
  */
 @Tag(name = "平台全局安全与审计策略配置")
 @RestController
@@ -20,7 +19,21 @@ import org.springframework.web.bind.annotation.*;
 public class SystemConfigController {
 
     private final SystemConfigService systemConfigService;
+    private final BrandingService brandingService;
     private final PrivilegeGuard privilegeGuard;
+
+    @Operation(summary = "获取平台白标品牌与公开注册配置")
+    @GetMapping("/branding")
+    public Result<BrandingService.BrandingConfig> getBranding() {
+        return Result.success(brandingService.getBranding());
+    }
+
+    @Operation(summary = "更新平台白标品牌与公开注册配置 (管理员权限)")
+    @PostMapping("/branding")
+    public Result<BrandingService.BrandingConfig> updateBranding(@RequestBody BrandingService.BrandingConfig dto) {
+        privilegeGuard.requireAdmin();
+        return Result.success(brandingService.updateBranding(dto));
+    }
 
     @Operation(summary = "获取全局安全策略配置")
     @GetMapping("/safety-policies")

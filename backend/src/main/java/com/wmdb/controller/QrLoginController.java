@@ -6,6 +6,7 @@ import com.wmdb.model.QrLoginDTO;
 import com.wmdb.service.QrLoginService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -52,10 +53,10 @@ public class QrLoginController {
     /**
      * 模拟移动端扫码与确认授权（开发与测试环境快速验证）
      */
-    @Operation(summary = "模拟移动端扫码授权", description = "模拟员工在移动端扫码并点击确认授权，直接完成登录")
+    @Operation(summary = "模拟移动端扫码授权", description = "仅限本地 dev/local 环境且来源为本机回环地址时使用")
     @PostMapping("/mock-scan")
-    public Result<QrLoginDTO> mockScan(@RequestBody MockScanRequest req) {
-        QrLoginDTO dto = qrLoginService.mockScanAndConfirm(req.getQrKey(), req.getAccount());
+    public Result<QrLoginDTO> mockScan(@RequestBody MockScanRequest req, HttpServletRequest request) {
+        QrLoginDTO dto = qrLoginService.mockScanAndConfirm(req.getQrKey(), req.getAccount(), request);
         return Result.success(dto);
     }
 

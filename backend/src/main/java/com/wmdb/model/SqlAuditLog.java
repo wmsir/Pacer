@@ -5,14 +5,13 @@ import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 
+import java.util.Date;
+
 /**
- * SQL 执行防抵赖日志实体类
+ * SQL 执行防抵赖日志实体类（B13）
  * <p>
- * 映射 sql_audit_log 表，记录执行详情和耗时，采用哈希链机制防止日志篡改。
+ * 映射 sql_audit_log 表，记录执行详情、执行人、执行时间与耗时，采用串行加锁 SM3 哈希链机制防止日志篡改与分叉。
  * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
 @Data
 @TableName("sql_audit_log")
@@ -20,49 +19,33 @@ public class SqlAuditLog {
 
     private String tenantId;
 
-    /**
-     * 主键 ID
-     */
     @TableId(type = IdType.AUTO)
     private Long id;
 
-    /**
-     * 关联的工单 ID
-     */
     private Long ticketId;
 
-    /**
-     * 实际执行的 SQL 语句
-     */
     private String executeSql;
 
-    /**
-     * 执行耗时（毫秒）
-     */
     private Long costTimeMs;
 
-    /**
-     * 执行状态（SUCCESS, FAILED）
-     */
     private String status;
 
-    /**
-     * 错误堆栈信息
-     */
     private String errorTrace;
 
-    /**
-     * 上一条日志的 Hash 值（防篡改设计）
-     */
+    /** 执行人账号或系统引擎标识（纳入 SM3 v2 签名） */
+    private String executor;
+
+    /** 执行时间 UTC ISO-8601 字符串（纳入 SM3 v2 签名，避免数据库时区/毫秒截断漂移） */
+    private String executeTime;
+
+    /** 哈希链签名版本：1=历史旧版，2=全字段新版(prevHash|ticketId|executor|executeTime|status|costMs|sql) */
+    private Integer hashVersion;
+
     private String previousHash;
 
-    /**
-     * 当前日志的 Hash 值
-     */
     private String currentHash;
 
-    /**
-     * 影子重放（Flashback）生成的回滚 SQL 语句
-     */
     private String rollbackSql;
+
+    private Date createdAt;
 }

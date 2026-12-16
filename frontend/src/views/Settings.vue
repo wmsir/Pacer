@@ -112,7 +112,7 @@
               ></div>
               <div class="stage-content">
                 <div class="stage-card">
-                  <div class="stage-title">稳骥 PacerSQL 数据库智能运维自治平台</div>
+                  <div class="stage-title">{{ brandingState.productName }} 数据库智能治理平台</div>
                   <div class="stage-desc">
                     这是一张示例界面卡片。调节上方【水印显隐程度】滑块，可以实时观察文字清晰度与背景干扰程度，找到最适合您屏幕的平衡点！
                   </div>
@@ -125,16 +125,139 @@
           </el-form-item>
         </el-form>
       </el-card>
+      <!-- 3. 平台品牌白标与注册开关配置（仅管理员可见，B15 / U2 / U3） -->
+      <el-card v-if="userStore.isAdmin" shadow="hover" class="settings-card">
+        <template #header>
+          <div class="card-header-title">
+            <el-icon><Setting /></el-icon>
+            <span>企业品牌白标与注册策略配置</span>
+            <el-tag size="small" type="primary" effect="plain" style="margin-left: 8px;">管理员专属</el-tag>
+          </div>
+        </template>
+        <el-form :model="brandForm" label-position="left" label-width="150px">
+          <el-form-item label="产品展示名称">
+            <el-input v-model="brandForm.productName" placeholder="例如：稳骥 Pacer" style="max-width: 380px;" />
+          </el-form-item>
+          <el-form-item label="企业 / 组织名称">
+            <el-input v-model="brandForm.companyName" placeholder="例如：XX 科技有限公司数据库团队" style="max-width: 380px;" />
+          </el-form-item>
+          <el-form-item label="产品官网 / 门户链接">
+            <el-input v-model="brandForm.website" placeholder="选填，例如：https://db.company.com" style="max-width: 380px;" />
+          </el-form-item>
+          <el-form-item label="客服 / 运维支持邮箱">
+            <el-input v-model="brandForm.supportEmail" placeholder="选填，例如：dba@company.com" style="max-width: 380px;" />
+          </el-form-item>
+          <el-form-item label="控制台访问基址">
+            <el-input v-model="brandForm.frontendBaseUrl" placeholder="用于通知消息里的工单详情跳转链接，例如：https://pacer.company.com" style="max-width: 440px;" />
+          </el-form-item>
+          <el-form-item label="开放员工自助注册">
+            <el-switch
+              v-model="brandForm.allowSelfRegister"
+              active-text="允许自助注册"
+              inactive-text="仅管理员创建账号（推荐）"
+            />
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" :loading="savingBrand" @click="saveBrandConfig">保存品牌与注册配置</el-button>
+          </el-form-item>
+        </el-form>
+      </el-card>
+
+      <!-- 4. OpenAPI 访问密钥生命周期管理（仅管理员可见，B17） -->
+      <el-card v-if="userStore.isAdmin" shadow="hover" class="settings-card">
+        <template #header>
+          <div class="card-header-title" style="justify-content: space-between;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <el-icon><Key /></el-icon>
+              <span>OpenAPI 访问密钥管理 (Access Keys)</span>
+              <el-tag size="small" type="warning" effect="plain">企业版能力</el-tag>
+            </div>
+            <el-button type="primary" size="small" @click="openCreateApiKeyDialog">新建密钥</el-button>
+          </div>
+        </template>
+
+        <el-table :data="apiKeys" v-loading="loadingApiKeys" border stripe size="small" style="width: 100%;">
+          <el-table-column prop="name" label="密钥名称" min-width="130" />
+          <el-table-column prop="accessKey" label="AccessKey" min-width="190">
+            <template #default="{ row }">
+              <code style="font-size: 12px;">{{ row.accessKey }}</code>
+            </template>
+          </el-table-column>
+          <el-table-column prop="principal" label="绑定用户" width="110" />
+          <el-table-column prop="scopes" label="权限范围" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="ipWhitelist" label="IP 白名单" min-width="140">
+            <template #default="{ row }">{{ row.ipWhitelist || '不限' }}</template>
+          </el-table-column>
+          <el-table-column prop="status" label="状态" width="80" align="center">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.status === 1 ? 'success' : 'info'">
+                {{ row.status === 1 ? '启用' : '已吊销' }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="210" align="center">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="handleRotateApiKey(row)">轮换密钥</el-button>
+              <el-button v-if="row.status === 1" link type="warning" size="small" @click="handleRevokeApiKey(row)">吊销</el-button>
+              <el-button link type="danger" size="small" @click="handleDeleteApiKey(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </el-card>
     </div>
+
+    <!-- 创建 OpenAPI 密钥弹窗 -->
+    <el-dialog v-model="createKeyDialogVisible" title="创建 OpenAPI 访问密钥" width="520px" destroy-on-close>
+      <el-form :model="newKeyForm" label-width="110px">
+        <el-form-item label="密钥名称" required>
+          <el-input v-model="newKeyForm.name" placeholder="例如：GitLab CI 自动化发布" />
+        </el-form-item>
+        <el-form-item label="绑定平台用户" required>
+          <el-input v-model="newKeyForm.principal" placeholder="请输入已存在的用户名（决定可见实例与工单权限）" />
+        </el-form-item>
+        <el-form-item label="权限范围">
+          <el-checkbox-group v-model="newKeyForm.scopeList">
+            <el-checkbox value="instances:read">读取实例 (instances:read)</el-checkbox>
+            <el-checkbox value="tickets:read">查询工单 (tickets:read)</el-checkbox>
+            <el-checkbox value="tickets:write">提交工单 (tickets:write)</el-checkbox>
+          </el-checkbox-group>
+        </el-form-item>
+        <el-form-item label="IP / CIDR 白名单">
+          <el-input v-model="newKeyForm.ipWhitelist" placeholder="留空不限，多个逗号分隔如 10.0.0.0/8,192.168.1.10" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="createKeyDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="creatingApiKey" @click="handleCreateApiKey">创建并生成密钥</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 一次性明文 Secret 展示弹窗 -->
+    <el-dialog v-model="secretResultVisible" title="请立即妥善保存 SecretKey（仅展示一次）" width="520px" :close-on-click-modal="false">
+      <el-alert type="warning" show-icon :closable="false" title="关闭窗口后将无法再次查看明文 SecretKey；如遗失请使用「轮换密钥」生成新密钥。" style="margin-bottom: 14px;" />
+      <div style="font-size: 13px; line-height: 2;">
+        <div><strong>AccessKey：</strong><code>{{ lastCreatedSecret.accessKey }}</code></div>
+        <div><strong>SecretKey：</strong><code style="color: #dc2626; font-weight: 700;">{{ lastCreatedSecret.secretKey }}</code></div>
+      </div>
+      <template #footer>
+        <el-button type="primary" @click="copyCreatedSecret">复制 AK / SK</el-button>
+        <el-button @click="secretResultVisible = false">我已保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import { useDark, useToggle } from '@vueuse/core'
 import { DEFAULT_PRIMARY, getSavedPrimaryColor, savePrimaryColor } from '../utils/theme'
-import { ElMessage } from 'element-plus'
-import { Brush, Stamp } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Brush, Stamp, Setting, Key } from '@element-plus/icons-vue'
+import request from '../utils/request'
+import { useUserStore } from '../store/user'
+import { brandingState, loadPublicConfig } from '../utils/branding'
+
+const userStore = useUserStore()
 
 const isDark = useDark()
 const toggleDark = useToggle(isDark)
@@ -231,8 +354,154 @@ const previewWatermarkStyle = computed(() => {
   }
 })
 
+// ==================== 品牌白标与注册配置（管理员） ====================
+const savingBrand = ref(false)
+const brandForm = reactive({
+  productName: '稳骥 Pacer',
+  desktopAppName: 'Pacer Studio',
+  companyName: '',
+  website: '',
+  supportEmail: '',
+  frontendBaseUrl: '',
+  icpRecord: '',
+  allowSelfRegister: false
+})
+
+const fetchBrandConfig = async () => {
+  try {
+    const res: any = await request.get('/v1/config/branding', { silentError: true } as any)
+    if (res?.data) {
+      Object.assign(brandForm, res.data)
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const saveBrandConfig = async () => {
+  savingBrand.value = true
+  try {
+    await request.post('/v1/config/branding', { ...brandForm })
+    await loadPublicConfig(true)
+    ElMessage.success('品牌白标与注册策略已保存生效')
+  } catch (err: any) {
+    if (!err?.__toastShown) ElMessage.error(err?.message || '保存配置失败')
+  } finally {
+    savingBrand.value = false
+  }
+}
+
+// ==================== OpenAPI 访问密钥管理（管理员） ====================
+const apiKeys = ref<any[]>([])
+const loadingApiKeys = ref(false)
+const createKeyDialogVisible = ref(false)
+const creatingApiKey = ref(false)
+const secretResultVisible = ref(false)
+const lastCreatedSecret = reactive({ accessKey: '', secretKey: '' })
+const newKeyForm = reactive({
+  name: '',
+  principal: '',
+  scopeList: ['instances:read', 'tickets:read', 'tickets:write'],
+  ipWhitelist: ''
+})
+
+const fetchApiKeys = async () => {
+  if (!userStore.isAdmin) return
+  loadingApiKeys.value = true
+  try {
+    const res: any = await request.get('/v1/openapi-keys', { silentError: true } as any)
+    apiKeys.value = Array.isArray(res?.data) ? res.data : []
+  } catch {
+    apiKeys.value = []
+  } finally {
+    loadingApiKeys.value = false
+  }
+}
+
+const openCreateApiKeyDialog = () => {
+  newKeyForm.name = ''
+  newKeyForm.principal = userStore.userInfo?.username || ''
+  newKeyForm.scopeList = ['instances:read', 'tickets:read', 'tickets:write']
+  newKeyForm.ipWhitelist = ''
+  createKeyDialogVisible.value = true
+}
+
+const handleCreateApiKey = async () => {
+  if (!newKeyForm.name.trim() || !newKeyForm.principal.trim()) {
+    ElMessage.warning('请填写密钥名称和绑定用户名')
+    return
+  }
+  creatingApiKey.value = true
+  try {
+    const res: any = await request.post('/v1/openapi-keys', {
+      name: newKeyForm.name.trim(),
+      principal: newKeyForm.principal.trim(),
+      scopes: newKeyForm.scopeList.join(','),
+      ipWhitelist: newKeyForm.ipWhitelist.trim()
+    })
+    createKeyDialogVisible.value = false
+    lastCreatedSecret.accessKey = res?.data?.key?.accessKey || ''
+    lastCreatedSecret.secretKey = res?.data?.plainSecretKey || ''
+    secretResultVisible.value = true
+    await fetchApiKeys()
+  } catch (err: any) {
+    if (!err?.__toastShown) ElMessage.error(err?.message || '创建密钥失败')
+  } finally {
+    creatingApiKey.value = false
+  }
+}
+
+const handleRotateApiKey = async (row: any) => {
+  try {
+    await ElMessageBox.confirm(`确认轮换密钥【${row.name}】？轮换后旧 SecretKey 将立即失效。`, '确认轮换', { type: 'warning' })
+    const res: any = await request.post(`/v1/openapi-keys/${row.id}/rotate`)
+    lastCreatedSecret.accessKey = res?.data?.key?.accessKey || row.accessKey
+    lastCreatedSecret.secretKey = res?.data?.plainSecretKey || ''
+    secretResultVisible.value = true
+    ElMessage.success('密钥已轮换')
+  } catch {
+    // cancelled or error handled
+  }
+}
+
+const handleRevokeApiKey = async (row: any) => {
+  try {
+    await ElMessageBox.confirm(`确认吊销密钥【${row.name}】？吊销后调用方将立即被拒绝。`, '确认吊销', { type: 'warning' })
+    await request.post(`/v1/openapi-keys/${row.id}/revoke`)
+    ElMessage.success('密钥已吊销')
+    await fetchApiKeys()
+  } catch {
+    // cancelled
+  }
+}
+
+const handleDeleteApiKey = async (row: any) => {
+  try {
+    await ElMessageBox.confirm(`确认永久删除密钥【${row.name}】？`, '确认删除', { type: 'warning' })
+    await request.delete(`/v1/openapi-keys/${row.id}`)
+    ElMessage.success('密钥已删除')
+    await fetchApiKeys()
+  } catch {
+    // cancelled
+  }
+}
+
+const copyCreatedSecret = async () => {
+  const txt = `AccessKey: ${lastCreatedSecret.accessKey}\nSecretKey: ${lastCreatedSecret.secretKey}`
+  try {
+    await navigator.clipboard.writeText(txt)
+    ElMessage.success('已复制到剪贴板')
+  } catch {
+    ElMessage.warning('请手动复制上方 AK / SK')
+  }
+}
+
 onMounted(() => {
   primaryColor.value = getSavedPrimaryColor()
+  if (userStore.isAdmin) {
+    void fetchBrandConfig()
+    void fetchApiKeys()
+  }
 
   const enabledStr = localStorage.getItem('wm_watermark_enabled')
   if (enabledStr !== null) {

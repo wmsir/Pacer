@@ -10,11 +10,36 @@
       </div>
       <div class="action-btns">
         <el-button :icon="Refresh" :loading="loading" @click="fetchAllData">刷新大屏</el-button>
+        <el-button type="primary" plain :icon="Stamp" :loading="verifyingChain" @click="handleVerifyHashChain">
+          校验防篡改哈希链
+        </el-button>
+        <el-button type="warning" plain :icon="Document" :loading="exportHtmlLoading" @click="handleExportComplianceHtml">
+          导出合规报告 (HTML/PDF)
+        </el-button>
         <el-button type="success" :icon="Download" :loading="exportLoading" @click="handleExportCsv">
-          一键导出审计日志 (CSV)
+          导出审计日志 (CSV)
         </el-button>
       </div>
     </div>
+
+    <el-alert
+      v-if="chainVerifyResult"
+      :type="chainVerifyResult.valid ? 'success' : 'error'"
+      show-icon
+      closable
+      style="margin-bottom: 16px;"
+      :title="chainVerifyResult.summary"
+      @close="chainVerifyResult = null"
+    >
+      <template #default>
+        <div style="font-size: 12px; line-height: 1.6;">
+          校验记录数：<strong>{{ chainVerifyResult.totalChecked }}</strong> ｜ 正常：<strong>{{ chainVerifyResult.validCount }}</strong> ｜ 异常：<strong>{{ chainVerifyResult.brokenCount }}</strong> ｜ 校验时间：<code>{{ chainVerifyResult.verifiedAt }}</code>
+          <div v-if="chainVerifyResult.brokenReasons && chainVerifyResult.brokenReasons.length > 0" style="margin-top: 6px; color: #dc2626;">
+            <div v-for="(r, idx) in chainVerifyResult.brokenReasons.slice(0, 5)" :key="idx">• {{ r }}</div>
+          </div>
+        </div>
+      </template>
+    </el-alert>
 
     <!-- 1. 核心指标概览卡片 -->
     <div class="metrics-grid">
@@ -156,12 +181,22 @@
 
             <el-table :data="logList" border stripe size="small" style="width: 100%" v-loading="logsLoading">
               <el-table-column prop="id" label="审计 ID" width="90" align="center" />
-              <el-table-column prop="ticketId" label="关联工单" width="160" align="center">
+              <el-table-column prop="ticketId" label="关联工单" width="120" align="center">
                 <template #default="{ row }">
                   <span v-if="row.ticketId" class="ticket-link" @click="goToTicket(row.ticketId)">
                     #{{ row.ticketId }}
                   </span>
                   <span v-else style="color: var(--c-text-4);">直接执行</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="executor" label="执行人" width="120" align="center">
+                <template #default="{ row }">
+                  <span>{{ row.executor || 'system_engine' }}</span>
+                </template>
+              </el-table-column>
+              <el-table-column prop="executeTime" label="执行时间" width="165" align="center">
+                <template #default="{ row }">
+                  <span style="font-size: 12px;">{{ row.executeTime || formatTime(row.createdAt) }}</span>
                 </template>
               </el-table-column>
               <el-table-column prop="executeSql" label="执行 SQL 语句" min-width="280" show-overflow-tooltip>
@@ -518,6 +553,9 @@ const router = useRouter()
 
 const loading = ref(false)
 const exportLoading = ref(false)
+const exportHtmlLoading = ref(false)
+const verifyingChain = ref(false)
+const chainVerifyResult = ref<any>(null)
 const logsLoading = ref(false)
 const stats = ref<any>({})
 
@@ -793,6 +831,66 @@ const renderPieChart = () => {
   pieChartInstance.setOption(option)
 }
 
+const handleVerifyHashChain = async () => {
+  verifyingChain.value = true
+  try {
+    const res: any = await request.get('/v1/audit/verify-chain')
+    chainVerifyResult.value = res?.data || null
+    if (chainVerifyResult.value?.valid) {
+      ElMessage.success(chainVerifyResult.value.summary || 'SM3 防篡改哈希链校验通过')
+    } else {
+      ElMessage.error(chainVerifyResult.value?.summary || '检测到哈希链异常记录，请立即核查')
+    }
+  } catch (err: any) {
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.message || '哈希链校验请求失败')
+    }
+  } finally {
+    verifyingChain.value = false
+  }
+}
+
+const handleExportComplianceHtml = async () => {
+  exportHtmlLoading.value = true
+  try {
+    const params: Record<string, string> = { format: 'html' }
+    if (filters.value.keyword) params.keyword = filters.value.keyword
+    if (filters.value.status && filters.value.status !== 'ALL') params.status = filters.value.status
+    const res: any = await request.get('/v1/audit/export', {
+      params,
+      responseType: 'text',
+      timeout: 60000
+    })
+    const htmlText = typeof res === 'string' ? res : res?.data
+    if (!htmlText || typeof htmlText !== 'string' || !htmlText.trim().startsWith('<')) {
+      ElMessage.error('导出合规报告失败：未收到有效的报告内容')
+      return
+    }
+    const filename = `pacer_compliance_report_${new Date().toISOString().slice(0, 10)}.html`
+    if (isHarmonyRuntime()) {
+      const saved = await saveFileViaHarmony(filename, htmlText, 'text/html;charset=utf-8;')
+      if (saved) ElMessage.success(`合规审计报告已保存：${filename}`)
+      return
+    }
+    const blob = new Blob([htmlText], { type: 'text/html;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.setAttribute('download', filename)
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    ElMessage.success('合规审计报告已下载（可在浏览器打开后直接打印/另存为 PDF）')
+  } catch (err: any) {
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.message || '导出合规报告失败')
+    }
+  } finally {
+    exportHtmlLoading.value = false
+  }
+}
+
 const handleExportCsv = async () => {
   exportLoading.value = true
   try {
@@ -830,7 +928,7 @@ const handleExportCsv = async () => {
         // 非 JSON 文本，按正常 CSV 处理
       }
     }
-    const filename = `pacersql_audit_report_${new Date().toISOString().slice(0, 10)}.csv`
+    const filename = `pacer_audit_report_${new Date().toISOString().slice(0, 10)}.csv`
     if (isHarmonyRuntime()) {
       const saved = await saveFileViaHarmony(filename, csvText, 'text/csv;charset=utf-8;')
       if (saved) ElMessage.success(`审计日志报表已保存：${filename}`)

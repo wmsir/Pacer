@@ -4,10 +4,15 @@ import com.wmdb.common.Result;
 import com.wmdb.common.annotation.RateLimit;
 import com.wmdb.security.SmUtils;
 import com.wmdb.service.AuthService;
+import com.wmdb.service.BrandingService;
+import com.wmdb.service.EmailService;
+import com.wmdb.service.SmsDeliveryService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
@@ -17,14 +22,8 @@ import java.util.Map;
 
 /**
  * 认证控制器
- * <p>
- * 提供账号密码登录、手机验证码登录及短信验证码发送 API 接口。
- * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
-@Tag(name = "用户认证与授权", description = "提供手机号验证码登录、用户名/身份证/手机号密码登录及短信发送")
+@Tag(name = "用户认证与授权", description = "提供账号密码登录、手机/邮箱验证码登录、公开安全配置及会话注销")
 @RestController
 @RequestMapping("/api/v1/auth")
 public class AuthController {
@@ -32,29 +31,32 @@ public class AuthController {
     private final AuthService authService;
     private final JdbcTemplate jdbcTemplate;
 
-    /**
-     * 构造函数注入 AuthService 与 JdbcTemplate
-     */
+    @Autowired(required = false)
+    private BrandingService brandingService;
+
+    @Autowired(required = false)
+    private SmsDeliveryService smsDeliveryService;
+
+    @Autowired(required = false)
+    private EmailService emailService;
+
+    @Value("${wmdb.security.trust-proxy-headers:false}")
+    private boolean trustProxyHeaders = false;
+
     public AuthController(AuthService authService, JdbcTemplate jdbcTemplate) {
         this.authService = authService;
         this.jdbcTemplate = jdbcTemplate;
     }
 
-    /**
-     * 发送手机短信验证码
-     *
-     * @param sendCodeRequest 手机号封装
-     * @return 包含发送状态与测试验证码的响应实体
-     */
-    @Operation(summary = "发送手机短信验证码", description = "输入11位手机号获取短信验证码")
-    @RateLimit(time = 60, count = 10) // 1分钟内限制发送10次
+    @Operation(summary = "发送手机短信验证码", description = "输入11位手机号获取短信验证码（需管理员已配置云短信服务）")
+    @RateLimit(time = 60, count = 10)
     @PostMapping("/send-code")
-    public Result<Map<String, String>> sendCode(@RequestBody SendCodeRequest sendCodeRequest) {
-        String code = authService.sendSmsCode(sendCodeRequest.getPhone());
+    public Result<Map<String, String>> sendCode(@RequestBody SendCodeRequest sendCodeRequest, HttpServletRequest request) {
+        String code = authService.sendSmsCode(sendCodeRequest.getPhone(), request);
         Map<String, String> response = new HashMap<>();
         response.put("phone", sendCodeRequest.getPhone());
-        if (authService.isDevEnvironment()) {
-            response.put("code", code); // 仅开发/本地环境返回，生产环境严禁透出验证码
+        if (authService.isDevShortcutAllowed(request) && (smsDeliveryService == null || !smsDeliveryService.isSmsConfigured())) {
+            response.put("code", code); // 仅本机开发环境未配置真实短信网关时返回测试码
         }
         response.put("message", "验证码发送成功");
         return Result.success(response);
@@ -93,7 +95,7 @@ public class AuthController {
         // 判断登录类型：手机验证码登录
         if ("PHONE_CODE".equalsIgnoreCase(loginRequest.getLoginType()) ||
                 (loginRequest.getPhone() != null && !loginRequest.getPhone().isEmpty() && loginRequest.getCode() != null && !loginRequest.getCode().isEmpty())) {
-            String token = authService.loginByPhone(loginRequest.getPhone(), loginRequest.getCode());
+            String token = authService.loginByPhone(loginRequest.getPhone(), loginRequest.getCode(), request);
             response = new HashMap<>();
             response.put("token", token);
             response.put("phone", loginRequest.getPhone());
@@ -126,11 +128,11 @@ public class AuthController {
     /**
      * 多渠道用户自主注册
      */
-    @Operation(summary = "用户多渠道注册", description = "支持手机号、邮箱、用户名注册，强制录入姓名，支持指定资源组")
+    @Operation(summary = "用户多渠道注册", description = "需管理员开启自助注册开关后方可使用")
     @RateLimit(time = 60, count = 10)
     @PostMapping("/register")
     public Result<Map<String, String>> register(@RequestBody com.wmdb.model.RegisterRequestDTO registerRequest, HttpServletRequest request) {
-        String token = authService.register(registerRequest);
+        String token = authService.register(registerRequest, request);
         String regUser = registerRequest.getUsername() != null && !registerRequest.getUsername().isEmpty()
                 ? registerRequest.getUsername()
                 : (registerRequest.getEmail() != null ? registerRequest.getEmail() : registerRequest.getPhone());
@@ -159,7 +161,7 @@ public class AuthController {
         if (accountTarget == null || accountTarget.trim().isEmpty()) {
             accountTarget = req.getTarget();
         }
-        authService.resetPasswordWithEmail(accountTarget, req.getCode(), req.getNewPassword());
+        authService.resetPasswordWithEmail(accountTarget, req.getCode(), req.getNewPassword(), request);
         recordAuthAuditTrace(accountTarget, null, "RESET_PASSWORD", request);
 
         Map<String, String> response = new HashMap<>();
@@ -168,49 +170,62 @@ public class AuthController {
     }
 
     /**
-     * 自动识别终端来源系统并写入 sys_audit_log
+     * 记录认证审计轨迹至 sys_audit_log（B22：移除外部关联平台硬编码与未受信任 XFF 伪造）
      */
     private void recordAuthAuditTrace(String username, String explicitSystem, String operation, HttpServletRequest request) {
         if (username == null || username.trim().isEmpty()) return;
         try {
-            String ua = request != null && request.getHeader("User-Agent") != null ? request.getHeader("User-Agent") : "";
-            String ref = request != null && request.getHeader("Referer") != null ? request.getHeader("Referer") : "";
-            String sysName = explicitSystem;
-            if (sysName == null || sysName.trim().isEmpty()) {
-                if (ua.contains("PartyGameServer") || ref.contains("party")) {
-                    sysName = "聚会桌游吧";
-                } else if (ua.contains("SeahorseBack") || ref.contains("seahorse")) {
-                    sysName = "海马智慧门店";
-                } else if (ref.contains("arrow")) {
-                    sysName = "箭头消消乐";
-                } else if (ref.contains("vault") || ua.contains("Dart")) {
-                    sysName = "磐石密码本";
-                } else if (ref.contains("pacer")) {
-                    sysName = "稳骥 PacerSQL";
-                } else if (ref.contains("wm-erp") || ref.contains("zebra")) {
-                    sysName = "斑马 ERP";
-                } else if (ref.contains("xynote") || ua.contains("XyNote")) {
-                    sysName = "小悦笔记";
-                } else if (ref.contains("/admin")) {
-                    sysName = "超级管理中心";
-                } else {
-                    sysName = "FWPT 统一门户";
+            String productName = brandingService != null ? brandingService.getProductName() : "稳骥 Pacer";
+            String sysName = (explicitSystem != null && !explicitSystem.trim().isEmpty())
+                    ? explicitSystem.trim() : productName;
+            String clientIp = request != null ? request.getRemoteAddr() : "127.0.0.1";
+            if (trustProxyHeaders && request != null) {
+                String xff = request.getHeader("X-Forwarded-For");
+                if (xff != null && !xff.isBlank()) {
+                    clientIp = xff.split(",")[0].trim();
                 }
             }
-            String clientIp = request != null ? request.getHeader("X-Forwarded-For") : null;
-            if (clientIp == null || clientIp.isEmpty()) {
-                clientIp = request != null ? request.getRemoteAddr() : "127.0.0.1";
-            } else if (clientIp.contains(",")) {
-                clientIp = clientIp.split(",")[0].trim();
-            }
-            String details = "USER_REGISTER".equals(operation)
-                    ? ("新用户在【" + sysName + "】完成统一通行证注册并自动登录")
-                    : ("用户通过统一通行证认证登录【" + sysName + "】");
+            String details = switch (operation) {
+                case "USER_REGISTER" -> "新用户在【" + sysName + "】完成账号注册";
+                case "RESET_PASSWORD" -> "用户在【" + sysName + "】完成密码重置";
+                default -> "用户认证登录【" + sysName + "】";
+            };
             jdbcTemplate.update(
                     "INSERT INTO sys_audit_log (tenant_id, username, resource_type, operation, details, ip_address, result, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     1L, username.trim(), sysName, operation, details, clientIp, "SUCCESS", new Timestamp(System.currentTimeMillis())
             );
         } catch (Exception ignored) {}
+    }
+
+    @Operation(summary = "获取登录页公开配置（品牌白标、自助注册开关、短信与加密状态）")
+    @GetMapping("/public-config")
+    public Result<Map<String, Object>> getPublicConfig(HttpServletRequest request) {
+        Map<String, Object> resp = new HashMap<>();
+        BrandingService.BrandingConfig brand = brandingService != null
+                ? brandingService.getBranding()
+                : BrandingService.BrandingConfig.builder()
+                .productName("稳骥 Pacer")
+                .desktopAppName("Pacer Studio")
+                .companyName("稳骥 Pacer 企业数据库治理平台")
+                .website("")
+                .supportEmail("")
+                .icpRecord("")
+                .allowSelfRegister(authService.isSelfRegisterAllowed())
+                .build();
+        resp.put("productName", brand.getProductName());
+        resp.put("desktopAppName", brand.getDesktopAppName());
+        resp.put("companyName", brand.getCompanyName());
+        resp.put("website", brand.getWebsite());
+        resp.put("supportEmail", brand.getSupportEmail());
+        resp.put("icpRecord", brand.getIcpRecord());
+        resp.put("allowSelfRegister", authService.isSelfRegisterAllowed());
+        resp.put("smsEnabled", authService.isSmsAvailable(request));
+        resp.put("smsProvider", smsDeliveryService != null ? smsDeliveryService.getConfiguredProvider() : "NONE");
+        resp.put("emailEnabled", emailService != null && emailService.isEmailConfigured());
+        boolean sm2Enabled = SmUtils.isSm2Enabled();
+        resp.put("sm2Enabled", sm2Enabled);
+        resp.put("publicKey", sm2Enabled ? SmUtils.getSm2PublicKey() : "");
+        return Result.success(resp);
     }
 
     @Operation(summary = "认证网关健康检查")

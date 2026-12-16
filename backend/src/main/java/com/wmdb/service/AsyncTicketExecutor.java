@@ -23,6 +23,7 @@ import lombok.NoArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Async;
@@ -74,6 +75,12 @@ public class AsyncTicketExecutor {
     private final ApplicationEventPublisher eventPublisher;
     private final DmlBackupService dmlBackupService;
 
+    @Autowired(required = false)
+    private AuditChainService auditChainService;
+
+    @Autowired(required = false)
+    private TicketRecoveryService ticketRecoveryService;
+
     private String extractDbName(String reason) {
         if (reason == null) return null;
         Matcher m = Pattern.compile("\\[目标库:\\s*([^\\],]+)\\]").matcher(reason);
@@ -83,23 +90,35 @@ public class AsyncTicketExecutor {
         return null;
     }
 
-    private void saveAuditLog(Long ticketId, String sql, long costMs, String status, String errorTrace) {
+    private void saveAuditLog(Long ticketId, String executor, String sql, long costMs, String status, String errorTrace) {
+        if (auditChainService != null) {
+            try {
+                auditChainService.appendAuditLog(ticketId, executor, sql, costMs, status, errorTrace);
+                return;
+            } catch (Exception e) {
+                log.error("Failed to append audit log via AuditChainService: {}", e.getMessage());
+            }
+        }
         SqlAuditLog logRecord = new SqlAuditLog();
         logRecord.setTicketId(ticketId);
+        logRecord.setExecutor(executor != null && !executor.isBlank() ? executor : "system_engine");
+        logRecord.setExecuteTime(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'")
+                .withZone(java.time.ZoneOffset.UTC).format(java.time.Instant.now()));
         logRecord.setExecuteSql(sql);
         logRecord.setCostTimeMs(costMs);
         logRecord.setStatus(status);
         logRecord.setErrorTrace(errorTrace);
+        logRecord.setHashVersion(AuditChainService.HASH_VERSION_V2);
+        logRecord.setCreatedAt(new Date());
 
         try {
             SqlAuditLog lastLog = sqlAuditLogMapper.selectOne(new QueryWrapper<SqlAuditLog>().orderByDesc("id").last("LIMIT 1"));
             String prevHash = (lastLog != null && lastLog.getCurrentHash() != null)
                     ? lastLog.getCurrentHash()
-                    : "0000000000000000000000000000000000000000000000000000000000000000";
+                    : AuditChainService.GENESIS_HASH;
             logRecord.setPreviousHash(prevHash);
-
-            String rawStr = prevHash + ticketId + status + (sql != null ? sql : "");
-            logRecord.setCurrentHash(SmUtils.sm3Hash(rawStr));
+            logRecord.setCurrentHash(AuditChainService.computeHashV2(
+                    prevHash, ticketId, logRecord.getExecutor(), logRecord.getExecuteTime(), status, costMs, sql));
             sqlAuditLogMapper.insert(logRecord);
         } catch (Exception e) {
             log.error("Failed to insert audit log with hash chain: {}", e.getMessage());
@@ -180,11 +199,17 @@ public class AsyncTicketExecutor {
                         .message("工单 #" + ticketId + " 当前非可执行状态或正在执行中，已跳过重复执行")
                         .build();
             }
+            if (ticketRecoveryService != null) {
+                ticketRecoveryService.markExecutionStarted(ticketId);
+            }
 
             SqlTicket ticket = sqlTicketMapper.selectById(ticketId);
             if (ticket == null) {
                 return ExecutionResult.builder().success(false).message("工单不存在: #" + ticketId).build();
             }
+            String auditExecutor = (ticket.getApplicantName() != null && !ticket.getApplicantName().isBlank())
+                    ? ticket.getApplicantName()
+                    : (ticket.getApplicantIdCard() != null && !ticket.getApplicantIdCard().isBlank() ? ticket.getApplicantIdCard() : "system_engine");
 
             SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
             DbInstance instance = dbInstanceMapper.selectById(ticket.getInstanceId());
@@ -263,11 +288,11 @@ public class AsyncTicketExecutor {
                                 totalActualRows += 1;
                             }
                             long stmtCost = System.currentTimeMillis() - stmtStart;
-                            saveAuditLog(ticketId, singleSql, stmtCost, "SUCCESS", null);
+                            saveAuditLog(ticketId, auditExecutor, singleSql, stmtCost, "SUCCESS", null);
                         } catch (Exception ex) {
                             long stmtCost = System.currentTimeMillis() - stmtStart;
                             String exMsg = ex.getMessage() != null ? ex.getMessage() : ex.toString();
-                            saveAuditLog(ticketId, singleSql, stmtCost, "FAILED", exMsg);
+                            saveAuditLog(ticketId, auditExecutor, singleSql, stmtCost, "FAILED", exMsg);
                             executionSuccess = false;
                             failureReason = "SQL 执行错误 [" + singleSql.substring(0, Math.min(singleSql.length(), 60)) + "...]: " + exMsg;
                             break;
@@ -334,7 +359,7 @@ public class AsyncTicketExecutor {
                 long totalDuration = System.currentTimeMillis() - totalStartTime;
                 String errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
                 log.error("Failed to connect or execute ticket #{}: {}", ticketId, errorMsg, e);
-                saveAuditLog(ticketId, "CONNECT_TARGET_DB", totalDuration, "FAILED", errorMsg);
+                saveAuditLog(ticketId, auditExecutor, "CONNECT_TARGET_DB", totalDuration, "FAILED", errorMsg);
                 saveAutoRollback(ticketId, detail, backupSession);
                 markTicketFailed(ticket, "连接或执行异常: " + errorMsg, totalDuration, totalActualRows);
                 return ExecutionResult.builder()
@@ -345,6 +370,9 @@ public class AsyncTicketExecutor {
                         .build();
             }
         } finally {
+            if (ticketRecoveryService != null) {
+                ticketRecoveryService.markExecutionFinished(ticketId);
+            }
             MDC.clear();
             if (previousTenant != null && !previousTenant.isEmpty()) {
                 TenantContextHolder.setTenantId(previousTenant);

@@ -4,7 +4,7 @@
     <header class="top-nav-bar">
       <div class="nav-brand">
         <div class="nav-brand-logo" aria-hidden="true">骥</div>
-        <span class="brand-title">稳骥 PacerSQL</span>
+        <span class="brand-title">{{ brandingState.productName }}</span>
         <el-tag v-if="inHarmony" size="small" effect="plain" type="primary" style="margin-left: 6px;">
           鸿蒙 PC 版
         </el-tag>
@@ -19,7 +19,7 @@
         <el-button size="small" link @click="openComplianceDialog('privacy')">
           隐私政策与关于
         </el-button>
-        <a v-if="!isHarmonyMode" href="/" class="portal-link">返回门户</a>
+        <a v-if="!isHarmonyMode && brandingState.website" :href="brandingState.website" target="_blank" rel="noopener noreferrer" class="portal-link">官网</a>
       </div>
     </header>
 
@@ -113,6 +113,7 @@
               <span>账号密码</span>
             </button>
             <button
+              v-if="brandingState.smsEnabled || isDev"
               class="tab-pill-btn"
               :class="{ active: activeTab === 'phone' }"
               @click="handleTabChange('phone')"
@@ -177,8 +178,8 @@
             </el-form>
           </div>
 
-          <!-- Tab 2: 手机/邮箱验证码登录 -->
-          <div v-show="activeTab === 'phone'" class="tab-content-fade">
+          <!-- Tab 2: 手机/邮箱验证码登录（仅在短信通道已配置或本地开发模式显示） -->
+          <div v-if="brandingState.smsEnabled || isDev" v-show="activeTab === 'phone'" class="tab-content-fade">
             <el-form
               ref="phoneFormRef"
               :model="phoneForm"
@@ -403,8 +404,8 @@
             </div>
           </div>
 
-          <!-- 底部辅助功能：注册新账号 -->
-          <div class="card-footer-actions">
+          <!-- 底部辅助功能：注册新账号（仅管理员开启自助注册时显示，B15） -->
+          <div v-if="brandingState.allowSelfRegister" class="card-footer-actions">
             <span class="footer-hint">还没有账号？</span>
             <el-button link type="primary" class="register-link" @click="registerDialogVisible = true">
               申请注册
@@ -417,7 +418,8 @@
 
     <!-- 页脚版权信息 -->
     <footer class="bottom-copyright-bar">
-      <span>© {{ new Date().getFullYear() }} 稳骥 PacerSQL</span>
+      <span>© {{ new Date().getFullYear() }} {{ brandingState.productName }}</span>
+      <span v-if="brandingState.companyName && brandingState.companyName !== brandingState.productName"> · {{ brandingState.companyName }}</span>
     </footer>
 
     <!-- 用户多渠道注册弹窗 -->
@@ -453,7 +455,7 @@
         <el-form-item label="注册认证方式" prop="registerType">
           <el-radio-group v-model="registerForm.registerType">
             <el-radio value="ACCOUNT">自定义账号</el-radio>
-            <el-radio value="PHONE">手机号注册</el-radio>
+            <el-radio v-if="brandingState.smsEnabled || isDev" value="PHONE">手机号注册</el-radio>
             <el-radio value="EMAIL">企业邮箱注册</el-radio>
           </el-radio-group>
         </el-form-item>
@@ -467,7 +469,7 @@
         </el-form-item>
 
         <el-form-item label="企业工作邮箱" prop="email" :required="registerForm.registerType === 'EMAIL'">
-          <el-input v-model="registerForm.email" placeholder="如：user@fwpt.cn 或企业工作邮箱" />
+          <el-input v-model="registerForm.email" placeholder="如：user@company.com" />
         </el-form-item>
 
         <el-form-item label="邮箱验证码" prop="code" v-if="registerForm.registerType === 'EMAIL'">
@@ -527,19 +529,19 @@
     <!-- 鸿蒙 PC 服务端节点配置弹窗 -->
     <el-dialog
       v-model="serverDialogVisible"
-      title="配置稳骥 PacerSQL 服务端地址"
+      :title="`配置 ${brandingState.productName} 服务端地址`"
       width="500px"
       destroy-on-close
     >
       <el-form label-position="top">
-        <el-form-item label="服务端地址（官方云节点或企业私有部署节点）">
+        <el-form-item label="服务端地址（企业私有部署节点或云端节点）">
           <el-input
             v-model="serverOriginInput"
-            placeholder="https://fwpt.cn"
+            placeholder="https://pacer.company.com"
             clearable
           />
           <div style="font-size: 12px; color: #64748b; margin-top: 6px; line-height: 1.5;">
-            默认连接官方加密节点 <code>https://fwpt.cn</code>；公网节点强制要求 HTTPS 加密通信，企业内网私有部署支持填写内网地址。
+            公网节点强制要求 HTTPS 加密通信，企业内网私有部署支持填写内网地址。
           </div>
           <div v-if="serverTestStatus" style="margin-top: 10px;">
             <el-alert
@@ -612,6 +614,7 @@ import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { User, Lock, Iphone, Key, Refresh, Check, Cellphone } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import { brandingState, loadPublicConfig } from '../utils/branding'
 import {
   encryptPasswordForSubmit,
   fetchAuthCryptoConfig,
@@ -1276,7 +1279,8 @@ onMounted(async () => {
     }
   }
 
-  // 动态预取当前服务端节点的 SM2 加密配置（无硬编码生产密钥回退）
+  // 动态预取当前服务端节点的公开品牌/注册/短信/SM2 加密配置
+  void loadPublicConfig(true)
   void fetchAuthCryptoConfig(true)
   void checkSetupStatus()
 

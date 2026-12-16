@@ -4,6 +4,7 @@ import com.wmdb.license.LicenseFeature;
 import com.wmdb.license.RequiresFeature;
 import com.wmdb.common.Result;
 import com.wmdb.security.PrivilegeGuard;
+import com.wmdb.service.AuditChainService;
 import com.wmdb.service.AuditService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -50,16 +51,36 @@ public class AuditController {
         return Result.success(auditService.getDashboardStats());
     }
 
-    @Operation(summary = "一键导出 SQL 审计日志为标准 CSV 文件")
+    @Operation(summary = "一键校验 SM3 防篡改审计哈希链完整性")
+    @GetMapping("/verify-chain")
+    public Result<AuditChainService.VerificationReport> verifyHashChain() {
+        privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "AUDITOR");
+        return Result.success(auditService.verifyHashChain());
+    }
+
+    @Operation(summary = "生成多维度等保合规审计统计报表（按人、实例、时间段 + 哈希链校验结果）")
+    @RequiresFeature(LicenseFeature.AUDIT_EXPORT)
+    @GetMapping("/compliance-report")
+    public Result<Map<String, Object>> getComplianceReport(
+            @RequestParam(value = "startDate", required = false) String startDate,
+            @RequestParam(value = "endDate", required = false) String endDate,
+            @RequestParam(value = "executor", required = false) String executor,
+            @RequestParam(value = "instanceId", required = false) Long instanceId) {
+        privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "AUDITOR");
+        return Result.success(auditService.getComplianceReport(startDate, endDate, executor, instanceId));
+    }
+
+    @Operation(summary = "一键导出 SQL 审计日志或合规报告（支持 format=csv 或 html）")
     @RequiresFeature(LicenseFeature.AUDIT_EXPORT)
     @GetMapping("/export")
     public void exportAuditLogs(
             @RequestParam(value = "keyword", required = false) String keyword,
             @RequestParam(value = "status", required = false) String status,
             @RequestParam(value = "ticketId", required = false) Long ticketId,
+            @RequestParam(value = "format", defaultValue = "csv") String format,
             HttpServletResponse response) {
         privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "AUDITOR");
-        auditService.exportAuditLogs(keyword, status, ticketId, response);
+        auditService.exportAuditLogs(keyword, status, ticketId, format, response);
     }
 
     @Operation(summary = "多维度检索在线只读查询与 EXPLAIN 审计日志")

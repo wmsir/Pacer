@@ -39,8 +39,10 @@ public class MybatisPlusConfig {
 
             @Override
             public boolean ignoreTable(String tableName) {
-                // 用户表与基础角色表全局共享，不强制租户隔离
-                return "sys_user".equalsIgnoreCase(tableName) || "sys_role".equalsIgnoreCase(tableName);
+                // 用户表、基础角色表与全局唯一 AK 的 open_api_key 表不强制前置租户条件（OpenApiKeyService.listKeys 按当前租户过滤）
+                return "sys_user".equalsIgnoreCase(tableName)
+                        || "sys_role".equalsIgnoreCase(tableName)
+                        || "open_api_key".equalsIgnoreCase(tableName);
             }
         }));
         // 2. 物理分页插件

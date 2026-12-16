@@ -1,6 +1,7 @@
 package com.wmdb.security;
 
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -18,15 +19,14 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 
 /**
  * Spring Security 安全配置类
  * <p>
- * 负责配置无状态会话、跨域、CSRF 以及对请求的鉴权拦截规则。
+ * 负责配置无状态会话、可配置跨域白名单（B16）、CSRF 以及对请求的鉴权拦截规则。
  * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
 @Configuration
 @EnableWebSecurity
@@ -35,11 +35,9 @@ public class SecurityConfig {
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;
 
-    /**
-     * 构造函数注入 JWT 拦截器
-     *
-     * @param jwtAuthenticationFilter JWT 鉴权过滤器
-     */
+    @Value("${wmdb.security.cors-allowed-origins:http://localhost:*,http://127.0.0.1:*,tauri://localhost,http://tauri.localhost,http://tauri.localhost:*,https://tauri.localhost,https://tauri.localhost:*,capacitor://localhost,https://localhost}")
+    private String corsAllowedOrigins = "http://localhost:*,http://127.0.0.1:*,tauri://localhost,http://tauri.localhost,http://tauri.localhost:*,https://tauri.localhost,https://tauri.localhost:*,capacitor://localhost,https://localhost";
+
     public SecurityConfig(JwtAuthenticationFilter jwtAuthenticationFilter) {
         this.jwtAuthenticationFilter = jwtAuthenticationFilter;
     }
@@ -50,32 +48,24 @@ public class SecurityConfig {
     }
 
     /**
-     * CORS 跨域配置
+     * CORS 跨域配置（B16：通过 wmdb.security.cors-allowed-origins 配置，移除硬编码域名与浏览器扩展通配）
      */
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
-        configuration.setAllowedOriginPatterns(Arrays.asList(
-                "https://fwpt.cn",
-                "https://*.fwpt.cn",
-                "http://localhost:*",
-                "http://127.0.0.1:*",
-                "tauri://localhost",
-                "http://tauri.localhost",
-                "http://tauri.localhost:*",
-                "https://tauri.localhost",
-                "https://tauri.localhost:*",
-                "capacitor://localhost",
-                "https://localhost",
-                "chrome-extension://*",
-                "moz-extension://*",
-                "edge-extension://*"
-        ));
-        configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
+        List<String> origins = Arrays.stream((corsAllowedOrigins != null ? corsAllowedOrigins : "").split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toList());
+        if (origins.isEmpty()) {
+            origins = Arrays.asList("http://localhost:*", "http://127.0.0.1:*");
+        }
+        configuration.setAllowedOriginPatterns(origins);
+        configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(Arrays.asList(
-                "Authorization", "Content-Type", "X-Tenant-Id", "X-Requested-With", "Accept", "X-RockVault-Version"
+                "Authorization", "Content-Type", "X-Tenant-Id", "X-Requested-With", "Accept"
         ));
-        configuration.setExposedHeaders(Arrays.asList("Authorization"));
+        configuration.setExposedHeaders(Arrays.asList("Authorization", "Content-Disposition"));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
@@ -83,13 +73,6 @@ public class SecurityConfig {
         return source;
     }
 
-    /**
-     * 配置安全过滤链
-     *
-     * @param http HttpSecurity 对象
-     * @return 过滤链实例
-     * @throws Exception 配置异常
-     */
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         CsrfTokenRequestAttributeHandler requestHandler = new CsrfTokenRequestAttributeHandler();
@@ -112,7 +95,8 @@ public class SecurityConfig {
                 })
             )
             .authorizeHttpRequests(authz -> authz
-                .requestMatchers(HttpMethod.GET, "/api/v1/auth/crypto-config", "/api/v1/auth/health").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/v1/auth/crypto-config", "/api/v1/auth/public-config", "/api/v1/auth/health").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/v1/config/branding").permitAll()
                 .requestMatchers("/api/v1/auth/**").permitAll()
                 .requestMatchers(HttpMethod.GET, "/api/v1/setup/status").permitAll()
                 .requestMatchers(HttpMethod.POST, "/api/v1/setup/init-admin").permitAll()

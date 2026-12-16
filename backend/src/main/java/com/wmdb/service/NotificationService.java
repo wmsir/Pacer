@@ -12,6 +12,7 @@ import com.wmdb.security.OutboundUrlValidator;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -43,6 +44,18 @@ public class NotificationService {
     private final TicketOperationLogMapper ticketOperationLogMapper;
     private final NotificationConfigService notificationConfigService;
     private final OutboundUrlValidator outboundUrlValidator;
+
+    @Autowired(required = false)
+    private BrandingService brandingService;
+
+    private String productName() {
+        return brandingService != null ? brandingService.getProductName() : "稳骥 Pacer";
+    }
+
+    private String ticketDetailUrl(Long ticketId) {
+        String base = brandingService != null ? brandingService.getFrontendBaseUrl() : "http://localhost:5173";
+        return base + "/ticket/" + ticketId;
+    }
 
     /**
      * 发送工单生命周期流转通知 (通用接口)
@@ -79,7 +92,7 @@ public class NotificationService {
 
             // 1. 构建包含审批链条进度的富文本 Markdown 消息卡片
             String markdownContent = buildApprovalStageMarkdownMessage(ticket, status, approvedNodeName, approverName, comment);
-            String title = "【wmDB 工单" + formatStatusZh(status) + "】#" + ticket.getId();
+            String title = "【" + productName() + " 工单" + formatStatusZh(status) + "】#" + ticket.getId();
 
             // 2. 企业微信推送：精准推送给工单创建人 (申请人)
             if (config != null && config.getWechat() != null && Boolean.TRUE.equals(config.getWechat().getEnabled())) {
@@ -141,7 +154,7 @@ public class NotificationService {
 
             // 1. 构建催办专属加急卡片
             String urgeMarkdown = buildUrgeMarkdownMessage(ticket, urgerName, urgeReason);
-            String title = "【⏰ 加急催办】wmDB 变更工单 #" + ticket.getId() + " 待您审批";
+            String title = "【⏰ 加急催办】" + productName() + " 变更工单 #" + ticket.getId() + " 待您审批";
 
             // 2. 企业微信：向所有当前节点待审批人 ERP 发送加急提醒
             if (config != null && config.getWechat() != null && Boolean.TRUE.equals(config.getWechat().getEnabled())) {
@@ -179,7 +192,7 @@ public class NotificationService {
         String applicantDesc = ticket.getApplicantName() != null ? ticket.getApplicantName() : (ticket.getApplicantIdCard() != null ? ticket.getApplicantIdCard() : "申请人");
 
         StringBuilder sb = new StringBuilder();
-        sb.append("### 【wmDB 工单变更进度提醒】\n");
+        sb.append("### 【").append(productName()).append(" 工单变更进度提醒】\n");
         sb.append("> **工单编号**：#").append(ticket.getId()).append(" (").append(ticket.getBusinessKey() != null ? ticket.getBusinessKey() : "-").append(")\n");
         sb.append("> **工单类型**：<font color=\"comment\">").append(typeDesc).append("</font>\n");
         sb.append("> **目标数据库**：<font color=\"info\">").append(dbDesc).append("</font>\n");
@@ -202,7 +215,7 @@ public class NotificationService {
         sb.append("> ⛓️ **当前审批流全流程进度**：\n");
         sb.append(workflowChain).append("\n");
 
-        sb.append("请登录 [wmDB 完美数据库平台](http://localhost:5173/ticket/").append(ticket.getId()).append(") 查看详情与跟踪进度。");
+        sb.append("请登录 [").append(productName()).append("](").append(ticketDetailUrl(ticket.getId())).append(") 查看详情与跟踪进度。");
         return sb.toString();
     }
 
@@ -216,7 +229,7 @@ public class NotificationService {
         String reasonText = StringUtils.hasText(urgeReason) ? urgeReason : "生产变更窗口临近，请审批人尽快协助审核";
 
         StringBuilder sb = new StringBuilder();
-        sb.append("### 【⏰ wmDB 变更工单加急催办提醒】\n");
+        sb.append("### 【⏰ ").append(productName()).append(" 变更工单加急催办提醒】\n");
         sb.append("> **工单编号**：#").append(ticket.getId()).append(" (").append(ticket.getBusinessKey() != null ? ticket.getBusinessKey() : "-").append(")\n");
         sb.append("> **工单类型**：<font color=\"comment\">").append(typeDesc).append("</font>\n");
         sb.append("> **目标数据库**：<font color=\"info\">").append(dbDesc).append("</font>\n");
@@ -227,7 +240,7 @@ public class NotificationService {
         sb.append("> ⛓️ **审批流流转状态**：\n");
         sb.append(buildWorkflowChainVisualization(ticket, ticket.getStatus())).append("\n");
 
-        sb.append("请审核人尽快点击 [👉 立即进入工单审批](http://localhost:5173/ticket/").append(ticket.getId()).append(") 进行处理。");
+        sb.append("请审核人尽快点击 [👉 立即进入工单审批](").append(ticketDetailUrl(ticket.getId())).append(") 进行处理。");
         return sb.toString();
     }
 

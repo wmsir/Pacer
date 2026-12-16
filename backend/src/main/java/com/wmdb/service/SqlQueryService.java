@@ -271,10 +271,61 @@ public class SqlQueryService {
                     .rows(new ArrayList<>())
                     .totalRows(0)
                     .durationMs(duration)
-                    .errorMessage("查询执行失败，请检查 SQL 语法与表权限")
+                    .errorMessage(sanitizeDbError(e))
                     .routeNode(isRoutedToSlave ? "SLAVE" : "MASTER")
                     .build();
         }
+    }
+
+    /**
+     * U1: 将底层数据库异常脱敏（去除 JDBC URL、密码、内网 IP/端口与 Java 堆栈）后返回可读的真实错误与修复提示。
+     */
+    public static String sanitizeDbError(Throwable e) {
+        if (e == null) {
+            return "查询执行失败，请检查 SQL 语法与表权限";
+        }
+        Throwable root = e;
+        while (root.getCause() != null && root.getCause() != root) {
+            if (root instanceof java.sql.SQLException) {
+                break;
+            }
+            root = root.getCause();
+        }
+        String raw = root.getMessage();
+        if (raw == null || raw.isBlank()) {
+            raw = e.getMessage();
+        }
+        if (raw == null || raw.isBlank()) {
+            return "查询执行失败，请检查 SQL 语法、表名与实例连通性";
+        }
+        // 脱敏敏感连接串、密码、IP:端口
+        String cleaned = raw.replaceAll("jdbc:[a-zA-Z0-9:_\\-/.@?=&%]+", "[jdbc-url]")
+                .replaceAll("(?i)(password|pwd|secret)\\s*=\\s*[^\\s,;'\"]+", "$1=***")
+                .replaceAll("\\b(?:\\d{1,3}\\.){3}\\d{1,3}(?::\\d+)?\\b", "[db-host]")
+                .replaceAll("[\\r\\n]+", " ")
+                .trim();
+        if (cleaned.length() > 220) {
+            cleaned = cleaned.substring(0, 220) + "...";
+        }
+
+        String lower = cleaned.toLowerCase(Locale.ROOT);
+        String hint;
+        if (lower.contains("doesn't exist") || lower.contains("does not exist") || lower.contains("ora-00942")) {
+            hint = "目标表或视图不存在，请确认已选中正确数据库并检查表名拼写";
+        } else if (lower.contains("unknown column") || lower.contains("column") && lower.contains("does not exist") || lower.contains("ora-00904")) {
+            hint = "查询字段不存在，请检查列名拼写或表别名";
+        } else if (lower.contains("command denied") || lower.contains("permission denied") || lower.contains("access denied")) {
+            hint = "数据库账号权限不足，请联系 DBA 核查只读权限";
+        } else if (lower.contains("syntax") || lower.contains("ora-00933") || lower.contains("ora-00936")) {
+            hint = "SQL 语法错误，请对照报错位置检查关键字与括号";
+        } else if (lower.contains("timeout") || lower.contains("cancelled") || lower.contains("canceled") || lower.contains("max_execution_time")) {
+            hint = "查询执行超时，请缩小查询范围、补充索引条件或调小 LIMIT";
+        } else if (lower.contains("communications link failure") || lower.contains("connection refused") || lower.contains("could not connect")) {
+            hint = "目标数据库连接中断或不可达，请检查实例状态";
+        } else {
+            hint = "数据库返回错误";
+        }
+        return hint + "：" + cleaned;
     }
 
     private String resolveOpType(String sql) {

@@ -6,7 +6,7 @@
       <div class="brand-header" @click="router.push('/dashboard')">
         <div class="brand-logo-icon" aria-hidden="true">骥</div>
         <div class="brand-text-wrap" v-if="!isCollapse">
-          <div class="brand-title">稳骥 PacerSQL</div>
+          <div class="brand-title">{{ brandingState.productName }}</div>
         </div>
       </div>
 
@@ -178,11 +178,11 @@
       <!-- 现代化精致 Header -->
       <el-header class="layout-header">
         <div class="header-left">
-          <!-- 返回门户快捷入口（鸿蒙 PC 客户端不显示站外门户跳转） -->
-          <template v-if="!inHarmony">
-            <a href="/" class="portal-return-link" title="返回 FWPT 统一门户">
+          <!-- 返回官网快捷入口（仅配置了企业官网时显示） -->
+          <template v-if="!inHarmony && brandingState.website">
+            <a :href="brandingState.website" target="_blank" rel="noopener noreferrer" class="portal-return-link" title="访问官网">
               <el-icon><Back /></el-icon>
-              <span>门户</span>
+              <span>官网</span>
             </a>
             <span class="header-split" aria-hidden="true"></span>
           </template>
@@ -471,6 +471,7 @@ import { useUserStore } from '../store/user'
 import request from '../utils/request'
 import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
 import { isHarmonyRuntime } from '../utils/harmony'
+import { brandingState, loadPublicConfig } from '../utils/branding'
 import {
   ArrowDown,
   Odometer,
@@ -927,6 +928,7 @@ const handleUserCommand = (cmd: string) => {
 }
 
 onMounted(() => {
+  void loadPublicConfig()
   userStore.fetchUserInfo()
   handleResponsiveSidebar()
   fetchPendingApprovals()

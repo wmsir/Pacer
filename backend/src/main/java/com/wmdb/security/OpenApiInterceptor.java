@@ -1,10 +1,13 @@
 package com.wmdb.security;
 
 import com.wmdb.config.TenantContextHolder;
+import com.wmdb.service.OpenApiKeyService;
 import com.wmdb.utils.BoundedTtlCache;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
 
@@ -12,26 +15,29 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Locale;
+import java.util.Set;
 
 /**
- * OpenAPI 强签名鉴权拦截器
+ * OpenAPI 强签名鉴权拦截器（B17 / S5）
  * <p>
- * 1. 从配置映射 (wmdb.openapi.clients.*) 查找已授权客户端 AK -> SK 与租户，未知 Key 一律拒绝；
- * 2. 对规范载荷 (METHOD\nPATH\nQUERY\nTIMESTAMP\nNONCE) 计算 HMAC-SHA256；
- *    带请求体的接口另需 X-Content-SHA256（请求体的 SHA-256 十六进制），此时规范载荷末尾追加 "\n" + 该值，
- *    控制器再核对它与实际请求体一致，保证请求体不能被篡改；
- * 3. 校验 5 分钟时间窗口 + 有界 TTL Nonce 防重放缓存；
- * 4. 使用 MessageDigest.isEqual 恒定时间比对签名，并将客户端租户与主体绑定至请求上下文。
+ * 1. 优先从数据库管理的 OpenApiKeyService 查找（支持在线创建、轮换、吊销、权限范围、IP/CIDR 白名单与有效期），
+ *    同时向后兼容配置文件 wmdb.openapi.clients.*；
+ * 2. 对规范载荷 (METHOD\nPATH\nQUERY\nTIMESTAMP\nNONCE[\nBODY_SHA256]) 计算 HMAC-SHA256；
+ *    带请求体的写接口强制要求 X-Content-SHA256 并纳入签名；
+ * 3. 校验 5 分钟时间窗 + Redis 分布式 Nonce 防重放（无 Redis 时自动降级有界本地 TTL 缓存）；
+ * 4. 校验端点所需 Scope 与来源 IP 白名单，通过后绑定租户与主体至请求上下文。
  * </p>
  */
+@Slf4j
 @Component
-@RequiredArgsConstructor
 public class OpenApiInterceptor implements HandlerInterceptor {
 
     public static final String ATTR_CLIENT_KEY = "OPENAPI_CLIENT_KEY";
     public static final String ATTR_TENANT_ID = "OPENAPI_TENANT_ID";
     public static final String ATTR_PRINCIPAL = "OPENAPI_PRINCIPAL";
+    public static final String ATTR_SCOPES = "OPENAPI_SCOPES";
     /** 已纳入签名的请求体 SHA-256（小写十六进制）；请求未带 X-Content-SHA256 时为空 */
     public static final String ATTR_BODY_SHA256 = "OPENAPI_BODY_SHA256";
 
@@ -40,8 +46,23 @@ public class OpenApiInterceptor implements HandlerInterceptor {
     private static final int MAX_NONCE_CACHE_SIZE = 50_000;
 
     private final OpenApiProperties openApiProperties;
+    private final OpenApiKeyService openApiKeyService;
+    private final StringRedisTemplate stringRedisTemplate;
     private final BoundedTtlCache<String, Boolean> nonceReplayCache =
             new BoundedTtlCache<>(MAX_NONCE_CACHE_SIZE, NONCE_TTL_MILLIS);
+
+    public OpenApiInterceptor(OpenApiProperties openApiProperties) {
+        this(openApiProperties, null, null);
+    }
+
+    @Autowired
+    public OpenApiInterceptor(OpenApiProperties openApiProperties,
+                              @Autowired(required = false) OpenApiKeyService openApiKeyService,
+                              @Autowired(required = false) StringRedisTemplate stringRedisTemplate) {
+        this.openApiProperties = openApiProperties;
+        this.openApiKeyService = openApiKeyService;
+        this.stringRedisTemplate = stringRedisTemplate;
+    }
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
@@ -52,14 +73,15 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         String bodyHash = request.getHeader("X-Content-SHA256");
 
         if (isBlank(accessKey) || isBlank(signature) || isBlank(timestamp) || isBlank(nonce)) {
-            writeUnauthorized(response, "OpenAPI 缺少认证信息（需提供 X-Access-Key、X-Signature、X-Timestamp、X-Nonce）");
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220",
+                    "OpenAPI 缺少认证信息（需提供 X-Access-Key、X-Signature、X-Timestamp、X-Nonce）");
             return false;
         }
 
         String trimmedAk = accessKey.trim();
         String trimmedNonce = nonce.trim();
         if (trimmedNonce.length() < 8 || trimmedNonce.length() > 128) {
-            writeUnauthorized(response, "OpenAPI Nonce 格式非法");
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220", "OpenAPI Nonce 格式非法");
             return false;
         }
 
@@ -67,7 +89,8 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         if (!isBlank(bodyHash)) {
             normalizedBodyHash = bodyHash.trim().toLowerCase(Locale.ROOT);
             if (!normalizedBodyHash.matches("[0-9a-f]{64}")) {
-                writeUnauthorized(response, "OpenAPI X-Content-SHA256 格式非法（需 64 位十六进制）");
+                writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220",
+                        "OpenAPI X-Content-SHA256 格式非法（需 64 位十六进制）");
                 return false;
             }
         }
@@ -76,23 +99,48 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         try {
             reqTime = Long.parseLong(timestamp.trim());
         } catch (NumberFormatException e) {
-            writeUnauthorized(response, "OpenAPI 时间戳格式非法");
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220", "OpenAPI 时间戳格式非法");
             return false;
         }
 
         if (Math.abs(System.currentTimeMillis() - reqTime) > MAX_CLOCK_SKEW_MILLIS) {
-            writeUnauthorized(response, "OpenAPI 请求已过期（超过 5 分钟时间窗）");
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220", "OpenAPI 请求已过期（超过 5 分钟时间窗）");
             return false;
         }
 
-        OpenApiProperties.ClientConfig client = openApiProperties != null && openApiProperties.getClients() != null
-                ? openApiProperties.getClients().get(trimmedAk)
-                : null;
-        if (client == null || !client.isEnabled() || isBlank(client.getSecretKey())) {
-            writeUnauthorized(response, "无效或未授权的 OpenAPI AccessKey");
+        OpenApiKeyService.ResolvedClient client = resolveClient(trimmedAk);
+        if (client == null || isBlank(client.getSecretKey())) {
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220", "无效、已吊销或已过期的 OpenAPI AccessKey");
             return false;
         }
 
+        // 1. 来源 IP 白名单校验
+        String clientIp = request.getRemoteAddr();
+        if (!OpenApiKeyService.isIpAllowed(clientIp, client.getIpWhitelist())) {
+            writeError(response, HttpServletResponse.SC_FORBIDDEN, "A0301",
+                    "OpenAPI 来源 IP（" + clientIp + "）不在该密钥允许的白名单范围内");
+            return false;
+        }
+
+        // 2. 写请求体摘要强制校验（数据库托管密钥或携带非空请求体的写请求必须传 X-Content-SHA256）
+        String methodUpper = request.getMethod() != null ? request.getMethod().toUpperCase(Locale.ROOT) : "GET";
+        boolean isWriteMethod = "POST".equals(methodUpper) || "PUT".equals(methodUpper) || "PATCH".equals(methodUpper);
+        if (isWriteMethod && normalizedBodyHash == null
+                && (client.isDbManaged() || request.getContentLengthLong() > 0)) {
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220",
+                    "OpenAPI 写接口必须提供 X-Content-SHA256 请求体摘要并纳入签名");
+            return false;
+        }
+
+        // 3. 端点权限范围 Scope 校验
+        String requiredScope = resolveRequiredScope(methodUpper, request.getRequestURI());
+        if (requiredScope != null && client.getScopes() != null && !client.getScopes().contains(requiredScope)) {
+            writeError(response, HttpServletResponse.SC_FORBIDDEN, "A0301",
+                    "当前 OpenAPI 密钥缺少所需权限范围: " + requiredScope);
+            return false;
+        }
+
+        // 4. HMAC-SHA256 签名核验
         String canonicalPayload = buildCanonicalPayload(
                 request.getMethod(),
                 request.getRequestURI(),
@@ -106,14 +154,14 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         byte[] expectedBytes = expectedSign.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
         byte[] providedBytes = signature.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
         if (!MessageDigest.isEqual(expectedBytes, providedBytes)) {
-            writeUnauthorized(response, "OpenAPI 签名验证失败");
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220", "OpenAPI 签名验证失败");
             return false;
         }
 
-        // 防重放校验（仅在签名合法后登记 Nonce，防止未认证刷满缓存）
+        // 5. 防重放校验（优先使用 Redis 分布式 SETNX 实现多节点防重放，降级到本地有界 TTL 缓存）
         String replayKey = trimmedAk + ":" + trimmedNonce;
-        if (!nonceReplayCache.putIfAbsent(replayKey, Boolean.TRUE, NONCE_TTL_MILLIS)) {
-            writeUnauthorized(response, "OpenAPI 检测到重放请求 (Nonce 已使用)");
+        if (!registerNonceIfAbsent(replayKey)) {
+            writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "A0220", "OpenAPI 检测到重放请求 (Nonce 已使用)");
             return false;
         }
 
@@ -123,11 +171,67 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         request.setAttribute(ATTR_CLIENT_KEY, trimmedAk);
         request.setAttribute(ATTR_TENANT_ID, tenantId);
         request.setAttribute(ATTR_PRINCIPAL, principal);
+        request.setAttribute(ATTR_SCOPES, client.getScopes());
         if (normalizedBodyHash != null) {
             request.setAttribute(ATTR_BODY_SHA256, normalizedBodyHash);
         }
         TenantContextHolder.setTenantId(tenantId);
+
+        if (client.isDbManaged() && openApiKeyService != null && client.getId() != null) {
+            openApiKeyService.touchLastUsed(client.getId());
+        }
         return true;
+    }
+
+    private OpenApiKeyService.ResolvedClient resolveClient(String accessKey) {
+        if (openApiKeyService != null) {
+            OpenApiKeyService.ResolvedClient dbClient = openApiKeyService.findActiveClient(accessKey);
+            if (dbClient != null) {
+                return dbClient;
+            }
+        }
+        OpenApiProperties.ClientConfig cfg = openApiProperties != null && openApiProperties.getClients() != null
+                ? openApiProperties.getClients().get(accessKey)
+                : null;
+        if (cfg == null || !cfg.isEnabled() || isBlank(cfg.getSecretKey())) {
+            return null;
+        }
+        return OpenApiKeyService.ResolvedClient.builder()
+                .accessKey(accessKey)
+                .secretKey(cfg.getSecretKey())
+                .tenantId(cfg.getTenantId())
+                .principal(cfg.getPrincipal())
+                .scopes(OpenApiKeyService.parseScopes(cfg.getScopes()))
+                .ipWhitelist(cfg.getIpWhitelist())
+                .dbManaged(false)
+                .build();
+    }
+
+    private boolean registerNonceIfAbsent(String replayKey) {
+        if (stringRedisTemplate != null) {
+            try {
+                Boolean ok = stringRedisTemplate.opsForValue()
+                        .setIfAbsent("pacer:openapi:nonce:" + replayKey, "1", Duration.ofMillis(NONCE_TTL_MILLIS));
+                if (ok != null) {
+                    return ok;
+                }
+            } catch (Exception e) {
+                log.debug("[OpenAPI] Redis 防重放写入不可用，回退本地缓存: {}", e.getMessage());
+            }
+        }
+        return nonceReplayCache.putIfAbsent(replayKey, Boolean.TRUE, NONCE_TTL_MILLIS);
+    }
+
+    public static String resolveRequiredScope(String method, String uri) {
+        if (uri == null) return null;
+        String lower = uri.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("/api/v1/openapi/instances")) {
+            return "instances:read";
+        }
+        if (lower.startsWith("/api/v1/openapi/tickets") || lower.startsWith("/api/v1/openapi/ticket/")) {
+            return "GET".equalsIgnoreCase(method) ? "tickets:read" : "tickets:write";
+        }
+        return null;
     }
 
     @Override
@@ -178,10 +282,10 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         }
     }
 
-    private static void writeUnauthorized(HttpServletResponse response, String message) throws Exception {
-        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+    private static void writeError(HttpServletResponse response, int httpStatus, String code, String message) throws Exception {
+        response.setStatus(httpStatus);
         response.setContentType("application/json;charset=UTF-8");
-        response.getWriter().write("{\"code\":\"A0220\", \"message\":\"" + message + "\"}");
+        response.getWriter().write("{\"code\":\"" + code + "\", \"message\":\"" + message.replace("\"", "'") + "\"}");
     }
 
     private static boolean isBlank(String s) {

@@ -5,6 +5,7 @@ import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.statement.SQLDeleteStatement;
 import com.alibaba.druid.sql.ast.statement.SQLSelectStatement;
 import com.alibaba.druid.sql.ast.statement.SQLUpdateStatement;
+import com.wmdb.exception.BusinessException;
 import com.wmdb.model.DbInstance;
 import org.springframework.stereotype.Component;
 
@@ -12,38 +13,28 @@ import java.util.List;
 
 /**
  * 达梦 (DaMeng) 引擎插件实现类
- * <p>
- * 实现针对达梦数据库方言的 AST 语法分析与拦截校验。
- * </p>
- *
- * @author wm
  */
 @Component
 public class DmEngineImpl implements DbEnginePlugin {
 
     @Override
     public void preCheck(String script) {
-        // Since Druid doesn't have an explicit DM DbType natively in all versions,
-        // Oracle dialect is often fully compatible with DM SQL parsing logic for DML.
         com.alibaba.druid.DbType dbType = com.alibaba.druid.DbType.oracle;
         List<SQLStatement> statements = SQLUtils.parseStatements(script, dbType);
 
         for (SQLStatement stmt : statements) {
-            if (stmt instanceof SQLUpdateStatement) {
-                SQLUpdateStatement updateStmt = (SQLUpdateStatement) stmt;
+            if (stmt instanceof SQLUpdateStatement updateStmt) {
                 if (updateStmt.getWhere() == null) {
-                    throw new RuntimeException("AST Error [DM]: UPDATE statement without WHERE clause is strictly prohibited.");
+                    throw new BusinessException("A0400", "SQL 审核未通过（达梦）：严禁执行无 WHERE 条件的 UPDATE 语句（建议：请补充主键或索引过滤条件）");
                 }
-            } else if (stmt instanceof SQLDeleteStatement) {
-                SQLDeleteStatement deleteStmt = (SQLDeleteStatement) stmt;
+            } else if (stmt instanceof SQLDeleteStatement deleteStmt) {
                 if (deleteStmt.getWhere() == null) {
-                    throw new RuntimeException("AST Error [DM]: DELETE statement without WHERE clause is strictly prohibited.");
+                    throw new BusinessException("A0400", "SQL 审核未通过（达梦）：严禁执行无 WHERE 条件的 DELETE 语句（建议：请补充明确的 WHERE 条件）");
                 }
             } else if (stmt instanceof SQLSelectStatement) {
-                // Simplified basic check for "SELECT *"
                 String stmtString = SQLUtils.toSQLString(stmt, dbType).toUpperCase();
                 if (stmtString.contains("SELECT *")) {
-                    throw new RuntimeException("AST Error [DM]: SELECT * is prohibited for performance reasons.");
+                    throw new BusinessException("A0400", "SQL 审核未通过（达梦）：禁止使用 SELECT *（建议：请显式列出所需查询字段）");
                 }
             }
         }

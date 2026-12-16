@@ -186,12 +186,12 @@ public class OpenApiController {
     public Result<Map<String, Object>> getTicket(@PathVariable("id") Long ticketId, HttpServletRequest request) {
         String principal = principalOf(request);
         if (principal == null) {
-            return Result.error("A0220", "OpenAPI client authentication required");
+            return Result.error("A0220", "开放接口鉴权失败，请提供有效的签名请求头");
         }
         Map<String, Object> detailMap = ticketService.getTicketDetail(ticketId, principal);
         SqlTicket ticket = detailMap != null ? (SqlTicket) detailMap.get("ticket") : null;
         if (ticket == null || !sameTenant(request, ticket)) {
-            return Result.error("A0403", "Ticket not found or access denied");
+            return Result.error("A0403", "工单不存在或当前开放接口账号无权访问");
         }
         Map<String, Object> out = ticketSummary(ticket);
         Object detailObj = detailMap.get("detail");
@@ -214,18 +214,18 @@ public class OpenApiController {
                                                        HttpServletRequest request) {
         String authenticatedPrincipal = principalOf(request);
         if (authenticatedPrincipal == null) {
-            return Result.error("A0220", "OpenAPI client authentication required");
+            return Result.error("A0220", "开放接口鉴权失败，请提供有效的签名请求头");
         }
 
         // 强制使用验签绑定的客户端主体，防止越权伪造 applicantId
         Map<String, Object> detailMap = ticketService.getTicketDetail(ticketId, authenticatedPrincipal);
         if (detailMap == null || detailMap.get("ticket") == null) {
-            return Result.error("A0403", "Ticket not found or access denied");
+            return Result.error("A0403", "工单不存在或当前开放接口账号无权访问");
         }
 
         SqlTicket ticket = (SqlTicket) detailMap.get("ticket");
         if (!sameTenant(request, ticket)) {
-            return Result.error("A0403", "Ticket not found or access denied");
+            return Result.error("A0403", "工单不存在或当前开放接口账号无权访问");
         }
 
         return Result.success(Map.of(

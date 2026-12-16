@@ -6,10 +6,13 @@ import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.QrLoginDTO;
 import com.wmdb.model.SysUser;
 import com.wmdb.model.SysUserDTO;
+import com.wmdb.security.DevProfileSafetyGuard;
 import com.wmdb.security.JwtUtils;
 import com.wmdb.utils.BoundedTtlCache;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -34,11 +37,21 @@ public class QrLoginService {
     @Value("${spring.profiles.active:prod}")
     private String activeProfile;
 
+    @Autowired(required = false)
+    private DevProfileSafetyGuard devProfileSafetyGuard;
+
     private boolean isDevEnvironment() {
         if (activeProfile == null) return false;
         return Arrays.stream(activeProfile.split(","))
                 .map(String::trim)
                 .anyMatch(p -> "dev".equalsIgnoreCase(p) || "local".equalsIgnoreCase(p));
+    }
+
+    private boolean isDevShortcutAllowed(HttpServletRequest request) {
+        if (devProfileSafetyGuard != null) {
+            return devProfileSafetyGuard.isDevShortcutAllowed(request);
+        }
+        return isDevEnvironment() && DevProfileSafetyGuard.isLoopbackRequest(request);
     }
 
     private final BoundedTtlCache<String, QrSession> qrCache = new BoundedTtlCache<>(10_000, QR_TTL_MILLIS);
@@ -135,11 +148,15 @@ public class QrLoginService {
     }
 
     /**
-     * 模拟移动端扫码与确认授权（仅限 dev/local 开发测试环境，且需显式指定账号）
+     * 模拟移动端扫码与确认授权（B18：仅限 dev/local 开发测试环境且来源必须为本机回环地址）
      */
     public QrLoginDTO mockScanAndConfirm(String qrKey, String account) {
-        if (!isDevEnvironment()) {
-            throw new BusinessException("A0301", "生产环境已禁用模拟扫码授权");
+        return mockScanAndConfirm(qrKey, account, null);
+    }
+
+    public QrLoginDTO mockScanAndConfirm(String qrKey, String account, HttpServletRequest request) {
+        if (!isDevShortcutAllowed(request)) {
+            throw new BusinessException("A0301", "生产环境或非本机来源已禁用模拟扫码授权");
         }
         QrSession session = qrKey != null ? qrCache.get(qrKey) : null;
         if (session == null) {

@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f6f6f7" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)" />
-    <meta name="description" content="稳骥 PacerSQL - 企业级数据库协同治理与高可用变更自治云平台，支持多云混合架构、SQL 防火墙、智能工单与数据脱敏。" />
+    <meta name="description" content="稳骥 Pacer - 企业级数据库协同治理与安全变更平台，支持多云混合架构、SQL 审核、智能工单与动态脱敏。" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <title>稳骥 PacerSQL - 企业级数据库协同治理与高可用变更自治云平台 (fwpt.cn)</title>
+    <title>稳骥 Pacer - 企业级数据库协同治理与安全变更平台</title>
     <!-- PACER_WEB_ONLY_START -->
     <style>
       /* 只在登录页显示（路由切换时给 body 加 route-login），关闭后记住 */
@@ -59,10 +59,11 @@
     <script>
       try {
         var isHarmonyEnv = Boolean(window.__PACER_HARMONY__) || /openharmony|harmonyos/i.test(navigator.userAgent || '');
-        if (isHarmonyEnv || localStorage.getItem('pacer_assistant_dismissed') === '1') {
+        var isOfficialFwptHost = /(^|\.)fwpt\.cn$/i.test(window.location.hostname || '');
+        if (isHarmonyEnv || !isOfficialFwptHost || localStorage.getItem('pacer_assistant_dismissed') === '1') {
           document.body.classList.add('assistant-dismissed');
         }
-        if (isHarmonyEnv) {
+        if (isHarmonyEnv || !isOfficialFwptHost) {
           var pill = document.getElementById('pacerGlobalAssistant');
           if (pill && pill.parentNode) pill.parentNode.removeChild(pill);
         }

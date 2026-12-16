@@ -6,6 +6,7 @@ import com.wmdb.license.LicenseService;
 import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.RegisterRequestDTO;
 import com.wmdb.model.SysUser;
+import com.wmdb.security.DevProfileSafetyGuard;
 import com.wmdb.security.JwtBlacklistService;
 import com.wmdb.security.JwtTokenResolver;
 import com.wmdb.security.JwtTokenResolver.ResolvedPrincipal;
@@ -13,6 +14,7 @@ import com.wmdb.security.JwtUtils;
 import com.wmdb.security.SmUtils;
 import com.wmdb.security.VerificationCodeStore;
 import com.wmdb.utils.BoundedTtlCache;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -57,11 +59,44 @@ public class AuthService {
     @Value("${wmdb.auth.allow-unverified-register:false}")
     private boolean allowUnverifiedRegister;
 
+    @Value("${wmdb.auth.allow-self-register:false}")
+    private boolean allowSelfRegisterProperty;
+
+    @Autowired(required = false)
+    private SmsDeliveryService smsDeliveryService;
+
+    @Autowired(required = false)
+    private BrandingService brandingService;
+
+    @Autowired(required = false)
+    private DevProfileSafetyGuard devProfileSafetyGuard;
+
     public boolean isDevEnvironment() {
         if (activeProfile == null) return false;
         return Arrays.stream(activeProfile.split(","))
                 .map(String::trim)
                 .anyMatch(p -> "dev".equalsIgnoreCase(p) || "local".equalsIgnoreCase(p));
+    }
+
+    public boolean isDevShortcutAllowed(HttpServletRequest request) {
+        if (devProfileSafetyGuard != null) {
+            return devProfileSafetyGuard.isDevShortcutAllowed(request);
+        }
+        return isDevEnvironment() && DevProfileSafetyGuard.isLoopbackRequest(request);
+    }
+
+    public boolean isSelfRegisterAllowed() {
+        if (brandingService != null) {
+            return brandingService.isAllowSelfRegister();
+        }
+        return allowSelfRegisterProperty;
+    }
+
+    public boolean isSmsAvailable(HttpServletRequest request) {
+        if (smsDeliveryService != null && smsDeliveryService.isSmsConfigured()) {
+            return true;
+        }
+        return isDevShortcutAllowed(request);
     }
 
     private final JwtUtils jwtUtils;
@@ -125,40 +160,68 @@ public class AuthService {
     }
 
     /**
-     * 发送手机短信验证码
+     * 发送手机短信验证码（B10 / B18：生产环境走真实云短信网关，未配置时明确报错；dev 固定 123456 仅限本机回环请求）
      */
     public String sendSmsCode(String phone) {
+        return sendSmsCode(phone, null);
+    }
+
+    public String sendSmsCode(String phone, HttpServletRequest request) {
         if (phone == null || !PHONE_PATTERN.matcher(phone.trim()).matches()) {
-            throw new BusinessException("A0400", "请输入正确的11位手机号码");
+            throw new BusinessException("A0400", "请输入正确的 11 位手机号码");
         }
         String normalizedPhone = phone.trim();
-        String code = isDevEnvironment() ? "123456" : String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
+        boolean devLocalMock = isDevShortcutAllowed(request);
+        boolean smsConfigured = smsDeliveryService != null && smsDeliveryService.isSmsConfigured();
+
+        if (!smsConfigured && !devLocalMock) {
+            throw new BusinessException("A0400", "系统未配置短信服务商，暂不支持手机验证码登录，请使用账号密码登录或联系管理员配置阿里云/腾讯云短信");
+        }
+
+        String code = (devLocalMock && !smsConfigured)
+                ? "123456"
+                : String.format("%06d", SECURE_RANDOM.nextInt(1_000_000));
         verificationCodeStore.storeSmsCode(normalizedPhone, code);
 
-        if (isDevEnvironment()) {
-            log.info("[DEV SMS OTP] phone={}, code={} (TTL 5m)", normalizedPhone, code);
+        if (smsConfigured) {
+            SmsDeliveryService.SmsSendResult sendResult = smsDeliveryService.sendOtp(normalizedPhone, code);
+            if (!sendResult.success()) {
+                verificationCodeStore.invalidateSmsCode(normalizedPhone);
+                throw new BusinessException("A0500", "短信验证码发送失败：" + sendResult.message());
+            }
+            log.info("[SMS OTP] 已通过云短信通道发送 5 分钟动态验证码");
         } else {
-            log.info("[SMS OTP] Generated 5-minute verification code");
+            log.info("[DEV LOCAL SMS OTP] phone={}, code={} (TTL 5m, loopback only)", normalizedPhone, code);
         }
         return code;
     }
 
     /**
-     * 手机验证码快速登录
+     * 手机验证码快速登录（B10 / B15 / B18）
      */
     public String loginByPhone(String phone, String code) {
+        return loginByPhone(phone, code, null);
+    }
+
+    public String loginByPhone(String phone, String code, HttpServletRequest request) {
         if (phone == null || !PHONE_PATTERN.matcher(phone.trim()).matches()) {
             throw new BusinessException("A0400", "手机号码格式不正确");
         }
         if (code == null || code.trim().isEmpty()) {
             throw new BusinessException("A0400", "请输入验证码");
         }
+        boolean devLocalMock = isDevShortcutAllowed(request);
+        boolean smsConfigured = smsDeliveryService != null && smsDeliveryService.isSmsConfigured();
+        if (!smsConfigured && !devLocalMock) {
+            throw new BusinessException("A0400", "系统未配置短信服务商，暂不支持手机验证码登录");
+        }
+
         String normalizedPhone = phone.trim();
         String trimmedCode = code.trim();
         String lockoutKey = "phone:" + normalizedPhone;
         checkAccountNotLocked(lockoutKey);
 
-        boolean codeValid = verificationCodeStore.verifyAndConsumeSmsCode(normalizedPhone, trimmedCode, isDevEnvironment());
+        boolean codeValid = verificationCodeStore.verifyAndConsumeSmsCode(normalizedPhone, trimmedCode, devLocalMock);
         if (!codeValid) {
             int failures = recordLoginFailure(lockoutKey);
             if (failures >= MAX_LOGIN_FAILURES) {
@@ -170,6 +233,9 @@ public class AuthService {
 
         SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("phone", normalizedPhone).last("LIMIT 1"));
         if (user == null) {
+            if (!isSelfRegisterAllowed()) {
+                throw new BusinessException("A0403", "该手机号未绑定平台账号，且系统已关闭自助注册，请联系管理员添加账号");
+            }
             licenseService.checkUserQuota();
             String generatedUsername = "u_" + normalizedPhone;
             String randomBcrypt = passwordEncoder.encode(UUID.randomUUID().toString());
@@ -347,6 +413,13 @@ public class AuthService {
      * 多渠道用户注册（严格格式校验、跨列唯一性校验、生产关闭未验证自动注册、BCrypt 存密、JWT sub=canonical username）
      */
     public String register(RegisterRequestDTO req) {
+        return register(req, null);
+    }
+
+    public String register(RegisterRequestDTO req, HttpServletRequest request) {
+        if (!isSelfRegisterAllowed()) {
+            throw new BusinessException("A0403", "系统已关闭员工自助注册，请联系管理员在「用户管理」中为您创建账号");
+        }
         if (req == null) {
             throw new BusinessException("A0400", "注册参数不能为空");
         }
@@ -380,18 +453,21 @@ public class AuthService {
             if (req.getCode() == null || req.getCode().trim().isEmpty()) {
                 throw new BusinessException("A0400", "请输入发送到您邮箱的 6 位安全验证码");
             }
-            if (!verificationCodeStore.verifyAndConsumeEmailCode(email, req.getCode().trim(), isDevEnvironment())) {
+            if (!verificationCodeStore.verifyAndConsumeEmailCode(email, req.getCode().trim(), isDevShortcutAllowed(request))) {
                 throw new BusinessException("A0400", "邮箱验证码错误或已失效，请重新获取并核验");
             }
             emailVerified = 1;
         } else if ("PHONE".equals(regType)) {
+            if (!isSmsAvailable(request)) {
+                throw new BusinessException("A0400", "系统未配置短信服务商，暂不支持手机号注册");
+            }
             if (phone == null || !PHONE_PATTERN.matcher(phone).matches()) {
                 throw new BusinessException("A0400", "请输入正确的 11 位手机号码");
             }
             if (req.getCode() == null || req.getCode().trim().isEmpty()) {
                 throw new BusinessException("A0400", "请输入手机短信验证码");
             }
-            if (!verificationCodeStore.verifyAndConsumeSmsCode(phone, req.getCode().trim(), isDevEnvironment())) {
+            if (!verificationCodeStore.verifyAndConsumeSmsCode(phone, req.getCode().trim(), isDevShortcutAllowed(request))) {
                 throw new BusinessException("A0400", "手机短信验证码错误或已失效，请重新获取");
             }
             phoneVerified = 1;
@@ -405,9 +481,6 @@ public class AuthService {
         // 严格格式校验 phone / email / idCard（杜绝把 "admin" 等用户名塞入 idCard/phone）
         if (phone != null && !PHONE_PATTERN.matcher(phone).matches()) {
             throw new BusinessException("A0400", "手机号格式不合法，请输入 11 位有效手机号");
-        }
-        if (email != null && email.endsWith("@fwpt.cn") && !"EMAIL".equals(regType)) {
-            email = null;
         }
         if (email != null && !EMAIL_PATTERN.matcher(email).matches()) {
             throw new BusinessException("A0400", "电子邮箱格式不合法");
@@ -481,6 +554,10 @@ public class AuthService {
      * 通过邮箱或手机验证码重置登录密码（使用 BCrypt 哈希存储）
      */
     public void resetPasswordWithEmail(String target, String code, String newPassword) {
+        resetPasswordWithEmail(target, code, newPassword, null);
+    }
+
+    public void resetPasswordWithEmail(String target, String code, String newPassword, HttpServletRequest request) {
         if (target == null || target.trim().isEmpty()) {
             throw new BusinessException("A0400", "请输入绑定的电子邮箱或手机号码");
         }
@@ -494,6 +571,7 @@ public class AuthService {
         String trimCode = code.trim();
         String trimTarget = target.trim();
         boolean isEmail = trimTarget.contains("@");
+        boolean devLocalMock = isDevShortcutAllowed(request);
 
         List<SysUser> users;
         if (isEmail) {
@@ -503,7 +581,7 @@ public class AuthService {
             }
             String resetLockKey = "reset:email:" + trimEmail;
             checkAccountNotLocked(resetLockKey);
-            if (!verificationCodeStore.verifyAndConsumeEmailCode(trimEmail, trimCode, isDevEnvironment())) {
+            if (!verificationCodeStore.verifyAndConsumeEmailCode(trimEmail, trimCode, devLocalMock)) {
                 int failures = recordLoginFailure(resetLockKey);
                 if (failures >= MAX_LOGIN_FAILURES) {
                     verificationCodeStore.invalidateEmailCode(trimEmail);
@@ -513,7 +591,7 @@ public class AuthService {
             clearLoginFailures(resetLockKey);
             users = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("email", trimEmail));
             if (users == null || users.isEmpty()) {
-                throw new BusinessException("A0404", "未找到与该邮箱绑定的通行证账号");
+                throw new BusinessException("A0404", "未找到与该邮箱绑定的系统账号");
             }
         } else {
             if (!PHONE_PATTERN.matcher(trimTarget).matches()) {
@@ -521,7 +599,7 @@ public class AuthService {
             }
             String resetLockKey = "reset:phone:" + trimTarget;
             checkAccountNotLocked(resetLockKey);
-            if (!verificationCodeStore.verifyAndConsumeSmsCode(trimTarget, trimCode, isDevEnvironment())) {
+            if (!verificationCodeStore.verifyAndConsumeSmsCode(trimTarget, trimCode, devLocalMock)) {
                 int failures = recordLoginFailure(resetLockKey);
                 if (failures >= MAX_LOGIN_FAILURES) {
                     verificationCodeStore.invalidateSmsCode(trimTarget);
@@ -531,7 +609,7 @@ public class AuthService {
             clearLoginFailures(resetLockKey);
             users = sysUserMapper.selectList(new QueryWrapper<SysUser>().eq("phone", trimTarget));
             if (users == null || users.isEmpty()) {
-                throw new BusinessException("A0404", "未找到与该手机号绑定的通行证账号");
+                throw new BusinessException("A0404", "未找到与该手机号绑定的系统账号");
             }
         }
 

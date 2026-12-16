@@ -276,6 +276,30 @@ ALTER TABLE workflow_template ADD COLUMN create_time DATETIME DEFAULT CURRENT_TI
 ALTER TABLE workflow_template ADD COLUMN update_time DATETIME DEFAULT CURRENT_TIMESTAMP;
 ALTER TABLE workflow_template ADD COLUMN auto_execute_non_prod TINYINT(1) NOT NULL DEFAULT 0;
 
+-- 开放接口密钥托管表（B17）
+CREATE TABLE IF NOT EXISTS open_api_key (
+  id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  tenant_id varchar(50) NOT NULL DEFAULT '1',
+  name varchar(100) NOT NULL,
+  access_key varchar(64) NOT NULL,
+  secret_key_cipher varchar(512) NOT NULL,
+  principal varchar(100) NOT NULL,
+  scopes varchar(255) DEFAULT 'instances:read,tickets:read,tickets:write',
+  ip_whitelist varchar(500),
+  status int DEFAULT 1,
+  expires_at datetime,
+  last_used_at datetime,
+  created_by varchar(100),
+  created_at datetime DEFAULT CURRENT_TIMESTAMP,
+  updated_at datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_openapi_ak (access_key),
+  KEY idx_openapi_tenant_status (tenant_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+ALTER TABLE sql_audit_log ADD COLUMN executor VARCHAR(100);
+ALTER TABLE sql_audit_log ADD COLUMN execute_time VARCHAR(32);
+ALTER TABLE sql_audit_log ADD COLUMN hash_version INT DEFAULT 1;
+
 -- 查询台收藏 SQL（个人可见，所有版本）
 CREATE TABLE IF NOT EXISTS saved_query (
   id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY,

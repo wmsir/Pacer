@@ -18,6 +18,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.flowable.engine.RuntimeService;
 import org.flowable.engine.TaskService;
 import org.flowable.engine.runtime.ProcessInstance;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -86,6 +87,9 @@ public class TicketService {
     private final DbInstanceService dbInstanceService;
     private final ApplicationEventPublisher eventPublisher;
     private final DataSource dataSource;
+
+    @Autowired(required = false)
+    private AuditChainService auditChainService;
 
     public TicketService(StorageService storageService, MysqlEngineImpl mysqlEnginePlugin,
                          DmEngineImpl dmEnginePlugin, OracleEngineImpl oracleEnginePlugin,
@@ -497,7 +501,7 @@ public class TicketService {
         DbInstance instance = (applicantUser != null)
                 ? dbInstanceService.requireInstanceAccess(instanceId, applicantUser)
                 : dbInstanceMapper.selectById(instanceId);
-        if (instance == null) throw new BusinessException("A0400", "target db instance not found");
+        if (instance == null) throw new BusinessException("A0404", "目标数据库实例不存在或已被删除");
 
         String safeDbName = JdbcUrlSecurityValidator.validateDbName(dbName);
 
@@ -845,12 +849,18 @@ public class TicketService {
                 sqlTicketDetailMapper.updateById(detail);
             }
             sqlTicketMapper.updateById(ticket);
-            SqlAuditLog al = new SqlAuditLog();
-            al.setTicketId(ticketId);
-            al.setExecuteSql("[DBA offline] " + (feedbackNotes != null ? feedbackNotes : "success"));
-            al.setCostTimeMs(cost);
-            al.setStatus("SUCCESS");
-            sqlAuditLogMapper.insert(al);
+            String feedbackSql = "[DBA 线下执行] " + (feedbackNotes != null ? feedbackNotes : "执行成功");
+            if (auditChainService != null) {
+                auditChainService.appendAuditLog(ticketId, operatorPrincipal, feedbackSql, cost, "SUCCESS", null);
+            } else {
+                SqlAuditLog al = new SqlAuditLog();
+                al.setTicketId(ticketId);
+                al.setExecutor(operatorPrincipal);
+                al.setExecuteSql(feedbackSql);
+                al.setCostTimeMs(cost);
+                al.setStatus("SUCCESS");
+                sqlAuditLogMapper.insert(al);
+            }
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "EXECUTED"));
             appendLog(ticketId, operatorPrincipal, opName, "DBA_FEEDBACK", "DBA线下执行节点",
                     "DBA线下执行完成，实际影响 " + rows + " 行" + (feedbackNotes != null ? "; " + feedbackNotes : ""));
@@ -858,18 +868,23 @@ public class TicketService {
                     "DBA线下执行完毕并完成结果反馈，工单已完成合规归档");
         } else {
             ticket.setStatus("FAILED");
-            ticket.setReason((ticket.getReason() != null ? ticket.getReason() + " | " : "") + "[DBA failed: " + (feedbackNotes != null ? feedbackNotes : "interrupted") + "]");
+            ticket.setReason((ticket.getReason() != null ? ticket.getReason() + " | " : "") + "[DBA 线下执行失败: " + (feedbackNotes != null ? feedbackNotes : "执行中断") + "]");
             sqlTicketMapper.updateById(ticket);
-            SqlAuditLog al = new SqlAuditLog();
-            al.setTicketId(ticketId);
-            al.setExecuteSql("[DBA offline failed]");
-            al.setCostTimeMs(cost);
-            al.setStatus("FAILED");
-            al.setErrorTrace(feedbackNotes);
-            sqlAuditLogMapper.insert(al);
+            if (auditChainService != null) {
+                auditChainService.appendAuditLog(ticketId, operatorPrincipal, "[DBA 线下执行失败]", cost, "FAILED", feedbackNotes);
+            } else {
+                SqlAuditLog al = new SqlAuditLog();
+                al.setTicketId(ticketId);
+                al.setExecutor(operatorPrincipal);
+                al.setExecuteSql("[DBA 线下执行失败]");
+                al.setCostTimeMs(cost);
+                al.setStatus("FAILED");
+                al.setErrorTrace(feedbackNotes);
+                sqlAuditLogMapper.insert(al);
+            }
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
             appendLog(ticketId, operatorPrincipal, opName, "DBA_FEEDBACK", "DBA线下执行节点",
-                    "DBA线下执行失败: " + (feedbackNotes != null ? feedbackNotes : "interrupted"));
+                    "DBA线下执行失败: " + (feedbackNotes != null ? feedbackNotes : "执行中断"));
             appendLog(ticketId, "system_archive", "系统自动化归档中心", "ARCHIVE", "变更归档完成节点",
                     "DBA反馈执行失败，工单终止并归档记录");
         }

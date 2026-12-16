@@ -431,8 +431,8 @@
               <el-row :gutter="16">
                 <el-col :span="12">
                   <el-form-item label="报备短信签名 (SignName)">
-                    <el-input v-model="form.sms.signName" placeholder="例如 稳骥云平台、企业数据中心" clearable />
-                    <div class="form-tip">必须与云厂商控制台审核通过的签名完全一致</div>
+                    <el-input v-model="form.sms.signName" placeholder="例如 稳骥Pacer、企业数据中心" clearable />
+                    <div class="form-tip">必须与云厂商控制台审核通过的签名完全一致；未配置真实云厂商凭据时，登录页将自动隐藏手机验证码入口</div>
                   </el-form-item>
                 </el-col>
                 <el-col :span="12">
@@ -584,7 +584,7 @@
         <div class="tab-content-grid">
           <div class="form-section">
             <el-alert
-              title="电话外呼功能定位：用于系统发生 P0 级别严重变更故障、数据库宕机或高危恶意 SQL 阻断时，直接向值班 DBA 与主管发起实时电话呼叫！"
+              title="语音外呼需配置企业可用的 HTTPS 语音/SIP 回调网关地址并保存启用后方可生效；未配置真实网关地址时不会触发伪造呼叫。"
               type="warning"
               :closable="false"
               show-icon
@@ -594,6 +594,10 @@
             <el-form :model="form.voiceCall" label-position="top" label-width="140px">
               <el-form-item label="语音外呼功能启用">
                 <el-switch v-model="form.voiceCall.enabled" active-text="开启电话语音外呼" inactive-text="关闭" />
+              </el-form-item>
+
+              <el-form-item label="语音网关回调端点 URL (HTTPS)">
+                <el-input v-model="form.voiceCall.endpoint" placeholder="https://voice.company.com/api/v1/call" clearable />
               </el-form-item>
 
               <el-form-item label="语音外呼服务提供商">

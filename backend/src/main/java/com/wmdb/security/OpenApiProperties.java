@@ -25,6 +25,8 @@ public class OpenApiProperties {
         private String secretKey;
         private String tenantId = "1";
         private String principal;
+        private String scopes = "instances:read,tickets:read,tickets:write";
+        private String ipWhitelist;
         private boolean enabled = true;
     }
 }

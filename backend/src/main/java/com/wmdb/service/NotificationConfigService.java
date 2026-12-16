@@ -7,6 +7,8 @@ import com.wmdb.security.OutboundUrlValidator;
 import com.wmdb.utils.BoundedTtlCache;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -43,7 +45,18 @@ public class NotificationConfigService {
     private final BoundedTtlCache<String, Long> userPushFrequencyTracker =
             new BoundedTtlCache<>(10_000, 3600_000L);
 
+    @Lazy
+    @Autowired(required = false)
+    private SmsDeliveryService smsDeliveryService;
+
+    @Autowired(required = false)
+    private BrandingService brandingService;
+
     private NotificationConfigDTO currentConfig;
+
+    private String productName() {
+        return brandingService != null ? brandingService.getProductName() : "稳骥 Pacer";
+    }
 
     public synchronized NotificationConfigDTO getConfig() {
         if (currentConfig == null) {
@@ -176,7 +189,8 @@ public class NotificationConfigService {
 
         String channel = request.getChannel() != null ? request.getChannel().toUpperCase(Locale.ROOT) : "WECHAT";
         String target = StringUtils.hasText(request.getTarget()) ? request.getTarget().trim() : "test_user";
-        String content = StringUtils.hasText(request.getMessage()) ? request.getMessage() : "【wmDB 测试】这是一条来自数据库管理平台的通道健康自检消息。";
+        String brand = productName();
+        String content = StringUtils.hasText(request.getMessage()) ? request.getMessage() : "【" + brand + " 测试】这是一条来自数据库治理平台的通道健康自检消息。";
 
         try {
             switch (channel) {
@@ -234,8 +248,8 @@ public class NotificationConfigService {
                     Map<String, Object> payload = Map.of(
                             "msgtype", "markdown",
                             "markdown", Map.of(
-                                    "title", "wmDB 数据库告警通知测试",
-                                    "text", "### 🔔 wmDB 通知通道健康测试\n\n" + content + "\n\n> 发送时间: " + new Date()
+                                    "title", brand + " 数据库告警通知测试",
+                                    "text", "### 🔔 " + brand + " 通知通道健康测试\n\n" + content + "\n\n> 发送时间: " + new Date()
                             )
                     );
 
@@ -270,7 +284,7 @@ public class NotificationConfigService {
                     }
                     outboundUrlValidator.validateOrThrow(webhook);
 
-                    Map<String, Object> payload = buildFeishuCardPayload("【wmDB 飞书通知通道测试】",
+                    Map<String, Object> payload = buildFeishuCardPayload("【" + brand + " 飞书通知通道测试】",
                             "**状态**：正常运行\n**测试内容**：" + content + "\n**发送时间**：" + new Date(), "blue", null, secret);
 
                     HttpURLConnection conn = openSafePostConnection(webhook, "application/json; charset=UTF-8");
@@ -292,10 +306,59 @@ public class NotificationConfigService {
                         response.setMessage("飞书接口调用失败 (HTTP " + code + ")，请核对 Webhook 与加签密钥");
                     }
                 }
-                case "SMS", "VOICE_CALL" -> {
+                case "SMS" -> {
+                    if (smsDeliveryService == null || !smsDeliveryService.isSmsConfigured()) {
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        response.setSuccess(false);
+                        response.setMessage("短信通道尚未完整配置或未开启（需保存并启用阿里云、腾讯云或自定义 HTTP 短信网关参数后再测试）");
+                        return response;
+                    }
+                    if (!StringUtils.hasText(request.getTarget()) || !request.getTarget().trim().matches("^1[3-9]\\d{9}$")) {
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        response.setSuccess(false);
+                        response.setMessage("请输入有效的 11 位测试接收手机号");
+                        return response;
+                    }
+                    SmsDeliveryService.SmsSendResult smsRes = smsDeliveryService.sendTemplateSms(
+                            request.getTarget().trim(), null, Map.of("code", "000000"));
                     response.setLatencyMs(System.currentTimeMillis() - startTime);
-                    response.setSuccess(true);
-                    response.setMessage("通道基础参数校验通过（请结合云服务商控制台确认真实回执）");
+                    response.setSuccess(smsRes.success());
+                    response.setMessage(smsRes.message());
+                }
+                case "VOICE_CALL" -> {
+                    NotificationConfigDTO.VoiceCallConfig vCfg = cfg.getVoiceCall();
+                    String endpoint = vCfg != null ? trimOrEmpty(vCfg.getEndpoint()) : "";
+                    if (vCfg == null || !Boolean.TRUE.equals(vCfg.getEnabled()) || endpoint.isEmpty()) {
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        response.setSuccess(false);
+                        response.setMessage("紧急语音外呼尚未配置真实网关端点或未开启；请填写企业 SIP / 语音回调网关 HTTPS 地址并保存后再测试");
+                        return response;
+                    }
+                    outboundUrlValidator.validateOrThrow(endpoint);
+                    Map<String, Object> voicePayload = Map.of(
+                            "phone", target,
+                            "templateCode", trimOrEmpty(vCfg.getTemplateCode()),
+                            "calledShowNumber", trimOrEmpty(vCfg.getCalledShowNumber()),
+                            "message", content
+                    );
+                    HttpURLConnection conn = openSafePostConnection(endpoint, "application/json; charset=UTF-8");
+                    if (StringUtils.hasText(vCfg.getAccessKeySecret())) {
+                        conn.setRequestProperty("Authorization", "Bearer " + vCfg.getAccessKeySecret());
+                    }
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(objectMapper.writeValueAsString(voicePayload).getBytes(StandardCharsets.UTF_8));
+                    }
+                    int code = conn.getResponseCode();
+                    drainStreamQuietly(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+                    conn.disconnect();
+                    response.setLatencyMs(System.currentTimeMillis() - startTime);
+                    if (code >= 200 && code < 300) {
+                        response.setSuccess(true);
+                        response.setMessage("语音外呼网关请求成功（HTTP " + code + "）");
+                    } else {
+                        response.setSuccess(false);
+                        response.setMessage("语音外呼网关返回 HTTP " + code + "，请核对网关地址与鉴权凭据");
+                    }
                 }
                 default -> {
                     response.setSuccess(false);
@@ -375,13 +438,47 @@ public class NotificationConfigService {
     public void sendSmsMessage(String phone, String templateCode, Map<String, String> templateParams) {
         NotificationConfigDTO cfg = getRawConfig();
         if (cfg.getSms() == null || !Boolean.TRUE.equals(cfg.getSms().getEnabled())) return;
-        log.info("[移动短信服务] 触发短信通知: provider={}, templateCode={}", cfg.getSms().getProvider(), templateCode);
+        if (smsDeliveryService == null || !smsDeliveryService.isSmsConfigured()) {
+            log.warn("[移动短信服务] 短信开关已开但未配置有效厂商凭据，跳过下发");
+            return;
+        }
+        SmsDeliveryService.SmsSendResult res = smsDeliveryService.sendTemplateSms(phone, templateCode, templateParams);
+        if (!res.success()) {
+            log.warn("[移动短信服务] 短信发送失败: provider={}, reason={}", cfg.getSms().getProvider(), res.message());
+        }
     }
 
     public void triggerEmergencyVoiceCall(String phone, String ticketTitle) {
         NotificationConfigDTO cfg = getRawConfig();
-        if (cfg.getVoiceCall() == null || !Boolean.TRUE.equals(cfg.getVoiceCall().getEnabled())) return;
-        log.warn("[紧急电话外呼] 触发语音告警外呼: title={}", ticketTitle);
+        NotificationConfigDTO.VoiceCallConfig vCfg = cfg.getVoiceCall();
+        if (vCfg == null || !Boolean.TRUE.equals(vCfg.getEnabled())) return;
+        String endpoint = trimOrEmpty(vCfg.getEndpoint());
+        if (endpoint.isEmpty()) {
+            log.warn("[紧急电话外呼] 未配置真实语音外呼网关端点，跳过触发: title={}", ticketTitle);
+            return;
+        }
+        try {
+            outboundUrlValidator.validateOrThrow(endpoint);
+            Map<String, Object> payload = Map.of(
+                    "phone", phone != null ? phone : "",
+                    "templateCode", trimOrEmpty(vCfg.getTemplateCode()),
+                    "calledShowNumber", trimOrEmpty(vCfg.getCalledShowNumber()),
+                    "title", ticketTitle != null ? ticketTitle : ""
+            );
+            HttpURLConnection conn = openSafePostConnection(endpoint, "application/json; charset=UTF-8");
+            if (StringUtils.hasText(vCfg.getAccessKeySecret())) {
+                conn.setRequestProperty("Authorization", "Bearer " + vCfg.getAccessKeySecret());
+            }
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(objectMapper.writeValueAsString(payload).getBytes(StandardCharsets.UTF_8));
+            }
+            int code = conn.getResponseCode();
+            drainStreamQuietly(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            conn.disconnect();
+            log.info("[紧急电话外呼] 语音告警网关响应 HTTP {}: title={}", code, ticketTitle);
+        } catch (Exception e) {
+            log.warn("[紧急电话外呼] 调用语音网关失败: {}", e.getMessage());
+        }
     }
 
     public static String escapeCdata(String content) {

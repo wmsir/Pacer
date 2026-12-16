@@ -41,18 +41,17 @@ public class MysqlEngineImpl implements DbEnginePlugin {
             if (stmt instanceof SQLUpdateStatement) {
                 SQLUpdateStatement updateStmt = (SQLUpdateStatement) stmt;
                 if (updateStmt.getWhere() == null) {
-                    throw new BusinessException("A0400", "AST Error: 严禁执行无 WHERE 条件的 UPDATE 语句。");
+                    throw new BusinessException("A0400", "SQL 审核未通过：严禁执行无 WHERE 条件的 UPDATE 语句（建议：请补充主键或索引列过滤条件）");
                 }
             } else if (stmt instanceof SQLDeleteStatement) {
                 SQLDeleteStatement deleteStmt = (SQLDeleteStatement) stmt;
                 if (deleteStmt.getWhere() == null) {
-                    throw new BusinessException("A0400", "AST Error: 严禁执行无 WHERE 条件的 DELETE 语句。");
+                    throw new BusinessException("A0400", "SQL 审核未通过：严禁执行无 WHERE 条件的 DELETE 语句（建议：请补充明确的 WHERE 过滤条件，避免误删全表）");
                 }
             } else if (stmt instanceof SQLSelectStatement) {
-                // A very basic check for "SELECT *"
                 String stmtString = SQLUtils.toSQLString(stmt, dbType).toUpperCase();
                 if (stmtString.contains("SELECT *")) {
-                    throw new BusinessException("A0400", "AST Error: 严禁执行 SELECT * 查询。");
+                    throw new BusinessException("A0400", "SQL 审核未通过：禁止使用 SELECT *（建议：请显式列出需要查询的字段名以减少 I/O 与脱敏风险）");
                 }
             }
         }

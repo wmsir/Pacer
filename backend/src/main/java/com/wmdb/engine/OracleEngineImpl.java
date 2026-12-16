@@ -5,6 +5,7 @@ import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.statement.SQLDeleteStatement;
 import com.alibaba.druid.sql.ast.statement.SQLSelectStatement;
 import com.alibaba.druid.sql.ast.statement.SQLUpdateStatement;
+import com.wmdb.exception.BusinessException;
 import com.wmdb.model.DbInstance;
 import org.springframework.stereotype.Component;
 
@@ -12,11 +13,6 @@ import java.util.List;
 
 /**
  * Oracle 引擎插件实现类
- * <p>
- * 实现针对 Oracle 数据库方言的 AST 语法分析与拦截校验。
- * </p>
- *
- * @author wm
  */
 @Component
 public class OracleEngineImpl implements DbEnginePlugin {
@@ -27,21 +23,18 @@ public class OracleEngineImpl implements DbEnginePlugin {
         List<SQLStatement> statements = SQLUtils.parseStatements(script, dbType);
 
         for (SQLStatement stmt : statements) {
-            if (stmt instanceof SQLUpdateStatement) {
-                SQLUpdateStatement updateStmt = (SQLUpdateStatement) stmt;
+            if (stmt instanceof SQLUpdateStatement updateStmt) {
                 if (updateStmt.getWhere() == null) {
-                    throw new RuntimeException("AST Error [Oracle]: UPDATE statement without WHERE clause is strictly prohibited.");
+                    throw new BusinessException("A0400", "SQL 审核未通过（Oracle）：严禁执行无 WHERE 条件的 UPDATE 语句（建议：请补充主键或索引过滤条件）");
                 }
-            } else if (stmt instanceof SQLDeleteStatement) {
-                SQLDeleteStatement deleteStmt = (SQLDeleteStatement) stmt;
+            } else if (stmt instanceof SQLDeleteStatement deleteStmt) {
                 if (deleteStmt.getWhere() == null) {
-                    throw new RuntimeException("AST Error [Oracle]: DELETE statement without WHERE clause is strictly prohibited.");
+                    throw new BusinessException("A0400", "SQL 审核未通过（Oracle）：严禁执行无 WHERE 条件的 DELETE 语句（建议：请补充明确的 WHERE 条件）");
                 }
             } else if (stmt instanceof SQLSelectStatement) {
-                // Simplified basic check for "SELECT *"
                 String stmtString = SQLUtils.toSQLString(stmt, dbType).toUpperCase();
                 if (stmtString.contains("SELECT *")) {
-                    throw new RuntimeException("AST Error [Oracle]: SELECT * is prohibited for performance reasons.");
+                    throw new BusinessException("A0400", "SQL 审核未通过（Oracle）：禁止使用 SELECT *（建议：请显式列出所需查询字段）");
                 }
             }
         }
