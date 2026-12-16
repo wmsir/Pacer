@@ -57,9 +57,12 @@
                 <el-option label="Oracle (11g / 19c)" value="oracle" />
                 <el-option label="TiDB (分布式数据库)" value="tidb" />
                 <el-option label="OceanBase (MySQL 模式)" value="oceanbase" />
-                <el-option label="人大金仓 (KingbaseES)" value="kingbase" />
+                <el-option label="人大金仓 (KingbaseES · 需自备驱动)" value="kingbase" />
                 <el-option label="华为 openGauss" value="opengauss" />
               </el-select>
+              <div v-if="form.dbType === 'kingbase'" style="font-size: 12px; color: var(--c-warning-strong, #d97706); margin-top: 4px;">
+                金仓驱动未托管于 Maven 中央仓库，请将官方 kingbase8-*.jar 放入后端 /app/drivers 目录后重启服务。
+              </div>
             </el-form-item>
           </el-col>
           <el-col :xs="24" :sm="12" :md="5">
@@ -83,7 +86,7 @@
               <el-form-item label="数据库主机 / IP 地址" prop="host">
                 <el-input
                   v-model="form.host"
-                  placeholder="如: rm-bp1p9...mysql.rds.aliyuncs.com 或 127.0.0.1"
+                  placeholder="如: db.example.com 或 127.0.0.1"
                   @input="syncStructuredToJdbcUrl"
                 />
               </el-form-item>
@@ -794,8 +797,10 @@ const syncStructuredToJdbcUrl = () => {
   const db = form.value.databaseName?.trim() || ''
   const type = form.value.dbType?.toLowerCase() || 'mysql'
 
-  if (type === 'postgresql' || type === 'opengauss') {
-    form.value.jdbcUrl = `jdbc:postgresql://${host}:${port}/${db || 'postgres'}?useSSL=false&serverTimezone=UTC`
+  if (type === 'postgresql') {
+    form.value.jdbcUrl = `jdbc:postgresql://${host}:${port}/${db || 'postgres'}?ssl=false`
+  } else if (type === 'opengauss') {
+    form.value.jdbcUrl = `jdbc:opengauss://${host}:${port}/${db || 'postgres'}?ssl=false`
   } else if (type === 'oracle') {
     form.value.jdbcUrl = `jdbc:oracle:thin:@${host}:${port}:${db || 'ORCL'}`
   } else if (type === 'dameng') {

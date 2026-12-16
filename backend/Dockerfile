@@ -8,7 +8,8 @@ RUN mvn clean package -DskipTests
 # Stage 2: Run
 FROM eclipse-temurin:17-jre
 WORKDIR /app
+RUN mkdir -p /app/drivers
 COPY --from=builder /app/target/wmdb-backend-*.jar app.jar
 ENV TZ=Asia/Shanghai
 EXPOSE 8088
-ENTRYPOINT ["java", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-Dloader.path=/app/drivers", "-jar", "app.jar"]

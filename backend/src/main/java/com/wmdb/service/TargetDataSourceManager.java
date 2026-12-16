@@ -1,5 +1,6 @@
 package com.wmdb.service;
 
+import com.wmdb.exception.BusinessException;
 import com.wmdb.model.DbInstance;
 import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.zaxxer.hikari.HikariConfig;
@@ -27,6 +28,7 @@ public class TargetDataSourceManager {
 
     private static final int MAX_POOLS = 64;
     private static final long IDLE_EVICT_MILLIS = 10L * 60 * 1000;
+    public static final int DEFAULT_SOCKET_TIMEOUT_SEC = 15;
 
     private static final class PoolEntry {
         final Long instanceId;
@@ -43,14 +45,18 @@ public class TargetDataSourceManager {
     private final LinkedHashMap<String, PoolEntry> poolCache = new LinkedHashMap<>(32, 0.75f, true);
 
     /**
-     * 获取目标数据库实例的池化连接（先校验并净化 JDBC URL）
+     * 获取目标数据库实例的池化连接（先校验并净化 JDBC URL，默认 15s socketTimeout 用于常规只读/元数据查询）
      */
     public Connection getConnection(DbInstance instance, String rawJdbcUrl, String username, String password) throws SQLException {
+        return getConnection(instance, rawJdbcUrl, username, password, DEFAULT_SOCKET_TIMEOUT_SEC);
+    }
+
+    /**
+     * 获取目标数据库实例的池化连接，支持自定义 socketTimeout（秒，0 表示不限制，供大表 DDL/长耗时变更执行使用）
+     */
+    public Connection getConnection(DbInstance instance, String rawJdbcUrl, String username, String password, int socketTimeoutSec) throws SQLException {
         String dbType = JdbcUrlSecurityValidator.validateDbType(instance != null ? instance.getDbType() : "mysql");
-        String safeUrl = JdbcUrlSecurityValidator.sanitizeJdbcUrl(dbType, rawJdbcUrl);
-        if (!safeUrl.contains("connectTimeout") && ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType))) {
-            safeUrl += (safeUrl.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=15000";
-        }
+        String safeUrl = appendDriverTimeouts(dbType, JdbcUrlSecurityValidator.sanitizeJdbcUrl(dbType, rawJdbcUrl), socketTimeoutSec);
         String user = username != null ? username : "";
         String pwd = password != null ? password : "";
         Long instanceId = instance != null ? instance.getId() : null;
@@ -67,6 +73,32 @@ public class TargetDataSourceManager {
             }
             throw ex;
         }
+    }
+
+    public static String appendDriverTimeouts(String dbType, String safeUrl, int socketTimeoutSec) {
+        if (safeUrl == null) {
+            return "";
+        }
+        int effectiveSec = Math.max(0, socketTimeoutSec);
+        String lowerUrl = safeUrl.toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder(safeUrl);
+        if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                sb.append(sb.indexOf("?") >= 0 ? "&" : "?").append("connectTimeout=3000");
+            }
+            if (!lowerUrl.contains("sockettimeout=")) {
+                long millis = effectiveSec == 0 ? 0L : effectiveSec * 1000L;
+                sb.append(sb.indexOf("?") >= 0 ? "&" : "?").append("socketTimeout=").append(millis);
+            }
+        } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
+            if (!lowerUrl.contains("connecttimeout=")) {
+                sb.append(sb.indexOf("?") >= 0 ? "&" : "?").append("connectTimeout=5");
+            }
+            if (!lowerUrl.contains("sockettimeout=") && effectiveSec > 0) {
+                sb.append(sb.indexOf("?") >= 0 ? "&" : "?").append("socketTimeout=").append(effectiveSec);
+            }
+        }
+        return sb.toString();
     }
 
     private HikariDataSource acquirePool(Long instanceId, String dbType, String safeUrl, String user, String pwd, String cacheKey) {
@@ -153,12 +185,14 @@ public class TargetDataSourceManager {
     }
 
     private HikariDataSource createPool(Long instanceId, String dbType, String safeUrl, String username, String password) {
+        String driverClass = resolveDriverClassName(dbType, safeUrl);
+        ensureDriverAvailable(dbType, driverClass);
         HikariConfig config = new HikariConfig();
         config.setPoolName("wmdb-target-" + (instanceId != null ? instanceId : "tmp"));
         config.setJdbcUrl(safeUrl);
         config.setUsername(username);
         config.setPassword(password);
-        config.setDriverClassName(resolveDriverClassName(dbType, safeUrl));
+        config.setDriverClassName(driverClass);
         config.setMaximumPoolSize(4);
         config.setMinimumIdle(0);
         config.setConnectionTimeout(3500L);
@@ -166,6 +200,19 @@ public class TargetDataSourceManager {
         config.setMaxLifetime(300_000L);
         config.setInitializationFailTimeout(-1);
         return new HikariDataSource(config);
+    }
+
+    public static void ensureDriverAvailable(String dbType, String driverClass) {
+        if (!isClassAvailable(driverClass)) {
+            throw new BusinessException("A0500", missingDriverGuidance(dbType, driverClass));
+        }
+    }
+
+    public static String missingDriverGuidance(String dbType, String driverClass) {
+        if ("kingbase".equalsIgnoreCase(dbType)) {
+            return "未检测到人大金仓 JDBC 驱动（" + driverClass + "）。由于金仓驱动不在 Maven 中央仓库，请从人大金仓官方获取 kingbase8-*.jar 并挂载至后端 /app/drivers 目录（或通过 -Dloader.path 指定）后重启服务，详见 docs/MULTI_DATABASE_GUIDE.md";
+        }
+        return "未检测到 [" + dbType + "] 数据库 JDBC 驱动（" + driverClass + "），请检查后端依赖或外部驱动目录 /app/drivers";
     }
 
     public static String resolveDriverClassName(String dbType) {
@@ -178,9 +225,14 @@ public class TargetDataSourceManager {
             case "dameng" -> "dm.jdbc.driver.DmDriver";
             case "oracle" -> "oracle.jdbc.OracleDriver";
             case "postgresql", "postgres" -> "org.postgresql.Driver";
-            case "opengauss" -> isClassAvailable("org.opengauss.Driver")
-                    ? "org.opengauss.Driver"
-                    : "org.postgresql.Driver";
+            case "opengauss" -> {
+                if (jdbcUrl != null && jdbcUrl.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:postgresql://")) {
+                    yield "org.postgresql.Driver";
+                }
+                yield isClassAvailable("org.opengauss.Driver")
+                        ? "org.opengauss.Driver"
+                        : "org.postgresql.Driver";
+            }
             case "kingbase" -> "com.kingbase8.Driver";
             case "oceanbase" -> {
                 if (jdbcUrl != null && jdbcUrl.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:mysql://")) {

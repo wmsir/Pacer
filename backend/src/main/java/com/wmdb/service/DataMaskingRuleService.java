@@ -219,6 +219,20 @@ public class DataMaskingRuleService {
     }
 
     /**
+     * 获取指定实例下所有生效中的脱敏规则列表（包含全部库，防止通过跨库限定名 other_db.tbl.col 绕过当前库脱敏）
+     */
+    public List<DataMaskingRule> listActiveRulesForInstance(Long instanceId) {
+        if (instanceId == null) {
+            return Collections.emptyList();
+        }
+        List<DataMaskingRule> list = dataMaskingRuleMapper.selectList(
+                new QueryWrapper<DataMaskingRule>()
+                        .eq("instance_id", instanceId)
+                        .eq("status", 1));
+        return list != null ? list : Collections.emptyList();
+    }
+
+    /**
      * 获取指定实例和库下所有生效中的脱敏规则 (以 Map<columnNameLowerCase, Rule> 返回)
      */
     public Map<String, DataMaskingRule> getActiveRulesMap(Long instanceId, String dbName) {

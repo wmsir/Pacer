@@ -8,6 +8,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -20,6 +22,8 @@ import java.util.regex.Pattern;
 public final class InstallationIdentity {
 
     static final String FILE_NAME = "installation.id";
+    /** 历史上误提交到代码仓库的共享安装标识，检测到时必须重新生成以防授权绑定冲突 */
+    static final Set<String> COMPROMISED_IDS = Set.of("PCR-F166-A6F6-D4D3-482C");
     private static final Pattern VALID = Pattern.compile("^PCR(-[0-9A-F]{4}){4}$");
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -30,13 +34,19 @@ public final class InstallationIdentity {
         Path file = dataDir.resolve(FILE_NAME);
         try {
             if (Files.isRegularFile(file)) {
-                String existing = Files.readString(file, StandardCharsets.UTF_8).trim();
-                if (VALID.matcher(existing).matches()) {
+                String existing = Files.readString(file, StandardCharsets.UTF_8).trim().toUpperCase(Locale.ROOT);
+                if (COMPROMISED_IDS.contains(existing)) {
+                    log.warn("检测到历史上误提交至代码仓库的共享安装标识 {}（{}），将强制重新生成唯一安装标识", existing, file);
+                } else if (VALID.matcher(existing).matches()) {
                     return existing;
+                } else {
+                    log.warn("安装标识文件 {} 内容无效，将重新生成", file);
                 }
-                log.warn("安装标识文件 {} 内容无效，将重新生成", file);
             }
             String fresh = generate();
+            while (COMPROMISED_IDS.contains(fresh)) {
+                fresh = generate();
+            }
             Files.createDirectories(dataDir);
             Files.writeString(file, fresh + System.lineSeparator(), StandardCharsets.UTF_8);
             log.info("已生成新的安装标识 {}，保存在 {}", fresh, file.toAbsolutePath());

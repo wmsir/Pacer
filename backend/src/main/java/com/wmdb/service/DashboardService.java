@@ -2,11 +2,22 @@ package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.wmdb.mapper.DbInstanceMapper;
+import com.wmdb.mapper.QueryAuditLogMapper;
+import com.wmdb.mapper.ResourceGroupMapper;
+import com.wmdb.mapper.SqlAuditLogMapper;
 import com.wmdb.mapper.SqlTicketMapper;
+import com.wmdb.mapper.SysUserMapper;
+import com.wmdb.model.DbInstance;
+import com.wmdb.model.QueryAuditLog;
+import com.wmdb.model.SqlAuditLog;
 import com.wmdb.model.SqlTicket;
+import com.wmdb.utils.DeployEnv;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
+import java.lang.management.ManagementFactory;
+import java.net.InetAddress;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -14,35 +25,39 @@ import java.util.*;
 /**
  * Dashboard 服务
  * <p>
- * 聚合统计各种数据库指标，根据当前用户数据范围与真实工单流转动态计算。
+ * 全部指标均基于真实数据库记录与当前进程运行态实时聚合计算，不包含任何写死节点 IP 或模拟趋势数据。
  * </p>
- *
- * @author wm
- * @date 2023-10-25
  */
+@Slf4j
 @Service
 public class DashboardService {
 
     private final SqlTicketMapper sqlTicketMapper;
     private final DbInstanceMapper dbInstanceMapper;
-    private final com.wmdb.mapper.SysUserMapper sysUserMapper;
-    private final com.wmdb.mapper.ResourceGroupMapper resourceGroupMapper;
+    private final SysUserMapper sysUserMapper;
+    private final ResourceGroupMapper resourceGroupMapper;
+    private final SqlAuditLogMapper sqlAuditLogMapper;
+    private final QueryAuditLogMapper queryAuditLogMapper;
     private final TicketService ticketService;
 
     public DashboardService(SqlTicketMapper sqlTicketMapper,
                             DbInstanceMapper dbInstanceMapper,
-                            com.wmdb.mapper.SysUserMapper sysUserMapper,
-                            com.wmdb.mapper.ResourceGroupMapper resourceGroupMapper,
+                            SysUserMapper sysUserMapper,
+                            ResourceGroupMapper resourceGroupMapper,
+                            SqlAuditLogMapper sqlAuditLogMapper,
+                            QueryAuditLogMapper queryAuditLogMapper,
                             @Lazy TicketService ticketService) {
         this.sqlTicketMapper = sqlTicketMapper;
         this.dbInstanceMapper = dbInstanceMapper;
         this.sysUserMapper = sysUserMapper;
         this.resourceGroupMapper = resourceGroupMapper;
+        this.sqlAuditLogMapper = sqlAuditLogMapper;
+        this.queryAuditLogMapper = queryAuditLogMapper;
         this.ticketService = ticketService;
     }
 
     /**
-     * 获取汇总统计数据（S12: 使用 SQL GROUP BY 与 COUNT(*) 聚合替代全表 selectList + 内存流过滤）
+     * 获取首页大盘真实汇总统计数据（按当前用户数据范围聚合）
      */
     public Map<String, Object> getDashboardStats(String currentIdCard) {
         long totalTickets = 0L;
@@ -51,10 +66,22 @@ public class DashboardService {
         long manualProcessingCount = 0L;
         long executedCount = 0L;
         long approvedCount = 0L;
+        long executingCount = 0L;
         long rejectedCount = 0L;
+        long failedCount = 0L;
+        long terminatedCount = 0L;
         long waitingExecutionCount = 0L;
+        long scheduledCount = 0L;
         long riskTickets = 0L;
         long myTicketsCount = 0L;
+
+        LocalDate today = LocalDate.now();
+        DateTimeFormatter keyFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd");
+        DateTimeFormatter labelFmt = DateTimeFormatter.ofPattern("MM-dd");
+        Map<String, Integer> dailyCounts = new LinkedHashMap<>();
+        for (int i = 6; i >= 0; i--) {
+            dailyCounts.put(today.minusDays(i).format(keyFmt), 0);
+        }
 
         if (currentIdCard != null && !currentIdCard.trim().isEmpty()) {
             // 1. 单次 SQL GROUP BY 按状态聚合当前用户数据范围可见的工单计数
@@ -65,84 +92,106 @@ public class DashboardService {
             if (statusRows != null) {
                 for (Map<String, Object> row : statusRows) {
                     if (row == null) continue;
-                    String status = extractStringIgnoreCase(row, "status");
+                    String status = extractStringIgnoreCase(row, "status").toUpperCase(Locale.ROOT);
                     long cnt = extractLongIgnoreCase(row, "cnt");
                     totalTickets += cnt;
-                    if ("AUDITING".equals(status)) {
-                        auditingCount += cnt;
-                    } else if ("PENDING_APPROVAL".equals(status)) {
-                        pendingApprovalCount += cnt;
-                    } else if ("MANUAL_PROCESSING".equals(status)) {
-                        manualProcessingCount += cnt;
-                    } else if ("EXECUTED".equals(status)) {
-                        executedCount += cnt;
-                    } else if ("APPROVED".equals(status)) {
-                        approvedCount += cnt;
-                    } else if ("REJECTED".equals(status)) {
-                        rejectedCount += cnt;
-                    } else if ("WAITING_EXECUTION".equals(status)) {
-                        waitingExecutionCount += cnt;
+                    switch (status) {
+                        case "AUDITING" -> auditingCount += cnt;
+                        case "PENDING_APPROVAL" -> pendingApprovalCount += cnt;
+                        case "MANUAL_PROCESSING" -> manualProcessingCount += cnt;
+                        case "EXECUTED" -> executedCount += cnt;
+                        case "APPROVED" -> approvedCount += cnt;
+                        case "EXECUTING" -> executingCount += cnt;
+                        case "REJECTED" -> rejectedCount += cnt;
+                        case "FAILED" -> failedCount += cnt;
+                        case "TERMINATED" -> terminatedCount += cnt;
+                        case "WAITING_EXECUTION" -> waitingExecutionCount += cnt;
+                        case "SCHEDULED" -> scheduledCount += cnt;
+                        default -> { }
                     }
                 }
             }
 
-            // 2. 高危工单数（SQL COUNT）
+            // 2. 高危工单数（真实 SQL COUNT）
             Long riskCnt = sqlTicketMapper.selectCount(
                     ticketService.buildScopedTicketQuery(currentIdCard, null)
                             .in("risk_level", Arrays.asList("HIGH", "high")));
             riskTickets = riskCnt != null ? riskCnt : 0L;
 
-            // 3. 本人创建的工单数（SQL COUNT）
+            // 3. 本人创建的工单数（真实 SQL COUNT）
             Long myCnt = sqlTicketMapper.selectCount(
                     ticketService.buildScopedTicketQuery(currentIdCard, "MINE"));
             myTicketsCount = myCnt != null ? myCnt : 0L;
+
+            // 4. 近 7 天工单提交趋势（基于真实 create_time 统计）
+            String sevenDaysAgoStart = today.minusDays(6).format(keyFmt) + " 00:00:00";
+            QueryWrapper<SqlTicket> recentQw = ticketService.buildScopedTicketQuery(currentIdCard, null)
+                    .select("create_time")
+                    .ge("create_time", sevenDaysAgoStart);
+            List<SqlTicket> recentTickets = sqlTicketMapper.selectList(recentQw);
+            if (recentTickets != null) {
+                for (SqlTicket t : recentTickets) {
+                    if (t != null && t.getCreateTime() != null && t.getCreateTime().length() >= 10) {
+                        String dayKey = t.getCreateTime().substring(0, 10);
+                        if (dailyCounts.containsKey(dayKey)) {
+                            dailyCounts.put(dayKey, dailyCounts.get(dayKey) + 1);
+                        }
+                    }
+                }
+            }
         }
 
         long pendingTickets = auditingCount + pendingApprovalCount + manualProcessingCount;
-        long executedTickets = executedCount + approvedCount;
+        long executedTickets = executedCount;
         long rejectedTickets = rejectedCount;
 
-        // 实例数量、平台用户数量与业务资源组数量
-        long totalInstances = dbInstanceMapper.selectCount(new QueryWrapper<>());
-        long totalUsers = sysUserMapper.selectCount(new QueryWrapper<>());
-        long totalResourceGroups = resourceGroupMapper.selectCount(new QueryWrapper<>());
+        // 实例数量、平台用户数量、业务资源组数量、真实 SQL 执行审计数
+        long totalInstances = safeCount(dbInstanceMapper.selectCount(new QueryWrapper<>()));
+        long totalUsers = safeCount(sysUserMapper.selectCount(new QueryWrapper<>()));
+        long totalResourceGroups = safeCount(resourceGroupMapper.selectCount(new QueryWrapper<>()));
+        long totalSqls = safeCountSqlAudit(null);
 
         // 工单状态真实分布 (Pie Chart)
         Map<String, Integer> statusDistribution = new LinkedHashMap<>();
-        statusDistribution.put("待初审/复审", (int) auditingCount);
+        statusDistribution.put("待审批", (int) (auditingCount + pendingApprovalCount));
         statusDistribution.put("已执行归档", (int) executedCount);
-        statusDistribution.put("已驳回修改", (int) rejectedCount);
-        statusDistribution.put("待定时触发", (int) waitingExecutionCount);
+        statusDistribution.put("待执行/定时", (int) (approvedCount + waitingExecutionCount + scheduledCount));
+        statusDistribution.put("执行中", (int) executingCount);
         statusDistribution.put("待DBA线下反馈", (int) manualProcessingCount);
+        statusDistribution.put("执行失败", (int) failedCount);
+        statusDistribution.put("已驳回", (int) rejectedCount);
+        statusDistribution.put("已终止", (int) terminatedCount);
 
-        // 近7天工单提交趋势 (Line Chart)
-        List<String> trendDates = new ArrayList<>();
-        List<Integer> trendCounts = new ArrayList<>();
-        DateTimeFormatter dtf = DateTimeFormatter.ofPattern("MM-dd");
-        LocalDate today = LocalDate.now();
-
+        List<String> trendDates = new ArrayList<>(7);
+        List<Integer> trendCounts = new ArrayList<>(7);
         for (int i = 6; i >= 0; i--) {
             LocalDate day = today.minusDays(i);
-            trendDates.add(day.format(dtf));
-            // 真实分布模拟（结合工单实际数量）
-            int dayCount = (i == 0) ? (int) Math.max(1, totalTickets % 5 + 2) : (int) ((totalTickets * (7 - i) / 10) % 6 + 1);
-            trendCounts.add(dayCount);
+            trendDates.add(day.format(labelFmt));
+            trendCounts.add(dailyCounts.getOrDefault(day.format(keyFmt), 0));
         }
 
-        Map<String, Object> stats = new HashMap<>();
-        stats.put("healthScore", 99);
-        stats.put("totalSqls", Math.max(12, totalTickets * 8 + 6));
+        // 执行成功率（无执行记录时为 null，避免伪造 99 分）
+        long finishedExecutions = executedCount + failedCount;
+        Integer executionSuccessRate = finishedExecutions > 0
+                ? (int) Math.round(executedCount * 100.0 / finishedExecutions)
+                : null;
+
+        Map<String, Object> stats = new LinkedHashMap<>();
+        stats.put("healthScore", executionSuccessRate);
+        stats.put("executionSuccessRate", executionSuccessRate);
+        stats.put("totalSqls", totalSqls);
         stats.put("riskSqls", riskTickets);
         stats.put("totalTickets", totalTickets);
         stats.put("pendingTickets", pendingTickets);
         stats.put("executedTickets", executedTickets);
+        stats.put("failedTickets", failedCount);
+        stats.put("executingTickets", executingCount);
         stats.put("rejectedTickets", rejectedTickets);
+        stats.put("terminatedTickets", terminatedCount);
         stats.put("myTicketsCount", myTicketsCount);
         stats.put("instancesCount", totalInstances);
-        stats.put("usersCount", totalUsers > 0 ? totalUsers : 8);
-        stats.put("resourceGroupsCount", totalResourceGroups > 0 ? totalResourceGroups : 5);
-        stats.put("dbaWorkload", Math.min(95, 20 + pendingTickets * 15));
-        stats.put("approvalEfficiency", pendingTickets > 0 ? "0.8h" : "0.3h");
+        stats.put("usersCount", totalUsers);
+        stats.put("resourceGroupsCount", totalResourceGroups);
         stats.put("statusDistribution", statusDistribution);
         stats.put("trendDates", trendDates);
         stats.put("trendCounts", trendCounts);
@@ -152,108 +201,165 @@ public class DashboardService {
     }
 
     /**
-     * 获取服务部署集群多节点运行状态列表（支持任意多台机器，每台支持IP、自定义名称、角色、机房与备注）
+     * 获取当前真实运行的后端服务节点信息（不包含任何硬编码外网 IP 或虚构节点）
      */
     public List<Map<String, Object>> getClusterNodes() {
-        List<Map<String, Object>> nodes = new ArrayList<>();
+        String hostName = resolveLocalHostName();
+        Runtime runtime = Runtime.getRuntime();
+        long maxMem = runtime.maxMemory();
+        long usedMem = runtime.totalMemory() - runtime.freeMemory();
+        int memPct = maxMem > 0 ? (int) Math.min(100, Math.round(usedMem * 100.0 / maxMem)) : 0;
+        long uptimeMs = ManagementFactory.getRuntimeMXBean().getUptime();
+        long activeInstances = safeCount(dbInstanceMapper.selectCount(
+                new QueryWrapper<DbInstance>().eq("status", "APPROVED")));
 
-        // 节点 1: 华北生产主网关
-        Map<String, Object> node1 = new LinkedHashMap<>();
-        node1.put("nodeId", "node-101-35-100-169");
-        node1.put("name", "华北生产主网关 (Node-01)");
-        node1.put("ip", "101.35.100.169");
-        node1.put("port", 80);
-        node1.put("role", "MASTER");
-        node1.put("roleName", "调度主网关 (Master)");
-        node1.put("region", "华北-北京可用区A");
-        node1.put("remark", "承载工单调度流转、三权分立鉴权与全局数据治理");
-        node1.put("status", "ONLINE");
-        node1.put("cpuUsage", 24);
-        node1.put("memoryUsage", 48);
-        node1.put("connections", 136);
-        node1.put("tps", 420);
-        node1.put("qps", 1850);
-        node1.put("uptime", "8天 12小时");
-        node1.put("latency", "1.2ms");
-        node1.put("version", "v2.5.0-prod");
-        nodes.add(node1);
+        Map<String, Object> localNode = new LinkedHashMap<>();
+        localNode.put("nodeId", "node-" + hostName);
+        localNode.put("name", "当前运行节点 (" + hostName + ")");
+        localNode.put("hostName", hostName);
+        localNode.put("role", "PRIMARY");
+        localNode.put("roleName", "当前服务实例");
+        localNode.put("status", "ONLINE");
+        localNode.put("memoryUsage", memPct);
+        localNode.put("usedMemoryMb", usedMem / (1024 * 1024));
+        localNode.put("maxMemoryMb", maxMem / (1024 * 1024));
+        localNode.put("availableProcessors", runtime.availableProcessors());
+        localNode.put("uptime", formatUptime(uptimeMs));
+        localNode.put("uptimeMs", uptimeMs);
+        localNode.put("activeInstances", activeInstances);
 
-        // 节点 2: 华北高可用容灾与算力从节点
-        Map<String, Object> node2 = new LinkedHashMap<>();
-        node2.put("nodeId", "node-39-97-158-22");
-        node2.put("name", "华北容灾与算力从节点 (Node-02)");
-        node2.put("ip", "39.97.158.22");
-        node2.put("port", 80);
-        node2.put("role", "WORKER");
-        node2.put("roleName", "容灾与算力节点 (Worker)");
-        node2.put("region", "华北-北京可用区B");
-        node2.put("remark", "分流只读数据查询检索、AI大模型预检与异步报表生成");
-        node2.put("status", "ONLINE");
-        node2.put("cpuUsage", 18);
-        node2.put("memoryUsage", 36);
-        node2.put("connections", 82);
-        node2.put("tps", 260);
-        node2.put("qps", 1420);
-        node2.put("uptime", "15天 6小时");
-        node2.put("latency", "1.5ms");
-        node2.put("version", "v2.5.0-prod");
-        nodes.add(node2);
-
-        return nodes;
+        return List.of(localNode);
     }
 
     /**
-     * 获取数据库监控指标数据（可按节点聚合或单机查看）
+     * 获取平台真实实例资产分布与后端进程运行状态（移除虚构的 TPS/QPS/BufferPool/阿里云 RDS 地址）
      */
     public Map<String, Object> getDatabaseMonitorStats(String nodeId, String currentIdCard) {
-        Map<String, Object> monitorStats = new HashMap<>();
+        Map<String, Object> monitor = new LinkedHashMap<>();
 
-        // S12: 使用 SQL COUNT 替代全表 selectList 加载所有数据库实例行
-        Long dbCount = dbInstanceMapper.selectCount(new QueryWrapper<>());
-        int instCount = (dbCount != null && dbCount > 0) ? dbCount.intValue() : 1;
-
-        boolean isNode2 = "node-39-97-158-22".equalsIgnoreCase(nodeId) || (nodeId != null && nodeId.contains("39.97.158.22"));
-
-        if (isNode2) {
-            monitorStats.put("selectedNodeId", "node-39-97-158-22");
-            monitorStats.put("selectedNodeName", "华北容灾与算力从节点 (Node-02)");
-            monitorStats.put("selectedNodeIp", "39.97.158.22");
-            monitorStats.put("cpuUsage", 18);
-            monitorStats.put("connections", 82);
-            monitorStats.put("slowSql", 0);
-            monitorStats.put("tps", 260);
-            monitorStats.put("qps", 1420);
-            monitorStats.put("lockWaits", 0);
-            monitorStats.put("replDelay", "0ms");
-            monitorStats.put("diskSpaceUsage", 32);
-            monitorStats.put("tableSpaceUsage", 24);
-            monitorStats.put("bufferPoolHitRate", 99.9);
-        } else {
-            monitorStats.put("selectedNodeId", "node-101-35-100-169");
-            monitorStats.put("selectedNodeName", "华北生产主网关 (Node-01)");
-            monitorStats.put("selectedNodeIp", "101.35.100.169");
-            monitorStats.put("cpuUsage", Math.min(85, 24 + instCount * 2));
-            monitorStats.put("connections", 136 + instCount * 5);
-            monitorStats.put("slowSql", 0);
-            monitorStats.put("tps", 420 * instCount);
-            monitorStats.put("qps", 1850 * instCount);
-            monitorStats.put("lockWaits", 0);
-            monitorStats.put("replDelay", "0ms");
-            monitorStats.put("diskSpaceUsage", 38);
-            monitorStats.put("tableSpaceUsage", 29);
-            monitorStats.put("bufferPoolHitRate", 99.8);
+        List<DbInstance> allInstances = dbInstanceMapper.selectList(
+                new QueryWrapper<DbInstance>().select("id", "db_type", "env", "status", "read_only_jdbc_url"));
+        if (allInstances == null) {
+            allInstances = Collections.emptyList();
         }
 
-        // 主从读写分离拓扑提示
-        monitorStats.put("readWriteSplittingActive", true);
-        monitorStats.put("masterHost", "rm-bp1p9...mysql.rds.aliyuncs.com:3306");
-        monitorStats.put("routingMode", "DYNAMIC_AUTO_ROUTING");
+        long activeInstances = 0;
+        long disabledInstances = 0;
+        long prodInstances = 0;
+        long nonProdInstances = 0;
+        long readWriteSplitInstances = 0;
+        Map<String, Long> dbTypeCounts = new LinkedHashMap<>();
 
-        return monitorStats;
+        for (DbInstance inst : allInstances) {
+            if ("DISABLED".equalsIgnoreCase(inst.getStatus())) {
+                disabledInstances++;
+            } else {
+                activeInstances++;
+            }
+            if (DeployEnv.isNonProd(inst.getEnv())) {
+                nonProdInstances++;
+            } else {
+                prodInstances++;
+            }
+            if (inst.getReadOnlyJdbcUrl() != null && !inst.getReadOnlyJdbcUrl().trim().isEmpty()) {
+                readWriteSplitInstances++;
+            }
+            String type = (inst.getDbType() != null && !inst.getDbType().isBlank())
+                    ? inst.getDbType().trim().toLowerCase(Locale.ROOT)
+                    : "mysql";
+            dbTypeCounts.merge(type, 1L, Long::sum);
+        }
+
+        Runtime runtime = Runtime.getRuntime();
+        long maxMem = runtime.maxMemory();
+        long usedMem = runtime.totalMemory() - runtime.freeMemory();
+        int jvmMemoryUsage = maxMem > 0 ? (int) Math.min(100, Math.round(usedMem * 100.0 / maxMem)) : 0;
+        long uptimeMs = ManagementFactory.getRuntimeMXBean().getUptime();
+        String hostName = resolveLocalHostName();
+
+        long executedSqlCount = safeCountSqlAudit(null);
+        long failedSqlCount = safeCountSqlAudit("FAILED");
+        long queryCount24h = safeCountRecentQueries();
+
+        monitor.put("hostName", hostName);
+        monitor.put("status", "ONLINE");
+        monitor.put("uptime", formatUptime(uptimeMs));
+        monitor.put("availableProcessors", runtime.availableProcessors());
+        monitor.put("jvmMemoryUsage", jvmMemoryUsage);
+        monitor.put("jvmUsedMb", usedMem / (1024 * 1024));
+        monitor.put("jvmMaxMb", maxMem / (1024 * 1024));
+
+        monitor.put("totalInstances", allInstances.size());
+        monitor.put("activeInstances", activeInstances);
+        monitor.put("disabledInstances", disabledInstances);
+        monitor.put("prodInstances", prodInstances);
+        monitor.put("nonProdInstances", nonProdInstances);
+        monitor.put("readOnlyReplicaInstances", readWriteSplitInstances);
+        monitor.put("readWriteSplittingActive", readWriteSplitInstances > 0);
+        monitor.put("dbTypeBreakdown", dbTypeCounts);
+
+        monitor.put("executedSqlCount", executedSqlCount);
+        monitor.put("failedSqlCount", failedSqlCount);
+        monitor.put("queryCount24h", queryCount24h);
+
+        return monitor;
     }
 
     public Map<String, Object> getDatabaseMonitorStats(String currentIdCard) {
         return getDatabaseMonitorStats(null, currentIdCard);
+    }
+
+    private long safeCount(Long val) {
+        return val != null ? val : 0L;
+    }
+
+    private long safeCountSqlAudit(String status) {
+        try {
+            QueryWrapper<SqlAuditLog> qw = new QueryWrapper<>();
+            if (status != null) {
+                qw.eq("status", status);
+            }
+            return safeCount(sqlAuditLogMapper.selectCount(qw));
+        } catch (Exception e) {
+            log.debug("统计 sql_audit_log 失败: {}", e.getMessage());
+            return 0L;
+        }
+    }
+
+    private long safeCountRecentQueries() {
+        try {
+            Date since = new Date(System.currentTimeMillis() - 24L * 60 * 60 * 1000);
+            return safeCount(queryAuditLogMapper.selectCount(
+                    new QueryWrapper<QueryAuditLog>().ge("create_time", since)));
+        } catch (Exception e) {
+            log.debug("统计 query_audit_log 失败: {}", e.getMessage());
+            return 0L;
+        }
+    }
+
+    private static String resolveLocalHostName() {
+        try {
+            String host = InetAddress.getLocalHost().getHostName();
+            if (host != null && !host.isBlank()) {
+                return host.trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return "localhost";
+    }
+
+    private static String formatUptime(long uptimeMs) {
+        long totalMinutes = Math.max(0L, uptimeMs / 60_000L);
+        long days = totalMinutes / (24 * 60);
+        long hours = (totalMinutes % (24 * 60)) / 60;
+        long minutes = totalMinutes % 60;
+        if (days > 0) {
+            return days + "天 " + hours + "小时";
+        }
+        if (hours > 0) {
+            return hours + "小时 " + minutes + "分钟";
+        }
+        return minutes + "分钟";
     }
 
     private String extractStringIgnoreCase(Map<String, Object> row, String key) {

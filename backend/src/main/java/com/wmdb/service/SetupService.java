@@ -23,6 +23,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -38,6 +39,8 @@ import java.util.regex.Pattern;
 public class SetupService implements ApplicationRunner {
 
     static final String TOKEN_FILE = "setup-token";
+    /** 历史上误提交到代码仓库的默认安装口令，检测到时强制失效并重新生成 */
+    static final Set<String> COMPROMISED_TOKENS = Set.of("P5FL-5BYQ-65DE-TB6D");
     private static final Pattern USERNAME_PATTERN = Pattern.compile("^[a-zA-Z][a-zA-Z0-9_.-]{2,31}$");
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -95,7 +98,14 @@ public class SetupService implements ApplicationRunner {
             throw new BusinessException("A0400", "系统已有管理员，初始化入口已关闭");
         }
         String expected = presetToken.isEmpty() ? readTokenFile() : presetToken;
+        if (expected != null && COMPROMISED_TOKENS.contains(expected.trim().toUpperCase(Locale.ROOT))) {
+            log.warn("检测到已失效的历史仓库泄露安装口令，正在作废并重新生成随机口令");
+            deleteTokenFile();
+            currentToken();
+            throw new BusinessException("A0400", "原安装口令属于历史泄露文件已强制失效，系统已重新生成新口令，请查看后端日志或数据目录中的 setup-token 文件");
+        }
         if (expected == null || expected.isEmpty() || setupToken == null
+                || COMPROMISED_TOKENS.contains(setupToken.trim().toUpperCase(Locale.ROOT))
                 || !MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
                 setupToken.trim().toUpperCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8))) {
             throw new BusinessException("A0400", "安装口令不正确，请查看后端启动日志或数据目录中的 setup-token 文件");
@@ -153,13 +163,17 @@ public class SetupService implements ApplicationRunner {
         }
     }
 
-    private String currentToken() {
+    String currentToken() {
         if (!presetToken.isEmpty()) {
             return presetToken;
         }
         String existing = readTokenFile();
         if (existing != null && !existing.isEmpty()) {
-            return existing;
+            if (!COMPROMISED_TOKENS.contains(existing)) {
+                return existing;
+            }
+            log.warn("检测到历史上误提交至代码仓库的旧安装口令文件 {}，将立即作废并重新生成随机安装口令",
+                    dataDir.resolve(TOKEN_FILE).toAbsolutePath());
         }
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 16; i++) {

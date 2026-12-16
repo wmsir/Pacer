@@ -47,6 +47,9 @@ scratch/
 .env.*.local
 *.local
 .secrets/
+backend/data/
+data/setup-token
+data/installation.id
 application-prod.yml
 application-secrets*.yml
 *credentials*.json

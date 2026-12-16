@@ -889,7 +889,7 @@ public class DbInstanceService {
         if (!safeUrl.contains("connectTimeout") && ("mysql".equals(safeType) || "tidb".equals(safeType) || "oceanbase".equals(safeType))) {
             safeUrl += (safeUrl.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=5000";
         }
-        String driverClass = getDriverClassName(safeType);
+        String driverClass = TargetDataSourceManager.resolveDriverClassName(safeType, safeUrl);
 
         try {
             Class.forName(driverClass);
@@ -906,6 +906,16 @@ public class DbInstanceService {
                         .message("数据库连接正常！响应耗时: " + cost + "ms")
                         .build();
             }
+        } catch (ClassNotFoundException cnfe) {
+            long cost = System.currentTimeMillis() - startTime;
+            String guidance = TargetDataSourceManager.missingDriverGuidance(safeType, driverClass);
+            log.warn("Missing JDBC driver [{}] for [{}]: {}", driverClass, safeType, cnfe.getMessage());
+            return DbInstanceTestResultDTO.builder()
+                    .success(false)
+                    .latencyMs(cost)
+                    .errorMessage(guidance)
+                    .message("缺少数据库驱动：" + driverClass)
+                    .build();
         } catch (Exception e) {
             long cost = System.currentTimeMillis() - startTime;
             log.warn("Database connection test failed for [{}]: {}", safeUrl, e.getMessage());

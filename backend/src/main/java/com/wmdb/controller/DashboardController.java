@@ -42,10 +42,10 @@ public class DashboardController {
     }
 
     /**
-     * 获取数据库实时监控指标数据（支持按指定节点或默认主节点）
+     * 获取平台实例分布与当前服务节点运行状态
      *
-     * @param nodeId 节点ID（如 node-101-35-100-169, node-39-97-158-22）
-     * @return 监控数据
+     * @param nodeId 可选节点标识
+     * @return 监控统计数据
      */
     @GetMapping("/monitor")
     public Result<Map<String, Object>> getMonitorStats(@org.springframework.web.bind.annotation.RequestParam(value = "nodeId", required = false) String nodeId) {

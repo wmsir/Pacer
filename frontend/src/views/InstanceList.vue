@@ -324,21 +324,42 @@
               <el-form label-position="top" :model="tab.execParams">
                 <el-row :gutter="24">
                   <el-col :span="8">
-                    <el-form-item label="SQL 最大执行超时时间 (秒)">
-                      <el-input-number v-model="tab.execParams.queryTimeout" :min="5" :max="3600" :step="10" style="width: 100%;" />
-                      <div class="form-item-tip">超过此时间系统流式引擎将主动执行 Kill 中断，防止慢查询拖垮集群</div>
+                    <el-form-item label="DML 变更最大执行超时 (秒，0=不限时)">
+                      <el-input-number v-model="tab.execParams.queryTimeout" :min="0" :max="86400" :step="30" style="width: 100%;" />
+                      <div class="form-item-tip">单条 DML 语句超时上限（默认 300 秒，填 0 表示不限时）</div>
                     </el-form-item>
                   </el-col>
                   <el-col :span="8">
-                    <el-form-item label="单次变更最大影响行数上限 (行)">
-                      <el-input-number v-model="tab.execParams.maxAffectRows" :min="100" :max="500000" :step="1000" style="width: 100%;" />
-                      <div class="form-item-tip">预检校验超过此限制时，将强制升级为 DBA 严格复审或阻断发布</div>
+                    <el-form-item label="DDL 结构变更执行超时 (秒，0=不限时)">
+                      <el-input-number v-model="tab.execParams.ddlTimeout" :min="0" :max="86400" :step="60" style="width: 100%;" />
+                      <div class="form-item-tip">默认 0 表示不限时，避免大表加索引或改字段被中途掐断</div>
+                    </el-form-item>
+                  </el-col>
+                  <el-col :span="8">
+                    <el-form-item label="EXPLAIN 审核最大预估行数上限 (行，0=不限)">
+                      <el-input-number v-model="tab.execParams.maxAffectRows" :min="0" :max="5000000" :step="1000" style="width: 100%;" />
+                      <div class="form-item-tip">提交工单时 EXPLAIN 预估影响行数超过此上限将被拦截（0 表示不限）</div>
+                    </el-form-item>
+                  </el-col>
+                </el-row>
+
+                <el-row :gutter="24" style="margin-top: 10px;">
+                  <el-col :span="8">
+                    <el-form-item label="Dry-Run 预执行最大行数上限 (行)">
+                      <el-input-number v-model="tab.execParams.dryRunMaxRows" :min="1" :max="100000" :step="100" style="width: 100%;" />
+                      <div class="form-item-tip">限制事务回滚预执行单条语句最多影响的行数，防止大事务锁表</div>
                     </el-form-item>
                   </el-col>
                   <el-col :span="8">
                     <el-form-item label="DQL 只读查询单次最大导出上限 (行)">
                       <el-input-number v-model="tab.execParams.maxExportRows" :min="500" :max="100000" :step="1000" style="width: 100%;" />
                       <div class="form-item-tip">保护只读从库与网络带宽，防止一次性拉取海量数据导致 OOM</div>
+                    </el-form-item>
+                  </el-col>
+                  <el-col :span="8">
+                    <el-form-item label="专用预执行沙箱库 JDBC URL (可选)">
+                      <el-input v-model="tab.execParams.dryRunJdbcUrl" placeholder="生产库可指向独立测试/影子库执行真实事务回滚预检" clearable />
+                      <div class="form-item-tip">留空时生产环境仅做只读 EXPLAIN 评估，严禁在生产主库执行 DML 回滚</div>
                     </el-form-item>
                   </el-col>
                 </el-row>
@@ -649,7 +670,10 @@ interface FormFieldConfig {
 
 interface ExecParamsConfig {
   queryTimeout: number
+  ddlTimeout: number
   maxAffectRows: number
+  dryRunMaxRows: number
+  dryRunJdbcUrl: string
   maxExportRows: number
   enforceDryRun: boolean
   autoBackup: boolean
@@ -874,8 +898,11 @@ const handleOpenConfigTab = (row: InstanceItem) => {
   }
 
   let execParams: ExecParamsConfig = {
-    queryTimeout: 60,
+    queryTimeout: 300,
+    ddlTimeout: 0,
     maxAffectRows: 5000,
+    dryRunMaxRows: 1000,
+    dryRunJdbcUrl: '',
     maxExportRows: 10000,
     enforceDryRun: true,
     autoBackup: true,
@@ -936,8 +963,11 @@ const handleOpenEditTab = (row: InstanceItem) => {
     saveLoading: false,
     form: { ...row },
     execParams: {
-      queryTimeout: 60,
+      queryTimeout: 300,
+      ddlTimeout: 0,
       maxAffectRows: 5000,
+      dryRunMaxRows: 1000,
+      dryRunJdbcUrl: '',
       maxExportRows: 10000,
       enforceDryRun: true,
       autoBackup: true,
@@ -986,8 +1016,11 @@ const handleOpenCreateTab = () => {
       description: ''
     },
     execParams: {
-      queryTimeout: 60,
+      queryTimeout: 300,
+      ddlTimeout: 0,
       maxAffectRows: 5000,
+      dryRunMaxRows: 1000,
+      dryRunJdbcUrl: '',
       maxExportRows: 10000,
       enforceDryRun: true,
       autoBackup: true,

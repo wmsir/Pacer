@@ -120,6 +120,8 @@ services:
       - WMDB_AUTH_CENTER_ENABLED=${WMDB_AUTH_CENTER_ENABLED:-false}
     volumes:
       - wmdb-data:/app/data
+      # 可选：放入客户自备 JDBC 驱动（如人大金仓 kingbase8-*.jar），容器启动时自动通过 loader.path 加载
+      # - ./drivers:/app/drivers:ro
     ports:
       - "127.0.0.1:8088:8088"
     depends_on:

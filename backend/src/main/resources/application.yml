@@ -80,6 +80,23 @@ wmdb:
     type: ${WMDB_DB_TYPE:auto}
     # 遇到已存在的表或对象时是否忽略报错平滑继续执行
     continue-on-error: ${WMDB_DB_CONTINUE_ON_ERROR:true}
+  execution:
+    # DML 变更默认超时时间（秒，0 表示不限时；可在实例参数或工单中覆盖）
+    dml-timeout-sec: ${WMDB_EXEC_DML_TIMEOUT_SEC:300}
+    # DDL 结构变更默认超时时间（秒，默认 0 表示不限时，避免大表加索引/改字段被中断）
+    ddl-timeout-sec: ${WMDB_EXEC_DDL_TIMEOUT_SEC:0}
+  lint:
+    # EXPLAIN 预估最大影响行数默认阈值（0 或负数表示不限；实例配置 maxAffectRows 优先）
+    max-explain-rows: ${WMDB_LINT_MAX_EXPLAIN_ROWS:1000}
+    # 是否拦截全表扫描（type=ALL）
+    block-full-table-scan: ${WMDB_LINT_BLOCK_FULL_SCAN:true}
+    # 小表全表扫描豁免行数阈值（行数低于此值时不按全表扫描拦截）
+    full-scan-min-rows: ${WMDB_LINT_FULL_SCAN_MIN_ROWS:100}
+    # 目标库连接不可达时是否严格阻断（true=fail-closed，false=仅记告警）
+    fail-on-connection-error: ${WMDB_LINT_FAIL_ON_CONN_ERR:true}
+  dry-run:
+    # 事务预执行单次允许影响的最大行数上限
+    max-rows: ${WMDB_DRY_RUN_MAX_ROWS:1000}
   mail:
     host: ${WMDB_MAIL_HOST:smtp.exmail.qq.com}
     port: ${WMDB_MAIL_PORT:465}

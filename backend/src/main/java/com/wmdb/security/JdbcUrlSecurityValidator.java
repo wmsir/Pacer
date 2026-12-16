@@ -162,9 +162,13 @@ public final class JdbcUrlSecurityValidator {
         String safeDb = validateDbName(dbName);
 
         return switch (type) {
-            case "postgresql", "postgres", "opengauss" -> {
+            case "postgresql", "postgres" -> {
                 String db = !safeDb.isEmpty() ? safeDb : "postgres";
                 yield "jdbc:postgresql://" + safeHost + ":" + safePort + "/" + db + "?ssl=false&preferQueryMode=extended";
+            }
+            case "opengauss" -> {
+                String db = !safeDb.isEmpty() ? safeDb : "postgres";
+                yield "jdbc:opengauss://" + safeHost + ":" + safePort + "/" + db + "?ssl=false&preferQueryMode=extended";
             }
             case "oracle" -> {
                 String sid = !safeDb.isEmpty() ? safeDb : "ORCL";

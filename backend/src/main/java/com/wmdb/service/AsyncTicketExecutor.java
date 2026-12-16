@@ -14,6 +14,7 @@ import com.wmdb.rollback.DmlBackupService;
 import com.wmdb.security.DbCredentialCrypto;
 import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.wmdb.security.SmUtils;
+import com.wmdb.utils.InstanceExecConfig;
 import com.wmdb.utils.SqlSplitUtils;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -22,6 +23,7 @@ import lombok.NoArgsConstructor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -53,7 +55,13 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class AsyncTicketExecutor {
 
-    private static final int EXECUTION_QUERY_TIMEOUT_SEC = 60;
+    /** 默认 DML 变更超时时间（秒，0 表示不限时；可按实例 instanceConfig 或工单 customFieldValues 覆盖） */
+    @Value("${wmdb.execution.dml-timeout-sec:300}")
+    private int defaultDmlTimeoutSec = 300;
+
+    /** 默认 DDL 结构变更超时时间（秒，0 表示不限时，避免大表加索引/改字段被中途掐断） */
+    @Value("${wmdb.execution.ddl-timeout-sec:0}")
+    private int defaultDdlTimeoutSec = 0;
 
     private final SqlTicketMapper sqlTicketMapper;
     private final SqlTicketDetailMapper sqlTicketDetailMapper;
@@ -213,52 +221,38 @@ public class AsyncTicketExecutor {
                         ? dbCredentialCrypto.decrypt(instance.getPasswordCipher())
                         : "";
 
-                // 提取待执行 SQL 文本
-                String sqlContent = detail.getSqlText();
-                if ((sqlContent == null || sqlContent.trim().isEmpty()) && detail.getAttachmentOssKey() != null) {
-                    try (InputStream stream = storageService.getMinioClient().getObject(
-                            io.minio.GetObjectArgs.builder()
-                                    .bucket(storageService.getBucketName())
-                                    .object(detail.getAttachmentOssKey())
-                                    .build());
-                         BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                        StringBuilder sb = new StringBuilder();
-                        String line;
-                        while ((line = reader.readLine()) != null) {
-                            sb.append(line).append("\n");
-                        }
-                        sqlContent = sb.toString();
-                    } catch (Exception e) {
-                        log.warn("Download attachment for ticket #{} failed: {}", ticketId, e.getMessage());
-                    }
-                }
-
-                if (sqlContent == null || sqlContent.trim().isEmpty()) {
-                    sqlContent = "SELECT 1;";
-                }
+                // 提取待执行 SQL 文本（若存在 MinIO 附件则强制读取完整附件，绝不回退截断摘要或 SELECT 1）
+                String sqlContent = resolveExecutableSqlContent(ticketId, detail);
+                List<String> statements = SqlSplitUtils.split(sqlContent, instance.getDbType());
+                int socketTimeoutSec = InstanceExecConfig.resolveSocketTimeoutSec(
+                        statements, instance, detail, defaultDmlTimeoutSec, defaultDdlTimeoutSec);
 
                 backupSession = dmlBackupService.openSession(instance.getDbType());
-                try (Connection conn = targetDataSourceManager.getConnection(instance, finalJdbcUrl, instance.getUsername(), pwd)) {
+                try (Connection conn = targetDataSourceManager.getConnection(
+                        instance, finalJdbcUrl, instance.getUsername(), pwd, socketTimeoutSec)) {
                     if (!safeTargetDb.isEmpty()) {
                         try {
                             conn.setCatalog(safeTargetDb);
                         } catch (Exception ignored) {}
                     }
 
-                    List<String> statements = SqlSplitUtils.split(sqlContent, instance.getDbType());
+                    int executedStatements = 0;
                     for (String rawSql : statements) {
                         String singleSql = SqlQueryService.stripLeadingComments(rawSql);
                         if (singleSql.isEmpty()) {
                             continue;
                         }
+                        executedStatements++;
+                        int stmtTimeoutSec = InstanceExecConfig.resolveStatementTimeoutSec(
+                                singleSql, instance, detail, defaultDmlTimeoutSec, defaultDdlTimeoutSec);
                         long stmtStart = System.currentTimeMillis();
                         try {
                             int updateCount;
                             if (backupSession != null) {
-                                updateCount = backupSession.execute(conn, singleSql, EXECUTION_QUERY_TIMEOUT_SEC);
+                                updateCount = backupSession.execute(conn, singleSql, stmtTimeoutSec);
                             } else {
                                 try (Statement stmt = conn.createStatement()) {
-                                    stmt.setQueryTimeout(EXECUTION_QUERY_TIMEOUT_SEC);
+                                    stmt.setQueryTimeout(stmtTimeoutSec);
                                     boolean isResultSet = stmt.execute(singleSql);
                                     updateCount = isResultSet ? -1 : stmt.getUpdateCount();
                                 }
@@ -289,6 +283,10 @@ public class AsyncTicketExecutor {
                                 break;
                             }
                         }
+                    }
+                    if (executionSuccess && executedStatements == 0) {
+                        executionSuccess = false;
+                        failureReason = "工单未包含任何可执行的 SQL 语句，已拒绝标记为执行成功";
                     }
                 }
 
@@ -354,6 +352,56 @@ public class AsyncTicketExecutor {
                 TenantContextHolder.clear();
             }
         }
+    }
+
+    /**
+     * 解析工单待执行的完整 SQL 文本。
+     * <p>
+     * 1. 若工单关联了 MinIO SQL 附件（如 >1MB 大脚本，此时 sqlText 仅存截断摘要），必须从对象存储读取完整附件；读取失败直接抛异常中止执行；
+     * 2. 若无附件且 sqlText 为空、仅空白或含截断标记，直接抛异常拒绝执行，严禁回退 SELECT 1 误标成功。
+     * </p>
+     */
+    String resolveExecutableSqlContent(Long ticketId, SqlTicketDetail detail) {
+        if (detail == null) {
+            throw new IllegalStateException("工单 #" + ticketId + " 缺少 SQL 明细记录，拒绝执行");
+        }
+        String attachmentKey = detail.getAttachmentOssKey() != null ? detail.getAttachmentOssKey().trim() : "";
+        if (!attachmentKey.isEmpty()) {
+            if (storageService == null || storageService.getMinioClient() == null) {
+                throw new IllegalStateException("对象存储客户端未初始化，无法读取 SQL 附件 [" + attachmentKey + "]，已中止执行");
+            }
+            try (InputStream stream = storageService.getMinioClient().getObject(
+                    io.minio.GetObjectArgs.builder()
+                            .bucket(storageService.getBucketName())
+                            .object(attachmentKey)
+                            .build());
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line).append("\n");
+                }
+                String downloaded = sb.toString();
+                if (downloaded.trim().isEmpty()) {
+                    throw new IllegalStateException("SQL 附件 [" + attachmentKey + "] 内容为空，拒绝执行");
+                }
+                return downloaded;
+            } catch (IllegalStateException ise) {
+                throw ise;
+            } catch (Exception e) {
+                log.error("Download SQL attachment [{}] for ticket #{} failed: {}", attachmentKey, ticketId, e.getMessage());
+                throw new IllegalStateException("无法从对象存储读取 SQL 附件 [" + attachmentKey + "]，已中止执行：" + e.getMessage(), e);
+            }
+        }
+
+        String sqlText = detail.getSqlText();
+        if (sqlText == null || sqlText.trim().isEmpty()) {
+            throw new IllegalStateException("工单 #" + ticketId + " 的 SQL 文本为空且无附件，拒绝执行");
+        }
+        if (sqlText.contains("...[内容过长已截断]")) {
+            throw new IllegalStateException("工单 #" + ticketId + " 的 SQL 文本为截断摘要且缺失附件索引，拒绝执行不完整脚本");
+        }
+        return sqlText;
     }
 
     /**

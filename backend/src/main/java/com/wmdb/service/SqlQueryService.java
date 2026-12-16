@@ -138,7 +138,9 @@ public class SqlQueryService {
         String selectedRawUrl = hasSlave ? instance.getReadOnlyJdbcUrl().trim() : instance.getJdbcUrl();
         String jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dbType, selectedRawUrl, targetDb);
 
-        Map<String, DataMaskingRule> activeRules = dataMaskingRuleService.getActiveRulesMap(instanceId, targetDb);
+        List<DataMaskingRule> activeRuleList = isExplain
+                ? Collections.emptyList()
+                : dataMaskingRuleService.listActiveRulesForInstance(instanceId);
 
         List<String> columns = new ArrayList<>();
         List<Map<String, Object>> rows = new ArrayList<>();
@@ -180,14 +182,27 @@ public class SqlQueryService {
                     try (ResultSet rs = stmt.executeQuery(trimmedSql)) {
                         ResultSetMetaData metaData = rs.getMetaData();
                         int columnCount = metaData.getColumnCount();
+                        List<SqlMaskingResolver.ResultColumnMeta> colMetas = new ArrayList<>(columnCount);
 
                         for (int i = 1; i <= columnCount; i++) {
-                            String colName = metaData.getColumnLabel(i);
-                            if (colName == null || colName.isEmpty()) {
-                                colName = metaData.getColumnName(i);
+                            String colLabel = metaData.getColumnLabel(i);
+                            String origColName = safeMeta(() -> metaData.getColumnName(i));
+                            String origTableName = safeMeta(() -> metaData.getTableName(i));
+                            String origSchemaName = safeMeta(() -> {
+                                String sch = metaData.getSchemaName(i);
+                                return (sch != null && !sch.isEmpty()) ? sch : metaData.getCatalogName(i);
+                            });
+                            String displayColName = (colLabel != null && !colLabel.isEmpty()) ? colLabel : origColName;
+                            if (displayColName == null || displayColName.isEmpty()) {
+                                displayColName = "col_" + i;
                             }
-                            columns.add(colName);
+                            columns.add(displayColName);
+                            colMetas.add(new SqlMaskingResolver.ResultColumnMeta(displayColName, origColName, origTableName, origSchemaName));
                         }
+
+                        Map<Integer, SqlMaskingResolver.ResolvedMask> resolvedMasks = isExplain
+                                ? Collections.emptyMap()
+                                : SqlMaskingResolver.resolveColumnMasks(trimmedSql, dbType, targetDb, activeRuleList, colMetas);
 
                         while (rs.next()) {
                             Map<String, Object> row = new LinkedHashMap<>();
@@ -196,16 +211,17 @@ public class SqlQueryService {
                                 Object val = rs.getObject(i);
                                 String rawStr = val != null ? String.valueOf(val) : "NULL";
 
-                                if (!isExplain) {
-                                    String colKey = colName.toLowerCase();
-                                    if (activeRules.containsKey(colKey) && !"NULL".equals(rawStr)) {
-                                        DataMaskingRule rule = activeRules.get(colKey);
-                                        String masked = maskingEngine.mask(rawStr, rule.getRuleType(), rule.getCustomRegex(), rule.getCustomReplacement());
-                                        row.put(colName, masked);
-                                        maskedColumnsMap.put(colName, getFriendlyMaskRuleName(rule.getRuleType()));
+                                SqlMaskingResolver.ResolvedMask resolvedMask = resolvedMasks.get(i - 1);
+                                if (!isExplain && resolvedMask != null && !"NULL".equals(rawStr)) {
+                                    String masked;
+                                    if (resolvedMask.forceFullMask()) {
+                                        masked = maskingEngine.mask(rawStr, "FULL", null, null);
                                     } else {
-                                        row.put(colName, rawStr);
+                                        DataMaskingRule rule = resolvedMask.rule();
+                                        masked = maskingEngine.mask(rawStr, rule.getRuleType(), rule.getCustomRegex(), rule.getCustomReplacement());
                                     }
+                                    row.put(colName, masked);
+                                    maskedColumnsMap.put(colName, resolvedMask.displayRuleName());
                                 } else {
                                     row.put(colName, rawStr);
                                 }
@@ -523,6 +539,20 @@ public class SqlQueryService {
         }
         if (qb.isForUpdate()) {
             throw new BusinessException("A0403", "安全管控拦截：只读查询禁止使用 FOR UPDATE 加写锁！");
+        }
+    }
+
+    @FunctionalInterface
+    private interface MetaSupplier {
+        String get() throws Exception;
+    }
+
+    private static String safeMeta(MetaSupplier supplier) {
+        try {
+            String v = supplier.get();
+            return v != null ? v : "";
+        } catch (Exception ignored) {
+            return "";
         }
     }
 
