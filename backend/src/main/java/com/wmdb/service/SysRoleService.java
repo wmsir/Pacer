@@ -45,7 +45,7 @@ public class SysRoleService {
     private final ObjectMapper objectMapper;
 
     public static final String PERM_ALL = "[\"*\"]";
-    public static final String PERM_DBA = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/data-masking\",\"/audit-dashboard\",\"/instance-list\",\"/instance-sessions\",\"/instance-databases\",\"/instance-accounts\",\"/instance-params\",\"/resource-group-list\",\"/workflow-designer\"]";
+    public static final String PERM_DBA = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/data-masking\",\"/audit-dashboard\",\"/instance-list\",\"/instance-sessions\",\"/instance-databases\",\"/instance-accounts\",\"/instance-params\",\"/schema-compare\",\"/resource-group-list\",\"/workflow-designer\"]";
     public static final String PERM_DEV_LEAD = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/data-masking\",\"/audit-dashboard\",\"/resource-group-list\",\"/workflow-designer\"]";
     public static final String PERM_DEV = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/data-query\",\"/audit-dashboard\"]";
     public static final String PERM_AUDITOR = "[\"/dashboard\",\"/ticket-list\",\"/ai-sql-review\",\"/data-masking\",\"/audit-dashboard\",\"/license\",\"/settings\"]";

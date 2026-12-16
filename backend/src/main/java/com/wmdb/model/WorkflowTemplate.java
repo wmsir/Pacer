@@ -99,6 +99,12 @@ public class WorkflowTemplate {
     private Integer status;
 
     /**
+     * 测试环境自动通过并执行：开启后，目标实例为测试类环境（TEST/DEV/UAT/SIT/LOCAL）且路由命中本流程的工单，
+     * 提交预检通过即自动审批通过并执行，无需人工审核；生产环境不受此开关影响。
+     */
+    private Boolean autoExecuteNonProd;
+
+    /**
      * 模板业务描述
      */
     private String description;

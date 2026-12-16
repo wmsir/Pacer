@@ -19,6 +19,8 @@ import java.util.Locale;
  * <p>
  * 1. 从配置映射 (wmdb.openapi.clients.*) 查找已授权客户端 AK -> SK 与租户，未知 Key 一律拒绝；
  * 2. 对规范载荷 (METHOD\nPATH\nQUERY\nTIMESTAMP\nNONCE) 计算 HMAC-SHA256；
+ *    带请求体的接口另需 X-Content-SHA256（请求体的 SHA-256 十六进制），此时规范载荷末尾追加 "\n" + 该值，
+ *    控制器再核对它与实际请求体一致，保证请求体不能被篡改；
  * 3. 校验 5 分钟时间窗口 + 有界 TTL Nonce 防重放缓存；
  * 4. 使用 MessageDigest.isEqual 恒定时间比对签名，并将客户端租户与主体绑定至请求上下文。
  * </p>
@@ -30,6 +32,8 @@ public class OpenApiInterceptor implements HandlerInterceptor {
     public static final String ATTR_CLIENT_KEY = "OPENAPI_CLIENT_KEY";
     public static final String ATTR_TENANT_ID = "OPENAPI_TENANT_ID";
     public static final String ATTR_PRINCIPAL = "OPENAPI_PRINCIPAL";
+    /** 已纳入签名的请求体 SHA-256（小写十六进制）；请求未带 X-Content-SHA256 时为空 */
+    public static final String ATTR_BODY_SHA256 = "OPENAPI_BODY_SHA256";
 
     private static final long MAX_CLOCK_SKEW_MILLIS = 5L * 60 * 1000;
     private static final long NONCE_TTL_MILLIS = 6L * 60 * 1000;
@@ -45,6 +49,7 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         String signature = request.getHeader("X-Signature");
         String timestamp = request.getHeader("X-Timestamp");
         String nonce = request.getHeader("X-Nonce");
+        String bodyHash = request.getHeader("X-Content-SHA256");
 
         if (isBlank(accessKey) || isBlank(signature) || isBlank(timestamp) || isBlank(nonce)) {
             writeUnauthorized(response, "OpenAPI 缺少认证信息（需提供 X-Access-Key、X-Signature、X-Timestamp、X-Nonce）");
@@ -56,6 +61,15 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         if (trimmedNonce.length() < 8 || trimmedNonce.length() > 128) {
             writeUnauthorized(response, "OpenAPI Nonce 格式非法");
             return false;
+        }
+
+        String normalizedBodyHash = null;
+        if (!isBlank(bodyHash)) {
+            normalizedBodyHash = bodyHash.trim().toLowerCase(Locale.ROOT);
+            if (!normalizedBodyHash.matches("[0-9a-f]{64}")) {
+                writeUnauthorized(response, "OpenAPI X-Content-SHA256 格式非法（需 64 位十六进制）");
+                return false;
+            }
         }
 
         long reqTime;
@@ -84,7 +98,8 @@ public class OpenApiInterceptor implements HandlerInterceptor {
                 request.getRequestURI(),
                 request.getQueryString(),
                 timestamp.trim(),
-                trimmedNonce
+                trimmedNonce,
+                normalizedBodyHash
         );
         String expectedSign = hmacSha256Hex(client.getSecretKey().trim(), canonicalPayload);
 
@@ -108,6 +123,9 @@ public class OpenApiInterceptor implements HandlerInterceptor {
         request.setAttribute(ATTR_CLIENT_KEY, trimmedAk);
         request.setAttribute(ATTR_TENANT_ID, tenantId);
         request.setAttribute(ATTR_PRINCIPAL, principal);
+        if (normalizedBodyHash != null) {
+            request.setAttribute(ATTR_BODY_SHA256, normalizedBodyHash);
+        }
         TenantContextHolder.setTenantId(tenantId);
         return true;
     }
@@ -118,10 +136,30 @@ public class OpenApiInterceptor implements HandlerInterceptor {
     }
 
     public static String buildCanonicalPayload(String method, String path, String query, String timestamp, String nonce) {
+        return buildCanonicalPayload(method, path, query, timestamp, nonce, null);
+    }
+
+    public static String buildCanonicalPayload(String method, String path, String query, String timestamp, String nonce,
+                                               String bodySha256) {
         String m = method != null ? method.trim().toUpperCase(Locale.ROOT) : "GET";
         String p = path != null ? path.trim() : "";
         String q = query != null ? query : "";
-        return m + "\n" + p + "\n" + q + "\n" + timestamp + "\n" + nonce;
+        String base = m + "\n" + p + "\n" + q + "\n" + timestamp + "\n" + nonce;
+        return bodySha256 == null || bodySha256.isEmpty() ? base : base + "\n" + bodySha256;
+    }
+
+    public static String sha256Hex(byte[] data) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(data != null ? data : new byte[0]);
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 computation failed", e);
+        }
     }
 
     public static String hmacSha256Hex(String secretKey, String payload) {

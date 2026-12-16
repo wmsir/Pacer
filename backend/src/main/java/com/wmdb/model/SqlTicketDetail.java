@@ -61,6 +61,11 @@ public class SqlTicketDetail {
     private String rollbackOssKey;
 
     /**
+     * 执行前自动备份生成的回滚脚本（专业版及以上，由执行引擎写入）
+     */
+    private String autoRollbackSql;
+
+    /**
      * 业务资源组自定义工单扩展字段值 (JSON 字符串，如上线版本号、年月日、执行窗口等)
      */
     private String customFieldValues;

@@ -67,7 +67,16 @@ pacer/
 5. **💻 独立只读数据查询工作台 (Monaco SQL Workbench)**：
    - 左侧实时加载实例与库表元数据树（表注释、预估行数、数据大小），支持点击表名即查与字段结构浏览；
    - 严格只读沙箱控制（仅放行 `SELECT` / `SHOW` / `DESC` / `EXPLAIN`），内置 `MaxRows` 截断、查询超时保护、动态数据脱敏与 CSV/JSON 导出。
-6. **📱 Flutter 跨平台移动审批与三网网关自适应**：
+   - 常用 SQL 可以收藏，普通开发也能查看自己在服务端留下的查询记录，换电脑或浏览器也能找回。
+6. **↩️ DML 自动备份与回滚（专业版）**：
+   - 执行 `UPDATE` / `DELETE` 前自动快照受影响的行，执行后在工单详情生成回滚脚本，可一键提交为回滚工单；
+   - 单条语句和单张工单都有行数上限，超出、无主键或语句不适合时会跳过并在脚本里写明原因。
+7. **🔁 表结构对比与同步（专业版）**：
+   - 选两个库对比表、字段、索引和主键差异，生成把目标库改成基准库的 DDL；删除类语句默认注释，需人工确认；
+   - 同步脚本可一键生成变更工单，照常走审批。
+8. **🔌 开放接口（企业版）**：
+   - CI/CD 或发布平台可用 AK/SK 签名调用：查询可用实例、提交工单、查询工单状态与详情，详见 [`docs/OPENAPI.md`](docs/OPENAPI.md)。
+9. **📱 Flutter 跨平台移动审批与三网网关自适应**：
    - 配套 `app/` 移动客户端，支持待审工单随时随地审批、数据库实例健康监控、Web 端扫码登录以及多网关专线延迟诊断切换。
 
 ---
@@ -150,6 +159,7 @@ docker compose up -d --build
 - 📖 [商业版操作手册与工作流指南 (`docs/USER_MANUAL.md`)](docs/USER_MANUAL.md)
 - 🔐 [授权码签发、激活与运维 (`docs/LICENSING.md`)](docs/LICENSING.md)
 - 💰 [版本与价格 (`docs/PRICING.md`)](docs/PRICING.md)
+- 🔌 [开放接口接入指南 (`docs/OPENAPI.md`)](docs/OPENAPI.md)
 - 🛡️ [隐私与数据说明 (`docs/PRIVACY.md`)](docs/PRIVACY.md) ｜ [最终用户许可协议 (`docs/EULA.md`)](docs/EULA.md)
 - 🛠️ [生产环境部署与运维操作手册 (`docs/DEPLOYMENT_GUIDE.md`)](docs/DEPLOYMENT_GUIDE.md)
 - 🗄️ [多数据库与国产信创数据库实战教程 (`docs/MULTI_DATABASE_GUIDE.md`)](docs/MULTI_DATABASE_GUIDE.md)

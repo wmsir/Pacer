@@ -62,6 +62,15 @@ public class WorkflowTemplateController {
         return Result.success(null);
     }
 
+    @Operation(summary = "打开或关闭审批流的“测试环境自动通过并执行”",
+            description = "开启后，目标实例为测试类环境（TEST/DEV/UAT/SIT/LOCAL）且路由命中该审批流的工单，提交预检通过即自动通过并执行；生产环境不受影响。所有版本可用。")
+    @PostMapping("/{id:\\d+}/auto-execute-non-prod")
+    public Result<WorkflowTemplate> setAutoExecuteNonProd(@PathVariable("id") Long id,
+                                                          @RequestParam("enabled") boolean enabled) {
+        privilegeGuard.requireAdminOrDba();
+        return Result.success(workflowTemplateService.setAutoExecuteNonProd(id, enabled));
+    }
+
     @Operation(summary = "切换审批流模板启用状态")
     @PostMapping("/{id:\\d+}/toggle-status")
     public Result<Void> toggleStatus(@PathVariable("id") Long id) {

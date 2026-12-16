@@ -1001,7 +1001,7 @@
                 :loading="submitLoading"
                 @click="handleSubmitTicket"
               >
-                {{ isCurrentInstanceTestEnv ? '确认提交并直接执行变更 (测试环境直通)' : '确认提交工单' }}
+                {{ isCurrentInstanceTestEnv ? '确认提交并自动执行 (测试环境)' : '确认提交工单' }}
               </el-button>
             </div>
           </div>
@@ -1017,7 +1017,7 @@
                 :loading="submitLoading"
                 @click="handleSubmitTicket"
               >
-                {{ isCurrentInstanceTestEnv ? '确认提交并直接执行变更 (测试环境直通)' : '确认提交工单' }}
+                {{ isCurrentInstanceTestEnv ? '确认提交并自动执行 (测试环境)' : '确认提交工单' }}
               </el-button>
             </div>
           </div>
@@ -1065,7 +1065,7 @@
 
               <div v-if="isCurrentInstanceTestEnv" class="dry-run-gateway-hint" style="background: var(--c-success-soft); border-color: var(--c-success-border); color: var(--c-success-strong);">
                 <el-icon style="color: var(--c-success); margin-right: 6px; font-size: 16px;"><Check /></el-icon>
-                <span><b>测试/开发环境免审直通</b>：目标为【{{ currentSelectedInstance?.env || 'TEST' }}】测试环境，提交并通过预校验后将<b>直接自动执行变更并归档</b>，无需等待人工多级审批流转！</span>
+                <span><b>测试环境自动通过并执行</b>：目标为【{{ currentSelectedInstance?.env || 'TEST' }}】测试环境，审批流【{{ routingPreview?.templateName }}】已开启自动执行，提交并通过预校验后将<b>自动审批通过并执行</b>，无需人工审核。</span>
               </div>
 
               <div v-else-if="dryRunResult.totalActualRows !== undefined" class="dry-run-gateway-hint">
@@ -1165,7 +1165,7 @@
                 :loading="submitLoading"
                 @click="handleSubmitTicket"
               >
-                {{ isCurrentInstanceTestEnv ? '确认提交并直接执行变更 (测试环境直通)' : '确认提交工单' }}
+                {{ isCurrentInstanceTestEnv ? '确认提交并自动执行 (测试环境)' : '确认提交工单' }}
               </el-button>
             </div>
           </div>
@@ -1181,6 +1181,7 @@ import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox, ElNotification, genFileId } from 'element-plus'
 import type { UploadInstance, UploadFile, UploadRawFile } from 'element-plus'
 import { normalizeSql } from '../utils/sqlNormalize'
+import { takeTicketPrefill } from '../utils/ticketPrefill'
 import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
   UploadFilled, VideoPlay,
@@ -1313,11 +1314,8 @@ const currentSelectedInstance = computed(() => {
   return filteredInstances.value.find(i => String(i.id) === String(form.value.instanceId)) || null
 })
 
-// 当前选中实例是否为测试/开发免审直通环境
-const isCurrentInstanceTestEnv = computed(() => {
-  const env = currentSelectedInstance.value?.env?.toUpperCase()
-  return env === 'TEST' || env === 'DEV' || env === 'UAT' || env === 'SIT' || env === 'LOCAL' || (routingPreview.value?.templateName && routingPreview.value.templateName.includes('测试'))
-})
+// 路由结果：测试类环境 + 命中的审批流开启了“测试环境自动通过并执行”时，提交后自动通过并执行
+const isCurrentInstanceTestEnv = computed(() => routingPreview.value?.autoExecute === true)
 
 const parseInstanceTags = (tagsRaw?: string): string[] => {
   if (!tagsRaw) return []
@@ -2713,8 +2711,8 @@ const handleSubmitTicket = async () => {
       headers: { 'Content-Type': 'multipart/form-data' }
     })
 
-    if (isCurrentInstanceTestEnv.value) {
-      ElMessage.success('工单已成功提交并在测试环境中直接自动执行！')
+    if (res.data?.status === 'APPROVED') {
+      ElMessage.success('工单已提交，测试环境已自动审批通过并开始执行')
     } else {
       ElMessage.success('工单提交成功，已完成预校验与回滚方案归档并进入审批流！')
     }
@@ -3016,6 +3014,24 @@ const loadTicketForClone = async (ticketId: number | string) => {
   }
 }
 
+// 由表结构对比、自动回滚脚本等页面带过来的预填内容
+const applyTicketPrefill = async (p: { instanceId: number | string; dbName: string; sqlText: string; reason?: string; type?: string }) => {
+  form.value.instanceId = p.instanceId
+  await loadDatabasesForInstance(p.instanceId)
+  form.value.dbName = p.dbName || ''
+  if (p.type === 'DDL_CHANGE' || p.type === 'DML_CHANGE') form.value.sqlSubtype = p.type
+  form.value.reason = p.reason || ''
+  sqlInputMode.value = 'TEXT'
+  form.value.sqlText = p.sqlText || ''
+  await fetchRoutingPreview()
+  ElNotification({
+    title: '已预填工单内容',
+    message: '请核对目标库与 SQL 后再提交审批。',
+    type: 'success',
+    duration: 4000
+  })
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', handleKeyDown)
   window.addEventListener('beforeunload', handleBeforeUnload)
@@ -3025,7 +3041,10 @@ onMounted(async () => {
     await loadResourceGroups()
     await loadInstances()
     const fromTicketId = route.query.fromTicketId
-    if (fromTicketId) {
+    const prefill = route.query.prefill ? takeTicketPrefill() : null
+    if (prefill) {
+      await applyTicketPrefill(prefill)
+    } else if (fromTicketId) {
       await loadTicketForClone(fromTicketId as string)
     } else {
       await tryRestoreDraft()

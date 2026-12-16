@@ -262,6 +262,7 @@ ALTER TABLE sql_ticket ADD COLUMN execution_window TEXT;
 ALTER TABLE sql_ticket_detail ADD COLUMN rollback_sql_text LONGTEXT;
 ALTER TABLE sql_ticket_detail ADD COLUMN rollback_oss_key VARCHAR(255);
 ALTER TABLE sql_ticket_detail ADD COLUMN custom_field_values TEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN auto_rollback_sql LONGTEXT;
 ALTER TABLE workflow_template ADD COLUMN condition_dimension VARCHAR(50) DEFAULT 'AFFECT_ROWS';
 ALTER TABLE workflow_template ADD COLUMN affect_rows_threshold INT DEFAULT 1000;
 ALTER TABLE workflow_template ADD COLUMN high_risk_role VARCHAR(50) DEFAULT 'DBA';
@@ -273,3 +274,18 @@ ALTER TABLE workflow_template ADD COLUMN default_execution_mode VARCHAR(50) DEFA
 ALTER TABLE workflow_template ADD COLUMN status INT DEFAULT 1;
 ALTER TABLE workflow_template ADD COLUMN create_time DATETIME DEFAULT CURRENT_TIMESTAMP;
 ALTER TABLE workflow_template ADD COLUMN update_time DATETIME DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE workflow_template ADD COLUMN auto_execute_non_prod TINYINT(1) NOT NULL DEFAULT 0;
+
+-- 查询台收藏 SQL（个人可见，所有版本）
+CREATE TABLE IF NOT EXISTS saved_query (
+  id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  tenant_id varchar(50) DEFAULT '1',
+  user_id bigint NOT NULL,
+  title varchar(100) NOT NULL,
+  sql_text mediumtext NOT NULL,
+  instance_id bigint,
+  db_name varchar(100),
+  create_time datetime,
+  update_time datetime,
+  KEY idx_saved_query_user (tenant_id, user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

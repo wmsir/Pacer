@@ -72,7 +72,7 @@
           </el-sub-menu>
 
           <!-- 4. 实例与资源管理 (业务资源组统一归纳于此，操作路径最顺畅) -->
-          <el-sub-menu index="/instances" v-if="hasAnyPermission(['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config'])">
+          <el-sub-menu index="/instances" v-if="hasAnyPermission(['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare'])">
             <template #title>
               <el-icon class="menu-icon"><Coin /></el-icon>
               <span>实例与资源管理</span>
@@ -94,6 +94,10 @@
             <el-menu-item index="/instance-accounts" v-if="userStore.hasPermission('/instance-accounts')">
               <el-icon><User /></el-icon>
               <template #title><span>账号权限管理</span></template>
+            </el-menu-item>
+            <el-menu-item index="/schema-compare" v-if="userStore.hasPermission('/schema-compare')">
+              <el-icon><Switch /></el-icon>
+              <template #title><span>表结构对比</span></template>
             </el-menu-item>
             <el-menu-item index="/instance-sessions" v-if="userStore.hasPermission('/instance-sessions')">
               <el-icon><DataLine /></el-icon>
@@ -499,7 +503,8 @@ import {
   Expand,
   Back,
   ChatDotRound,
-  Warning
+  Warning,
+  Switch
 } from '@element-plus/icons-vue'
 
 const router = useRouter()
@@ -689,6 +694,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/instance-accounts': { module: '实例与资源管理', page: '账号权限管理' },
   '/instance-sessions': { module: '实例与资源管理', page: '会话监控与强杀' },
   '/instance-params': { module: '实例与资源管理', page: '全局参数查看' },
+  '/schema-compare': { module: '实例与资源管理', page: '表结构对比' },
   '/instance-config': { module: '实例与资源管理', page: '安全参数策略' },
   '/user-list': { module: '用户与权限', page: '用户管理' },
   '/role-list': { module: '用户与权限', page: '角色与权限' },
@@ -727,6 +733,7 @@ const quickNavItems = [
   { name: '数据库管理 (Schema)', desc: '库清单、字符集与数据空间容量', path: '/instance-databases', icon: '📁', category: '实例与资源' },
   { name: '账号管理 (Accounts)', desc: '原生数据库账号与权限配置', path: '/instance-accounts', icon: '👤', category: '实例与资源' },
   { name: '全局参数查看 (Variables)', desc: 'MySQL 系统全局参数与平台策略', path: '/instance-params', icon: '⚙️', category: '实例与资源' },
+  { name: '表结构对比与同步', desc: '两个库的表、字段、索引差异与同步 DDL', path: '/schema-compare', icon: '🔁', category: '实例与资源' },
   { name: '流程设计与模板 (BPMN)', desc: '可视化工作流拓扑编排与模板绑定', path: '/workflow-designer', icon: '🔀', category: '系统配置' },
   { name: 'AI 模型配置', desc: 'DeepSeek、Qwen、OpenAI、Ollama 接入配置与连通自检', path: '/ai-config', icon: '🧠', category: '系统配置' },
   { name: '消息通知与告警配置', desc: '企业微信工作消息、阿里钉钉机器人、电话语音外呼与频次策略', path: '/notification-config', icon: '🔔', category: '系统配置' },
@@ -769,7 +776,7 @@ const shortcutLabel = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.us
 const menuGroups: Record<string, string[]> = {
   '/tickets': ['/ticket-list', '/ticket-create', '/ai-sql-review', '/ticket/'],
   '/data': ['/data-query', '/data-masking', '/audit-dashboard'],
-  '/instances': ['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/instance/'],
+  '/instances': ['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare', '/instance/'],
   '/perms': ['/user-list', '/role-list'],
   '/system': ['/workflow-designer', '/ai-config', '/notification-config', '/license', '/settings']
 }

@@ -20,7 +20,9 @@ public enum Edition {
             LicenseFeature.DATA_MASKING,
             LicenseFeature.CUSTOM_WORKFLOW,
             LicenseFeature.NOTIFICATIONS,
-            LicenseFeature.AUDIT_EXPORT)),
+            LicenseFeature.AUDIT_EXPORT,
+            LicenseFeature.AUTO_ROLLBACK,
+            LicenseFeature.SCHEMA_COMPARE)),
     ENTERPRISE("企业版", -1, -1, EnumSet.allOf(LicenseFeature.class));
 
     /** -1 表示不限 */
