@@ -50,6 +50,12 @@ public class InstanceExecConfig {
     /** 在线只读查询单次最大行数上限（S3）；null 表示使用系统默认 */
     private Integer maxQueryRows;
 
+    /** 是否开启库表级精细查询授权管控（F2，默认 false 保持向下兼容；开启后非管理员/DBA 须先申请表级临时查询权限） */
+    private Boolean requireTableQueryGrant;
+
+    /** 大表无锁在线变更工具（F5：NONE / GH_OST / PT_OSC） */
+    private String onlineDdlTool;
+
     public static InstanceExecConfig parse(DbInstance instance) {
         InstanceExecConfig.InstanceExecConfigBuilder builder = InstanceExecConfig.builder();
         if (instance == null || instance.getInstanceConfig() == null || instance.getInstanceConfig().isBlank()) {
@@ -72,6 +78,8 @@ public class InstanceExecConfig {
             String dryRunJdbcUrl = readText(exec, "dryRunJdbcUrl");
             Integer readQueryTimeoutSec = readInt(exec, "readQueryTimeoutSec", "selectTimeoutSec");
             Integer maxQueryRows = readInt(exec, "maxQueryRows", "maxSelectRows");
+            Boolean requireTableQueryGrant = readBool(exec, "requireTableQueryGrant");
+            String onlineDdlTool = readText(exec, "onlineDdlTool");
 
             builder.dmlTimeoutSec(dmlTimeout)
                     .ddlTimeoutSec(ddlTimeout)
@@ -80,7 +88,9 @@ public class InstanceExecConfig {
                     .dryRunMaxRows(dryRunMaxRows)
                     .dryRunJdbcUrl(dryRunJdbcUrl)
                     .readQueryTimeoutSec(readQueryTimeoutSec)
-                    .maxQueryRows(maxQueryRows);
+                    .maxQueryRows(maxQueryRows)
+                    .requireTableQueryGrant(requireTableQueryGrant)
+                    .onlineDdlTool(onlineDdlTool);
         } catch (Exception ignored) {
             // 非合法 JSON 时安全回退默认配置
         }

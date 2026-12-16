@@ -100,6 +100,9 @@ public class TicketService {
     @Autowired(required = false)
     private SqlAuditRuleEngine sqlAuditRuleEngine;
 
+    @Autowired(required = false)
+    private WorkflowRuntimeEngine workflowRuntimeEngine;
+
     @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
     private boolean flywayEnabled = true;
 
@@ -621,9 +624,22 @@ public class TicketService {
             return ticket;
         }
 
-        if (ticket.getWorkflowTemplateName() != null && ticket.getWorkflowTemplateName().contains("四级")) {
-            appendLog(ticketId, "SYSTEM", "系统智能预检网关", "AUTO_APPROVE", "预检自动审批节点",
-                    "第 1 节点【SQL语法与安全预检网关】智能检测通过，系统自动审批放行，流程已推进至第 2 节点【业务开发组长初审】。");
+        if (workflowRuntimeEngine != null) {
+            WorkflowTemplate matchedTpl = ticket.getWorkflowTemplateId() != null
+                    ? workflowTemplateMapper.selectById(ticket.getWorkflowTemplateId()) : null;
+            boolean hasDdlSql = "DDL".equalsIgnoreCase(type) || "DDL_CHANGE".equalsIgnoreCase(type)
+                    || (rawSqlContent != null && (rawSqlContent.toUpperCase(Locale.ROOT).contains("CREATE ")
+                    || rawSqlContent.toUpperCase(Locale.ROOT).contains("ALTER ")
+                    || rawSqlContent.toUpperCase(Locale.ROOT).contains("DROP ")
+                    || rawSqlContent.toUpperCase(Locale.ROOT).contains("TRUNCATE ")));
+            List<TicketApprovalStage> initStages = workflowRuntimeEngine.initializeStages(
+                    ticket, matchedTpl, instance, totalExpectedRows, hasDdlSql);
+            for (TicketApprovalStage st : initStages) {
+                if ("AUTO_PASSED".equalsIgnoreCase(st.getStatus())) {
+                    appendLog(ticketId, "SYSTEM", "系统智能预检网关", "AUTO_APPROVE", st.getStageName(),
+                            "第 " + st.getStageOrder() + " 阶段【" + st.getStageName() + "】系统自动预检通过并放行。");
+                }
+            }
         }
 
         Map<String, Object> variables = new HashMap<>();
@@ -675,50 +691,36 @@ public class TicketService {
         }
         String opName = userDisplayNameService.getDisplayName(operator);
 
-        // 获取当前提交周期内的已审批阶段日志（若经历过 RESUBMIT，仅统计最后一次重新提交之后的记录）
-        List<TicketOperationLog> allLogs = getTicketLogs(ticketId);
-        List<TicketOperationLog> currentCycleStageLogs = extractCurrentCycleStageLogs(allLogs);
-        int stageApprovedCount = currentCycleStageLogs.size();
-
-        String tplName = ticket.getWorkflowTemplateName() != null ? ticket.getWorkflowTemplateName() : "";
-        boolean is4Level = tplName.contains("四级");
-        boolean is3Level = tplName.contains("三级");
-        boolean isMultiStage = is4Level || is3Level;
-
-        // S6: 多级审批严禁同一审批人在不同阶段重复审批同一工单
-        if (isMultiStage && hasOperatorApprovedInCycle(currentCycleStageLogs, operatorPrincipal, operator)) {
-            throw new BusinessException("A0301", "多级审批严禁同一审批人连续审批多个阶段，请交由其他授权审批人审核");
-        }
-
-        // S6: 严格校验当前审批阶段必需角色
-        if (is4Level || is3Level) {
-            if (stageApprovedCount == 0) {
-                requireStageRole(opRoles, "业务开发组长初审", "DEV_LEAD", "LEAD", "ADMIN", "SUPER_ADMIN");
-                String nextStage = is4Level ? "核心DBA安全复核" : "核心DBA技术复审";
-                String nodeLabel = is4Level ? "业务开发组长初审节点" : "开发组长初审节点";
-                appendLog(ticketId, operatorPrincipal, opName, "STAGE_APPROVE", nodeLabel,
-                        "【开发组长初审】通过（审核人: " + opName + "），流程已流转至【" + nextStage + "】。" + formatCommentSuffix(comment));
-                eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "AUDITING", "开发组长初审", opName, comment));
-                return AsyncTicketExecutor.ExecutionResult.builder()
-                        .success(true).totalActualRows(0).durationMs(0)
-                        .message("开发组长初审通过，流程已成功流转至【" + nextStage + "】待审核").build();
-            } else if (stageApprovedCount == 1) {
-                requireStageRole(opRoles, "核心DBA安全复核", "DBA", "ADMIN", "SUPER_ADMIN");
-                String nextStage = is4Level ? "运维安全总监终审" : "系统管理员终审";
-                String nodeLabel = is4Level ? "核心DBA安全复核节点" : "核心DBA技术复审节点";
-                appendLog(ticketId, operatorPrincipal, opName, "STAGE_APPROVE", nodeLabel,
-                        "【核心DBA安全复核】通过（审核人: " + opName + "），流程已流转至【" + nextStage + "】。" + formatCommentSuffix(comment));
-                eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "AUDITING", "核心DBA安全复核", opName, comment));
-                return AsyncTicketExecutor.ExecutionResult.builder()
-                        .success(true).totalActualRows(0).durationMs(0)
-                        .message("核心DBA安全复核通过，流程已成功流转至【" + nextStage + "】待终审").build();
-            } else {
-                requireStageRole(opRoles, "最终管理员终审", "ADMIN", "SUPER_ADMIN");
-            }
-        } else {
-            // 单级/动态条件分支审批：校验路由目标角色
+        String finalNodeName = "审批流转节点";
+        if (workflowRuntimeEngine != null) {
             SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
-            ApproverInfo approverInfo = resolveApproverInfo(ticket, detail, allLogs);
+            WorkflowRuntimeEngine.StageAdvanceResult adv = workflowRuntimeEngine.advanceStage(
+                    ticket, detail, targetInst, operator, opRoles, comment);
+            finalNodeName = adv.getStageName() != null ? adv.getStageName() : finalNodeName;
+            if (!adv.isStageCompleted()) {
+                String waitText = adv.getWaitingApprovers() != null ? String.join("、", adv.getWaitingApprovers()) : "";
+                appendLog(ticketId, operatorPrincipal, opName, "COUNTERSIGN_APPROVE", finalNodeName,
+                        "会签通过（审核人: " + opName + "），本阶段尚需 " + adv.getCountersignPendingCount()
+                                + " 位审批人会签（待签：" + waitText + "）" + formatCommentSuffix(comment));
+                return AsyncTicketExecutor.ExecutionResult.builder()
+                        .success(true).totalActualRows(0).durationMs(0)
+                        .message("会签通过，尚需 " + adv.getCountersignPendingCount() + " 人完成本阶段会签（" + waitText + "）").build();
+            }
+            if (!adv.isAllStagesCompleted()) {
+                String nextStage = adv.getNextStageName() != null ? adv.getNextStageName() : "下一审批阶段";
+                appendLog(ticketId, operatorPrincipal, opName, "STAGE_APPROVE", finalNodeName,
+                        "【" + finalNodeName + "】通过（审核人: " + opName + "），流程已流转至【" + nextStage + "】。" + formatCommentSuffix(comment));
+                eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "AUDITING", finalNodeName, opName, comment));
+                return AsyncTicketExecutor.ExecutionResult.builder()
+                        .success(true).totalActualRows(0).durationMs(0)
+                        .message("【" + finalNodeName + "】审批通过，流程已推进至【" + nextStage + "】待审核").build();
+            }
+            // B7: 全部审批阶段完成，清理 Flowable 运行态流程实例，避免流程表无限堆积
+            workflowRuntimeEngine.completeOrCleanupFlowable(ticket, "全部审批阶段已完成");
+        } else {
+            // 无 WorkflowRuntimeEngine 时（单元测试最小装配）回退单级角色校验
+            SqlTicketDetail detail = sqlTicketDetailMapper.selectOne(new QueryWrapper<SqlTicketDetail>().eq("ticket_id", ticketId).last("LIMIT 1"));
+            ApproverInfo approverInfo = resolveApproverInfo(ticket, detail, getTicketLogs(ticketId));
             String requiredRole = approverInfo.targetRole != null ? approverInfo.targetRole.toUpperCase(Locale.ROOT) : "DEV_LEAD";
             if ("ADMIN".equals(requiredRole)) {
                 requireStageRole(opRoles, "系统超级管理员终审", "ADMIN", "SUPER_ADMIN");
@@ -733,7 +735,6 @@ public class TicketService {
 
         // 终审通过并触发执行
         String mode = executionMode != null && !executionMode.trim().isEmpty() ? executionMode.toUpperCase(Locale.ROOT) : "IMMEDIATE";
-        String finalNodeName = is4Level ? "运维安全总监终审节点" : (is3Level ? "系统管理员终审节点" : "审批流转节点");
 
         if ("SCHEDULED".equals(mode)) {
             String window = scheduledTime != null && !scheduledTime.trim().isEmpty() ? scheduledTime.trim() : "计划维护低峰窗口";
@@ -1081,7 +1082,9 @@ public class TicketService {
         ticket.setStatus("REJECTED");
         ticket.setReason(updatedReason);
 
-        if (ticket.getFlowInstanceId() != null) {
+        if (workflowRuntimeEngine != null) {
+            workflowRuntimeEngine.markStagesClosed(ticket, "REJECTED", safeReason);
+        } else if (ticket.getFlowInstanceId() != null) {
             try {
                 runtimeService.deleteProcessInstance(ticket.getFlowInstanceId(), "审批驳回: " + safeReason);
             } catch (Exception e) {
@@ -1319,24 +1322,45 @@ public class TicketService {
         wfInfo.put("spelExpression", spel);
         result.put("workflowTemplateInfo", wfInfo);
 
-        int stageApprovedCount = extractCurrentCycleStageLogs(opLogs).size();
-        String tplName = ticket.getWorkflowTemplateName() != null ? ticket.getWorkflowTemplateName() : "";
-        boolean is4Level = tplName.contains("四级");
-        boolean is3Level = tplName.contains("三级");
+        List<TicketApprovalStage> runtimeStages = workflowRuntimeEngine != null
+                ? workflowRuntimeEngine.ensureStagesForTicket(ticket, detail, targetInst)
+                : Collections.emptyList();
+        result.put("approvalStages", runtimeStages);
 
         boolean isFinalApprovalStep = true;
         int currentStageNumber = 1;
         int totalManualStages = 1;
+        int stageApprovedCount = 0;
         String nextStageName = "";
-        if (is4Level || is3Level) {
-            totalManualStages = 3;
-            currentStageNumber = stageApprovedCount + 1;
-            if (stageApprovedCount == 0) {
-                isFinalApprovalStep = false;
-                nextStageName = is4Level ? "核心DBA安全复核" : "核心DBA技术复审";
-            } else if (stageApprovedCount == 1) {
-                isFinalApprovalStep = false;
-                nextStageName = is4Level ? "运维安全总监终审" : "系统管理员终审";
+        if (!runtimeStages.isEmpty()) {
+            List<TicketApprovalStage> humanStages = runtimeStages.stream()
+                    .filter(s -> !"SYSTEM".equalsIgnoreCase(s.getApproverType())).toList();
+            totalManualStages = Math.max(1, humanStages.size());
+            TicketApprovalStage activeStage = workflowRuntimeEngine.findActiveStage(runtimeStages);
+            stageApprovedCount = (int) humanStages.stream().filter(s -> "APPROVED".equalsIgnoreCase(s.getStatus())).count();
+            if (activeStage != null) {
+                int idxInHuman = 0;
+                for (int i = 0; i < humanStages.size(); i++) {
+                    if (Objects.equals(humanStages.get(i).getId(), activeStage.getId())) {
+                        idxInHuman = i;
+                        break;
+                    }
+                }
+                currentStageNumber = idxInHuman + 1;
+                if (idxInHuman + 1 < humanStages.size()) {
+                    isFinalApprovalStep = false;
+                    nextStageName = humanStages.get(idxInHuman + 1).getStageName();
+                } else {
+                    isFinalApprovalStep = true;
+                }
+                // 更新可审批判断：精确按当前激活阶段的指派配置判定
+                canApprove = inResourceGroupScope
+                        && ticket.getStatus() != null && APPROVABLE_TICKET_STATUSES.contains(ticket.getStatus())
+                        && workflowRuntimeEngine.canOperatorApproveStage(activeStage, currentUser, roles, targetInst);
+                result.put("canApprove", canApprove);
+                approverInfo.nodeName = activeStage.getStageName();
+                approverInfo.targetRole = activeStage.getApproverValue();
+                approverInfo.eligibleApprovers = workflowRuntimeEngine.resolveDisplayNamesForStage(activeStage, targetInst);
             }
         }
 
@@ -1634,7 +1658,9 @@ public class TicketService {
         ticket.setStatus("TERMINATED");
         sqlTicketMapper.updateById(ticket);
 
-        if (ticket.getFlowInstanceId() != null) {
+        if (workflowRuntimeEngine != null) {
+            workflowRuntimeEngine.markStagesClosed(ticket, "CANCELLED", "用户主动终止流程: " + reason);
+        } else if (ticket.getFlowInstanceId() != null) {
             try {
                 runtimeService.deleteProcessInstance(ticket.getFlowInstanceId(), "用户主动终止流程: " + reason);
             } catch (Exception e) {
@@ -1666,7 +1692,9 @@ public class TicketService {
         ticket.setStatus("TERMINATED");
         sqlTicketMapper.updateById(ticket);
 
-        if (ticket.getFlowInstanceId() != null) {
+        if (workflowRuntimeEngine != null) {
+            workflowRuntimeEngine.markStagesClosed(ticket, "CANCELLED", "申请人撤回工单");
+        } else if (ticket.getFlowInstanceId() != null) {
             try {
                 runtimeService.deleteProcessInstance(ticket.getFlowInstanceId(), "申请人撤回工单");
             } catch (Exception e) {
@@ -1768,6 +1796,18 @@ public class TicketService {
             dispatchAsyncExecutionAfterCommit(ticketId, null, null);
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
             return ticket;
+        }
+
+        if (workflowRuntimeEngine != null) {
+            workflowRuntimeEngine.completeOrCleanupFlowable(ticket, "重新提交重置流程");
+            WorkflowTemplate matchedTpl = ticket.getWorkflowTemplateId() != null
+                    ? workflowTemplateMapper.selectById(ticket.getWorkflowTemplateId()) : null;
+            boolean hasDdlSql = "DDL".equalsIgnoreCase(ticket.getType()) || "DDL_CHANGE".equalsIgnoreCase(ticket.getType())
+                    || (rawSql != null && (rawSql.toUpperCase(Locale.ROOT).contains("CREATE ")
+                    || rawSql.toUpperCase(Locale.ROOT).contains("ALTER ")
+                    || rawSql.toUpperCase(Locale.ROOT).contains("DROP ")
+                    || rawSql.toUpperCase(Locale.ROOT).contains("TRUNCATE ")));
+            workflowRuntimeEngine.initializeStages(ticket, matchedTpl, instance, totalExpectedRows, hasDdlSql);
         }
 
         Map<String, Object> variables = new HashMap<>();

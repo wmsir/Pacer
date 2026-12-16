@@ -122,6 +122,44 @@
         </div>
       </template>
 
+      <!-- 1.0.5 真实运行时审批阶段追踪条（B7 / F3：驱动或签/会签/SLA超时升级） -->
+      <div
+        v-if="ticketDetail?.approvalStages && ticketDetail.approvalStages.length > 0"
+        style="margin-bottom: 14px; padding: 12px 14px; border: 1px solid var(--c-border); border-radius: 8px; background: var(--c-muted-bg);"
+      >
+        <div style="font-size: 12.5px; font-weight: 700; color: var(--c-text-2); margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;">
+          <span>实时审批阶段流转（由审批流模板配置驱动 · 共 {{ ticketDetail.approvalStages.length }} 级）</span>
+          <span style="font-weight: 400; color: var(--c-text-3);">支持或签 / 会签 / 指定人 / 资源组负责人 / SLA 超时升级</span>
+        </div>
+        <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+          <div
+            v-for="st in ticketDetail.approvalStages"
+            :key="st.id || st.stageOrder"
+            style="flex: 1; min-width: 200px; padding: 10px 12px; border-radius: 6px; background: var(--c-surface); border: 1px solid var(--c-border);"
+            :style="st.status === 'ACTIVE' ? 'border-color: var(--c-accent); box-shadow: 0 0 0 1px var(--c-accent);' : (st.status === 'ESCALATED' ? 'border-color: var(--c-danger);' : '')"
+          >
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+              <span style="font-weight: 700; font-size: 13px; color: var(--c-text);">{{ st.stageOrder }}. {{ st.stageName }}</span>
+              <el-tag
+                size="small"
+                :type="st.status === 'APPROVED' || st.status === 'AUTO_PASSED' ? 'success' : (st.status === 'ACTIVE' ? 'primary' : (st.status === 'ESCALATED' || st.status === 'REJECTED' ? 'danger' : 'info'))"
+                effect="dark"
+              >
+                {{ formatStageStatusLabel(st.status) }}
+              </el-tag>
+            </div>
+            <div style="font-size: 12px; color: var(--c-text-3); margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap;">
+              <el-tag size="small" effect="plain">{{ st.approvalMode === 'COUNTERSIGN' ? '会签 (全票)' : (st.approvalMode === 'SEQUENTIAL' ? '顺签' : '或签 (任一)') }}</el-tag>
+              <el-tag size="small" type="info" effect="plain">{{ formatStageApproverScope(st) }}</el-tag>
+              <el-tag v-if="st.timeoutMinutes > 0" size="small" type="warning" effect="plain">SLA {{ st.timeoutMinutes }}分</el-tag>
+            </div>
+            <div v-if="parseStageList(st.approvedBy).length > 0" style="font-size: 11.5px; color: var(--c-success); margin-top: 6px;">
+              已同意：{{ parseStageList(st.approvedBy).join('、') }}
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- 智能排他网关判定横幅 (实时展示预执行影响行数、判定阈值、SpEL 规则与当前责任审批人) -->
       <div v-if="ticketDetail?.gatewayDecision" class="gateway-decision-banner">
         <div class="gateway-banner-left">
@@ -2948,6 +2986,38 @@ const handleCloneTicket = () => {
   const ticketId = ticketDetail.value?.ticket?.id || route.params.id
   if (ticketId) {
     router.push({ path: '/ticket-create', query: { fromTicketId: ticketId } })
+  }
+}
+
+const formatStageStatusLabel = (status?: string) => {
+  const map: Record<string, string> = {
+    PENDING: '待流转',
+    ACTIVE: '当前审批中',
+    APPROVED: '已通过',
+    AUTO_PASSED: '系统自动通过',
+    REJECTED: '已驳回',
+    ESCALATED: '超时已升级',
+    CANCELLED: '已取消'
+  }
+  return map[String(status || '').toUpperCase()] || status || '-'
+}
+
+const formatStageApproverScope = (st: any) => {
+  const t = String(st?.approverType || 'ROLE').toUpperCase()
+  if (t === 'USER') return `指定人: ${st.approverValue || '-'}`
+  if (t === 'RG_DEV_LEAD') return '资源组开发负责人'
+  if (t === 'RG_DBA_LEAD') return '资源组DBA负责人'
+  if (t === 'SYSTEM') return '系统自动网关'
+  return `角色: ${st.approverValue || 'DEV_LEAD'}`
+}
+
+const parseStageList = (raw?: string): string[] => {
+  if (!raw) return []
+  try {
+    const arr = JSON.parse(raw)
+    return Array.isArray(arr) ? arr : []
+  } catch {
+    return []
   }
 }
 

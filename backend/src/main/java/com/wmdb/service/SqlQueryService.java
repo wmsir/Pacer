@@ -68,6 +68,9 @@ public class SqlQueryService {
     @Autowired(required = false)
     private SystemConfigService systemConfigService;
 
+    @Autowired(required = false)
+    private QueryAccessService queryAccessService;
+
     @Value("${wmdb.query.default-timeout-sec:15}")
     private int defaultQueryTimeoutSec = 15;
 
@@ -232,6 +235,9 @@ public class SqlQueryService {
         String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
         String trimmedSql = stripLeadingComments(sql.trim());
         validateReadOnlySql(trimmedSql, isExplain, dbType);
+        if (!isExplain && queryAccessService != null) {
+            queryAccessService.enforceTableQueryAccess(currentUser, instance, dbName, trimmedSql, dbType);
+        }
 
         int effectiveMaxRows = resolveEffectiveMaxRows(instance, currentUser);
         int effectiveTimeoutSec = resolveEffectiveQueryTimeout(instance, currentUser);

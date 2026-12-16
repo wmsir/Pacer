@@ -38,6 +38,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
     description: '线上数据查询、脱敏规则配置与 SQL 审计合规大盘',
     children: [
       { id: '/data-query', name: '数据查询控制台', description: '在线 SQL 安全查询与大结果集分页浏览' },
+      { id: '/query-access', name: '查询权限申请', description: '按库或表申请限时只读查询权限，审批通过后生效、到期自动收回' },
       { id: '/data-masking', name: '动态脱敏配置', description: '手机号、身份证、银行卡等脱敏规则策略配置' },
       { id: '/audit-dashboard', name: 'SQL 审计大盘', description: '全站 SQL 操作审计日志、拦截监控与合规看板' }
     ]
@@ -179,6 +180,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ai-sql-review',
       '/sql-audit-rules',
       '/data-query',
+      '/query-access',
       '/data-masking',
       '/audit-dashboard',
       '/instance-list',
@@ -205,6 +207,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ai-sql-review',
       '/sql-audit-rules',
       '/data-query',
+      '/query-access',
       '/data-masking',
       '/resource-group-list',
       '/workflow-designer'

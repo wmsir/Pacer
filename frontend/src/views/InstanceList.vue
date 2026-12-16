@@ -402,6 +402,14 @@
                       <div class="form-item-tip">单次只读查询允许返回的最大行数上限（默认 1000 行）</div>
                     </el-form-item>
                   </el-col>
+                  <el-col :span="8">
+                    <el-form-item label="精细库表级查询授权管控 (Table Query Grant)">
+                      <div class="switch-row">
+                        <el-switch v-model="tab.execParams.requireTableQueryGrant" active-text="强制按表申请审批" inactive-text="按实例授权" />
+                      </div>
+                      <div class="form-item-tip">开启后普通开发须在【查询权限申请】中获批目标表临时权限方可查询</div>
+                    </el-form-item>
+                  </el-col>
                 </el-row>
               </el-form>
             </el-card>
@@ -688,6 +696,7 @@ interface ExecParamsConfig {
   ddlTimeout: number
   readQueryTimeoutSec: number
   maxQueryRows: number
+  requireTableQueryGrant: boolean
   maxAffectRows: number
   dryRunMaxRows: number
   dryRunJdbcUrl: string
@@ -919,6 +928,7 @@ const handleOpenConfigTab = (row: InstanceItem) => {
     ddlTimeout: 0,
     readQueryTimeoutSec: 15,
     maxQueryRows: 1000,
+    requireTableQueryGrant: false,
     maxAffectRows: 5000,
     dryRunMaxRows: 1000,
     dryRunJdbcUrl: '',
@@ -986,6 +996,7 @@ const handleOpenEditTab = (row: InstanceItem) => {
       ddlTimeout: 0,
       readQueryTimeoutSec: 15,
       maxQueryRows: 1000,
+      requireTableQueryGrant: false,
       maxAffectRows: 5000,
       dryRunMaxRows: 1000,
       dryRunJdbcUrl: '',
@@ -1041,6 +1052,7 @@ const handleOpenCreateTab = () => {
       ddlTimeout: 0,
       readQueryTimeoutSec: 15,
       maxQueryRows: 1000,
+      requireTableQueryGrant: false,
       maxAffectRows: 5000,
       dryRunMaxRows: 1000,
       dryRunJdbcUrl: '',

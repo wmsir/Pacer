@@ -716,9 +716,21 @@
               <el-input
                 v-model="node.nodeName"
                 placeholder="节点名称 (如: 开发组长初审)"
-                style="width: 160px; margin-right: 8px;"
+                style="width: 145px; margin-right: 6px;"
               />
-              <el-select v-model="node.role" placeholder="审批角色" style="width: 170px; margin-right: 8px;">
+              <el-select v-model="node.approverType" placeholder="指派方式" style="width: 130px; margin-right: 6px;">
+                <el-option label="按角色" value="ROLE" />
+                <el-option label="指定审批人" value="USER" />
+                <el-option label="资源组开发负责人" value="RG_DEV_LEAD" />
+                <el-option label="资源组DBA负责人" value="RG_DBA_LEAD" />
+                <el-option label="系统自动放行" value="SYSTEM" />
+              </el-select>
+              <el-select
+                v-if="!node.approverType || node.approverType === 'ROLE'"
+                v-model="node.role"
+                placeholder="审批角色"
+                style="width: 150px; margin-right: 6px;"
+              >
                 <el-option
                   v-for="r in paletteRoles"
                   :key="r.key"
@@ -727,10 +739,37 @@
                 />
                 <el-option label="SYSTEM (系统自动审批)" value="SYSTEM" />
               </el-select>
-              <el-select v-model="node.approvalMode" placeholder="审批模式" style="width: 140px; margin-right: 8px;">
-                <el-option label="或签 (任一通过)" value="ORSIGN" />
-                <el-option label="会签 (全票通过)" value="COUNTERSIGN" />
-                <el-option label="顺签 (标准审批)" value="SEQUENTIAL" />
+              <el-input
+                v-else-if="node.approverType === 'USER'"
+                v-model="node.approverValue"
+                placeholder="用户名,逗号分隔(如 alice,bob)"
+                style="width: 185px; margin-right: 6px;"
+              />
+              <el-select v-model="node.approvalMode" placeholder="审批模式" style="width: 120px; margin-right: 6px;">
+                <el-option label="或签 (任一)" value="ORSIGN" />
+                <el-option label="会签 (全员)" value="COUNTERSIGN" />
+                <el-option label="顺签 (标准)" value="SEQUENTIAL" />
+              </el-select>
+              <el-input-number
+                v-model="node.timeoutMinutes"
+                :min="0"
+                :max="10080"
+                :step="30"
+                size="small"
+                controls-position="right"
+                placeholder="超时(分)"
+                title="SLA 超时升级时长（分钟，0=不限时）"
+                style="width: 96px; margin-right: 6px;"
+              />
+              <el-select
+                v-if="(node.timeoutMinutes || 0) > 0"
+                v-model="node.escalateToRole"
+                placeholder="升级至"
+                size="small"
+                style="width: 100px; margin-right: 6px;"
+              >
+                <el-option label="升至 ADMIN" value="ADMIN" />
+                <el-option label="升至 DBA" value="DBA" />
               </el-select>
               <el-button
                 type="danger"
@@ -1420,7 +1459,11 @@ interface ApprovalNodeItem {
   step: number
   nodeName: string
   role: string
+  approverType?: 'ROLE' | 'USER' | 'RG_DEV_LEAD' | 'RG_DBA_LEAD' | 'SYSTEM'
+  approverValue?: string
   approvalMode?: 'ORSIGN' | 'COUNTERSIGN' | 'SEQUENTIAL'
+  timeoutMinutes?: number
+  escalateToRole?: string
 }
 
 interface WorkflowTemplateItem {
@@ -2110,7 +2153,11 @@ const addNode = () => {
     step: nextStep,
     nodeName: `第 ${nextStep} 级审核`,
     role: nextStep === 3 ? 'ADMIN' : 'DBA',
-    approvalMode: 'ORSIGN'
+    approverType: 'ROLE',
+    approverValue: '',
+    approvalMode: 'ORSIGN',
+    timeoutMinutes: 0,
+    escalateToRole: 'ADMIN'
   })
 }
 

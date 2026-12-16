@@ -302,3 +302,46 @@ CREATE TABLE IF NOT EXISTS sql_audit_rule (
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   UNIQUE (tenant_id, rule_code)
 );
+
+-- B7/F3: 动态审批阶段运行时表 & F2: 库表级临时查询权限申请表
+CREATE TABLE IF NOT EXISTS ticket_approval_stage (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  ticket_id BIGINT NOT NULL,
+  stage_order INT NOT NULL,
+  stage_name VARCHAR(120) NOT NULL,
+  approver_type VARCHAR(32) NOT NULL DEFAULT 'ROLE',
+  approver_value VARCHAR(255),
+  approval_mode VARCHAR(24) NOT NULL DEFAULT 'ORSIGN',
+  required_approvers TEXT,
+  approved_by TEXT,
+  status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+  timeout_minutes INT DEFAULT 0,
+  escalate_to_role VARCHAR(64),
+  escalate_to_user VARCHAR(100),
+  reminded_at TIMESTAMP,
+  activated_at TIMESTAMP,
+  completed_at TIMESTAMP,
+  last_comment VARCHAR(500)
+);
+
+CREATE TABLE IF NOT EXISTS query_access_request (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  applicant_username VARCHAR(100) NOT NULL,
+  applicant_name VARCHAR(100),
+  instance_id BIGINT NOT NULL,
+  instance_name VARCHAR(120),
+  db_name VARCHAR(120) NOT NULL,
+  table_names TEXT NOT NULL,
+  reason VARCHAR(500),
+  expire_hours INT NOT NULL DEFAULT 24,
+  status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+  approver_username VARCHAR(100),
+  approver_name VARCHAR(100),
+  approve_comment VARCHAR(500),
+  approved_at TIMESTAMP,
+  expires_at TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
