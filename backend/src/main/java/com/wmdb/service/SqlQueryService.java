@@ -185,12 +185,13 @@ public class SqlQueryService {
                         List<SqlMaskingResolver.ResultColumnMeta> colMetas = new ArrayList<>(columnCount);
 
                         for (int i = 1; i <= columnCount; i++) {
-                            String colLabel = metaData.getColumnLabel(i);
-                            String origColName = safeMeta(() -> metaData.getColumnName(i));
-                            String origTableName = safeMeta(() -> metaData.getTableName(i));
+                            final int colIdx = i;
+                            String colLabel = metaData.getColumnLabel(colIdx);
+                            String origColName = safeMeta(() -> metaData.getColumnName(colIdx));
+                            String origTableName = safeMeta(() -> metaData.getTableName(colIdx));
                             String origSchemaName = safeMeta(() -> {
-                                String sch = metaData.getSchemaName(i);
-                                return (sch != null && !sch.isEmpty()) ? sch : metaData.getCatalogName(i);
+                                String sch = metaData.getSchemaName(colIdx);
+                                return (sch != null && !sch.isEmpty()) ? sch : metaData.getCatalogName(colIdx);
                             });
                             String displayColName = (colLabel != null && !colLabel.isEmpty()) ? colLabel : origColName;
                             if (displayColName == null || displayColName.isEmpty()) {
