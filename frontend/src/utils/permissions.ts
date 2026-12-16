@@ -27,6 +27,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
     children: [
       { id: '/ticket-list', name: '工单列表', description: '查看、检索与筛选系统历史与进行中工单' },
       { id: '/ticket-create', name: '新建 SQL 工单', description: '提交 DML/DDL 变更工单与执行事务级预校验 (Dry-Run)' },
+      { id: '/batch-release', name: '多库批量发布', description: '分库分表并行发布或 DEV→TEST→PROD 多环境流水线逐级推进' },
       { id: '/ai-sql-review', name: 'AI 智能审核', description: '基于大模型的 SQL 性能诊断与安全规则扫描' },
       { id: '/sql-audit-rules', name: 'SQL 审核规则库', description: '可配置的 36+ 条 DML/DDL/命名/性能审核规则与自定义正则策略' }
     ]
@@ -55,7 +56,8 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
       { id: '/instance-databases', name: '数据库管理', description: 'Schema 数据库清单与字符集空间管理' },
       { id: '/instance-accounts', name: '账号权限管理', description: '数据库原生用户账号与特权授权管理' },
       { id: '/instance-sessions', name: '会话监控与强杀', description: '活跃连接监控、慢查询排查与会话强杀' },
-      { id: '/schema-compare', name: '表结构对比', description: '对比两个库的表结构并生成同步 DDL（专业版）' },
+      { id: '/slow-query', name: '慢查询分析与调优', description: '采集原生慢日志指纹排行，一键生成规则与 AI 索引建议' },
+      { id: '/schema-compare', name: '表结构对比与漂移巡检', description: '双库表结构对比同步与线上结构漂移基线检测' },
       { id: '/instance-params', name: '全局参数查看', description: '数据库全局运行变量 (SHOW VARIABLES) 与平台安全策略' },
       { id: '/instance-config', name: '安全参数策略', description: '实例执行安全参数、工单定制扩展字段与必填约束配置' }
     ]
@@ -77,6 +79,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
     description: '工作流引擎 BPMN 可视化设计、AI 模型接入、授权证书与系统主题',
     children: [
       { id: '/workflow-designer', name: '流程设计与模板', description: 'BPMN 2.0 拓扑编排、排他网关条件路由与模板绑定' },
+      { id: '/time-windows', name: '变更时间窗口与封网', description: '按环境或实例配置允许变更/查询时段与节假日封网日期' },
       { id: '/ai-config', name: 'AI 模型配置', description: '主流大模型提供商（DeepSeek、通义千问、OpenAI、智谱、文心、Kimi、Ollama）与自定义大模型接入及连通自检' },
       { id: '/notification-config', name: '消息通知与告警配置', description: '企业微信工作消息 (WSDL/SOAP)、阿里钉钉群机器人、紧急电话智能语音外呼及推送频次策略配置' },
       { id: '/license', name: '授权管理', description: '查看版本、配额与到期状态，导入授权码' },

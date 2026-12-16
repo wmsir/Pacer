@@ -71,6 +71,12 @@ public class SqlQueryService {
     @Autowired(required = false)
     private QueryAccessService queryAccessService;
 
+    @Autowired(required = false)
+    private TimeWindowService timeWindowService;
+
+    @Autowired(required = false)
+    private NoSqlReadOnlyQueryService noSqlReadOnlyQueryService;
+
     @Value("${wmdb.query.default-timeout-sec:15}")
     private int defaultQueryTimeoutSec = 15;
 
@@ -233,6 +239,38 @@ public class SqlQueryService {
         }
 
         String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        // F18: 时间窗口与节假日封网校验
+        if (timeWindowService != null) {
+            timeWindowService.assertAllowed(instance, "QUERY");
+        }
+        // F17: ClickHouse / MongoDB / Redis 专用安全只读引擎路由
+        if (NoSqlReadOnlyQueryService.isCustomQueryEngine(dbType) && noSqlReadOnlyQueryService != null) {
+            if (isExplain) {
+                throw new BusinessException("A0400", "引擎 [" + dbType + "] 暂不支持 SQL 执行计划 EXPLAIN 视图，请直接执行只读查询");
+            }
+            int effMaxRows = resolveEffectiveMaxRows(instance, currentUser);
+            int effTimeoutSec = resolveEffectiveQueryTimeout(instance, currentUser);
+            String pwd = dbInstanceService.resolvePassword(instance);
+            SqlQueryResult nosqlRes = noSqlReadOnlyQueryService.executeReadOnly(instance, dbName, sql.trim(), pwd, effTimeoutSec, effMaxRows);
+            try {
+                QueryAuditLog auditLog = new QueryAuditLog();
+                auditLog.setTenantId(com.wmdb.config.TenantContextHolder.getTenantId());
+                auditLog.setInstanceId(instance.getId());
+                auditLog.setInstanceName(instance.getName());
+                auditLog.setDbName(nosqlRes.getDatabaseName());
+                auditLog.setUserId(currentUser.getId());
+                auditLog.setUsername(currentUser.getUsername());
+                auditLog.setRealName(currentUser.getRealName());
+                auditLog.setOpType(dbType.toUpperCase(Locale.ROOT) + "_RO");
+                auditLog.setSqlText(sql.trim());
+                auditLog.setCostMs(nosqlRes.getDurationMs());
+                auditLog.setResultRows(nosqlRes.getTotalRows());
+                auditLog.setStatus("SUCCESS");
+                auditLog.setCreateTime(new Date());
+                queryAuditLogMapper.insert(auditLog);
+            } catch (Exception ignored) {}
+            return nosqlRes;
+        }
         String trimmedSql = stripLeadingComments(sql.trim());
         validateReadOnlySql(trimmedSql, isExplain, dbType);
         if (!isExplain && queryAccessService != null) {

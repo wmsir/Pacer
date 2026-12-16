@@ -86,6 +86,9 @@ public class AsyncTicketExecutor {
     @Autowired(required = false)
     private OnlineDdlExecutorService onlineDdlExecutorService;
 
+    @Autowired(required = false)
+    private TimeWindowService timeWindowService;
+
     private String extractDbName(String reason) {
         if (reason == null) return null;
         Matcher m = Pattern.compile("\\[目标库:\\s*([^\\],]+)\\]").matcher(reason);
@@ -241,6 +244,18 @@ public class AsyncTicketExecutor {
             if (detail == null || instance == null) {
                 markTicketFailed(ticket, "工单明细或目标数据库实例不存在", 0L, 0);
                 return ExecutionResult.builder().success(false).message("工单明细或目标数据库实例不存在").build();
+            }
+            if (timeWindowService != null) {
+                TimeWindowService.WindowCheckResult win = timeWindowService.evaluateAccess(instance, "CHANGE", java.time.LocalDateTime.now());
+                if (!win.isAllowed()) {
+                    // 处于封网或非允许时间窗，退回 WAITING_EXECUTION 并在日志中留痕
+                    sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
+                            .eq("id", ticketId)
+                            .set("status", "WAITING_EXECUTION")
+                            .set("execution_window", "时间窗口保护等待中：" + win.getBlockingPolicyName()));
+                    appendLog(ticketId, auditExecutor, "时间窗口管控引擎", "TIME_WINDOW_HOLD", "SQL 变更执行节点", win.getReason());
+                    return ExecutionResult.builder().success(false).message(win.getReason()).build();
+                }
             }
 
             boolean isBatch = batchSize != null && batchSize > 0;

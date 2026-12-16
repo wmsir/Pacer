@@ -41,6 +41,9 @@ public class DbInstanceService {
     private final com.wmdb.license.LicenseService licenseService;
     private final com.wmdb.mapper.ResourceGroupMapper resourceGroupMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private NoSqlReadOnlyQueryService noSqlReadOnlyQueryService;
+
     private final BoundedTtlCache<Long, List<String>> dbListCache = new BoundedTtlCache<>(1_000, 60_000L);
 
     private void validateIdentifier(String name) {
@@ -885,6 +888,9 @@ public class DbInstanceService {
     private DbInstanceTestResultDTO doTestConnection(String dbType, String jdbcUrl, String username, String password) {
         long startTime = System.currentTimeMillis();
         String safeType = JdbcUrlSecurityValidator.validateDbType(dbType);
+        if (NoSqlReadOnlyQueryService.isCustomQueryEngine(safeType) && noSqlReadOnlyQueryService != null) {
+            return noSqlReadOnlyQueryService.testConnection(safeType, jdbcUrl, username, password);
+        }
         String safeUrl = JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeType, jdbcUrl);
         if (!safeUrl.contains("connectTimeout") && ("mysql".equals(safeType) || "tidb".equals(safeType) || "oceanbase".equals(safeType))) {
             safeUrl += (safeUrl.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=5000";

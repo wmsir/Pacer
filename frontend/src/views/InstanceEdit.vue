@@ -59,7 +59,14 @@
                 <el-option label="OceanBase (MySQL 模式)" value="oceanbase" />
                 <el-option label="人大金仓 (KingbaseES · 需自备驱动)" value="kingbase" />
                 <el-option label="华为 openGauss" value="opengauss" />
+                <el-option label="Microsoft SQL Server" value="sqlserver" />
+                <el-option label="ClickHouse (HTTP 只读分析)" value="clickhouse" />
+                <el-option label="MongoDB (文档库只读查询)" value="mongodb" />
+                <el-option label="Redis (键值库只读查询)" value="redis" />
               </el-select>
+              <div v-if="['clickhouse', 'mongodb', 'redis'].includes(form.dbType)" style="font-size: 12px; color: #2563eb; margin-top: 4px;">
+                该引擎当前在数据查询控制台支持受控只读检索与白名单命令校验。
+              </div>
               <div v-if="form.dbType === 'kingbase'" style="font-size: 12px; color: var(--c-warning-strong, #d97706); margin-top: 4px;">
                 金仓驱动未托管于 Maven 中央仓库，请将官方 kingbase8-*.jar 放入后端 /app/drivers 目录后重启服务。
               </div>
@@ -666,7 +673,11 @@ const defaultPorts: Record<string, number> = {
   opengauss: 5432,
   oracle: 1521,
   dameng: 5236,
-  kingbase: 54321
+  kingbase: 54321,
+  sqlserver: 1433,
+  clickhouse: 8123,
+  mongodb: 27017,
+  redis: 6379
 }
 
 // -------------------- 资源组穿梭数据 --------------------
@@ -807,6 +818,14 @@ const syncStructuredToJdbcUrl = () => {
     form.value.jdbcUrl = `jdbc:dm://${host}:${port}${db ? '?schema=' + db : ''}`
   } else if (type === 'kingbase') {
     form.value.jdbcUrl = `jdbc:kingbase8://${host}:${port}/${db || 'SYSTEM'}`
+  } else if (type === 'sqlserver') {
+    form.value.jdbcUrl = `jdbc:sqlserver://${host}:${port}${db ? ';databaseName=' + db : ''};encrypt=false;trustServerCertificate=true`
+  } else if (type === 'clickhouse') {
+    form.value.jdbcUrl = `http://${host}:${port}/${db || 'default'}`
+  } else if (type === 'mongodb') {
+    form.value.jdbcUrl = `mongodb://${host}:${port}/${db || 'admin'}`
+  } else if (type === 'redis') {
+    form.value.jdbcUrl = `redis://${host}:${port}/${/^\d+$/.test(db) ? db : '0'}`
   } else {
     form.value.jdbcUrl = `jdbc:mysql://${host}:${port}/${db}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC`
   }

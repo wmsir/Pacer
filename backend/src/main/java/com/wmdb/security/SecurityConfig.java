@@ -106,6 +106,7 @@ public class SecurityConfig {
                     .requestMatchers(HttpMethod.POST, "/api/v1/setup/init-admin").permitAll()
                     .requestMatchers("/api/v1/client/check-update", "/api/v1/client/latest").permitAll()
                     .requestMatchers("/api/v1/openapi/**").permitAll()
+                    .requestMatchers("/api/v1/gitops/webhook/**").permitAll()
                     .requestMatchers("/api/v1/admin/**").authenticated()
                     .requestMatchers("/api/v1/workflow/callback").authenticated();
                 if (prometheusPublic) {

@@ -45,10 +45,10 @@ public class SysRoleService {
     private final ObjectMapper objectMapper;
 
     public static final String PERM_ALL = "[\"*\"]";
-    public static final String PERM_DBA = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/instance-list\",\"/instance-sessions\",\"/instance-databases\",\"/instance-accounts\",\"/instance-params\",\"/schema-compare\",\"/resource-group-list\",\"/workflow-designer\"]";
-    public static final String PERM_DEV_LEAD = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/resource-group-list\",\"/workflow-designer\"]";
-    public static final String PERM_DEV = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/audit-dashboard\"]";
-    public static final String PERM_AUDITOR = "[\"/dashboard\",\"/ticket-list\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/license\",\"/settings\"]";
+    public static final String PERM_DBA = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/batch-release\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/instance-list\",\"/instance-sessions\",\"/slow-query\",\"/instance-databases\",\"/instance-accounts\",\"/instance-params\",\"/schema-compare\",\"/resource-group-list\",\"/workflow-designer\",\"/time-windows\"]";
+    public static final String PERM_DEV_LEAD = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/batch-release\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/slow-query\",\"/resource-group-list\",\"/workflow-designer\"]";
+    public static final String PERM_DEV = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/batch-release\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/slow-query\",\"/audit-dashboard\"]";
+    public static final String PERM_AUDITOR = "[\"/dashboard\",\"/ticket-list\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/time-windows\",\"/license\",\"/settings\"]";
 
     @PostConstruct
     public void initDefaultRoles() {

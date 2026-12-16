@@ -32,7 +32,7 @@
           </el-menu-item>
 
           <!-- 2. 工单中心 -->
-          <el-sub-menu index="/tickets" v-if="hasAnyPermission(['/ticket-list', '/ticket-create', '/ai-sql-review', '/sql-audit-rules'])">
+          <el-sub-menu index="/tickets" v-if="hasAnyPermission(['/ticket-list', '/ticket-create', '/batch-release', '/ai-sql-review', '/sql-audit-rules'])">
             <template #title>
               <el-icon class="menu-icon"><Document /></el-icon>
               <span>工单中心</span>
@@ -44,6 +44,10 @@
             <el-menu-item index="/ticket-create" v-if="userStore.hasPermission('/ticket-create')">
               <el-icon><EditPen /></el-icon>
               <template #title><span>新建工单</span></template>
+            </el-menu-item>
+            <el-menu-item index="/batch-release" v-if="userStore.hasPermission('/batch-release')">
+              <el-icon><CopyDocument /></el-icon>
+              <template #title><span>多库批量发布</span></template>
             </el-menu-item>
             <el-menu-item index="/ai-sql-review" v-if="userStore.hasPermission('/ai-sql-review')">
               <el-icon><MagicStick /></el-icon>
@@ -84,7 +88,7 @@
           </el-sub-menu>
 
           <!-- 4. 实例与资源管理 (业务资源组统一归纳于此，操作路径最顺畅) -->
-          <el-sub-menu index="/instances" v-if="hasAnyPermission(['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare'])">
+          <el-sub-menu index="/instances" v-if="hasAnyPermission(['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/slow-query', '/instance-params', '/instance-config', '/schema-compare'])">
             <template #title>
               <el-icon class="menu-icon"><Coin /></el-icon>
               <span>实例与资源管理</span>
@@ -115,6 +119,10 @@
               <el-icon><DataLine /></el-icon>
               <template #title><span>会话监控与强杀</span></template>
             </el-menu-item>
+            <el-menu-item index="/slow-query" v-if="userStore.hasPermission('/slow-query')">
+              <el-icon><Timer /></el-icon>
+              <template #title><span>慢查询分析</span></template>
+            </el-menu-item>
             <el-menu-item index="/instance-params" v-if="userStore.hasPermission('/instance-params')">
               <el-icon><Monitor /></el-icon>
               <template #title><span>全局参数查看</span></template>
@@ -142,7 +150,7 @@
           </el-sub-menu>
 
           <!-- 6. 系统与配置 -->
-          <el-sub-menu index="/system" v-if="hasAnyPermission(['/workflow-designer', '/ai-config', '/notification-config', '/license', '/settings'])">
+          <el-sub-menu index="/system" v-if="hasAnyPermission(['/workflow-designer', '/time-windows', '/ai-config', '/notification-config', '/license', '/settings'])">
             <template #title>
               <el-icon class="menu-icon"><Operation /></el-icon>
               <span>系统与配置</span>
@@ -150,6 +158,10 @@
             <el-menu-item index="/workflow-designer" v-if="userStore.hasPermission('/workflow-designer')">
               <el-icon><Share /></el-icon>
               <template #title><span>流程设计与模板</span></template>
+            </el-menu-item>
+            <el-menu-item index="/time-windows" v-if="userStore.hasPermission('/time-windows')">
+              <el-icon><Clock /></el-icon>
+              <template #title><span>时间窗口与封网</span></template>
             </el-menu-item>
             <el-menu-item index="/ai-config" v-if="userStore.hasPermission('/ai-config') || userStore.hasPermission('/settings')">
               <el-icon><Cpu /></el-icon>
@@ -518,7 +530,10 @@ import {
   ChatDotRound,
   Warning,
   Switch,
-  Download
+  Download,
+  CopyDocument,
+  Timer,
+  Clock
 } from '@element-plus/icons-vue'
 
 const router = useRouter()

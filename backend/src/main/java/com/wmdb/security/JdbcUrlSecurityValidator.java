@@ -15,7 +15,8 @@ import java.util.regex.Pattern;
 public final class JdbcUrlSecurityValidator {
 
     private static final Set<String> ALLOWED_DB_TYPES = Set.of(
-            "mysql", "tidb", "oceanbase", "postgresql", "postgres", "opengauss", "oracle", "dameng", "kingbase"
+            "mysql", "tidb", "oceanbase", "postgresql", "postgres", "opengauss", "oracle", "dameng", "kingbase",
+            "sqlserver", "clickhouse", "mongodb", "redis"
     );
 
     private static final Pattern DB_NAME_PATTERN = Pattern.compile("^[A-Za-z0-9_$-]{1,64}$");
@@ -79,6 +80,28 @@ public final class JdbcUrlSecurityValidator {
             "sslmode",
             "tcpkeepalive",
             "applicationname"
+    );
+
+    private static final Set<String> ALLOWED_SQLSERVER_PARAMS = Set.of(
+            "databasename",
+            "database",
+            "encrypt",
+            "trustservercertificate",
+            "logintimeout",
+            "sockettimeout",
+            "applicationname",
+            "sendstringparametersasunicode"
+    );
+
+    private static final Set<String> ALLOWED_NOSQL_PARAMS = Set.of(
+            "authsource",
+            "connecttimeoutms",
+            "sockettimeoutms",
+            "ssl",
+            "tls",
+            "compress",
+            "database",
+            "timeout"
     );
 
     private static final Set<String> FORCED_MYSQL_OVERRIDE_KEYS = Set.of(
@@ -148,6 +171,10 @@ public final class JdbcUrlSecurityValidator {
             case "oracle" -> 1521;
             case "dameng" -> 5236;
             case "kingbase" -> 54321;
+            case "sqlserver" -> 1433;
+            case "clickhouse" -> 8123;
+            case "mongodb" -> 27017;
+            case "redis" -> 6379;
             default -> 3306;
         };
     }
@@ -182,6 +209,22 @@ public final class JdbcUrlSecurityValidator {
                 String db = !safeDb.isEmpty() ? safeDb : "SYSTEM";
                 yield "jdbc:kingbase8://" + safeHost + ":" + safePort + "/" + db;
             }
+            case "sqlserver" -> {
+                String dbPart = !safeDb.isEmpty() ? ";databaseName=" + safeDb : "";
+                yield "jdbc:sqlserver://" + safeHost + ":" + safePort + dbPart + ";encrypt=false;trustServerCertificate=true";
+            }
+            case "clickhouse" -> {
+                String db = !safeDb.isEmpty() ? safeDb : "default";
+                yield "http://" + safeHost + ":" + safePort + "/" + db;
+            }
+            case "mongodb" -> {
+                String db = !safeDb.isEmpty() ? safeDb : "admin";
+                yield "mongodb://" + safeHost + ":" + safePort + "/" + db;
+            }
+            case "redis" -> {
+                String db = (!safeDb.isEmpty() && safeDb.matches("\\d+")) ? safeDb : "0";
+                yield "redis://" + safeHost + ":" + safePort + "/" + db;
+            }
             default -> {
                 String dbPart = !safeDb.isEmpty() ? "/" + safeDb : "";
                 yield "jdbc:mysql://" + safeHost + ":" + safePort + dbPart
@@ -210,6 +253,11 @@ public final class JdbcUrlSecurityValidator {
         // 拒绝反斜杠或井号截断注入技巧
         if (lowerUrl.contains("address=(") || lowerUrl.contains("\\") || lowerUrl.contains("#")) {
             throw new BusinessException("A0403", "安全拦截：JDBC URL 包含非标准高危连接语法");
+        }
+
+        // SQL Server 使用分号分隔连接属性，单独按严格白名单解析净化
+        if ("sqlserver".equals(type)) {
+            return sanitizeSqlServerUrl(url);
         }
 
         int qIdx = url.indexOf('?');
@@ -309,6 +357,10 @@ public final class JdbcUrlSecurityValidator {
         if ("oracle".equals(type) || "dameng".equals(type)) {
             return sanitized;
         }
+        if ("sqlserver".equals(type)) {
+            String stripped = sanitized.replaceAll("(?i);databaseName=[^;]*", "").replaceAll("(?i);database=[^;]*", "");
+            return stripped + ";databaseName=" + safeDb;
+        }
         int qIdx = sanitized.indexOf('?');
         String params = qIdx >= 0 ? sanitized.substring(qIdx) : "";
         String base = qIdx >= 0 ? sanitized.substring(0, qIdx) : sanitized;
@@ -323,12 +375,50 @@ public final class JdbcUrlSecurityValidator {
         return base + "/" + safeDb + params;
     }
 
+    private static String sanitizeSqlServerUrl(String url) {
+        if (url.indexOf('(') >= 0 || url.indexOf(')') >= 0 || url.indexOf('?') >= 0 || url.indexOf('%') >= 0) {
+            throw new BusinessException("A0403", "安全拦截：SQL Server JDBC URL 包含非法字符或注入语法");
+        }
+        String[] parts = url.split(";");
+        String base = parts[0].trim();
+        int protoEnd = base.indexOf("://");
+        if (protoEnd < 0 || base.substring(protoEnd + 3).isBlank()) {
+            throw new BusinessException("A0400", "SQL Server JDBC URL 主机地址格式无效");
+        }
+        String authority = base.substring(protoEnd + 3);
+        if (authority.indexOf('@') >= 0 || authority.indexOf('=') >= 0 || authority.indexOf('/') >= 0) {
+            throw new BusinessException("A0403", "安全拦截：SQL Server 主机段包含非法字符");
+        }
+        Map<String, String> safeProps = new LinkedHashMap<>();
+        for (int i = 1; i < parts.length; i++) {
+            String part = parts[i].trim();
+            if (part.isEmpty()) continue;
+            int eq = part.indexOf('=');
+            if (eq <= 0) {
+                throw new BusinessException("A0403", "安全拦截：SQL Server 连接属性格式无效 [" + part + "]");
+            }
+            String key = part.substring(0, eq).trim();
+            String val = part.substring(eq + 1).trim();
+            if (!SAFE_PARAM_KEY_PATTERN.matcher(key).matches() || !ALLOWED_SQLSERVER_PARAMS.contains(key.toLowerCase(Locale.ROOT))) {
+                throw new BusinessException("A0403", "安全拦截：SQL Server JDBC URL 包含不在白名单内的属性 [" + key + "]");
+            }
+            safeProps.put(key, val);
+        }
+        StringBuilder sb = new StringBuilder(base);
+        for (Map.Entry<String, String> e : safeProps.entrySet()) {
+            sb.append(';').append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
     private static Set<String> getAllowedParamsForDialect(String type) {
         return switch (type) {
             case "mysql", "tidb", "oceanbase" -> ALLOWED_MYSQL_PARAMS;
             case "postgresql", "postgres", "opengauss", "kingbase" -> ALLOWED_PG_PARAMS;
             case "dameng" -> ALLOWED_DAMENG_PARAMS;
             case "oracle" -> ALLOWED_ORACLE_PARAMS;
+            case "sqlserver" -> ALLOWED_SQLSERVER_PARAMS;
+            case "clickhouse", "mongodb", "redis" -> ALLOWED_NOSQL_PARAMS;
             default -> Collections.emptySet();
         };
     }
@@ -340,6 +430,10 @@ public final class JdbcUrlSecurityValidator {
             case "oracle" -> lowerUrl.startsWith("jdbc:oracle:thin:@");
             case "dameng" -> lowerUrl.startsWith("jdbc:dm://");
             case "kingbase" -> lowerUrl.startsWith("jdbc:kingbase8://");
+            case "sqlserver" -> lowerUrl.startsWith("jdbc:sqlserver://");
+            case "clickhouse" -> lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://") || lowerUrl.startsWith("jdbc:clickhouse://");
+            case "mongodb" -> lowerUrl.startsWith("mongodb://") || lowerUrl.startsWith("mongodb+srv://");
+            case "redis" -> lowerUrl.startsWith("redis://") || lowerUrl.startsWith("rediss://");
             default -> false;
         };
         if (!valid) {

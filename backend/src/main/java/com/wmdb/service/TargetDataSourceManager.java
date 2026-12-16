@@ -97,6 +97,13 @@ public class TargetDataSourceManager {
             if (!lowerUrl.contains("sockettimeout=") && effectiveSec > 0) {
                 sb.append(sb.indexOf("?") >= 0 ? "&" : "?").append("socketTimeout=").append(effectiveSec);
             }
+        } else if ("sqlserver".equals(dbType)) {
+            if (!lowerUrl.contains("logintimeout=")) {
+                sb.append(sb.toString().endsWith(";") ? "" : ";").append("loginTimeout=5");
+            }
+            if (!lowerUrl.contains("sockettimeout=") && effectiveSec > 0) {
+                sb.append(";socketTimeout=").append(effectiveSec * 1000L);
+            }
         }
         return sb.toString();
     }
@@ -234,6 +241,7 @@ public class TargetDataSourceManager {
                         : "org.postgresql.Driver";
             }
             case "kingbase" -> "com.kingbase8.Driver";
+            case "sqlserver" -> "com.microsoft.sqlserver.jdbc.SQLServerDriver";
             case "oceanbase" -> {
                 if (jdbcUrl != null && jdbcUrl.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:mysql://")) {
                     yield "com.mysql.cj.jdbc.Driver";

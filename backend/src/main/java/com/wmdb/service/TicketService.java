@@ -103,6 +103,9 @@ public class TicketService {
     @Autowired(required = false)
     private WorkflowRuntimeEngine workflowRuntimeEngine;
 
+    @Autowired(required = false)
+    private TimeWindowService timeWindowService;
+
     @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
     private boolean flywayEnabled = true;
 
@@ -804,6 +807,9 @@ public class TicketService {
         }
         DbInstance targetInst = ticket.getInstanceId() != null ? dbInstanceMapper.selectById(ticket.getInstanceId()) : null;
         requireTicketResourceGroupPermission(ticket, targetInst, operator, "立即执行工单");
+        if (timeWindowService != null && targetInst != null) {
+            timeWindowService.assertAllowed(targetInst, "CHANGE");
+        }
         String currentStatus = ticket.getStatus();
         if (currentStatus == null || !EXECUTABLE_TICKET_STATUSES.contains(currentStatus)) {
             throw new BusinessException("A0400", "当前工单状态为【" + currentStatus + "】，仅已审批通过或待定时执行的工单允许触发立即执行！");

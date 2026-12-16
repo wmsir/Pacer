@@ -142,6 +142,19 @@
         </dependency>
         <!-- KingbaseES JDBC Driver (com.kingbase8.Driver) is not published on Maven Central.
              Supply kingbase8-*.jar via external driver dir (-Dloader.path=/app/drivers); see docs/MULTI_DATABASE_GUIDE.md. -->
+        <!-- SQL Server JDBC Driver (F17) -->
+        <dependency>
+            <groupId>com.microsoft.sqlserver</groupId>
+            <artifactId>mssql-jdbc</artifactId>
+            <version>12.6.1.jre11</version>
+            <scope>runtime</scope>
+        </dependency>
+        <!-- MongoDB Sync Driver for Read-Only Query Workbench (F17) -->
+        <dependency>
+            <groupId>org.mongodb</groupId>
+            <artifactId>mongodb-driver-sync</artifactId>
+            <version>4.11.2</version>
+        </dependency>
 
         <!-- Lombok -->
         <dependency>

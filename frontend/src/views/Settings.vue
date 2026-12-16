@@ -318,6 +318,9 @@
         <el-button @click="secretResultVisible = false">我已保存</el-button>
       </template>
     </el-dialog>
+
+    <!-- GitOps 仓库变更集成（F15，管理员可见） -->
+    <GitOpsConfigPanel v-if="userStore.isAdmin" />
   </div>
 </template>
 
@@ -330,6 +333,7 @@ import { Brush, Stamp, Setting, Key } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { brandingState, loadPublicConfig } from '../utils/branding'
+import GitOpsConfigPanel from '../components/GitOpsConfigPanel.vue'
 
 const userStore = useUserStore()
 

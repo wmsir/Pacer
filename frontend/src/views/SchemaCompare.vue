@@ -1,5 +1,7 @@
 <template>
   <div class="schema-compare-page">
+    <el-tabs v-model="activeTab" type="border-card">
+      <el-tab-pane label="双库结构对比与同步" name="compare">
     <el-card shadow="never" class="pick-card">
       <template #header>
         <div class="card-header">
@@ -95,6 +97,11 @@
         <MonacoSqlEditor :model-value="result.script" :read-only="true" height="360px" :instance-id="result.targetInstanceId" :db-name="result.targetDb" />
       </template>
     </el-card>
+      </el-tab-pane>
+      <el-tab-pane label="结构漂移基线巡检" name="drift">
+        <SchemaDriftPanel />
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
@@ -105,6 +112,7 @@ import { ElMessage } from 'element-plus'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
+import SchemaDriftPanel from '../components/SchemaDriftPanel.vue'
 import { setTicketPrefill } from '../utils/ticketPrefill'
 import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
 
@@ -117,6 +125,7 @@ interface Side {
 
 const router = useRouter()
 const userStore = useUserStore()
+const activeTab = ref('compare')
 
 const instances = ref<any[]>([])
 const source = reactive<Side>({ instanceId: null, db: '', databases: [], loading: false })

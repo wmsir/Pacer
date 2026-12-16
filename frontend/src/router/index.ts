@@ -53,6 +53,11 @@ const routes = [
         redirect: '/ticket-create'
       },
       {
+        path: 'batch-release',
+        name: 'BatchRelease',
+        component: () => import('../views/BatchRelease.vue')
+      },
+      {
         path: 'ticket/:id',
         name: 'TicketDetail',
         component: () => import('../views/TicketDetail.vue')
@@ -133,6 +138,11 @@ const routes = [
         component: () => import('../views/SessionManage.vue')
       },
       {
+        path: 'slow-query',
+        name: 'SlowQueryAnalysis',
+        component: () => import('../views/SlowQueryAnalysis.vue')
+      },
+      {
         path: 'instance/sessions',
         redirect: '/instance-sessions'
       },
@@ -184,6 +194,11 @@ const routes = [
         path: 'workflow-designer',
         name: 'WorkflowDesigner',
         component: () => import('../views/WorkflowDesigner.vue')
+      },
+      {
+        path: 'time-windows',
+        name: 'TimeWindows',
+        component: () => import('../views/TimeWindows.vue')
       },
       {
         path: 'license',
