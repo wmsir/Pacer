@@ -3,13 +3,14 @@ package com.wmdb.license;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.util.HexFormat;
-import java.util.Locale;
-import java.util.Set;
+import java.util.*;
 import java.util.regex.Pattern;
 
 /**
@@ -68,5 +69,52 @@ public final class InstallationIdentity {
 
     public static boolean isValid(String id) {
         return id != null && VALID.matcher(id.trim()).matches();
+    }
+
+    /**
+     * B20: 基于宿主机硬件与系统特征（MAC 地址 / /etc/machine-id / OS 架构与主机名）计算稳定指纹，
+     * 防止直接复制 installation.id 文件到其他机器冒用离线授权。
+     */
+    public static String computeHardwareFingerprint() {
+        List<String> traits = new ArrayList<>();
+        traits.add("os=" + System.getProperty("os.name", "") + "|" + System.getProperty("os.arch", ""));
+        try {
+            Path machineId = Path.of("/etc/machine-id");
+            if (Files.isRegularFile(machineId)) {
+                String mid = Files.readString(machineId, StandardCharsets.UTF_8).trim();
+                if (!mid.isEmpty()) traits.add("mid=" + mid);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            List<String> macs = new ArrayList<>();
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            while (nis != null && nis.hasMoreElements()) {
+                NetworkInterface ni = nis.nextElement();
+                if (ni.isLoopback() || ni.isVirtual()) continue;
+                byte[] hw = ni.getHardwareAddress();
+                if (hw != null && hw.length >= 6) {
+                    macs.add(HexFormat.of().withUpperCase().formatHex(hw));
+                }
+            }
+            Collections.sort(macs);
+            if (!macs.isEmpty()) {
+                traits.add("mac=" + macs.get(0));
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            String host = InetAddress.getLocalHost().getHostName();
+            if (host != null && !host.isBlank()) traits.add("host=" + host.toLowerCase(Locale.ROOT));
+        } catch (Exception ignored) {
+        }
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(String.join(";", traits).getBytes(StandardCharsets.UTF_8));
+            String hex = HexFormat.of().withUpperCase().formatHex(dig);
+            return "HW-" + hex.substring(0, 4) + "-" + hex.substring(4, 8) + "-" + hex.substring(8, 12) + "-" + hex.substring(12, 16);
+        } catch (Exception e) {
+            return "HW-0000-0000-0000-0000";
+        }
     }
 }

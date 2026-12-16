@@ -52,6 +52,10 @@ public class NotificationConfigService {
     @Autowired(required = false)
     private BrandingService brandingService;
 
+    @Lazy
+    @Autowired(required = false)
+    private EmailService emailService;
+
     private NotificationConfigDTO currentConfig;
 
     private String productName() {
@@ -196,10 +200,41 @@ public class NotificationConfigService {
             switch (channel) {
                 case "WECHAT" -> {
                     NotificationConfigDTO.WechatConfig wCfg = cfg.getWechat();
+                    String mode = (wCfg != null && StringUtils.hasText(wCfg.getMode())) ? wCfg.getMode().trim().toUpperCase(Locale.ROOT) : "WEBHOOK";
+                    if ("WEBHOOK".equals(mode) || (wCfg != null && StringUtils.hasText(wCfg.getWebhookUrl()) && !StringUtils.hasText(wCfg.getWsdlEndpoint()))) {
+                        String webhook = wCfg != null ? trimOrEmpty(wCfg.getWebhookUrl()) : "";
+                        if (webhook.isEmpty()) {
+                            response.setSuccess(false);
+                            response.setMessage("未配置企业微信群机器人 Webhook 地址，请先填写并保存");
+                            response.setLatencyMs(System.currentTimeMillis() - startTime);
+                            return response;
+                        }
+                        outboundUrlValidator.validateOrThrow(webhook);
+                        Map<String, Object> payload = Map.of(
+                                "msgtype", "markdown",
+                                "markdown", Map.of("content", "### " + brand + " 企微群机器人连通测试\n" + content + "\n> 发送时间: " + new Date())
+                        );
+                        HttpURLConnection conn = openSafePostConnection(webhook, "application/json; charset=UTF-8");
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(objectMapper.writeValueAsString(payload).getBytes(StandardCharsets.UTF_8));
+                        }
+                        int code = conn.getResponseCode();
+                        String respStr = readStreamBounded(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream(), 4096);
+                        conn.disconnect();
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        if (code == 200 && (respStr.contains("\"errcode\":0") || respStr.isEmpty())) {
+                            response.setSuccess(true);
+                            response.setMessage("企业微信群机器人 Webhook 推送测试成功！");
+                        } else {
+                            response.setSuccess(false);
+                            response.setMessage("企业微信群机器人返回 HTTP " + code + "，请核对 Webhook Key");
+                        }
+                        return response;
+                    }
                     String wsdl = (wCfg != null && StringUtils.hasText(wCfg.getWsdlEndpoint())) ? wCfg.getWsdlEndpoint().trim() : "";
                     if (wsdl.isEmpty()) {
                         response.setSuccess(false);
-                        response.setMessage("未配置企业微信 WebService 地址，请先填写并保存");
+                        response.setMessage("未配置企业微信群机器人 Webhook 或 WebService 地址，请先填写并保存");
                         response.setLatencyMs(System.currentTimeMillis() - startTime);
                         return response;
                     }
@@ -360,6 +395,39 @@ public class NotificationConfigService {
                         response.setMessage("语音外呼网关返回 HTTP " + code + "，请核对网关地址与鉴权凭据");
                     }
                 }
+                case "WEBHOOK" -> {
+                    NotificationConfigDTO.GenericWebhookConfig gCfg = cfg.getGenericWebhook();
+                    String url = gCfg != null ? trimOrEmpty(gCfg.getUrl()) : "";
+                    if (url.isEmpty()) {
+                        response.setSuccess(false);
+                        response.setMessage("未配置通用 Webhook URL，请先填写并保存");
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        return response;
+                    }
+                    boolean ok = sendGenericWebhook("TEST", brand + " 通用 Webhook 连通性测试", content, null);
+                    response.setLatencyMs(System.currentTimeMillis() - startTime);
+                    response.setSuccess(ok);
+                    response.setMessage(ok ? "通用 Webhook 推送测试成功！" : "通用 Webhook 请求失败，请检查地址与签名校验逻辑");
+                }
+                case "EMAIL" -> {
+                    if (emailService == null || !emailService.isEmailConfigured()) {
+                        response.setSuccess(false);
+                        response.setMessage("SMTP 邮件发件服务尚未配置，请先配置环境变量 WMDB_MAIL_HOST / USERNAME / PASSWORD");
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        return response;
+                    }
+                    if (!StringUtils.hasText(target) || !target.contains("@")) {
+                        response.setSuccess(false);
+                        response.setMessage("请输入有效的测试接收邮箱地址");
+                        response.setLatencyMs(System.currentTimeMillis() - startTime);
+                        return response;
+                    }
+                    boolean ok = emailService.sendHtmlEmail(target, "【" + brand + "】工单邮件通知通道测试",
+                            "<p>" + content + "</p><p style='color:#64748b;font-size:12px;'>发送时间：" + new Date() + "</p>");
+                    response.setLatencyMs(System.currentTimeMillis() - startTime);
+                    response.setSuccess(ok);
+                    response.setMessage(ok ? "测试邮件已发送至 " + target : "测试邮件发送失败，请检查 SMTP 配置");
+                }
                 default -> {
                     response.setSuccess(false);
                     response.setMessage("不支持的通知渠道类型: " + channel);
@@ -377,6 +445,68 @@ public class NotificationConfigService {
         }
 
         return response;
+    }
+
+    public void sendWecomWebhookMessage(String markdownText) {
+        NotificationConfigDTO cfg = getRawConfig();
+        if (cfg.getWechat() == null || !Boolean.TRUE.equals(cfg.getWechat().getEnabled())) return;
+        String webhook = trimOrEmpty(cfg.getWechat().getWebhookUrl());
+        if (webhook.isEmpty()) return;
+        try {
+            outboundUrlValidator.validateOrThrow(webhook);
+            Map<String, Object> payload = Map.of(
+                    "msgtype", "markdown",
+                    "markdown", Map.of("content", markdownText)
+            );
+            HttpURLConnection conn = openSafePostConnection(webhook, "application/json; charset=UTF-8");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(objectMapper.writeValueAsString(payload).getBytes(StandardCharsets.UTF_8));
+            }
+            int code = conn.getResponseCode();
+            drainStreamQuietly(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            conn.disconnect();
+        } catch (Exception e) {
+            log.warn("[企微群机器人] 发送消息异常: {}", e.getMessage());
+        }
+    }
+
+    public boolean sendGenericWebhook(String eventType, String title, String content, Long ticketId) {
+        NotificationConfigDTO cfg = getRawConfig();
+        NotificationConfigDTO.GenericWebhookConfig gCfg = cfg.getGenericWebhook();
+        if (gCfg == null || !StringUtils.hasText(gCfg.getUrl())) return false;
+        try {
+            String url = gCfg.getUrl().trim();
+            outboundUrlValidator.validateOrThrow(url);
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("source", productName());
+            body.put("event", eventType != null ? eventType : "TICKET_EVENT");
+            body.put("ticketId", ticketId);
+            body.put("title", title);
+            body.put("content", content);
+            body.put("timestamp", System.currentTimeMillis());
+            byte[] jsonBytes = objectMapper.writeValueAsString(body).getBytes(StandardCharsets.UTF_8);
+
+            HttpURLConnection conn = openSafePostConnection(url, "application/json; charset=UTF-8");
+            if (StringUtils.hasText(gCfg.getSecret())) {
+                Mac mac = Mac.getInstance("HmacSHA256");
+                mac.init(new SecretKeySpec(gCfg.getSecret().trim().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+                String sig = HexFormat.of().formatHex(mac.doFinal(jsonBytes));
+                conn.setRequestProperty("X-Pacer-Signature", "sha256=" + sig);
+            }
+            if (StringUtils.hasText(gCfg.getCustomAuthHeader())) {
+                conn.setRequestProperty("Authorization", gCfg.getCustomAuthHeader().trim());
+            }
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(jsonBytes);
+            }
+            int code = conn.getResponseCode();
+            drainStreamQuietly(code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream());
+            conn.disconnect();
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            log.warn("[通用 Webhook] 推送失败: {}", e.getMessage());
+            return false;
+        }
     }
 
     public void sendDingtalkMessage(String title, String markdownText) {

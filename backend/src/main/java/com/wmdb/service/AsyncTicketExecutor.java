@@ -83,6 +83,9 @@ public class AsyncTicketExecutor {
     @Autowired(required = false)
     private PacerMetricsService pacerMetricsService;
 
+    @Autowired(required = false)
+    private OnlineDdlExecutorService onlineDdlExecutorService;
+
     private String extractDbName(String reason) {
         if (reason == null) return null;
         Matcher m = Pattern.compile("\\[目标库:\\s*([^\\],]+)\\]").matcher(reason);
@@ -333,7 +336,24 @@ public class AsyncTicketExecutor {
                             long affectedRows;
                             String modeLabel;
 
-                            if (isBatch) {
+                            String onlineDdlTool = onlineDdlExecutorService != null
+                                    ? onlineDdlExecutorService.resolveToolForInstance(instance) : "NONE";
+                            boolean tryOnlineDdl = !"NONE".equals(onlineDdlTool)
+                                    && OnlineDdlExecutorService.parseAlterTable(singleSql, safeTargetDb) != null;
+
+                            if (tryOnlineDdl) {
+                                OnlineDdlExecutorService.OnlineDdlResult ddlRes = onlineDdlExecutorService.executeOnlineAlter(
+                                        onlineDdlTool, instance, password, safeTargetDb, singleSql, stmtTimeoutSec,
+                                        activeHandle != null ? activeHandle::isCancelRequested : () -> false);
+                                if (ddlRes.isCancelled()) {
+                                    throw new InterruptedException(ddlRes.getMessage());
+                                }
+                                if (!ddlRes.isSuccess()) {
+                                    throw new RuntimeException(ddlRes.getMessage());
+                                }
+                                affectedRows = 0L;
+                                modeLabel = "ONLINE_DDL_" + onlineDdlTool;
+                            } else if (isBatch) {
                                 CanaryBatchExecutor.BatchExecOutcome batchRes = CanaryBatchExecutor.tryExecuteChunked(
                                         conn,
                                         safeTargetDb,

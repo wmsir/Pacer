@@ -56,7 +56,7 @@
           </el-sub-menu>
 
           <!-- 3. 数据操作与安全 -->
-          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/query-access', '/data-masking', '/audit-dashboard'])">
+          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/query-access', '/data-export', '/data-masking', '/audit-dashboard'])">
             <template #title>
               <el-icon class="menu-icon"><Search /></el-icon>
               <span>数据操作与安全</span>
@@ -68,6 +68,10 @@
             <el-menu-item index="/query-access" v-if="userStore.hasPermission('/query-access')">
               <el-icon><Key /></el-icon>
               <template #title><span>查询权限申请</span></template>
+            </el-menu-item>
+            <el-menu-item index="/data-export" v-if="userStore.hasPermission('/data-export')">
+              <el-icon><Download /></el-icon>
+              <template #title><span>异步数据导出</span></template>
             </el-menu-item>
             <el-menu-item index="/data-masking" v-if="userStore.hasPermission('/data-masking')">
               <el-icon><Hide /></el-icon>
@@ -513,7 +517,8 @@ import {
   Back,
   ChatDotRound,
   Warning,
-  Switch
+  Switch,
+  Download
 } from '@element-plus/icons-vue'
 
 const router = useRouter()
@@ -697,6 +702,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/sql-audit-rules': { module: '工单中心', page: 'SQL 审核规则库' },
   '/data-query': { module: '数据操作与安全', page: '数据查询控制台' },
   '/query-access': { module: '数据操作与安全', page: '查询权限申请' },
+  '/data-export': { module: '数据操作与安全', page: '异步数据导出' },
   '/data-masking': { module: '数据操作与安全', page: '动态脱敏配置' },
   '/audit-dashboard': { module: '数据操作与安全', page: 'SQL 审计大盘' },
   '/instance-list': { module: '实例与资源管理', page: '实例列表' },
@@ -738,6 +744,7 @@ const quickNavItems = [
   { name: 'SQL 审核规则库', desc: '配置 36+ 条 DML/DDL/命名/性能拦截规则与自定义正则', path: '/sql-audit-rules', icon: '📏', category: '工单中心' },
   { name: '数据查询控制台', desc: '安全 Web SQL 查询与分页浏览', path: '/data-query', icon: '🔍', category: '数据与安全' },
   { name: '查询权限申请', desc: '按库或表申请限时只读查询权限，审批后生效并到期自动收回', path: '/query-access', icon: '🔑', category: '数据与安全' },
+  { name: '异步数据导出', desc: '超 1000 行大数据受控导出审批，自动脱敏并加防泄密水印', path: '/data-export', icon: '📥', category: '数据与安全' },
   { name: '动态脱敏配置', desc: '手机号、身份证、银行卡等脱敏规则策略', path: '/data-masking', icon: '🛡️', category: '数据与安全' },
   { name: 'SQL 审计大盘', desc: '操作流水日志、合规看板与风险拦截', path: '/audit-dashboard', icon: '📈', category: '数据与安全' },
   { name: '实例列表', desc: '数据库实例注册、连通性探测', path: '/instance-list', icon: '🗄️', category: '实例与资源' },

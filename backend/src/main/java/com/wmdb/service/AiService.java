@@ -124,8 +124,15 @@ public class AiService {
     }
 
     public Map<String, Object> textToSql(String prompt, String dbType) {
-        String sysPrompt = "你是一个精通 " + dbType + " 的高级数据库工程师。请将用户的自然语言意图转换为 SQL 语句。请严格以 JSON 格式返回，包含 'sql' 和 'explanation' 两个字段。";
-        String response = callLlm(sysPrompt, prompt);
+        return textToSql(prompt, dbType, "");
+    }
+
+    public Map<String, Object> textToSql(String prompt, String dbType, String schemaContext) {
+        StringBuilder sysPrompt = new StringBuilder("你是一个精通 " + dbType + " 的高级数据库工程师。请将用户的自然语言意图转换为准确、可直接执行的 SQL 语句。请严格以 JSON 格式返回，包含 'sql' 和 'explanation' 两个字段。");
+        if (schemaContext != null && !schemaContext.isBlank()) {
+            sysPrompt.append("\n\n请严格依据以下目标数据库真实表结构编写 SQL，切勿杜撰不存在的表名或字段名：\n").append(schemaContext);
+        }
+        String response = callLlm(sysPrompt.toString(), prompt);
 
         if (response.contains("(AI 提示)") || response.contains("未配置真实 API Key")) {
             Map<String, Object> result = new HashMap<>();
@@ -146,19 +153,51 @@ public class AiService {
     }
 
     public String optimizeSql(String sql) {
-        return callLlm("你是一位资深的 DBA 专家。请对以下 SQL 进行深度性能审查，指出全表扫描、隐式转换、索引失效等风险，并给出优化建议。", sql);
+        return optimizeSql(sql, "");
+    }
+
+    public String optimizeSql(String sql, String schemaContext) {
+        String sys = "你是一位资深的 DBA 专家。请对以下 SQL 进行深度性能审查，指出全表扫描、隐式转换、索引失效等风险，并给出具体索引与改写优化建议。";
+        if (schemaContext != null && !schemaContext.isBlank()) {
+            sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
+        }
+        return callLlm(sys, sql);
     }
 
     public String explainSql(String sql) {
-        return callLlm("你是一位数据库技术专家。请通俗易懂地解释以下 SQL 语句的业务意图、涉及的表和字段以及执行逻辑。", sql);
+        return explainSql(sql, "");
+    }
+
+    public String explainSql(String sql, String schemaContext) {
+        String sys = "你是一位数据库技术专家。请通俗易懂地解释以下 SQL 语句的业务意图、涉及的表和字段以及执行逻辑。";
+        if (schemaContext != null && !schemaContext.isBlank()) {
+            sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
+        }
+        return callLlm(sys, sql);
     }
 
     public String rewriteSql(String sql) {
-        return callLlm("你是一位数据库开发与架构专家。请将以下 SQL 重写为更加规范、执行性能更好且语义等价的 SQL 语句，并附带重写理由。", sql);
+        return rewriteSql(sql, "");
+    }
+
+    public String rewriteSql(String sql, String schemaContext) {
+        String sys = "你是一位数据库开发与架构专家。请将以下 SQL 重写为更加规范、执行性能更好且语义等价的 SQL 语句，并附带重写理由。";
+        if (schemaContext != null && !schemaContext.isBlank()) {
+            sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
+        }
+        return callLlm(sys, sql);
     }
 
     public String riskAnalyzeSql(String sql) {
-        return callLlm("你是一位数据库安全与合规专家。请对以下 SQL 进行严格的安全与风险审计，给出安全评级与防范建议。", sql);
+        return riskAnalyzeSql(sql, "");
+    }
+
+    public String riskAnalyzeSql(String sql, String schemaContext) {
+        String sys = "你是一位数据库安全与合规专家。请对以下 SQL 进行严格的安全与风险审计，给出安全评级与防范建议。";
+        if (schemaContext != null && !schemaContext.isBlank()) {
+            sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
+        }
+        return callLlm(sys, sql);
     }
 
     public String explainExecutionPlan(String planStr) {

@@ -136,4 +136,19 @@ public class SysUser {
      * 手机短信是否已核验（1-已验证，0-未验证）
      */
     private Integer phoneVerified;
+
+    /** F4: 加密后的 TOTP 双因素密钥 */
+    private String totpSecretCipher;
+
+    /** F4: 是否已开启 2FA 双因素认证（1-已开启，0-未开启） */
+    private Integer totpEnabled;
+
+    /** F4: 一次性恢复码哈希列表 (JSON) */
+    private String totpRecoveryCodes;
+
+    /** F4: 账号认证来源：LOCAL / LDAP / OIDC */
+    private String authSource;
+
+    /** F4: 外部目录 / OIDC 唯一标识 */
+    private String externalId;
 }

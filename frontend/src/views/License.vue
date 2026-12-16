@@ -10,7 +10,8 @@
       </div>
       <div class="hero-actions">
         <el-button :icon="Refresh" :loading="loading" @click="fetchStatus">刷新</el-button>
-        <el-button v-if="isAdmin" type="primary" :icon="Upload" @click="openActivate">导入授权码</el-button>
+        <el-button v-if="isAdmin" type="success" plain @click="openOnlineActivate">在线激活 / 续费</el-button>
+        <el-button v-if="isAdmin" type="primary" :icon="Upload" @click="openActivate">离线导入授权码</el-button>
       </div>
     </div>
 
@@ -28,6 +29,14 @@
       :closable="false"
       show-icon
       title="当前构建未内置授权公钥，只能以社区版运行。"
+      class="state-alert"
+    />
+    <el-alert
+      v-if="status.expiringSoon && status.daysUntilExpiry !== null && status.daysUntilExpiry !== undefined && status.daysUntilExpiry >= 0"
+      type="warning"
+      :closable="false"
+      show-icon
+      :title="`授权到期提醒：当前授权距离到期仅剩 ${status.daysUntilExpiry} 天（到期日 ${status.expiresAt}），请提前在线续费或导入新授权码以免中断高级功能。`"
       class="state-alert"
     />
     <el-alert
@@ -60,6 +69,12 @@
               <el-button size="small" link type="primary" @click="copyInstallationId">复制</el-button>
             </div>
             <div class="muted small">购买或续费时请把安装 ID 发给销售，用于签发绑定本安装的授权码。</div>
+          </el-descriptions-item>
+          <el-descriptions-item label="宿主机硬件指纹 (防复制绑定)" :span="2">
+            <div class="code-row">
+              <code>{{ status.hardwareFingerprint || '—' }}</code>
+            </div>
+            <div class="muted small">系统自动校验宿主机硬件指纹与单调时钟防回拨水印（B20），防止授权文件被复制到其他机器或篡改时间续期。</div>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -127,6 +142,27 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- F11: 在线激活 / 续费兑换弹窗 -->
+    <el-dialog v-model="onlineActivateVisible" title="授权在线激活 / 续费兑换" width="540px" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="在线激活码 / 续费兑换码" required>
+          <el-input v-model="onlineForm.activationCode" placeholder="输入厂商签发的在线激活码（自动绑定当前设备配额）" />
+        </el-form-item>
+        <el-form-item label="在线授权服务器地址（留空则使用后端默认配置 wmdb.license.server-url）">
+          <el-input v-model="onlineForm.serverUrl" placeholder="https://license.your-vendor.com/api/v1/activate" />
+        </el-form-item>
+      </el-form>
+      <div class="muted small">
+        提交时将携带本机安装 ID（<code>{{ status.installationId }}</code>）与硬件指纹（<code>{{ status.hardwareFingerprint }}</code>），获取签名授权后自动生效。
+      </div>
+      <template #footer>
+        <el-button @click="onlineActivateVisible = false">取消</el-button>
+        <el-button type="primary" :loading="onlineActivating" :disabled="!onlineForm.activationCode.trim()" @click="handleOnlineActivate">
+          立即在线激活
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -150,6 +186,9 @@ interface LicenseStatus {
   editionName: string
   message: string
   installationId: string
+  hardwareFingerprint?: string
+  daysUntilExpiry?: number | null
+  expiringSoon?: boolean
   publicKeyPresent: boolean
   source: string
   graceDays: number
@@ -167,6 +206,32 @@ interface LicenseStatus {
 
 const userStore = useUserStore()
 const isAdmin = computed(() => userStore.isAdmin)
+const onlineActivateVisible = ref(false)
+const onlineActivating = ref(false)
+const onlineForm = ref({ activationCode: '', serverUrl: '' })
+
+const openOnlineActivate = () => {
+  onlineForm.value = { activationCode: '', serverUrl: '' }
+  onlineActivateVisible.value = true
+}
+
+const handleOnlineActivate = async () => {
+  onlineActivating.value = true
+  try {
+    const res: any = await request.post('/v1/license/activate-online', onlineForm.value)
+    if (res.data) {
+      status.value = res.data
+    }
+    onlineActivateVisible.value = false
+    ElMessage.success('在线激活成功，新授权已立即生效')
+  } catch (err: any) {
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '在线激活失败')
+    }
+  } finally {
+    onlineActivating.value = false
+  }
+}
 
 const loading = ref(false)
 const activating = ref(false)

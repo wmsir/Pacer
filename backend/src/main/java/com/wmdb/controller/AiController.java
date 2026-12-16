@@ -6,9 +6,15 @@ import com.wmdb.common.Result;
 import com.wmdb.model.AiModelConfigDTO;
 import com.wmdb.model.AiModelConfigDTO.TestConnectionRequest;
 import com.wmdb.model.AiModelConfigDTO.TestConnectionResult;
+import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.AiConfigService;
+import com.wmdb.service.AiQuotaService;
+import com.wmdb.service.AiSchemaContextService;
 import com.wmdb.service.AiService;
+import org.springframework.beans.factory.annotation.Autowired;
+
+import java.util.List;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.Data;
@@ -33,6 +39,22 @@ public class AiController {
     private final AiService aiService;
     private final AiConfigService aiConfigService;
     private final PrivilegeGuard privilegeGuard;
+
+    @Autowired(required = false)
+    private AiQuotaService aiQuotaService;
+
+    @Autowired(required = false)
+    private AiSchemaContextService aiSchemaContextService;
+
+    @Operation(summary = "查询当前用户今日 AI 调用配额与剩余次数 (F9)")
+    @GetMapping("/quota")
+    public Result<Map<String, Object>> getQuota() {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        if (aiQuotaService == null) {
+            return Result.success(Map.of("usedToday", 0, "dailyLimit", 50, "remaining", 50));
+        }
+        return Result.success(aiQuotaService.getQuotaStatus(user));
+    }
 
     public AiController(AiService aiService, AiConfigService aiConfigService, PrivilegeGuard privilegeGuard) {
         this.aiService = aiService;
@@ -80,19 +102,22 @@ public class AiController {
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/chat")
     public Result<String> chat(@RequestBody Map<String, String> body) {
+        consumeQuotaIfAvailable();
         String prompt = body.getOrDefault("prompt", "你好，请介绍一下你自己。");
         String systemPrompt = body.getOrDefault("systemPrompt", "你是一位精通企业级数据库架构与 SQL 调优的高级专家。");
         return Result.success(aiService.callLlm(systemPrompt, prompt));
     }
 
     /**
-     * Text2SQL
+     * Text2SQL (支持 F9 权限内真实表结构上下文感知)
      */
     @Operation(summary = "自然语言转换为 SQL")
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/text2sql")
     public Result<Map<String, Object>> textToSql(@RequestBody Text2SqlRequest request) {
-        return Result.success(aiService.textToSql(request.getPrompt(), request.getDbType()));
+        SysUser user = consumeQuotaIfAvailable();
+        String schemaCtx = loadSchemaContext(user, request.getInstanceId(), request.getDbName(), request.getTables());
+        return Result.success(aiService.textToSql(request.getPrompt(), request.getDbType(), schemaCtx));
     }
 
     /**
@@ -102,7 +127,9 @@ public class AiController {
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/optimize")
     public Result<String> optimizeSql(@RequestBody OptimizeRequest request) {
-        return Result.success(aiService.optimizeSql(request.getSql()));
+        SysUser user = consumeQuotaIfAvailable();
+        String schemaCtx = loadSchemaContext(user, request.getInstanceId(), request.getDbName(), request.getTables());
+        return Result.success(aiService.optimizeSql(request.getSql(), schemaCtx));
     }
 
     /**
@@ -112,7 +139,9 @@ public class AiController {
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/explain")
     public Result<String> explainSql(@RequestBody OptimizeRequest request) {
-        return Result.success(aiService.explainSql(request.getSql()));
+        SysUser user = consumeQuotaIfAvailable();
+        String schemaCtx = loadSchemaContext(user, request.getInstanceId(), request.getDbName(), request.getTables());
+        return Result.success(aiService.explainSql(request.getSql(), schemaCtx));
     }
 
     /**
@@ -122,7 +151,9 @@ public class AiController {
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/rewrite")
     public Result<String> rewriteSql(@RequestBody OptimizeRequest request) {
-        return Result.success(aiService.rewriteSql(request.getSql()));
+        SysUser user = consumeQuotaIfAvailable();
+        String schemaCtx = loadSchemaContext(user, request.getInstanceId(), request.getDbName(), request.getTables());
+        return Result.success(aiService.rewriteSql(request.getSql(), schemaCtx));
     }
 
     /**
@@ -132,7 +163,9 @@ public class AiController {
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/risk")
     public Result<String> riskAnalyzeSql(@RequestBody OptimizeRequest request) {
-        return Result.success(aiService.riskAnalyzeSql(request.getSql()));
+        SysUser user = consumeQuotaIfAvailable();
+        String schemaCtx = loadSchemaContext(user, request.getInstanceId(), request.getDbName(), request.getTables());
+        return Result.success(aiService.riskAnalyzeSql(request.getSql(), schemaCtx));
     }
 
     /**
@@ -142,17 +175,39 @@ public class AiController {
     @RequiresFeature(LicenseFeature.AI_ASSISTANT)
     @PostMapping("/explain-plan")
     public Result<String> explainExecutionPlan(@RequestBody OptimizeRequest request) {
+        consumeQuotaIfAvailable();
         return Result.success(aiService.explainExecutionPlan(request.getSql()));
+    }
+
+    private SysUser consumeQuotaIfAvailable() {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        if (aiQuotaService != null) {
+            aiQuotaService.consumeOrThrow(user);
+        }
+        return user;
+    }
+
+    private String loadSchemaContext(SysUser user, Long instanceId, String dbName, List<String> tables) {
+        if (aiSchemaContextService == null || instanceId == null || dbName == null || dbName.isBlank()) {
+            return "";
+        }
+        return aiSchemaContextService.loadPermittedSchemaContext(user, instanceId, dbName, tables);
     }
 
     @Data
     public static class Text2SqlRequest {
         private String prompt;
         private String dbType;
+        private Long instanceId;
+        private String dbName;
+        private List<String> tables;
     }
 
     @Data
     public static class OptimizeRequest {
         private String sql;
+        private Long instanceId;
+        private String dbName;
+        private List<String> tables;
     }
 }

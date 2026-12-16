@@ -44,6 +44,16 @@ public class NotificationConfigDTO {
     private VoiceCallConfig voiceCall;
 
     /**
+     * 🌐 F7: 通用标准 Webhook 推送配置（兼容任何企业运维平台/Slack/Teams/自研告警中台）
+     */
+    private GenericWebhookConfig genericWebhook;
+
+    /**
+     * 📧 F7: 工单生命周期邮件通知配置（复用平台 SMTP EmailService）
+     */
+    private EmailNotifyConfig emailNotify;
+
+    /**
      * ⚙️ 全局推送频次与事件策略
      */
     private PolicyConfig policy;
@@ -180,6 +190,32 @@ public class NotificationConfigDTO {
         private Boolean emergencyUseVoiceCall = true; // 3. P0 严重故障/实例宕机触发紧急电话语音直拨 (Voice Call)
         @Builder.Default
         private Boolean failedNotifyUseSms = false;   // 4. 工单执行失败/高危拦截同步发送短信 (SMS)
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class GenericWebhookConfig {
+        private Boolean enabled;
+        private String url;
+        /** 可选 HMAC-SHA256 签名密钥（附带于 X-Pacer-Signature 请求头） */
+        private String secret;
+        private String customAuthHeader;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class EmailNotifyConfig {
+        private Boolean enabled;
+        @Builder.Default
+        private Boolean notifyApplicant = true;
+        @Builder.Default
+        private Boolean notifyApprovers = true;
+        /** 额外抄送邮箱（逗号分隔） */
+        private String extraRecipients;
     }
 
     @Data

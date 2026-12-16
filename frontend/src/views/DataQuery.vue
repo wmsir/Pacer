@@ -296,6 +296,9 @@
               <el-button size="small" type="warning" plain @click="router.push('/query-access')">
                 申请库表权限
               </el-button>
+              <el-button size="small" type="success" plain @click="router.push('/data-export')">
+                大表异步导出
+              </el-button>
               <el-button size="small" link @click="currentTab.sql = ''">清空语句</el-button>
             </div>
           </div>

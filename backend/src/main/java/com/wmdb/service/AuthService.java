@@ -71,6 +71,9 @@ public class AuthService {
     @Autowired(required = false)
     private DevProfileSafetyGuard devProfileSafetyGuard;
 
+    @Autowired(required = false)
+    private TotpService totpService;
+
     public boolean isDevEnvironment() {
         if (activeProfile == null) return false;
         return Arrays.stream(activeProfile.split(","))
@@ -338,10 +341,14 @@ public class AuthService {
         return String.valueOf(full.get("token"));
     }
 
-    /**
-     * 账号密码登录（全量信息返回，按账号维度防爆破，JWT Subject 严格绑定 canonical username）
-     */
     public Map<String, Object> loginFull(String account, String encryptedPassword) {
+        return loginFull(account, encryptedPassword, null);
+    }
+
+    /**
+     * 账号密码登录（全量信息返回，按账号维度防爆破，支持 F4 TOTP 2FA 二次核验，JWT Subject 严格绑定 canonical username）
+     */
+    public Map<String, Object> loginFull(String account, String encryptedPassword, String totpCode) {
         if (account == null || account.trim().isEmpty()) {
             throw new BusinessException("A0400", "请输入登录账号");
         }
@@ -384,6 +391,21 @@ public class AuthService {
             recordLoginFailure(accountLockKey);
             recordLoginFailure(userLockKey);
             throw new BusinessException("A0400", "账号不存在或密码错误");
+        }
+
+        // F4: 若用户已开启 TOTP 双因素认证，必须通过 6 位动态码或应急恢复码验证
+        if (totpService != null && totpService.isTotpEnabled(user)) {
+            if (totpCode == null || totpCode.trim().isEmpty()) {
+                Map<String, Object> challenge = new HashMap<>();
+                challenge.put("requires2fa", true);
+                challenge.put("username", user.getUsername());
+                challenge.put("message", "该账号已开启双因素认证 (2FA)，请输入验证器 6 位动态码或应急恢复码");
+                return challenge;
+            }
+            if (!totpService.verifyUserCode(user, totpCode)) {
+                recordLoginFailure(userLockKey);
+                throw new BusinessException("A0400", "双因素动态验证码错误或已过期");
+            }
         }
 
         clearLoginFailures(accountLockKey);

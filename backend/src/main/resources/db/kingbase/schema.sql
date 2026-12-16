@@ -345,3 +345,39 @@ CREATE TABLE IF NOT EXISTS query_access_request (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- F6: 异步数据导出工单 & F9: AI 按人每日配额
+CREATE TABLE IF NOT EXISTS data_export_task (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  applicant_username VARCHAR(100) NOT NULL,
+  applicant_name VARCHAR(100),
+  instance_id BIGINT NOT NULL,
+  instance_name VARCHAR(120),
+  db_name VARCHAR(120) NOT NULL,
+  sql_text TEXT NOT NULL,
+  reason VARCHAR(500),
+  max_rows INT NOT NULL DEFAULT 50000,
+  format VARCHAR(16) NOT NULL DEFAULT 'CSV',
+  status VARCHAR(24) NOT NULL DEFAULT 'PENDING',
+  approver_username VARCHAR(100),
+  approver_name VARCHAR(100),
+  approve_comment VARCHAR(500),
+  exported_rows BIGINT DEFAULT 0,
+  file_path VARCHAR(500),
+  file_size_bytes BIGINT DEFAULT 0,
+  error_message TEXT,
+  expires_at TIMESTAMP,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage_quota (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  username VARCHAR(100) NOT NULL,
+  usage_date VARCHAR(16) NOT NULL,
+  call_count INT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (tenant_id, username, usage_date)
+);

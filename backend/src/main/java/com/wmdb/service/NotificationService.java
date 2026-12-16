@@ -48,6 +48,9 @@ public class NotificationService {
     @Autowired(required = false)
     private BrandingService brandingService;
 
+    @Autowired(required = false)
+    private EmailService emailService;
+
     private String productName() {
         return brandingService != null ? brandingService.getProductName() : "稳骥 Pacer";
     }
@@ -94,22 +97,25 @@ public class NotificationService {
             String markdownContent = buildApprovalStageMarkdownMessage(ticket, status, approvedNodeName, approverName, comment);
             String title = "【" + productName() + " 工单" + formatStatusZh(status) + "】#" + ticket.getId();
 
-            // 2. 企业微信推送：精准推送给工单创建人 (申请人)
+            // 2. 企业微信推送（F7：优先支持标准企微群机器人 Webhook，兼容旧版内网 SOAP）
             if (config != null && config.getWechat() != null && Boolean.TRUE.equals(config.getWechat().getEnabled())) {
-                String applicantErp = resolveApplicantErp(ticket);
-                if (StringUtils.hasText(applicantErp)) {
-                    log.info("[企微推送] 向工单创建人 [{}] 推送审批进度通知", applicantErp);
-                    sendMessage(applicantErp, markdownContent);
-                }
-
-                // 若处于审批流转中 (SUBMITTED 或 AUDITING)，默认给当前节点的待审批人也推送 1 次待办提醒
-                if ("SUBMITTED".equalsIgnoreCase(status) || "AUDITING".equalsIgnoreCase(status)) {
-                    List<String> pendingApproverErps = resolvePendingApproverErps(ticket);
-                    if (pendingApproverErps != null) {
-                        for (String approverErp : pendingApproverErps) {
-                            if (StringUtils.hasText(approverErp) && !approverErp.equalsIgnoreCase(applicantErp)) {
-                                String pendingMsg = buildApproverPendingMarkdownMessage(ticket, markdownContent);
-                                sendMessage(approverErp, pendingMsg);
+                String wecomMode = config.getWechat().getMode() != null ? config.getWechat().getMode().trim().toUpperCase(Locale.ROOT) : "WEBHOOK";
+                if ("WEBHOOK".equals(wecomMode) && StringUtils.hasText(config.getWechat().getWebhookUrl())) {
+                    notificationConfigService.sendWecomWebhookMessage(markdownContent);
+                } else {
+                    String applicantErp = resolveApplicantErp(ticket);
+                    if (StringUtils.hasText(applicantErp)) {
+                        log.info("[企微推送] 向工单创建人 [{}] 推送审批进度通知", applicantErp);
+                        sendMessage(applicantErp, markdownContent);
+                    }
+                    if ("SUBMITTED".equalsIgnoreCase(status) || "AUDITING".equalsIgnoreCase(status)) {
+                        List<String> pendingApproverErps = resolvePendingApproverErps(ticket);
+                        if (pendingApproverErps != null) {
+                            for (String approverErp : pendingApproverErps) {
+                                if (StringUtils.hasText(approverErp) && !approverErp.equalsIgnoreCase(applicantErp)) {
+                                    String pendingMsg = buildApproverPendingMarkdownMessage(ticket, markdownContent);
+                                    sendMessage(approverErp, pendingMsg);
+                                }
                             }
                         }
                     }
@@ -124,6 +130,39 @@ public class NotificationService {
             // 4. 飞书群互动卡片广播
             if (config != null && config.getFeishu() != null && Boolean.TRUE.equals(config.getFeishu().getEnabled())) {
                 notificationConfigService.sendFeishuMessage(title, markdownContent, status, ticket.getId());
+            }
+
+            // 4.5 F7: 通用标准 Webhook 事件推送
+            if (config != null && config.getGenericWebhook() != null && Boolean.TRUE.equals(config.getGenericWebhook().getEnabled())) {
+                notificationConfigService.sendGenericWebhook("TICKET_" + status, title, markdownContent, ticket.getId());
+            }
+
+            // 4.6 F7: 工单生命周期邮件通知（发送给申请人邮箱及配置的抄送邮箱）
+            if (emailService != null && emailService.isEmailConfigured()
+                    && config != null && config.getEmailNotify() != null && Boolean.TRUE.equals(config.getEmailNotify().getEnabled())) {
+                Set<String> emailTargets = new LinkedHashSet<>();
+                if (Boolean.TRUE.equals(config.getEmailNotify().getNotifyApplicant()) && StringUtils.hasText(ticket.getApplicantIdCard())) {
+                    SysUser appUser = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
+                            .eq("username", ticket.getApplicantIdCard().trim()).last("LIMIT 1"));
+                    if (appUser != null && StringUtils.hasText(appUser.getEmail()) && appUser.getEmail().contains("@")) {
+                        emailTargets.add(appUser.getEmail().trim());
+                    }
+                }
+                if (StringUtils.hasText(config.getEmailNotify().getExtraRecipients())) {
+                    for (String em : config.getEmailNotify().getExtraRecipients().split("[,;\\s]+")) {
+                        if (em.contains("@")) emailTargets.add(em.trim());
+                    }
+                }
+                if (!emailTargets.isEmpty()) {
+                    String html = "<div style='font-family:sans-serif;max-width:600px;margin:0 auto;padding:16px;border:1px solid #e2e8f0;border-radius:8px;'>"
+                            + "<h3 style='margin-top:0;color:#0f172a;'>" + title + "</h3>"
+                            + "<pre style='white-space:pre-wrap;background:#f8fafc;padding:12px;border-radius:6px;font-size:13px;'>"
+                            + markdownContent.replace("<", "&lt;").replace(">", "&gt;") + "</pre>"
+                            + "<p><a href='" + ticketDetailUrl(ticket.getId()) + "'>点击查看工单详情</a></p></div>";
+                    for (String to : emailTargets) {
+                        emailService.sendHtmlEmail(to, title, html);
+                    }
+                }
             }
 
             // 5. 紧急电话语音外呼（若执行失败或被高危拦截）

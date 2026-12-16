@@ -115,7 +115,7 @@ public class AuthController {
             if (account == null || account.isEmpty()) {
                 account = loginRequest.getPhone();
             }
-            response = authService.loginFull(account, loginRequest.getPassword());
+            response = authService.loginFull(account, loginRequest.getPassword(), loginRequest.getTotpCode());
             loggedUsername = response.get("username") != null ? String.valueOf(response.get("username")) : account;
         }
 
@@ -325,6 +325,11 @@ public class AuthController {
          * 短信或邮箱验证码
          */
         private String code;
+
+        /**
+         * F4: 2FA 双因素认证动态码或恢复码
+         */
+        private String totpCode;
 
         /**
          * 可选：来源业务系统名称

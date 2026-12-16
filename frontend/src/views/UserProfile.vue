@@ -254,6 +254,56 @@
           <template #header>
             <div class="card-title-row">
               <div class="card-title">
+                <el-icon><Lock /></el-icon>
+                <span>双因素认证 (2FA / TOTP 动态令牌)</span>
+              </div>
+              <el-tag size="small" :type="twoFactorEnabled ? 'success' : 'info'" effect="dark">
+                {{ twoFactorEnabled ? '已启用' : '未开启' }}
+              </el-tag>
+            </div>
+          </template>
+          <div style="font-size: 13px; color: var(--c-text-2); line-height: 1.6;">
+            支持 Google Authenticator、Microsoft Authenticator、1Password 等标准 TOTP 验证器。开启后登录时需输入 6 位动态码。
+          </div>
+          <div v-if="!twoFactorEnabled" style="margin-top: 12px;">
+            <el-button v-if="!totpSetup.secret" type="primary" plain :loading="totpBusy" @click="handleStart2faSetup">
+              开启 2FA 双因素认证
+            </el-button>
+            <div v-else style="margin-top: 10px; padding: 12px; background: var(--c-muted-bg); border-radius: 6px; border: 1px solid var(--c-border);">
+              <div style="font-size: 12.5px; margin-bottom: 6px;">1. 请在身份验证器中手动输入密钥或扫码导入 URI：</div>
+              <div style="font-family: monospace; font-size: 13px; font-weight: 700; color: var(--c-accent); word-break: break-all;">
+                密钥: {{ totpSetup.secret }}
+              </div>
+              <div style="font-family: monospace; font-size: 11px; color: var(--c-text-3); word-break: break-all; margin-top: 4px;">
+                {{ totpSetup.otpAuthUri }}
+              </div>
+              <div style="display: flex; gap: 8px; margin-top: 10px;">
+                <el-input v-model="totpVerifyCode" placeholder="2. 输入验证器显示的 6 位动态码" style="max-width: 240px;" />
+                <el-button type="success" :loading="totpBusy" @click="handleConfirm2fa">确认启用</el-button>
+              </div>
+            </div>
+          </div>
+          <div v-else style="margin-top: 12px;">
+            <el-button type="danger" plain size="small" :loading="totpBusy" @click="handleDisable2fa">关闭 2FA</el-button>
+          </div>
+          <el-alert
+            v-if="totpRecoveryCodes.length > 0"
+            type="warning"
+            :closable="false"
+            show-icon
+            style="margin-top: 12px;"
+            title="请立即保存以下 8 组一次性应急恢复码（关闭页面后不再展示）："
+          >
+            <div style="font-family: monospace; font-size: 12px; margin-top: 6px; display: flex; flex-wrap: wrap; gap: 8px;">
+              <span v-for="rc in totpRecoveryCodes" :key="rc">{{ rc }}</span>
+            </div>
+          </el-alert>
+        </el-card>
+
+        <el-card shadow="hover" class="form-card" style="margin-top: 20px;">
+          <template #header>
+            <div class="card-title-row">
+              <div class="card-title">
                 <el-icon><Key /></el-icon>
                 <span>修改登录密码 (SM3 国密加密)</span>
               </div>
@@ -528,6 +578,12 @@ const loadUserProfile = async () => {
     if (scopeRes.data) {
       dataScopeInfo.value = scopeRes.data
     }
+
+    // F4: 加载当前账号 2FA 状态
+    try {
+      const tfaRes: any = await request.get('/v1/auth/2fa/status', { silentError: true } as any)
+      twoFactorEnabled.value = Boolean(tfaRes.data?.enabled)
+    } catch {}
   } catch (err: any) {
     ElMessage.error(err.message || '加载用户档案失败')
   } finally {
@@ -555,6 +611,61 @@ const handleSaveProfile = async () => {
       savingProfile.value = false
     }
   })
+}
+
+// F4: 2FA 双因素认证状态与操作
+const twoFactorEnabled = ref(false)
+const totpBusy = ref(false)
+const totpSetup = reactive({ secret: '', otpAuthUri: '' })
+const totpVerifyCode = ref('')
+const totpRecoveryCodes = ref<string[]>([])
+
+const handleStart2faSetup = async () => {
+  totpBusy.value = true
+  try {
+    const res: any = await request.post('/v1/auth/2fa/setup')
+    totpSetup.secret = res.data?.secret || ''
+    totpSetup.otpAuthUri = res.data?.otpAuthUri || ''
+    totpVerifyCode.value = ''
+  } finally {
+    totpBusy.value = false
+  }
+}
+
+const handleConfirm2fa = async () => {
+  if (!totpVerifyCode.value.trim()) {
+    ElMessage.warning('请输入 6 位动态验证码')
+    return
+  }
+  totpBusy.value = true
+  try {
+    const res: any = await request.post('/v1/auth/2fa/confirm', { code: totpVerifyCode.value.trim() })
+    twoFactorEnabled.value = true
+    totpRecoveryCodes.value = res.data?.recoveryCodes || []
+    totpSetup.secret = ''
+    totpSetup.otpAuthUri = ''
+    ElMessage.success('双因素认证 (2FA) 已成功启用')
+  } finally {
+    totpBusy.value = false
+  }
+}
+
+const handleDisable2fa = async () => {
+  try {
+    const { value } = await ElMessageBox.prompt('请输入当前 6 位动态码或一次性恢复码以确认关闭 2FA：', '关闭双因素认证', {
+      inputPattern: /.+/,
+      inputErrorMessage: '验证码不能为空',
+      type: 'warning'
+    })
+    totpBusy.value = true
+    await request.post('/v1/auth/2fa/disable', { code: value.trim() })
+    twoFactorEnabled.value = false
+    totpRecoveryCodes.value = []
+    ElMessage.success('双因素认证 (2FA) 已关闭')
+  } catch {
+  } finally {
+    totpBusy.value = false
+  }
 }
 
 const handleChangePassword = async () => {

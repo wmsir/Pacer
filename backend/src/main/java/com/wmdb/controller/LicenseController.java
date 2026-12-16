@@ -51,6 +51,14 @@ public class LicenseController {
         return Result.success(licenseService.activate(request != null ? request.getLicenseKey() : null));
     }
 
+    @PostMapping("/activate-online")
+    public Result<Map<String, Object>> activateOnline(@RequestBody OnlineActivateRequest request) {
+        privilegeGuard.requireAdmin();
+        return Result.success(licenseService.activateOnline(
+                request != null ? request.getActivationCode() : null,
+                request != null ? request.getServerUrl() : null));
+    }
+
     @DeleteMapping
     public Result<Map<String, Object>> deactivate() {
         privilegeGuard.requireAdmin();
@@ -60,5 +68,11 @@ public class LicenseController {
     @Data
     public static class ActivateRequest {
         private String licenseKey;
+    }
+
+    @Data
+    public static class OnlineActivateRequest {
+        private String activationCode;
+        private String serverUrl;
     }
 }

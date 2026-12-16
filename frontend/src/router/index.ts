@@ -79,6 +79,11 @@ const routes = [
         component: () => import('../views/QueryAccessManage.vue')
       },
       {
+        path: 'data-export',
+        name: 'DataExportTasks',
+        component: () => import('../views/DataExportTasks.vue')
+      },
+      {
         path: 'sql-query',
         redirect: '/data-query'
       },

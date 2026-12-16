@@ -689,6 +689,59 @@
         </div>
       </el-tab-pane>
 
+      <!-- 5.5 F7: 标准通用 Webhook 与工单邮件通知 -->
+      <el-tab-pane name="webhook_email">
+        <template #label>
+          <span class="tab-label">通用 Webhook 与邮件通知</span>
+        </template>
+        <el-row :gutter="20" style="padding: 8px 0;">
+          <el-col :xs="24" :md="12">
+            <el-card shadow="never">
+              <template #header><b>通用标准 Webhook（支持 HMAC-SHA256 签名）</b></template>
+              <el-form label-position="top">
+                <el-form-item label="启用通用 Webhook">
+                  <el-switch v-model="form.genericWebhook.enabled" active-text="启用" inactive-text="关闭" />
+                </el-form-item>
+                <el-form-item label="目标 Webhook URL">
+                  <el-input v-model="form.genericWebhook.url" placeholder="https://ops.company.com/webhooks/pacer" clearable />
+                </el-form-item>
+                <el-form-item label="HMAC-SHA256 加签密钥（可选，请求头 X-Pacer-Signature）">
+                  <el-input v-model="form.genericWebhook.secret" type="password" show-password />
+                </el-form-item>
+                <el-form-item label="自定义 Authorization 请求头（可选）">
+                  <el-input v-model="form.genericWebhook.customAuthHeader" placeholder="Bearer xxx" />
+                </el-form-item>
+                <el-button type="primary" plain :loading="testingWebhook" @click="handleTestChannel('WEBHOOK')">
+                  发送 Webhook 连通测试
+                </el-button>
+              </el-form>
+            </el-card>
+          </el-col>
+          <el-col :xs="24" :md="12">
+            <el-card shadow="never">
+              <template #header><b>工单事件邮件通知（复用平台 SMTP 配置）</b></template>
+              <el-form label-position="top">
+                <el-form-item label="启用工单生命周期邮件通知">
+                  <el-switch v-model="form.emailNotify.enabled" active-text="启用" inactive-text="关闭" />
+                </el-form-item>
+                <el-form-item label="自动发信给工单申请人邮箱">
+                  <el-switch v-model="form.emailNotify.notifyApplicant" />
+                </el-form-item>
+                <el-form-item label="额外抄送邮箱（多个逗号分隔，如 dba-team@company.com）">
+                  <el-input v-model="form.emailNotify.extraRecipients" placeholder="dba@company.com, ops@company.com" />
+                </el-form-item>
+                <el-form-item label="测试接收邮箱">
+                  <div style="display: flex; gap: 8px; width: 100%;">
+                    <el-input v-model="emailTestTarget" placeholder="test@company.com" />
+                    <el-button type="primary" plain :loading="testingEmail" @click="handleTestChannel('EMAIL')">发送测试邮件</el-button>
+                  </div>
+                </el-form-item>
+              </el-form>
+            </el-card>
+          </el-col>
+        </el-row>
+      </el-tab-pane>
+
       <!-- 6. 提醒方式分类使用与告警策略矩阵 (Policy & Usage Matrix) -->
       <el-tab-pane name="policy">
         <template #label>
@@ -818,6 +871,9 @@ const testingDingtalk = ref(false)
 const testingFeishu = ref(false)
 const testingSms = ref(false)
 const testingVoice = ref(false)
+const testingWebhook = ref(false)
+const testingEmail = ref(false)
+const emailTestTarget = ref('')
 
 const wechatTestErp = ref('zhangsan')
 const wechatTestMsg = ref('【稳骥工单变更】您的 SQL 工单 #1024 已审批通过，预计将在维护窗口自动执行。')
@@ -835,7 +891,9 @@ const testResultMap = reactive<Record<string, any>>({
   DINGTALK: null,
   FEISHU: null,
   SMS: null,
-  VOICE_CALL: null
+  VOICE_CALL: null,
+  WEBHOOK: null,
+  EMAIL: null
 })
 
 const form = reactive<any>({
@@ -894,6 +952,18 @@ const form = reactive<any>({
     emergencyContacts: ['13800138000'],
     triggerEvents: ['TICKET_FAILED_P0', 'INSTANCE_DOWN']
   },
+  genericWebhook: {
+    enabled: false,
+    url: '',
+    secret: '',
+    customAuthHeader: ''
+  },
+  emailNotify: {
+    enabled: false,
+    notifyApplicant: true,
+    notifyApprovers: true,
+    extraRecipients: ''
+  },
   policy: {
     notifyOnSubmit: true,
     notifyOnAudited: true,
@@ -933,6 +1003,8 @@ const fetchConfig = async () => {
         Object.assign(form.voiceCall, res.data.voiceCall)
         if (!form.voiceCall.emergencyContacts) form.voiceCall.emergencyContacts = ['13800138000']
       }
+      if (res.data.genericWebhook) Object.assign(form.genericWebhook, res.data.genericWebhook)
+      if (res.data.emailNotify) Object.assign(form.emailNotify, res.data.emailNotify)
       if (res.data.policy) Object.assign(form.policy, res.data.policy)
     }
   } catch (err: any) {
@@ -990,6 +1062,17 @@ const handleTestChannel = async (channel: string) => {
     }
     target = voiceTestPhone.value.trim()
     testingVoice.value = true
+  } else if (channel === 'WEBHOOK') {
+    message = 'Pacer 通用 Webhook 连通性测试消息'
+    testingWebhook.value = true
+  } else if (channel === 'EMAIL') {
+    if (!emailTestTarget.value.trim()) {
+      ElMessage.warning('请输入测试接收邮箱')
+      return
+    }
+    target = emailTestTarget.value.trim()
+    message = 'Pacer 工单邮件通知通道连通性测试'
+    testingEmail.value = true
   }
 
   try {
@@ -1013,6 +1096,8 @@ const handleTestChannel = async (channel: string) => {
     testingFeishu.value = false
     testingSms.value = false
     testingVoice.value = false
+    testingWebhook.value = false
+    testingEmail.value = false
   }
 }
 

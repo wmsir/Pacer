@@ -175,8 +175,51 @@
                   <span v-else>正在验证安全凭据...</span>
                 </el-button>
               </el-form-item>
+
+              <!-- F4: 企业单点登录 (LDAP/AD & OIDC 钉钉/企业微信/飞书) -->
+              <div v-if="enterpriseProviders.ldapEnabled || enterpriseProviders.oidcEnabled" style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
+                <el-button v-if="enterpriseProviders.ldapEnabled" size="default" plain style="flex: 1;" @click="ldapDialogVisible = true">
+                  LDAP / AD 域账号登录
+                </el-button>
+                <el-button v-if="enterpriseProviders.oidcEnabled" size="default" type="success" plain style="flex: 1;" @click="handleStartOidcLogin">
+                  {{ enterpriseProviders.oidcDisplayName || '企业 OIDC 单点登录' }}
+                </el-button>
+              </div>
             </el-form>
           </div>
+
+          <!-- F4: 2FA 双因素动态码校验弹窗 -->
+          <el-dialog v-model="totpChallengeVisible" title="双因素身份验证 (2FA)" width="420px" append-to-body destroy-on-close>
+            <p style="margin: 0 0 12px; font-size: 13px; color: var(--c-text-2);">
+              您的账号已开启双因素认证，请输入身份验证器（Google / Microsoft Authenticator）上的 6 位动态验证码或一次性恢复码：
+            </p>
+            <el-input
+              v-model="totpInputCode"
+              placeholder="6 位动态码或 XXXXX-XXXXX 恢复码"
+              size="large"
+              @keyup.enter="handleSubmitTotpChallenge"
+            />
+            <template #footer>
+              <el-button @click="totpChallengeVisible = false">取消</el-button>
+              <el-button type="primary" :loading="loading" @click="handleSubmitTotpChallenge">验证并登录</el-button>
+            </template>
+          </el-dialog>
+
+          <!-- F4: LDAP/AD 域账号登录弹窗 -->
+          <el-dialog v-model="ldapDialogVisible" title="企业 LDAP / Active Directory 登录" width="420px" append-to-body destroy-on-close>
+            <el-form label-position="top">
+              <el-form-item label="域账号 / 邮箱" required>
+                <el-input v-model="ldapForm.username" placeholder="例如 zhangsan" />
+              </el-form-item>
+              <el-form-item label="域密码" required>
+                <el-input v-model="ldapForm.password" type="password" show-password @keyup.enter="handleLdapLogin" />
+              </el-form-item>
+            </el-form>
+            <template #footer>
+              <el-button @click="ldapDialogVisible = false">取消</el-button>
+              <el-button type="primary" :loading="ldapLoading" @click="handleLdapLogin">认证并登录</el-button>
+            </template>
+          </el-dialog>
 
           <!-- Tab 2: 手机/邮箱验证码登录（仅在短信通道已配置或本地开发模式显示） -->
           <div v-if="brandingState.smsEnabled || isDev" v-show="activeTab === 'phone'" class="tab-content-fade">
@@ -987,6 +1030,65 @@ const handleMockScanConfirm = async () => {
   }
 }
 
+// F4: 企业单点登录 (LDAP/AD & OIDC) 与 2FA 状态
+const totpChallengeVisible = ref(false)
+const totpInputCode = ref('')
+const ldapDialogVisible = ref(false)
+const ldapLoading = ref(false)
+const ldapForm = reactive({ username: '', password: '' })
+const enterpriseProviders = reactive({
+  ldapEnabled: false,
+  oidcEnabled: false,
+  oidcProvider: '',
+  oidcDisplayName: ''
+})
+
+const loadEnterpriseProviders = async () => {
+  try {
+    const res: any = await request.get('/v1/auth/enterprise/providers', { silentError: true } as any)
+    if (res.data) Object.assign(enterpriseProviders, res.data)
+  } catch {}
+}
+
+const handleSubmitTotpChallenge = async () => {
+  if (!totpInputCode.value.trim()) {
+    ElMessage.warning('请输入 6 位动态码或应急恢复码')
+    return
+  }
+  await handleAccountLogin()
+}
+
+const handleLdapLogin = async () => {
+  if (!ldapForm.username.trim() || !ldapForm.password) {
+    ElMessage.warning('请输入域账号和密码')
+    return
+  }
+  ldapLoading.value = true
+  try {
+    const res: any = await request.post('/v1/auth/ldap/login', {
+      username: ldapForm.username.trim(),
+      password: ldapForm.password
+    })
+    if (res.data?.token) {
+      ldapDialogVisible.value = false
+      await handleLoginSuccess(res.data.token, 'LDAP/AD 企业目录认证成功')
+    }
+  } finally {
+    ldapLoading.value = false
+  }
+}
+
+const handleStartOidcLogin = async () => {
+  try {
+    const res: any = await request.get('/v1/auth/oidc/authorize')
+    if (res.data?.authorizeUrl) {
+      window.location.href = res.data.authorizeUrl
+    }
+  } catch (err: any) {
+    if (!err?.__toastShown) ElMessage.error(err?.response?.data?.message || '发起 OIDC 登录失败')
+  }
+}
+
 // 账号密码登录
 const handleAccountLogin = async () => {
   if (!accountFormRef.value) return
@@ -1003,13 +1105,23 @@ const handleAccountLogin = async () => {
         return
       }
 
-      const payload = {
+      const payload: Record<string, any> = {
         loginType: 'ACCOUNT_PASSWORD',
         account: accountForm.account.trim(),
         password: encryptedPassword
       }
+      if (totpInputCode.value.trim()) {
+        payload.totpCode = totpInputCode.value.trim()
+      }
 
       const response: any = await request.post('/v1/auth/login', payload)
+      if (response.data?.requires2fa) {
+        totpInputCode.value = ''
+        totpChallengeVisible.value = true
+        return
+      }
+      totpChallengeVisible.value = false
+      totpInputCode.value = ''
       const token = response.data.token
       await handleLoginSuccess(token)
     } catch (error: any) {
@@ -1279,10 +1391,26 @@ onMounted(async () => {
     }
   }
 
-  // 动态预取当前服务端节点的公开品牌/注册/短信/SM2 加密配置
+  // 动态预取当前服务端节点的公开品牌/注册/短信/SM2 加密/企业 SSO 配置
   void loadPublicConfig(true)
   void fetchAuthCryptoConfig(true)
   void checkSetupStatus()
+  void loadEnterpriseProviders()
+
+  // F4: 处理 OIDC 单点登录回调 (?code=...&state=...)
+  const urlParams = new URLSearchParams(window.location.search)
+  const oidcCode = urlParams.get('code')
+  const oidcState = urlParams.get('state')
+  if (oidcCode && oidcState) {
+    try {
+      const cbRes: any = await request.post('/v1/auth/oidc/callback', { code: oidcCode, state: oidcState })
+      if (cbRes.data?.token) {
+        window.history.replaceState({}, document.title, window.location.pathname)
+        await handleLoginSuccess(cbRes.data.token, 'OIDC 企业单点登录成功')
+        return
+      }
+    } catch {}
+  }
 
   // 1. 尝试从 URL 查询参数/Hash 消费并立即擦除 sso_token，或从本地恢复未过期的 FWPT 通行证
   try {

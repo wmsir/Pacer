@@ -204,6 +204,80 @@
           </el-table-column>
         </el-table>
       </el-card>
+
+      <!-- F4: 企业单点登录 (LDAP/AD & OIDC 钉钉/企业微信/飞书) 配置 -->
+      <el-card v-if="userStore.isAdmin" shadow="hover" class="settings-card">
+        <template #header>
+          <div class="card-header-title" style="justify-content: space-between; width: 100%;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <el-icon><Key /></el-icon>
+              <span>企业身份目录与单点登录 (LDAP / AD &amp; OIDC)</span>
+            </div>
+            <el-button type="primary" size="small" :loading="savingSso" @click="saveEnterpriseSsoConfig">
+              保存 SSO 配置
+            </el-button>
+          </div>
+        </template>
+        <el-row :gutter="20">
+          <el-col :xs="24" :md="12">
+            <h4 style="margin: 0 0 10px;">LDAP / Active Directory 目录认证</h4>
+            <el-form label-position="top" size="small">
+              <el-form-item label="启用 LDAP/AD 登录">
+                <el-switch v-model="ssoForm.ldap.enabled" />
+              </el-form-item>
+              <el-form-item label="LDAP 服务器地址">
+                <el-input v-model="ssoForm.ldap.url" placeholder="ldap://ldap.company.com:389 或 ldaps://..." />
+              </el-form-item>
+              <el-form-item label="Base DN">
+                <el-input v-model="ssoForm.ldap.baseDn" placeholder="dc=company,dc=com" />
+              </el-form-item>
+              <el-form-item label="查询绑定账号 Bind DN（可选）">
+                <el-input v-model="ssoForm.ldap.bindDn" placeholder="cn=readonly,dc=company,dc=com" />
+              </el-form-item>
+              <el-form-item label="查询绑定密码">
+                <el-input v-model="ssoForm.ldap.bindPassword" type="password" show-password />
+              </el-form-item>
+              <el-form-item label="用户搜索过滤器">
+                <el-input v-model="ssoForm.ldap.userSearchFilter" placeholder="(|(uid={0})(sAMAccountName={0})(mail={0}))" />
+              </el-form-item>
+            </el-form>
+          </el-col>
+          <el-col :xs="24" :md="12">
+            <h4 style="margin: 0 0 10px;">OIDC 单点登录 (钉钉 / 企微 / 飞书 / 通用 OIDC)</h4>
+            <el-form label-position="top" size="small">
+              <el-form-item label="启用 OIDC 单点登录">
+                <el-switch v-model="ssoForm.oidc.enabled" />
+              </el-form-item>
+              <el-form-item label="身份提供商">
+                <el-select v-model="ssoForm.oidc.provider" style="width: 100%;">
+                  <el-option label="通用标准 OIDC (Keycloak / Okta / Authing)" value="GENERIC" />
+                  <el-option label="钉钉 (DingTalk)" value="DINGTALK" />
+                  <el-option label="企业微信 (WeCom)" value="WECOM" />
+                  <el-option label="飞书 (Feishu / Lark)" value="FEISHU" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="Client ID">
+                <el-input v-model="ssoForm.oidc.clientId" />
+              </el-form-item>
+              <el-form-item label="Client Secret">
+                <el-input v-model="ssoForm.oidc.clientSecret" type="password" show-password />
+              </el-form-item>
+              <el-form-item label="Authorize Endpoint">
+                <el-input v-model="ssoForm.oidc.authorizeEndpoint" placeholder="https://idp.company.com/oauth2/authorize" />
+              </el-form-item>
+              <el-form-item label="Token Endpoint">
+                <el-input v-model="ssoForm.oidc.tokenEndpoint" placeholder="https://idp.company.com/oauth2/token" />
+              </el-form-item>
+              <el-form-item label="UserInfo Endpoint">
+                <el-input v-model="ssoForm.oidc.userinfoEndpoint" placeholder="https://idp.company.com/oauth2/userinfo" />
+              </el-form-item>
+              <el-form-item label="回调 Redirect URI">
+                <el-input v-model="ssoForm.oidc.redirectUri" placeholder="https://pacer.company.com/login" />
+              </el-form-item>
+            </el-form>
+          </el-col>
+        </el-row>
+      </el-card>
     </div>
 
     <!-- 创建 OpenAPI 密钥弹窗 -->
@@ -517,7 +591,36 @@ onMounted(() => {
   if (customText) {
     watermarkCustomText.value = customText
   }
+
+  if (userStore.isAdmin) {
+    loadEnterpriseSsoConfig()
+  }
 })
+
+// F4: LDAP / OIDC 企业单点登录配置
+const savingSso = ref(false)
+const ssoForm = reactive<any>({
+  ldap: { enabled: false, url: '', baseDn: '', bindDn: '', bindPassword: '', userSearchFilter: '(|(uid={0})(sAMAccountName={0})(mail={0}))', defaultRole: 'DEV' },
+  oidc: { enabled: false, provider: 'GENERIC', displayName: '', clientId: '', clientSecret: '', authorizeEndpoint: '', tokenEndpoint: '', userinfoEndpoint: '', redirectUri: '', scope: 'openid profile email', defaultRole: 'DEV' }
+})
+
+const loadEnterpriseSsoConfig = async () => {
+  try {
+    const res: any = await request.get('/v1/auth/enterprise/config', { silentError: true } as any)
+    if (res.data?.ldap) Object.assign(ssoForm.ldap, res.data.ldap)
+    if (res.data?.oidc) Object.assign(ssoForm.oidc, res.data.oidc)
+  } catch {}
+}
+
+const saveEnterpriseSsoConfig = async () => {
+  savingSso.value = true
+  try {
+    await request.post('/v1/auth/enterprise/config', ssoForm)
+    ElMessage.success('企业 LDAP / OIDC 单点登录配置已保存')
+  } finally {
+    savingSso.value = false
+  }
+}
 </script>
 
 <style scoped>

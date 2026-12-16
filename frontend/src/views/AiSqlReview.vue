@@ -6,6 +6,9 @@
         <div class="page-subtitle">基于大模型（DeepSeek / 通义千问 / OpenAI / 智谱 GLM）进行 SQL 性能优化、风险审计与执行计划深度解析</div>
       </div>
       <div class="header-actions">
+        <el-tag size="default" type="info" effect="plain">
+          今日配额: <b>{{ quota.usedToday }} / {{ quota.dailyLimit }}</b>（剩余 {{ quota.remaining }}）
+        </el-tag>
         <el-tag size="default" type="success" effect="plain" class="model-badge">
           当前生效引擎: <b>{{ activeModelName }}</b>
         </el-tag>
@@ -30,11 +33,23 @@
             </div>
           </template>
           <div class="card-body-content">
+            <!-- F9: 关联目标库表结构上下文，仅加载用户有权限的表 -->
+            <div style="display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;">
+              <el-select v-model="selectedInstanceId" placeholder="可选：关联实例表结构" clearable size="small" style="width: 210px;" @change="loadDatabases">
+                <el-option v-for="inst in instances" :key="inst.id" :label="`${inst.name} (${inst.dbType})`" :value="inst.id" />
+              </el-select>
+              <el-select v-model="selectedDbName" placeholder="选择数据库（自动感知表结构）" clearable filterable size="small" style="width: 200px;" :disabled="!selectedInstanceId">
+                <el-option v-for="db in databases" :key="db" :label="db" :value="db" />
+              </el-select>
+              <el-button size="small" type="success" plain :loading="loading" @click="handleText2Sql">
+                自然语言生成 SQL (Text2SQL)
+              </el-button>
+            </div>
             <el-input
               v-model="inputContent"
               type="textarea"
-              :rows="12"
-              placeholder="请在此粘贴您的 SQL 语句或执行计划 (EXPLAIN 输出)..."
+              :rows="11"
+              placeholder="请在此粘贴您的 SQL 语句 / 执行计划，或直接输入中文自然语言需求后点击「自然语言生成 SQL」..."
             ></el-input>
             <div class="action-buttons">
               <el-button type="primary" :loading="loading" @click="handleAction('explain')">SQL 解释</el-button>
@@ -92,6 +107,61 @@ const inputContent = ref('')
 const aiResult = ref('')
 const loading = ref(false)
 const activeModelName = ref('DeepSeek (deepseek-chat)')
+const quota = ref({ usedToday: 0, dailyLimit: 50, remaining: 50 })
+const instances = ref<any[]>([])
+const databases = ref<string[]>([])
+const selectedInstanceId = ref<number | undefined>(undefined)
+const selectedDbName = ref('')
+
+const fetchQuota = async () => {
+  try {
+    const res: any = await request.get('/v1/ai/quota', { silentError: true } as any)
+    if (res.data) quota.value = res.data
+  } catch {}
+}
+
+const loadInstances = async () => {
+  try {
+    const res: any = await request.get('/v1/instance/list', { silentError: true } as any)
+    instances.value = Array.isArray(res.data) ? res.data : []
+  } catch {}
+}
+
+const loadDatabases = async (instId?: number) => {
+  databases.value = []
+  selectedDbName.value = ''
+  if (!instId) return
+  try {
+    const res: any = await request.get(`/v1/instance/${instId}/databases`, { silentError: true } as any)
+    databases.value = Array.isArray(res.data) ? res.data : []
+  } catch {}
+}
+
+const handleText2Sql = async () => {
+  if (!inputContent.value.trim()) {
+    ElMessage.warning('请先输入自然语言查询需求')
+    return
+  }
+  loading.value = true
+  aiResult.value = ''
+  try {
+    const inst = instances.value.find(i => i.id === selectedInstanceId.value)
+    const res: any = await request.post('/v1/ai/text2sql', {
+      prompt: inputContent.value,
+      dbType: inst?.dbType || 'mysql',
+      instanceId: selectedInstanceId.value,
+      dbName: selectedDbName.value || undefined
+    })
+    const sql = res.data?.sql || ''
+    const explanation = res.data?.explanation || ''
+    aiResult.value = (sql ? `生成的 SQL：\n${sql}\n\n` : '') + (explanation ? `说明：\n${explanation}` : JSON.stringify(res.data, null, 2))
+    fetchQuota()
+  } catch (err: any) {
+    if (!err?.__toastShown) ElMessage.error(err?.response?.data?.message || 'AI 生成失败')
+  } finally {
+    loading.value = false
+  }
+}
 
 const isUnconfiguredHint = computed(() => {
   return aiResult.value && (aiResult.value.includes('Mock LLM Response') || aiResult.value.includes('未配置真实 API Key') || aiResult.value.includes('(AI 提示)'))
@@ -122,10 +192,17 @@ const handleAction = async (action: string) => {
   aiResult.value = ''
 
   try {
-    const res: any = await request.post(`/v1/ai/${action}`, { sql: inputContent.value })
+    const res: any = await request.post(`/v1/ai/${action}`, {
+      sql: inputContent.value,
+      instanceId: selectedInstanceId.value,
+      dbName: selectedDbName.value || undefined
+    })
     aiResult.value = res.data
-  } catch (error) {
-    ElMessage.error('AI 服务请求失败，请检查配置')
+    fetchQuota()
+  } catch (error: any) {
+    if (!error?.__toastShown) {
+      ElMessage.error(error?.response?.data?.message || 'AI 服务请求失败，请检查配置')
+    }
   } finally {
     loading.value = false
   }
@@ -133,6 +210,8 @@ const handleAction = async (action: string) => {
 
 onMounted(() => {
   fetchActiveModel()
+  fetchQuota()
+  loadInstances()
 })
 </script>
 

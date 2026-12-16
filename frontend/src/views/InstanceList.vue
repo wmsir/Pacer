@@ -411,6 +411,19 @@
                     </el-form-item>
                   </el-col>
                 </el-row>
+
+                <el-row :gutter="24" style="margin-top: 10px;">
+                  <el-col :span="8">
+                    <el-form-item label="大表无锁在线 DDL 工具 (Online DDL)">
+                      <el-select v-model="tab.execParams.onlineDdlTool" style="width: 100%;">
+                        <el-option label="原生 JDBC 执行（默认）" value="NONE" />
+                        <el-option label="gh-ost 无锁在线变更 (MySQL)" value="GH_OST" />
+                        <el-option label="pt-online-schema-change (MySQL)" value="PT_OSC" />
+                      </el-select>
+                      <div class="form-item-tip">启用后 MySQL 的 ALTER TABLE 工单将自动委托对应在线无锁工具执行</div>
+                    </el-form-item>
+                  </el-col>
+                </el-row>
               </el-form>
             </el-card>
 
@@ -697,6 +710,7 @@ interface ExecParamsConfig {
   readQueryTimeoutSec: number
   maxQueryRows: number
   requireTableQueryGrant: boolean
+  onlineDdlTool: string
   maxAffectRows: number
   dryRunMaxRows: number
   dryRunJdbcUrl: string
@@ -929,6 +943,7 @@ const handleOpenConfigTab = (row: InstanceItem) => {
     readQueryTimeoutSec: 15,
     maxQueryRows: 1000,
     requireTableQueryGrant: false,
+    onlineDdlTool: 'NONE',
     maxAffectRows: 5000,
     dryRunMaxRows: 1000,
     dryRunJdbcUrl: '',
@@ -997,6 +1012,7 @@ const handleOpenEditTab = (row: InstanceItem) => {
       readQueryTimeoutSec: 15,
       maxQueryRows: 1000,
       requireTableQueryGrant: false,
+      onlineDdlTool: 'NONE',
       maxAffectRows: 5000,
       dryRunMaxRows: 1000,
       dryRunJdbcUrl: '',
@@ -1053,6 +1069,7 @@ const handleOpenCreateTab = () => {
       readQueryTimeoutSec: 15,
       maxQueryRows: 1000,
       requireTableQueryGrant: false,
+      onlineDdlTool: 'NONE',
       maxAffectRows: 5000,
       dryRunMaxRows: 1000,
       dryRunJdbcUrl: '',
