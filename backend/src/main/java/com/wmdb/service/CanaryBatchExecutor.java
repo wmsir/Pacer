@@ -8,6 +8,8 @@ import com.alibaba.druid.sql.ast.statement.SQLDeleteStatement;
 import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLUpdateStatement;
+import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlDeleteStatement;
+import com.alibaba.druid.sql.dialect.mysql.ast.statement.MySqlUpdateStatement;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -54,7 +56,8 @@ public final class CanaryBatchExecutor {
         SQLStatement stmt = stmts.get(0);
 
         if (stmt instanceof SQLUpdateStatement upd) {
-            if (upd.getWhere() == null || upd.getLimit() != null) return null;
+            if (upd.getWhere() == null) return null;
+            if (upd instanceof MySqlUpdateStatement myUpd && myUpd.getLimit() != null) return null;
             SQLTableSource ts = upd.getTableSource();
             if (!(ts instanceof SQLExprTableSource ets)) return null;
             String tableName = stripQuotes(ets.getTableName());
@@ -75,6 +78,7 @@ public final class CanaryBatchExecutor {
         }
         if (stmt instanceof SQLDeleteStatement del) {
             if (del.getWhere() == null) return null;
+            if (del instanceof MySqlDeleteStatement myDel && myDel.getLimit() != null) return null;
             SQLTableSource ts = del.getTableSource();
             if (!(ts instanceof SQLExprTableSource ets)) return null;
             String tableName = stripQuotes(ets.getTableName());
