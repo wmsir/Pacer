@@ -122,7 +122,7 @@ public class SlowQueryService {
         if (aiService != null) {
             try {
                 if (aiQuotaService != null && user != null) {
-                    aiQuotaService.consumeOne(user);
+                    aiQuotaService.consumeOrThrow(user);
                 }
                 String schemaContext = "";
                 if (aiSchemaContextService != null && dbName != null && !dbName.isBlank()) {
