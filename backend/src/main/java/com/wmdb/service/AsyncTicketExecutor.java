@@ -343,7 +343,7 @@ public class AsyncTicketExecutor {
 
                             if (tryOnlineDdl) {
                                 OnlineDdlExecutorService.OnlineDdlResult ddlRes = onlineDdlExecutorService.executeOnlineAlter(
-                                        onlineDdlTool, instance, password, safeTargetDb, singleSql, stmtTimeoutSec,
+                                        onlineDdlTool, instance, pwd, safeTargetDb, singleSql, stmtTimeoutSec,
                                         activeHandle != null ? activeHandle::isCancelRequested : () -> false);
                                 if (ddlRes.isCancelled()) {
                                     throw new InterruptedException(ddlRes.getMessage());

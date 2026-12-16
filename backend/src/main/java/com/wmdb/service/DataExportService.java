@@ -253,7 +253,7 @@ public class DataExportService {
                         metas.add(new SqlMaskingResolver.ResultColumnMeta(display, origCol, origTbl, origSchema));
                     }
                     Map<Integer, SqlMaskingResolver.ResolvedMask> resolvedMasks =
-                            SqlMaskingResolver.resolveResultColumnMasks(trimmedSql, dbType, task.getDbName(), metas, rules);
+                            SqlMaskingResolver.resolveColumnMasks(trimmedSql, dbType, task.getDbName(), rules, metas);
 
                     // 表头行
                     for (int i = 0; i < colNames.size(); i++) {
@@ -269,7 +269,12 @@ public class DataExportService {
                             String val = raw == null ? "" : SqlQueryService.formatCellValue(raw, 8192).text();
                             SqlMaskingResolver.ResolvedMask m = resolvedMasks.get(i - 1);
                             if (m != null && !val.isEmpty()) {
-                                val = maskingEngine.mask(val, m.ruleType());
+                                if (m.forceFullMask()) {
+                                    val = maskingEngine.mask(val, "FULL", null, null);
+                                } else if (m.rule() != null) {
+                                    DataMaskingRule rule = m.rule();
+                                    val = maskingEngine.mask(val, rule.getRuleType(), rule.getCustomRegex(), rule.getCustomReplacement());
+                                }
                             }
                             writer.write(escapeCsvCell(val));
                         }

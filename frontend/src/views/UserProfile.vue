@@ -418,7 +418,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { encryptPasswordWithConfig, fetchAuthCryptoConfig } from '../utils/authCrypto'
