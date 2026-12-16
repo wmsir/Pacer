@@ -27,7 +27,8 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
     children: [
       { id: '/ticket-list', name: '工单列表', description: '查看、检索与筛选系统历史与进行中工单' },
       { id: '/ticket-create', name: '新建 SQL 工单', description: '提交 DML/DDL 变更工单与执行事务级预校验 (Dry-Run)' },
-      { id: '/ai-sql-review', name: 'AI 智能审核', description: '基于大模型的 SQL 性能诊断与安全规则扫描' }
+      { id: '/ai-sql-review', name: 'AI 智能审核', description: '基于大模型的 SQL 性能诊断与安全规则扫描' },
+      { id: '/sql-audit-rules', name: 'SQL 审核规则库', description: '可配置的 36+ 条 DML/DDL/命名/性能审核规则与自定义正则策略' }
     ]
   },
   {
@@ -176,6 +177,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ticket-list',
       '/ticket-create',
       '/ai-sql-review',
+      '/sql-audit-rules',
       '/data-query',
       '/data-masking',
       '/audit-dashboard',
@@ -201,6 +203,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ticket-list',
       '/ticket-create',
       '/ai-sql-review',
+      '/sql-audit-rules',
       '/data-query',
       '/data-masking',
       '/resource-group-list',

@@ -281,3 +281,24 @@ CREATE TABLE IF NOT EXISTS client_startup_log (
   user_agent VARCHAR(255),
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- F1: 可配置 SQL 审核规则库
+CREATE TABLE IF NOT EXISTS sql_audit_rule (
+  id BIGSERIAL PRIMARY KEY,
+  tenant_id VARCHAR(50) NOT NULL DEFAULT '1',
+  rule_code VARCHAR(64) NOT NULL,
+  rule_name VARCHAR(120) NOT NULL,
+  category VARCHAR(32) NOT NULL,
+  edition VARCHAR(20) NOT NULL DEFAULT 'COMMUNITY',
+  severity VARCHAR(16) NOT NULL DEFAULT 'WARN',
+  enabled SMALLINT NOT NULL DEFAULT 1,
+  env_scope VARCHAR(20) NOT NULL DEFAULT 'ALL',
+  db_types VARCHAR(128) NOT NULL DEFAULT 'ALL',
+  param_value VARCHAR(255),
+  description VARCHAR(500),
+  fix_suggestion VARCHAR(500),
+  built_in SMALLINT NOT NULL DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (tenant_id, rule_code)
+);

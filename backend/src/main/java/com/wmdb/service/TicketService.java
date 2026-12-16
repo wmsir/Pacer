@@ -97,6 +97,9 @@ public class TicketService {
     @Autowired(required = false)
     private TicketStatementResultMapper statementResultMapper;
 
+    @Autowired(required = false)
+    private SqlAuditRuleEngine sqlAuditRuleEngine;
+
     @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
     private boolean flywayEnabled = true;
 
@@ -538,8 +541,15 @@ public class TicketService {
 
         boolean isSqlTicket = "SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type)
                 || "DML_CHANGE".equals(type) || "DDL_CHANGE".equals(type) || "DATA_RECOVERY".equals(type);
+        SqlAuditRuleEngine.AuditReport ruleAuditReport = null;
         if (isSqlTicket && effectiveSql != null && !effectiveSql.trim().isEmpty()) {
             getEnginePlugin(instance.getDbType()).preCheck(effectiveSql);
+            if (sqlAuditRuleEngine != null) {
+                ruleAuditReport = sqlAuditRuleEngine.evaluate(effectiveSql, instance.getDbType(), instance.getEnv());
+                if (ruleAuditReport != null && !ruleAuditReport.isPassed()) {
+                    throw new BusinessException("A0400", SqlAuditRuleEngine.formatBlockingMessage(ruleAuditReport));
+                }
+            }
             sqlLintService.explainCheck(instance, safeDbName, effectiveSql, expectedRows);
         }
 
@@ -598,6 +608,10 @@ public class TicketService {
         sqlTicketMapper.insert(ticket);
         sqlTicketDetailMapper.insert(detail);
         appendLog(ticketId, principal, applicantName, "SUBMIT", "工单提交节点", "提交工单 类型:" + type + (reason != null ? " 原因:" + reason : ""));
+        if (ruleAuditReport != null && ruleAuditReport.getWarnCount() > 0) {
+            appendLog(ticketId, "SYSTEM", "SQL 审核规则引擎", "RULE_AUDIT_WARN", "规则预检告警",
+                    "SQL 审核规则库检测到 " + ruleAuditReport.getWarnCount() + " 条告警、" + ruleAuditReport.getInfoCount() + " 条优化建议，请审批人重点核验");
+        }
 
         if (autoExecute) {
             appendAutoExecuteLog(ticket, instance);
@@ -1695,6 +1709,12 @@ public class TicketService {
             if ("SQL_AUDIT".equals(type) || "DML".equals(type) || "DDL".equals(type)
                     || "DML_CHANGE".equals(type) || "DDL_CHANGE".equals(type) || "DATA_RECOVERY".equals(type)) {
                 getEnginePlugin(instance.getDbType()).preCheck(rawSql);
+                if (sqlAuditRuleEngine != null) {
+                    SqlAuditRuleEngine.AuditReport ruleReport = sqlAuditRuleEngine.evaluate(rawSql, instance.getDbType(), instance.getEnv());
+                    if (ruleReport != null && !ruleReport.isPassed()) {
+                        throw new BusinessException("A0400", SqlAuditRuleEngine.formatBlockingMessage(ruleReport));
+                    }
+                }
                 sqlLintService.explainCheck(instance, ticket.getDbName(), rawSql, expectedRows);
             }
         }

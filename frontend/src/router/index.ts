@@ -62,6 +62,11 @@ const routes = [
         name: 'AiSqlReview',
         component: () => import('../views/AiSqlReview.vue')
       },
+      {
+        path: 'sql-audit-rules',
+        name: 'SqlAuditRules',
+        component: () => import('../views/SqlAuditRules.vue')
+      },
       // 数据操作 & 安全
       {
         path: 'data-query',

@@ -825,6 +825,12 @@
               </el-radio-group>
 
               <div class="quick-tools" v-if="sqlInputMode === 'TEXT'">
+                <el-button size="small" type="success" plain :icon="Setting" @click="ddlWizardVisible = true">
+                  DDL 变更向导
+                </el-button>
+                <el-button size="small" type="warning" plain :icon="Check" :loading="ruleAuditLoading" @click="handleRunRuleAudit">
+                  SQL 规则库预检
+                </el-button>
                 <el-button size="small" type="primary" plain :icon="DocumentCopy" @click="insertDmlSample">
                   插入 DML 影响行数范例 (-- 1)
                 </el-button>
@@ -839,7 +845,14 @@
                 :instance-id="form.instanceId"
                 :db-name="form.dbName"
               />
+              <AuditRuleViolationsPanel :report="ruleAuditReport" />
             </div>
+
+            <SqlChangeWizardModal
+              v-model:visible="ddlWizardVisible"
+              :db-type="currentSelectedInstance?.dbType || 'mysql'"
+              @apply="handleApplyWizardSql"
+            />
 
             <!-- 文件上传 -->
             <div v-if="sqlInputMode === 'FILE'" class="upload-wrapper">
@@ -1193,6 +1206,49 @@ import request from '../utils/request'
 import { isHarmonyRuntime } from '../utils/harmony'
 import { useUserStore } from '../store/user'
 import { capSqlForStorage, getScopedSqlStorageKey } from '../utils/sqlCompletionCache'
+import SqlChangeWizardModal from '../components/SqlChangeWizardModal.vue'
+import AuditRuleViolationsPanel, { type AuditRuleReport } from '../components/AuditRuleViolationsPanel.vue'
+
+const ddlWizardVisible = ref(false)
+const ruleAuditLoading = ref(false)
+const ruleAuditReport = ref<AuditRuleReport | null>(null)
+
+const handleApplyWizardSql = ({ sql, mode }: { sql: string; mode: 'append' | 'replace' }) => {
+  if (mode === 'replace' || !form.value.sqlText.trim()) {
+    form.value.sqlText = sql
+  } else {
+    form.value.sqlText = `${form.value.sqlText.trimEnd()}\n\n${sql}`
+  }
+  ElMessage.success('已生成符合规范的 DDL 脚本并填入编辑器')
+}
+
+const handleRunRuleAudit = async () => {
+  if (!form.value.sqlText || !form.value.sqlText.trim()) {
+    ElMessage.warning('请先输入待审核的 SQL 语句')
+    return
+  }
+  ruleAuditLoading.value = true
+  try {
+    const res: any = await request.post('/v1/audit-rules/check', {
+      instanceId: form.value.instanceId || undefined,
+      dbType: currentSelectedInstance.value?.dbType || 'mysql',
+      env: currentSelectedInstance.value?.env || 'PROD',
+      sqlText: form.value.sqlText
+    })
+    ruleAuditReport.value = res.data || null
+    if (ruleAuditReport.value?.passed) {
+      ElMessage.success(`规则库预检通过（告警 ${ruleAuditReport.value.warnCount} 项，建议 ${ruleAuditReport.value.infoCount} 项）`)
+    } else if (ruleAuditReport.value) {
+      ElMessage.warning(`检测到 ${ruleAuditReport.value.blockCount} 项阻断级规则违规，请按建议修改后再提交`)
+    }
+  } catch (err: any) {
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.response?.data?.message || err?.message || '规则库预检失败')
+    }
+  } finally {
+    ruleAuditLoading.value = false
+  }
+}
 
 const userStore = useUserStore()
 const router = useRouter()

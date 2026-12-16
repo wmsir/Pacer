@@ -32,7 +32,7 @@
           </el-menu-item>
 
           <!-- 2. 工单中心 -->
-          <el-sub-menu index="/tickets" v-if="hasAnyPermission(['/ticket-list', '/ticket-create', '/ai-sql-review'])">
+          <el-sub-menu index="/tickets" v-if="hasAnyPermission(['/ticket-list', '/ticket-create', '/ai-sql-review', '/sql-audit-rules'])">
             <template #title>
               <el-icon class="menu-icon"><Document /></el-icon>
               <span>工单中心</span>
@@ -48,6 +48,10 @@
             <el-menu-item index="/ai-sql-review" v-if="userStore.hasPermission('/ai-sql-review')">
               <el-icon><MagicStick /></el-icon>
               <template #title><span>AI 智能审核</span></template>
+            </el-menu-item>
+            <el-menu-item index="/sql-audit-rules" v-if="userStore.hasPermission('/sql-audit-rules')">
+              <el-icon><Setting /></el-icon>
+              <template #title><span>SQL 审核规则库</span></template>
             </el-menu-item>
           </el-sub-menu>
 
@@ -686,6 +690,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/ticket-list': { module: '工单中心', page: '工单列表' },
   '/ticket-create': { module: '工单中心', page: '新建工单' },
   '/ai-sql-review': { module: '工单中心', page: 'AI 智能审核' },
+  '/sql-audit-rules': { module: '工单中心', page: 'SQL 审核规则库' },
   '/data-query': { module: '数据操作与安全', page: '数据查询控制台' },
   '/data-masking': { module: '数据操作与安全', page: '动态脱敏配置' },
   '/audit-dashboard': { module: '数据操作与安全', page: 'SQL 审计大盘' },
@@ -725,6 +730,7 @@ const quickNavItems = [
   { name: '工单列表', desc: '检索历史变更、追踪审批进度', path: '/ticket-list', icon: '📋', category: '工单中心' },
   { name: '新建 SQL 工单', desc: '提交 DML/DDL 变更并执行 Dry-Run 预检', path: '/ticket-create', icon: '✍️', category: '工单中心' },
   { name: 'AI 智能审核', desc: '大模型 SQL 性能诊断、重写与风险审计', path: '/ai-sql-review', icon: '🤖', category: '工单中心' },
+  { name: 'SQL 审核规则库', desc: '配置 36+ 条 DML/DDL/命名/性能拦截规则与自定义正则', path: '/sql-audit-rules', icon: '📏', category: '工单中心' },
   { name: '数据查询控制台', desc: '安全 Web SQL 查询与分页浏览', path: '/data-query', icon: '🔍', category: '数据与安全' },
   { name: '动态脱敏配置', desc: '手机号、身份证、银行卡等脱敏规则策略', path: '/data-masking', icon: '🛡️', category: '数据与安全' },
   { name: 'SQL 审计大盘', desc: '操作流水日志、合规看板与风险拦截', path: '/audit-dashboard', icon: '📈', category: '数据与安全' },
