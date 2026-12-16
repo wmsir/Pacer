@@ -1,6 +1,6 @@
 import axios from 'axios'
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElNotification } from 'element-plus'
 import { useUserStore } from '../store/user'
 import router from '../router'
 import { getHarmonyServerOrigin, isHarmonyRuntime, requestViaHarmony } from './harmony'
@@ -326,6 +326,22 @@ request.interceptors.response.use(
         } else {
           message = error.response.data?.message || '当前账号权限不足，拒绝访问'
         }
+      } else if (status === 402) {
+        // 当前授权版本未包含该功能或配额已满：给出升级入口，不弹通用错误
+        message = error.response.data?.message || '当前授权版本不包含该功能'
+        if (!silentError) {
+          ElNotification({
+            title: '需要升级授权',
+            message: `${message}（点击查看授权管理）`,
+            type: 'warning',
+            duration: 8000,
+            onClick: () => {
+              router.push('/license')
+            }
+          })
+          ;(error as any).__toastShown = true
+        }
+        return Promise.reject(error)
       } else if (status === 500) {
         message = error.response.data?.message || '系统内部异常'
       } else if (status === 400) {

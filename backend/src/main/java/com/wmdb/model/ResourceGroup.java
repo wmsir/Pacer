@@ -34,7 +34,7 @@ public class ResourceGroup {
     private Long id;
 
     /**
-     * 资源组名称（如：车险承保资源组）
+     * 资源组名称（如：交易与订单资源组）
      */
     private String groupName;
 

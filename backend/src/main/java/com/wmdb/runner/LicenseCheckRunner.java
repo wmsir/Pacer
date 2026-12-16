@@ -1,17 +1,15 @@
 package com.wmdb.runner;
 
-import com.wmdb.service.LicenseService;
+import com.wmdb.license.LicenseService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.stereotype.Component;
 
 /**
- * License 检查启动器
+ * 启动时打印授权状态。
  * <p>
- * 在应用启动时校验商业授权，如果不通过则中断启动。
+ * 授权无效或过期时只记录日志并按社区版运行，绝不中断启动，避免客户的生产审批流因授权问题整体停摆。
  * </p>
- *
- * @author wm
  */
 @Slf4j
 @Component
@@ -24,14 +22,10 @@ public class LicenseCheckRunner implements CommandLineRunner {
     }
 
     @Override
-    public void run(String... args) throws Exception {
-        log.info("====== 正在校验系统 License ======");
-        try {
-            licenseService.checkLicenseStatus();
-            log.info("====== License 校验通过 ======");
-        } catch (Exception e) {
-            log.error("====== License 校验失败，系统即将退出 ======", e);
-            System.exit(1);
-        }
+    public void run(String... args) {
+        log.info("====== 授权状态：{}（{}），安装标识 {} ======",
+                licenseService.currentEdition().getDisplayName(),
+                licenseService.currentState(),
+                licenseService.getInstallationId());
     }
 }

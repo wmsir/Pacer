@@ -57,7 +57,7 @@ public class RegisterRequestDTO {
     private String code;
 
     /**
-     * 所属业务资源组 (如：车险承保资源组、销管系统资源组)
+     * 所属业务资源组 (如：交易与订单资源组、数据分析与报表资源组)
      */
     private String resourceGroup;
 

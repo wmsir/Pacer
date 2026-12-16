@@ -299,7 +299,7 @@
               <el-row :gutter="24">
                 <el-col :span="12">
                   <el-form-item label="所属部门">
-                    <el-input v-model="tab.form.department" placeholder="如: 产险研发中心 · 车险技术部" clearable />
+                    <el-input v-model="tab.form.department" placeholder="如: 研发中心 · 平台技术部" clearable />
                   </el-form-item>
                 </el-col>
                 <el-col :span="12">
@@ -830,7 +830,7 @@ const handleOpenCreateTab = () => {
       jobNo: '',
       ticketDataScope: '',
       roles: ['DEV'],
-      resourceGroups: resourceGroupOptions.value.length > 0 ? [resourceGroupOptions.value[0]] : ['车险承保资源组'],
+      resourceGroups: resourceGroupOptions.value.length > 0 ? [resourceGroupOptions.value[0]] : ['默认核心业务资源组'],
       passwordCipher: '',
       status: 1
     },
@@ -887,7 +887,7 @@ const handleOpenEditTab = (row: UserItem) => {
       jobNo: row.jobNo || '',
       ticketDataScope: row.ticketDataScope || '',
       roles: roleList.length > 0 ? roleList : ['DEV'],
-      resourceGroups: rgList.length > 0 ? rgList : ['车险承保资源组'],
+      resourceGroups: rgList.length > 0 ? rgList : ['默认核心业务资源组'],
       passwordCipher: '',
       status: row.status !== undefined ? row.status : 1
     },
@@ -1009,7 +1009,7 @@ const fetchResourceGroups = async () => {
     const list = Array.isArray(res.data) ? res.data : []
     resourceGroupOptions.value = list.map((rg: any) => rg.groupName).filter(Boolean)
   } catch (e) {
-    resourceGroupOptions.value = ['车险承保资源组', '销管系统资源组', '理赔精算资源组']
+    resourceGroupOptions.value = []
   }
 }
 

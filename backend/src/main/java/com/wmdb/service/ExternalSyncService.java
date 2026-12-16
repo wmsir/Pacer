@@ -21,8 +21,11 @@ public class ExternalSyncService {
 
     private final SysUserMapper sysUserMapper;
     private final PasswordEncoder passwordEncoder;
+    private final com.wmdb.license.LicenseService licenseService;
 
-    public ExternalSyncService(SysUserMapper sysUserMapper, PasswordEncoder passwordEncoder) {
+    public ExternalSyncService(SysUserMapper sysUserMapper, PasswordEncoder passwordEncoder,
+                               com.wmdb.license.LicenseService licenseService) {
+        this.licenseService = licenseService;
         this.sysUserMapper = sysUserMapper;
         this.passwordEncoder = passwordEncoder;
     }
@@ -58,9 +61,12 @@ public class ExternalSyncService {
                 newUser.setTenantId(tenantId);
             }
 
-            // Generate a default temporary password for new synced users, or handle SSO exclusively
-            String defaultPwd = idCard.substring(idCard.length() - 6); // default to last 6 digits of ID
-            newUser.setPasswordCipher(passwordEncoder.encode(defaultPwd));
+            // 同步账号默认走 SSO 登录：设置不可猜测的随机密码（以前用身份证后 6 位，可被枚举撞库），需要本地密码时由管理员重置
+            licenseService.checkUserQuota();
+            String randomHash = passwordEncoder.encode(java.util.UUID.randomUUID().toString());
+            newUser.setPasswordCipher(randomHash);
+            newUser.setPasswordHash(randomHash);
+            newUser.setStatus(1);
 
             sysUserMapper.insert(newUser);
         }

@@ -51,6 +51,9 @@ application-prod.yml
 application-secrets*.yml
 *credentials*.json
 *.key
+# 授权公钥必须随代码发布（私钥绝不能放进仓库）
+!backend/src/main/resources/license/pacer-license-public.key
+!backend/src/test/resources/license/fixture-public.key
 *.pem
 *.p12
 *.jks

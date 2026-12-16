@@ -4,7 +4,7 @@
     <div class="header-action">
       <div class="title-area">
         <h2 class="page-title">审批流设计与模板中心 (Workflow Designer & Templates)</h2>
-        <div class="page-subtitle">定义业务线审批流模板、绑定业务资源组（车险/销管等）并配置多级审批角色流转规则</div>
+        <div class="page-subtitle">定义业务线审批流模板、绑定业务资源组并配置多级审批角色流转规则</div>
       </div>
     </div>
 
@@ -465,7 +465,7 @@
       <div class="dialog-scroll-form">
         <el-form ref="formRef" :model="form" :rules="formRules" label-width="130px">
         <el-form-item label="审批流名称" prop="templateName">
-          <el-input v-model="form.templateName" placeholder="如：车险核心库 DML 变更审批流" />
+          <el-input v-model="form.templateName" placeholder="如：核心交易库 DML 变更审批流" />
         </el-form-item>
 
         <el-form-item label="关联 BPMN 流程">
@@ -1331,9 +1331,6 @@ const getDatabasesByResourceGroup = (rgName: string) => {
       }
     }
   })
-  if (dbs.length === 0) {
-    dbs.push('car_prod_mysql/car_insurance_db', 'car_prod_mysql/car_claim_db')
-  }
   return dbs
 }
 
@@ -1698,12 +1695,6 @@ const allDatabaseFlatOptions = computed(() => {
       })
     }
   })
-  if (list.length === 0) {
-    list.push(
-      { label: '阿里云RDS-车险与销管核心 / car_insurance_db', value: '阿里云RDS-车险与销管核心/car_insurance_db', instanceName: '阿里云RDS', dbName: 'car_insurance_db', type: 'MYSQL' },
-      { label: '阿里云RDS-车险与销管核心 / car_claim_db', value: '阿里云RDS-车险与销管核心/car_claim_db', instanceName: '阿里云RDS', dbName: 'car_claim_db', type: 'MYSQL' }
-    )
-  }
   return list
 })
 
@@ -1978,7 +1969,7 @@ const handleOpenCreateModal = () => {
     highRiskRole: 'DBA',
     lowRiskRole: 'DEV_LEAD',
     spelExpression: '#{affectRows > 1000}',
-    selectedResourceGroups: ['车险承保资源组'],
+    selectedResourceGroups: ['默认核心业务资源组'],
     dbScopeMode: 'ALL',
     selectedTargetDatabases: ['ALL'],
     nodes: [
@@ -2029,7 +2020,7 @@ const handleOpenEditModal = (row: WorkflowTemplateItem) => {
     highRiskRole: row.highRiskRole || 'DBA',
     lowRiskRole: row.lowRiskRole || 'DEV_LEAD',
     spelExpression: row.spelExpression || defSpel,
-    selectedResourceGroups: rgs.length > 0 ? rgs : ['车险承保资源组'],
+    selectedResourceGroups: rgs.length > 0 ? rgs : ['默认核心业务资源组'],
     dbScopeMode: dbMode,
     selectedTargetDatabases: targetDbs,
     nodes: nodes.length > 0 ? nodes : [{ step: 1, nodeName: '开发组长初审', role: 'DEV_LEAD' }],
@@ -2354,7 +2345,7 @@ const handleOpenQuickBindDialog = () => {
 
   // 默认使用当前选中的资源组与全量工单类型
   quickBindTicketTypes.value = [...ALL_TICKET_TYPES]
-  quickBindResourceGroups.value = ['车险承保资源组']
+  quickBindResourceGroups.value = ['默认核心业务资源组']
   quickBindDbScopeMode.value = 'ALL'
   quickBindSelectedDatabases.value = []
   quickBindDialogVisible.value = true

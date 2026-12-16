@@ -409,7 +409,7 @@ function toggleEditorInsertHints() {
   localStorage.setItem('pacer.editorInsertHints', editorInsertHints.value ? '1' : '0');
   setStatus(
     editorInsertHints.value
-      ? '已开启 INSERT 值前字段名内联提示（DataGrip 风格）'
+      ? '已开启 INSERT 值前字段名内联提示'
       : '已关闭 INSERT 值前字段名内联提示（双击仍会高亮并提示对应字段）',
   );
 }
@@ -8872,7 +8872,7 @@ onBeforeUnmount(() => {
         <button
           class="status-widget"
           :style="editorInsertHints ? { color: 'var(--accent)', fontWeight: 600 } : undefined"
-          title="点击开启/关闭 INSERT 语句值前的字段名内联提示（DataGrip 风格）"
+          title="点击开启/关闭 INSERT 语句值前的字段名内联提示"
           @click="toggleEditorInsertHints"
         >
           <IdeIcon name="column" :size="12" />

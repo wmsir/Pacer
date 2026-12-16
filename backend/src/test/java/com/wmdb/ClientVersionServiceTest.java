@@ -39,7 +39,8 @@ public class ClientVersionServiceTest {
 
         MockHttpServletRequest reqMalicious = new MockHttpServletRequest();
         reqMalicious.addHeader("X-Real-IP", "192.0.2.5\r\n<script>alert(1)</script>");
-        assertEquals("192.0.2.51", ClientVersionService.extractClientIp(reqMalicious));
+        // 非法的 X-Real-IP 被整体丢弃，回退到连接来源地址（MockHttpServletRequest 默认 127.0.0.1）
+        assertEquals("127.0.0.1", ClientVersionService.extractClientIp(reqMalicious));
 
         MockHttpServletRequest reqFallback = new MockHttpServletRequest();
         reqFallback.setRemoteAddr("10.20.30.40");

@@ -89,6 +89,17 @@
             <div class="card-title-row">
               <h2 class="card-title">登录</h2>
             </div>
+            <el-alert
+              v-if="setupRequired"
+              type="warning"
+              :closable="false"
+              show-icon
+              title="首次使用：请先创建管理员账号"
+              style="margin-top: 10px; cursor: pointer;"
+              @click="setupDialogVisible = true"
+            >
+              <el-button link type="primary" @click.stop="setupDialogVisible = true">初始化管理员</el-button>
+            </el-alert>
           </div>
 
           <!-- 定制胶囊式选项卡 (Segmented Pills) -->
@@ -487,13 +498,6 @@
             style="width: 100%;"
             placeholder="请选择归属业务资源组（支持多选）"
           >
-            <el-option label="车险承保资源组" value="车险承保资源组" />
-            <el-option label="销管系统资源组" value="销管系统资源组" />
-            <el-option label="理赔服务核心组" value="理赔服务核心组" />
-            <el-option label="水险财产险1000条以下" value="水险财产险1000条以下" />
-            <el-option label="农险理赔资源组" value="农险理赔资源组" />
-            <el-option label="风勘中心资源组" value="风勘中心资源组" />
-            <el-option label="互联网车主服务与理赔快处组" value="互联网车主服务与理赔快处组" />
             <el-option label="默认核心业务资源组" value="默认核心业务资源组" />
           </el-select>
         </el-form-item>
@@ -552,6 +556,48 @@
         <el-button @click="resetDefaultServer">恢复默认节点</el-button>
         <el-button @click="serverDialogVisible = false">取消</el-button>
         <el-button type="primary" @click="saveServerOrigin">保存并应用</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 首次安装：初始化第一个管理员 -->
+    <el-dialog
+      v-model="setupDialogVisible"
+      title="初始化管理员"
+      width="480px"
+      :close-on-click-modal="false"
+      destroy-on-close
+    >
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="系统还没有管理员账号"
+        description="安装口令打印在后端启动日志里，也保存在数据目录的 setup-token 文件中。创建成功后口令立即失效。"
+        style="margin-bottom: 16px;"
+      />
+      <el-form ref="setupFormRef" :model="setupForm" :rules="setupRules" label-position="top">
+        <el-form-item label="安装口令" prop="setupToken">
+          <el-input v-model="setupForm.setupToken" placeholder="XXXX-XXXX-XXXX-XXXX" clearable />
+        </el-form-item>
+        <el-form-item label="管理员用户名" prop="username">
+          <el-input v-model="setupForm.username" placeholder="字母开头，3~32 位" clearable />
+        </el-form-item>
+        <el-form-item label="姓名" prop="realName">
+          <el-input v-model="setupForm.realName" placeholder="可选" clearable />
+        </el-form-item>
+        <el-form-item label="邮箱" prop="email">
+          <el-input v-model="setupForm.email" placeholder="可选，用于找回密码与通知" clearable />
+        </el-form-item>
+        <el-form-item label="密码" prop="password">
+          <el-input v-model="setupForm.password" type="password" show-password placeholder="至少 10 位，含大小写字母、数字、符号中的三类" />
+        </el-form-item>
+        <el-form-item label="确认密码" prop="confirmPassword">
+          <el-input v-model="setupForm.confirmPassword" type="password" show-password />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="setupDialogVisible = false">稍后</el-button>
+        <el-button type="primary" :loading="setupLoading" @click="handleSetupSubmit">创建管理员</el-button>
       </template>
     </el-dialog>
 
@@ -1053,7 +1099,7 @@ const registerForm = reactive({
   phone: '',
   email: '',
   code: '',
-  resourceGroups: ['车险承保资源组'],
+  resourceGroups: ['默认核心业务资源组'],
   role: 'DEV',
   password: ''
 })
@@ -1139,6 +1185,81 @@ const fillTestRole = (key: string, account: string, pass: string) => {
   })
 }
 
+// ===== 首次安装：初始化管理员 =====
+const setupRequired = ref(false)
+const setupDialogVisible = ref(false)
+const setupLoading = ref(false)
+const setupFormRef = ref<FormInstance>()
+const setupForm = reactive({
+  setupToken: '',
+  username: 'admin',
+  realName: '',
+  email: '',
+  password: '',
+  confirmPassword: ''
+})
+const setupRules: FormRules = {
+  setupToken: [{ required: true, message: '请输入安装口令', trigger: 'blur' }],
+  username: [
+    { required: true, message: '请输入用户名', trigger: 'blur' },
+    { pattern: /^[a-zA-Z][a-zA-Z0-9_.-]{2,31}$/, message: '字母开头，仅含字母、数字、下划线、点或连字符，3~32 位', trigger: 'blur' }
+  ],
+  email: [{ type: 'email', message: '邮箱格式不正确', trigger: 'blur' }],
+  password: [
+    { required: true, message: '请设置密码', trigger: 'blur' },
+    { min: 10, message: '至少 10 位', trigger: 'blur' }
+  ],
+  confirmPassword: [
+    {
+      validator: (_rule: any, value: string, callback: (e?: Error) => void) => {
+        if (value !== setupForm.password) callback(new Error('两次输入的密码不一致'))
+        else callback()
+      },
+      trigger: 'blur'
+    }
+  ]
+}
+
+const checkSetupStatus = async () => {
+  try {
+    const res: any = await request.get('/v1/setup/status', { silentError: true } as any)
+    setupRequired.value = Boolean(res?.data?.setupRequired)
+    if (setupRequired.value) setupDialogVisible.value = true
+  } catch {
+    setupRequired.value = false
+  }
+}
+
+const handleSetupSubmit = async () => {
+  if (!setupFormRef.value) return
+  await setupFormRef.value.validate(async (valid) => {
+    if (!valid) return
+    setupLoading.value = true
+    try {
+      const encryptedPassword = await encryptPasswordForSubmit(setupForm.password)
+      const res: any = await request.post('/v1/setup/init-admin', {
+        setupToken: setupForm.setupToken.trim(),
+        username: setupForm.username.trim(),
+        realName: setupForm.realName.trim(),
+        email: setupForm.email.trim(),
+        password: encryptedPassword
+      })
+      ElMessage.success(res?.data?.message || '管理员已创建，请登录')
+      setupDialogVisible.value = false
+      setupRequired.value = false
+      activeTab.value = 'account'
+      accountForm.account = setupForm.username.trim()
+      accountForm.password = ''
+    } catch (error: any) {
+      if (!error?.__toastShown) {
+        ElMessage.error(error?.message || '初始化失败')
+      }
+    } finally {
+      setupLoading.value = false
+    }
+  })
+}
+
 onMounted(async () => {
   // 0. 若通过鸿蒙 PC 文件关联直接打开了 .sql/.md 文件，自动进入本地 SQL 工作台打开该文件
   if (isHarmonyRuntime()) {
@@ -1157,6 +1278,7 @@ onMounted(async () => {
 
   // 动态预取当前服务端节点的 SM2 加密配置（无硬编码生产密钥回退）
   void fetchAuthCryptoConfig(true)
+  void checkSetupStatus()
 
   // 1. 尝试从 URL 查询参数/Hash 消费并立即擦除 sso_token，或从本地恢复未过期的 FWPT 通行证
   try {

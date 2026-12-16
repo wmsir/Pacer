@@ -1,0 +1,107 @@
+name: Release Pacer Server
+
+# 推送 server-v* 标签（如 server-v1.1.0）时构建服务端发布包并创建 GitHub Release。
+# 发布包包含后端 jar、前端静态文件、docker-compose.yml、数据库脚本和文档。
+on:
+  push:
+    tags:
+      - 'server-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（不带 server-v 前缀），仅生成构建产物，不创建 Release'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build server bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#server-v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require bundled license public key
+        run: |
+          key=backend/src/main/resources/license/pacer-license-public.key
+          if [ ! -s "$key" ]; then
+            echo "::error::缺少授权公钥 $key。没有公钥的构建只能以社区版运行，客户无法激活授权。请先按 docs/LICENSING.md 生成密钥对并提交公钥。"
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Unit tests
+        run: |
+          cd backend
+          mvn -B test -Dtest='!ExecutionFailureIntegrationTest' -Dsurefire.failIfNoSpecifiedTests=false
+          cd ..
+          node tools/license/pacer-license.mjs selftest
+
+      - name: Build backend
+        run: |
+          cd backend
+          mvn -B -DskipTests package
+
+      - name: Build frontend (telemetry off)
+        env:
+          VITE_FWPT_TELEMETRY: 'off'
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+
+      - name: Assemble bundle
+        id: bundle
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          name="pacer-server-${v}"
+          mkdir -p "dist/${name}/backend" "dist/${name}/frontend"
+          cp backend/target/wmdb-backend-*.jar "dist/${name}/backend/pacer-server.jar"
+          cp -r frontend/dist "dist/${name}/frontend/dist"
+          cp docker-compose.yml LICENSE COMMERCIAL-LICENSE.md "dist/${name}/"
+          cp -r docs "dist/${name}/docs"
+          if [ -d sql ]; then cp -r sql "dist/${name}/sql"; fi
+          (cd dist && tar czf "${name}.tar.gz" "${name}" && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: |
+            dist/${{ steps.bundle.outputs.name }}.tar.gz
+            dist/${{ steps.bundle.outputs.name }}.tar.gz.sha256
+
+      - name: Create GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Pacer Server ${{ steps.ver.outputs.version }}
+          generate_release_notes: true
+          files: |
+            dist/${{ steps.bundle.outputs.name }}.tar.gz
+            dist/${{ steps.bundle.outputs.name }}.tar.gz.sha256

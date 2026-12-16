@@ -228,3 +228,48 @@ INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) V
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (3, '1', 'DEV', '开发工程师', '负责提交SQL工单');
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (4, '1', 'DEV_LEAD', '业务开发组长', '负责业务工单初审');
 INSERT IGNORE INTO sys_role (id, tenant_id, role_code, role_name, description) VALUES (5, '1', 'AUDITOR', '安全审计员', '负责全平台合规审计');
+
+-- ================================================================
+-- 补齐列：让全新安装的表结构与后端实体一致。
+-- 已有库中这些列通常已存在，执行时会报 "Duplicate column" 并被自动跳过
+-- （wmdb.database.continue-on-error 默认开启）。
+-- ================================================================
+ALTER TABLE sys_role ADD COLUMN permissions TEXT;
+ALTER TABLE sys_user ADD COLUMN department VARCHAR(100);
+ALTER TABLE sys_user ADD COLUMN job_no VARCHAR(100);
+ALTER TABLE sys_user ADD COLUMN notification_prefs VARCHAR(1000);
+ALTER TABLE sys_user ADD COLUMN permissions TEXT;
+ALTER TABLE sys_user ADD COLUMN ticket_data_scope VARCHAR(50);
+ALTER TABLE resource_group ADD COLUMN workflow_templates TEXT;
+ALTER TABLE resource_group ADD COLUMN form_config TEXT;
+ALTER TABLE resource_group ADD COLUMN status INT DEFAULT 1;
+ALTER TABLE resource_group ADD COLUMN create_time DATETIME DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE db_instance ADD COLUMN host VARCHAR(255);
+ALTER TABLE db_instance ADD COLUMN port INT;
+ALTER TABLE db_instance ADD COLUMN database_name VARCHAR(100);
+ALTER TABLE db_instance ADD COLUMN resource_groups TEXT;
+ALTER TABLE db_instance ADD COLUMN tags VARCHAR(500);
+ALTER TABLE db_instance ADD COLUMN supported_ops VARCHAR(500);
+ALTER TABLE db_instance ADD COLUMN connection_tunnel TEXT;
+ALTER TABLE db_instance ADD COLUMN fixed_workflow_template_id BIGINT;
+ALTER TABLE db_instance ADD COLUMN fixed_workflow_template_name VARCHAR(100);
+ALTER TABLE db_instance ADD COLUMN description VARCHAR(500);
+ALTER TABLE db_instance ADD COLUMN instance_config TEXT;
+ALTER TABLE sql_ticket ADD COLUMN business_key VARCHAR(64);
+ALTER TABLE sql_ticket ADD COLUMN risk_level VARCHAR(20);
+ALTER TABLE sql_ticket ADD COLUMN flow_instance_id VARCHAR(64);
+ALTER TABLE sql_ticket ADD COLUMN execution_window TEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN rollback_sql_text LONGTEXT;
+ALTER TABLE sql_ticket_detail ADD COLUMN rollback_oss_key VARCHAR(255);
+ALTER TABLE sql_ticket_detail ADD COLUMN custom_field_values TEXT;
+ALTER TABLE workflow_template ADD COLUMN condition_dimension VARCHAR(50) DEFAULT 'AFFECT_ROWS';
+ALTER TABLE workflow_template ADD COLUMN affect_rows_threshold INT DEFAULT 1000;
+ALTER TABLE workflow_template ADD COLUMN high_risk_role VARCHAR(50) DEFAULT 'DBA';
+ALTER TABLE workflow_template ADD COLUMN low_risk_role VARCHAR(50) DEFAULT 'DEV_LEAD';
+ALTER TABLE workflow_template ADD COLUMN spel_expression VARCHAR(255) DEFAULT '#{affectRows > 1000}';
+ALTER TABLE workflow_template ADD COLUMN trigger_condition VARCHAR(500);
+ALTER TABLE workflow_template ADD COLUMN target_databases TEXT;
+ALTER TABLE workflow_template ADD COLUMN default_execution_mode VARCHAR(50) DEFAULT 'IMMEDIATE';
+ALTER TABLE workflow_template ADD COLUMN status INT DEFAULT 1;
+ALTER TABLE workflow_template ADD COLUMN create_time DATETIME DEFAULT CURRENT_TIMESTAMP;
+ALTER TABLE workflow_template ADD COLUMN update_time DATETIME DEFAULT CURRENT_TIMESTAMP;

@@ -2,6 +2,7 @@ package com.wmdb.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.wmdb.exception.BusinessException;
+import com.wmdb.license.LicenseService;
 import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.RegisterRequestDTO;
 import com.wmdb.model.SysUser;
@@ -74,6 +75,7 @@ public class AuthService {
     private final UserService userService;
     private final VerificationCodeStore verificationCodeStore;
     private final PasswordEncoder passwordEncoder;
+    private final LicenseService licenseService;
 
     public AuthService(JwtUtils jwtUtils,
                        SysUserMapper sysUserMapper,
@@ -85,7 +87,8 @@ public class AuthService {
                        JwtBlacklistService jwtBlacklistService,
                        UserService userService,
                        VerificationCodeStore verificationCodeStore,
-                       PasswordEncoder passwordEncoder) {
+                       PasswordEncoder passwordEncoder,
+                       LicenseService licenseService) {
         this.jwtUtils = jwtUtils;
         this.sysUserMapper = sysUserMapper;
         this.redisTemplate = redisTemplate;
@@ -97,6 +100,7 @@ public class AuthService {
         this.userService = userService;
         this.verificationCodeStore = verificationCodeStore;
         this.passwordEncoder = passwordEncoder;
+        this.licenseService = licenseService;
     }
 
     /**
@@ -166,6 +170,7 @@ public class AuthService {
 
         SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("phone", normalizedPhone).last("LIMIT 1"));
         if (user == null) {
+            licenseService.checkUserQuota();
             String generatedUsername = "u_" + normalizedPhone;
             String randomBcrypt = passwordEncoder.encode(UUID.randomUUID().toString());
             user = new SysUser();
@@ -447,6 +452,7 @@ public class AuthService {
             throw new BusinessException("A0400", "该用户名、手机号、身份证号或邮箱已被注册");
         }
 
+        licenseService.checkUserQuota();
         String bcryptHash = passwordEncoder.encode(rawPassword);
 
         SysUser newUser = new SysUser();
@@ -460,7 +466,7 @@ public class AuthService {
         newUser.setPasswordCipher(bcryptHash);
         newUser.setRole("DEV");
         newUser.setResourceGroup(req.getResourceGroup() != null && !req.getResourceGroup().trim().isEmpty()
-                ? req.getResourceGroup().trim() : "车险承保资源组");
+                ? req.getResourceGroup().trim() : "默认核心业务资源组");
         newUser.setStatus(1);
         newUser.setEmailVerified(emailVerified);
         newUser.setPhoneVerified(phoneVerified);
@@ -611,7 +617,7 @@ public class AuthService {
         List<String> roles = userDisplayNameService.parseRoles(roleStr);
         String username = (user != null && user.getUsername() != null) ? user.getUsername() : canonicalUsername;
         String name = (user != null && user.getRealName() != null) ? user.getRealName() : realName;
-        String resourceGroupStr = (user != null && user.getResourceGroup() != null) ? user.getResourceGroup() : "车险承保资源组";
+        String resourceGroupStr = (user != null && user.getResourceGroup() != null) ? user.getResourceGroup() : "默认核心业务资源组";
         List<String> resourceGroups = userDisplayNameService.parseResourceGroups(resourceGroupStr);
 
         List<String> permissions;

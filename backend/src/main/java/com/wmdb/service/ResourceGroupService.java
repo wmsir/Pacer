@@ -88,16 +88,12 @@ public class ResourceGroupService {
 
             // 初始化预置干净标准数据
             Long count = resourceGroupMapper.selectCount(new QueryWrapper<>());
-            if (count == null || count < 5) {
+            // 仅在全新安装（尚无任何资源组）时预置通用示例，之后完全由管理员维护，重启不会覆盖修改
+            if (count == null || count == 0) {
                 List<ResourceGroup> defaults = List.of(
-                        ResourceGroup.builder().tenantId("1").groupName("车险承保资源组").deptName("车险事业部").devLead("张伟 (车险开发组长)").dbaLead("赵DBA (核心数据库架构师)").description("负责车险核心交易、保单批改与渠道对接业务").workflowTemplates("[\"标准生产 SQL 变更审批流\",\"高危 DDL 结构变更双人复核流程\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("销管系统资源组").deptName("渠道销售部").devLead("陈敏 (销管开发组长)").dbaLead("赵DBA (核心数据库架构师)").description("负责代理人佣金结算、渠道层级与保单销管业务").workflowTemplates("[\"标准生产 SQL 变更审批流\",\"高危 DDL 结构变更双人复核流程\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("理赔服务核心组").deptName("理赔运营中心").devLead("刘五 (理赔核心开发)").dbaLead("赵DBA (核心数据库架构师)").description("车险与人身险快速定损、智能核赔与反欺诈结算业务").workflowTemplates("[\"标准生产 SQL 变更审批流\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("水险财产险1000条以下").deptName("财险事业部").devLead("王组长").dbaLead("赵DBA (核心数据库架构师)").description("水险、财产险小批量常规数据变更与定期调账").workflowTemplates("[\"标准生产 SQL 变更审批流\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("农险理赔资源组").deptName("农业保险部").devLead("孙组长").dbaLead("钱DBA (资深运维专家)").description("涉农政策性保险理赔与农户直赔数据流转").workflowTemplates("[\"高危 DDL 结构变更双人复核流程\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("风勘中心资源组").deptName("风控精算部").devLead("李安全 (数据合规官)").dbaLead("钱DBA (资深运维专家)").description("风险勘测中台、防灾防损及敏感数据分析").workflowTemplates("[\"敏感数据导出与脱敏审批流\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("互联网车主服务与理赔快处组").deptName("数字科技事业部").devLead("周组长").dbaLead("核心DBA").description("车主服务App、线上快速理赔与互联网生态对接").workflowTemplates("[\"标准生产 SQL 变更审批流\",\"生产紧急变更极速放行通道\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
-                        ResourceGroup.builder().tenantId("1").groupName("默认核心业务资源组").deptName("基础架构部").devLead("技术负责人").dbaLead("赵DBA (核心数据库架构师)").description("平台默认兜底通用业务资源组与公共基础架构").workflowTemplates("[\"标准生产 SQL 变更审批流\",\"生产紧急变更极速放行通道\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build()
+                        ResourceGroup.builder().tenantId("1").groupName("默认核心业务资源组").deptName("基础架构部").devLead("待指定").dbaLead("待指定").description("平台默认的通用业务资源组，可在「资源组管理」中修改或新增").workflowTemplates("[\"标准生产 SQL 变更审批流\",\"生产紧急变更极速放行通道\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
+                        ResourceGroup.builder().tenantId("1").groupName("交易与订单资源组").deptName("业务研发部").devLead("待指定").dbaLead("待指定").description("示例：交易、订单等核心业务库的变更与查询").workflowTemplates("[\"标准生产 SQL 变更审批流\",\"高危 DDL 结构变更双人复核流程\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build(),
+                        ResourceGroup.builder().tenantId("1").groupName("数据分析与报表资源组").deptName("数据中台部").devLead("待指定").dbaLead("待指定").description("示例：分析库、报表库的只读查询与敏感数据导出").workflowTemplates("[\"敏感数据导出与脱敏审批流\"]").formConfig(defaultFormConfig).status(1).createTime(new Date()).build()
                 );
                 for (ResourceGroup rg : defaults) {
                     try {

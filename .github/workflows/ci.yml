@@ -10,6 +10,37 @@ jobs:
   build-backend:
     name: Backend (Spring Boot 3 / JDK 17)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # 集成测试（@SpringBootTest）需要真实的 MySQL 与 Redis；没有它们时连接池会无限重试导致任务被取消
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: wmdb
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci_root_password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      WMDB_DB_URL: jdbc:mysql://127.0.0.1:3306/wmdb?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+      WMDB_DB_USERNAME: root
+      WMDB_DB_PASSWORD: ci_root_password
+      # 集成测试只需构造 MinIO 客户端，不会真正连接；给占位凭据即可
+      MINIO_ACCESS_KEY: ci-placeholder
+      MINIO_SECRET_KEY: ci-placeholder-secret
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 17
@@ -26,9 +57,10 @@ jobs:
   build-frontend:
     name: Frontend (Vue 3 + TypeScript + Vite)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Node.js 20
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -42,10 +74,13 @@ jobs:
         run: |
           cd frontend
           npm run build
+      - name: License tool self-test
+        run: node tools/license/pacer-license.mjs selftest
 
   analyze-app:
     name: Mobile App (Flutter)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Set up Flutter

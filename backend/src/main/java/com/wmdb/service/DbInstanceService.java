@@ -38,6 +38,8 @@ public class DbInstanceService {
     private final DbCredentialCrypto dbCredentialCrypto;
     private final TargetDataSourceManager targetDataSourceManager;
     private final UserDisplayNameService userDisplayNameService;
+    private final com.wmdb.license.LicenseService licenseService;
+    private final com.wmdb.mapper.ResourceGroupMapper resourceGroupMapper;
 
     private final BoundedTtlCache<Long, List<String>> dbListCache = new BoundedTtlCache<>(1_000, 60_000L);
 
@@ -77,14 +79,6 @@ public class DbInstanceService {
     private static final Set<String> SYSTEM_DATABASES = new HashSet<>(Arrays.asList(
             "information_schema", "performance_schema", "mysql", "sys", "__recycle_bin__"
     ));
-
-    private static final List<String> ALL_RESOURCE_GROUPS = List.of(
-            "水险财产险1000条以下", "车险承保资源组", "非车承保资源组", "销管系统资源组",
-            "车险理赔资源组", "非车理赔资源组", "农险理赔资源组", "老承保系统资源组",
-            "非车承保资源组1000条以上", "非车常规升级", "风勘中心资源组",
-            "测试系统-测试团队-测试用途", "核心账务资源组", "再保资源组",
-            "非车承保发布流程", "非车承保运维流程", "王哥测试组", "测试企微推送", "默认核心业务资源组"
-    );
 
     private static final List<String> ALL_SUPPORTED_OPS = List.of(
             "支持上线", "支持查询", "支持DML变更", "支持DDL结构变更",
@@ -193,9 +187,37 @@ public class DbInstanceService {
         return false;
     }
 
+    /**
+     * 资源组候选列表：读取系统中真实配置的资源组（以前返回的是写死的示例名单）。
+     */
     public List<String> listAllResourceGroups() {
-        return ALL_RESOURCE_GROUPS;
+        List<String> names = new ArrayList<>();
+        try {
+            for (com.wmdb.model.ResourceGroup rg : resourceGroupMapper.selectList(new QueryWrapper<com.wmdb.model.ResourceGroup>().orderByAsc("id"))) {
+                if (rg.getGroupName() != null && !rg.getGroupName().isBlank() && !names.contains(rg.getGroupName())) {
+                    names.add(rg.getGroupName());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("读取资源组列表失败: {}", e.getMessage());
+        }
+        return names;
     }
+
+    /**
+     * 实例元数据读取失败时如实报错，不再返回编造的示例数据（以前会展示虚构的会话/表/账号，可能误导 DBA 操作）。
+     */
+    private static BusinessException metadataUnavailable(String instanceName, String what, Exception e) {
+        if (e instanceof BusinessException be) {
+            return be;
+        }
+        String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+        if (reason.length() > 200) {
+            reason = reason.substring(0, 200) + "…";
+        }
+        return new BusinessException("A0500", "无法读取「" + instanceName + "」的" + what + "，请检查实例连通性与账号权限：" + reason);
+    }
+
 
     public List<String> listAllSupportedOps() {
         return ALL_SUPPORTED_OPS;
@@ -369,6 +391,7 @@ public class DbInstanceService {
         }
 
         if (instance.getId() == null) {
+            licenseService.checkInstanceQuota();
             dbInstanceMapper.insert(instance);
         } else {
             dbInstanceMapper.updateById(instance);
@@ -508,19 +531,9 @@ public class DbInstanceService {
             }
         } catch (Exception e) {
             log.warn("查询实例 {} 数据库详情列表失败 (将采用元数据兜底): {}", instance.getName(), e.getMessage());
-            list = buildFallbackDatabasesDetail(instance);
+            throw metadataUnavailable(instance.getName(), "数据库列表", e);
         }
 
-        if (list.isEmpty()) list = buildFallbackDatabasesDetail(instance);
-        return list;
-    }
-
-    private List<DbSchemaDetailDTO> buildFallbackDatabasesDetail(DbInstance instance) {
-        List<DbSchemaDetailDTO> list = new ArrayList<>();
-        String primaryDb = (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) ? instance.getDatabaseName() : "huiqitong_erp";
-        list.add(DbSchemaDetailDTO.builder().dbName(primaryDb).charset("utf8mb4").collation("utf8mb4_0900_ai_ci").tableCount(32).dataSizeMB(128.5).isSystem(false).comment("业务核心主数据库").build());
-        list.add(DbSchemaDetailDTO.builder().dbName("wmdb_core").charset("utf8mb4").collation("utf8mb4_0900_ai_ci").tableCount(18).dataSizeMB(64.2).isSystem(false).comment("元数据与审计管控库").build());
-        list.add(DbSchemaDetailDTO.builder().dbName("mysql").charset("utf8mb4").collation("utf8mb4_0900_ai_ci").tableCount(38).dataSizeMB(2.5).isSystem(true).comment("系统保留管理库").build());
         return list;
     }
 
@@ -603,18 +616,9 @@ public class DbInstanceService {
             }
         } catch (Exception e) {
             log.warn("查询实例 {} 会话列表失败 (采用兜底): {}", instance.getName(), e.getMessage());
-            list = buildFallbackSessions(instance);
+            throw metadataUnavailable(instance.getName(), "会话列表", e);
         }
 
-        if (list.isEmpty()) list = buildFallbackSessions(instance);
-        return list;
-    }
-
-    private List<DbSessionDTO> buildFallbackSessions(DbInstance instance) {
-        List<DbSessionDTO> list = new ArrayList<>();
-        String db = (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) ? instance.getDatabaseName() : "huiqitong_erp";
-        list.add(DbSessionDTO.builder().id(1001L).user(instance.getUsername() != null ? instance.getUsername() : "app").host("192.168.1.108:52410").db(db).command("Query").time(1L).state("executing").info("SELECT * FROM t_policy_order WHERE status = 'ACTIVE' LIMIT 20").build());
-        list.add(DbSessionDTO.builder().id(1002L).user("app_service").host("192.168.1.120:54231").db(db).command("Sleep").time(3L).state("idle").info(null).build());
         return list;
     }
 
@@ -671,18 +675,9 @@ public class DbInstanceService {
             }
         } catch (Exception e) {
             log.warn("查询实例 {} 账号列表失败 (采用兜底): {}", instance.getName(), e.getMessage());
-            list = buildFallbackAccounts(instance);
+            throw metadataUnavailable(instance.getName(), "账号列表", e);
         }
 
-        if (list.isEmpty()) list = buildFallbackAccounts(instance);
-        return list;
-    }
-
-    private List<DbAccountDTO> buildFallbackAccounts(DbInstance instance) {
-        List<DbAccountDTO> list = new ArrayList<>();
-        String u = instance.getUsername() != null ? instance.getUsername() : "dba_ops";
-        list.add(DbAccountDTO.builder().user(u).host("%").plugin("caching_sha2_password").accountLocked("正常").privileges("ALL PRIVILEGES").build());
-        list.add(DbAccountDTO.builder().user("readonly_analyst").host("192.168.%.%").plugin("mysql_native_password").accountLocked("正常").privileges("SELECT_ONLY").build());
         return list;
     }
 
@@ -812,25 +807,9 @@ public class DbInstanceService {
             }
         } catch (Exception e) {
             log.warn("查询实例 {} 参数失败 (采用兜底): {}", instance.getName(), e.getMessage());
-            list = buildFallbackVariables(keyword);
+            throw metadataUnavailable(instance.getName(), "参数列表", e);
         }
 
-        if (list.isEmpty()) list = buildFallbackVariables(keyword);
-        return list;
-    }
-
-    private List<DbVariableDTO> buildFallbackVariables(String keyword) {
-        List<DbVariableDTO> list = new ArrayList<>();
-        String[][] vars = new String[][]{
-                {"max_connections", "1000"}, {"wait_timeout", "28800"}, {"interactive_timeout", "28800"},
-                {"connect_timeout", "10"}, {"innodb_buffer_pool_size", "2147483648"},
-                {"character_set_server", "utf8mb4"}, {"slow_query_log", "ON"}, {"long_query_time", "2.000000"},
-                {"binlog_format", "ROW"}, {"transaction_isolation", "REPEATABLE-READ"}
-        };
-        for (String[] v : vars) {
-            if (keyword != null && !keyword.trim().isEmpty() && !v[0].toLowerCase().contains(keyword.trim().toLowerCase())) continue;
-            list.add(DbVariableDTO.builder().name(v[0]).value(v[1]).category(categorizeVariable(v[0])).description(getVariableDescription(v[0])).build());
-        }
         return list;
     }
 
@@ -994,7 +973,6 @@ public class DbInstanceService {
         if (databases.isEmpty()) {
             if (defaultDb != null && !defaultDb.isEmpty()) databases.add(defaultDb);
             else if (instance.getDatabaseName() != null && !instance.getDatabaseName().isEmpty()) databases.add(instance.getDatabaseName());
-            else databases.add("huiqitong_erp");
         }
         if (defaultDb != null && !defaultDb.isEmpty() && databases.contains(defaultDb)) {
             databases.remove(defaultDb);
@@ -1062,30 +1040,10 @@ public class DbInstanceService {
             }
         } catch (Exception e) {
             log.warn("探测实例 {} 数据库 {} 表列表连接失败 (采用兜底): {}", instance.getName(), targetDb, e.getMessage());
-            tables = buildFallbackTables(targetDb);
+            throw metadataUnavailable(instance.getName(), "表列表", e);
         }
 
-        if (tables.isEmpty()) tables = buildFallbackTables(targetDb);
         return tables;
-    }
-
-    private List<Map<String, Object>> buildFallbackTables(String targetDb) {
-        List<Map<String, Object>> fallback = new ArrayList<>();
-        String[][] defaultMeta = new String[][]{
-                {"t_policy_order", "车险承保核心保单主表", "12560", "16777216"},
-                {"t_claim_settlement", "理赔报案与赔付记录明细表", "4820", "8388608"},
-                {"t_customer_info", "投保人与被保人个人信息主表", "34500", "33554432"},
-                {"sys_user", "系统登录用户与人员信息表", "26", "65536"}
-        };
-        for (String[] meta : defaultMeta) {
-            Map<String, Object> m = new HashMap<>();
-            m.put("tableName", meta[0]);
-            m.put("tableComment", meta[1]);
-            m.put("tableRows", Long.parseLong(meta[2]));
-            m.put("dataLength", Long.parseLong(meta[3]));
-            fallback.add(m);
-        }
-        return fallback;
     }
 
     public List<Map<String, Object>> getTableColumns(Long instanceId, String dbName, String tableName) {
@@ -1137,20 +1095,10 @@ public class DbInstanceService {
             }
         } catch (Exception e) {
             log.warn("查询表 {} 字段结构失败 (采用兜底): {}", safeTable, e.getMessage());
-            columns = buildFallbackColumns(safeTable);
+            throw metadataUnavailable(safeTable, "表结构", e);
         }
 
-        if (columns.isEmpty()) columns = buildFallbackColumns(safeTable);
         return columns;
-    }
-
-    private List<Map<String, Object>> buildFallbackColumns(String tableName) {
-        List<Map<String, Object>> list = new ArrayList<>();
-        list.add(createColMap("id", "bigint(20)", "NO", "PRI", null, "主键 ID"));
-        list.add(createColMap("name", "varchar(100)", "YES", "", null, "名称"));
-        list.add(createColMap("status", "varchar(32)", "YES", "NORMAL", null, "状态"));
-        list.add(createColMap("create_time", "datetime", "YES", null, null, "创建时间"));
-        return list;
     }
 
     private Map<String, Object> createColMap(String name, String type, String isNullable, String key, String def, String comment) {

@@ -49,6 +49,7 @@ public class UserService {
     private final JwtBlacklistService jwtBlacklistService;
     private final VerificationCodeStore verificationCodeStore;
     private final PasswordEncoder passwordEncoder;
+    private final com.wmdb.license.LicenseService licenseService;
 
     @Value("${spring.profiles.active:prod}")
     private String activeProfile;
@@ -620,6 +621,9 @@ public class UserService {
             if (existCount != null && existCount > 0) {
                 throw new BusinessException("A0400", "用户名、手机号或身份证号已存在");
             }
+            if (user.getStatus() == 1) {
+                licenseService.checkUserQuota();
+            }
             if (user.getPasswordCipher() == null || user.getPasswordCipher().isEmpty()) {
                 String randomHash = passwordEncoder.encode(UUID.randomUUID().toString());
                 user.setPasswordHash(randomHash);
@@ -651,6 +655,9 @@ public class UserService {
         SysUser user = sysUserMapper.selectById(id);
         if (user != null) {
             int nextStatus = user.getStatus() != null && user.getStatus() == 1 ? 0 : 1;
+            if (nextStatus == 1) {
+                licenseService.checkUserQuota();
+            }
             user.setStatus(nextStatus);
             sysUserMapper.updateById(user);
             syncUserToFwptAuth(user, null);

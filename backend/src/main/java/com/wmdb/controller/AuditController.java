@@ -1,5 +1,7 @@
 package com.wmdb.controller;
 
+import com.wmdb.license.LicenseFeature;
+import com.wmdb.license.RequiresFeature;
 import com.wmdb.common.Result;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.AuditService;
@@ -49,6 +51,7 @@ public class AuditController {
     }
 
     @Operation(summary = "一键导出 SQL 审计日志为标准 CSV 文件")
+    @RequiresFeature(LicenseFeature.AUDIT_EXPORT)
     @GetMapping("/export")
     public void exportAuditLogs(
             @RequestParam(value = "keyword", required = false) String keyword,

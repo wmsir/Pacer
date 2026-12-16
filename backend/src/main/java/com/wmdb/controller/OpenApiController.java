@@ -1,5 +1,7 @@
 package com.wmdb.controller;
 
+import com.wmdb.license.LicenseFeature;
+import com.wmdb.license.RequiresFeature;
 import com.wmdb.common.Result;
 import com.wmdb.model.SqlTicket;
 import com.wmdb.security.OpenApiInterceptor;
@@ -30,6 +32,7 @@ public class OpenApiController {
      * 获取指定工单的状态
      */
     @com.wmdb.common.annotation.RateLimit(time = 60, count = 100)
+    @RequiresFeature(LicenseFeature.OPEN_API)
     @GetMapping("/ticket/{id}/status")
     public Result<Map<String, Object>> getTicketStatus(@PathVariable("id") Long ticketId,
                                                        @RequestParam(value = "applicantId", required = false) String applicantId,

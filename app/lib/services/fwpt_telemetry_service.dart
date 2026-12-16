@@ -12,11 +12,15 @@ class FwptTelemetryService {
   static const String _optOutKey = 'fwpt_telemetry_optout';
   static const String _appVersion = '1.0.5';
 
+  /// 匿名使用统计默认关闭，构建时传入 --dart-define=FWPT_TELEMETRY=on 才会上报。
+  static const bool enabled =
+      String.fromEnvironment('FWPT_TELEMETRY', defaultValue: 'off') == 'on';
+
   static Timer? _timer;
   static bool _started = false;
 
   static void start() {
-    if (_started) return;
+    if (!enabled || _started) return;
     _started = true;
     Future<void>.delayed(const Duration(seconds: 4), () {
       unawaited(ping());
@@ -83,6 +87,7 @@ class FwptTelemetryService {
   }
 
   static Future<void> ping() async {
+    if (!enabled) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       if (prefs.getBool(_optOutKey) == true) return;
