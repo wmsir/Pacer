@@ -127,8 +127,8 @@ public class TicketRecoveryService {
                 continue;
             }
             if (!startupSweep) {
-                Date refTime = ticket.getCreateTime();
-                if (refTime != null && (now - refTime.getTime()) < timeoutMs) {
+                Long refEpochMs = parseCreateTimeMillis(ticket.getCreateTime());
+                if (refEpochMs != null && (now - refEpochMs) < timeoutMs) {
                     continue;
                 }
             }
@@ -175,6 +175,24 @@ public class TicketRecoveryService {
             }
         }
         return recovered;
+    }
+
+    private static Long parseCreateTimeMillis(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String s = raw.trim();
+        for (String fmt : List.of("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm")) {
+            try {
+                return new SimpleDateFormat(fmt).parse(s).getTime();
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            return java.time.Instant.parse(s).toEpochMilli();
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     private void appendRecoveryLog(SqlTicket ticket, String note) {
