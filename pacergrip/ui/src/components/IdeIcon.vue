@@ -15,6 +15,7 @@ export type IdeIconName =
   | 'sql-file'
   | 'md-file'
   | 'text-file'
+  | 'doc-add'
   | 'run'
   | 'run-all'
   | 'explain'
@@ -253,6 +254,12 @@ withDefaults(
     <template v-else-if="name === 'text-file'">
       <path d="M3.2 2.2H9.6L12.8 5.4V13.8H3.2V2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" opacity="0.8" />
       <path d="M5.2 8.2H10.8M5.2 10.8H9.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.7" />
+    </template>
+
+    <template v-else-if="name === 'doc-add'">
+      <path d="M3 2.2H9.2L12.4 5.4V8.5M9.1 2.2V5.5H12.4M3 2.2V13.6H8.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M5 7.6H8.6M5 10.1H7.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" opacity="0.75" />
+      <path d="M11.6 9.4V14M9.3 11.7H13.9" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
     </template>
 
     <!-- Action Icons -->

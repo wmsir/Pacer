@@ -172,6 +172,7 @@ const emit = defineEmits<{
   (e: 'toggle-history-pin', entry: QueryHistoryEntry): void;
   (e: 'delete-history-entry', entry: QueryHistoryEntry): void;
   (e: 'rerun-history-sql', entry: QueryHistoryEntry): void;
+  (e: 'archive-history-sql', entry: QueryHistoryEntry, projectName: string): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
 }>();
 
@@ -4590,7 +4591,7 @@ function exportQuickChartSvg() {
                 <th style="width: 68px">状态</th>
                 <th style="width: 78px">耗时</th>
                 <th>SQL 语句（点击载入编辑器）</th>
-                <th style="width: 108px">操作</th>
+                <th style="width: 132px">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -4646,6 +4647,13 @@ function exportQuickChartSvg() {
                       @click="copyText(item.sql)"
                     >
                       <IdeIcon name="copy" :size="12" />
+                    </button>
+                    <button
+                      class="icon-btn compact"
+                      title="添加到文档（附用途描述）"
+                      @click="emit('archive-history-sql', item, projectNameById(resolveHistoryProjectId(item)))"
+                    >
+                      <IdeIcon name="doc-add" :size="12" />
                     </button>
                     <button
                       class="icon-btn compact"

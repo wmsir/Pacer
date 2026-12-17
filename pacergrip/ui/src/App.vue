@@ -182,6 +182,20 @@ import CommercialToolsModals, {
   type CommercialModalKind,
 } from './components/CommercialToolsModals.vue';
 import UpdateModal from './components/UpdateModal.vue';
+import SqlToDocModal, {
+  type SqlDocCandidate,
+  type SqlToDocContext,
+  type SqlToDocSubmitPayload,
+} from './components/SqlToDocModal.vue';
+import {
+  detectDocFormat,
+  extractFileName,
+  formatNowTimestamp,
+  formatSqlDocEntry,
+  isFileNotFoundError,
+  isUnauthorizedFileError,
+  mergeDocContent,
+} from './utils/sqlDocArchive';
 
 interface EditorTab {
   id: string;
@@ -720,6 +734,12 @@ const fileTreeChildren = reactive<Record<string, WorkspaceFileEntry[]>>({});
 const expandedFileDirs = reactive<Record<string, boolean>>({});
 const fileExplorerRef = ref<InstanceType<typeof FileExplorer> | null>(null);
 const recentFiles = ref<string[]>(loadJsonStorage<string[]>('pacergrip.recentFiles', []));
+const recentArchiveDocs = ref<string[]>(loadJsonStorage<string[]>('pacergrip.sqlArchiveTargets', []));
+const sqlToDocVisible = ref(false);
+const sqlToDocContext = ref<SqlToDocContext | null>(null);
+const sqlToDocSaving = ref(false);
+const sqlToDocError = ref<string | null>(null);
+const sqlToDocNeedsReauth = ref(false);
 const showRecentFiles = ref<boolean>(localStorage.getItem('pacer.showRecentFiles') !== '0');
 const customSnippets = ref<SqlSnippet[]>(loadJsonStorage<SqlSnippet[]>('pacergrip.snippets', []));
 const workspaceInfo = ref<WorkspaceInfoDto | null>(null);
@@ -5053,6 +5073,203 @@ async function handleRerunHistorySql(entry: QueryHistoryEntry) {
   await runStatementsWithGuard(stmts, `重放历史 (${entry.profileName})`, prof, entry.database ?? '');
 }
 
+const ARCHIVE_DOC_EXT_RE = /\.(md|markdown|mdx|sql|ddl|dml|psql|txt)$/i;
+
+const openDocCandidates = computed<SqlDocCandidate[]>(() =>
+  tabs.value
+    .filter((tb) => Boolean(tb.path))
+    .map((tb) => ({
+      path: tb.path as string,
+      title: tb.title,
+    })),
+);
+
+const workspaceDocCandidates = computed<SqlDocCandidate[]>(() => {
+  const list: SqlDocCandidate[] = [];
+  const seen = new Set<string>();
+  const pushEntry = (entry: WorkspaceFileEntry) => {
+    if (entry.isDir || !entry.path || !ARCHIVE_DOC_EXT_RE.test(entry.name)) return;
+    const norm = entry.path.replace(/\\/g, '/');
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    list.push({ path: norm, title: entry.name });
+  };
+  for (const e of workspaceEntries.value) pushEntry(e);
+  for (const kids of Object.values(fileTreeChildren)) {
+    for (const e of kids) pushEntry(e);
+  }
+  return list;
+});
+
+function recordArchiveDocTarget(path: string) {
+  const norm = path.replace(/\\/g, '/');
+  recentArchiveDocs.value = [norm, ...recentArchiveDocs.value.filter((p) => p !== norm)].slice(0, 10);
+  localStorage.setItem('pacergrip.sqlArchiveTargets', JSON.stringify(recentArchiveDocs.value));
+}
+
+function openSqlToDocModal(ctx: SqlToDocContext) {
+  sqlToDocContext.value = ctx;
+  sqlToDocError.value = null;
+  sqlToDocNeedsReauth.value = false;
+  sqlToDocVisible.value = true;
+}
+
+function handleArchiveHistorySql(entry: QueryHistoryEntry, projectName: string) {
+  openSqlToDocModal({
+    sql: entry.sql,
+    projectName: projectName || undefined,
+    profileName: entry.profileName,
+    database: entry.database ?? undefined,
+    timestamp: entry.timestamp,
+    durationMs: entry.durationMs,
+    success: entry.success,
+  });
+}
+
+function handleArchiveEditorSql() {
+  const tab = activeTab.value;
+  if (!tab) return;
+  let sql = tab.cursor.selectedText.trim();
+  if (!sql && tab.cursor.activeStatement) {
+    sql = tab.content.slice(tab.cursor.activeStatement.from, tab.cursor.activeStatement.to).trim();
+  }
+  if (!sql) {
+    sql = tab.content.trim();
+  }
+  if (!sql) {
+    setStatus('当前编辑器没有可归档的 SQL 内容', true);
+    return;
+  }
+  const prof = activeProfile.value;
+  const proj = projects.value.find((p) => p.id === (prof?.projectId || activeProjectId.value));
+  openSqlToDocModal({
+    sql,
+    projectName: proj?.name,
+    profileName: prof?.name,
+    database: tab.dbName || selectedDbName.value || undefined,
+    timestamp: formatNowTimestamp(),
+  });
+}
+
+async function handleConfirmArchiveSqlToDoc(payload: SqlToDocSubmitPayload) {
+  const targetPath = payload.targetPath.trim();
+  if (!targetPath) return;
+
+  sqlToDocSaving.value = true;
+  sqlToDocError.value = null;
+  sqlToDocNeedsReauth.value = false;
+
+  try {
+    const format = detectDocFormat(targetPath);
+    const formattedEntry = formatSqlDocEntry(
+      {
+        sql: payload.sql,
+        title: payload.title,
+        description: payload.description,
+        projectName: payload.projectName,
+        profileName: payload.profileName,
+        database: payload.database,
+        timestamp: payload.timestamp,
+        durationMs: payload.durationMs,
+        success: payload.success,
+        includeMeta: payload.includeMeta,
+      },
+      format,
+    );
+
+    const normTarget = targetPath.replace(/\\/g, '/').toLowerCase();
+    const openTab = tabs.value.find(
+      (tb) => tb.path && tb.path.replace(/\\/g, '/').toLowerCase() === normTarget,
+    );
+
+    let finalPath = targetPath;
+
+    if (openTab) {
+      const merged = mergeDocContent(openTab.content, formattedEntry, {
+        format,
+        filePath: targetPath,
+        position: payload.position,
+        lineEnding: openTab.lineEnding,
+      });
+      const stats = await saveTextFile(
+        openTab.path as string,
+        merged,
+        openTab.encoding,
+        openTab.lineEnding,
+        openTab.hasBom,
+      );
+      finalPath = stats.path;
+      openTab.path = stats.path;
+      openTab.content = merged;
+      openTab.savedContent = merged;
+      openTab.encoding = stats.encoding;
+      openTab.hasBom = stats.hasBom;
+      openTab.lineEnding = stats.lineEnding === 'CRLF' ? 'CRLF' : 'LF';
+      openTab.byteSize = stats.byteSize;
+      if (payload.openAfterSave) {
+        if (editorCollapsed.value) setEditorCollapsed(false);
+        activeTabId.value = openTab.id;
+      }
+    } else {
+      let existingContent = '';
+      let encoding = 'UTF-8';
+      let lineEnding: 'LF' | 'CRLF' = 'LF';
+      let hasBom = false;
+
+      try {
+        const dto = await openTextFile(targetPath);
+        existingContent = dto.content;
+        encoding = dto.encoding || 'UTF-8';
+        lineEnding = dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF';
+        hasBom = Boolean(dto.hasBom);
+      } catch (readErr) {
+        if (isUnauthorizedFileError(readErr)) {
+          sqlToDocError.value =
+            '该路径位于当前工作区之外，重启应用后需要重新通过系统文件对话框确认授权才能读写。';
+          sqlToDocNeedsReauth.value = true;
+          return;
+        }
+        if (!isFileNotFoundError(readErr)) {
+          throw readErr;
+        }
+        // 新建文件场景：磁盘尚无该文件，直接创建并写入
+      }
+
+      const merged = mergeDocContent(existingContent, formattedEntry, {
+        format,
+        filePath: targetPath,
+        position: payload.position,
+        lineEnding,
+      });
+      const stats = await saveTextFile(targetPath, merged, encoding, lineEnding, hasBom);
+      finalPath = stats.path;
+
+      if (payload.openAfterSave) {
+        if (editorCollapsed.value) setEditorCollapsed(false);
+        await openLocalFileByPath(finalPath);
+      }
+    }
+
+    recordArchiveDocTarget(finalPath);
+    recordRecentFile(finalPath);
+    if (mountedDir.value) {
+      await loadDirectory(mountedDir.value);
+    }
+    sqlToDocVisible.value = false;
+    setStatus(`已将 SQL 添加到文档: ${extractFileName(finalPath)}`);
+  } catch (err) {
+    if (isUnauthorizedFileError(err)) {
+      sqlToDocError.value =
+        '安全限制：该文档不在当前挂载工作区内，请点击「重新选择文件授权」或重新通过按钮选择该文档。';
+      sqlToDocNeedsReauth.value = true;
+    } else {
+      sqlToDocError.value = `写入文档失败: ${String(err)}`;
+    }
+  } finally {
+    sqlToDocSaving.value = false;
+  }
+}
+
 // ==================== File & Markdown Operations ====================
 
 function createNewConsoleTab(initialSql = '', profileId?: string, dbName?: string) {
@@ -7864,6 +8081,15 @@ onBeforeUnmount(() => {
 
             <button
               class="btn btn-sm"
+              :disabled="!activeTab"
+              title="将当前选中或光标所在的 SQL 添加到指定文档（附用途描述）"
+              @click="handleArchiveEditorSql"
+            >
+              <IdeIcon name="doc-add" :size="12" /> 存入文档
+            </button>
+
+            <button
+              class="btn btn-sm"
               :class="{ 'btn-primary': Boolean(splitTab) }"
               title="开启 / 关闭右侧分屏对比编辑器"
               @click="toggleSplitEditor"
@@ -8251,6 +8477,7 @@ onBeforeUnmount(() => {
             @toggle-history-pin="handleToggleHistoryPin"
             @delete-history-entry="handleDeleteHistoryEntry"
             @rerun-history-sql="handleRerunHistorySql"
+            @archive-history-sql="handleArchiveHistorySql"
             @notify="handleGridNotify"
           />
         </section>
@@ -9106,6 +9333,23 @@ onBeforeUnmount(() => {
       @send-sql-to-editor="handleSendCommercialSqlToEditor"
       @run-statements="handleRunCommercialStatements"
       @notify="setStatus($event)"
+    />
+
+    <SqlToDocModal
+      :visible="sqlToDocVisible"
+      :context="sqlToDocContext"
+      :open-doc-paths="openDocCandidates"
+      :workspace-doc-paths="workspaceDocCandidates"
+      :recent-doc-paths="recentArchiveDocs"
+      :saving="sqlToDocSaving"
+      :error-message="sqlToDocError"
+      :needs-reauthorize="sqlToDocNeedsReauth"
+      @close="sqlToDocVisible = false"
+      @confirm="handleConfirmArchiveSqlToDoc"
+      @clear-error="
+        sqlToDocError = null;
+        sqlToDocNeedsReauth = false;
+      "
     />
 
     <!-- Redis Prefix Batch TTL Modal -->
