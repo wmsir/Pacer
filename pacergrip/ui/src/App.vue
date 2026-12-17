@@ -9164,7 +9164,7 @@ onBeforeUnmount(() => {
           >
             <template v-if="ohosLegalTab === 'summary'">
               <strong>Pacer 鸿蒙原生数据库 IDE（包名：cn.fwpt.pacer）</strong>
-              {{ '\n' }}运营主体：包头市青山区精诚科创网络科技工作室（FWPT.CN · 陕ICP备2026025219号-1）
+              {{ '\n' }}运营主体：FWPT.CN（陕ICP备2026025219号-1）
               {{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 原生 Rust N-API 数据库引擎
 
               {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在鸿蒙应用沙箱中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
@@ -9175,7 +9175,7 @@ onBeforeUnmount(() => {
               Pacer 鸿蒙客户端隐私政策（生效日期：2026 年 12 月 10 日）
 
               一、运营主体
-              本应用（包名：cn.fwpt.pacer）由包头市青山区精诚科创网络科技工作室（FWPT.CN，主体备案号：陕ICP备2026025219号-1）研发与运营。
+              本应用（包名：cn.fwpt.pacer）由 FWPT.CN（网站备案号：陕ICP备2026025219号-1）研发与运营。
 
               二、本地数据处理与最小必要联网
               1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您设备的应用沙箱目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过 Rust 原生驱动直接与您指定的目标数据库通信。

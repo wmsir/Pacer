@@ -2,7 +2,7 @@
 name = "pacer-ohos"
 version = "0.10.6"
 edition = "2021"
-authors = ["Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN) <admin@fwpt.cn>"]
+authors = ["FWPT.CN <admin@fwpt.cn>"]
 license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace]
