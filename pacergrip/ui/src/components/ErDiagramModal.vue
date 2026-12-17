@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import type { ColumnMeta, ConnectionProfile, ForeignKeyMeta, TableMeta } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import {
   downloadTextFile,
   inferErRelationships,
@@ -230,7 +229,7 @@ watch(
     <div class="modal-card" style="width: min(1060px, 96vw); padding: 14px">
       <div class="modal-header" style="margin-bottom: 8px">
         <span style="display: inline-flex; align-items: center; gap: 8px">
-          <span>🗺️ 数据库 ER 关系图谱</span>
+          <span>数据库 ER 关系图谱</span>
           <span class="pill pill-neutral">
             {{ profile.name }} / {{ dbName }} · {{ positionedNodes.length }} 张表 · {{ baseGraph.edges.length }} 条关联
           </span>
@@ -259,7 +258,7 @@ watch(
           <button class="btn btn-sm" @click="zoom = Math.min(2.2, Number((zoom + 0.15).toFixed(2)))">＋</button>
           <button class="btn btn-sm" @click="resetView">重置布局</button>
           <button class="btn btn-primary btn-sm" @click="exportErSvg">
-            <IdeIcon name="save" :size="12" /> 导出 SVG
+            导出 SVG
           </button>
         </div>
       </div>

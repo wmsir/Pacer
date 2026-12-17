@@ -14,7 +14,6 @@ import {
   type ScriptAnalysis,
   type WorkspaceProject,
 } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import BatchColumnEditModal, {
   type BatchColumnEditResult,
   type BatchColumnRowItem,
@@ -3100,17 +3099,17 @@ function exportQuickChartSvg() {
             v-if="!minimized"
             class="icon-btn compact"
             :class="{ active: maximized }"
-            :title="maximized ? '还原分栏布局（同时显示控制台编辑器与结果集）' : '最大化底部面板（收起上方 SQL 控制台）'"
+            :title="maximized ? '还原分栏布局（同时显示控制台编辑器与结果集）' : '全屏查看底部面板（收起上方 SQL 控制台）'"
             @click="emit('toggle-maximize')"
           >
-            <IdeIcon :name="maximized ? 'restore' : 'maximize'" :size="13" />
+            {{ maximized ? '还原' : '全屏' }}
           </button>
           <button
             class="icon-btn compact"
-            :title="minimized ? `展开底部面板${toggleShortcutHint ? ` (${toggleShortcutHint})` : ''}` : `最小化底部面板${toggleShortcutHint ? ` (${toggleShortcutHint})` : ''}`"
+            :title="minimized ? `展开底部面板${toggleShortcutHint ? ` (${toggleShortcutHint})` : ''}` : `收起底部面板${toggleShortcutHint ? ` (${toggleShortcutHint})` : ''}`"
             @click="emit('toggle-minimize')"
           >
-            <IdeIcon :name="minimized ? 'chevron-up' : 'minimize'" :size="13" />
+            {{ minimized ? '展开' : '收起' }}
           </button>
         </span>
       </div>
@@ -3136,7 +3135,7 @@ function exportQuickChartSvg() {
             :title="rt.pinned ? '取消固定结果页' : '固定结果页（不被后续查询覆盖）'"
             @click.stop="emit('toggle-pin-result-tab', rt.id)"
           >
-            <IdeIcon name="pin" :size="11" />
+            {{ rt.pinned ? '已固' : '固' }}
           </span>
           <span class="result-tab-title">{{ rt.title }}</span>
           <span class="result-tab-count">{{ rt.rows.length }}</span>
@@ -3160,7 +3159,7 @@ function exportQuickChartSvg() {
           v-if="executing && (!currentResult || currentResult.columns.length === 0)"
           class="empty-state grid-loading-panel"
         >
-          <span class="pill pill-test">⏳ 正在执行查询...</span>
+          <span class="pill pill-test">正在执行查询...</span>
           <span>正在连接数据库执行并接收结果数据，请稍候...</span>
         </div>
         <div v-else-if="!currentResult || currentResult.columns.length === 0" class="empty-state">
@@ -3223,11 +3222,11 @@ function exportQuickChartSvg() {
               <span v-else class="pill pill-neutral">全字段匹配 WHERE</span>
             </div>
 
-            <div style="display: flex; align-items: center; gap: 5px">
+            <div style="display: flex; align-items: center; gap: 6px">
               <button class="btn btn-sm" @click="copyMutationsSql">
-                <IdeIcon name="copy" :size="12" /> {{ t('copyChangesSql') }}
+                {{ t('copyChangesSql') }}
               </button>
-              <button class="btn btn-sm" @click="revertCurrentDraft">↩ {{ t('revertChanges') }}</button>
+              <button class="btn btn-sm" @click="revertCurrentDraft">{{ t('revertChanges') }}</button>
               <button class="btn btn-sm" @click="triggerPreviewMutations()">
                 预览 / 编辑 SQL
               </button>
@@ -3236,13 +3235,12 @@ function exportQuickChartSvg() {
                 :title="currentResult.profileEnv === 'PROD' ? '生产环境提交前将弹出 SQL 确认窗' : '直接生成并执行全部待提交 SQL'"
                 @click="triggerDirectBatchMutations"
               >
-                <IdeIcon name="bolt" :size="12" /> 直接执行 ({{ pendingStats.total }})
+                直接执行 ({{ pendingStats.total }})
               </button>
             </div>
           </div>
 
           <div v-if="isTargetView" class="grid-view-banner">
-            <IdeIcon name="view" :size="13" />
             <span>
               当前对象「<strong>{{ effectiveTargetTable || currentResult.sourceTable }}</strong>」是数据库视图（{{ currentResult.sourceTableType || 'VIEW' }}），视图不能修改数据，仅支持查询、筛选与导出。
             </span>
@@ -3255,12 +3253,12 @@ function exportQuickChartSvg() {
                 title="重新执行当前 SQL 刷新结果集"
                 @click="emit('rerun-result', currentResult)"
               >
-                <IdeIcon name="refresh" :size="12" /> 刷新
+                刷新
               </button>
               <input
                 v-model="filterText"
                 class="field"
-                style="width: 175px; padding: 3px 7px"
+                style="width: 175px; padding: 3px 9px; height: 26px"
                 :placeholder="t('filterPlaceholder')"
               />
               <button
@@ -3270,7 +3268,7 @@ function exportQuickChartSvg() {
                 :title="isTargetView ? '当前为数据库视图，不能新增数据行' : '在结果集底部新增一行（生成 INSERT SQL）'"
                 @click="addNewRow"
               >
-                <IdeIcon name="plus" :size="12" /> {{ t('addRow') }}
+                + {{ t('addRow') }}
               </button>
               <button
                 class="icon-btn compact"
@@ -3279,7 +3277,7 @@ function exportQuickChartSvg() {
                 :title="isTargetView ? '当前为数据库视图，不能删除数据行' : '标记/取消标记选中行删除（生成 DELETE SQL）'"
                 @click="toggleDeleteSelectedRow"
               >
-                <IdeIcon name="trash" :size="12" /> {{ t('deleteRow') }}
+                {{ t('deleteRow') }}
               </button>
               <button
                 class="icon-btn compact"
@@ -3292,7 +3290,7 @@ function exportQuickChartSvg() {
                 "
                 @click="openBatchColumnEdit({ scope: 'page' })"
               >
-                <IdeIcon name="edit" :size="12" /> 整页批量改列
+                整页批量改列
               </button>
               <button
                 class="icon-btn compact"
@@ -3304,7 +3302,7 @@ function exportQuickChartSvg() {
                 "
                 @click="toggleInstantEditExecute"
               >
-                {{ instantEditExecute ? '⚡ 确认即执行' : '📝 批量暂存' }}
+                {{ instantEditExecute ? '确认即执行' : '批量暂存' }}
               </button>
               <button
                 class="icon-btn compact"
@@ -3317,7 +3315,7 @@ function exportQuickChartSvg() {
                   }
                 "
               >
-                ⇅ 表单/转置
+                表单/转置
               </button>
               <button
                 class="icon-btn compact"
@@ -3325,19 +3323,18 @@ function exportQuickChartSvg() {
                 title="按列精准条件筛选结果行"
                 @click="showColumnFilterBar = !showColumnFilterBar"
               >
-                ⧩ 列筛选{{ columnFilters.length > 0 ? ` (${columnFilters.length})` : '' }}
+                列筛选{{ columnFilters.length > 0 ? ` (${columnFilters.length})` : '' }}
               </button>
               <select
                 v-model.number="watchIntervalSec"
-                class="field"
-                style="width: auto; padding: 2px 6px; font-size: 11px"
+                class="subbar-select"
                 title="Watch Query 自动定时刷新与变更对比"
               >
                 <option :value="0">自动刷新: 关</option>
-                <option :value="3">⏱ 每 3 秒</option>
-                <option :value="5">⏱ 每 5 秒</option>
-                <option :value="10">⏱ 每 10 秒</option>
-                <option :value="30">⏱ 每 30 秒</option>
+                <option :value="3">每 3 秒</option>
+                <option :value="5">每 5 秒</option>
+                <option :value="10">每 10 秒</option>
+                <option :value="30">每 30 秒</option>
               </select>
               <span
                 v-if="watchIntervalSec > 0 && currentWatchDiff && (currentWatchDiff.addedCount > 0 || currentWatchDiff.changedCount > 0)"
@@ -3359,7 +3356,7 @@ function exportQuickChartSvg() {
                   }
                 "
               >
-                🌳 执行计划图
+                执行计划图
               </button>
               <button
                 class="icon-btn compact"
@@ -3370,14 +3367,14 @@ function exportQuickChartSvg() {
                   toggleChartMode();
                 "
               >
-                📊 图表
+                图表
               </button>
               <button
                 class="icon-btn compact"
                 :class="{ active: showValueViewer }"
                 @click="showValueViewer = !showValueViewer"
               >
-                👁 {{ t('valueViewer') }}
+                {{ t('valueViewer') }}
               </button>
               <button
                 v-if="currentPinnedCols.length > 0"
@@ -3385,16 +3382,16 @@ function exportQuickChartSvg() {
                 title="取消全部左侧冻结列"
                 @click="clearPinnedColumns"
               >
-                📌 取消固定 ({{ currentPinnedCols.length }})
+                取消固定 ({{ currentPinnedCols.length }})
               </button>
-              <span v-if="executing" class="pill pill-test">⏳ 正在执行新查询...</span>
-              <span v-else-if="currentResult.summary" style="font-size: 11px; color: var(--text-secondary)">
+              <span v-if="executing" class="pill pill-test">正在执行新查询...</span>
+              <span v-else-if="currentResult.summary" style="font-size: 11.5px; color: var(--text-muted)">
                 {{ currentResult.profileName }} · {{ currentResult.summary.durationMs }} ms ·
                 {{ t('rowsCount', { count: displayedRows.length }) }}
                 <template v-if="visibleColumns.length > 0"> · {{ visibleColumns.length }} 列</template>
-                <template v-if="isTargetView"> · 🔒 视图（不可修改）</template>
-                <template v-else-if="!currentResult.readOnly"> · 双击单元格可直接修改</template>
-                <template v-else> · <IdeIcon name="lock" :size="11" /> 只读</template>
+                <template v-if="isTargetView"> · 视图只读</template>
+                <template v-else-if="!currentResult.readOnly"> · 双击可改</template>
+                <template v-else> · 只读</template>
               </span>
             </div>
 
@@ -3479,7 +3476,7 @@ function exportQuickChartSvg() {
                     title="原生生成 .xlsx 工作簿；11位及以上长整数（如雪花ID/手机号）自动按文本写入，彻底避免科学计数法"
                     @click="showExportMenu = false; void doExportXlsx()"
                   >
-                    <span>📊 导出为 Excel (.xlsx)</span>
+                    <span>导出为 Excel (.xlsx)</span>
                   </button>
                   <button class="dropdown-item" @click="showExportMenu = false; doCopyTsv()">
                     <span>复制为 Excel (TSV)</span>
@@ -3496,21 +3493,21 @@ function exportQuickChartSvg() {
                     title="服务端流式执行并导出完整未截断结果至 Excel (.xlsx)"
                     @click="showExportMenu = false; emit('export-full-query', currentResult, 'xlsx')"
                   >
-                    <span>🚀 流式导出完整结果 (.xlsx)</span>
+                    <span>流式导出完整结果 (.xlsx)</span>
                   </button>
                   <button
                     class="dropdown-item"
                     title="服务端流式执行并导出完整未截断结果至 CSV"
                     @click="showExportMenu = false; emit('export-full-query', currentResult, 'csv')"
                   >
-                    <span>🚀 流式导出完整结果 (.csv)</span>
+                    <span>流式导出完整结果 (.csv)</span>
                   </button>
                   <button
                     class="dropdown-item"
                     title="服务端流式执行并导出完整未截断结果至 JSON"
                     @click="showExportMenu = false; emit('export-full-query', currentResult, 'json')"
                   >
-                    <span>🚀 流式导出完整结果 (.json)</span>
+                    <span>流式导出完整结果 (.json)</span>
                   </button>
                   <div class="dropdown-sep" />
                   <button class="dropdown-item" @click="showExportMenu = false; doCopyMarkdown()">
@@ -3592,7 +3589,7 @@ function exportQuickChartSvg() {
               title="打开当前表的数据内容对比与同步 SQL"
               @click="emit('open-data-diff', currentResult)"
             >
-              🧬 数据对比
+              数据对比
             </button>
           </div>
 
@@ -3606,14 +3603,14 @@ function exportQuickChartSvg() {
               class="btn btn-sm"
               @click="openBatchColumnEdit({ scope: 'selected' })"
             >
-              ✎ 批量修改列值
+              批量修改列值
             </button>
             <button
               v-if="!currentResult.readOnly"
               class="btn btn-sm"
               @click="duplicateRowsByIndices(selectedRowIndices)"
             >
-              📋 克隆为新增行
+              克隆为新增行
             </button>
             <button
               v-if="!currentResult.readOnly"
@@ -3917,7 +3914,7 @@ function exportQuickChartSvg() {
                       class="btn btn-sm"
                       @click="duplicateRowsByIndices([displayedRows[currentTransposeDisplayPos].origIdx])"
                     >
-                      📋 复制为新增行
+                      复制为新增行
                     </button>
                     <button class="btn btn-sm" @click="transposeMode = false">返回表格</button>
                   </div>
@@ -3932,7 +3929,7 @@ function exportQuickChartSvg() {
                   <tbody>
                     <tr v-for="col in recordFormColumns" :key="col">
                       <td style="font-weight: 600">
-                        <IdeIcon v-if="currentResult.primaryKeys.includes(col)" name="key" :size="11" style="margin-right: 4px" />
+                        <span v-if="currentResult.primaryKeys.includes(col)" class="tree-kind-tag pk" style="margin-right: 5px">PK</span>
                         <span>{{ col }}</span>
                         <span
                           v-if="getFkForCol(col)"
@@ -3978,7 +3975,7 @@ function exportQuickChartSvg() {
                               )
                             "
                           >
-                            🔗
+                            跳转
                           </button>
                         </div>
                       </td>
@@ -4019,7 +4016,7 @@ function exportQuickChartSvg() {
                       :title="headerTitle(pc.col)"
                       @click="toggleSort(pc.col, $event)"
                     >
-                      <IdeIcon v-if="currentResult.primaryKeys.includes(pc.col)" name="key" :size="12" style="margin-right: 3px" />
+                      <span v-if="currentResult.primaryKeys.includes(pc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ pc.col }}</span>
                       <span v-if="headerComment(pc.col)" class="col-header-comment">{{ headerComment(pc.col) }}</span>
                       <span
@@ -4034,7 +4031,7 @@ function exportQuickChartSvg() {
                         title="取消固定此列"
                         @click.stop="togglePinColumn(pc.col)"
                       >
-                        📌
+                        已固
                       </button>
                       <span v-if="sortCol === pc.col" style="margin-left: 3px; color: var(--accent)">
                         {{ sortDir === 'asc' ? '▲' : '▼' }}
@@ -4055,7 +4052,7 @@ function exportQuickChartSvg() {
                       :title="headerTitle(rc.col)"
                       @click="toggleSort(rc.col, $event)"
                     >
-                      <IdeIcon v-if="currentResult.primaryKeys.includes(rc.col)" name="key" :size="12" style="margin-right: 3px" />
+                      <span v-if="currentResult.primaryKeys.includes(rc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ rc.col }}</span>
                       <span v-if="headerComment(rc.col)" class="col-header-comment">{{ headerComment(rc.col) }}</span>
                       <span
@@ -4070,7 +4067,7 @@ function exportQuickChartSvg() {
                         title="固定此列到左侧（冻结列）"
                         @click.stop="togglePinColumn(rc.col)"
                       >
-                        📌
+                        固定
                       </button>
                       <span v-if="sortCol === rc.col" style="margin-left: 3px; color: var(--accent)">
                         {{ sortDir === 'asc' ? '▲' : '▼' }}
@@ -4111,7 +4108,7 @@ function exportQuickChartSvg() {
                           style="margin-left: 10px"
                           @click="addNewRow"
                         >
-                          <IdeIcon name="plus" :size="11" /> 新增一行
+                          + 新增一行
                         </button>
                       </template>
                     </td>
@@ -4176,7 +4173,7 @@ function exportQuickChartSvg() {
                           :title="`跳转到 ${getFkForCol(pc.col)?.referencedTable}.${getFkForCol(pc.col)?.referencedColumn}`"
                           @click.stop="emit('jump-foreign-key', currentResult, getFkForCol(pc.col)!, item.row[pc.col])"
                         >
-                          🔗
+                          跳转
                         </button>
                       </div>
                     </td>
@@ -4212,7 +4209,7 @@ function exportQuickChartSvg() {
                           :title="`跳转到 ${getFkForCol(rc.col)?.referencedTable}.${getFkForCol(rc.col)?.referencedColumn}`"
                           @click.stop="emit('jump-foreign-key', currentResult, getFkForCol(rc.col)!, item.row[rc.col])"
                         >
-                          🔗
+                          跳转
                         </button>
                       </div>
                     </td>
@@ -4384,19 +4381,19 @@ function exportQuickChartSvg() {
                   {{ instantEditExecute && !selectedIsInserted ? '设为 NULL 并执行' : t('setNull') }}
                 </button>
                 <button class="btn btn-sm btn-primary" @click="applyValueViewerEdit(false)">
-                  {{ instantEditExecute && !selectedIsInserted ? '⚡ 应用并执行 SQL' : '应用修改到暂存' }}
+                  {{ instantEditExecute && !selectedIsInserted ? '应用并执行 SQL' : '应用修改到暂存' }}
                 </button>
               </div>
               <div
                 v-else-if="isTargetView && selectedColName && viewerDecoderTab === 'raw'"
                 style="
-                  padding: 6px 8px;
-                  font-size: 11px;
-                  color: #8b5cf6;
+                  padding: 6px 10px;
+                  font-size: 11.5px;
+                  color: var(--text-secondary);
                   border-top: 1px solid var(--border);
                 "
               >
-                🔒 当前为数据库视图，仅可查看与复制，不能修改数据
+                当前为数据库视图，仅可查看与复制，不能修改数据
               </div>
             </div>
           </div>
@@ -4477,7 +4474,7 @@ function exportQuickChartSvg() {
                 共 {{ currentResult.totalRowCount.toLocaleString() }} 条
               </span>
             </div>
-            <span v-else style="opacity: 0.78">提示：点击列名排序 · 点击 # 行号多选 · 点击「📌」可冻结列到左侧</span>
+            <span v-else style="opacity: 0.78">提示：点击列名排序 · 点击 # 行号多选 · 悬停列名点击「固定」可冻结列到左侧</span>
           </div>
         </template>
       </template>
@@ -4532,30 +4529,30 @@ function exportQuickChartSvg() {
               :class="{ active: logOnlyErrors }"
               @click="logOnlyErrors = !logOnlyErrors"
             >
-              🔴 {{ t('onlyErrors') }} ({{ errorLogCount }})
+              {{ t('onlyErrors') }} ({{ errorLogCount }})
             </button>
 
             <input
               v-model="logSearchText"
               class="field"
-              style="width: 170px; padding: 2px 7px; font-size: 11.5px"
+              style="width: 170px; padding: 2px 8px; font-size: 11.5px; height: 26px"
               placeholder="搜索日志或报错..."
             />
           </div>
 
-          <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap">
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
             <button class="btn btn-sm" :disabled="filteredConsoleLogs.length === 0" @click="copyAllFilteredLogs">
-              <IdeIcon name="copy" :size="12" /> {{ t('copyAllLogs') }}
+              {{ t('copyAllLogs') }}
             </button>
             <button class="btn btn-sm btn-danger" :disabled="errorLogCount === 0" @click="copyOnlyErrorLogs">
-              <IdeIcon name="copy" :size="12" /> {{ t('copyErrorLogs') }}
+              {{ t('copyErrorLogs') }}
             </button>
             <button
               class="btn btn-sm"
               :disabled="logScopedEntries.length === 0"
               @click="emit('clear-console-logs', logProjectFilter)"
             >
-              <IdeIcon name="trash" :size="12" /> {{ t('clearLogs') }}
+              {{ t('clearLogs') }}
             </button>
           </div>
         </div>
@@ -4594,7 +4591,7 @@ function exportQuickChartSvg() {
                   title="复制该条日志"
                   @click="copyText(formatLogEntryAsText(entry))"
                 >
-                  <IdeIcon name="copy" :size="11" /> 复制
+                  复制
                 </button>
                 <button
                   v-if="entry.level === 'error' && entry.errorFrom !== undefined"
@@ -4609,7 +4606,7 @@ function exportQuickChartSvg() {
                     })
                   "
                 >
-                  🎯 定位错误
+                  定位错误
                 </button>
                 <button
                   v-if="entry.level === 'sql' && entry.detail"
@@ -4617,7 +4614,7 @@ function exportQuickChartSvg() {
                   title="发送到查询编辑器"
                   @click="emit('send-sql-to-editor', entry.detail)"
                 >
-                  ↗ 编辑器
+                  打开编辑器
                 </button>
               </div>
             </div>
@@ -4627,13 +4624,13 @@ function exportQuickChartSvg() {
 
         <!-- Quick Paste & Run Bar inside Console -->
         <div class="console-paste-bar">
-          <span style="font-size: 11px; color: var(--text-secondary); white-space: nowrap">
-            SQL 快捷粘贴执行 &gt;
+          <span style="font-size: 11.5px; color: var(--text-secondary); white-space: nowrap">
+            快捷执行
           </span>
           <input
             v-model="quickConsoleSql"
             class="field"
-            style="font-family: var(--font-mono); padding: 3px 8px; font-size: 12px"
+            style="font-family: var(--font-mono); padding: 4px 10px; font-size: 12px"
             :placeholder="`可直接 ${IS_MAC ? '⌘+V' : 'Ctrl+V'} 粘贴单条 SQL 并按 Enter 在当前数据源执行...`"
             @keydown.enter="submitQuickConsoleSql"
           />
@@ -4642,7 +4639,7 @@ function exportQuickChartSvg() {
             :disabled="!quickConsoleSql.trim()"
             @click="submitQuickConsoleSql"
           >
-            <IdeIcon name="run" :size="11" /> 执行
+            执行
           </button>
         </div>
       </template>
@@ -4733,20 +4730,20 @@ function exportQuickChartSvg() {
               <option value="30d">近 30 天</option>
             </select>
 
-            <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; cursor: pointer">
+            <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer">
               <input v-model="historyPinnedOnly" type="checkbox" />
-              <span>⭐ 仅置顶收藏</span>
+              <span>仅置顶收藏</span>
             </label>
 
             <input
               v-model="historySearchText"
               class="field"
-              style="width: 180px; padding: 2px 7px; font-size: 11.5px"
+              style="width: 185px; padding: 2px 8px; font-size: 12px; height: 26px"
               placeholder="搜索历史 SQL / 报错..."
             />
           </div>
 
-          <span style="font-size: 11px; color: var(--text-secondary)">
+          <span style="font-size: 11.5px; color: var(--text-secondary)">
             显示 {{ filteredHistoryEntries.length }} / {{ historyEntries.length }} 条记录
           </span>
         </div>
@@ -4758,13 +4755,13 @@ function exportQuickChartSvg() {
           <table class="dg-grid">
             <thead>
               <tr>
-                <th style="width: 140px">时间</th>
+                <th style="width: 148px">时间</th>
                 <th style="width: 115px">项目</th>
-                <th style="width: 155px">数据源 / 库</th>
+                <th style="width: 158px">数据源 / 库</th>
                 <th style="width: 68px">状态</th>
                 <th style="width: 78px">耗时</th>
                 <th>SQL 语句（点击载入编辑器）</th>
-                <th style="width: 132px">操作</th>
+                <th style="width: 224px">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -4788,52 +4785,52 @@ function exportQuickChartSvg() {
                 </td>
                 <td class="num-cell">{{ item.durationMs }} ms</td>
                 <td :title="item.errorMessage ? `${item.sql}\n\nERROR: ${item.errorMessage}` : item.sql">
-                  <span v-if="item.pinned" style="margin-right: 4px" title="已置顶收藏">⭐</span>
+                  <span v-if="item.pinned" class="pill pill-test" style="margin-right: 6px">置顶</span>
                   <span>{{ item.sql }}</span>
                   <span
                     v-if="!item.success && item.errorMessage"
                     style="color: var(--prod); margin-left: 8px; font-weight: 500"
                   >
-                    ✕ {{ item.errorMessage }}
+                    {{ item.errorMessage }}
                   </span>
                 </td>
                 <td @click.stop>
-                  <div style="display: flex; align-items: center; gap: 3px">
+                  <div class="history-action-group">
                     <button
-                      class="icon-btn compact"
+                      class="history-action-btn"
                       :class="{ active: item.pinned }"
                       :title="item.pinned ? '取消置顶' : '置顶收藏'"
                       @click="emit('toggle-history-pin', item)"
                     >
-                      {{ item.pinned ? '★' : '☆' }}
+                      {{ item.pinned ? '已置顶' : '置顶' }}
                     </button>
                     <button
-                      class="icon-btn compact"
+                      class="history-action-btn"
                       title="直接重新执行该 SQL"
                       @click="emit('rerun-history-sql', item)"
                     >
-                      ▶
+                      运行
                     </button>
                     <button
-                      class="icon-btn compact"
+                      class="history-action-btn"
                       title="复制 SQL"
                       @click="copyText(item.sql)"
                     >
-                      <IdeIcon name="copy" :size="12" />
+                      复制
                     </button>
                     <button
-                      class="icon-btn compact"
+                      class="history-action-btn"
                       title="添加到文档（附用途描述）"
                       @click="emit('archive-history-sql', item, projectNameById(resolveHistoryProjectId(item)))"
                     >
-                      <IdeIcon name="doc-add" :size="12" />
+                      存文档
                     </button>
                     <button
-                      class="icon-btn compact"
+                      class="history-action-btn danger"
                       title="删除此条历史"
                       @click="emit('delete-history-entry', item)"
                     >
-                      ✕
+                      删除
                     </button>
                   </div>
                 </td>
@@ -4968,7 +4965,7 @@ function exportQuickChartSvg() {
         "
       >
         <span>
-          {{ pinnedColumnsSet.has(cellCtxMenu.col) ? `取消固定列 [${cellCtxMenu.col}]` : `📌 固定列 [${cellCtxMenu.col}] 到左侧` }}
+          {{ pinnedColumnsSet.has(cellCtxMenu.col) ? `取消固定列 [${cellCtxMenu.col}]` : `固定列 [${cellCtxMenu.col}] 到左侧` }}
         </span>
       </button>
       <template v-if="currentResult.sourceTable">
@@ -5019,7 +5016,7 @@ function exportQuickChartSvg() {
         "
       >
         <span>
-          🔗 跳转外键表 {{ getFkForCol(cellCtxMenu.col)?.referencedTable }}.{{ getFkForCol(cellCtxMenu.col)?.referencedColumn }}
+          跳转外键表 {{ getFkForCol(cellCtxMenu.col)?.referencedTable }}.{{ getFkForCol(cellCtxMenu.col)?.referencedColumn }}
         </span>
       </button>
       <div class="dropdown-sep" />
@@ -5054,9 +5051,9 @@ function exportQuickChartSvg() {
         <div class="dropdown-sep" />
         <div
           class="dropdown-item"
-          style="color: #8b5cf6; font-size: 11.5px; cursor: default; font-weight: 600"
+          style="color: var(--accent); font-size: 11.5px; cursor: default; font-weight: 600"
         >
-          <span>🔒 当前为数据库视图，不能修改数据</span>
+          <span>当前为数据库视图，不能修改数据</span>
         </div>
       </template>
       <template v-else-if="!currentResult.readOnly">
@@ -5085,7 +5082,7 @@ function exportQuickChartSvg() {
             });
           "
         >
-          <span>✎ 整页将 [{{ cellCtxMenu.col }}] 批量改为统一值...</span>
+          <span>整页将 [{{ cellCtxMenu.col }}] 批量改为统一值...</span>
         </button>
         <button
           class="dropdown-item"
@@ -5094,7 +5091,7 @@ function exportQuickChartSvg() {
             duplicateRowsByIndices([cellCtxMenu.origIdx]);
           "
         >
-          <span>📋 克隆此行为新增行</span>
+          <span>克隆此行为新增行</span>
         </button>
         <button
           class="dropdown-item"
@@ -5265,15 +5262,15 @@ function exportQuickChartSvg() {
       </div>
 
       <div v-if="editingCellLivePreview?.plan?.warning && !editingCell.isInserted" class="cell-editor-warn">
-        ⚠ {{ editingCellLivePreview.plan.warning }}
+        {{ editingCellLivePreview.plan.warning }}
       </div>
 
       <div v-if="currentResult.profileEnv === 'PROD' && instantEditExecute && !editingCell.isInserted" class="cell-editor-warn">
-        ⚠ 当前为 <strong>PROD 生产库</strong>：确认后将直接向数据库执行上述 SQL！
+        当前为 <strong>PROD 生产库</strong>：确认后将直接向数据库执行上述 SQL！
       </div>
 
       <div v-if="editingCell.errorMsg" class="cell-editor-error">
-        ✕ {{ editingCell.errorMsg }}
+        {{ editingCell.errorMsg }}
       </div>
 
       <div class="cell-editor-footer">
@@ -5324,8 +5321,8 @@ function exportQuickChartSvg() {
             @click="confirmEditingCell(false)"
           >
             <template v-if="editingCell.submitting">执行中...</template>
-            <template v-else-if="instantEditExecute && !editingCell.isInserted">⚡ 确认并执行 SQL</template>
-            <template v-else>✓ 确认写入暂存</template>
+            <template v-else-if="instantEditExecute && !editingCell.isInserted">确认并执行 SQL</template>
+            <template v-else>确认写入暂存</template>
           </button>
         </div>
       </div>

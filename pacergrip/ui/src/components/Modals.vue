@@ -23,7 +23,6 @@ import {
   type WorkspaceProject,
 } from '../api/ipc';
 import type { GridMutationPreviewPayload } from './ResultGrid.vue';
-import IdeIcon from './IdeIcon.vue';
 import {
   buildSshTunnelCommand,
   formatBytes,
@@ -1709,7 +1708,7 @@ function runImportLiveTemplates() {
               title="新建数据源连接"
               @click="handleSidebarNewConnection"
             >
-              <IdeIcon name="plus" :size="13" />
+              新建
             </button>
             <button
               v-if="editingProfile && editingProfile.id"
@@ -1718,16 +1717,17 @@ function runImportLiveTemplates() {
               title="复制当前数据源"
               @click="emit('duplicate-edit-profile', editingProfile)"
             >
-              <IdeIcon name="copy" :size="12" />
+              复制
             </button>
             <button
               v-if="editingProfile && editingProfile.id"
               class="icon-btn compact"
               type="button"
+              style="color: var(--prod)"
               title="删除当前数据源"
               @click="emit('delete-edit-profile', editingProfile)"
             >
-              <IdeIcon name="trash" :size="12" color="var(--prod)" />
+              删除
             </button>
           </div>
         </div>
@@ -2022,7 +2022,7 @@ function runImportLiveTemplates() {
                       title="显示/隐藏密码"
                       @click="showPasswordPlain = !showPasswordPlain"
                     >
-                      {{ showPasswordPlain ? '🙈' : '👁' }}
+                      {{ showPasswordPlain ? '隐藏' : '显示' }}
                     </button>
                   </div>
                   <label class="conn-row-label">{{ t('connSaveMode') }}:</label>
@@ -2274,13 +2274,13 @@ function runImportLiveTemplates() {
                   保存
                 </button>
                 <button
-                  class="icon-btn"
+                  class="icon-btn compact"
                   type="button"
                   :disabled="!connForm.sshEnabled"
                   title="复制生成新 SSH 档案"
                   @click="duplicateSshProfile"
                 >
-                  <IdeIcon name="copy" :size="13" />
+                  复制
                 </button>
               </div>
             </div>
@@ -2344,13 +2344,13 @@ function runImportLiveTemplates() {
                   placeholder="~/.ssh/id_ed25519 或 id_rsa"
                 />
                 <button
-                  class="icon-btn"
+                  class="icon-btn compact"
                   type="button"
                   :disabled="!connForm.sshEnabled"
                   title="浏览本地私钥文件"
                   @click="browseTlsOrKeyFile('sshKey')"
                 >
-                  <IdeIcon name="folder-open" :size="13" />
+                  浏览
                 </button>
               </div>
             </div>
@@ -2413,13 +2413,13 @@ function runImportLiveTemplates() {
                   placeholder="可选，选择服务端 CA 证书 (.pem / .crt)"
                 />
                 <button
-                  class="icon-btn"
+                  class="icon-btn compact"
                   type="button"
                   :disabled="!connForm.sslEnabled"
                   title="浏览 CA 证书文件"
                   @click="browseTlsOrKeyFile('ca')"
                 >
-                  <IdeIcon name="folder-open" :size="13" />
+                  浏览
                 </button>
               </div>
             </div>
@@ -2448,13 +2448,13 @@ function runImportLiveTemplates() {
                   placeholder="Client certificate file (.pem / .crt)"
                 />
                 <button
-                  class="icon-btn"
+                  class="icon-btn compact"
                   type="button"
                   :disabled="!connForm.sslEnabled"
                   title="浏览客户端证书文件"
                   @click="browseTlsOrKeyFile('cert')"
                 >
-                  <IdeIcon name="folder-open" :size="13" />
+                  浏览
                 </button>
               </div>
             </div>
@@ -2469,13 +2469,13 @@ function runImportLiveTemplates() {
                   placeholder="Client key file (.key / .pem)"
                 />
                 <button
-                  class="icon-btn"
+                  class="icon-btn compact"
                   type="button"
                   :disabled="!connForm.sslEnabled"
                   title="浏览客户端私钥文件"
                   @click="browseTlsOrKeyFile('key')"
                 >
-                  <IdeIcon name="folder-open" :size="13" />
+                  浏览
                 </button>
               </div>
             </div>
@@ -2498,7 +2498,7 @@ function runImportLiveTemplates() {
                     title="显示 / 隐藏私钥密码"
                     @click="showSslKeyPasswordPlain = !showSslKeyPasswordPlain"
                   >
-                    👁
+                    {{ showSslKeyPasswordPlain ? '隐藏' : '显示' }}
                   </button>
                 </div>
                 <label class="conn-row-label">保存:</label>
@@ -2534,7 +2534,6 @@ function runImportLiveTemplates() {
                 title="从目标数据库实时拉取全部数据库 / Schema"
                 @click="refreshLiveSchemas"
               >
-                <IdeIcon name="refresh" :size="12" />
                 <span>{{ loadingSchemas ? '拉取中...' : '刷新架构' }}</span>
               </button>
               <button
@@ -2808,7 +2807,7 @@ function runImportLiveTemplates() {
   >
     <div class="modal-card">
       <div class="modal-header">
-        <span>🦫 {{ t('importModalTitle') }}</span>
+        <span>{{ t('importModalTitle') }}</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
@@ -2965,21 +2964,21 @@ function runImportLiveTemplates() {
             :disabled="busy"
             @click="emit('export-dbeaver-dbp', exportIncludePasswords)"
           >
-            📦 导出 DBeaver 项目包 (.dbp)
+            导出 DBeaver 项目包 (.dbp)
           </button>
           <button
             class="btn btn-sm"
             :disabled="busy"
             @click="emit('export-dbeaver-folder', exportIncludePasswords)"
           >
-            📁 导出 DBeaver 目录 (.dbeaver)
+            导出 DBeaver 目录 (.dbeaver)
           </button>
           <button
             class="btn btn-sm"
             :disabled="busy"
             @click="emit('export-connections-xlsx', exportIncludePasswords)"
           >
-            📊 导出账号清单 Excel (.xlsx)
+            导出账号清单 Excel (.xlsx)
           </button>
           <button class="btn btn-sm" :disabled="busy" @click="emit('export-dbeaver-json')">
             {{ t('exportGenBtn') }}
@@ -3102,7 +3101,7 @@ function runImportLiveTemplates() {
   >
     <div class="modal-card" style="width: min(620px, 92vw)">
       <div class="modal-header" style="color: var(--prod)">
-        <span>⚠ {{ t('dangerTitle') }}</span>
+        <span>{{ t('dangerTitle') }}</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
@@ -3163,7 +3162,6 @@ function runImportLiveTemplates() {
     <div class="modal-card" style="width: min(700px, 94vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 7px">
-          <IdeIcon name="bolt" :size="15" color="var(--accent)" />
           <span>SQL 参数绑定执行</span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
@@ -3235,7 +3233,7 @@ function runImportLiveTemplates() {
         <div style="display: flex; gap: 8px">
           <button class="btn" @click="emit('close')">{{ t('btnCancel') }}</button>
           <button class="btn btn-primary" :disabled="busy" @click="submitBoundParams">
-            <IdeIcon name="run" :size="12" /> 绑定参数并执行
+            绑定参数并执行
           </button>
         </div>
       </div>
@@ -3291,7 +3289,7 @@ function runImportLiveTemplates() {
     <div class="modal-card" style="width: min(440px, 90vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 6px">
-          <IdeIcon name="key" :size="15" /> {{ t('passwordPromptTitle') }}
+          {{ t('passwordPromptTitle') }}
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
@@ -3334,7 +3332,6 @@ function runImportLiveTemplates() {
       <div class="modal-header">
         <div style="display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap">
           <span style="display: inline-flex; align-items: center; gap: 7px">
-            <IdeIcon name="keyboard" :size="16" />
             <span>{{ shortcutsSubTab === 'keymap' ? '快捷键配置 (Keymap)' : 'SQL 缩写模板 (Tab 展开)' }}</span>
           </span>
           <div style="display: inline-flex; gap: 4px">
@@ -3907,10 +3904,9 @@ function runImportLiveTemplates() {
     <div class="modal-card" style="width: min(520px, 92vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 7px">
-          <IdeIcon
-            :name="editingProject ? 'project-open' : 'project-add'"
-            :size="16"
-            :color="projectForm.color"
+          <span
+            class="project-dot"
+            :style="{ background: projectForm.color || 'var(--accent)', width: '9px', height: '9px' }"
           />
           {{ editingProject ? t('projectModalEdit') : t('projectModalCreate') }}
         </span>
@@ -4011,7 +4007,7 @@ function runImportLiveTemplates() {
     <div class="modal-card" style="width: min(740px, 94vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 6px">
-          <IdeIcon name="bolt" :size="15" /> 预览并执行数据修改 SQL
+          预览并执行数据修改 SQL
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
@@ -4071,7 +4067,7 @@ function runImportLiveTemplates() {
           font-size: 12px;
         "
       >
-        ⚠ 当前目标属于 <strong>PROD 生产环境</strong>，请仔细确认以下生成的 SQL 与 WHERE 条件无误后再点击「确认执行」！
+        当前目标属于 <strong>PROD 生产环境</strong>，请仔细确认以下生成的 SQL 与 WHERE 条件无误后再点击「确认执行」！
       </div>
 
       <div
@@ -4146,7 +4142,7 @@ function runImportLiveTemplates() {
         "
       >
         <button class="btn" @click="copyGridSqlText">
-          <IdeIcon name="copy" :size="13" /> 复制 SQL
+          复制 SQL
         </button>
         <div style="display: flex; gap: 8px">
           <button class="btn" @click="emit('close')">{{ t('btnCancel') }}</button>
@@ -4156,7 +4152,7 @@ function runImportLiveTemplates() {
             :disabled="busy || !editableGridSql.trim()"
             @click="confirmExecuteGridSql"
           >
-            <IdeIcon name="run" :size="12" /> 确认执行并刷新结果集
+            确认执行并刷新结果集
           </button>
         </div>
       </div>
@@ -4172,7 +4168,6 @@ function runImportLiveTemplates() {
     <div class="modal-card" style="width: min(460px, 92vw)">
       <div class="modal-header" style="color: var(--test)">
         <span style="display: inline-flex; align-items: center; gap: 6px">
-          <IdeIcon name="warning" :size="16" />
           <span>保存文件更改？</span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>

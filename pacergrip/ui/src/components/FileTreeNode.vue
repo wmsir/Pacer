@@ -2,7 +2,6 @@
 import type { WorkspaceFileEntry } from '../api/ipc';
 import { FILE_MANAGER_LABEL } from '../utils/keymap';
 import { formatBytes } from '../utils/sqlTools';
-import IdeIcon from './IdeIcon.vue';
 
 defineOptions({ name: 'FileTreeNode' });
 
@@ -20,16 +19,6 @@ const emit = defineEmits<{
   (e: 'open-file', path: string): void;
   (e: 'reveal-path', path: string): void;
 }>();
-
-function iconForEntry(entry: WorkspaceFileEntry) {
-  if (entry.isDir) {
-    return props.expandedDirs[entry.path] ? 'folder-open' : 'folder';
-  }
-  const ext = (entry.extension ?? '').toLowerCase();
-  if (ext === 'md' || ext === 'markdown' || ext === 'mdx') return 'md-file';
-  if (ext === 'sql' || ext === 'ddl' || ext === 'dml' || ext === 'psql') return 'sql-file';
-  return 'text-file';
-}
 
 function normalizedEqual(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return false;
@@ -49,20 +38,15 @@ function visibleChildren(dirPath: string): WorkspaceFileEntry[] {
     <div
       class="tree-row"
       :class="{ selected: !entry.isDir && normalizedEqual(entry.path, activeFilePath) }"
-      :style="{ paddingLeft: `${6 + depth * 15}px` }"
+      :style="{ paddingLeft: `${8 + depth * 15}px` }"
       :data-file-path="entry.path"
       :title="entry.path"
       @click="entry.isDir ? emit('toggle-dir', entry.path) : emit('open-file', entry.path)"
     >
       <span class="tree-chevron">
-        <IdeIcon
-          v-if="entry.isDir"
-          :name="expandedDirs[entry.path] ? 'chevron-down' : 'chevron-right'"
-          :size="12"
-        />
+        <template v-if="entry.isDir">{{ expandedDirs[entry.path] ? '▾' : '›' }}</template>
       </span>
-      <IdeIcon :name="iconForEntry(entry)" :size="14" />
-      <span class="tree-label">{{ entry.name }}</span>
+      <span class="tree-label" :style="entry.isDir ? { fontWeight: 500 } : undefined">{{ entry.name }}</span>
       <span v-if="!entry.isDir" class="tree-meta">{{ formatBytes(entry.size) }}</span>
       <span class="tree-hover-actions" @click.stop>
         <button
@@ -70,7 +54,7 @@ function visibleChildren(dirPath: string): WorkspaceFileEntry[] {
           :title="`在${FILE_MANAGER_LABEL}中定位`"
           @click="emit('reveal-path', entry.path)"
         >
-          <IdeIcon name="reveal" :size="12" />
+          定位
         </button>
       </span>
     </div>
@@ -91,8 +75,8 @@ function visibleChildren(dirPath: string): WorkspaceFileEntry[] {
       />
       <div
         v-if="(childrenByDir[entry.path] ?? []).length === 0"
-        style="font-size: 11px; color: var(--text-muted); padding: 2px 6px"
-        :style="{ paddingLeft: `${26 + depth * 15}px` }"
+        style="font-size: 11.5px; color: var(--text-muted); padding: 2px 6px"
+        :style="{ paddingLeft: `${28 + depth * 15}px` }"
       >
         （空目录）
       </div>

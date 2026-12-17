@@ -13,7 +13,6 @@ import {
   type ObjectSearchHit,
   type TableMeta,
 } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import {
   buildAlterTableDdl,
   buildRedisSaveCommands,
@@ -600,7 +599,7 @@ watch(
   >
     <div class="modal-card" style="width: min(820px, 94vw)">
       <div class="modal-header">
-        <span>🔍 在数据库中查找对象与字段 / Redis Key</span>
+        <span>在数据库中查找对象与字段 / Redis Key</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
@@ -631,7 +630,7 @@ watch(
         />
 
         <button class="btn btn-primary btn-sm" :disabled="objSearchLoading" @click="runObjectSearch">
-          <IdeIcon name="search" :size="12" /> {{ objSearchLoading ? '检索中...' : '查找' }}
+          {{ objSearchLoading ? '检索中...' : '查找' }}
         </button>
       </div>
 
@@ -770,7 +769,7 @@ watch(
   >
     <div class="modal-card" style="width: min(920px, 95vw)">
       <div class="modal-header">
-        <span>⚖️ 表结构对比与同步 DDL（支持跨数据源 / 跨环境对比）</span>
+        <span>表结构对比与同步 DDL（支持跨数据源 / 跨环境对比）</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
@@ -901,7 +900,7 @@ watch(
             :disabled="schemaDiffResult.syncStatements.length === 0"
             @click="copyTextSafe(schemaDiffResult.syncStatements.join('\n'), '同步 DDL')"
           >
-            <IdeIcon name="copy" :size="12" /> 复制 DDL
+            复制 DDL
           </button>
           <button
             class="btn"
@@ -922,7 +921,7 @@ watch(
             :disabled="busy || schemaDiffResult.syncStatements.length === 0"
             @click="executeSchemaSync"
           >
-            <IdeIcon name="run" :size="12" /> 执行同步 DDL
+            执行同步 DDL
           </button>
         </div>
       </template>
@@ -938,7 +937,7 @@ watch(
     <div class="modal-card" style="width: min(920px, 95vw)">
       <div class="modal-header">
         <span>
-          🛠️ 可视化修改表结构 ·
+          可视化修改表结构 ·
           <span style="font-family: var(--font-mono)">{{ initialDbName }}.{{ initialTableName }}</span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
@@ -954,7 +953,7 @@ watch(
           <span v-if="alterLoading" style="color: var(--text-secondary); font-weight: 400"> · 加载中...</span>
         </span>
         <button class="btn btn-sm" @click="addAlterColumn">
-          <IdeIcon name="plus" :size="11" /> 新增字段
+          + 新增字段
         </button>
       </div>
 
@@ -1029,7 +1028,7 @@ watch(
       <div style="display: flex; align-items: center; justify-content: space-between; margin: 6px 0">
         <span style="font-size: 12px; font-weight: 600">普通 / 唯一索引</span>
         <button class="btn btn-sm" @click="addAlterIndex">
-          <IdeIcon name="plus" :size="11" /> 新增索引
+          + 新增索引
         </button>
       </div>
 
@@ -1081,7 +1080,7 @@ watch(
           :disabled="alterDdlResult.statements.length === 0"
           @click="copyTextSafe(alterDdlResult.statements.join('\n'), 'ALTER DDL')"
         >
-          <IdeIcon name="copy" :size="12" /> 复制 SQL
+          复制 SQL
         </button>
         <button
           class="btn"
@@ -1097,7 +1096,7 @@ watch(
           :disabled="busy || alterDdlResult.statements.length === 0"
           @click="executeAlterTable"
         >
-          <IdeIcon name="run" :size="12" /> 执行结构变更
+          执行结构变更
         </button>
       </div>
     </div>
@@ -1112,7 +1111,7 @@ watch(
     <div class="modal-card" style="width: min(720px, 94vw)">
       <div class="modal-header">
         <span>
-          {{ redisDraftIsNew ? '➕ 可视化新建 Redis Key' : '✏️ 可视化编辑 Redis Key 与 TTL' }}
+          {{ redisDraftIsNew ? '可视化新建 Redis Key' : '可视化编辑 Redis Key 与 TTL' }}
           · <span style="font-family: var(--font-mono)">{{ initialDbName || 'db0' }}</span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
@@ -1292,7 +1291,7 @@ watch(
           :disabled="busy || generatedRedisCommands.length === 0"
           @click="executeRedisSave"
         >
-          <IdeIcon name="save" :size="12" /> 保存到 Redis
+          保存到 Redis
         </button>
       </div>
     </div>

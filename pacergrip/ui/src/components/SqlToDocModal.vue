@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { pickSaveFilePath, pickTextFileToOpen } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import {
   detectDocFormat,
   extractCommentSummaryFromSql,
@@ -271,7 +270,6 @@ function handleKeydown(ev: KeyboardEvent) {
     <div class="modal-card sql-doc-modal-card" style="width: min(680px, 94vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 7px">
-          <IdeIcon name="doc-add" :size="16" />
           <span>将 SQL 添加到文档文件</span>
         </span>
         <button class="icon-btn compact" title="关闭 (Esc)" @click="emit('close')">×</button>
@@ -342,7 +340,7 @@ function handleKeydown(ev: KeyboardEvent) {
             title="从本地磁盘选择已有文档并追加写入"
             @click="handlePickExistingDoc"
           >
-            <IdeIcon name="folder-open" :size="12" /> 选择已有文档...
+            选择已有文档...
           </button>
           <button
             type="button"
@@ -351,7 +349,7 @@ function handleKeydown(ev: KeyboardEvent) {
             title="新建本地文档文件并将该 SQL 写入"
             @click="handleCreateNewDoc"
           >
-            <IdeIcon name="plus" :size="12" /> 新建文档...
+            新建文档...
           </button>
         </div>
         <div v-if="targetPath" class="sql-doc-path-banner">
@@ -394,7 +392,7 @@ function handleKeydown(ev: KeyboardEvent) {
             title="将 SQL 中包含的注释自动填入用途描述"
             @click="applyExtractedComment"
           >
-            ✨ 从 SQL 注释提取
+            从 SQL 注释提取
           </button>
         </div>
         <textarea
@@ -472,7 +470,6 @@ function handleKeydown(ev: KeyboardEvent) {
             :disabled="!canSubmit"
             @click="handleSubmit"
           >
-            <IdeIcon name="doc-add" :size="12" />
             {{ saving ? '正在写入文档...' : '确认添加到文档' }}
           </button>
         </div>

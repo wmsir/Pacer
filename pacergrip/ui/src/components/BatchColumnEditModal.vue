@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import type { EnvLevel } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import {
   generateGridMutationSql,
   type GridMutationPlan,
@@ -232,7 +231,6 @@ function handleKeydown(ev: KeyboardEvent) {
     <div class="modal-card batch-edit-modal-card" style="width: min(680px, 94vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 7px">
-          <IdeIcon name="edit" :size="15" />
           <span>整页批量修改字段值</span>
         </span>
         <button class="icon-btn compact" title="关闭 (Esc)" @click="emit('close')">×</button>
@@ -339,7 +337,7 @@ function handleKeydown(ev: KeyboardEvent) {
       <!-- 若表无主键/唯一索引，提供可选手动指定唯一键列 -->
       <div v-if="!hasCompleteAutoKey" class="batch-custom-key-box">
         <div style="font-size: 11.5px; color: var(--test); margin-bottom: 5px">
-          ⚠ 未检测到可用主键或唯一索引。您可勾选该表的业务唯一列作为 WHERE 条件（不选则默认全列精确匹配）：
+          未检测到可用主键或唯一索引。您可勾选该表的业务唯一列作为 WHERE 条件（不选则默认全列精确匹配）：
         </div>
         <div class="batch-key-chips">
           <button
@@ -411,7 +409,7 @@ function handleKeydown(ev: KeyboardEvent) {
             title="暂存并立即打开完整 SQL 预览与执行窗口 (Ctrl+Enter)"
             @click="submitApply(true)"
           >
-            <IdeIcon name="bolt" :size="12" /> 预览全部 SQL 并执行
+            预览全部 SQL 并执行
           </button>
         </div>
       </div>

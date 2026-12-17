@@ -154,7 +154,6 @@ import DatabaseTree, {
   type FavoriteTableEntry,
 } from './components/DatabaseTree.vue';
 import FileExplorer from './components/FileExplorer.vue';
-import IdeIcon from './components/IdeIcon.vue';
 import ResultGrid, {
   type ConsoleLogEntry,
   type GridMutationPreviewPayload,
@@ -218,13 +217,13 @@ interface EditorTab {
 const { t, locale, setLocale, toggleLocale, getLocaleNativeName } = useI18n();
 const keymap = useKeymap();
 
-// Theme (Darcula Dark default, IntelliJ Light, Mung Bean Eye-Care)
+// Theme (Apple Light default, Apple Dark, Soft Sage Eye-Care)
 export type AppTheme = 'dark' | 'light' | 'eyecare';
 
 function loadInitialTheme(): AppTheme {
   const saved = localStorage.getItem('pacergrip.theme');
-  if (saved === 'light' || saved === 'eyecare') return saved;
-  return 'dark';
+  if (saved === 'dark' || saved === 'light' || saved === 'eyecare') return saved;
+  return 'light';
 }
 
 const theme = ref<AppTheme>(loadInitialTheme());
@@ -372,14 +371,42 @@ function cycleTheme() {
   applyTheme(next);
 }
 
-// Layout & Panels (Local Files defaults to RIGHT side, user-configurable Left/Right!)
+// Layout & Panels (Clean Apple 2-Column Workspace by Default; Right Inspector On-Demand)
 const filesDockSide = ref<'left' | 'right'>(
-  localStorage.getItem('pacer.filesDockSide') === 'left' ? 'left' : 'right',
+  localStorage.getItem('pacer.filesDockSide') === 'right' ? 'right' : 'left',
 );
 const leftTool = ref<'database' | 'files' | 'snippets' | null>('database');
 const rightTool = ref<'files' | 'structure' | 'extensions' | null>(
+  filesDockSide.value === 'right' ? 'files' : null,
+);
+const lastLeftTool = ref<'database' | 'files' | 'snippets'>('database');
+const lastRightTool = ref<'files' | 'structure' | 'extensions'>(
   filesDockSide.value === 'right' ? 'files' : 'structure',
 );
+
+function toggleLeftSidebar() {
+  if (leftTool.value !== null) {
+    lastLeftTool.value = leftTool.value;
+    leftTool.value = null;
+  } else {
+    leftTool.value =
+      lastLeftTool.value === 'files' && filesDockSide.value !== 'left'
+        ? 'database'
+        : lastLeftTool.value;
+  }
+}
+
+function toggleRightInspector() {
+  if (rightTool.value !== null) {
+    lastRightTool.value = rightTool.value;
+    rightTool.value = null;
+  } else {
+    rightTool.value =
+      lastRightTool.value === 'files' && filesDockSide.value !== 'right'
+        ? 'structure'
+        : lastRightTool.value;
+  }
+}
 const bottomVisible = ref<boolean>(localStorage.getItem('pacer.bottomVisible') !== '0');
 const editorCollapsed = ref<boolean>(localStorage.getItem('pacer.editorCollapsed') === '1');
 const leftWidth = ref<number>(Number(localStorage.getItem('pacergrip.leftWidth')) || 276);
@@ -6929,17 +6956,26 @@ onBeforeUnmount(() => {
       :class="`tone-${toastNotice.tone}`"
       role="alert"
     >
-      <span>{{ toastNotice.tone === 'error' ? '✕' : toastNotice.tone === 'warn' ? '⚠' : 'ℹ' }}</span>
       <span style="flex: 1">{{ toastNotice.message }}</span>
       <button class="pacer-toast-close" title="关闭提示" @click="toastNotice = null">×</button>
     </div>
-    <!-- ==================== 1. Top Header (38px JetBrains New UI) ==================== -->
+    <!-- ==================== 1. Top Unified Apple Toolbar ==================== -->
     <header class="ide-header">
       <div class="header-left">
         <div class="brand-mark" :title="t('appSubtitle')">
-          <span class="brand-logo">P</span>
           <span>{{ t('appTitle') }}</span>
         </div>
+
+        <span class="header-divider" />
+
+        <button
+          class="header-toggle-btn"
+          :class="{ active: leftTool !== null }"
+          :title="leftTool !== null ? '收起左侧栏' : '展开左侧栏'"
+          @click="toggleLeftSidebar"
+        >
+          侧栏
+        </button>
 
         <nav class="menu-bar" @click.stop>
           <!-- 文件 -->
@@ -7038,17 +7074,20 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="openMenu === 'database'" class="dropdown-menu">
               <button class="dropdown-item" @click="openMenu = null; openDataSourcesDialog(false)">
-                <span>⚙️ 数据源与连接配置...</span>
+                <span>数据源与连接配置...</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('openDataSources') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openConnectionModal(null)">
                 <span>{{ t('newConnection') }}...</span>
               </button>
+              <button class="dropdown-item" @click="openMenu = null; openProjectModal(null)">
+                <span>{{ t('newProject') }}...</span>
+              </button>
               <button class="dropdown-item" @click="openMenu = null; handleTestAllConnections()">
-                <span>⚡ 批量测试当前项目连接</span>
+                <span>批量测试当前项目连接</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openCreateTableFromToolbar()">
-                <span>✨ 可视化新建数据表...</span>
+                <span>可视化新建数据表...</span>
               </button>
               <button
                 class="dropdown-item"
@@ -7057,7 +7096,7 @@ onBeforeUnmount(() => {
                   handleOpenErDiagram();
                 "
               >
-                <span>🗺️ 查看数据库 ER 关系图...</span>
+                <span>查看数据库 ER 关系图...</span>
               </button>
               <button
                 class="dropdown-item"
@@ -7069,7 +7108,7 @@ onBeforeUnmount(() => {
                   })();
                 "
               >
-                <span>💾 转储当前库 SQL（结构 + 数据）...</span>
+                <span>转储当前库 SQL（结构 + 数据）...</span>
               </button>
               <button
                 class="dropdown-item"
@@ -7081,7 +7120,7 @@ onBeforeUnmount(() => {
                   })();
                 "
               >
-                <span>▶️ 运行本地 SQL 文件...</span>
+                <span>运行本地 SQL 文件...</span>
               </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; activeModal = 'import'">
@@ -7097,7 +7136,7 @@ onBeforeUnmount(() => {
                 class="dropdown-item"
                 @click="openMenu = null; handleExportConnectionsXlsx(false)"
               >
-                <span>📊 导出数据源账号为 Excel (.xlsx)...</span>
+                <span>导出数据源账号为 Excel (.xlsx)...</span>
               </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleInitDemoSqlite()">
@@ -7117,48 +7156,39 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="openMenu === 'tools'" class="dropdown-menu">
               <button class="dropdown-item" @click="openMenu = null; handleOpenObjectSearch()">
-                <span>🔍 在数据库中全局查找表/字段/Key...</span>
+                <span>在数据库中全局查找表/字段/Key...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenSchemaDiff()">
-                <span>⚖️ 表结构对比与同步 DDL...</span>
+                <span>表结构对比与同步 DDL...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenCommercialTool('data-diff')">
-                <span>🧬 表数据内容对比与同步 SQL...</span>
+                <span>表数据内容对比与同步 SQL...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenCommercialTool('data-transfer')">
-                <span>🚚 跨库 / 跨引擎数据迁移向导...</span>
+                <span>跨库 / 跨引擎数据迁移向导...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenCommercialTool('data-dict')">
-                <span>📘 生成并导出数据库数据字典 (.md / .html)...</span>
+                <span>生成并导出数据库数据字典 (.md / .html)...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; toggleSplitEditor()">
-                <span>⧉ {{ splitTab ? '关闭分屏对比编辑器' : '开启分屏对比编辑器' }}</span>
+                <span>{{ splitTab ? '关闭分屏对比编辑器' : '开启分屏对比编辑器' }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenServerMonitor()">
-                <span>📊 服务器监控与活跃会话管理...</span>
+                <span>服务器监控与活跃会话管理...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleGenerateExplainPlan('standard', 'new-console')">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <IdeIcon name="explain" :size="13" />
-                  <span>生成当前查询执行计划 ({{ activeExplainMeta.dialectLabel }})</span>
-                </span>
+                <span>生成当前查询执行计划 ({{ activeExplainMeta.dialectLabel }})</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; activeModal = 'search'">
                 <span>随处搜索 / 查找操作</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('searchEverywhere') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('keymap')">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <IdeIcon name="keyboard" :size="13" />
-                  <span>快捷键配置 (Keymap)...</span>
-                </span>
+                <span>快捷键配置 (Keymap)...</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('openKeymap') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('templates')">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <IdeIcon name="snippets" :size="13" />
-                  <span>SQL 缩写模板 (sel + Tab)...</span>
-                </span>
+                <span>SQL 缩写模板 (sel + Tab)...</span>
                 <span class="shortcut-hint">Tab</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; toggleFilesDockSide()">
@@ -7179,26 +7209,26 @@ onBeforeUnmount(() => {
                 <span>在{{ FILE_MANAGER_LABEL }}中打开工作空间目录</span>
               </button>
               <div class="dropdown-sep" />
-              <button class="dropdown-item" @click="openMenu = null; applyTheme('dark')">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <span class="theme-swatch" style="background: #1e1f22" />
-                  <span>{{ t('themeDark') }}</span>
-                </span>
-                <IdeIcon v-if="theme === 'dark'" name="check" :size="12" />
-              </button>
               <button class="dropdown-item" @click="openMenu = null; applyTheme('light')">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
+                <span style="display: inline-flex; align-items: center; gap: 7px">
                   <span class="theme-swatch" style="background: #ffffff" />
                   <span>{{ t('themeLight') }}</span>
                 </span>
-                <IdeIcon v-if="theme === 'light'" name="check" :size="12" />
+                <span v-if="theme === 'light'" class="shortcut-hint">✓</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; applyTheme('dark')">
+                <span style="display: inline-flex; align-items: center; gap: 7px">
+                  <span class="theme-swatch" style="background: #1c1c1e" />
+                  <span>{{ t('themeDark') }}</span>
+                </span>
+                <span v-if="theme === 'dark'" class="shortcut-hint">✓</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; applyTheme('eyecare')">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <span class="theme-swatch" style="background: #cce8cf" />
+                <span style="display: inline-flex; align-items: center; gap: 7px">
+                  <span class="theme-swatch" style="background: #dcece1" />
                   <span>{{ t('themeEyecare') }}</span>
                 </span>
-                <IdeIcon v-if="theme === 'eyecare'" name="check" :size="12" />
+                <span v-if="theme === 'eyecare'" class="shortcut-hint">✓</span>
               </button>
               <div class="dropdown-sep" />
               <div class="dropdown-lang-group">
@@ -7213,7 +7243,7 @@ onBeforeUnmount(() => {
                     @click="openMenu = null; setLocale(item.code)"
                   >
                     <span data-i18n-skip>{{ item.nativeName }}</span>
-                    <IdeIcon v-if="locale === item.code" name="check" :size="12" />
+                    <span v-if="locale === item.code" class="shortcut-hint">✓</span>
                   </button>
                 </div>
               </div>
@@ -7250,7 +7280,7 @@ onBeforeUnmount(() => {
               </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
-                <span>🔄 检查更新与版本信息...</span>
+                <span>检查更新与版本信息...</span>
                 <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
               </button>
               <button
@@ -7262,7 +7292,7 @@ onBeforeUnmount(() => {
                   ohosPrivacyModalOpen = true;
                 "
               >
-                <span>🛡️ 隐私政策与鸿蒙合规说明...</span>
+                <span>隐私政策与鸿蒙合规说明...</span>
                 <span class="shortcut-hint">{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }}</span>
               </button>
             </div>
@@ -7270,10 +7300,9 @@ onBeforeUnmount(() => {
         </nav>
       </div>
 
-      <!-- Centered Pacer Run Widget -->
+      <!-- Centered Apple Floating Context & Run Capsule -->
       <div class="header-center">
         <div class="run-widget">
-          <!-- Workspace Project Switcher docked immediately left of Data Source -->
           <div class="menu-trigger" @click.stop>
             <button
               class="project-switcher in-run-widget"
@@ -7287,11 +7316,11 @@ onBeforeUnmount(() => {
               <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
                 {{ activeProject?.name || '默认项目' }}
               </span>
-              <span style="opacity: 0.65; font-size: 10px">▾</span>
+              <span style="opacity: 0.55; font-size: 10px">▾</span>
             </button>
 
             <div v-if="openMenu === 'project'" class="dropdown-menu" style="min-width: 245px">
-              <div style="padding: 4px 10px; font-size: 10.5px; color: var(--text-secondary)">
+              <div style="padding: 4px 10px; font-size: 11px; color: var(--text-muted)">
                 切换工作区项目
               </div>
               <button
@@ -7313,20 +7342,14 @@ onBeforeUnmount(() => {
               </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; openProjectModal(null)">
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <IdeIcon name="project-add" :size="14" />
-                  {{ t('newProject') }}
-                </span>
+                <span>{{ t('newProject') }}</span>
               </button>
               <button
                 v-if="activeProject"
                 class="dropdown-item"
                 @click="openMenu = null; openProjectModal(activeProject)"
               >
-                <span style="display: inline-flex; align-items: center; gap: 6px">
-                  <IdeIcon name="edit" :size="13" />
-                  {{ t('manageProject') }}
-                </span>
+                <span>{{ t('manageProject') }}</span>
               </button>
             </div>
           </div>
@@ -7337,7 +7360,7 @@ onBeforeUnmount(() => {
             v-if="activeProfile"
             class="conn-status-dot"
             :class="connHealthByProfile[activeProfile.id]?.status ?? 'unknown'"
-            style="margin-left: 4px"
+            style="margin-left: 5px"
             :title="connHealthTooltip(activeProfile)"
           />
           <select
@@ -7394,7 +7417,6 @@ onBeforeUnmount(() => {
             :title="`${activeTab?.cursor.selectedText.trim() ? t('runSelected') : t('runCurrent')} (${keymap.getDisplay('runCurrent')})`"
             @click="runActiveEditor(false)"
           >
-            <IdeIcon name="run" :size="13" />
             <span>
               {{
                 activeTab?.cursor.selectedText.trim()
@@ -7407,12 +7429,12 @@ onBeforeUnmount(() => {
           </button>
 
           <button
-            class="icon-btn"
+            class="icon-btn compact"
             :disabled="busy || !activeProfile || !activeTab"
             :title="`${t('runAll')} (${keymap.getDisplay('runAll')})`"
             @click="runActiveEditor(true)"
           >
-            <IdeIcon name="run-all" :size="13" color="var(--run-green-bright)" />
+            全部
           </button>
 
           <button
@@ -7421,122 +7443,71 @@ onBeforeUnmount(() => {
             :title="`停止正在执行的查询 (${keymap.getDisplay('cancelQuery')})`"
             @click="handleCancelRunningQuery"
           >
-            <span>■ 停止</span>
+            <span>停止</span>
             <span style="font-family: var(--font-mono)">{{ (queryElapsedMs / 1000).toFixed(1) }}s</span>
           </button>
-
-          <select
-            :value="queryTimeoutSec"
-            class="field"
-            style="width: auto; padding: 2px 5px; font-size: 11px; height: 24px"
-            title="单次 SQL 执行超时限制（超时自动取消并释放连接）"
-            @change="setQueryTimeoutSec(Number(($event.target as HTMLSelectElement).value) || 0)"
-          >
-            <option :value="0">超时: 不限</option>
-            <option :value="15">超时: 15s</option>
-            <option :value="30">超时: 30s</option>
-            <option :value="60">超时: 60s</option>
-            <option :value="300">超时: 5min</option>
-          </select>
-
-          <button
-            class="icon-btn"
-            :disabled="busy || !activeProfile || !activeTab"
-            :title="`${t('explainBtn')} · ${activeExplainMeta.dialectLabel} (${keymap.getDisplay('explainSql')})`"
-            @click="runExplainActive"
-          >
-            <IdeIcon name="explain" :size="14" />
-          </button>
-
-          <button
-            class="icon-btn"
-            :disabled="busy || !activeTab || isMarkdownTab"
-            :title="`${t('formatSql')} (${keymap.getDisplay('formatSql')})`"
-            @click="formatActiveSql"
-          >
-            <IdeIcon name="format" :size="14" />
-          </button>
-
-          <span class="run-widget-sep" />
-
-          <select
-            :value="maxRowsLimit === null ? '0' : String(maxRowsLimit)"
-            :title="`${t('maxRows')}（默认 100；与 sel + Tab 查询条数联动）`"
-            style="max-width: 82px"
-            @change="setMaxRowsLimit(($event.target as HTMLSelectElement).value)"
-          >
-            <option value="100">100 行</option>
-            <option value="500">500 行</option>
-            <option value="1000">1000 行</option>
-            <option value="5000">5000 行</option>
-            <option value="0">{{ t('unlimited') }}</option>
-          </select>
         </div>
       </div>
 
-      <!-- Right Global Actions -->
+      <!-- Right Global Actions (Pure Text, Calm Hierarchy) -->
       <div class="header-right">
         <button
-          class="icon-btn"
+          class="header-toggle-btn"
           :title="`随处搜索 (双击 Shift / ${keymap.getDisplay('searchEverywhere')})`"
           @click="activeModal = 'search'"
         >
-          <IdeIcon name="search" :size="14" />
-          <span class="shortcut-hint search-hint-text">Shift×2</span>
+          搜索
         </button>
+
         <button
-          class="icon-btn"
-          :title="`快捷键与 SQL 缩写模板 (${keymap.getDisplay('openKeymap')})`"
-          @click="openShortcutsModal('keymap')"
+          class="header-toggle-btn"
+          :class="{ active: rightTool !== null }"
+          :title="rightTool !== null ? '收起右侧检查器面板' : '展开右侧检查器面板（表结构 / 扩展）'"
+          @click="toggleRightInspector"
         >
-          <IdeIcon name="keyboard" :size="14" />
+          右侧栏
         </button>
+
         <div class="menu-trigger" @click.stop>
           <button
-            class="icon-btn"
-            :title="`切换界面主题（当前：${
-              theme === 'dark'
-                ? t('themeDark')
-                : theme === 'light'
-                  ? t('themeLight')
-                  : t('themeEyecare')
-            }）`"
+            class="header-toggle-btn"
+            :title="`切换界面外观（双击循环切换）`"
             @click="openMenu = openMenu === 'theme' ? null : 'theme'"
             @dblclick.stop="openMenu = null; cycleTheme()"
           >
-            <IdeIcon
-              :name="theme === 'dark' ? 'moon' : theme === 'light' ? 'sun' : 'leaf'"
-              :size="14"
-              :color="theme === 'eyecare' ? '#227a52' : ''"
-            />
+            {{
+              theme === 'light'
+                ? '浅色'
+                : theme === 'dark'
+                  ? '深色'
+                  : '护眼'
+            }}
           </button>
-          <div v-if="openMenu === 'theme'" class="dropdown-menu" style="left: auto; right: 0; min-width: 175px">
-            <button class="dropdown-item" @click="openMenu = null; applyTheme('dark')">
-              <span style="display: inline-flex; align-items: center; gap: 6px">
-                <span class="theme-swatch" style="background: #1e1f22" />
-                <IdeIcon name="moon" :size="13" />
-                <span>{{ t('themeDark') }}</span>
-              </span>
-              <IdeIcon v-if="theme === 'dark'" name="check" :size="12" />
-            </button>
+          <div v-if="openMenu === 'theme'" class="dropdown-menu align-right" style="min-width: 175px">
             <button class="dropdown-item" @click="openMenu = null; applyTheme('light')">
-              <span style="display: inline-flex; align-items: center; gap: 6px">
+              <span style="display: inline-flex; align-items: center; gap: 7px">
                 <span class="theme-swatch" style="background: #ffffff" />
-                <IdeIcon name="sun" :size="13" />
                 <span>{{ t('themeLight') }}</span>
               </span>
-              <IdeIcon v-if="theme === 'light'" name="check" :size="12" />
+              <span v-if="theme === 'light'" class="shortcut-hint">✓</span>
+            </button>
+            <button class="dropdown-item" @click="openMenu = null; applyTheme('dark')">
+              <span style="display: inline-flex; align-items: center; gap: 7px">
+                <span class="theme-swatch" style="background: #1c1c1e" />
+                <span>{{ t('themeDark') }}</span>
+              </span>
+              <span v-if="theme === 'dark'" class="shortcut-hint">✓</span>
             </button>
             <button class="dropdown-item" @click="openMenu = null; applyTheme('eyecare')">
-              <span style="display: inline-flex; align-items: center; gap: 6px">
-                <span class="theme-swatch" style="background: #cce8cf" />
-                <IdeIcon name="leaf" :size="13" color="#227a52" />
+              <span style="display: inline-flex; align-items: center; gap: 7px">
+                <span class="theme-swatch" style="background: #dcece1" />
                 <span>{{ t('themeEyecare') }}</span>
               </span>
-              <IdeIcon v-if="theme === 'eyecare'" name="check" :size="12" />
+              <span v-if="theme === 'eyecare'" class="shortcut-hint">✓</span>
             </button>
           </div>
         </div>
+
         <select
           class="lang-select-compact"
           :title="t('langLabel')"
@@ -7554,61 +7525,58 @@ onBeforeUnmount(() => {
             {{ item.nativeName }}
           </option>
         </select>
-        <button class="btn btn-sm" :title="t('newProject')" @click="openProjectModal(null)">
-          <IdeIcon name="project-add" :size="14" />
-          <span>{{ t('newProjectShort') }}</span>
-        </button>
+
         <button
           class="btn btn-primary btn-sm"
           :title="`打开数据源与连接配置 (${keymap.getDisplay('openDataSources')})`"
           @click="openConnectionModal(null)"
         >
-          <IdeIcon name="plus" :size="13" />
           <span>{{ t('newConnection') }}</span>
         </button>
       </div>
     </header>
 
-    <!-- ==================== 2. IDE Main Body ==================== -->
+    <!-- ==================== 2. IDE Main Body (Apple Sidebar + Workspace) ==================== -->
     <div class="ide-body">
-      <!-- Left 38px Tool Window Stripe -->
-      <aside class="tool-stripe left">
-        <button
-          class="stripe-btn"
-          :class="{ active: leftTool === 'database' }"
-          :title="`${t('toolDatabase')} (${keymap.getDisplay('toggleDbPanel')})`"
-          @click="toggleLeftTool('database')"
-        >
-          <IdeIcon name="database" :size="16" />
-          <span v-if="connections.length > 0" class="stripe-badge">{{ connections.length }}</span>
-        </button>
-        <button
-          v-if="filesDockSide === 'left'"
-          class="stripe-btn"
-          :class="{ active: leftTool === 'files' }"
-          :title="`${t('toolFiles')} (${keymap.getDisplay('toggleFilesPanel')})`"
-          @click="toggleLeftTool('files')"
-        >
-          <IdeIcon name="folder-open" :size="16" />
-        </button>
-        <button
-          class="stripe-btn"
-          :class="{ active: leftTool === 'snippets' }"
-          :title="t('toolSnippets')"
-          @click="toggleLeftTool('snippets')"
-        >
-          <IdeIcon name="snippets" :size="16" />
-        </button>
-      </aside>
-
-      <!-- Left Tool Window -->
+      <!-- Left Sidebar with Native Segmented Switcher (No Vertical Icon Rail) -->
       <section
         v-if="leftTool !== null"
         class="tool-window left"
         :style="{ width: `${leftWidth}px` }"
       >
+        <div class="sidebar-switcher-bar">
+          <div class="apple-segmented">
+            <button
+              class="apple-seg-btn"
+              :class="{ active: leftTool === 'database' }"
+              :title="`${t('toolDatabase')} (${keymap.getDisplay('toggleDbPanel')})`"
+              @click="leftTool = 'database'"
+            >
+              数据库<span v-if="connections.length > 0" class="sidebar-count-badge">{{ connections.length }}</span>
+            </button>
+            <button
+              v-if="filesDockSide === 'left'"
+              class="apple-seg-btn"
+              :class="{ active: leftTool === 'files' }"
+              :title="`${t('toolFiles')} (${keymap.getDisplay('toggleFilesPanel')})`"
+              @click="leftTool = 'files'"
+            >
+              文件
+            </button>
+            <button
+              class="apple-seg-btn"
+              :class="{ active: leftTool === 'snippets' }"
+              :title="t('toolSnippets')"
+              @click="leftTool = 'snippets'"
+            >
+              片段
+            </button>
+          </div>
+        </div>
+
         <DatabaseTree
           v-if="leftTool === 'database'"
+          style="flex: 1; min-height: 0"
           :projects="projects"
           :active-project-id="activeProjectId"
           :expanded-projects="expandedProjects"
@@ -7692,6 +7660,7 @@ onBeforeUnmount(() => {
         <FileExplorer
           v-else-if="leftTool === 'files' && filesDockSide === 'left'"
           ref="fileExplorerRef"
+          style="flex: 1; min-height: 0"
           :mounted-dir="mountedDir"
           :root-expanded="rootDirExpanded"
           :root-entries="workspaceEntries"
@@ -7723,10 +7692,9 @@ onBeforeUnmount(() => {
         />
 
         <!-- SQL Snippets Tool Window -->
-        <div v-else-if="leftTool === 'snippets'" style="display: flex; flex-direction: column; height: 100%">
+        <div v-else-if="leftTool === 'snippets'" style="display: flex; flex-direction: column; flex: 1; min-height: 0">
           <div class="tw-header">
             <span class="tw-title">
-              <IdeIcon name="snippets" :size="14" />
               <span class="tw-title-text">{{ t('toolSnippets') }}</span>
             </span>
             <div class="tw-actions" style="gap: 4px">
@@ -7735,21 +7703,21 @@ onBeforeUnmount(() => {
                 title="管理与自定义 SQL 缩写模板 (输入 sel 按 Tab 自动展开)"
                 @click="openShortcutsModal('templates')"
               >
-                缩写模板
+                缩写
               </button>
               <button
                 class="icon-btn compact"
                 title="保存当前选中/编辑器 SQL 为片段"
                 @click="saveCurrentAsSnippet"
               >
-                + 快存
+                快存
               </button>
               <button
                 class="icon-btn compact"
                 title="手动新建自定义代码片段"
                 @click="openNewSnippetForm"
               >
-                + 新建
+                新建
               </button>
               <button
                 class="icon-btn compact"
@@ -7767,10 +7735,10 @@ onBeforeUnmount(() => {
               </button>
               <button
                 class="icon-btn compact"
-                title="最小化 SQL 片段面板"
+                title="收起左侧栏"
                 @click="leftTool = null"
               >
-                <IdeIcon name="minimize" :size="13" />
+                收起
               </button>
             </div>
           </div>
@@ -7903,7 +7871,7 @@ onBeforeUnmount(() => {
 
       <!-- ==================== Center Editor + Services Split ==================== -->
       <main class="center-col">
-        <!-- Multi-tab Bar -->
+        <!-- Multi-tab Bar (Apple Safari-Style Capsule Tabs) -->
         <div class="editor-tabs-bar">
           <div
             v-for="tab in tabs"
@@ -7921,7 +7889,6 @@ onBeforeUnmount(() => {
             @contextmenu.prevent="openTabContextMenu($event, tab)"
             @auxclick.middle.prevent="closeEditorTab(tab.id)"
           >
-            <IdeIcon :name="tab.fileKind === 'markdown' ? 'md-file' : 'sql-file'" :size="13" />
             <span>{{ tab.title }}</span>
             <span v-if="isTabDirty(tab)" class="dirty-dot" title="未保存更改" />
             <button
@@ -7933,34 +7900,31 @@ onBeforeUnmount(() => {
               "
               @click.stop="closeEditorTab(tab.id)"
             >
-              <IdeIcon name="close" :size="11" />
+              ×
             </button>
           </div>
 
           <button
-            class="icon-btn"
-            style="margin: 3px 4px"
+            class="icon-btn compact"
             :title="`${t('newConsole')} (${keymap.getDisplay('newConsole')})`"
             @click="createNewConsoleTab('')"
           >
-            <IdeIcon name="plus" :size="14" />
+            + 新建
           </button>
           <button
-            class="icon-btn"
-            style="margin: 3px 2px"
+            class="icon-btn compact"
             :title="`${t('openFile')} (${keymap.getDisplay('openFile')})`"
             @click="openFileFromDialog"
           >
-            <IdeIcon name="folder-open" :size="14" />
+            打开
           </button>
           <span v-if="showDemoManual" class="demo-chip">
-            <button :title="t('openDemoMd')" style="display: inline-flex; align-items: center; gap: 4px" @click="openDemoMarkdownHandbook">
-              <IdeIcon name="md-file" :size="12" />
+            <button :title="t('openDemoMd')" @click="openDemoMarkdownHandbook">
               <span>示例手册</span>
             </button>
             <button
               :title="t('hideDemoManual')"
-              style="opacity: 0.7; font-weight: 700"
+              style="opacity: 0.65; font-weight: 600"
               @click.stop="setShowDemoManual(false)"
             >
               ×
@@ -7974,11 +7938,11 @@ onBeforeUnmount(() => {
               :title="
                 editorCollapsed
                   ? '展开 SQL 查询控制台编辑器'
-                  : '最小化 SQL 查询控制台编辑器（下方结果集/输出将自动占满空间）'
+                  : '收起 SQL 查询控制台编辑器（下方结果集/输出将自动占满空间）'
               "
               @click="toggleEditorMinimize"
             >
-              <IdeIcon :name="editorCollapsed ? 'chevron-down' : 'minimize'" :size="13" />
+              {{ editorCollapsed ? '展开' : '收起' }}
             </button>
           </div>
         </div>
@@ -7995,7 +7959,6 @@ onBeforeUnmount(() => {
                 :title="`${t('runSelected')} (${activeTab.cursor.selectedChars} 字符 · ${keymap.getDisplay('runCurrent')})`"
                 @click="runActiveEditor(false)"
               >
-                <IdeIcon name="run" :size="11" />
                 {{ locale === 'zh-CN' ? '执行选中' : 'Run Sel' }} ({{ activeTab.cursor.selectedChars }})
               </button>
               <button
@@ -8009,31 +7972,26 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-if="isMarkdownTab">
-              <div
-                style="
-                  display: inline-flex;
-                  border: 1px solid var(--border);
-                  border-radius: 5px;
-                  overflow: hidden;
-                  flex-shrink: 0;
-                "
-              >
+              <div class="apple-segmented" style="flex: 0 0 auto; width: auto">
                 <button
-                  class="icon-btn compact"
+                  class="apple-seg-btn"
+                  style="flex: 0 0 auto; padding: 0 9px; height: 22px; font-size: 11.5px"
                   :class="{ active: activeTab.mdViewMode === 'source' }"
                   @click="activeTab.mdViewMode = 'source'"
                 >
                   {{ t('mdSourceOnly') }}
                 </button>
                 <button
-                  class="icon-btn compact"
+                  class="apple-seg-btn"
+                  style="flex: 0 0 auto; padding: 0 9px; height: 22px; font-size: 11.5px"
                   :class="{ active: activeTab.mdViewMode === 'split' }"
                   @click="activeTab.mdViewMode = 'split'"
                 >
                   {{ t('mdSplitPreview') }}
                 </button>
                 <button
-                  class="icon-btn compact"
+                  class="apple-seg-btn"
+                  style="flex: 0 0 auto; padding: 0 9px; height: 22px; font-size: 11.5px"
                   :class="{ active: activeTab.mdViewMode === 'preview' }"
                   @click="activeTab.mdViewMode = 'preview'"
                 >
@@ -8043,12 +8001,12 @@ onBeforeUnmount(() => {
 
               <select
                 v-if="activeMdBlocks.length > 0"
-                class="field"
-                style="width: auto; max-width: 220px; padding: 2px 6px; font-size: 11px; flex-shrink: 0"
+                class="subbar-select"
+                style="max-width: 220px"
                 @change="onMdBlockJump"
               >
                 <option value="-1">
-                  {{ t('mdSqlBlocks') }} ({{ activeMdBlocks.length }}) — 选择跳转
+                  {{ t('mdSqlBlocks') }} ({{ activeMdBlocks.length }}) — 跳转
                 </option>
                 <option v-for="blk in activeMdBlocks" :key="blk.index" :value="blk.index">
                   #{{ blk.index + 1 }} {{ blk.title || blk.language }} (L{{ blk.startLine }}-L{{ blk.endLine }})
@@ -8072,14 +8030,24 @@ onBeforeUnmount(() => {
                 {{
                   activeTab.path ||
                   (consoleScratchPaths[activeTab.id]
-                    ? `工作空间临时脚本: ${consoleScratchPaths[activeTab.id]}`
-                    : `临时查询控制台（按 ${keymap.getDisplay('saveFile')} 可保存为 .sql / .md）`)
+                    ? `临时脚本: ${consoleScratchPaths[activeTab.id]}`
+                    : `临时查询控制台（${keymap.getDisplay('saveFile')} 保存）`)
                 }}
               </span>
             </template>
           </div>
 
           <div class="subbar-group subbar-right">
+            <button
+              v-if="!isMarkdownTab"
+              class="icon-btn compact"
+              :disabled="busy || !activeTab"
+              :title="`${t('formatSql')} (${keymap.getDisplay('formatSql')})`"
+              @click="formatActiveSql"
+            >
+              格式化
+            </button>
+
             <div class="explain-split-wrap" @click.stop>
               <button
                 class="btn btn-sm explain-gen-btn"
@@ -8087,7 +8055,6 @@ onBeforeUnmount(() => {
                 :title="`按当前数据源方言 (${activeExplainMeta.dialectLabel}) 在新控制台生成对应执行计划 SQL`"
                 @click="handleGenerateExplainPlan('standard', 'new-console')"
               >
-                <IdeIcon name="explain" :size="12" />
                 <span>{{ t('genExplainPlanBtn') }}</span>
                 <span class="explain-dialect-tag">{{ activeExplainMeta.dialectLabel }}</span>
               </button>
@@ -8165,24 +8132,50 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <select
+              :value="maxRowsLimit === null ? '0' : String(maxRowsLimit)"
+              class="subbar-select"
+              :title="`${t('maxRows')}（默认 100；与 sel + Tab 查询条数联动）`"
+              @change="setMaxRowsLimit(($event.target as HTMLSelectElement).value)"
+            >
+              <option value="100">100 行</option>
+              <option value="500">500 行</option>
+              <option value="1000">1000 行</option>
+              <option value="5000">5000 行</option>
+              <option value="0">{{ t('unlimited') }}</option>
+            </select>
+
+            <select
+              :value="queryTimeoutSec"
+              class="subbar-select"
+              title="单次 SQL 执行超时限制（超时自动取消并释放连接）"
+              @change="setQueryTimeoutSec(Number(($event.target as HTMLSelectElement).value) || 0)"
+            >
+              <option :value="0">超时: 不限</option>
+              <option :value="15">15s</option>
+              <option :value="30">30s</option>
+              <option :value="60">60s</option>
+              <option :value="300">5min</option>
+            </select>
+
             <div
               v-if="activeProfile && !isRedisProfile(activeProfile) && !isMarkdownTab"
               class="tx-bar-group"
             >
               <button
-                class="btn btn-sm"
-                :class="{ 'btn-primary': activeTxStatus.manualMode }"
+                class="icon-btn compact"
+                :class="{ active: activeTxStatus.manualMode }"
                 title="切换当前连接会话的事务模式：自动提交 (Auto) / 手动提交 (Manual)"
                 @click="handleToggleTransactionMode"
               >
-                Tx: {{ activeTxStatus.manualMode ? '手动' : '自动' }}
+                事务: {{ activeTxStatus.manualMode ? '手动' : '自动' }}
               </button>
               <template v-if="activeTxStatus.manualMode || activeTxStatus.inTransaction">
                 <span v-if="activeTxStatus.inTransaction" class="pill pill-test">
                   未提交 {{ activeTxStatus.pendingStatements }}
                 </span>
                 <button
-                  class="btn btn-sm"
+                  class="icon-btn compact"
                   style="color: var(--run-green-bright)"
                   :disabled="!activeTxStatus.inTransaction || busy"
                   title="提交当前手动事务 (COMMIT)"
@@ -8191,7 +8184,7 @@ onBeforeUnmount(() => {
                   Commit
                 </button>
                 <button
-                  class="btn btn-sm"
+                  class="icon-btn compact"
                   style="color: var(--prod)"
                   :disabled="!activeTxStatus.inTransaction || busy"
                   title="回滚当前手动事务 (ROLLBACK)"
@@ -8203,21 +8196,21 @@ onBeforeUnmount(() => {
             </div>
 
             <button
-              class="btn btn-sm"
+              class="icon-btn compact"
               :disabled="!activeTab"
               title="将当前选中或光标所在的 SQL 添加到指定文档（附用途描述）"
               @click="handleArchiveEditorSql"
             >
-              <IdeIcon name="doc-add" :size="12" /> 存入文档
+              存入文档
             </button>
 
             <button
-              class="btn btn-sm"
-              :class="{ 'btn-primary': Boolean(splitTab) }"
+              class="icon-btn compact"
+              :class="{ active: Boolean(splitTab) }"
               title="开启 / 关闭右侧分屏对比编辑器"
               @click="toggleSplitEditor"
             >
-              ⧉ 分屏
+              分屏
             </button>
 
             <span
@@ -8234,11 +8227,11 @@ onBeforeUnmount(() => {
               title="点击查看 SQL 静态检查详情"
               @click="openServiceTab('problems')"
             >
-              AST: {{ astAnalysis.overallKind }}
+              {{ astAnalysis.overallKind }}
               <template
                 v-if="astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
               >
-                · ⚠ {{ astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) }}
+                · {{ astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) }} 项提示
               </template>
             </span>
 
@@ -8248,15 +8241,7 @@ onBeforeUnmount(() => {
               title="在文件树中定位当前文件"
               @click="locateFileInTreeByPath(activeTab.path || consoleScratchPaths[activeTab.id])"
             >
-              <IdeIcon name="locate" :size="13" />
-            </button>
-            <button
-              v-if="activeTab.path || consoleScratchPaths[activeTab.id]"
-              class="icon-btn compact"
-              :title="`在${FILE_MANAGER_LABEL}中打开所在位置`"
-              @click="handleRevealInExplorer(activeTab.path || consoleScratchPaths[activeTab.id])"
-            >
-              <IdeIcon name="reveal" :size="13" />
+              定位
             </button>
 
             <button
@@ -8264,7 +8249,6 @@ onBeforeUnmount(() => {
               :disabled="!isTabDirty(activeTab) && Boolean(activeTab.path)"
               @click="saveActiveTab(false)"
             >
-              <IdeIcon name="save" :size="12" />
               {{ t('btnSave') }}
             </button>
           </div>
@@ -8272,7 +8256,7 @@ onBeforeUnmount(() => {
 
         <!-- PROD Environment Guard Banner -->
         <div v-if="activeTab && activeProfile?.env === 'PROD'" class="prod-env-ribbon">
-          <span>⚠ 当前连接属于 <strong>PROD 生产环境</strong>（{{ activeProfile.name }}），DML/DDL 变更将强制弹出二次确认</span>
+          <span>当前连接属于 <strong>PROD 生产环境</strong>（{{ activeProfile.name }}），DML/DDL 变更将弹出二次确认</span>
           <span style="opacity: 0.85">{{ activeTab.dbName ? `目标库: ${activeTab.dbName}` : '' }}</span>
         </div>
 
@@ -8380,20 +8364,20 @@ onBeforeUnmount(() => {
                       :disabled="busy || !activeProfile"
                       @click="runMarkdownBlock(seg.block)"
                     >
-                      <IdeIcon name="run" :size="11" /> {{ t('runBlock') }}
+                      {{ t('runBlock') }}
                     </button>
                     <button
                       class="cm-md-sql-lens-btn secondary"
                       :disabled="busy || !activeProfile"
                       @click="explainMarkdownBlock(seg.block)"
                     >
-                      <IdeIcon name="explain" :size="11" /> EXPLAIN
+                      EXPLAIN
                     </button>
                     <button
                       class="cm-md-sql-lens-btn secondary"
                       @click="openMarkdownBlockInConsole(seg.block)"
                     >
-                      ⧉ 控制台打开
+                      控制台打开
                     </button>
                     <button
                       class="cm-md-sql-lens-btn secondary"
@@ -8448,7 +8432,7 @@ onBeforeUnmount(() => {
                   title="执行分屏编辑器当前 SQL"
                   @click="runSplitEditor(false)"
                 >
-                  ▶ 运行
+                  运行
                 </button>
                 <button
                   class="icon-btn compact"
@@ -8485,10 +8469,7 @@ onBeforeUnmount(() => {
 
         <!-- Empty Editor State (when all console / file tabs are closed) -->
         <div v-else class="editor-empty-workspace">
-          <div style="display: inline-flex; align-items: center; gap: 10px">
-            <span class="brand-logo" style="width: 30px; height: 30px; font-size: 16px">P</span>
-            <span class="editor-empty-title">没有打开的 SQL 控制台或文档</span>
-          </div>
+          <span class="editor-empty-title">没有打开的 SQL 控制台或文档</span>
           <div class="editor-empty-shortcuts">
             <span>新建查询控制台</span>
             <span><kbd>{{ keymap.getDisplay('newConsole') }}</kbd></span>
@@ -8501,11 +8482,9 @@ onBeforeUnmount(() => {
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap">
             <button class="btn btn-primary btn-sm" @click="createNewConsoleTab('')">
-              <IdeIcon name="plus" :size="13" />
               新建查询控制台
             </button>
             <button class="btn btn-sm" @click="openFileFromDialog">
-              <IdeIcon name="folder-open" :size="13" />
               打开本地文件
             </button>
             <button
@@ -8513,7 +8492,6 @@ onBeforeUnmount(() => {
               class="btn btn-sm"
               @click="reopenLastClosedTab"
             >
-              <IdeIcon name="refresh" :size="13" />
               恢复刚关闭的标签页
             </button>
           </div>
@@ -8522,16 +8500,16 @@ onBeforeUnmount(() => {
 
         <!-- Placeholder when both SQL Console and Bottom Services Panel are minimized -->
         <div v-if="editorCollapsed && !bottomVisible" class="center-both-minimized">
-          <div class="center-both-minimized-title">SQL 查询控制台与底部结果面板均已最小化</div>
+          <div class="center-both-minimized-title">SQL 查询控制台与底部结果面板均已收起</div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: center">
             <button class="btn btn-primary btn-sm" @click="setEditorCollapsed(false)">
-              <IdeIcon name="sql-file" :size="12" /> 展开 SQL 控制台
+              展开 SQL 控制台
             </button>
             <button class="btn btn-sm" @click="openServiceTab('result')">
-              <IdeIcon name="table" :size="12" /> 展开结果集
+              展开结果集
             </button>
             <button class="btn btn-sm" @click="openServiceTab('output')">
-              <IdeIcon name="bolt" :size="12" /> 展开控制台输出
+              展开控制台输出
             </button>
           </div>
         </div>
@@ -8615,15 +8593,46 @@ onBeforeUnmount(() => {
         @mousedown="startResize('right', $event)"
       />
 
-      <!-- Right Tool Window (Files [default] / Structure & Indexes / Extension Slots) -->
+      <!-- Right Inspector Window (Apple Segmented Switcher, No Vertical Icon Rail) -->
       <section
         v-if="rightTool !== null"
         class="tool-window right"
         :style="{ width: `${rightWidth}px` }"
       >
+        <div class="sidebar-switcher-bar">
+          <div class="apple-segmented">
+            <button
+              v-if="filesDockSide === 'right'"
+              class="apple-seg-btn"
+              :class="{ active: rightTool === 'files' }"
+              :title="`${t('toolFiles')} (${keymap.getDisplay('toggleFilesPanel')})`"
+              @click="rightTool = 'files'"
+            >
+              文件
+            </button>
+            <button
+              class="apple-seg-btn"
+              :class="{ active: rightTool === 'structure' }"
+              :title="t('toolStructure')"
+              @click="rightTool = 'structure'"
+            >
+              表结构
+            </button>
+            <button
+              class="apple-seg-btn"
+              :class="{ active: rightTool === 'extensions' }"
+              :title="t('toolExtensions')"
+              @click="rightTool = 'extensions'"
+            >
+              扩展
+            </button>
+          </div>
+        </div>
+
         <FileExplorer
           v-if="rightTool === 'files' && filesDockSide === 'right'"
           ref="fileExplorerRef"
+          style="flex: 1; min-height: 0"
           :mounted-dir="mountedDir"
           :root-expanded="rootDirExpanded"
           :root-entries="workspaceEntries"
@@ -8657,7 +8666,7 @@ onBeforeUnmount(() => {
         <!-- Structure & Indexes Inspector -->
         <template v-else-if="rightTool === 'structure'">
           <div class="tw-header">
-            <span>{{ t('toolStructure') }}</span>
+            <span class="tw-title">{{ t('toolStructure') }}</span>
             <div class="tw-actions" style="gap: 4px">
               <template v-if="inspectedTable">
               <template
@@ -8729,10 +8738,10 @@ onBeforeUnmount(() => {
               </template>
               <button
                 class="icon-btn compact"
-                title="最小化结构与索引面板"
+                title="收起右侧检查器面板"
                 @click="rightTool = null"
               >
-                <IdeIcon name="minimize" :size="13" />
+                收起
               </button>
             </div>
           </div>
@@ -8744,43 +8753,43 @@ onBeforeUnmount(() => {
             <template v-else>
               <div
                 style="
-                  padding: 6px 8px;
-                  margin-bottom: 8px;
-                  background: var(--bg-chrome);
+                  padding: 8px 10px;
+                  margin-bottom: 10px;
+                  background: var(--bg-elevated);
                   border: 1px solid var(--border);
-                  border-radius: 6px;
+                  border-radius: 9px;
                   font-size: 12px;
                 "
               >
-                <div style="display: flex; align-items: center; gap: 6px; font-weight: 700; font-family: var(--font-mono)">
+                <div style="display: flex; align-items: center; gap: 6px; font-weight: 600; font-family: var(--font-mono)">
                   <span>{{ inspectedTable.dbName }}.{{ inspectedTable.tableName }}</span>
                   <span v-if="inspectedIsView" class="tree-view-badge">视图</span>
                 </div>
-                <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px">
+                <div style="font-size: 11px; color: var(--text-secondary); margin-top: 3px">
                   {{ t('columnsLabel') }}: {{ inspectedColumns.length }} ·
                   {{ t('indexesLabel') }}: {{ inspectedIndexes.length }}
                 </div>
               </div>
 
-              <div style="font-size: 11px; font-weight: 700; color: var(--text-secondary); margin: 8px 2px 4px">
+              <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 8px 2px 4px">
                 {{ t('columnsLabel') }} ({{ inspectedColumns.length }})
               </div>
               <div
                 v-for="col in inspectedColumns"
                 :key="col.name"
                 style="
-                  padding: 4px 6px;
+                  padding: 5px 6px;
                   border-bottom: 1px solid var(--border-subtle);
-                  font-size: 11.5px;
+                  font-size: 12px;
                 "
               >
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
-                  <div style="min-width: 0; overflow: hidden; text-overflow: ellipsis">
-                    <IdeIcon v-if="col.isPrimaryKey" name="key" :size="12" style="margin-right: 4px" />
+                  <div style="display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis">
+                    <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
                     <span style="font-family: var(--font-mono)">{{ col.name }}</span>
                   </div>
                   <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0">
-                    <span style="color: var(--text-secondary); font-family: var(--font-mono); font-size: 10.5px">
+                    <span style="color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px">
                       {{ col.dataType }}
                     </span>
                     <span
@@ -8794,7 +8803,7 @@ onBeforeUnmount(() => {
                 <div
                   v-if="col.defaultValue || col.comment"
                   style="
-                    font-size: 10.5px;
+                    font-size: 11px;
                     color: var(--text-muted);
                     margin-top: 2px;
                     display: flex;
@@ -8809,12 +8818,12 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div style="font-size: 11px; font-weight: 700; color: var(--text-secondary); margin: 12px 2px 4px">
+              <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 12px 2px 4px">
                 {{ t('indexesLabel') }} ({{ inspectedIndexes.length }})
               </div>
               <div
                 v-if="inspectedIndexes.length === 0"
-                style="font-size: 11px; color: var(--text-muted); padding: 4px 6px"
+                style="font-size: 11.5px; color: var(--text-muted); padding: 4px 6px"
               >
                 无额外索引或驱动暂未返回索引信息
               </div>
@@ -8824,24 +8833,24 @@ onBeforeUnmount(() => {
                 style="
                   padding: 5px 6px;
                   border-bottom: 1px solid var(--border-subtle);
-                  font-size: 11.5px;
+                  font-size: 12px;
                 "
               >
                 <div style="display: flex; align-items: center; gap: 5px">
                   <span v-if="idx.unique" class="pill pill-dev">{{ t('uniqueLabel') }}</span>
                   <span style="font-family: var(--font-mono); font-weight: 600">{{ idx.name }}</span>
                 </div>
-                <div style="font-size: 10.5px; color: var(--text-secondary); font-family: var(--font-mono); margin-top: 2px">
+                <div style="font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); margin-top: 2px">
                   ({{ idx.columns.join(', ') }})
                 </div>
               </div>
 
-              <div style="font-size: 11px; font-weight: 700; color: var(--text-secondary); margin: 12px 2px 4px">
+              <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 12px 2px 4px">
                 外键关联 ({{ inspectedForeignKeys.length }})
               </div>
               <div
                 v-if="inspectedForeignKeys.length === 0"
-                style="font-size: 11px; color: var(--text-muted); padding: 4px 6px"
+                style="font-size: 11.5px; color: var(--text-muted); padding: 4px 6px"
               >
                 无外键约束
               </div>
@@ -8851,13 +8860,13 @@ onBeforeUnmount(() => {
                 style="
                   padding: 5px 6px;
                   border-bottom: 1px solid var(--border-subtle);
-                  font-size: 11.5px;
+                  font-size: 12px;
                 "
               >
                 <div style="font-family: var(--font-mono); font-weight: 600">
-                  🔗 {{ fk.columnName }} → {{ fk.referencedTable }}.{{ fk.referencedColumn }}
+                  {{ fk.columnName }} → {{ fk.referencedTable }}.{{ fk.referencedColumn }}
                 </div>
-                <div style="font-size: 10.5px; color: var(--text-secondary); margin-top: 2px">
+                <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px">
                   {{ fk.name }}
                   <template v-if="fk.onDelete"> · ON DELETE {{ fk.onDelete }}</template>
                   <template v-if="fk.onUpdate"> · ON UPDATE {{ fk.onUpdate }}</template>
@@ -8871,7 +8880,6 @@ onBeforeUnmount(() => {
         <template v-else-if="rightTool === 'extensions'">
           <div class="tw-header">
             <span class="tw-title">
-              <IdeIcon name="extensions" :size="14" />
               <span class="tw-title-text">{{ t('extModalTitle') }}</span>
             </span>
             <div class="tw-actions">
@@ -8880,14 +8888,14 @@ onBeforeUnmount(() => {
                 title="重新扫描本地扩展插件"
                 @click="refreshLocalPlugins"
               >
-                <IdeIcon name="refresh" :size="13" />
+                刷新
               </button>
               <button
                 class="icon-btn compact"
-                title="最小化扩展能力面板"
+                title="收起右侧检查器面板"
                 @click="rightTool = null"
               >
-                <IdeIcon name="minimize" :size="13" />
+                收起
               </button>
             </div>
           </div>
@@ -8898,10 +8906,10 @@ onBeforeUnmount(() => {
             <!-- 1. Local Workspace JSON Plugin Pack -->
             <div
               style="
-                padding: 8px 10px;
+                padding: 10px 12px;
                 border: 1px solid var(--border);
-                border-radius: 6px;
-                background: var(--bg-chrome);
+                border-radius: 10px;
+                background: var(--bg-elevated);
                 margin-bottom: 10px;
               "
             >
@@ -8955,14 +8963,14 @@ onBeforeUnmount(() => {
                   v-for="plg in localPlugins"
                   :key="plg.id"
                   style="
-                    padding: 6px 8px;
+                    padding: 8px 10px;
                     border: 1px solid var(--border);
-                    border-radius: 5px;
-                    background: var(--bg-editor);
+                    border-radius: 8px;
+                    background: var(--bg-chrome);
                   "
                 >
                   <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
-                    <strong style="font-size: 11.5px; overflow: hidden; text-overflow: ellipsis">
+                    <strong style="font-size: 12px; overflow: hidden; text-overflow: ellipsis">
                       {{ plg.name }}
                     </strong>
                     <span class="pill pill-neutral">v{{ plg.version || '1.0' }}</span>
@@ -8986,14 +8994,14 @@ onBeforeUnmount(() => {
             <!-- 2. Native Rust Trait Extension Hooks -->
             <div
               style="
-                padding: 8px 10px;
+                padding: 10px 12px;
                 border: 1px solid var(--border);
-                border-radius: 6px;
-                background: var(--bg-chrome);
+                border-radius: 10px;
+                background: var(--bg-elevated);
                 margin-bottom: 8px;
               "
             >
-              <div style="font-weight: 700; margin-bottom: 6px">Rust 内核 Trait 扩展接口</div>
+              <div style="font-weight: 600; margin-bottom: 6px">Rust 内核 Trait 扩展接口</div>
               <div
                 style="
                   font-family: var(--font-mono);
@@ -9012,14 +9020,14 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="extensions.length > 0">
-              <div style="font-weight: 700; margin-bottom: 6px">已启用内核插件</div>
+              <div style="font-weight: 600; margin-bottom: 6px">已启用内核插件</div>
               <div
                 v-for="ext in extensions"
                 :key="ext.id"
                 style="
-                  padding: 7px 8px;
+                  padding: 8px 10px;
                   border: 1px solid var(--border);
-                  border-radius: 6px;
+                  border-radius: 8px;
                   margin-bottom: 6px;
                 "
               >
@@ -9032,41 +9040,13 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-            <div v-else style="font-size: 11px; color: var(--text-muted)">
+            <div v-else style="font-size: 11.5px; color: var(--text-muted)">
               当前未启用编译期内核插件（纯原生独立运行模式）。
             </div>
           </div>
         </template>
       </section>
 
-      <!-- Right 38px Tool Window Stripe -->
-      <aside class="tool-stripe right">
-        <button
-          v-if="filesDockSide === 'right'"
-          class="stripe-btn"
-          :class="{ active: rightTool === 'files' }"
-          :title="`${t('toolFiles')} (${keymap.getDisplay('toggleFilesPanel')})`"
-          @click="toggleRightTool('files')"
-        >
-          <IdeIcon name="folder-open" :size="16" />
-        </button>
-        <button
-          class="stripe-btn"
-          :class="{ active: rightTool === 'structure' }"
-          :title="t('toolStructure')"
-          @click="toggleRightTool('structure')"
-        >
-          <IdeIcon name="structure" :size="16" />
-        </button>
-        <button
-          class="stripe-btn"
-          :class="{ active: rightTool === 'extensions' }"
-          :title="t('toolExtensions')"
-          @click="toggleRightTool('extensions')"
-        >
-          <IdeIcon name="extensions" :size="16" />
-        </button>
-      </aside>
       <!-- Tablet / Phone Slide-over Backdrop -->
       <div
         v-if="isTabletViewport && (leftTool !== null || rightTool !== null)"
@@ -9085,7 +9065,6 @@ onBeforeUnmount(() => {
         :class="{ active: mobilePane === 'database' }"
         @click="selectMobilePane('database')"
       >
-        <IdeIcon name="database" :size="16" />
         <span>数据库</span>
       </button>
       <button
@@ -9093,7 +9072,6 @@ onBeforeUnmount(() => {
         :class="{ active: mobilePane === 'editor' }"
         @click="selectMobilePane('editor')"
       >
-        <IdeIcon name="sql-file" :size="16" />
         <span>编辑器</span>
       </button>
       <button
@@ -9101,7 +9079,6 @@ onBeforeUnmount(() => {
         :class="{ active: mobilePane === 'results' }"
         @click="selectMobilePane('results')"
       >
-        <IdeIcon name="table" :size="16" />
         <span>结果集</span>
       </button>
       <button
@@ -9109,19 +9086,17 @@ onBeforeUnmount(() => {
         :class="{ active: mobilePane === 'files' }"
         @click="selectMobilePane('files')"
       >
-        <IdeIcon name="folder-open" :size="16" />
         <span>文件</span>
       </button>
       <button
         class="mobile-nav-btn"
         @click="openConnectionModal(null)"
       >
-        <IdeIcon name="plus" :size="16" />
         <span>连接</span>
       </button>
     </nav>
 
-    <!-- ==================== 3. Bottom 24px JetBrains Status Bar ==================== -->
+    <!-- ==================== 3. Bottom 26px Calm Status Bar ==================== -->
     <footer class="ide-statusbar">
       <div class="status-left">
         <span
@@ -9139,7 +9114,7 @@ onBeforeUnmount(() => {
           {{ activeProfile.env }}
         </span>
         <span class="status-msg" :class="{ error: statusIsError }" :title="statusMessage">
-          {{ busy ? '⏳ 正在执行... ' : '' }}{{ statusMessage }}
+          {{ busy ? '正在执行... ' : '' }}{{ statusMessage }}
         </span>
       </div>
 
@@ -9156,9 +9131,8 @@ onBeforeUnmount(() => {
             "
             @click="jumpToActiveInsertPair"
           >
-            <IdeIcon name="column" :size="12" />
             <template v-if="activeTab.cursor.insertPair.isOverflow">
-              ⚠ 超出列数 #{{ activeTab.cursor.insertPair.columnIndex }}/{{ activeTab.cursor.insertPair.columnCount }}
+              超出列数 #{{ activeTab.cursor.insertPair.columnIndex }}/{{ activeTab.cursor.insertPair.columnCount }}
             </template>
             <template v-else>
               {{ activeTab.cursor.insertPair.tableName }}.{{ activeTab.cursor.insertPair.columnName }}
@@ -9255,7 +9229,6 @@ onBeforeUnmount(() => {
           title="点击开启/关闭 INSERT 语句值前的字段名内联提示"
           @click="toggleEditorInsertHints"
         >
-          <IdeIcon name="column" :size="12" />
           {{ editorInsertHints ? t('statusInsertHintsOn') : t('statusInsertHintsOff') }}
         </button>
 
@@ -9268,7 +9241,6 @@ onBeforeUnmount(() => {
           title="点击切换编辑器自动换行"
           @click="toggleEditorWordWrap"
         >
-          <IdeIcon name="wrap" :size="12" />
           {{ editorWordWrap ? t('statusWrapOn') : t('statusWrapOff') }}
         </button>
 
@@ -9298,7 +9270,6 @@ onBeforeUnmount(() => {
           title="点击切换当前标签页只读/可写状态"
           @click="activeTab.readOnly = !activeTab.readOnly"
         >
-          <IdeIcon :name="activeTab.readOnly ? 'lock' : 'unlock'" :size="12" />
           {{ activeTab.readOnly ? t('statusReadOnly') : t('statusEditable') }}
         </button>
 
@@ -9309,7 +9280,7 @@ onBeforeUnmount(() => {
           class="status-widget"
           :style="
             updateCheckResult?.hasUpdate
-              ? { color: 'var(--accent)', fontWeight: 700 }
+              ? { color: 'var(--accent)', fontWeight: 600 }
               : undefined
           "
           :title="
@@ -9319,9 +9290,9 @@ onBeforeUnmount(() => {
           "
           @click="handleOpenUpdateModal(true)"
         >
-          <span v-if="checkingUpdate">⟳ 检测更新中...</span>
+          <span v-if="checkingUpdate">检测更新中...</span>
           <span v-else-if="updateCheckResult?.hasUpdate">
-            ⬆ 新版本 v{{ updateCheckResult.latestVersion }}
+            新版本 v{{ updateCheckResult.latestVersion }}
           </span>
           <span v-else>v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
         </button>
@@ -9519,8 +9490,8 @@ onBeforeUnmount(() => {
     >
       <div class="modal-card" style="width: min(620px, 94vw); max-height: 86vh">
         <div class="modal-header">
-          <span>🛡️ 隐私政策、用户协议与鸿蒙合规声明</span>
-          <button class="icon-btn" @click="ohosPrivacyModalOpen = false">✕</button>
+          <span>隐私政策、用户协议与鸿蒙合规声明</span>
+          <button class="icon-btn" @click="ohosPrivacyModalOpen = false">×</button>
         </div>
         <div class="modal-body" style="display: flex; flex-direction: column; gap: 10px">
           <div style="display: flex; gap: 6px; flex-wrap: wrap">

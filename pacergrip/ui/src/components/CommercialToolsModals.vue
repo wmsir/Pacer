@@ -910,7 +910,7 @@ watch(
   <div v-if="modalKind === 'data-diff'" class="modal-backdrop" @click.self="emit('close')">
     <div class="modal-card commercial-modal-card" style="width: min(1040px, 95vw)">
       <div class="modal-header">
-        <span>🧬 表数据内容对比与同步 SQL</span>
+        <span>表数据内容对比与同步 SQL</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
@@ -1153,7 +1153,7 @@ watch(
   <div v-else-if="modalKind === 'data-transfer'" class="modal-backdrop" @click.self="emit('close')">
     <div class="modal-card commercial-modal-card" style="width: min(980px, 95vw)">
       <div class="modal-header">
-        <span>🚚 跨库 / 跨引擎数据迁移向导</span>
+        <span>跨库 / 跨引擎数据迁移向导</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
@@ -1311,7 +1311,7 @@ watch(
   <div v-else-if="modalKind === 'data-dict'" class="modal-backdrop" @click.self="emit('close')">
     <div class="modal-card commercial-modal-card" style="width: min(980px, 95vw)">
       <div class="modal-header">
-        <span>📘 数据库数据字典生成与导出</span>
+        <span>数据库数据字典生成与导出</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 

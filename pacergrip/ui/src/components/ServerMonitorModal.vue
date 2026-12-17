@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { executeSql, type ConnectionProfile } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import { getEngineDisplayName, isConnectionProfileReadOnly } from '../utils/sqlTools';
 
 const props = defineProps<{
@@ -276,7 +275,7 @@ watch(
     <div class="modal-card" style="width: min(940px, 95vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 8px">
-          <span>📊 实例性能监控与活跃会话管理</span>
+          <span>实例性能监控与活跃会话管理</span>
           <span class="pill pill-neutral">
             {{ profile.name }} · {{ getEngineDisplayName(engineKey()) }}
           </span>
@@ -286,7 +285,7 @@ watch(
             <input v-model="autoRefresh" type="checkbox" /> 5s 自动刷新
           </label>
           <button class="btn btn-sm" :disabled="loading" @click="refreshMonitor(false)">
-            <IdeIcon name="refresh" :size="12" /> {{ loading ? '刷新中...' : '立即刷新' }}
+            {{ loading ? '刷新中...' : '立即刷新' }}
           </button>
           <button class="icon-btn compact" @click="emit('close')">×</button>
         </div>

@@ -90,10 +90,9 @@ function restoreDefaultServer() {
     <div class="modal-card update-modal" style="width: 580px; max-width: 94vw">
       <div class="modal-header">
         <div style="display: flex; align-items: center; gap: 8px">
-          <span style="font-size: 15px">🔄</span>
           <span>检查更新与服务器状态上报</span>
         </div>
-        <button class="icon-btn" title="关闭" @click="emit('close')">✕</button>
+        <button class="icon-btn" title="关闭" @click="emit('close')">×</button>
       </div>
 
       <div class="modal-body update-modal-body">

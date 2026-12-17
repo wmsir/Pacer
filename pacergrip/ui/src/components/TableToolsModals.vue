@@ -8,7 +8,6 @@ import {
   type EnvLevel,
   type XlsxSheetPreview,
 } from '../api/ipc';
-import IdeIcon from './IdeIcon.vue';
 import {
   buildBatchInsertStatements,
   buildCreateDatabaseSql,
@@ -717,7 +716,7 @@ function executeRenameTable() {
     <div class="modal-card" style="width: min(860px, 95vw)">
       <div class="modal-header">
         <span>
-          📥 数据导入向导 ·
+          数据导入向导 ·
           <span style="font-family: var(--font-mono)">
             {{ tableContext.dbName }}.{{ tableContext.tableName }}
           </span>
@@ -730,7 +729,7 @@ function executeRenameTable() {
 
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px">
         <button class="btn btn-sm" @click="browseImportDataFile">
-          <IdeIcon name="folder-open" :size="12" /> 选择 Excel (.xlsx) / CSV / JSON...
+          选择 Excel (.xlsx) / CSV / JSON...
         </button>
         <select
           v-if="importXlsxPreview"
@@ -902,7 +901,6 @@ function executeRenameTable() {
           :disabled="busy || parsedImport.rows.length === 0"
           @click="executeImportStatements"
         >
-          <IdeIcon name="run" :size="12" />
           立即导入执行 ({{ parsedImport.rows.length }} 行)
         </button>
       </div>
@@ -918,7 +916,7 @@ function executeRenameTable() {
     <div class="modal-card" style="width: min(820px, 94vw)">
       <div class="modal-header">
         <span>
-          💻 实体 / 模型代码生成器 ·
+          实体 / 模型代码生成器 ·
           <span style="font-family: var(--font-mono)">
             {{ tableContext.dbName }}.{{ tableContext.tableName }}
           </span>
@@ -981,7 +979,7 @@ function executeRenameTable() {
           下载 {{ generatedEntity.filename }}
         </button>
         <button class="btn btn-primary" @click="copyGeneratedCode">
-          <IdeIcon name="copy" :size="12" /> 复制代码
+          复制代码
         </button>
       </div>
     </div>
@@ -996,7 +994,7 @@ function executeRenameTable() {
     <div class="modal-card" style="width: min(920px, 96vw)">
       <div class="modal-header">
         <span>
-          ✨ 可视化建表设计器 ·
+          可视化建表设计器 ·
           <span style="font-family: var(--font-mono)">{{ effectiveDesignerDb }}</span>
           <span class="pill pill-neutral" style="margin-left: 6px">
             {{ getEngineDisplayName(dbContext.engineKey) }}
@@ -1045,7 +1043,7 @@ function executeRenameTable() {
       <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
         <span style="font-size: 12px; font-weight: 600">字段结构设计 ({{ designerColumns.length }})</span>
         <button class="btn btn-sm" @click="addDesignerColumn">
-          <IdeIcon name="plus" :size="11" /> 添加字段
+          + 添加字段
         </button>
       </div>
 
@@ -1120,7 +1118,7 @@ function executeRenameTable() {
       <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
         <span style="font-size: 12px; font-weight: 600">普通 / 唯一索引 ({{ designerIndexes.length }})</span>
         <button class="btn btn-sm" @click="addDesignerIndex">
-          <IdeIcon name="plus" :size="11" /> 添加索引
+          + 添加索引
         </button>
       </div>
 
@@ -1155,11 +1153,11 @@ function executeRenameTable() {
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px">
         <button class="btn" @click="emit('close')">取消</button>
         <button class="btn" @click="copyCreateDdl">
-          <IdeIcon name="copy" :size="12" /> 复制 DDL
+          复制 DDL
         </button>
         <button class="btn" @click="sendCreateDdlToEditor">发送到编辑器</button>
         <button class="btn btn-primary" :disabled="busy" @click="executeCreateDdl">
-          <IdeIcon name="run" :size="12" /> 立即执行建表
+          立即执行建表
         </button>
       </div>
     </div>
@@ -1174,7 +1172,7 @@ function executeRenameTable() {
     <div class="modal-card" style="width: min(500px, 92vw)">
       <div class="modal-header">
         <span>
-          ✏️ 重命名数据表 ·
+          重命名数据表 ·
           <span style="font-family: var(--font-mono)">{{ tableContext.tableName }}</span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
@@ -1216,7 +1214,7 @@ function executeRenameTable() {
     <div class="modal-card" style="width: min(560px, 94vw)">
       <div class="modal-header">
         <span>
-          🗄️ 新建数据库 / Schema ·
+          新建数据库 / Schema ·
           <span style="font-family: var(--font-mono)">{{ dbContext.profileName }}</span>
           <span class="pill pill-neutral" style="margin-left: 6px">
             {{ getEngineDisplayName(dbContext.engineKey) }}
@@ -1284,7 +1282,7 @@ function executeRenameTable() {
       <div style="display: flex; justify-content: flex-end; gap: 8px">
         <button class="btn" @click="emit('close')">取消</button>
         <button class="btn" @click="copyCreateDbSql">
-          <IdeIcon name="copy" :size="12" /> 复制 SQL
+          复制 SQL
         </button>
         <button class="btn" @click="sendCreateDbToEditor">发送到编辑器</button>
         <button
@@ -1292,7 +1290,7 @@ function executeRenameTable() {
           :disabled="busy || !newDbName.trim()"
           @click="executeCreateDatabase"
         >
-          <IdeIcon name="run" :size="12" /> 立即创建
+          立即创建
         </button>
       </div>
     </div>
@@ -1307,7 +1305,7 @@ function executeRenameTable() {
     <div class="modal-card" style="width: min(720px, 95vw)">
       <div class="modal-header">
         <span>
-          👁️ 新建视图 ·
+          新建视图 ·
           <span style="font-family: var(--font-mono)">{{ effectiveViewDb || dbContext.profileName }}</span>
           <span class="pill pill-neutral" style="margin-left: 6px">
             {{ getEngineDisplayName(dbContext.engineKey) }}
@@ -1382,7 +1380,7 @@ function executeRenameTable() {
       <div style="display: flex; justify-content: flex-end; gap: 8px">
         <button class="btn" @click="emit('close')">取消</button>
         <button class="btn" @click="copyCreateViewSql">
-          <IdeIcon name="copy" :size="12" /> 复制 SQL
+          复制 SQL
         </button>
         <button class="btn" @click="sendCreateViewToEditor">发送到编辑器</button>
         <button
@@ -1390,7 +1388,7 @@ function executeRenameTable() {
           :disabled="busy || !newViewName.trim() || !newViewSelectSql.trim()"
           @click="executeCreateView"
         >
-          <IdeIcon name="run" :size="12" /> 立即创建视图
+          立即创建视图
         </button>
       </div>
     </div>

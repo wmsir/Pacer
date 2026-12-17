@@ -11,7 +11,6 @@ import type {
   TableMeta,
   WorkspaceProject,
 } from '../api/ipc';
-import IdeIcon, { type IdeIconName } from './IdeIcon.vue';
 import { buildRedisNamespaceTree, type RedisNamespaceNode } from '../utils/commercialTools';
 import { isViewTableType } from '../utils/sqlTools';
 
@@ -143,6 +142,7 @@ const redisTreeMode = ref(true);
 const redisDelimiter = ref(':');
 const selectedNodeKey = ref('');
 const favoritesCollapsed = ref(false);
+const moreMenuOpen = ref(false);
 
 interface FlatRedisRow {
   node: RedisNamespaceNode;
@@ -255,17 +255,6 @@ function engineShort(dbType: string | Record<string, string>): string {
   if (norm.includes('oceanbase')) return 'OB';
   if (norm.includes('sqlserver')) return 'MSSQL';
   return raw.toUpperCase();
-}
-
-function engineIcon(dbType: string | Record<string, string>): IdeIconName {
-  const raw = typeof dbType === 'string' ? dbType : Object.values(dbType)[0] ?? '';
-  const norm = raw.toLowerCase();
-  if (norm.includes('tidb')) return 'db-tidb';
-  if (norm.includes('sqlite')) return 'db-sqlite';
-  if (norm.includes('redis')) return 'db-redis';
-  if (norm.includes('postgres') || norm.includes('kingbase') || norm.includes('gauss')) return 'db-postgres';
-  if (norm.includes('mysql') || norm.includes('maria') || norm.includes('oceanbase')) return 'db-mysql';
-  return 'db-generic';
 }
 
 function isRedisProfile(profile?: ConnectionProfile | null): boolean {
@@ -477,6 +466,7 @@ function openRedisFolderContext(
 
 function closeContext() {
   ctxMenu.value.visible = false;
+  moreMenuOpen.value = false;
 }
 </script>
 
@@ -484,43 +474,54 @@ function closeContext() {
   <div style="display: flex; flex-direction: column; width: 100%; height: 100%" @click="closeContext">
     <div class="tw-header">
       <span class="tw-title" :title="t('toolDatabase')">
-        <IdeIcon name="database" :size="14" color="#4D9BFF" />
         <span class="tw-title-text">{{ t('toolDatabase') }}</span>
       </span>
-      <div class="tw-actions">
-        <button class="icon-btn compact" :title="t('newProject')" @click="emit('new-project')">
-          <IdeIcon name="project-add" :size="14" />
-        </button>
+      <div class="tw-actions" @click.stop>
         <button class="icon-btn compact" :title="t('newConnection')" @click="emit('new-connection', activeProjectId)">
-          <IdeIcon name="plus" :size="14" />
-        </button>
-        <button class="icon-btn compact" :title="t('importDbeaver')" @click="emit('import-dbeaver', activeProjectId)">
-          <IdeIcon name="import" :size="14" />
-        </button>
-        <button
-          class="icon-btn compact"
-          title="批量测试当前项目所有数据源连接健康"
-          :disabled="batchTesting"
-          @click="emit('test-all-connections')"
-        >
-          <IdeIcon name="check" :size="13" />
+          + 连接
         </button>
         <button
           class="icon-btn compact"
           title="在数据库中全局搜索表名、字段名与 Redis Key"
           @click="emit('open-object-search')"
         >
-          <IdeIcon name="search" :size="13" />
+          查找
         </button>
-        <button class="icon-btn compact" title="全部折叠" @click="emit('collapse-all-tree')">
-          <IdeIcon name="collapse-all" :size="13" />
-        </button>
-        <button class="icon-btn compact" :title="t('openDemoDb')" @click="emit('init-demo', activeProjectId)">
-          <IdeIcon name="bolt" :size="13" />
-        </button>
-        <button class="icon-btn compact" title="最小化数据库面板" @click="emit('minimize-panel')">
-          <IdeIcon name="minimize" :size="13" />
-        </button>
+        <div class="menu-trigger">
+          <button
+            class="icon-btn compact"
+            :class="{ active: moreMenuOpen }"
+            title="更多数据库操作"
+            @click="moreMenuOpen = !moreMenuOpen"
+          >
+            更多 ▾
+          </button>
+          <div v-if="moreMenuOpen" class="dropdown-menu align-right" style="min-width: 190px">
+            <button class="dropdown-item" @click="moreMenuOpen = false; emit('new-project')">
+              <span>{{ t('newProject') }}</span>
+            </button>
+            <button class="dropdown-item" @click="moreMenuOpen = false; emit('import-dbeaver', activeProjectId)">
+              <span>{{ t('importDbeaver') }}</span>
+            </button>
+            <button
+              class="dropdown-item"
+              :disabled="batchTesting"
+              @click="moreMenuOpen = false; emit('test-all-connections')"
+            >
+              <span>批量检测连接健康</span>
+            </button>
+            <button class="dropdown-item" @click="moreMenuOpen = false; emit('collapse-all-tree')">
+              <span>全部折叠</span>
+            </button>
+            <button class="dropdown-item" @click="moreMenuOpen = false; emit('init-demo', activeProjectId)">
+              <span>{{ t('openDemoDb') }}</span>
+            </button>
+            <div class="dropdown-sep" />
+            <button class="dropdown-item" @click="moreMenuOpen = false; emit('minimize-panel')">
+              <span>收起侧栏</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -562,11 +563,8 @@ function closeContext() {
           class="tree-row project-tree-row"
           @click="favoritesCollapsed = !favoritesCollapsed"
         >
-          <span class="tree-chevron">
-            <IdeIcon :name="favoritesCollapsed ? 'chevron-right' : 'chevron-down'" :size="12" />
-          </span>
-          <span style="font-size: 12px">⭐</span>
-          <span class="tree-label" style="font-weight: 700">{{ t('treeFavorites') }}</span>
+          <span class="tree-chevron">{{ favoritesCollapsed ? '›' : '▾' }}</span>
+          <span class="tree-label" style="font-weight: 600">{{ t('treeFavorites') }}</span>
           <span class="pill pill-neutral">{{ favorites.length }}</span>
         </div>
         <div v-if="!favoritesCollapsed">
@@ -574,6 +572,7 @@ function closeContext() {
             v-for="fav in favorites"
             :key="`fav-${fav.profileId}-${fav.dbName}-${fav.tableName}`"
             class="tree-row favorite-row"
+            style="padding-left: 22px"
             :title="`${profileOfFavorite(fav.profileId)?.name || fav.profileId} / ${fav.dbName}.${fav.tableName}`"
             @click="
               (() => {
@@ -588,10 +587,6 @@ function closeContext() {
               })()
             "
           >
-            <IdeIcon
-              :name="fav.isRedis ? 'key' : isViewByName(fav.profileId, fav.dbName, fav.tableName) ? 'view' : 'table'"
-              :size="13"
-            />
             <span class="tree-label">{{ fav.tableName }}</span>
             <span
               v-if="!fav.isRedis && isViewByName(fav.profileId, fav.dbName, fav.tableName)"
@@ -611,7 +606,7 @@ function closeContext() {
                   })()
                 "
               >
-                <IdeIcon name="run" :size="11" color="var(--run-green-bright)" />
+                查表
               </button>
               <button
                 class="icon-btn compact"
@@ -634,14 +629,13 @@ function closeContext() {
         <div>{{ t('treeEmptyMatch') }}</div>
         <div style="display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap">
           <button class="btn btn-primary btn-sm" @click="emit('new-project')">
-            <IdeIcon name="project-add" :size="12" />
             {{ t('newProject') }}
           </button>
         </div>
       </div>
 
-      <!-- Root Level: Collapsible Workspace Projects (Folder-style) -->
-      <div v-for="proj in visibleProjects" :key="proj.id" style="margin-bottom: 3px">
+      <!-- Root Level: Collapsible Workspace Projects -->
+      <div v-for="proj in visibleProjects" :key="proj.id" style="margin-bottom: 4px">
         <div
           class="tree-row project-tree-row"
           :class="{
@@ -655,30 +649,27 @@ function closeContext() {
           "
           @contextmenu="openProjectContext($event, proj)"
         >
-          <span class="tree-chevron">
-            <IdeIcon :name="expandedProjects[proj.id] ? 'chevron-down' : 'chevron-right'" :size="12" />
-          </span>
-          <IdeIcon
-            :name="expandedProjects[proj.id] ? 'project-open' : 'project'"
-            :size="15"
-            :color="proj.color || '#3574F0'"
+          <span class="tree-chevron">{{ expandedProjects[proj.id] ? '▾' : '›' }}</span>
+          <span
+            class="project-dot"
+            :style="{ background: proj.color || 'var(--accent)', width: '7px', height: '7px' }"
           />
-          <span class="tree-label" style="font-weight: 700">{{ proj.name }}</span>
-          <span class="pill pill-neutral">{{ connectionsInProject(proj.id).length }}</span>
+          <span class="tree-label" style="font-weight: 600">{{ proj.name }}</span>
+          <span class="tree-meta">{{ connectionsInProject(proj.id).length }}</span>
           <span class="tree-hover-actions" @click.stop>
             <button
               class="icon-btn compact"
               title="在此项目新建数据源"
               @click="emit('new-connection', proj.id)"
             >
-              <IdeIcon name="plus" :size="12" />
+              + 连接
             </button>
             <button
               class="icon-btn compact"
               title="编辑项目"
               @click="emit('edit-project', proj)"
             >
-              <IdeIcon name="edit" :size="12" />
+              编辑
             </button>
           </span>
         </div>
@@ -689,7 +680,7 @@ function closeContext() {
             v-if="connectionsInProject(proj.id).length === 0"
             style="
               padding: 4px 8px 6px 28px;
-              font-size: 11px;
+              font-size: 11.5px;
               color: var(--text-muted);
               display: flex;
               align-items: center;
@@ -699,7 +690,7 @@ function closeContext() {
             <span>暂无数据源</span>
             <button
               class="conn-link-btn"
-              style="font-size: 11px"
+              style="font-size: 11.5px"
               @click="emit('new-connection', proj.id)"
             >
               + 添加
@@ -709,7 +700,7 @@ function closeContext() {
           <div v-for="p in connectionsInProject(proj.id)" :key="p.id">
             <div
               class="tree-row"
-              style="padding-left: 16px"
+              style="padding-left: 18px"
               :class="{ selected: selectedNodeKey === `p:${p.id}` || activeProfileId === p.id }"
               @click="
                 selectedNodeKey = `p:${p.id}`;
@@ -717,20 +708,17 @@ function closeContext() {
               "
               @contextmenu="openProfileContext($event, p)"
             >
-              <span class="tree-chevron">
-                <IdeIcon :name="expandedProfiles[p.id] ? 'chevron-down' : 'chevron-right'" :size="12" />
-              </span>
-              <IdeIcon :name="engineIcon(p.dbType)" :size="14" />
+              <span class="tree-chevron">{{ expandedProfiles[p.id] ? '▾' : '›' }}</span>
               <span
                 class="conn-status-dot"
                 :class="connStatusClass(p.id)"
                 :title="connStatusTitle(p)"
               />
-              <span class="tree-label" style="font-weight: 600">{{ p.name }}</span>
+              <span class="tree-label" style="font-weight: 500">{{ p.name }}</span>
               <span
                 v-if="activeConnectedIds?.includes(p.id)"
                 class="pill pill-dev"
-                style="font-size: 8.5px; padding: 0 4px; flex-shrink: 0"
+                style="font-size: 9px; padding: 0 5px; flex-shrink: 0"
                 title="活跃连接会话与连接池已建立"
               >
                 LIVE
@@ -739,20 +727,17 @@ function closeContext() {
                 v-if="p.env === 'PROD' || p.env === 'TEST'"
                 class="pill"
                 :class="p.env === 'PROD' ? 'pill-prod' : 'pill-test'"
-                style="font-size: 9px; padding: 0 4px; flex-shrink: 0"
+                style="font-size: 9px; padding: 0 5px; flex-shrink: 0"
               >
                 {{ p.env }}
               </span>
               <span class="tree-meta">{{ engineShort(p.dbType) }}</span>
               <span class="tree-hover-actions" @click.stop>
                 <button class="icon-btn compact" title="刷新数据库列表" @click="emit('refresh-profile', p)">
-                  <IdeIcon name="refresh" :size="12" />
-                </button>
-                <button class="icon-btn compact" :title="t('btnTest')" @click="emit('test-profile', p)">
-                  <IdeIcon name="check" :size="12" />
+                  刷新
                 </button>
                 <button class="icon-btn compact" :title="t('btnEdit')" @click="emit('edit-profile', p)">
-                  <IdeIcon name="edit" :size="12" />
+                  编辑
                 </button>
               </span>
             </div>
@@ -762,7 +747,7 @@ function closeContext() {
               <div v-for="db in databasesByProfile[p.id]" :key="db.name">
                 <div
                   class="tree-row"
-                  style="padding-left: 32px"
+                  style="padding-left: 34px"
                   :class="{
                     selected:
                       selectedNodeKey === `d:${p.id}:${db.name}` ||
@@ -774,10 +759,7 @@ function closeContext() {
                   "
                   @contextmenu="openDatabaseContext($event, p, db.name)"
                 >
-                  <span class="tree-chevron">
-                    <IdeIcon :name="expandedDatabases[`${p.id}:${db.name}`] ? 'chevron-down' : 'chevron-right'" :size="12" />
-                  </span>
-                  <IdeIcon name="schema" :size="13" />
+                  <span class="tree-chevron">{{ expandedDatabases[`${p.id}:${db.name}`] ? '▾' : '›' }}</span>
                   <span class="tree-label">{{ db.name }}</span>
                   <span class="tree-meta">{{ db.tableCount ?? '' }}</span>
                   <span class="tree-hover-actions" @click.stop>
@@ -786,14 +768,14 @@ function closeContext() {
                       title="刷新此库表列表"
                       @click="emit('refresh-database', p, db.name)"
                     >
-                      <IdeIcon name="refresh" :size="11" />
+                      刷新
                     </button>
                     <button
                       class="icon-btn compact"
                       title="在此库新建查询控制台"
                       @click="emit('new-console-for-db', p, db.name)"
                     >
-                      <IdeIcon name="plus" :size="11" />
+                      查询
                     </button>
                   </span>
                 </div>
@@ -802,7 +784,7 @@ function closeContext() {
                 <div v-if="expandedDatabases[`${p.id}:${db.name}`]">
                   <div
                     v-if="isRedisProfile(p)"
-                    style="display: flex; align-items: center; gap: 4px; padding: 3px 8px 3px 46px; font-size: 10.5px; color: var(--text-secondary)"
+                    style="display: flex; align-items: center; gap: 4px; padding: 3px 8px 3px 46px; font-size: 11px; color: var(--text-secondary)"
                   >
                     <button
                       class="tree-filter-chip"
@@ -822,7 +804,7 @@ function closeContext() {
                       v-if="redisTreeMode"
                       v-model="redisDelimiter"
                       class="field"
-                      style="width: auto; padding: 0 4px; font-size: 10.5px; height: 20px"
+                      style="width: auto; padding: 0 5px; font-size: 11px; height: 22px"
                       title="Redis 命名空间分隔符"
                     >
                       <option value=":">:</option>
@@ -848,16 +830,15 @@ function closeContext() {
                         @contextmenu="openRedisFolderContext($event, p, db.name, item.node.prefix)"
                       >
                         <span class="tree-chevron">
-                          <IdeIcon :name="expandedRedisFolders[`${p.id}:${db.name}:${item.node.id}`] ? 'chevron-down' : 'chevron-right'" :size="11" />
+                          {{ expandedRedisFolders[`${p.id}:${db.name}:${item.node.id}`] ? '▾' : '›' }}
                         </span>
-                        <IdeIcon name="folder" :size="13" color="#EAB308" />
                         <span class="tree-label" style="font-weight: 500">{{ item.node.label }}</span>
                         <span class="tree-meta">{{ item.node.keyCount }}</span>
                       </div>
                       <div
                         v-else-if="item.node.meta"
                         class="tree-row"
-                        :style="{ paddingLeft: `${48 + item.depth * 14}px` }"
+                        :style="{ paddingLeft: `${52 + item.depth * 14}px` }"
                         :class="{ selected: selectedNodeKey === `t:${p.id}:${db.name}:${item.node.meta.name}` }"
                         @click="
                           selectedNodeKey = `t:${p.id}:${db.name}:${item.node.meta!.name}`;
@@ -867,7 +848,6 @@ function closeContext() {
                         @dblclick="emit('query-top100', p, db.name, item.node.meta!.name)"
                         @contextmenu="openTableContext($event, p, db.name, item.node.meta!.name)"
                       >
-                        <IdeIcon name="key" :size="12" />
                         <span class="tree-label">
                           {{ item.node.prefix ? item.node.meta.name.slice(item.node.prefix.length) : item.node.meta.name }}
                         </span>
@@ -889,17 +869,13 @@ function closeContext() {
                     >
                       <div
                         class="tree-row tree-group-row"
-                        style="padding-left: 44px"
+                        style="padding-left: 46px"
                         @click="toggleTablesGroup(`${p.id}:${db.name}`)"
                         @contextmenu="openTablesGroupContext($event, p, db.name)"
                       >
                         <span class="tree-chevron">
-                          <IdeIcon
-                            :name="isTablesGroupExpanded(`${p.id}:${db.name}`) ? 'chevron-down' : 'chevron-right'"
-                            :size="11"
-                          />
+                          {{ isTablesGroupExpanded(`${p.id}:${db.name}`) ? '▾' : '›' }}
                         </span>
-                        <IdeIcon name="table" :size="12" />
                         <span class="tree-label">
                           表 ({{ filterBaseTables(p.id, db.name).length }})
                         </span>
@@ -909,14 +885,14 @@ function closeContext() {
                         <div
                           v-if="filterBaseTables(p.id, db.name).length === 0"
                           class="tree-row"
-                          style="padding-left: 60px; color: var(--text-muted); font-size: 11px"
+                          style="padding-left: 62px; color: var(--text-muted); font-size: 11.5px"
                         >
                           <span>暂无数据表</span>
                         </div>
                         <div v-for="tbl in filterBaseTables(p.id, db.name)" :key="`tbl-${tbl.name}`">
                           <div
                             class="tree-row"
-                            style="padding-left: 56px"
+                            style="padding-left: 58px"
                             :class="{ selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}` }"
                             :title="tbl.comment ? `${tbl.name} — ${tbl.comment}` : tbl.name"
                             @click="
@@ -928,12 +904,8 @@ function closeContext() {
                             @contextmenu="openTableContext($event, p, db.name, tbl.name)"
                           >
                             <span class="tree-chevron">
-                              <IdeIcon
-                                :name="expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? 'chevron-down' : 'chevron-right'"
-                                :size="11"
-                              />
+                              {{ expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? '▾' : '›' }}
                             </span>
-                            <IdeIcon :name="isRedisProfile(p) ? 'key' : 'table'" :size="13" />
                             <span class="tree-label">{{ tbl.name }}</span>
                             <span v-if="tbl.comment && !isRedisProfile(p)" class="tree-col-comment">{{ tbl.comment }}</span>
                             <span class="tree-meta">
@@ -949,7 +921,7 @@ function closeContext() {
                                 :title="isRedisProfile(p) ? '读取键值 (GET / HGETALL / LRANGE ...)' : t('ctxQueryTop100')"
                                 @click="emit('query-top100', p, db.name, tbl.name)"
                               >
-                                <IdeIcon name="run" :size="11" color="var(--run-green-bright)" />
+                                查表
                               </button>
                               <button
                                 class="icon-btn compact"
@@ -967,11 +939,11 @@ function closeContext() {
                               v-for="col in columnsByKey[`${p.id}:${db.name}:${tbl.name}`] ?? []"
                               :key="col.name"
                               class="tree-row"
-                              style="padding-left: 74px"
+                              style="padding-left: 76px"
                               :title="[col.name, col.dataType, col.isPrimaryKey ? 'PK' : '', col.nullable ? 'NULL' : 'NOT NULL', col.comment ? `注释: ${col.comment}` : '', '双击复制字段名'].filter(Boolean).join('\n')"
                               @dblclick="emit('copy-text', col.name)"
                             >
-                              <IdeIcon :name="col.isPrimaryKey ? 'key' : 'column'" :size="12" />
+                              <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
                               <span class="tree-label">{{ col.name }}</span>
                               <span v-if="col.comment" class="tree-col-comment">{{ col.comment }}</span>
                               <span class="tree-meta">{{ col.dataType }}</span>
@@ -981,9 +953,9 @@ function closeContext() {
                               v-for="idx in indexesByKey[`${p.id}:${db.name}:${tbl.name}`] ?? []"
                               :key="`idx-${idx.name}`"
                               class="tree-row"
-                              style="padding-left: 74px"
+                              style="padding-left: 76px"
                             >
-                              <IdeIcon name="index" :size="12" />
+                              <span class="tree-kind-tag idx">IDX</span>
                               <span class="tree-label" style="color: var(--text-secondary)">
                                 {{ idx.name }}
                               </span>
@@ -994,10 +966,10 @@ function closeContext() {
                               v-for="fk in foreignKeysByKey?.[`${p.id}:${db.name}:${tbl.name}`] ?? []"
                               :key="`fk-${fk.name}-${fk.columnName}`"
                               class="tree-row"
-                              style="padding-left: 74px"
+                              style="padding-left: 76px"
                               :title="`外键 ${fk.name}: ${fk.columnName} -> ${fk.referencedTable}.${fk.referencedColumn}`"
                             >
-                              <span style="font-size: 11px; flex-shrink: 0">🔗</span>
+                              <span class="tree-kind-tag fk">FK</span>
                               <span class="tree-label" style="color: var(--accent)">
                                 {{ fk.columnName }}
                               </span>
@@ -1008,7 +980,7 @@ function closeContext() {
                       </div>
                     </div>
 
-                    <!-- Dedicated Views Group (Visually separated from tables) -->
+                    <!-- Dedicated Views Group -->
                     <div
                       v-if="
                         objectFilter !== 'table' &&
@@ -1017,17 +989,13 @@ function closeContext() {
                     >
                       <div
                         class="tree-row tree-group-row tree-group-view"
-                        style="padding-left: 44px"
+                        style="padding-left: 46px"
                         @click="toggleViewsGroup(`${p.id}:${db.name}`)"
                         @contextmenu="openViewsGroupContext($event, p, db.name)"
                       >
                         <span class="tree-chevron">
-                          <IdeIcon
-                            :name="isViewsGroupExpanded(`${p.id}:${db.name}`) ? 'chevron-down' : 'chevron-right'"
-                            :size="11"
-                          />
+                          {{ isViewsGroupExpanded(`${p.id}:${db.name}`) ? '▾' : '›' }}
                         </span>
-                        <IdeIcon name="view" :size="12" />
                         <span class="tree-label">
                           视图 ({{ filterViewTables(p.id, db.name).length }})
                         </span>
@@ -1037,14 +1005,14 @@ function closeContext() {
                         <div
                           v-if="filterViewTables(p.id, db.name).length === 0"
                           class="tree-row"
-                          style="padding-left: 60px; color: var(--text-muted); font-size: 11px"
+                          style="padding-left: 62px; color: var(--text-muted); font-size: 11.5px"
                         >
                           <span>暂无视图</span>
                         </div>
                         <div v-for="tbl in filterViewTables(p.id, db.name)" :key="`view-${tbl.name}`">
                           <div
                             class="tree-row tree-row-view"
-                            style="padding-left: 56px"
+                            style="padding-left: 58px"
                             :class="{ selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}` }"
                             :title="`${tbl.name}（${isMaterializedView(tbl) ? '物化视图' : '视图'} · 只读不可修改数据）${tbl.comment ? ` — ${tbl.comment}` : ''}`"
                             @click="
@@ -1056,12 +1024,8 @@ function closeContext() {
                             @contextmenu="openTableContext($event, p, db.name, tbl.name)"
                           >
                             <span class="tree-chevron">
-                              <IdeIcon
-                                :name="expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? 'chevron-down' : 'chevron-right'"
-                                :size="11"
-                              />
+                              {{ expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? '▾' : '›' }}
                             </span>
-                            <IdeIcon name="view" :size="13" />
                             <span class="tree-label">{{ tbl.name }}</span>
                             <span :class="isMaterializedView(tbl) ? 'tree-mview-badge' : 'tree-view-badge'">
                               {{ isMaterializedView(tbl) ? '物化视图' : '视图' }}
@@ -1072,7 +1036,7 @@ function closeContext() {
                                 :title="t('ctxQueryTop100')"
                                 @click="emit('query-top100', p, db.name, tbl.name)"
                               >
-                                <IdeIcon name="run" :size="11" color="var(--run-green-bright)" />
+                                查表
                               </button>
                               <button
                                 class="icon-btn compact"
@@ -1090,10 +1054,9 @@ function closeContext() {
                               v-for="col in columnsByKey[`${p.id}:${db.name}:${tbl.name}`] ?? []"
                               :key="col.name"
                               class="tree-row"
-                              style="padding-left: 74px"
+                              style="padding-left: 76px"
                               @dblclick="emit('copy-text', col.name)"
                             >
-                              <IdeIcon name="column" :size="12" />
                               <span class="tree-label">{{ col.name }}</span>
                               <span class="tree-meta">{{ col.dataType }}</span>
                             </div>
@@ -1112,16 +1075,12 @@ function closeContext() {
                   >
                     <div
                       class="tree-row tree-group-row"
-                      style="padding-left: 44px"
+                      style="padding-left: 46px"
                       @click="toggleRoutinesGroup(`${p.id}:${db.name}`)"
                     >
                       <span class="tree-chevron">
-                        <IdeIcon
-                          :name="expandedRoutinesGroup[`${p.id}:${db.name}`] ? 'chevron-down' : 'chevron-right'"
-                          :size="11"
-                        />
+                        {{ expandedRoutinesGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
                       </span>
-                      <span style="font-size: 11px">⚙️</span>
                       <span class="tree-label">
                         过程 / 函数 / 触发器 ({{ routinesByKey?.[`${p.id}:${db.name}`]?.length ?? 0 }})
                       </span>
@@ -1149,7 +1108,7 @@ function closeContext() {
       </div>
     </div>
 
-    <!-- Context Menu -->
+    <!-- Context Menu (Clean Apple Text Menu, Zero Emojis) -->
     <div
       v-if="ctxMenu.visible"
       class="context-menu"
@@ -1164,7 +1123,7 @@ function closeContext() {
           <span>导入 DBeaver 连接到此项目...</span>
         </button>
         <button class="dropdown-item" @click="emit('export-dbeaver-project', ctxMenu.project)">
-          <span>📦 导出此项目数据源给 DBeaver (.dbp)...</span>
+          <span>导出此项目数据源给 DBeaver (.dbp)...</span>
         </button>
         <button class="dropdown-item" @click="emit('edit-project', ctxMenu.project)">
           <span>{{ t('manageProject') }}</span>
@@ -1186,28 +1145,28 @@ function closeContext() {
           class="dropdown-item"
           @click="emit('new-connection', ctxMenu.profile.projectId || activeProjectId)"
         >
-          <span>➕ 新建数据源实例...</span>
+          <span>新建数据源实例...</span>
         </button>
         <button
           v-if="!isRedisProfile(ctxMenu.profile) && !isSqliteProfile(ctxMenu.profile)"
           class="dropdown-item"
           @click="emit('create-database', ctxMenu.profile)"
         >
-          <span>🗄️ 新建数据库 / Schema...</span>
+          <span>新建数据库 / Schema...</span>
         </button>
         <button
           v-if="!isRedisProfile(ctxMenu.profile)"
           class="dropdown-item"
           @click="emit('create-table', ctxMenu.profile, '')"
         >
-          <span>✨ 可视化新建数据表...</span>
+          <span>可视化新建数据表...</span>
         </button>
         <button
           v-if="!isRedisProfile(ctxMenu.profile)"
           class="dropdown-item"
           @click="emit('create-view', ctxMenu.profile, '')"
         >
-          <span>👁️ 新建视图 (CREATE VIEW)...</span>
+          <span>新建视图 (CREATE VIEW)...</span>
         </button>
         <button
           class="dropdown-item"
@@ -1219,7 +1178,7 @@ function closeContext() {
             )
           "
         >
-          <span>💻 新建查询控制台</span>
+          <span>新建查询控制台</span>
         </button>
         <div class="dropdown-sep" />
         <button class="dropdown-item" @click="emit('refresh-profile', ctxMenu.profile)">
@@ -1233,10 +1192,10 @@ function closeContext() {
           class="dropdown-item"
           @click="emit('disconnect-profile', ctxMenu.profile)"
         >
-          <span>🔌 断开连接（释放连接池/隧道）</span>
+          <span>断开连接（释放连接池/隧道）</span>
         </button>
         <button class="dropdown-item" @click="emit('open-server-monitor', ctxMenu.profile)">
-          <span>📊 服务器监控与活跃会话管理...</span>
+          <span>服务器监控与活跃会话管理...</span>
         </button>
         <button class="dropdown-item" @click="emit('edit-profile', ctxMenu.profile)">
           <span>{{ t('btnEdit') }}</span>
@@ -1245,7 +1204,7 @@ function closeContext() {
           <span>复制数据源配置...</span>
         </button>
         <button class="dropdown-item" @click="emit('export-dbeaver-profile', ctxMenu.profile)">
-          <span>📦 导出此账号配置给 DBeaver (.dbp)...</span>
+          <span>导出此账号配置给 DBeaver (.dbp)...</span>
         </button>
         <button class="dropdown-item" @click="emit('copy-text', ctxMenu.profile.name)">
           <span>{{ t('ctxCopyName') }}</span>
@@ -1282,48 +1241,48 @@ function closeContext() {
           <span>{{ isRedisProfile(ctxMenu.profile) ? '新建此库 Redis 命令控制台' : '新建此库 SQL 查询控制台' }}</span>
         </button>
         <button class="dropdown-item" @click="emit('open-object-search', ctxMenu.profile, ctxMenu.dbName)">
-          <span>{{ isRedisProfile(ctxMenu.profile) ? '🔍 按模式检索 Key...' : '🔍 在此库中查找表/字段...' }}</span>
+          <span>{{ isRedisProfile(ctxMenu.profile) ? '按模式检索 Key...' : '在此库中查找表/字段...' }}</span>
         </button>
         <template v-if="isRedisProfile(ctxMenu.profile)">
           <button class="dropdown-item" @click="emit('open-redis-new-key', ctxMenu.profile, ctxMenu.dbName)">
-            <span>➕ 可视化新建 Redis Key...</span>
+            <span>可视化新建 Redis Key...</span>
           </button>
         </template>
         <template v-else>
           <button class="dropdown-item" @click="emit('create-table', ctxMenu.profile, ctxMenu.dbName)">
-            <span>✨ 可视化新建数据表...</span>
+            <span>可视化新建数据表...</span>
           </button>
           <button class="dropdown-item" @click="emit('create-view', ctxMenu.profile, ctxMenu.dbName)">
-            <span>👁️ 新建视图 (CREATE VIEW)...</span>
+            <span>新建视图 (CREATE VIEW)...</span>
           </button>
           <button
             v-if="!isSqliteProfile(ctxMenu.profile)"
             class="dropdown-item"
             @click="emit('create-database', ctxMenu.profile)"
           >
-            <span>🗄️ 在此实例新建数据库 / Schema...</span>
+            <span>在此实例新建数据库 / Schema...</span>
           </button>
           <button class="dropdown-item" @click="emit('open-er-diagram', ctxMenu.profile, ctxMenu.dbName)">
-            <span>🗺️ 查看数据库 ER 关系图...</span>
+            <span>查看数据库 ER 关系图...</span>
           </button>
           <button class="dropdown-item" @click="emit('open-data-dict', ctxMenu.profile, ctxMenu.dbName)">
-            <span>📘 生成并导出数据字典 (.md / .html)...</span>
+            <span>生成并导出数据字典 (.md / .html)...</span>
           </button>
           <button class="dropdown-item" @click="emit('open-data-transfer', ctxMenu.profile, ctxMenu.dbName)">
-            <span>🚚 跨库数据迁移向导...</span>
+            <span>跨库数据迁移向导...</span>
           </button>
           <div class="dropdown-sep" />
           <button class="dropdown-item" @click="emit('dump-sql', ctxMenu.profile, ctxMenu.dbName, null, false)">
-            <span>💾 转储 SQL 文件（仅结构 .sql）...</span>
+            <span>转储 SQL 文件（仅结构 .sql）...</span>
           </button>
           <button class="dropdown-item" @click="emit('dump-sql', ctxMenu.profile, ctxMenu.dbName, null, true)">
-            <span>💾 转储 SQL 文件（结构 + 数据 .sql）...</span>
+            <span>转储 SQL 文件（结构 + 数据 .sql）...</span>
           </button>
           <button class="dropdown-item" @click="emit('export-db-ddl', ctxMenu.profile, ctxMenu.dbName)">
-            <span>📄 查看全库建表 DDL（新控制台）</span>
+            <span>查看全库建表 DDL（新控制台）</span>
           </button>
           <button class="dropdown-item" @click="emit('run-sql-file', ctxMenu.profile, ctxMenu.dbName)">
-            <span>▶️ 运行本地 SQL 文件...</span>
+            <span>运行本地 SQL 文件...</span>
           </button>
         </template>
         <div class="dropdown-sep" />
@@ -1334,25 +1293,25 @@ function closeContext() {
 
       <template v-else-if="ctxMenu.kind === 'tables-group' && ctxMenu.profile && ctxMenu.dbName">
         <button class="dropdown-item" @click="emit('create-table', ctxMenu.profile, ctxMenu.dbName)">
-          <span>✨ 可视化新建数据表...</span>
+          <span>可视化新建数据表...</span>
         </button>
         <button class="dropdown-item" @click="emit('refresh-database', ctxMenu.profile, ctxMenu.dbName)">
-          <span>🔄 刷新数据表列表</span>
+          <span>刷新数据表列表</span>
         </button>
         <button class="dropdown-item" @click="emit('new-console-for-db', ctxMenu.profile, ctxMenu.dbName)">
-          <span>💻 新建此库 SQL 查询控制台</span>
+          <span>新建此库 SQL 查询控制台</span>
         </button>
       </template>
 
       <template v-else-if="ctxMenu.kind === 'views-group' && ctxMenu.profile && ctxMenu.dbName">
         <button class="dropdown-item" @click="emit('create-view', ctxMenu.profile, ctxMenu.dbName)">
-          <span>👁️ 新建视图 (CREATE VIEW)...</span>
+          <span>新建视图 (CREATE VIEW)...</span>
         </button>
         <button class="dropdown-item" @click="emit('refresh-database', ctxMenu.profile, ctxMenu.dbName)">
-          <span>🔄 刷新视图列表</span>
+          <span>刷新视图列表</span>
         </button>
         <button class="dropdown-item" @click="emit('new-console-for-db', ctxMenu.profile, ctxMenu.dbName)">
-          <span>💻 新建此库 SQL 查询控制台</span>
+          <span>新建此库 SQL 查询控制台</span>
         </button>
       </template>
 
@@ -1360,9 +1319,9 @@ function closeContext() {
         <div
           v-if="ctxMenu.isView"
           class="dropdown-item"
-          style="color: #8b5cf6; font-size: 11px; cursor: default; font-weight: 600"
+          style="color: var(--accent); font-size: 11.5px; cursor: default; font-weight: 600"
         >
-          <span>🔒 数据库视图（只读，不可修改数据）</span>
+          <span>数据库视图（只读，不可修改数据）</span>
         </div>
         <button
           class="dropdown-item"
@@ -1395,8 +1354,8 @@ function closeContext() {
           <span>
             {{
               isFavorited(ctxMenu.profile.id, ctxMenu.dbName, ctxMenu.tableName)
-                ? '★ 取消常用收藏'
-                : '⭐ 加入常用收藏'
+                ? '取消常用收藏'
+                : '加入常用收藏'
             }}
           </span>
         </button>
@@ -1406,7 +1365,7 @@ function closeContext() {
             class="dropdown-item"
             @click="emit('edit-redis-key', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>✏️ 可视化编辑 Key 与 TTL...</span>
+            <span>可视化编辑 Key 与 TTL...</span>
           </button>
         </template>
         <template v-else>
@@ -1416,61 +1375,61 @@ function closeContext() {
             class="dropdown-item"
             @click="emit('open-alter-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>🛠️ 可视化修改表结构...</span>
+            <span>可视化修改表结构...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('open-schema-diff', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>⚖️ 表结构对比与同步...</span>
+            <span>表结构对比与同步...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('open-data-diff', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>🧬 数据内容对比与同步 SQL...</span>
+            <span>数据内容对比与同步 SQL...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('open-data-transfer', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>🚚 迁移此表到其他库...</span>
+            <span>迁移此表到其他库...</span>
           </button>
           <button
             class="dropdown-item"
             @click="emit('open-data-dict', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>📘 导出数据字典...</span>
+            <span>导出数据字典...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('dump-sql', ctxMenu.profile, ctxMenu.dbName, [ctxMenu.tableName], true)"
           >
-            <span>💾 转储此表 SQL（结构 + 数据 .sql）...</span>
+            <span>转储此表 SQL（结构 + 数据 .sql）...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('import-table-data', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>📥 导入 CSV / JSON 数据...</span>
+            <span>导入 CSV / JSON 数据...</span>
           </button>
           <button
             class="dropdown-item"
             @click="emit('gen-entity-code', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>💻 生成实体代码 (Java/Go/TS/Py/Rust)...</span>
+            <span>生成实体代码 (Java/Go/TS/Py/Rust)...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('gen-mock-data', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>🎲 生成 10 行 Mock 测试数据</span>
+            <span>生成 10 行 Mock 测试数据</span>
           </button>
         </template>
         <div class="dropdown-sep" />
@@ -1514,7 +1473,7 @@ function closeContext() {
           class="dropdown-item"
           @click="emit('rename-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
         >
-          <span>{{ isRedisProfile(ctxMenu.profile) ? '✏️ 重命名 Key...' : '✏️ 重命名表...' }}</span>
+          <span>{{ isRedisProfile(ctxMenu.profile) ? '重命名 Key...' : '重命名表...' }}</span>
         </button>
         <button class="dropdown-item" @click="emit('copy-text', ctxMenu.tableName)">
           <span>{{ isRedisProfile(ctxMenu.profile) ? '复制 Key 名称' : ctxMenu.isView ? '复制视图名称' : t('ctxCopyName') }}</span>
@@ -1526,14 +1485,14 @@ function closeContext() {
           style="color: var(--prod)"
           @click="emit('truncate-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
         >
-          <span>🧹 清空表数据 (TRUNCATE)</span>
+          <span>清空表数据 (TRUNCATE)</span>
         </button>
         <button
           class="dropdown-item"
           style="color: var(--prod)"
           @click="emit('drop-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
         >
-          <span>{{ isRedisProfile(ctxMenu.profile) ? '🗑️ 删除 Key (DEL)' : ctxMenu.isView ? '🗑️ 删除视图 (DROP VIEW)' : '🗑️ 删除表 (DROP TABLE)' }}</span>
+          <span>{{ isRedisProfile(ctxMenu.profile) ? '删除 Key (DEL)' : ctxMenu.isView ? '删除视图 (DROP VIEW)' : '删除表 (DROP TABLE)' }}</span>
         </button>
       </template>
 
@@ -1542,13 +1501,13 @@ function closeContext() {
           class="dropdown-item"
           @click="emit('redis-prefix-action', 'bigkeys', ctxMenu.profile, ctxMenu.dbName, ctxMenu.redisPrefix)"
         >
-          <span>📊 扫描此命名空间 Top 20 大 Key...</span>
+          <span>扫描此命名空间 Top 20 大 Key...</span>
         </button>
         <button
           class="dropdown-item"
           @click="emit('redis-prefix-action', 'expire', ctxMenu.profile, ctxMenu.dbName, ctxMenu.redisPrefix)"
         >
-          <span>⏱️ 批量设置过期时间 (EXPIRE)...</span>
+          <span>批量设置过期时间 (EXPIRE)...</span>
         </button>
         <button
           class="dropdown-item"
@@ -1562,7 +1521,7 @@ function closeContext() {
           style="color: var(--prod)"
           @click="emit('redis-prefix-action', 'unlink', ctxMenu.profile, ctxMenu.dbName, ctxMenu.redisPrefix)"
         >
-          <span>🗑️ 批量删除前缀 Key ({{ ctxMenu.redisPrefix }}* UNLINK)...</span>
+          <span>批量删除前缀 Key ({{ ctxMenu.redisPrefix }}* UNLINK)...</span>
         </button>
       </template>
     </div>

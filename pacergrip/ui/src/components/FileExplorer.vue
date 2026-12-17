@@ -3,7 +3,6 @@ import { computed, nextTick, ref } from 'vue';
 import { useI18n } from '../i18n';
 import type { WorkspaceFileEntry } from '../api/ipc';
 import { FILE_MANAGER_LABEL } from '../utils/keymap';
-import IdeIcon from './IdeIcon.vue';
 import FileTreeNode from './FileTreeNode.vue';
 
 const props = defineProps<{
@@ -81,7 +80,6 @@ defineExpose({ scrollToActiveFile });
   <div style="display: flex; flex-direction: column; height: 100%; width: 100%">
     <div class="tw-header">
       <span class="tw-title" :title="t('toolFiles')">
-        <IdeIcon name="folder-open" :size="14" />
         <span class="tw-title-text">{{ t('toolFiles') }}</span>
       </span>
       <div class="tw-actions">
@@ -91,47 +89,47 @@ defineExpose({ scrollToActiveFile });
           :title="showRecentFiles ? '隐藏最近打开的文件' : '显示最近打开的文件'"
           @click="emit('toggle-show-recent')"
         >
-          <IdeIcon name="clock" :size="13" />
+          最近
         </button>
         <button
           class="icon-btn compact"
           title="全部折叠目录树"
           @click="emit('collapse-all-dirs')"
         >
-          <IdeIcon name="collapse-all" :size="13" />
+          折叠
         </button>
         <button
           class="icon-btn compact"
           :title="dockSide === 'right' ? '将文件面板移至左侧' : '将文件面板移至右侧'"
           @click="emit('toggle-dock-side')"
         >
-          <IdeIcon :name="dockSide === 'right' ? 'dock-left' : 'dock-right'" :size="13" />
+          {{ dockSide === 'right' ? '移至左' : '移至右' }}
         </button>
         <button
           class="icon-btn compact"
-          title="最小化本地文件面板"
+          title="收起本地文件面板"
           @click="emit('minimize-panel')"
         >
-          <IdeIcon name="minimize" :size="13" />
+          收起
         </button>
       </div>
     </div>
 
     <div class="file-toolbar-strip">
-      <div style="display: flex; align-items: center; gap: 2px">
+      <div style="display: flex; align-items: center; gap: 3px; flex-wrap: wrap">
         <button
           class="icon-btn compact"
           :title="t('openFile')"
           @click="emit('open-file-dialog')"
         >
-          <IdeIcon name="sql-file" :size="13" />
+          文件
         </button>
         <button
           class="icon-btn compact"
           :title="t('openFolder')"
           @click="emit('mount-folder')"
         >
-          <IdeIcon name="folder" :size="13" />
+          目录
         </button>
         <button
           v-if="workspaceDir"
@@ -139,7 +137,7 @@ defineExpose({ scrollToActiveFile });
           :title="`打开 Pacer 工作空间目录 (${workspaceDir})`"
           @click="emit('open-workspace-dir')"
         >
-          <IdeIcon name="project" :size="13" color="var(--accent)" />
+          工作空间
         </button>
         <button
           v-if="mountedDir"
@@ -147,47 +145,44 @@ defineExpose({ scrollToActiveFile });
           :title="t('btnRefresh')"
           @click="emit('refresh-dir')"
         >
-          <IdeIcon name="refresh" :size="13" />
+          刷新
         </button>
       </div>
 
-      <div style="display: flex; align-items: center; gap: 2px">
+      <div style="display: flex; align-items: center; gap: 3px">
         <button
           class="icon-btn compact"
           :disabled="!activeFilePath"
           title="在文件树中定位当前打开的文件"
           @click="emit('locate-active-file')"
         >
-          <IdeIcon name="locate" :size="13" />
+          定位
         </button>
         <button
           class="icon-btn compact"
           :disabled="!activeFilePath && !mountedDir"
-          :title="`在${FILE_MANAGER_LABEL}中定位文件/目录`"
+          :title="`在${FILE_MANAGER_LABEL}中打开`"
           @click="emit('reveal-path', activeFilePath || mountedDir)"
         >
-          <IdeIcon name="reveal" :size="13" />
+          访达
         </button>
       </div>
     </div>
 
     <div class="tw-search">
-      <input v-model="filterText" class="field" placeholder="筛选树形文件 (.md / .sql)..." />
+      <input v-model="filterText" class="field" placeholder="筛选文件 (.md / .sql)..." />
     </div>
 
     <div ref="bodyEl" class="tw-body">
       <template v-if="mountedDir">
-        <!-- Root Mounted Folder Row (Collapsible Pure Tree, No "Up" Button) -->
+        <!-- Root Mounted Folder Row -->
         <div
           class="tree-row"
           style="padding-left: 6px; font-weight: 600"
           :title="mountedDir"
           @click="emit('toggle-root-dir')"
         >
-          <span class="tree-chevron">
-            <IdeIcon :name="rootExpanded ? 'chevron-down' : 'chevron-right'" :size="12" />
-          </span>
-          <IdeIcon :name="rootExpanded ? 'folder-open' : 'folder'" :size="14" />
+          <span class="tree-chevron">{{ rootExpanded ? '▾' : '›' }}</span>
           <span class="tree-label">{{ baseName(mountedDir) || mountedDir }}</span>
           <span class="tree-hover-actions" @click.stop>
             <button
@@ -195,21 +190,21 @@ defineExpose({ scrollToActiveFile });
               :title="t('btnRefresh')"
               @click="emit('refresh-dir')"
             >
-              <IdeIcon name="refresh" :size="12" />
+              刷新
             </button>
             <button
               class="icon-btn compact"
               :title="`在${FILE_MANAGER_LABEL}中定位文件夹`"
               @click="emit('reveal-path', mountedDir)"
             >
-              <IdeIcon name="reveal" :size="12" />
+              定位
             </button>
             <button
               class="icon-btn compact"
               title="关闭当前文件夹"
               @click="emit('close-mounted-dir')"
             >
-              <IdeIcon name="close" :size="12" />
+              ×
             </button>
           </span>
         </div>
@@ -230,58 +225,52 @@ defineExpose({ scrollToActiveFile });
           />
           <div
             v-if="filteredRootEntries.length === 0"
-            style="font-size: 11px; color: var(--text-muted); padding: 2px 6px 4px 34px"
+            style="font-size: 11.5px; color: var(--text-muted); padding: 3px 6px 4px 28px"
           >
             （空目录）
           </div>
         </div>
       </template>
 
-      <div v-else class="empty-state" style="padding: 10px 6px">
+      <div v-else class="empty-state" style="padding: 12px 8px">
         {{ t('emptyFilesHint') }}
-        <div style="display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap">
+        <div style="display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap">
           <button class="btn btn-primary btn-sm" @click="emit('open-file-dialog')">
-            <IdeIcon name="sql-file" :size="12" />
             打开 .md / .sql
           </button>
           <button class="btn btn-sm" @click="emit('mount-folder')">
-            <IdeIcon name="folder-open" :size="13" />
             {{ t('openFolder') }}
           </button>
           <button v-if="workspaceDir" class="btn btn-sm" @click="emit('open-workspace-dir')">
-            <IdeIcon name="project" :size="12" />
             工作空间
           </button>
           <button v-if="showDemoManual !== false" class="btn btn-sm" @click="emit('open-demo-md')">
-            <IdeIcon name="md-file" :size="12" />
             示例手册
           </button>
         </div>
       </div>
 
-      <div v-if="showRecentFiles && recentFiles.length > 0" style="margin-top: 10px">
+      <div v-if="showRecentFiles && recentFiles.length > 0" style="margin-top: 12px">
         <div class="recent-files-header" @click="toggleRecentCollapsed">
-          <span style="display: inline-flex; align-items: center; gap: 4px">
-            <IdeIcon :name="recentCollapsed ? 'chevron-right' : 'chevron-down'" :size="12" />
+          <span style="display: inline-flex; align-items: center; gap: 5px">
+            <span class="tree-chevron">{{ recentCollapsed ? '›' : '▾' }}</span>
             <span>{{ t('recentFiles') }}</span>
-            <span class="pill pill-neutral" style="font-size: 10px; padding: 0 5px">
-              {{ recentFiles.length }}
-            </span>
+            <span class="pill pill-neutral">{{ recentFiles.length }}</span>
           </span>
-          <span style="display: inline-flex; align-items: center; gap: 2px" @click.stop>
+          <span style="display: inline-flex; align-items: center; gap: 3px" @click.stop>
             <button
               class="icon-btn compact"
               title="清空最近打开记录"
               @click="emit('clear-recent-files')"
             >
-              <IdeIcon name="trash" :size="12" />
+              清空
             </button>
             <button
               class="icon-btn compact"
               title="隐藏最近打开的文件"
               @click="emit('toggle-show-recent')"
             >
-              <IdeIcon name="close" :size="12" />
+              ×
             </button>
           </span>
         </div>
@@ -291,11 +280,11 @@ defineExpose({ scrollToActiveFile });
             v-for="rf in recentFiles"
             :key="rf"
             class="tree-row"
+            style="padding-left: 14px"
             :class="{ selected: activeFilePath && rf.toLowerCase() === activeFilePath.toLowerCase() }"
             :title="rf"
             @click="emit('open-file', rf)"
           >
-            <IdeIcon :name="rf.toLowerCase().endsWith('.md') ? 'md-file' : 'sql-file'" :size="14" />
             <span class="tree-label">{{ baseName(rf) }}</span>
             <span class="tree-hover-actions" @click.stop>
               <button
@@ -303,14 +292,14 @@ defineExpose({ scrollToActiveFile });
                 :title="`在${FILE_MANAGER_LABEL}中定位`"
                 @click="emit('reveal-path', rf)"
               >
-                <IdeIcon name="reveal" :size="12" />
+                定位
               </button>
               <button
                 class="icon-btn compact"
                 title="从最近记录中移除"
                 @click="emit('remove-recent-file', rf)"
               >
-                <IdeIcon name="close" :size="12" />
+                ×
               </button>
             </span>
           </div>
