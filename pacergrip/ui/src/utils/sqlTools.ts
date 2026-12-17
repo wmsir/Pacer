@@ -430,12 +430,18 @@ export function formatSqlLiteral(val: unknown): string {
   return `'${str.replace(/'/g, "''")}'`;
 }
 
+export type GridKeyStrategy = 'primary_key' | 'unique_index' | 'custom_key' | 'all_columns';
+export type GridUpdateMergeMode = 'per_row' | 'merge_pk_in';
+
 export interface GridMutationOptions {
   tableName: string;
   dbName?: string;
   engineKey: string;
   columns: string[];
   primaryKeys: string[];
+  uniqueKeys?: string[][];
+  preferredKeyColumns?: string[];
+  mergeMode?: GridUpdateMergeMode;
   originalRows: Record<string, unknown>[];
   modifiedCells: Record<number, Record<string, unknown>>;
   deletedRowIndices: number[];
@@ -447,12 +453,40 @@ export interface GridMutationPlan {
   usedPrimaryKey: boolean;
   keyColumns: string[];
   warning: string | null;
+  keyStrategy?: GridKeyStrategy;
+  missingPrimaryKeys?: string[];
+  canMergePkIn?: boolean;
+  perRowStatements?: string[];
+  mergedStatements?: string[];
+}
+
+function matchColumnsCaseInsensitive(targets: string[], availableColumns: string[]): {
+  matched: string[];
+  missing: string[];
+} {
+  const matched: string[] = [];
+  const missing: string[] = [];
+  const seen = new Set<string>();
+  for (const target of targets) {
+    const found = availableColumns.find((col) => col.toLowerCase() === target.toLowerCase());
+    if (found) {
+      const lower = found.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        matched.push(found);
+      }
+    } else {
+      missing.push(target);
+    }
+  }
+  return { matched, missing };
 }
 
 /**
- * Generates dialect-accurate `UPDATE` / `INSERT` / `DELETE` statements from inline grid edits.
- * Automatically anchors `WHERE` clauses on Primary Key columns when available, falling back to
- * all original row columns (with `IS NULL` handling) and emitting a clear warning.
+ * Generates dialect-accurate `UPDATE` / `INSERT` / `DELETE` statements from inline & batch grid edits.
+ * Strictly guarantees single-row uniqueness by requiring ALL primary key columns (or all columns of
+ * a unique index / explicitly chosen unique key) to be present and non-null before using key-only WHERE,
+ * otherwise falling back safely to all original row columns with an actionable warning.
  */
 export function generateGridMutationSql(opts: GridMutationOptions): GridMutationPlan {
   const q = (id: string) => quoteIdentifier(id, opts.engineKey);
@@ -461,29 +495,91 @@ export function generateGridMutationSql(opts: GridMutationOptions): GridMutation
       ? `${q(opts.dbName)}.${q(opts.tableName)}`
       : q(opts.tableName);
 
-  const usablePks = opts.primaryKeys
-    .map((pk) => opts.columns.find((col) => col.toLowerCase() === pk.toLowerCase()))
-    .filter((col): col is string => Boolean(col));
-  const usedPrimaryKey = usablePks.length > 0;
-  const keyColumns = usedPrimaryKey ? usablePks : opts.columns;
-  const warning = usedPrimaryKey
-    ? null
-    : '当前结果集未包含表主键，WHERE 条件将使用该行全部原始列值进行精确匹配，请仔细核对后再执行。';
+  const pkMatch = matchColumnsCaseInsensitive(opts.primaryKeys || [], opts.columns);
+  const hasCompletePk = (opts.primaryKeys?.length ?? 0) > 0 && pkMatch.missing.length === 0 && pkMatch.matched.length > 0;
 
-  const buildWhere = (origRow: Record<string, unknown>) =>
-    keyColumns
+  let keyStrategy: GridKeyStrategy = 'all_columns';
+  let keyColumns: string[] = opts.columns;
+  const missingPrimaryKeys = pkMatch.missing;
+
+  if (hasCompletePk) {
+    keyStrategy = 'primary_key';
+    keyColumns = pkMatch.matched;
+  } else {
+    // 若无完整主键，优先尝试表上的唯一索引（所有索引列都出现在结果集中）
+    let matchedUnique: string[] | null = null;
+    for (const ukTuple of opts.uniqueKeys || []) {
+      if (!ukTuple || ukTuple.length === 0) continue;
+      const ukMatch = matchColumnsCaseInsensitive(ukTuple, opts.columns);
+      if (ukMatch.missing.length === 0 && ukMatch.matched.length > 0) {
+        matchedUnique = ukMatch.matched;
+        break;
+      }
+    }
+    if (matchedUnique) {
+      keyStrategy = 'unique_index';
+      keyColumns = matchedUnique;
+    } else if (opts.preferredKeyColumns && opts.preferredKeyColumns.length > 0) {
+      const customMatch = matchColumnsCaseInsensitive(opts.preferredKeyColumns, opts.columns);
+      if (customMatch.missing.length === 0 && customMatch.matched.length > 0) {
+        keyStrategy = 'custom_key';
+        keyColumns = customMatch.matched;
+      }
+    }
+  }
+
+  const usedPrimaryKey = keyStrategy !== 'all_columns';
+  const warnings: string[] = [];
+
+  if (keyStrategy === 'all_columns') {
+    if (missingPrimaryKeys.length > 0) {
+      warnings.push(
+        `目标表主键为 (${opts.primaryKeys.join(', ')})，但当前查询结果缺少主键列 [${missingPrimaryKeys.join(', ')}]，为保证单条数据唯一性已回退全列匹配 WHERE（建议在 SELECT 中包含完整主键列）。`,
+      );
+    } else {
+      warnings.push(
+        '未检测到该表主键或唯一索引，WHERE 条件将使用该行全部原始列值进行精确匹配；执行前请仔细核对，或手动指定唯一定位列。',
+      );
+    }
+  } else if (keyStrategy === 'unique_index' && missingPrimaryKeys.length > 0) {
+    warnings.push(
+      `当前结果集缺少表主键列 [${missingPrimaryKeys.join(', ')}]，已自动改用唯一索引 (${keyColumns.join(', ')}) 定位单条记录。`,
+    );
+  } else if (keyStrategy === 'custom_key') {
+    warnings.push(
+      `当前使用用户指定的定位列 (${keyColumns.join(', ')}) 生成 WHERE 条件，请确认该列组合在表中具有唯一性。`,
+    );
+  }
+
+  let nullKeyFallbackCount = 0;
+
+  const buildWhere = (origRow: Record<string, unknown>): { clause: string; usedKey: boolean } => {
+    const canUseKeyForRow =
+      usedPrimaryKey &&
+      keyColumns.every((col) => origRow[col] !== null && origRow[col] !== undefined);
+    const colsForRow = canUseKeyForRow ? keyColumns : opts.columns;
+    if (usedPrimaryKey && !canUseKeyForRow) {
+      nullKeyFallbackCount += 1;
+    }
+    const clause = colsForRow
       .map((col) => {
         const v = origRow[col];
         return v === null || v === undefined ? `${q(col)} IS NULL` : `${q(col)} = ${formatSqlLiteral(v)}`;
       })
       .join(' AND ');
+    return { clause, usedKey: canUseKeyForRow };
+  };
 
-  const statements: string[] = [];
+  const perRowUpdateStatements: string[] = [];
+  const updateRecords: Array<{ setClause: string; pkLiteral: string | null; sql: string }> = [];
   const deletedSet = new Set(opts.deletedRowIndices);
 
-  // 1. UPDATE statements for modified non-deleted rows
-  for (const [idxStr, changes] of Object.entries(opts.modifiedCells)) {
-    const rowIdx = Number(idxStr);
+  // 1. UPDATE statements for modified non-deleted rows (sorted by row index for deterministic preview)
+  const sortedModEntries = Object.entries(opts.modifiedCells)
+    .map(([idxStr, changes]) => ({ rowIdx: Number(idxStr), changes }))
+    .sort((a, b) => a.rowIdx - b.rowIdx);
+
+  for (const { rowIdx, changes } of sortedModEntries) {
     if (deletedSet.has(rowIdx)) continue;
     const origRow = opts.originalRows[rowIdx];
     if (!origRow) continue;
@@ -496,27 +592,91 @@ export function generateGridMutationSql(opts: GridMutationOptions): GridMutation
     const setClause = changedEntries
       .map(([col, val]) => `${q(col)} = ${formatSqlLiteral(val)}`)
       .join(', ');
-    const whereClause = buildWhere(origRow);
-    statements.push(`UPDATE ${qualifiedTable} SET ${setClause} WHERE ${whereClause};`);
+    const { clause: whereClause, usedKey } = buildWhere(origRow);
+    const sql = `UPDATE ${qualifiedTable} SET ${setClause} WHERE ${whereClause};`;
+    perRowUpdateStatements.push(sql);
+
+    const singleKeyCol = usedKey && keyColumns.length === 1 ? keyColumns[0] : null;
+    const pkLiteral = singleKeyCol ? formatSqlLiteral(origRow[singleKeyCol]) : null;
+    updateRecords.push({ setClause, pkLiteral, sql });
   }
 
   // 2. INSERT statements for newly added rows
+  const insertStatements: string[] = [];
   for (const newRow of opts.insertedRows) {
     const presentCols = opts.columns.filter((col) => newRow[col] !== undefined && newRow[col] !== '');
     if (presentCols.length === 0) continue;
     const colList = presentCols.map(q).join(', ');
     const valList = presentCols.map((c) => formatSqlLiteral(newRow[c])).join(', ');
-    statements.push(`INSERT INTO ${qualifiedTable} (${colList}) VALUES (${valList});`);
+    insertStatements.push(`INSERT INTO ${qualifiedTable} (${colList}) VALUES (${valList});`);
   }
 
   // 3. DELETE statements for marked rows
+  const deleteStatements: string[] = [];
   for (const rowIdx of [...deletedSet].sort((a, b) => a - b)) {
     const origRow = opts.originalRows[rowIdx];
     if (!origRow) continue;
-    statements.push(`DELETE FROM ${qualifiedTable} WHERE ${buildWhere(origRow)};`);
+    deleteStatements.push(`DELETE FROM ${qualifiedTable} WHERE ${buildWhere(origRow).clause};`);
   }
 
-  return { statements, usedPrimaryKey, keyColumns, warning };
+  if (nullKeyFallbackCount > 0) {
+    warnings.push(
+      `检测到 ${nullKeyFallbackCount} 行定位列值为 NULL，已对该行自动回退为全列匹配 WHERE 以防误改多行。`,
+    );
+  }
+
+  // 检查是否支持合并为单条 `WHERE pk IN (...)`（单定位列 + 至少 2 行具备完全相同的 SET 子句）
+  let canMergePkIn = false;
+  let mergedUpdateStatements: string[] | undefined;
+  if (
+    usedPrimaryKey &&
+    keyColumns.length === 1 &&
+    updateRecords.length >= 2 &&
+    updateRecords.every((r) => r.pkLiteral !== null)
+  ) {
+    const pkColQuoted = q(keyColumns[0]);
+    const grouped = new Map<string, string[]>();
+    for (const rec of updateRecords) {
+      const list = grouped.get(rec.setClause) ?? [];
+      list.push(rec.pkLiteral as string);
+      grouped.set(rec.setClause, list);
+    }
+    if (grouped.size < updateRecords.length) {
+      canMergePkIn = true;
+      mergedUpdateStatements = [];
+      for (const [setClause, pkLiterals] of grouped.entries()) {
+        if (pkLiterals.length === 1) {
+          mergedUpdateStatements.push(
+            `UPDATE ${qualifiedTable} SET ${setClause} WHERE ${pkColQuoted} = ${pkLiterals[0]};`,
+          );
+        } else {
+          mergedUpdateStatements.push(
+            `UPDATE ${qualifiedTable} SET ${setClause} WHERE ${pkColQuoted} IN (${pkLiterals.join(', ')});`,
+          );
+        }
+      }
+    }
+  }
+
+  const perRowAll = [...perRowUpdateStatements, ...insertStatements, ...deleteStatements];
+  const mergedAll = mergedUpdateStatements
+    ? [...mergedUpdateStatements, ...insertStatements, ...deleteStatements]
+    : undefined;
+
+  const statements =
+    opts.mergeMode === 'merge_pk_in' && mergedAll ? mergedAll : perRowAll;
+
+  return {
+    statements,
+    usedPrimaryKey,
+    keyColumns,
+    warning: warnings.length > 0 ? warnings.join(' ') : null,
+    keyStrategy,
+    missingPrimaryKeys,
+    canMergePkIn,
+    perRowStatements: perRowAll,
+    mergedStatements: mergedAll,
+  };
 }
 
 export interface SingleCellUpdatePlan {
@@ -524,6 +684,7 @@ export interface SingleCellUpdatePlan {
   usedPrimaryKey: boolean;
   keyColumns: string[];
   warning: string | null;
+  keyStrategy?: GridKeyStrategy;
 }
 
 /** Generates a single-row UPDATE statement for immediate inline cell confirmation. */
@@ -533,6 +694,8 @@ export function generateSingleCellUpdatePlan(opts: {
   engineKey: string;
   columns: string[];
   primaryKeys: string[];
+  uniqueKeys?: string[][];
+  preferredKeyColumns?: string[];
   originalRow: Record<string, unknown>;
   targetColumn: string;
   newValue: unknown;
@@ -543,6 +706,8 @@ export function generateSingleCellUpdatePlan(opts: {
     engineKey: opts.engineKey,
     columns: opts.columns,
     primaryKeys: opts.primaryKeys,
+    uniqueKeys: opts.uniqueKeys,
+    preferredKeyColumns: opts.preferredKeyColumns,
     originalRows: [opts.originalRow],
     modifiedCells: { 0: { [opts.targetColumn]: opts.newValue } },
     deletedRowIndices: [],
@@ -554,6 +719,7 @@ export function generateSingleCellUpdatePlan(opts: {
     usedPrimaryKey: plan.usedPrimaryKey,
     keyColumns: plan.keyColumns,
     warning: plan.warning,
+    keyStrategy: plan.keyStrategy,
   };
 }
 

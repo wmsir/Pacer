@@ -1824,6 +1824,18 @@
     "确认添加到文档": "Add to Document",
     "Markdown (.md) · 支持文档内直接运行 SQL": "Markdown (.md) · Runnable SQL Blocks",
     "SQL 脚本 (.sql) · 标准注释头格式": "SQL Script (.sql) · Comment Header",
-    "纯文本文档 (.txt)": "Plain Text (.txt)"
+    "纯文本文档 (.txt)": "Plain Text (.txt)",
+    "整页批量改列": "Batch Edit Column",
+    "✎ 批量修改列值": "✎ Batch Edit Column",
+    "整页批量修改字段值": "Batch Edit Column Values (Page)",
+    "选择要批量修改的列": "Target Column",
+    "批量修改范围": "Target Scope",
+    "统一修改为的值": "New Unified Value",
+    "跳过当前值已相同的行": "Skip rows that already have this value",
+    "逐条按主键 UPDATE": "Per-Row PK UPDATE",
+    "合并为主键 IN (...)": "Merge into PK IN (...)",
+    "预览全部 SQL 并执行": "Preview All SQL & Execute",
+    "按主键精确定位单条数据 · 确认前可预览和手工微调 SQL": "Anchored by Primary Key per row · Preview & edit SQL before executing",
+    "未检测到完整主键（全列精确匹配）": "No complete PK (Full-Row WHERE)"
   }
 }

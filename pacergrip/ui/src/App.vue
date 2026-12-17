@@ -3841,22 +3841,93 @@ function isProfileReadOnly(profile: ConnectionProfile): boolean {
   return Boolean(cfg.readOnly) || !profile.capabilities.canDml;
 }
 
+async function resolveTableKeyMetadata(
+  profile: ConnectionProfile,
+  dbName: string,
+  rawTableName: string,
+  tablesMeta?: TableMeta[],
+): Promise<{
+  canonicalTableName: string;
+  primaryKeys: string[];
+  uniqueKeys: string[][];
+  columns: ColumnMeta[];
+}> {
+  const matched = tablesMeta ? matchTableMetaInList(tablesMeta, rawTableName) : undefined;
+  const canonical = matched?.name || rawTableName;
+  const candidates = Array.from(
+    new Set([canonical, rawTableName, rawTableName.toLowerCase(), rawTableName.toUpperCase()].filter(Boolean)),
+  );
+
+  let cols: ColumnMeta[] = [];
+  let resolvedTable = canonical;
+
+  for (const cand of candidates) {
+    const cached = columnsByKey[`${profile.id}:${dbName}:${cand}`];
+    if (cached && cached.length > 0) {
+      cols = cached;
+      resolvedTable = cand;
+      break;
+    }
+  }
+
+  if (cols.length === 0 && dbName) {
+    for (const cand of candidates) {
+      try {
+        const fetched = await listColumns(profile.id, dbName, cand);
+        if (fetched && fetched.length > 0) {
+          cols = fetched;
+          resolvedTable = cand;
+          setBoundedCacheEntry(columnsByKey, `${profile.id}:${dbName}:${cand}`, fetched);
+          if (cand !== rawTableName) {
+            setBoundedCacheEntry(columnsByKey, `${profile.id}:${dbName}:${rawTableName}`, fetched);
+          }
+          break;
+        }
+      } catch {
+        // try next casing candidate
+      }
+    }
+  }
+
+  const primaryKeys = cols.filter((c) => c.isPrimaryKey).map((c) => c.name);
+  const uniqueKeys: string[][] = [];
+
+  if (dbName && resolvedTable) {
+    const idxKey = `${profile.id}:${dbName}:${resolvedTable}`;
+    let idxs = indexesByKey[idxKey];
+    if (!idxs && primaryKeys.length === 0) {
+      try {
+        idxs = await listIndexes(profile.id, dbName, resolvedTable);
+        setBoundedCacheEntry(indexesByKey, idxKey, idxs);
+      } catch {
+        idxs = [];
+      }
+    }
+    if (idxs && idxs.length > 0) {
+      const uniqueCandidates = idxs
+        .filter((i) => i.unique && i.columns.length > 0 && i.name.toUpperCase() !== 'PRIMARY')
+        .sort((a, b) => a.columns.length - b.columns.length);
+      for (const uk of uniqueCandidates) {
+        uniqueKeys.push(uk.columns);
+      }
+    }
+  }
+
+  return {
+    canonicalTableName: resolvedTable,
+    primaryKeys,
+    uniqueKeys,
+    columns: cols,
+  };
+}
+
 async function resolveTablePrimaryKeys(
   profile: ConnectionProfile,
   dbName: string,
   tableName: string,
 ): Promise<string[]> {
-  const cKey = `${profile.id}:${dbName}:${tableName}`;
-  let cols = columnsByKey[cKey];
-  if (!cols && dbName) {
-    try {
-      cols = await listColumns(profile.id, dbName, tableName);
-      setBoundedCacheEntry(columnsByKey, cKey, cols);
-    } catch {
-      cols = [];
-    }
-  }
-  return (cols ?? []).filter((c) => c.isPrimaryKey).map((c) => c.name);
+  const meta = await resolveTableKeyMetadata(profile, dbName, tableName);
+  return meta.primaryKeys;
 }
 
 async function resolveTableForeignKeys(
@@ -3967,10 +4038,20 @@ async function executeStatementsBatch(
         !isRedis && effectiveDb
           ? ensureDbTablesMeta(profile, effectiveDb).catch(() => [] as TableMeta[])
           : Promise.resolve([] as TableMeta[]);
-      const pkPromise =
+      const keyMetaPromise =
         !isRedis && sourceTable && effectiveDb
-          ? resolveTablePrimaryKeys(profile, effectiveDb, sourceTable).catch(() => [] as string[])
-          : Promise.resolve([] as string[]);
+          ? resolveTableKeyMetadata(profile, effectiveDb, sourceTable).catch(() => ({
+              canonicalTableName: sourceTable,
+              primaryKeys: [] as string[],
+              uniqueKeys: [] as string[][],
+              columns: [] as ColumnMeta[],
+            }))
+          : Promise.resolve({
+              canonicalTableName: sourceTable || '',
+              primaryKeys: [] as string[],
+              uniqueKeys: [] as string[][],
+              columns: [] as ColumnMeta[],
+            });
       const fkPromise =
         !isRedis && sourceTable && effectiveDb
           ? resolveTableForeignKeys(profile, effectiveDb, sourceTable).catch(
@@ -4034,9 +4115,9 @@ async function executeStatementsBatch(
         }
       }
 
-      const [tablesMeta, primaryKeys, foreignKeys] = await Promise.all([
+      const [tablesMeta, initialKeyMeta, foreignKeys] = await Promise.all([
         tablesMetaPromise,
-        pkPromise,
+        keyMetaPromise,
         fkPromise,
       ]);
       const availableTables = tablesMeta
@@ -4047,6 +4128,31 @@ async function executeStatementsBatch(
         .map((t) => t.name);
       const sourceMeta = sourceTable ? matchTableMetaInList(tablesMeta, sourceTable) : undefined;
       const sourceIsView = isViewTableType(sourceMeta?.tableType);
+
+      let finalKeyMeta = initialKeyMeta;
+      if (
+        !isRedis &&
+        sourceTable &&
+        effectiveDb &&
+        finalKeyMeta.primaryKeys.length === 0 &&
+        sourceMeta?.name &&
+        sourceMeta.name !== finalKeyMeta.canonicalTableName
+      ) {
+        finalKeyMeta = await resolveTableKeyMetadata(profile, effectiveDb, sourceMeta.name, tablesMeta).catch(
+          () => finalKeyMeta,
+        );
+      }
+      const primaryKeys = finalKeyMeta.primaryKeys;
+      const uniqueKeys = finalKeyMeta.uniqueKeys;
+      const resolvedColMeta =
+        finalKeyMeta.columns.length > 0
+          ? finalKeyMeta.columns
+          : !isRedis && sourceTable && effectiveDb
+            ? (columnsByKey[`${profile.id}:${effectiveDb}:${sourceMeta?.name || sourceTable}`] ??
+              columnsByKey[`${profile.id}:${effectiveDb}:${sourceTable}`] ??
+              [])
+            : [];
+
       const normalizedPageSize = [50, 100, 200, 500, 1000].includes(maxRowsLimit.value ?? 100)
         ? (maxRowsLimit.value ?? 100)
         : 100;
@@ -4060,17 +4166,15 @@ async function executeStatementsBatch(
         engineKey,
         dbName: effectiveDb,
         readOnly: readOnly || isRedis,
-        sourceTable,
+        sourceTable: sourceMeta?.name ?? sourceTable,
         sourceIsView,
         sourceTableType: sourceMeta?.tableType ?? null,
         availableTables: isRedis ? [] : availableTables,
         viewNames: isRedis ? [] : viewNames,
         primaryKeys,
+        uniqueKeys,
         foreignKeys,
-        columnMeta:
-          !isRedis && sourceTable && effectiveDb
-            ? markRaw(columnsByKey[`${profile.id}:${effectiveDb}:${sourceTable}`] ?? [])
-            : [],
+        columnMeta: markRaw(resolvedColMeta),
         columns: markRaw(finalCols),
         rows: markRaw(rawRows),
         summary,
@@ -4455,6 +4559,25 @@ function handleInspectRoutine(profile: ConnectionProfile, dbName: string, routin
     ? `${header}\n${routine.definition}`
     : `${header}\n-- 当前数据库驱动未返回例程源码正文。`;
   openServiceTab('ddl');
+}
+
+async function handleResolveTableKeys(tab: ResultTabItem, tableName: string) {
+  const cleanName = tableName.trim();
+  if (!cleanName || !tab.dbName) return;
+  const prof = connections.value.find((c) => c.id === tab.profileId);
+  if (!prof || isRedisProfile(prof)) return;
+  try {
+    const tablesMeta = await ensureDbTablesMeta(prof, tab.dbName).catch(() => [] as TableMeta[]);
+    const keyMeta = await resolveTableKeyMetadata(prof, tab.dbName, cleanName, tablesMeta);
+    const target = resultTabs.value.find((r) => r.id === tab.id) ?? tab;
+    target.primaryKeys = keyMeta.primaryKeys;
+    target.uniqueKeys = keyMeta.uniqueKeys;
+    if (keyMeta.columns.length > 0) {
+      target.columnMeta = markRaw(keyMeta.columns);
+    }
+  } catch {
+    // non-fatal metadata lookup
+  }
 }
 
 function handlePreviewGridMutations(payload: GridMutationPreviewPayload) {
@@ -8459,6 +8582,7 @@ onBeforeUnmount(() => {
             @load-history-sql="loadHistorySqlIntoEditor"
             @preview-grid-mutations="handlePreviewGridMutations"
             @execute-grid-sql-direct="handleExecuteGridSqlDirect"
+            @resolve-table-keys="handleResolveTableKeys"
             @clear-console-logs="clearConsoleLogs"
             @run-console-sql="handleRunConsoleQuickSql"
             @send-sql-to-editor="createNewConsoleTab($event)"

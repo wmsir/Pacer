@@ -1178,6 +1178,18 @@ const projectForm = reactive<{
 });
 
 const editableGridSql = ref('');
+const gridSqlMergeView = ref<'per_row' | 'merge_pk_in'>('per_row');
+
+function switchGridSqlMergeView(mode: 'per_row' | 'merge_pk_in') {
+  const ctx = props.gridSqlContext;
+  if (!ctx) return;
+  gridSqlMergeView.value = mode;
+  if (mode === 'merge_pk_in' && ctx.plan.mergedStatements && ctx.plan.mergedStatements.length > 0) {
+    editableGridSql.value = ctx.plan.mergedStatements.join('\n');
+  } else {
+    editableGridSql.value = (ctx.plan.perRowStatements ?? ctx.plan.statements).join('\n');
+  }
+}
 
 watch(
   () => [props.activeModal, props.editingProject, props.gridSqlContext] as const,
@@ -1197,6 +1209,11 @@ watch(
         projectForm.rootDir = '';
       }
     } else if (modal === 'grid-sql' && gridCtx) {
+      const isAlreadyMerged =
+        Boolean(gridCtx.plan.mergedStatements) &&
+        gridCtx.plan.statements.length === gridCtx.plan.mergedStatements?.length &&
+        gridCtx.plan.statements[0] === gridCtx.plan.mergedStatements?.[0];
+      gridSqlMergeView.value = isAlreadyMerged ? 'merge_pk_in' : 'per_row';
       editableGridSql.value = gridCtx.plan.statements.join('\n');
     }
   },
@@ -4017,8 +4034,25 @@ function runImportLiveTemplates() {
           / {{ gridSqlContext.dbName || 'default' }} · 表
           <code style="font-family: var(--font-mono)">{{ gridSqlContext.tableName }}</code>
         </span>
-        <span v-if="gridSqlContext.plan.usedPrimaryKey" class="pill pill-dev">
-          主键条件: {{ gridSqlContext.plan.keyColumns.join(', ') }}
+        <span
+          v-if="gridSqlContext.plan.keyStrategy === 'primary_key' || (gridSqlContext.plan.usedPrimaryKey && !gridSqlContext.plan.keyStrategy)"
+          class="pill pill-dev"
+          title="每条修改均按表主键生成 WHERE，确保单条数据唯一性"
+        >
+          主键唯一锁定: {{ gridSqlContext.plan.keyColumns.join(', ') }}
+        </span>
+        <span
+          v-else-if="gridSqlContext.plan.keyStrategy === 'unique_index'"
+          class="pill pill-dev"
+          title="该表无主键，已自动按唯一索引列定位单条数据"
+        >
+          唯一索引锁定: {{ gridSqlContext.plan.keyColumns.join(', ') }}
+        </span>
+        <span
+          v-else-if="gridSqlContext.plan.keyStrategy === 'custom_key'"
+          class="pill pill-test"
+        >
+          自定义定位列: {{ gridSqlContext.plan.keyColumns.join(', ') }}
         </span>
         <span v-else class="pill pill-test">
           无主键（全列精确匹配）
@@ -4056,7 +4090,43 @@ function runImportLiveTemplates() {
       </div>
 
       <div class="form-field">
-        <label>以下为根据表格修改自动生成的 SQL（支持执行前手工微调，按分号逐条执行）：</label>
+        <div
+          style="
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 5px;
+          "
+        >
+          <label style="margin: 0">
+            以下为根据表格修改自动生成的 SQL（支持执行前手工微调，按分号逐条执行）：
+          </label>
+          <div
+            v-if="gridSqlContext.plan.canMergePkIn && gridSqlContext.plan.mergedStatements"
+            style="display: inline-flex; gap: 4px"
+          >
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="{ 'btn-primary': gridSqlMergeView === 'per_row' }"
+              title="每条记录独立一条带主键 WHERE 的 UPDATE（推荐，单条可审可删）"
+              @click="switchGridSqlMergeView('per_row')"
+            >
+              逐条按主键 UPDATE
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="{ 'btn-primary': gridSqlMergeView === 'merge_pk_in' }"
+              title="将同值批量更新合并为单条 WHERE pk IN (...)"
+              @click="switchGridSqlMergeView('merge_pk_in')"
+            >
+              合并为主键 IN (...)
+            </button>
+          </div>
+        </div>
         <textarea
           v-model="editableGridSql"
           class="field"

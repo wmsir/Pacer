@@ -15,6 +15,10 @@ import {
   type WorkspaceProject,
 } from '../api/ipc';
 import IdeIcon from './IdeIcon.vue';
+import BatchColumnEditModal, {
+  type BatchColumnEditResult,
+  type BatchColumnRowItem,
+} from './BatchColumnEditModal.vue';
 import { IS_MAC } from '../utils/keymap';
 import {
   appendWhereCondition,
@@ -50,6 +54,7 @@ import {
   toTsv,
   toUpdateSql,
   type GridMutationPlan,
+  type GridUpdateMergeMode,
   type QuickChartType,
 } from '../utils/sqlTools';
 
@@ -70,6 +75,7 @@ export interface ResultTabItem {
   availableTables: string[];
   viewNames?: string[];
   primaryKeys: string[];
+  uniqueKeys?: string[][];
   foreignKeys?: ForeignKeyMeta[];
   /** Column metadata (type / comment) of `sourceTable`, used for header tooltips. */
   columnMeta?: ColumnMeta[];
@@ -114,6 +120,7 @@ interface TabEditDraft {
   deleted: number[];
   inserted: Array<Record<string, unknown>>;
   overrideTable: string;
+  preferredKeyColumns?: string[];
 }
 
 const props = defineProps<{
@@ -173,6 +180,7 @@ const emit = defineEmits<{
   (e: 'delete-history-entry', entry: QueryHistoryEntry): void;
   (e: 'rerun-history-sql', entry: QueryHistoryEntry): void;
   (e: 'archive-history-sql', entry: QueryHistoryEntry, projectName: string): void;
+  (e: 'resolve-table-keys', tab: ResultTabItem, tableName: string): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
 }>();
 
@@ -786,6 +794,8 @@ const editingCellLivePreview = computed(() => {
     engineKey: res.engineKey,
     columns: res.columns,
     primaryKeys: res.primaryKeys,
+    uniqueKeys: res.uniqueKeys,
+    preferredKeyColumns: activeDraft.value?.preferredKeyColumns,
     originalRow: origRow,
     targetColumn: ed.col,
     newValue: nextVal,
@@ -1135,7 +1145,10 @@ function applyCellServerFilter(operator: '=' | '!=' | 'IS NULL' | 'LIKE') {
   }
 }
 
-function buildCurrentMutationPlan(): GridMutationPlan | null {
+function buildCurrentMutationPlan(opts?: {
+  mergeMode?: GridUpdateMergeMode;
+  preferredKeyColumns?: string[];
+}): GridMutationPlan | null {
   const res = currentResult.value;
   const draft = activeDraft.value;
   if (!res || !draft) return null;
@@ -1154,6 +1167,9 @@ function buildCurrentMutationPlan(): GridMutationPlan | null {
     engineKey: res.engineKey,
     columns: res.columns,
     primaryKeys: res.primaryKeys,
+    uniqueKeys: res.uniqueKeys,
+    preferredKeyColumns: opts?.preferredKeyColumns ?? draft.preferredKeyColumns,
+    mergeMode: opts?.mergeMode ?? 'per_row',
     originalRows: res.rows,
     modifiedCells: draft.modified,
     deletedRowIndices: draft.deleted,
@@ -1166,10 +1182,13 @@ function buildCurrentMutationPlan(): GridMutationPlan | null {
   return plan;
 }
 
-function triggerPreviewMutations() {
+function triggerPreviewMutations(opts?: {
+  mergeMode?: GridUpdateMergeMode;
+  preferredKeyColumns?: string[];
+}) {
   const res = currentResult.value;
   if (!res) return;
-  const plan = buildCurrentMutationPlan();
+  const plan = buildCurrentMutationPlan(opts);
   if (!plan) return;
   emit('preview-grid-mutations', {
     resultTabId: res.id,
@@ -1181,6 +1200,130 @@ function triggerPreviewMutations() {
     plan,
   });
 }
+
+// ==================== Whole-Page Batch Column Edit ====================
+const batchColModal = reactive<{
+  visible: boolean;
+  initialCol: string;
+  initialValue: string;
+  initialSetNull: boolean;
+  initialScope: 'page' | 'selected';
+}>({
+  visible: false,
+  initialCol: '',
+  initialValue: '',
+  initialSetNull: false,
+  initialScope: 'page',
+});
+
+const batchEditablePageRows = computed<BatchColumnRowItem[]>(() => {
+  const res = currentResult.value;
+  if (!res) return [];
+  const deletedSet = new Set(activeDraft.value?.deleted ?? []);
+  // 使用原始行数据作为 WHERE 锚点（保证主键/原值严格对应数据库当前记录）
+  return displayedRows.value
+    .filter((item) => !deletedSet.has(item.origIdx))
+    .map((item) => ({
+      origIdx: item.origIdx,
+      row: res.rows[item.origIdx] ?? item.row,
+    }));
+});
+
+function openBatchColumnEdit(opts?: {
+  col?: string;
+  value?: string;
+  setNull?: boolean;
+  scope?: 'page' | 'selected';
+}) {
+  const res = currentResult.value;
+  if (!res) return;
+  if (isTargetView.value) {
+    notifyViewReadOnly('批量修改数据');
+    return;
+  }
+  if (res.readOnly) {
+    emit('notify', '当前数据源为只读模式，无法修改结果集', 'warn');
+    return;
+  }
+  if (batchEditablePageRows.value.length === 0) {
+    emit('notify', '当前页没有可修改的数据行', 'warn');
+    return;
+  }
+  const tableName = effectiveTargetTable.value.trim();
+  if (tableName && res.primaryKeys.length === 0) {
+    emit('resolve-table-keys', res, tableName);
+  }
+  batchColModal.initialCol = opts?.col ?? selectedColName.value ?? '';
+  batchColModal.initialValue = opts?.value ?? '';
+  batchColModal.initialSetNull = Boolean(opts?.setNull);
+  batchColModal.initialScope = opts?.scope ?? 'page';
+  batchColModal.visible = true;
+}
+
+function openBatchEditFromFloatingCell() {
+  const ed = editingCell.value;
+  if (!ed || ed.isInserted) return;
+  const col = ed.col;
+  const val = ed.draftText;
+  const isNull = ed.setNullFlag;
+  editingCell.value = null;
+  openBatchColumnEdit({
+    col,
+    value: val,
+    setNull: isNull,
+    scope: 'page',
+  });
+}
+
+function handleApplyBatchColumnEdit(result: BatchColumnEditResult) {
+  const res = currentResult.value;
+  if (!res) return;
+  const draft = ensureDraft(res.id);
+  const col = result.targetColumn;
+  if (result.preferredKeyColumns.length > 0) {
+    draft.preferredKeyColumns = [...result.preferredKeyColumns];
+  }
+  for (const rowIdx of result.targetRowIndices) {
+    const origVal = res.rows[rowIdx]?.[col];
+    const nextVal = result.newValueByRow[rowIdx];
+    if (nextVal === origVal) {
+      if (draft.modified[rowIdx]) {
+        delete draft.modified[rowIdx][col];
+        if (Object.keys(draft.modified[rowIdx]).length === 0) {
+          delete draft.modified[rowIdx];
+        }
+      }
+    } else {
+      if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
+      draft.modified[rowIdx][col] = nextVal;
+    }
+  }
+  batchColModal.visible = false;
+  syncValueViewerDraft();
+
+  if (result.openPreviewModal) {
+    triggerPreviewMutations({
+      mergeMode: result.mergeMode,
+      preferredKeyColumns: result.preferredKeyColumns,
+    });
+  } else {
+    emit(
+      'notify',
+      `已将当前页 ${result.targetRowIndices.length} 行的 [${col}] 批量暂存，点击「预览 / 编辑 SQL」即可核对每条主键 UPDATE`,
+    );
+  }
+}
+
+watch(
+  () => [currentResult.value?.id, activeDraft.value?.overrideTable] as const,
+  ([, overrideTbl]) => {
+    const res = currentResult.value;
+    const clean = (overrideTbl || '').trim();
+    if (res && !res.sourceTable && clean && res.dbName) {
+      emit('resolve-table-keys', res, clean);
+    }
+  },
+);
 
 function triggerDirectBatchMutations() {
   const res = currentResult.value;
@@ -1560,6 +1703,8 @@ function applyValueViewerEdit(setNull = false) {
       engineKey: res.engineKey,
       columns: res.columns,
       primaryKeys: res.primaryKeys,
+      uniqueKeys: res.uniqueKeys,
+      preferredKeyColumns: activeDraft.value?.preferredKeyColumns,
       originalRow: origRow,
       targetColumn: selectedColName.value,
       newValue: nextVal,
@@ -2231,6 +2376,8 @@ function setContextCellNull() {
       engineKey: res.engineKey,
       columns: res.columns,
       primaryKeys: res.primaryKeys,
+      uniqueKeys: res.uniqueKeys,
+      preferredKeyColumns: activeDraft.value?.preferredKeyColumns,
       originalRow: origRow,
       targetColumn: col,
       newValue: null,
@@ -3067,6 +3214,12 @@ function exportQuickChartSvg() {
               <span v-if="currentResult.primaryKeys.length > 0" class="pill pill-dev">
                 主键: {{ currentResult.primaryKeys.join(', ') }}
               </span>
+              <span
+                v-else-if="currentResult.uniqueKeys && currentResult.uniqueKeys.length > 0"
+                class="pill pill-dev"
+              >
+                唯一索引: {{ currentResult.uniqueKeys[0].join(', ') }}
+              </span>
               <span v-else class="pill pill-neutral">全字段匹配 WHERE</span>
             </div>
 
@@ -3075,7 +3228,7 @@ function exportQuickChartSvg() {
                 <IdeIcon name="copy" :size="12" /> {{ t('copyChangesSql') }}
               </button>
               <button class="btn btn-sm" @click="revertCurrentDraft">↩ {{ t('revertChanges') }}</button>
-              <button class="btn btn-sm" @click="triggerPreviewMutations">
+              <button class="btn btn-sm" @click="triggerPreviewMutations()">
                 预览 / 编辑 SQL
               </button>
               <button
@@ -3127,6 +3280,19 @@ function exportQuickChartSvg() {
                 @click="toggleDeleteSelectedRow"
               >
                 <IdeIcon name="trash" :size="12" /> {{ t('deleteRow') }}
+              </button>
+              <button
+                class="icon-btn compact"
+                :class="{ 'is-view-blocked': isTargetView }"
+                :disabled="currentResult.readOnly || batchEditablePageRows.length === 0"
+                :title="
+                  isTargetView
+                    ? '当前为数据库视图，不能修改数据'
+                    : '将当前页（或已选行）的指定列统一批量改为同一个值，并按主键预览 UPDATE SQL'
+                "
+                @click="openBatchColumnEdit({ scope: 'page' })"
+              >
+                <IdeIcon name="edit" :size="12" /> 整页批量改列
               </button>
               <button
                 class="icon-btn compact"
@@ -3435,6 +3601,13 @@ function exportQuickChartSvg() {
             <span class="pill pill-accent">已选中 {{ selectedRowIndices.length }} 行</span>
             <button class="btn btn-sm" @click="copySelectedRowsAsTsv">复制选中 (TSV)</button>
             <button class="btn btn-sm" @click="copySelectedRowsAsInsert">生成 INSERT SQL</button>
+            <button
+              v-if="!currentResult.readOnly"
+              class="btn btn-sm"
+              @click="openBatchColumnEdit({ scope: 'selected' })"
+            >
+              ✎ 批量修改列值
+            </button>
             <button
               v-if="!currentResult.readOnly"
               class="btn btn-sm"
@@ -4901,6 +5074,23 @@ function exportQuickChartSvg() {
           class="dropdown-item"
           @click="
             cellCtxMenu.visible = false;
+            openBatchColumnEdit({
+              col: cellCtxMenu.col,
+              value:
+                getContextCellRaw() === null || getContextCellRaw() === undefined
+                  ? ''
+                  : String(getContextCellRaw()),
+              setNull: getContextCellRaw() === null || getContextCellRaw() === undefined,
+              scope: 'page',
+            });
+          "
+        >
+          <span>✎ 整页将 [{{ cellCtxMenu.col }}] 批量改为统一值...</span>
+        </button>
+        <button
+          class="dropdown-item"
+          @click="
+            cellCtxMenu.visible = false;
             duplicateRowsByIndices([cellCtxMenu.origIdx]);
           "
         >
@@ -4962,7 +5152,21 @@ function exportQuickChartSvg() {
             {{ editingCell.isInserted ? `新增行 #${editingCell.rowIdx + 1}` : `第 ${editingCell.rowIdx + 1} 行` }}
           </span>
           <span
-            v-if="!editingCell.isInserted && currentResult.primaryKeys.length > 0"
+            v-if="!editingCell.isInserted && editingCellLivePreview?.plan?.keyStrategy === 'primary_key'"
+            class="pill pill-dev"
+            title="将按表主键精确定位此行，保证单条数据唯一性"
+          >
+            PK: {{ editingCellLivePreview.plan.keyColumns.join(', ') }}
+          </span>
+          <span
+            v-else-if="!editingCell.isInserted && editingCellLivePreview?.plan?.keyStrategy === 'unique_index'"
+            class="pill pill-dev"
+            title="该表无主键，已自动按唯一索引精确定位此行"
+          >
+            唯一索引: {{ editingCellLivePreview.plan.keyColumns.join(', ') }}
+          </span>
+          <span
+            v-else-if="!editingCell.isInserted && currentResult.primaryKeys.length > 0 && !editingCellLivePreview?.plan"
             class="pill pill-dev"
             title="将按表主键精确定位此行"
           >
@@ -4971,7 +5175,7 @@ function exportQuickChartSvg() {
           <span
             v-else-if="!editingCell.isInserted"
             class="pill pill-neutral"
-            title="未检测到主键，将按全列原始值匹配 WHERE"
+            title="未检测到完整主键，将按全列原始值匹配 WHERE"
           >
             全列匹配
           </span>
@@ -5060,6 +5264,10 @@ function exportQuickChartSvg() {
         <pre v-else class="cell-editor-sql-code">{{ editingCellLivePreview?.plan?.sql || '-- 修改字段值后显示 UPDATE 语句' }}</pre>
       </div>
 
+      <div v-if="editingCellLivePreview?.plan?.warning && !editingCell.isInserted" class="cell-editor-warn">
+        ⚠ {{ editingCellLivePreview.plan.warning }}
+      </div>
+
       <div v-if="currentResult.profileEnv === 'PROD' && instantEditExecute && !editingCell.isInserted" class="cell-editor-warn">
         ⚠ 当前为 <strong>PROD 生产库</strong>：确认后将直接向数据库执行上述 SQL！
       </div>
@@ -5069,19 +5277,30 @@ function exportQuickChartSvg() {
       </div>
 
       <div class="cell-editor-footer">
-        <button
-          class="btn btn-sm"
-          :class="{ active: editingCell.setNullFlag }"
-          :disabled="editingCell.submitting"
-          title="将当前编辑值标记为 SQL NULL"
-          @click="
-            editingCell.setNullFlag = !editingCell.setNullFlag;
-            if (editingCell.setNullFlag) editingCell.draftText = '';
-            editingCell.errorMsg = null;
-          "
-        >
-          {{ editingCell.setNullFlag ? '已选 NULL ✓' : '设为 NULL' }}
-        </button>
+        <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap">
+          <button
+            class="btn btn-sm"
+            :class="{ active: editingCell.setNullFlag }"
+            :disabled="editingCell.submitting"
+            title="将当前编辑值标记为 SQL NULL"
+            @click="
+              editingCell.setNullFlag = !editingCell.setNullFlag;
+              if (editingCell.setNullFlag) editingCell.draftText = '';
+              editingCell.errorMsg = null;
+            "
+          >
+            {{ editingCell.setNullFlag ? '已选 NULL ✓' : '设为 NULL' }}
+          </button>
+          <button
+            v-if="!editingCell.isInserted && batchEditablePageRows.length > 1"
+            class="btn btn-sm"
+            :disabled="editingCell.submitting"
+            :title="`将当前页全部 ${batchEditablePageRows.length} 行的 [${editingCell.col}] 统一改为此值，并按主键预览 SQL`"
+            @click="openBatchEditFromFloatingCell"
+          >
+            整页同列改此值 ({{ batchEditablePageRows.length }})
+          </button>
+        </div>
         <div style="display: flex; align-items: center; gap: 6px">
           <button
             class="btn btn-sm"
@@ -5111,5 +5330,26 @@ function exportQuickChartSvg() {
         </div>
       </div>
     </div>
+
+    <!-- Whole-Page Batch Column Edit Modal -->
+    <BatchColumnEditModal
+      v-if="currentResult"
+      :visible="batchColModal.visible"
+      :columns="currentResult.columns"
+      :primary-keys="currentResult.primaryKeys"
+      :unique-keys="currentResult.uniqueKeys ?? []"
+      :table-name="effectiveTargetTable"
+      :db-name="currentResult.dbName"
+      :engine-key="currentResult.engineKey"
+      :profile-env="currentResult.profileEnv"
+      :page-rows="batchEditablePageRows"
+      :selected-row-indices="selectedRowIndices"
+      :initial-col="batchColModal.initialCol"
+      :initial-value="batchColModal.initialValue"
+      :initial-set-null="batchColModal.initialSetNull"
+      :initial-scope="batchColModal.initialScope"
+      @close="batchColModal.visible = false"
+      @apply="handleApplyBatchColumnEdit"
+    />
   </div>
 </template>
