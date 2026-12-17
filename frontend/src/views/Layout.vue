@@ -229,12 +229,23 @@
             <kbd class="shortcut-key">{{ shortcutLabel }}</kbd>
           </div>
 
-          <!-- 中/英文语言切换（U8） -->
-          <el-tooltip :content="$t('header.switchLang')" placement="bottom">
-            <el-button size="small" plain @click="toggleLocale">
-              {{ locale === 'en' ? '中文' : 'EN' }}
-            </el-button>
-          </el-tooltip>
+          <!-- 16 语言 / 17 区域原生名称切换（热更新 + RTL） -->
+          <el-select
+            :model-value="String(locale)"
+            size="small"
+            class="header-lang-select"
+            :aria-label="$t('header.switchLang')"
+            data-i18n-skip
+            @update:model-value="handleChangeLocale"
+          >
+            <el-option
+              v-for="item in SUPPORTED_LOCALES"
+              :key="item.code"
+              :label="item.nativeName"
+              :value="item.code"
+              data-i18n-skip
+            />
+          </el-select>
 
           <!-- 意见反馈与官方回复入口 -->
           <el-badge :value="feedbackUnread" :hidden="feedbackUnread === 0" :max="99">
@@ -498,7 +509,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
-import { setAppLocale } from '../i18n'
+import { setAppLocale, SUPPORTED_LOCALES, getLocaleNativeName } from '../i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../store/user'
 import request from '../utils/request'
@@ -547,11 +558,10 @@ import {
 
 const router = useRouter()
 const route = useRoute()
-const { locale } = useI18n()
-const toggleLocale = () => {
-  const next = locale.value === 'en' ? 'zh' : 'en'
-  setAppLocale(next)
-  ElMessage.success(next === 'en' ? 'Switched to English' : '已切换为简体中文')
+const { locale, t } = useI18n()
+const handleChangeLocale = (next: string) => {
+  const resolved = setAppLocale(next)
+  ElMessage.success(`${t('header.langSwitched')}: ${getLocaleNativeName(resolved)}`)
 }
 const userStore = useUserStore()
 

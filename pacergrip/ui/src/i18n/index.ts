@@ -1,431 +1,286 @@
 import { computed, ref } from 'vue';
+import { getInitialLocale } from '../api/ipc';
+import { syncDomLocale } from './domBridge';
 
-export type Locale = 'zh-CN' | 'en-US';
+import enJson from './locales/en.json';
+import zhCNJson from './locales/zh-CN.json';
+import zhTWJson from './locales/zh-TW.json';
+import deJson from './locales/de.json';
+import jaJson from './locales/ja.json';
+import hiJson from './locales/hi.json';
+import frJson from './locales/fr.json';
+import ruJson from './locales/ru.json';
+import itJson from './locales/it.json';
+import ptJson from './locales/pt.json';
+import koJson from './locales/ko.json';
+import esJson from './locales/es.json';
+import trJson from './locales/tr.json';
+import idJson from './locales/id.json';
+import nlJson from './locales/nl.json';
+import arJson from './locales/ar.json';
+import viJson from './locales/vi.json';
+
+export type Locale =
+  | 'en'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'de'
+  | 'ja'
+  | 'hi'
+  | 'fr'
+  | 'ru'
+  | 'it'
+  | 'pt'
+  | 'ko'
+  | 'es'
+  | 'tr'
+  | 'id'
+  | 'nl'
+  | 'ar'
+  | 'vi';
+
+export interface LocaleOption {
+  code: Locale;
+  nativeName: string;
+  dir: 'ltr' | 'rtl';
+}
+
+export const SUPPORTED_LOCALES: readonly LocaleOption[] = [
+  { code: 'en', nativeName: 'English', dir: 'ltr' },
+  { code: 'zh-CN', nativeName: '简体中文', dir: 'ltr' },
+  { code: 'zh-TW', nativeName: '繁體中文', dir: 'ltr' },
+  { code: 'de', nativeName: 'Deutsch', dir: 'ltr' },
+  { code: 'ja', nativeName: '日本語', dir: 'ltr' },
+  { code: 'hi', nativeName: 'हिन्दी', dir: 'ltr' },
+  { code: 'fr', nativeName: 'Français', dir: 'ltr' },
+  { code: 'ru', nativeName: 'Русский', dir: 'ltr' },
+  { code: 'it', nativeName: 'Italiano', dir: 'ltr' },
+  { code: 'pt', nativeName: 'Português', dir: 'ltr' },
+  { code: 'ko', nativeName: '한국어', dir: 'ltr' },
+  { code: 'es', nativeName: 'Español', dir: 'ltr' },
+  { code: 'tr', nativeName: 'Türkçe', dir: 'ltr' },
+  { code: 'id', nativeName: 'Bahasa Indonesia', dir: 'ltr' },
+  { code: 'nl', nativeName: 'Nederlands', dir: 'ltr' },
+  { code: 'ar', nativeName: 'العربية', dir: 'rtl' },
+  { code: 'vi', nativeName: 'Tiếng Việt', dir: 'ltr' },
+] as const;
+
+type LocaleBundle = {
+  messages: Record<string, string>;
+  phrases: Record<string, string>;
+};
+
+const BUNDLES: Record<Locale, LocaleBundle> = {
+  en: enJson as LocaleBundle,
+  'zh-CN': zhCNJson as LocaleBundle,
+  'zh-TW': zhTWJson as LocaleBundle,
+  de: deJson as LocaleBundle,
+  ja: jaJson as LocaleBundle,
+  hi: hiJson as LocaleBundle,
+  fr: frJson as LocaleBundle,
+  ru: ruJson as LocaleBundle,
+  it: itJson as LocaleBundle,
+  pt: ptJson as LocaleBundle,
+  ko: koJson as LocaleBundle,
+  es: esJson as LocaleBundle,
+  tr: trJson as LocaleBundle,
+  id: idJson as LocaleBundle,
+  nl: nlJson as LocaleBundle,
+  ar: arJson as LocaleBundle,
+  vi: viJson as LocaleBundle,
+};
+
+export type MessageKey = keyof (typeof zhCNJson)['messages'];
 
 const STORAGE_KEY = 'pacergrip.locale';
 const MOD_KEY =
   typeof navigator !== 'undefined' && /mac|darwin/i.test(navigator.platform || navigator.userAgent)
     ? '⌘'
     : 'Ctrl';
-const initialLocale = (typeof localStorage !== 'undefined'
-  ? (localStorage.getItem(STORAGE_KEY) as Locale | null)
-  : null) ?? 'zh-CN';
 
-export const currentLocale = ref<Locale>(initialLocale === 'en-US' ? 'en-US' : 'zh-CN');
+const SUPPORTED_SET = new Set<string>(SUPPORTED_LOCALES.map((item) => item.code));
 
-export function setLocale(locale: Locale) {
-  currentLocale.value = locale;
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY, locale);
+export function normalizeLocale(raw?: string | null): Locale {
+  if (!raw) return 'en';
+  const cleaned = String(raw).trim().replace(/_/g, '-');
+  if (!cleaned) return 'en';
+  if (SUPPORTED_SET.has(cleaned)) return cleaned as Locale;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'en-us' || lower === 'en-gb' || lower.startsWith('en-')) return 'en';
+  if (lower === 'zh' || lower === 'zh-cn' || lower === 'zh-sg' || lower.startsWith('zh-hans')) {
+    return 'zh-CN';
+  }
+  if (
+    lower === 'zh-tw' ||
+    lower === 'zh-hk' ||
+    lower === 'zh-mo' ||
+    lower.startsWith('zh-hant')
+  ) {
+    return 'zh-TW';
+  }
+  const base = lower.split('-')[0];
+  if (SUPPORTED_SET.has(base)) return base as Locale;
+  return 'en';
+}
+
+export function isRtlLocale(locale: Locale): boolean {
+  return locale === 'ar';
+}
+
+export function detectSystemLocale(): Locale {
+  if (typeof navigator !== 'undefined') {
+    const langs =
+      Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : [navigator.language];
+    for (const candidate of langs) {
+      if (!candidate) continue;
+      const mapped = normalizeLocale(candidate);
+      if (mapped !== 'en' || candidate.toLowerCase().startsWith('en')) {
+        return mapped;
+      }
+    }
+  }
+  return 'en';
+}
+
+function readSavedLocale(): Locale | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw || raw === 'auto') return null;
+    return normalizeLocale(raw);
+  } catch {
+    return null;
   }
 }
 
-const MESSAGES = {
-  'zh-CN': {
-    appTitle: 'Pacer',
-    appSubtitle: 'Pacer 原生数据库 IDE',
-    newProject: '新建项目...',
-    newProjectShort: '新建项目',
-    runShort: '执行',
-    manageProject: '编辑当前项目...',
-    deleteProject: '删除当前项目',
-    allProjects: '全部项目',
-    moveToProject: '移动到其他项目',
-    projectModalCreate: '新建工作区项目',
-    projectModalEdit: '管理工作区项目',
-    projectName: '项目名称',
-    projectDesc: '项目说明',
-    projectColor: '项目标识色',
-    projectRootDir: '绑定本地脚本目录（可选）',
-    hideDemoManual: '隐藏示例手册快捷按钮',
-    showDemoManual: '显示示例手册快捷按钮',
-    editGridHint: '双击单元格直接修改；修改后点击上方「预览并执行 SQL」提交到数据库',
-    addRow: '新增行',
-    deleteRow: '删除选中行',
-    submitChanges: '预览并执行 SQL',
-    revertChanges: '撤销修改',
-    copyChangesSql: '复制变更 SQL',
-    setNull: '设为 NULL',
-    copyAllLogs: '复制全部日志',
-    copyErrorLogs: '复制报错日志',
-    clearLogs: '清空日志',
-    onlyErrors: '仅看报错',
-    allSourcesInProject: '本项目全部数据源',
-    menuFile: '文件',
-    menuEdit: '编辑',
-    menuDatabase: '数据库',
-    menuTools: '工具',
-    menuHelp: '帮助',
-    openFile: '打开文件 (.md / .sql)...',
-    openFolder: '打开本地目录...',
-    saveFile: '保存文件',
-    saveFileAs: '另存为...',
-    newConsole: '新建查询控制台',
-    openDemoMd: '打开示例 Markdown SQL 手册',
-    openDemoDb: '初始化示例 SQLite 库',
-    newConnection: '新建数据源',
-    importDbeaver: '导入 DBeaver 连接...',
-    exportDbeaver: '导出 DBeaver JSON',
-    searchEverywhere: `随处搜索 (${MOD_KEY}+K)`,
-    shortcutsTitle: '快捷键参考',
-    extensionsTitle: '扩展插槽',
-    themeDark: '深色 Darcula',
-    themeLight: '浅色 Light',
-    themeEyecare: '绿豆沙护眼色',
-    langSwitch: 'EN',
-    toolDatabase: '数据库资源管理器',
-    toolFiles: '文件与脚本',
-    toolSnippets: 'SQL 代码片段',
-    toolStructure: '表结构与索引',
-    toolExtensions: 'Pacer 扩展中心',
-    toolServices: '服务与结果集',
-    runSelected: '执行选中 SQL',
-    runCurrent: '执行当前语句',
-    runAll: '执行全部脚本',
-    runBlock: '执行此 SQL 块',
-    explainBtn: '执行计划 (EXPLAIN)',
-    genExplainPlanBtn: '生成执行计划',
-    formatSql: '格式化 SQL',
-    maxRows: '行数上限',
-    unlimited: '不限',
-    noConnectionSelected: '选择数据源...',
-    noSchemaSelected: '默认 Schema',
-    tabResult: '结果集',
-    tabOutput: '控制台输出',
-    tabDdl: '建表 DDL',
-    tabHistory: '执行历史',
-    tabProblems: 'SQL 检查',
-    mdSourceOnly: '仅源码',
-    mdSplitPreview: '分栏预览',
-    mdPreviewOnly: '仅预览',
-    mdSqlBlocks: '文档 SQL 块',
-    mdNoBlocks: '当前 Markdown 未检测到 ```sql 代码块',
-    mdRunHint: `选中任意 SQL 按 ${MOD_KEY}+Enter 或点击代码块上方 ▶ 直接执行`,
-    statusLineCol: '行 {line}, 列 {col}',
-    statusSelection: '已选 {chars} 字符 ({lines} 行)',
-    statusTotalLines: '共 {count} 行',
-    statusSpaces: '2 空格',
-    statusReadOnly: '只读',
-    statusEditable: '可写',
-    filterPlaceholder: '过滤当前结果集...',
-    filterTreePlaceholder: '搜索连接、库名或表名...',
-    transposeView: '行列转置',
-    valueViewer: '值检视器',
-    exportCsv: '导出 CSV',
-    exportJson: '导出 JSON',
-    copyMarkdown: '复制为 Markdown 表格',
-    copyInsertSql: '复制为 INSERT SQL',
-    copyDdl: '复制 DDL',
-    copyJson: '复制 JSON',
-    emptyGridHint: `按 ${MOD_KEY}+Enter 执行当前语句或选中 SQL；在 .md 文件中可直接选中 SQL 或点击代码块上的 ▶ 执行。`,
-    emptyHistoryHint: '尚无 SQL 执行记录，执行查询后将自动记录在此处。',
-    emptyFilesHint: '点击上方按钮挂载本地脚本/文档目录，或直接打开单个 .md / .sql 文件。',
-    emptyStructureHint: '在左侧数据库树点击任意数据表，即可在此检视字段、索引与建表 DDL。',
-    recentFiles: '最近打开的文件',
-    mountedFolder: '当前目录',
-    upFolder: '上一级',
-    btnTest: '测试',
-    btnEdit: '编辑',
-    btnDelete: '删除',
-    btnRefresh: '刷新',
-    btnSave: '保存',
-    btnCancel: '取消',
-    btnClose: '关闭',
-    btnConnect: '连接',
-    btnCopy: '复制',
-    ctxQueryTop100: '查询前 100 行',
-    ctxViewDdl: '查看建表 DDL',
-    ctxViewStructure: '查看字段与索引',
-    ctxGenSelect: '生成 SELECT 语句到编辑器',
-    ctxCopyName: '复制对象名称',
-    connModalCreate: '数据源与驱动配置',
-    connModalEdit: '编辑数据源连接',
-    connName: '名称 (Name)',
-    connColor: '颜色',
-    connAddComment: '添加备注',
-    connEngine: '驱动 (Driver)',
-    connType: '连接方式',
-    connHost: '主机 (Host)',
-    connPort: '端口 (Port)',
-    connAuth: '认证方式',
-    connDb: '数据库 (Database)',
-    connSqlitePath: 'SQLite 文件路径',
-    connUser: '用户名 (User)',
-    connPassword: '密码 (Password)',
-    connSaveMode: '保存策略',
-    connEnv: '环境标签（影响标签页顶部颜色）',
-    connJdbcUrl: 'URL',
-    connUrlOverrides: 'Overrides settings above（此处的 URL 优先覆盖上方设置，支持双向实时同步）',
-    connReadOnly: '只读保护模式（阻止一切 DML/DDL 修改）',
-    connTestBtn: '测试连接 (Test Connection)',
-    btnOk: '确定',
-    btnApply: '应用',
-    saveAsTemplate: '保存为模板',
-    importModalTitle: 'DBeaver 数据源导入 / 导出',
-    importPathLabel: 'DBeaver data-sources.json / .dbp 项目包 / .dbeaver 目录 / .xml 路径',
-    importPickFile: '选择文件...',
-    importPickFolder: '选择目录...',
-    importTextLabel: '或直接粘贴 DBeaver data-sources.json / .dbeaver-data-sources.xml 内容',
-    importRunBtn: '解析并导入 DBeaver 连接',
-    exportGenBtn: '生成 DBeaver JSON',
-    dbeaverScanBtn: '重新扫描本机 DBeaver',
-    dbeaverIncludePwd: '同步导入 DBeaver 已保存密码（自动读取同目录 credentials-config.json）',
-    dangerTitle: '高危 SQL 安全拦截确认',
-    dangerDesc: 'AST 静态检查发现高危变更语句，请确认目标数据源与 SQL 内容无误后再继续执行：',
-    dangerConfirm: '确认执行',
-    encodingModalTitle: '文件编码与行尾符设置',
-    encodingReload: '以此编码重新解码文件',
-    encodingConvert: `切换保存编码（下次 ${MOD_KEY}+S 生效）`,
-    encodingDesc: '支持 UTF-8、UTF-8 BOM、GBK (GB18030)、UTF-16 LE/BE 与 Windows-1252，解决中文文档与旧版 SQL 脚本乱码问题。',
-    passwordPromptTitle: '输入数据库连接密码',
-    passwordPromptHint: '密码仅缓存在当前桌面会话内存中，关闭应用自动清除。',
-    extModalTitle: 'Pacer 扩展中心',
-    extEmptyP1: 'Pacer 采用纯 Rust 原生数据库引擎，支持「工作空间本地插件热加载」与「内核 Rust Trait 扩展」两层扩展方式。',
-    extEmptyP2: '在工作空间 plugins/ 目录放入 pacer-plugin.json 即可免编译扩展 SQL 模板与安全审计规则；企业级治理与 AI 能力可通过内核 Trait 接入：',
-    rowsCount: '{count} 行',
-    affectedRows: '影响 {count} 行',
-    columnsLabel: '字段',
-    indexesLabel: '索引',
-    ddlLabel: '建表 DDL',
-    uniqueLabel: '唯一',
-    nullableYes: '可空',
-    nullableNo: '非空',
-    insertSnippet: '插入编辑器',
-    savedNotice: '已保存: {name} ({encoding} · {eol} · {lines} 行)',
-    copiedNotice: '已复制到剪贴板',
-    browserFallbackNotice: '当前运行在纯浏览器预览模式，请通过桌面端运行以启用原生驱动与本地文件读写。',
-    statusStopOnError: '遇错停止',
-    statusContinueOnError: '遇错继续',
-    statusInsertHintsOn: 'INSERT 列提示',
-    statusInsertHintsOff: '列提示: 关',
-    statusWrapOn: '已换行',
-    statusWrapOff: '不换行',
-    splitEditorBtn: '分屏',
-    treeFilterAll: '全部',
-    treeFilterTable: '表',
-    treeFilterView: '视图',
-    treeFavorites: '常用收藏',
-    treeEmptyMatch: '暂无匹配的项目或数据源',
-    treeSearchPlaceholder: '搜索项目、数据源、库名、表名或注释...',
-    completionTableDetail: '数据表 · {count} 列',
-    completionTableFallback: '当前库数据表',
-    completionColFallback: '{table} 字段',
-    localSortBadge: '本地排序',
-    localSortHint: '点击对已加载数据本地排序；Shift+点击按服务端 ORDER BY 排序',
-    copySelectedNotice: '已复制选中 {count} 行（{format}）',
-    copyAllNotice: '已复制全部 {count} 行（{format}）',
-  },
-  'en-US': {
-    appTitle: 'Pacer',
-    appSubtitle: 'Pacer Native Database IDE',
-    newProject: 'New Project...',
-    newProjectShort: 'New Project',
-    runShort: 'Run',
-    manageProject: 'Project Settings...',
-    deleteProject: 'Delete Project',
-    allProjects: 'All Projects',
-    moveToProject: 'Move to Project',
-    projectModalCreate: 'New Workspace Project',
-    projectModalEdit: 'Edit Workspace Project',
-    projectName: 'Project Name',
-    projectDesc: 'Description',
-    projectColor: 'Project Color',
-    projectRootDir: 'Bound Local Folder (optional)',
-    hideDemoManual: 'Hide Sample Manual Shortcut',
-    showDemoManual: 'Show Sample Manual Shortcut',
-    editGridHint: 'Double-click any cell to edit inline, then click "Preview & Execute SQL"',
-    addRow: 'Add Row',
-    deleteRow: 'Delete Row',
-    submitChanges: 'Preview & Execute SQL',
-    revertChanges: 'Revert',
-    copyChangesSql: 'Copy SQL',
-    setNull: 'Set NULL',
-    copyAllLogs: 'Copy All',
-    copyErrorLogs: 'Copy Errors',
-    clearLogs: 'Clear',
-    onlyErrors: 'Errors Only',
-    allSourcesInProject: 'All Project Data Sources',
-    menuFile: 'File',
-    menuEdit: 'Edit',
-    menuDatabase: 'Database',
-    menuTools: 'Tools',
-    menuHelp: 'Help',
-    openFile: 'Open File (.md / .sql)...',
-    openFolder: 'Open Local Folder...',
-    saveFile: 'Save File',
-    saveFileAs: 'Save As...',
-    newConsole: 'New Query Console',
-    openDemoMd: 'Open Sample Markdown SQL Playbook',
-    openDemoDb: 'Init Demo SQLite Store',
-    newConnection: 'New Data Source',
-    importDbeaver: 'Import DBeaver Connections...',
-    exportDbeaver: 'Export DBeaver JSON',
-    searchEverywhere: `Search Everywhere (${MOD_KEY}+K)`,
-    shortcutsTitle: 'Keyboard Shortcuts',
-    extensionsTitle: 'Extensions',
-    themeDark: 'Darcula Dark',
-    themeLight: 'IntelliJ Light',
-    themeEyecare: 'Mung Bean Eye-Care',
-    langSwitch: '中文',
-    toolDatabase: 'Database Explorer',
-    toolFiles: 'Files & Scripts',
-    toolSnippets: 'SQL Snippets',
-    toolStructure: 'Structure & Indexes',
-    toolExtensions: 'Pacer Extensions',
-    toolServices: 'Services & Results',
-    runSelected: 'Execute Selection',
-    runCurrent: 'Execute Statement',
-    runAll: 'Execute All',
-    runBlock: 'Run SQL Block',
-    explainBtn: 'Explain Plan',
-    genExplainPlanBtn: 'Generate Plan',
-    formatSql: 'Reformat SQL',
-    maxRows: 'Page Size',
-    unlimited: 'Unlimited',
-    noConnectionSelected: 'Select Data Source...',
-    noSchemaSelected: 'Default Schema',
-    tabResult: 'Result',
-    tabOutput: 'Output',
-    tabDdl: 'Table DDL',
-    tabHistory: 'History',
-    tabProblems: 'Inspections',
-    mdSourceOnly: 'Source',
-    mdSplitPreview: 'Split',
-    mdPreviewOnly: 'Preview',
-    mdSqlBlocks: 'SQL Blocks',
-    mdNoBlocks: 'No fenced ```sql blocks detected in this Markdown document',
-    mdRunHint: `Select any SQL and press ${MOD_KEY}+Enter, or click ▶ above any SQL fence`,
-    statusLineCol: 'Ln {line}, Col {col}',
-    statusSelection: '{chars} chars ({lines} ln) selected',
-    statusTotalLines: '{count} lines',
-    statusSpaces: '2 spaces',
-    statusReadOnly: 'Read-Only',
-    statusEditable: 'Writable',
-    filterPlaceholder: 'Filter result rows...',
-    filterTreePlaceholder: 'Filter sources, schemas, tables...',
-    transposeView: 'Transpose',
-    valueViewer: 'Value View',
-    exportCsv: 'Export CSV',
-    exportJson: 'Export JSON',
-    copyMarkdown: 'Copy Markdown Table',
-    copyInsertSql: 'Copy as INSERT SQL',
-    copyDdl: 'Copy DDL',
-    copyJson: 'Copy JSON',
-    emptyGridHint: `Press ${MOD_KEY}+Enter to run the statement at cursor or selected SQL; in .md files click ▶ above SQL blocks.`,
-    emptyHistoryHint: 'No query history yet.',
-    emptyFilesHint: 'Mount a local SQL/Markdown directory or open an individual .md / .sql file.',
-    emptyStructureHint: 'Select any table in Database Explorer to inspect columns, indexes, and DDL.',
-    recentFiles: 'Recent Files',
-    mountedFolder: 'Mounted Directory',
-    upFolder: 'Up',
-    btnTest: 'Test',
-    btnEdit: 'Edit',
-    btnDelete: 'Delete',
-    btnRefresh: 'Refresh',
-    btnSave: 'Save',
-    btnCancel: 'Cancel',
-    btnClose: 'Close',
-    btnConnect: 'Connect',
-    btnCopy: 'Copy',
-    ctxQueryTop100: 'Select Top 100 Rows',
-    ctxViewDdl: 'Show Table DDL',
-    ctxViewStructure: 'Inspect Structure & Indexes',
-    ctxGenSelect: 'Generate SELECT to Editor',
-    ctxCopyName: 'Copy Identifier',
-    connModalCreate: 'Data Sources and Drivers',
-    connModalEdit: 'Edit Data Source',
-    connName: 'Name',
-    connColor: 'Color',
-    connAddComment: 'Add comment',
-    connEngine: 'Driver',
-    connType: 'Connection type',
-    connHost: 'Host',
-    connPort: 'Port',
-    connAuth: 'Authentication',
-    connDb: 'Database',
-    connSqlitePath: 'SQLite File Path',
-    connUser: 'User',
-    connPassword: 'Password',
-    connSaveMode: 'Save',
-    connEnv: 'Environment Tag',
-    connJdbcUrl: 'URL',
-    connUrlOverrides: 'Overrides settings above (bidirectional real-time binding)',
-    connReadOnly: 'Read-Only Mode (blocks DML/DDL)',
-    connTestBtn: 'Test Connection',
-    btnOk: 'OK',
-    btnApply: 'Apply',
-    saveAsTemplate: 'Save as Template',
-    dangerTitle: 'High-Risk SQL Confirmation',
-    dangerDesc: 'Static AST inspection flagged a potentially destructive statement. Confirm target connection and SQL:',
-    dangerConfirm: 'Execute Anyway',
-    encodingModalTitle: 'File Encoding & Line Separator',
-    encodingReload: 'Reload File with Encoding',
-    encodingConvert: `Set Save Encoding (applied on ${MOD_KEY}+S)`,
-    encodingDesc: 'Supports UTF-8, UTF-8 BOM, GBK (GB18030), UTF-16 LE/BE, and Windows-1252.',
-    importModalTitle: 'DBeaver Connection Import / Export',
-    importPathLabel: 'DBeaver data-sources.json / .dbp archive / .dbeaver folder / .xml path',
-    importPickFile: 'Browse File...',
-    importPickFolder: 'Browse Folder...',
-    importTextLabel: 'Or paste DBeaver data-sources.json / .dbeaver-data-sources.xml content',
-    importRunBtn: 'Parse & Import DBeaver',
-    exportGenBtn: 'Generate DBeaver JSON',
-    dbeaverScanBtn: 'Rescan Local DBeaver',
-    dbeaverIncludePwd: 'Import saved DBeaver passwords (reads sibling credentials-config.json)',
-    passwordPromptTitle: 'Database Password Required',
-    passwordPromptHint: 'Stored strictly in current desktop session memory.',
-    extModalTitle: 'Pacer Extensions',
-    extEmptyP1: 'Pacer runs on a native Rust database engine supporting hot-loaded workspace plugins and compile-time Rust extension traits.',
-    extEmptyP2: 'Drop pacer-plugin.json packs into workspace plugins/ for SQL templates & safety rules, or wire enterprise Rust traits:',
-    rowsCount: '{count} rows',
-    affectedRows: '{count} affected',
-    columnsLabel: 'Columns',
-    indexesLabel: 'Indexes',
-    ddlLabel: 'DDL',
-    uniqueLabel: 'UNIQUE',
-    nullableYes: 'NULL',
-    nullableNo: 'NOT NULL',
-    insertSnippet: 'Insert',
-    savedNotice: 'Saved: {name} ({encoding} · {eol} · {lines} lines)',
-    copiedNotice: 'Copied to clipboard',
-    browserFallbackNotice: 'Running in browser preview; launch the Tauri desktop app for native drivers and filesystem access.',
-    statusStopOnError: 'Stop on Error',
-    statusContinueOnError: 'Continue on Error',
-    statusInsertHintsOn: 'INSERT Hints',
-    statusInsertHintsOff: 'Hints: Off',
-    statusWrapOn: 'Wrap',
-    statusWrapOff: 'No Wrap',
-    splitEditorBtn: 'Split',
-    treeFilterAll: 'All',
-    treeFilterTable: 'Tables',
-    treeFilterView: 'Views',
-    treeFavorites: 'Favorites',
-    treeEmptyMatch: 'No matching projects or data sources',
-    treeSearchPlaceholder: 'Search projects, sources, schemas, tables or comments...',
-    completionTableDetail: 'Table · {count} cols',
-    completionTableFallback: 'Table',
-    completionColFallback: '{table} column',
-    localSortBadge: 'Local',
-    localSortHint: 'Click to sort loaded rows locally; Shift+Click for server ORDER BY',
-    copySelectedNotice: 'Copied {count} selected rows ({format})',
-    copyAllNotice: 'Copied all {count} rows ({format})',
-  },
-} as const;
+function applyDocumentLocale(locale: Locale): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = locale;
+    document.documentElement.dir = isRtlLocale(locale) ? 'rtl' : 'ltr';
+  }
+  const bundle = BUNDLES[locale] ?? BUNDLES.en;
+  syncDomLocale(locale, bundle.phrases);
+}
 
-export type MessageKey = keyof (typeof MESSAGES)['zh-CN'];
+const initialLocale: Locale = readSavedLocale() ?? detectSystemLocale();
+export const currentLocale = ref<Locale>(initialLocale);
+applyDocumentLocale(initialLocale);
+
+export function setLocale(locale: Locale | string, persist = true): void {
+  const resolved = normalizeLocale(locale);
+  currentLocale.value = resolved;
+  if (persist && typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_KEY, resolved);
+    } catch {
+      // ignore
+    }
+  }
+  applyDocumentLocale(resolved);
+}
+
+export async function initLocaleFromHost(): Promise<Locale> {
+  const saved = readSavedLocale();
+  if (saved) {
+    applyDocumentLocale(saved);
+    return saved;
+  }
+  const hostLocale = await getInitialLocale();
+  const resolved = hostLocale ? normalizeLocale(hostLocale) : detectSystemLocale();
+  setLocale(resolved, false);
+  return resolved;
+}
+
+export function getLocaleNativeName(locale: Locale): string {
+  return SUPPORTED_LOCALES.find((l) => l.code === locale)?.nativeName ?? locale;
+}
+
+export function translateKey(key: MessageKey, params?: Record<string, string | number>): string {
+  const bundle = BUNDLES[currentLocale.value] ?? BUNDLES.en;
+  let text: string =
+    bundle.messages[key] ?? BUNDLES.en.messages[key] ?? BUNDLES['zh-CN'].messages[key] ?? key;
+  text = text.replace(/\{mod\}/g, MOD_KEY);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+    }
+  }
+  return text;
+}
+
+export function formatLocaleDate(
+  value: Date | number | string,
+  options?: Intl.DateTimeFormatOptions,
+): string {
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value ?? '');
+  try {
+    return new Intl.DateTimeFormat(currentLocale.value, options ?? { dateStyle: 'medium' }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+export function formatLocaleDateTime(
+  value: Date | number | string,
+  options?: Intl.DateTimeFormatOptions,
+): string {
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value ?? '');
+  try {
+    return new Intl.DateTimeFormat(
+      currentLocale.value,
+      options ?? { dateStyle: 'medium', timeStyle: 'short' },
+    ).format(d);
+  } catch {
+    return d.toISOString();
+  }
+}
+
+export function formatLocaleNumber(
+  value: number,
+  options?: Intl.NumberFormatOptions,
+): string {
+  if (!Number.isFinite(value)) return String(value);
+  try {
+    return new Intl.NumberFormat(currentLocale.value, options).format(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function formatLocaleCurrency(value: number, currency = 'USD'): string {
+  if (!Number.isFinite(value)) return String(value);
+  try {
+    return new Intl.NumberFormat(currentLocale.value, {
+      style: 'currency',
+      currency,
+    }).format(value);
+  } catch {
+    return `${currency} ${value}`;
+  }
+}
 
 export function useI18n() {
   const locale = computed(() => currentLocale.value);
   function t(key: MessageKey, params?: Record<string, string | number>): string {
-    let text: string = MESSAGES[currentLocale.value][key] ?? MESSAGES['zh-CN'][key] ?? key;
-    if (params) {
-      for (const [k, v] of Object.entries(params)) {
-        text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
-      }
-    }
-    return text;
+    return translateKey(key, params);
   }
   function toggleLocale() {
-    setLocale(currentLocale.value === 'zh-CN' ? 'en-US' : 'zh-CN');
+    setLocale(currentLocale.value === 'zh-CN' ? 'en' : 'zh-CN');
   }
-  return { locale, t, setLocale, toggleLocale };
+  return {
+    locale,
+    t,
+    setLocale,
+    toggleLocale,
+    supportedLocales: SUPPORTED_LOCALES,
+    getLocaleNativeName,
+    formatLocaleDate,
+    formatLocaleDateTime,
+    formatLocaleNumber,
+    formatLocaleCurrency,
+  };
 }

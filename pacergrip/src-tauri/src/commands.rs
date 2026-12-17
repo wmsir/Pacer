@@ -624,3 +624,163 @@ pub async fn check_app_update_cmd(
 pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
     rt::open_external_url_cmd(url).await
 }
+
+#[cfg(target_os = "windows")]
+fn read_windows_install_locale() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u8,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+
+    let sub_key: Vec<u16> = std::ffi::OsStr::new("Software\\FWPT\\Pacer")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = std::ffi::OsStr::new("InstallLocale")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut buf = [0u16; 64];
+    let mut byte_len: u32 = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        )
+    };
+    if status != 0 || byte_len < 2 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let slice = &buf[..u16_len];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let s = OsString::from_wide(&slice[..end]).to_string_lossy().trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_os_locale() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    let mapped = match lang_id {
+        0x0404 | 0x0C04 | 0x1404 => Some("zh-TW"),
+        0x0804 | 0x1004 => Some("zh-CN"),
+        _ => match lang_id & 0x03FF {
+            0x09 => Some("en"),
+            0x04 => Some("zh-CN"),
+            0x07 => Some("de"),
+            0x11 => Some("ja"),
+            0x39 => Some("hi"),
+            0x0C => Some("fr"),
+            0x19 => Some("ru"),
+            0x10 => Some("it"),
+            0x16 => Some("pt"),
+            0x12 => Some("ko"),
+            0x0A => Some("es"),
+            0x1F => Some("tr"),
+            0x21 => Some("id"),
+            0x13 => Some("nl"),
+            0x01 => Some("ar"),
+            0x2A => Some("vi"),
+            _ => None,
+        },
+    };
+    if let Some(tag) = mapped {
+        return Some(tag.to_string());
+    }
+
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let s = OsString::from_wide(&buf[..(len as usize - 1)])
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_os_locale() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cleaned = line.trim().trim_matches(|c| c == '(' || c == ')' || c == ',' || c == '"');
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLocale"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn detect_os_locale() -> Option<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                return Some(trimmed.split('.').next().unwrap_or(trimmed).to_string());
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub fn get_initial_locale_cmd() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(install_locale) = read_windows_install_locale() {
+            return Some(install_locale);
+        }
+    }
+    detect_os_locale()
+}

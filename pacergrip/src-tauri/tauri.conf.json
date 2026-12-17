@@ -50,7 +50,31 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "English",
+          "SimpChinese",
+          "TradChinese",
+          "German",
+          "Japanese",
+          "Hindi",
+          "French",
+          "Russian",
+          "Italian",
+          "PortugueseBR",
+          "Portuguese",
+          "Korean",
+          "Spanish",
+          "Turkish",
+          "Indonesian",
+          "Dutch",
+          "Arabic",
+          "Vietnamese"
+        ],
+        "customLanguageFiles": {
+          "Hindi": "nsis/Hindi.nsh",
+          "Indonesian": "nsis/Indonesian.nsh"
+        },
+        "installerHooks": "windows/hooks.nsh",
         "displayLanguageSelector": true
       }
     }

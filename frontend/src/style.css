@@ -427,3 +427,56 @@ body .el-empty__description p { color: var(--c-text-3); }
 @media (prefers-reduced-motion: reduce) {
   .el-loading-mask { animation-duration: 0.01s; }
 }
+
+/* ===================================================
+   国际化：语言选择器、防溢出弹性布局与阿拉伯语 RTL 镜像
+   =================================================== */
+.header-lang-select {
+  width: 146px;
+  flex-shrink: 0;
+}
+
+.el-button,
+.el-menu-item,
+.el-sub-menu__title,
+.el-tabs__item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.el-button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html[dir='rtl'] #app {
+  text-align: right;
+}
+
+html[dir='rtl'] .el-container,
+html[dir='rtl'] .layout-header,
+html[dir='rtl'] .header-left,
+html[dir='rtl'] .header-right,
+html[dir='rtl'] .el-dialog,
+html[dir='rtl'] .el-drawer,
+html[dir='rtl'] .el-form {
+  direction: rtl;
+}
+
+html[dir='rtl'] .el-menu-item [class^='el-icon'],
+html[dir='rtl'] .el-sub-menu__title [class^='el-icon'] {
+  margin-right: 0;
+  margin-left: 8px;
+}
+
+html[dir='rtl'] .monaco-editor,
+html[dir='rtl'] .pacer-sql-code,
+html[dir='rtl'] pre,
+html[dir='rtl'] code,
+html[dir='rtl'] .mono,
+html[dir='rtl'] input[type='password'],
+html[dir='rtl'] input[type='url'] {
+  direction: ltr;
+  text-align: left;
+  unicode-bidi: isolate;
+}

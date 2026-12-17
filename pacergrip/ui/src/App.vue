@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
-import { useI18n } from './i18n';
+import { initLocaleFromHost, SUPPORTED_LOCALES, useI18n } from './i18n';
 import {
   analyzeSql,
   assignConnectionProject,
@@ -201,7 +201,7 @@ interface EditorTab {
   cursor: EditorCursorTelemetry;
 }
 
-const { t, locale, toggleLocale } = useI18n();
+const { t, locale, setLocale, toggleLocale, getLocaleNativeName } = useI18n();
 const keymap = useKeymap();
 
 // Theme (Darcula Dark default, IntelliJ Light, Mung Bean Eye-Care)
@@ -5808,7 +5808,7 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
     { id: 'act-theme-dark', category: 'action', label: `切换主题：${t('themeDark')}`, detail: '经典深色 Darcula 界面与编辑器配色', badge: '主题' },
     { id: 'act-theme-light', category: 'action', label: `切换主题：${t('themeLight')}`, detail: '明亮清爽 IntelliJ Light 界面与编辑器配色', badge: '主题' },
     { id: 'act-theme-eyecare', category: 'action', label: `切换主题：${t('themeEyecare')}`, detail: '柔和绿豆沙护眼色（#CCE8CF），适合长时间阅读', badge: '护眼' },
-    { id: 'act-lang', category: 'action', label: `切换界面语言 (${locale.value === 'zh-CN' ? 'English' : '简体中文'})`, detail: '中英文界面即时切换', badge: 'i18n' },
+    { id: 'act-lang', category: 'action', label: `${t('langLabel')} (${getLocaleNativeName(locale.value)})`, detail: '16 languages / 17 locales instant switch', badge: 'i18n' },
     { id: 'act-encoding', category: 'action', label: t('encodingModalTitle'), detail: '重新解码 GBK/UTF-8 BOM 或转换保存编码', badge: '编码' },
     { id: 'act-shortcuts', category: 'action', label: '快捷键配置 (Keymap)', detail: '自定义修改所有菜单与编辑器快捷键，支持 IDEA / VS Code 预设', badge: keymap.getDisplay('openKeymap') },
     { id: 'act-live-templates', category: 'action', label: 'SQL 缩写模板配置 (sel + Tab)', detail: '自定义输入缩写按 Tab 展开 SQL，并自动弹出当前库表与字段列表', badge: 'Tab' },
@@ -6467,6 +6467,7 @@ watch(
 );
 
 onMounted(async () => {
+  void initLocaleFromHost();
   if (isOhosEnv) {
     installOhosClipboardBridge();
     window.__PACER_HANDLE_BACK__ = handleOhosBackPress;
@@ -6859,9 +6860,23 @@ onBeforeUnmount(() => {
                 </span>
                 <IdeIcon v-if="theme === 'eyecare'" name="check" :size="12" />
               </button>
-              <button class="dropdown-item" @click="openMenu = null; toggleLocale()">
-                <span>切换中英文 ({{ locale }})</span>
-              </button>
+              <div class="dropdown-sep" />
+              <div class="dropdown-lang-group">
+                <div class="dropdown-section-label">{{ t('langLabel') }}</div>
+                <div class="dropdown-lang-grid" data-i18n-skip>
+                  <button
+                    v-for="item in SUPPORTED_LOCALES"
+                    :key="item.code"
+                    class="dropdown-item"
+                    :class="{ active: locale === item.code }"
+                    data-i18n-skip
+                    @click="openMenu = null; setLocale(item.code)"
+                  >
+                    <span data-i18n-skip>{{ item.nativeName }}</span>
+                    <IdeIcon v-if="locale === item.code" name="check" :size="12" />
+                  </button>
+                </div>
+              </div>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; rightTool = 'extensions'">
                 <span>{{ t('toolExtensions') }}</span>
@@ -7182,9 +7197,23 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <button class="icon-btn" title="切换中英文界面" @click="toggleLocale">
-          {{ t('langSwitch') }}
-        </button>
+        <select
+          class="lang-select-compact"
+          :title="t('langLabel')"
+          :aria-label="t('langLabel')"
+          :value="locale"
+          data-i18n-skip
+          @change="setLocale(($event.target as HTMLSelectElement).value)"
+        >
+          <option
+            v-for="item in SUPPORTED_LOCALES"
+            :key="item.code"
+            :value="item.code"
+            data-i18n-skip
+          >
+            {{ item.nativeName }}
+          </option>
+        </select>
         <button class="btn btn-sm" :title="t('newProject')" @click="openProjectModal(null)">
           <IdeIcon name="project-add" :size="14" />
           <span>{{ t('newProjectShort') }}</span>

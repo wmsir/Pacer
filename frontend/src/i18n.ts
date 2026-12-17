@@ -1,164 +1,247 @@
 import { createI18n } from 'vue-i18n'
+import { syncWebDomLocale } from './utils/i18nDomBridge'
 
-export const messages = {
-  zh: {
-    menu: {
-      dashboard: '平台总览',
-      tickets: '工单中心',
-      ticketList: '工单列表',
-      ticketCreate: '新建工单',
-      batchRelease: '多库批量发布',
-      aiSqlReview: 'AI 智能审核',
-      sqlAuditRules: 'SQL 审核规则库',
-      dataSecurity: '数据操作与安全',
-      dataQuery: '数据查询控制台',
-      queryAccess: '查询权限申请',
-      dataExport: '异步数据导出',
-      dataMasking: '动态脱敏配置',
-      auditDashboard: 'SQL 审计大盘',
-      instances: '实例与资源管理',
-      instanceList: '实例列表',
-      resourceGroups: '业务资源组',
-      instanceDatabases: '数据库管理',
-      instanceAccounts: '账号权限管理',
-      schemaCompare: '表结构对比',
-      instanceSessions: '会话监控与强杀',
-      slowQuery: '慢查询分析',
-      instanceParams: '全局参数查看',
-      instanceConfig: '安全参数策略',
-      usersPerms: '用户与权限',
-      userList: '用户管理',
-      roleList: '角色与权限',
-      system: '系统与配置',
-      workflowDesigner: '流程设计与模板',
-      timeWindows: '时间窗口与封网',
-      aiConfig: 'AI 模型配置',
-      notificationConfig: '消息通知与告警',
-      license: '授权管理',
-      settings: '自定义主题与水印'
-    },
-    header: {
-      welcome: '欢迎您',
-      logout: '退出登录',
-      collapse: '收起',
-      website: '官网',
-      switchLang: '切换中英文'
-    },
-    dashboard: {
-      newTicket: '新建工单',
-      dataQuery: '数据查询',
-      aiReview: 'AI 审核',
-      refresh: '刷新数据'
-    },
-    onboarding: {
-      title: '快速上手引导（首次使用清单）',
-      subtitle: '完成以下 4 步核心配置，即可在 10 分钟内跑通团队数据库审核与发布闭环',
-      dismiss: '不再提示',
-      done: '已完成',
-      go: '去配置',
-      step1Title: '1. 添加首个数据库实例',
-      step1Desc: '接入 MySQL / PG / Oracle / 国产信创或 NoSQL 实例',
-      step2Title: '2. 配置业务资源组',
-      step2Desc: '按项目或部门隔离审批权限与实例访问范围',
-      step3Title: '3. 添加团队成员与角色',
-      step3Desc: '分配开发、组长、DBA 与合规审计角色',
-      step4Title: '4. 提交首张 SQL 变更工单',
-      step4Desc: '体验 36+ 审核规则、预执行与审批流闭环'
-    }
-  },
-  en: {
-    menu: {
-      dashboard: 'Dashboard',
-      tickets: 'Ticket Center',
-      ticketList: 'Tickets',
-      ticketCreate: 'New SQL Ticket',
-      batchRelease: 'Batch Release',
-      aiSqlReview: 'AI SQL Review',
-      sqlAuditRules: 'SQL Audit Rules',
-      dataSecurity: 'Data & Security',
-      dataQuery: 'SQL Query Console',
-      queryAccess: 'Query Access',
-      dataExport: 'Async Data Export',
-      dataMasking: 'Data Masking',
-      auditDashboard: 'Audit Dashboard',
-      instances: 'Instances & Resources',
-      instanceList: 'DB Instances',
-      resourceGroups: 'Resource Groups',
-      instanceDatabases: 'Databases',
-      instanceAccounts: 'DB Accounts',
-      schemaCompare: 'Schema Compare & Drift',
-      instanceSessions: 'Sessions',
-      slowQuery: 'Slow Query Advisor',
-      instanceParams: 'Global Parameters',
-      instanceConfig: 'Security Policies',
-      usersPerms: 'Users & Access',
-      userList: 'Users',
-      roleList: 'Roles & Permissions',
-      system: 'System & Settings',
-      workflowDesigner: 'Workflow Designer',
-      timeWindows: 'Time Windows',
-      aiConfig: 'AI Providers',
-      notificationConfig: 'Notifications',
-      license: 'Licensing',
-      settings: 'Theme, SSO & GitOps'
-    },
-    header: {
-      welcome: 'Welcome',
-      logout: 'Logout',
-      collapse: 'Collapse',
-      website: 'Website',
-      switchLang: 'Switch Language'
-    },
-    dashboard: {
-      newTicket: 'New Ticket',
-      dataQuery: 'SQL Query',
-      aiReview: 'AI Review',
-      refresh: 'Refresh'
-    },
-    onboarding: {
-      title: 'Quick-Start Onboarding Checklist',
-      subtitle: 'Complete these 4 setup steps to get your database governance workflow running',
-      dismiss: 'Dismiss',
-      done: 'Done',
-      go: 'Configure',
-      step1Title: '1. Add First Database Instance',
-      step1Desc: 'Connect MySQL, PostgreSQL, Oracle, SQL Server, or NoSQL',
-      step2Title: '2. Create Resource Groups',
-      step2Desc: 'Isolate approval and access boundaries per team',
-      step3Title: '3. Invite Team Members',
-      step3Desc: 'Assign Developer, Dev Lead, DBA, and Auditor roles',
-      step4Title: '4. Submit First SQL Ticket',
-      step4Desc: 'Experience SQL audit rules, dry-run, and approval stages'
-    }
-  }
+import enJson from './locales/en.json'
+import zhCNJson from './locales/zh-CN.json'
+import zhTWJson from './locales/zh-TW.json'
+import deJson from './locales/de.json'
+import jaJson from './locales/ja.json'
+import hiJson from './locales/hi.json'
+import frJson from './locales/fr.json'
+import ruJson from './locales/ru.json'
+import itJson from './locales/it.json'
+import ptJson from './locales/pt.json'
+import koJson from './locales/ko.json'
+import esJson from './locales/es.json'
+import trJson from './locales/tr.json'
+import idJson from './locales/id.json'
+import nlJson from './locales/nl.json'
+import arJson from './locales/ar.json'
+import viJson from './locales/vi.json'
+
+export type AppLocale =
+  | 'en'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'de'
+  | 'ja'
+  | 'hi'
+  | 'fr'
+  | 'ru'
+  | 'it'
+  | 'pt'
+  | 'ko'
+  | 'es'
+  | 'tr'
+  | 'id'
+  | 'nl'
+  | 'ar'
+  | 'vi'
+
+export interface LocaleOption {
+  code: AppLocale
+  nativeName: string
+  dir: 'ltr' | 'rtl'
 }
 
-export type AppLocale = 'zh' | 'en'
+export const SUPPORTED_LOCALES: readonly LocaleOption[] = [
+  { code: 'en', nativeName: 'English', dir: 'ltr' },
+  { code: 'zh-CN', nativeName: '简体中文', dir: 'ltr' },
+  { code: 'zh-TW', nativeName: '繁體中文', dir: 'ltr' },
+  { code: 'de', nativeName: 'Deutsch', dir: 'ltr' },
+  { code: 'ja', nativeName: '日本語', dir: 'ltr' },
+  { code: 'hi', nativeName: 'हिन्दी', dir: 'ltr' },
+  { code: 'fr', nativeName: 'Français', dir: 'ltr' },
+  { code: 'ru', nativeName: 'Русский', dir: 'ltr' },
+  { code: 'it', nativeName: 'Italiano', dir: 'ltr' },
+  { code: 'pt', nativeName: 'Português', dir: 'ltr' },
+  { code: 'ko', nativeName: '한국어', dir: 'ltr' },
+  { code: 'es', nativeName: 'Español', dir: 'ltr' },
+  { code: 'tr', nativeName: 'Türkçe', dir: 'ltr' },
+  { code: 'id', nativeName: 'Bahasa Indonesia', dir: 'ltr' },
+  { code: 'nl', nativeName: 'Nederlands', dir: 'ltr' },
+  { code: 'ar', nativeName: 'العربية', dir: 'rtl' },
+  { code: 'vi', nativeName: 'Tiếng Việt', dir: 'ltr' }
+] as const
+
+type LocalePayload = typeof zhCNJson
+
+export const messages: Record<AppLocale, LocalePayload> = {
+  en: enJson as LocalePayload,
+  'zh-CN': zhCNJson,
+  'zh-TW': zhTWJson as LocalePayload,
+  de: deJson as LocalePayload,
+  ja: jaJson as LocalePayload,
+  hi: hiJson as LocalePayload,
+  fr: frJson as LocalePayload,
+  ru: ruJson as LocalePayload,
+  it: itJson as LocalePayload,
+  pt: ptJson as LocalePayload,
+  ko: koJson as LocalePayload,
+  es: esJson as LocalePayload,
+  tr: trJson as LocalePayload,
+  id: idJson as LocalePayload,
+  nl: nlJson as LocalePayload,
+  ar: arJson as LocalePayload,
+  vi: viJson as LocalePayload
+}
+
+const SUPPORTED_SET = new Set<string>(SUPPORTED_LOCALES.map((item) => item.code))
+
+export function normalizeAppLocale(raw?: string | null): AppLocale {
+  if (!raw) return 'en'
+  const cleaned = String(raw).trim().replace(/_/g, '-')
+  if (!cleaned) return 'en'
+  if (SUPPORTED_SET.has(cleaned)) return cleaned as AppLocale
+  const lower = cleaned.toLowerCase()
+  if (lower === 'en' || lower.startsWith('en-')) return 'en'
+  if (lower === 'zh' || lower === 'zh-cn' || lower === 'zh-sg' || lower.startsWith('zh-hans')) {
+    return 'zh-CN'
+  }
+  if (
+    lower === 'zh-tw' ||
+    lower === 'zh-hk' ||
+    lower === 'zh-mo' ||
+    lower.startsWith('zh-hant')
+  ) {
+    return 'zh-TW'
+  }
+  const base = lower.split('-')[0]
+  if (SUPPORTED_SET.has(base)) return base as AppLocale
+  return 'en'
+}
+
+export function isRtlLocale(locale: AppLocale): boolean {
+  return locale === 'ar'
+}
+
+export function detectSystemLocale(): AppLocale {
+  if (typeof navigator !== 'undefined') {
+    const langs =
+      Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : [navigator.language]
+    for (const candidate of langs) {
+      if (!candidate) continue
+      const mapped = normalizeAppLocale(candidate)
+      if (mapped !== 'en' || candidate.toLowerCase().startsWith('en')) {
+        return mapped
+      }
+    }
+  }
+  return 'en'
+}
 
 export function getSavedLocale(): AppLocale {
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('language') : null
-    return raw === 'en' ? 'en' : 'zh'
-  } catch {
-    return 'zh'
-  }
-}
-
-const i18n = createI18n({
-  legacy: false,
-  locale: getSavedLocale(),
-  fallbackLocale: 'zh',
-  messages
-})
-
-export function setAppLocale(lang: AppLocale): void {
-  i18n.global.locale.value = lang
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('language', lang)
+    if (raw && raw.trim()) {
+      return normalizeAppLocale(raw)
     }
   } catch {
     // ignore
+  }
+  return detectSystemLocale()
+}
+
+export function getLocaleNativeName(locale: string): string {
+  const norm = normalizeAppLocale(locale)
+  return SUPPORTED_LOCALES.find((item) => item.code === norm)?.nativeName ?? norm
+}
+
+const initialLocale = getSavedLocale()
+
+const i18n = createI18n({
+  legacy: false,
+  locale: initialLocale,
+  fallbackLocale: 'en',
+  messages
+})
+
+function applyDocumentLocale(lang: AppLocale): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = lang
+    document.documentElement.dir = isRtlLocale(lang) ? 'rtl' : 'ltr'
+  }
+  const payload = messages[lang] ?? messages.en
+  syncWebDomLocale(lang, (payload.phrases as Record<string, string>) ?? {})
+}
+
+export function initAppLocale(): AppLocale {
+  const current = normalizeAppLocale(String(i18n.global.locale.value))
+  applyDocumentLocale(current)
+  return current
+}
+
+export function setAppLocale(lang: string, persist = true): AppLocale {
+  const resolved = normalizeAppLocale(lang)
+  i18n.global.locale.value = resolved
+  if (persist) {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('language', resolved)
+      }
+    } catch {
+      // ignore
+    }
+  }
+  applyDocumentLocale(resolved)
+  return resolved
+}
+
+export function formatLocaleDate(
+  value: Date | number | string,
+  options?: Intl.DateTimeFormatOptions
+): string {
+  const d = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(d.getTime())) return String(value ?? '')
+  try {
+    return new Intl.DateTimeFormat(
+      String(i18n.global.locale.value),
+      options ?? { dateStyle: 'medium' }
+    ).format(d)
+  } catch {
+    return d.toISOString().slice(0, 10)
+  }
+}
+
+export function formatLocaleDateTime(
+  value: Date | number | string,
+  options?: Intl.DateTimeFormatOptions
+): string {
+  const d = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(d.getTime())) return String(value ?? '')
+  try {
+    return new Intl.DateTimeFormat(
+      String(i18n.global.locale.value),
+      options ?? { dateStyle: 'medium', timeStyle: 'short' }
+    ).format(d)
+  } catch {
+    return d.toISOString()
+  }
+}
+
+export function formatLocaleNumber(
+  value: number,
+  options?: Intl.NumberFormatOptions
+): string {
+  if (!Number.isFinite(value)) return String(value)
+  try {
+    return new Intl.NumberFormat(String(i18n.global.locale.value), options).format(value)
+  } catch {
+    return String(value)
+  }
+}
+
+export function formatLocaleCurrency(value: number, currency = 'USD'): string {
+  if (!Number.isFinite(value)) return String(value)
+  try {
+    return new Intl.NumberFormat(String(i18n.global.locale.value), {
+      style: 'currency',
+      currency
+    }).format(value)
+  } catch {
+    return `${currency} ${value}`
   }
 }
 

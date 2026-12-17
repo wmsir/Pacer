@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../config/app_config.dart';
+import '../l10n/app_localizations.dart';
 import '../services/auth_service.dart';
 import '../theme/pacer_theme.dart';
 import 'login_screen.dart';
@@ -24,6 +25,105 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void initState() {
     super.initState();
     _loadPrefs();
+    LocaleController.instance.addListener(_onLocaleChange);
+  }
+
+  void _onLocaleChange() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    LocaleController.instance.removeListener(_onLocaleChange);
+    super.dispose();
+  }
+
+  Future<void> _showLanguagePicker() async {
+    final ctrl = LocaleController.instance;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) {
+        return SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(sheetCtx).size.height * 0.72,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.language, color: PacerTheme.primaryBlue, size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          ctrl.t('languageSection'),
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, size: 20),
+                        onPressed: () => Navigator.of(sheetCtx).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: ListView(
+                    children: [
+                      ListTile(
+                        title: Text(ctrl.t('languageFollowSystem')),
+                        subtitle: Text(
+                          LocaleController.nativeNameOf(LocaleController.detectSystemLocale()),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        trailing: ctrl.isFollowingSystem
+                            ? const Icon(Icons.check, color: PacerTheme.primaryBlue)
+                            : null,
+                        onTap: () async {
+                          await ctrl.setLocale('auto');
+                          if (!sheetCtx.mounted) return;
+                          Navigator.of(sheetCtx).pop();
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('${ctrl.t('languageUpdated')}: ${ctrl.currentNativeName}')),
+                            );
+                          }
+                        },
+                      ),
+                      const Divider(height: 1),
+                      ...LocaleController.supportedLocales.map((opt) {
+                        final selected = !ctrl.isFollowingSystem && ctrl.localeCode == opt.code;
+                        return ListTile(
+                          title: Text(opt.nativeName),
+                          trailing: selected
+                              ? const Icon(Icons.check, color: PacerTheme.primaryBlue)
+                              : null,
+                          onTap: () async {
+                            await ctrl.setLocale(opt.code);
+                            if (!sheetCtx.mounted) return;
+                            Navigator.of(sheetCtx).pop();
+                            if (mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('${ctrl.t('languageUpdated')}: ${opt.nativeName}')),
+                              );
+                            }
+                          },
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _loadPrefs() async {
@@ -47,10 +147,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   Widget build(BuildContext context) {
     final user = AuthService().currentUser;
+    final l10n = LocaleController.instance;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('我的运维账户'),
+        title: Text(l10n.t('profileTitle')),
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
@@ -105,14 +206,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                     color: const Color(0xFFF59E0B),
                                     borderRadius: BorderRadius.circular(4),
                                   ),
-                                  child: const Text('DEMO 体验', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
+                                  child: Text(l10n.t('demoBadge'), style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold)),
                                 ),
                               ],
                             ],
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            user?.roleDesc ?? '首席生产数据库管理员',
+                            user?.roleDesc ?? l10n.t('roleDba'),
                             style: const TextStyle(color: Color(0xFF93C5FD), fontSize: 12),
                           ),
                         ],
@@ -140,6 +241,31 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
           ),
           const SizedBox(height: 20),
+
+          // 界面语言设置（16 种语言 / 17 区域原生名称，支持热更新与阿拉伯语 RTL）
+          _buildSectionHeader(l10n.t('languageSection')),
+          _buildSettingsGroup([
+            ListTile(
+              leading: const Icon(Icons.language, color: PacerTheme.primaryBlue, size: 20),
+              title: Text(l10n.t('languageSection'), style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
+              subtitle: Text(l10n.t('languageHint'), style: const TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    l10n.isFollowingSystem
+                        ? '${l10n.t('languageFollowSystem')} (${l10n.currentNativeName})'
+                        : l10n.currentNativeName,
+                    style: const TextStyle(fontSize: 12, color: PacerTheme.primaryBlue, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.chevron_right, size: 20, color: Color(0xFF94A3B8)),
+                ],
+              ),
+              onTap: _showLanguagePicker,
+            ),
+          ]),
+          const SizedBox(height: 16),
 
           // 安全与设置卡片
           _buildSectionHeader('安全风控与审批设置'),
@@ -244,7 +370,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 (route) => false,
               );
             },
-            child: const Text('退出登录', style: TextStyle(color: Color(0xFFEF4444), fontSize: 14, fontWeight: FontWeight.bold)),
+            child: Text(l10n.t('logout'), style: const TextStyle(color: Color(0xFFEF4444), fontSize: 14, fontWeight: FontWeight.bold)),
           ),
           const SizedBox(height: 24),
 

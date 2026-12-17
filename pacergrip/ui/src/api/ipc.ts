@@ -1581,3 +1581,12 @@ export async function exportSqlDump(req: {
   await commitOhosSavedFileIfNeeded(req.path);
   return res;
 }
+
+export async function getInitialLocale(): Promise<string | null> {
+  if (!isTauriRuntime() || isOhosRuntime()) return null;
+  try {
+    return await tauriInvoke<string | null>('get_initial_locale_cmd');
+  } catch {
+    return null;
+  }
+}

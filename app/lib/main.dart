@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'config/app_config.dart';
+import 'l10n/app_localizations.dart';
 import 'screens/splash_screen.dart';
 import 'services/fwpt_telemetry_service.dart';
 import 'theme/pacer_theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await LocaleController.instance.init();
   FwptTelemetryService.start();
   runApp(const PacerApp());
 }
@@ -15,13 +17,25 @@ class PacerApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: AppConfig.appName,
-      debugShowCheckedModeBanner: false,
-      theme: PacerTheme.lightTheme,
-      darkTheme: PacerTheme.darkTheme,
-      themeMode: ThemeMode.light,
-      home: const SplashScreen(),
+    return AnimatedBuilder(
+      animation: LocaleController.instance,
+      builder: (context, _) {
+        final ctrl = LocaleController.instance;
+        return MaterialApp(
+          title: ctrl.t('appName').isNotEmpty ? ctrl.t('appName') : AppConfig.appName,
+          debugShowCheckedModeBanner: false,
+          theme: PacerTheme.lightTheme,
+          darkTheme: PacerTheme.darkTheme,
+          themeMode: ThemeMode.light,
+          builder: (context, child) {
+            return Directionality(
+              textDirection: ctrl.textDirection,
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
+          home: const SplashScreen(),
+        );
+      },
     );
   }
 }

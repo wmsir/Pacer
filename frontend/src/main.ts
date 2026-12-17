@@ -13,12 +13,12 @@ import App from './App.vue'
 import router from './router'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { watermark } from './directives/watermark'
-import i18n from './i18n'
+import i18n, { initAppLocale } from './i18n'
 
 // 在挂载前恢复深浅色与主题色，避免刷新后闪一下默认样式
 initTheme()
+initAppLocale()
 
 const app = createApp(App)
 
@@ -28,10 +28,8 @@ app.use(createPinia())
 // 挂载路由模块
 app.use(router)
 
-// 挂载 Element Plus 组件库 (配置全量中文语言包)
-app.use(ElementPlus, {
-  locale: zhCn
-})
+// 挂载 Element Plus 组件库 (语言包由 App.vue ElConfigProvider 按 17 种语言动态驱动)
+app.use(ElementPlus)
 
 // 挂载 i18n 国际化
 app.use(i18n)

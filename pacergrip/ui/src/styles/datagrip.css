@@ -4632,3 +4632,85 @@ table.dg-grid-fixed th.virtual-spacer-cell {
 .ide-shell.is-tablet .icon-btn {
   min-height: 30px;
 }
+
+/* ==================== 17-Locale Selector, Overflow Safety & RTL ==================== */
+.lang-select-compact {
+  height: 26px;
+  max-width: 132px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-input, var(--bg-panel));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+  outline: none;
+}
+
+.lang-select-compact:hover,
+.lang-select-compact:focus {
+  border-color: var(--accent);
+}
+
+.dropdown-section-label {
+  padding: 4px 10px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.dropdown-lang-grid {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* Elastic overflow prevention for longer DE/RU/FR strings */
+.btn,
+.menu-btn,
+.dropdown-item,
+.services-tab,
+.tab-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.btn > span,
+.dropdown-item > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Arabic RTL mirroring — keep SQL editors, code blocks, and data grids strictly LTR */
+html[dir='rtl'] .ide-header,
+html[dir='rtl'] .ide-body,
+html[dir='rtl'] .ide-statusbar,
+html[dir='rtl'] .modal-header,
+html[dir='rtl'] .modal-footer,
+html[dir='rtl'] .services-tabs,
+html[dir='rtl'] .toolbar {
+  direction: rtl;
+}
+
+html[dir='rtl'] .dropdown-menu {
+  left: auto;
+  right: 0;
+  text-align: right;
+}
+
+html[dir='rtl'] .conn-sidebar {
+  border-right: none;
+  border-left: 1px solid var(--border);
+}
+
+html[dir='rtl'] .cm-editor,
+html[dir='rtl'] .cm-content,
+html[dir='rtl'] pre,
+html[dir='rtl'] code,
+html[dir='rtl'] table.dg-grid-fixed,
+html[dir='rtl'] input[type='url'],
+html[dir='rtl'] input[type='password'],
+html[dir='rtl'] .mono {
+  direction: ltr;
+  text-align: left;
+  unicode-bidi: isolate;
+}

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../l10n/app_localizations.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
 import 'dashboard_screen.dart';
@@ -27,6 +28,7 @@ class _HomeNavigationState extends State<HomeNavigation> {
   void initState() {
     super.initState();
     TicketService().addListener(_onTicketUpdate);
+    LocaleController.instance.addListener(_onTicketUpdate);
   }
 
   void _onTicketUpdate() {
@@ -36,6 +38,7 @@ class _HomeNavigationState extends State<HomeNavigation> {
   @override
   void dispose() {
     TicketService().removeListener(_onTicketUpdate);
+    LocaleController.instance.removeListener(_onTicketUpdate);
     super.dispose();
   }
 
@@ -85,22 +88,22 @@ class _HomeNavigationState extends State<HomeNavigation> {
                             backgroundColor: const Color(0xFFEF4444),
                             child: const Icon(Icons.assignment_turned_in),
                           ),
-                          label: const Text('待办审批'),
+                          label: Text(appTr('navTickets')),
                         ),
-                        const NavigationRailDestination(
-                          icon: Icon(Icons.dns_outlined),
-                          selectedIcon: Icon(Icons.dns),
-                          label: Text('集群拓扑'),
+                        NavigationRailDestination(
+                          icon: const Icon(Icons.dns_outlined),
+                          selectedIcon: const Icon(Icons.dns),
+                          label: Text(appTr('navInstances')),
                         ),
-                        const NavigationRailDestination(
-                          icon: Icon(Icons.analytics_outlined),
-                          selectedIcon: Icon(Icons.analytics),
-                          label: Text('运控大屏'),
+                        NavigationRailDestination(
+                          icon: const Icon(Icons.analytics_outlined),
+                          selectedIcon: const Icon(Icons.analytics),
+                          label: Text(appTr('navDashboard')),
                         ),
-                        const NavigationRailDestination(
-                          icon: Icon(Icons.person_outline),
-                          selectedIcon: Icon(Icons.person),
-                          label: Text('我的运维'),
+                        NavigationRailDestination(
+                          icon: const Icon(Icons.person_outline),
+                          selectedIcon: const Icon(Icons.person),
+                          label: Text(appTr('navProfile')),
                         ),
                       ],
                     ),
@@ -143,22 +146,22 @@ class _HomeNavigationState extends State<HomeNavigation> {
                         backgroundColor: const Color(0xFFEF4444),
                         child: const Icon(Icons.assignment_turned_in),
                       ),
-                      label: '待办审批',
+                      label: appTr('navTickets'),
                     ),
-                    const BottomNavigationBarItem(
-                      icon: Icon(Icons.dns_outlined),
-                      activeIcon: Icon(Icons.dns),
-                      label: '集群拓扑',
+                    BottomNavigationBarItem(
+                      icon: const Icon(Icons.dns_outlined),
+                      activeIcon: const Icon(Icons.dns),
+                      label: appTr('navInstances'),
                     ),
-                    const BottomNavigationBarItem(
-                      icon: Icon(Icons.analytics_outlined),
-                      activeIcon: Icon(Icons.analytics),
-                      label: '运控大屏',
+                    BottomNavigationBarItem(
+                      icon: const Icon(Icons.analytics_outlined),
+                      activeIcon: const Icon(Icons.analytics),
+                      label: appTr('navDashboard'),
                     ),
-                    const BottomNavigationBarItem(
-                      icon: Icon(Icons.person_outline),
-                      activeIcon: Icon(Icons.person),
-                      label: '我的运维',
+                    BottomNavigationBarItem(
+                      icon: const Icon(Icons.person_outline),
+                      activeIcon: const Icon(Icons.person),
+                      label: appTr('navProfile'),
                     ),
                   ],
                 ),
