@@ -70,7 +70,7 @@ node tools/license/pacer-license.mjs issue \
 
 ```bash
 node tools/license/pacer-license.mjs issue --private-key ~/.pacer/license-private.pem \
-  --edition ENTERPRISE --licensee "FWPT.CN 自用" --expires never --id LIC-FWPT-SELF
+  --edition ENTERPRISE --licensee "fwpt.cn 自用" --expires never --id LIC-FWPT-SELF
 ```
 
 然后在服务器上用 `-Dwmdb.license.key=...` 或环境变量 `WMDB_LICENSE_KEY` 启动，或部署后在「授权管理」页导入。

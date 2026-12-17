@@ -2,6 +2,7 @@
   "name": "pacer-ui",
   "private": true,
   "version": "0.10.6",
+  "author": "fwpt.cn",
   "type": "module",
   "scripts": {
     "dev": "vite",

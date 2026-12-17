@@ -11,4 +11,4 @@ PRODUCT_NAME = pacer_app
 PRODUCT_BUNDLE_IDENTIFIER = cn.fwpt.pacer.pacerApp
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 cn.fwpt.pacer. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 fwpt.cn. All rights reserved.

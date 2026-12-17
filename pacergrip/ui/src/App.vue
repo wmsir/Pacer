@@ -9193,7 +9193,7 @@ onBeforeUnmount(() => {
           >
             <template v-if="ohosLegalTab === 'summary'">
               <strong>Pacer 鸿蒙原生数据库 IDE（包名：cn.fwpt.pacer）</strong>
-              {{ '\n' }}运营主体：FWPT.CN（陕ICP备2026025219号-1）
+              {{ '\n' }}运营主体：fwpt.cn（陕ICP备2026025219号-1）
               {{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 原生 Rust N-API 数据库引擎
 
               {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在鸿蒙应用沙箱中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
@@ -9204,7 +9204,7 @@ onBeforeUnmount(() => {
               Pacer 鸿蒙客户端隐私政策（生效日期：2026 年 12 月 10 日）
 
               一、运营主体
-              本应用（包名：cn.fwpt.pacer）由 FWPT.CN（网站备案号：陕ICP备2026025219号-1）研发与运营。
+              本应用（包名：cn.fwpt.pacer）由 fwpt.cn（网站备案号：陕ICP备2026025219号-1）研发与运营。
 
               二、本地数据处理与最小必要联网
               1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您设备的应用沙箱目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过 Rust 原生驱动直接与您指定的目标数据库通信。
@@ -9220,7 +9220,7 @@ onBeforeUnmount(() => {
             <template v-else>
               Pacer 用户服务协议（更新日期：2026 年 12 月 10 日）
 
-              1. 授权范围：本软件采用 PolyForm Noncommercial License 1.0.0（个人非商业学习/自用免费）；商业与企业内部使用需向版权方（FWPT.CN / admin@fwpt.cn）获取商业授权。
+              1. 授权范围：本软件采用 PolyForm Noncommercial License 1.0.0（个人非商业学习/自用免费）；商业与企业内部使用需向版权方（fwpt.cn / admin@fwpt.cn）获取商业授权。
               2. 安全使用义务：用户应妥善保管数据库账号密码与私钥，仅对拥有合法授权的数据库实例进行查询和变更，在生产环境执行写操作前务必结合 AST 风险提示进行人工复核。
               3. 免责声明：因目标数据库故障、网络中断或用户误操作引发的业务影响，运营方在合理范围内提供技术协助但不承担间接损失责任。
             </template>

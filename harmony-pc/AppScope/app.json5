@@ -1,7 +1,7 @@
 {
   "app": {
     "bundleName": "cn.fwpt.pacer",
-    "vendor": "FWPT",
+    "vendor": "fwpt.cn",
     "versionCode": 1000000,
     "versionName": "1.0.0",
     "icon": "$media:layered_image",

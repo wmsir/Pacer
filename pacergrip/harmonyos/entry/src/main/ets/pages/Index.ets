@@ -10,7 +10,7 @@ import {
 const PRIVACY_FULL_TEXT = `Pacer 原生数据库 IDE（鸿蒙版）隐私政策（生效日期：2026 年 12 月 10 日）
 
 一、运营主体
-本应用（包名：cn.fwpt.pacer）由 FWPT.CN（网站备案号：陕ICP备2026025219号-1）研发与运营。
+本应用（包名：cn.fwpt.pacer）由 fwpt.cn（网站备案号：陕ICP备2026025219号-1）研发与运营。
 
 二、最小必要原则与纯本地架构
 1. 纯本地直连数据库（无云端中转）：您的数据库连接配置、凭据密文、查询历史、本地 SQLite 演示库与 SQL/Markdown 脚本均仅保存在设备应用沙箱目录内。您同意本政策后，仅在您主动测试连接或执行远程 SQL/Redis 查询时，由内置 Rust 原生引擎直接与您指定的目标数据库通信，不经任何第三方中转服务器。
@@ -30,7 +30,7 @@ const TERMS_FULL_TEXT = `Pacer 原生数据库 IDE 用户服务协议（更新�
 
 1. 软件说明与许可模式
 Pacer（包名：cn.fwpt.pacer）是一款原生多引擎数据库 IDE，支持 SQLite、MySQL/MariaDB/TiDB/OceanBase、PostgreSQL/openGauss/KingbaseES、Redis、SQL Server 与 ClickHouse。
-本软件遵循 PolyForm Noncommercial License 1.0.0（个人非商业学习与自用免费）；任何企业内部生产或商业使用请向版权方 FWPT.CN（admin@fwpt.cn）获取商业授权。
+本软件遵循 PolyForm Noncommercial License 1.0.0（个人非商业学习与自用免费）；任何企业内部生产或商业使用请向版权方 fwpt.cn（admin@fwpt.cn）获取商业授权。
 
 2. 合规安全使用规范
 用户应妥善保管数据库凭据与证书，仅访问拥有合法授权的数据库实例；在生产环境执行 DML/DDL 变更前，请结合内置 SQL AST 静态风险提示进行人工确认。
@@ -243,7 +243,7 @@ struct Index {
         }
         .width('100%')
 
-        Text('运营主体：FWPT.CN · 陕ICP备2026025219号-1 · admin@fwpt.cn')
+        Text('运营主体：fwpt.cn · 陕ICP备2026025219号-1 · admin@fwpt.cn')
           .fontSize(11)
           .fontColor('#6F737A')
       }
