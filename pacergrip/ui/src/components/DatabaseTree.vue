@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import type {
   ColumnMeta,
@@ -133,7 +133,31 @@ function connStatusTitle(profile: ConnectionProfile): string {
 
 const { t } = useI18n();
 const search = ref('');
+const debouncedSearch = ref('');
+let searchDebounceTimer: number | null = null;
+watch(search, (next) => {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  if (!next.trim()) {
+    debouncedSearch.value = '';
+    return;
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null;
+    debouncedSearch.value = search.value;
+  }, 120);
+});
+onBeforeUnmount(() => {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+});
 const objectFilter = ref<'all' | 'table' | 'view'>('all');
+const TABLE_PAGE_STEP = 200;
+const visibleTableLimitByDb = ref<Record<string, number>>({});
 const expandedTablesGroup = ref<Record<string, boolean>>({});
 const expandedViewsGroup = ref<Record<string, boolean>>({});
 const expandedRoutinesGroup = ref<Record<string, boolean>>({});
@@ -143,6 +167,16 @@ const redisDelimiter = ref(':');
 const selectedNodeKey = ref('');
 const favoritesCollapsed = ref(false);
 const moreMenuOpen = ref(false);
+
+function tableLimitForDb(dbKey: string): number {
+  return visibleTableLimitByDb.value[dbKey] ?? TABLE_PAGE_STEP;
+}
+
+function showMoreTablesForDb(dbKey: string, total: number, all = false) {
+  visibleTableLimitByDb.value[dbKey] = all
+    ? total
+    : Math.min(total, tableLimitForDb(dbKey) + TABLE_PAGE_STEP);
+}
 
 interface FlatRedisRow {
   node: RedisNamespaceNode;
@@ -216,8 +250,14 @@ function isFavorited(profileId: string, dbName: string, tableName: string): bool
   );
 }
 
+const profileByIdMap = computed(() => {
+  const m = new Map<string, ConnectionProfile>();
+  for (const c of props.connections) m.set(c.id, c);
+  return m;
+});
+
 function profileOfFavorite(profileId: string): ConnectionProfile | undefined {
-  return props.connections.find((c) => c.id === profileId);
+  return profileByIdMap.value.get(profileId);
 }
 
 const ctxMenu = ref<{
@@ -266,27 +306,53 @@ function isRedisProfile(profile?: ConnectionProfile | null): boolean {
   return raw.toLowerCase().includes('redis');
 }
 
-function connectionsInProject(projectId: string): ConnectionProfile[] {
-  const isFirst = props.projects[0]?.id === projectId;
-  const list = props.connections.filter(
-    (c) => c.projectId === projectId || (isFirst && !c.projectId),
-  );
-  const q = search.value.trim().toLowerCase();
-  if (!q) return list;
-  return list.filter((p) => {
-    if (p.name.toLowerCase().includes(q)) return true;
-    const dbs = props.databasesByProfile[p.id] ?? [];
-    for (const db of dbs) {
-      if (db.name.toLowerCase().includes(q)) return true;
-      const tbls = props.tablesByKey[`${p.id}:${db.name}`] ?? [];
-      if (tbls.some((tb) => tb.name.toLowerCase().includes(q))) return true;
+const connectionsByProjectMap = computed(() => {
+  const firstProjectId = props.projects[0]?.id;
+  const q = debouncedSearch.value.trim().toLowerCase();
+  const grouped = new Map<string, ConnectionProfile[]>();
+  for (const proj of props.projects) {
+    grouped.set(proj.id, []);
+  }
+  for (const c of props.connections) {
+    const pid = c.projectId || firstProjectId;
+    if (!pid) continue;
+    const bucket = grouped.get(pid);
+    if (!bucket) continue;
+    if (!q) {
+      bucket.push(c);
+      continue;
     }
-    return false;
-  });
+    if (c.name.toLowerCase().includes(q)) {
+      bucket.push(c);
+      continue;
+    }
+    const dbs = props.databasesByProfile[c.id] ?? [];
+    let matched = false;
+    for (const db of dbs) {
+      if (db.name.toLowerCase().includes(q)) {
+        matched = true;
+        break;
+      }
+      const tbls = props.tablesByKey[`${c.id}:${db.name}`] ?? [];
+      for (let i = 0; i < tbls.length; i += 1) {
+        if (tbls[i].name.toLowerCase().includes(q)) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (matched) bucket.push(c);
+  }
+  return grouped;
+});
+
+function connectionsInProject(projectId: string): ConnectionProfile[] {
+  return connectionsByProjectMap.value.get(projectId) ?? [];
 }
 
 const visibleProjects = computed(() => {
-  const q = search.value.trim().toLowerCase();
+  const q = debouncedSearch.value.trim().toLowerCase();
   if (!q) return props.projects;
   return props.projects.filter(
     (proj) =>
@@ -294,54 +360,71 @@ const visibleProjects = computed(() => {
   );
 });
 
-function filterBySearch(
-  profileId: string,
-  dbName: string,
-  list: TableMeta[],
-): TableMeta[] {
-  const q = search.value.trim().toLowerCase();
-  if (!q) return list;
-  const matched = list.filter(
-    (tb) =>
-      tb.name.toLowerCase().includes(q) ||
-      Boolean(tb.comment && tb.comment.toLowerCase().includes(q)),
-  );
-  if (matched.length > 0) return matched;
-  const prof = props.connections.find((c) => c.id === profileId);
-  const ancestorHit =
-    dbName.toLowerCase().includes(q) || Boolean(prof && prof.name.toLowerCase().includes(q));
-  return ancestorHit ? list : [];
+interface FilteredDbObjects {
+  all: TableMeta[];
+  base: TableMeta[];
+  views: TableMeta[];
 }
 
+const EMPTY_DB_OBJECTS: FilteredDbObjects = { all: [], base: [], views: [] };
+
+const filteredDbObjectsMap = computed<Record<string, FilteredDbObjects>>(() => {
+  const q = debouncedSearch.value.trim().toLowerCase();
+  const mode = objectFilter.value;
+  const out: Record<string, FilteredDbObjects> = {};
+  for (const [key, rawList] of Object.entries(props.tablesByKey)) {
+    if (!props.expandedDatabases[key]) continue;
+    const sep = key.indexOf(':');
+    const profileId = sep >= 0 ? key.slice(0, sep) : '';
+    const dbName = sep >= 0 ? key.slice(sep + 1) : key;
+    const prof = profileByIdMap.value.get(profileId);
+    const ancestorHit =
+      Boolean(q) &&
+      (dbName.toLowerCase().includes(q) || Boolean(prof && prof.name.toLowerCase().includes(q)));
+
+    const base: TableMeta[] = [];
+    const views: TableMeta[] = [];
+    const all: TableMeta[] = [];
+    for (let i = 0; i < rawList.length; i += 1) {
+      const tb = rawList[i];
+      const isV = isViewTable(tb);
+      if (q && !ancestorHit) {
+        const hit =
+          tb.name.toLowerCase().includes(q) ||
+          Boolean(tb.comment && tb.comment.toLowerCase().includes(q));
+        if (!hit) continue;
+      }
+      if (isV) {
+        if (mode !== 'table') {
+          views.push(tb);
+          all.push(tb);
+        }
+      } else if (mode !== 'view') {
+        base.push(tb);
+        all.push(tb);
+      }
+    }
+    out[key] = { all, base, views };
+  }
+  return out;
+});
+
 function filterTables(profileId: string, dbName: string): TableMeta[] {
-  const rawList = props.tablesByKey[`${profileId}:${dbName}`] ?? [];
-  const typeFiltered =
-    objectFilter.value === 'all'
-      ? rawList
-      : objectFilter.value === 'view'
-        ? rawList.filter((tb) => isViewTable(tb))
-        : rawList.filter((tb) => !isViewTable(tb));
-  return filterBySearch(profileId, dbName, typeFiltered);
+  return (filteredDbObjectsMap.value[`${profileId}:${dbName}`] ?? EMPTY_DB_OBJECTS).all;
 }
 
 function filterBaseTables(profileId: string, dbName: string): TableMeta[] {
-  if (objectFilter.value === 'view') return [];
-  const rawList = props.tablesByKey[`${profileId}:${dbName}`] ?? [];
-  return filterBySearch(
-    profileId,
-    dbName,
-    rawList.filter((tb) => !isViewTable(tb)),
-  );
+  return (filteredDbObjectsMap.value[`${profileId}:${dbName}`] ?? EMPTY_DB_OBJECTS).base;
 }
 
 function filterViewTables(profileId: string, dbName: string): TableMeta[] {
-  if (objectFilter.value === 'table') return [];
-  const rawList = props.tablesByKey[`${profileId}:${dbName}`] ?? [];
-  return filterBySearch(
-    profileId,
-    dbName,
-    rawList.filter((tb) => isViewTable(tb)),
-  );
+  return (filteredDbObjectsMap.value[`${profileId}:${dbName}`] ?? EMPTY_DB_OBJECTS).views;
+}
+
+function visibleBaseTables(profileId: string, dbName: string): TableMeta[] {
+  const list = filterBaseTables(profileId, dbName);
+  const limit = tableLimitForDb(`${profileId}:${dbName}`);
+  return list.length > limit ? list.slice(0, limit) : list;
 }
 
 function isSqliteProfile(profile?: ConnectionProfile | null): boolean {
@@ -889,7 +972,7 @@ function closeContext() {
                         >
                           <span>暂无数据表</span>
                         </div>
-                        <div v-for="tbl in filterBaseTables(p.id, db.name)" :key="`tbl-${tbl.name}`">
+                        <div v-for="tbl in visibleBaseTables(p.id, db.name)" :key="`tbl-${tbl.name}`">
                           <div
                             class="tree-row"
                             style="padding-left: 58px"
@@ -976,6 +1059,23 @@ function closeContext() {
                               <span class="tree-meta">→ {{ fk.referencedTable }}.{{ fk.referencedColumn }}</span>
                             </div>
                           </div>
+                        </div>
+                        <div
+                          v-if="filterBaseTables(p.id, db.name).length > tableLimitForDb(`${p.id}:${db.name}`)"
+                          style="display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px 60px"
+                        >
+                          <button
+                            class="icon-btn compact"
+                            @click="showMoreTablesForDb(`${p.id}:${db.name}`, filterBaseTables(p.id, db.name).length, false)"
+                          >
+                            显示更多（剩余 {{ filterBaseTables(p.id, db.name).length - tableLimitForDb(`${p.id}:${db.name}`) }} 张表）
+                          </button>
+                          <button
+                            class="icon-btn compact"
+                            @click="showMoreTablesForDb(`${p.id}:${db.name}`, filterBaseTables(p.id, db.name).length, true)"
+                          >
+                            全部
+                          </button>
                         </div>
                       </div>
                     </div>

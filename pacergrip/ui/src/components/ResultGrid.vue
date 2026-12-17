@@ -483,6 +483,7 @@ const isCurrentExplain = computed(() => {
 });
 
 const visualExplainPlan = computed<VisualExplainPlan | null>(() => {
+  if (!visualExplainMode.value) return null;
   const res = currentResult.value;
   if (!res || !isCurrentExplain.value) return null;
   return parseExplainPlanVisual(res.columns, res.rows, res.engineKey);
@@ -525,11 +526,24 @@ function startColResize(e: MouseEvent, col: string) {
   const startX = e.clientX;
   const key = `${res.id}:${col}`;
   const startWidth = colWidths[key] ?? (th ? Math.round(th.getBoundingClientRect().width) : 140);
+  let rafId: number | null = null;
+  let pendingWidth = startWidth;
 
   const onMove = (mv: MouseEvent) => {
-    colWidths[key] = Math.max(52, Math.min(680, startWidth + (mv.clientX - startX)));
+    pendingWidth = Math.max(52, Math.min(680, startWidth + (mv.clientX - startX)));
+    if (rafId === null) {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        colWidths[key] = pendingWidth;
+      });
+    }
   };
   const cleanup = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+      colWidths[key] = pendingWidth;
+    }
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', cleanup);
     if (activeColResizeCleanup === cleanup) {
@@ -1215,10 +1229,20 @@ const batchColModal = reactive<{
   initialScope: 'page',
 });
 
+const hasEditablePageRows = computed<boolean>(() => {
+  const res = currentResult.value;
+  if (!res || displayedRows.value.length === 0) return false;
+  const delCount = activeDraft.value?.deleted.length ?? 0;
+  if (delCount === 0) return true;
+  const deletedSet = deletedRowSet.value;
+  return displayedRows.value.some((item) => !deletedSet.has(item.origIdx));
+});
+
 const batchEditablePageRows = computed<BatchColumnRowItem[]>(() => {
+  if (!batchColModal.visible) return [];
   const res = currentResult.value;
   if (!res) return [];
-  const deletedSet = new Set(activeDraft.value?.deleted ?? []);
+  const deletedSet = deletedRowSet.value;
   // 使用原始行数据作为 WHERE 锚点（保证主键/原值严格对应数据库当前记录）
   return displayedRows.value
     .filter((item) => !deletedSet.has(item.origIdx))
@@ -1244,7 +1268,7 @@ function openBatchColumnEdit(opts?: {
     emit('notify', '当前数据源为只读模式，无法修改结果集', 'warn');
     return;
   }
-  if (batchEditablePageRows.value.length === 0) {
+  if (!hasEditablePageRows.value) {
     emit('notify', '当前页没有可修改的数据行', 'warn');
     return;
   }
@@ -1392,6 +1416,7 @@ function isCellInRange(dispRow: number, col: string): boolean {
 }
 
 const rangeSelectionStats = computed(() => {
+  if (props.minimized || props.activeServiceTab !== 'result') return null;
   const b = selectionBounds.value;
   if (!b) return null;
   const rowsCount = b.r2 - b.r1 + 1;
@@ -2000,6 +2025,7 @@ const activeStatsColumn = computed(() => {
 const COLUMN_STATS_SAMPLE_LIMIT = 10_000;
 
 const columnStats = computed(() => {
+  if (props.minimized || props.activeServiceTab !== 'result') return null;
   const col = activeStatsColumn.value;
   if (!col) return null;
   const rows = displayedRows.value;
@@ -2441,8 +2467,20 @@ function onHorizontalWheelScroll(e: WheelEvent) {
   }
 }
 
-// ==================== Shared Project Helpers (Matches Left Database Explorer) ====================
+// ==================== Shared Project Helpers (O(1) Indexed Maps) ====================
 const defaultProjectId = computed(() => props.projects[0]?.id || 'default-project');
+
+const projectByIdMap = computed(() => {
+  const m = new Map<string, WorkspaceProject>();
+  for (const p of props.projects) m.set(p.id, p);
+  return m;
+});
+
+const connectionByIdMap = computed(() => {
+  const m = new Map<string, ConnectionProfile>();
+  for (const c of props.connections) m.set(c.id, c);
+  return m;
+});
 
 function connectionProjectId(conn: ConnectionProfile): string {
   return conn.projectId || defaultProjectId.value;
@@ -2454,19 +2492,36 @@ function connectionsInProject(pid: string): ConnectionProfile[] {
 
 function projectNameById(pid?: string | null): string {
   if (!pid) return props.projects[0]?.name ?? '默认项目';
-  return props.projects.find((p) => p.id === pid)?.name ?? '默认项目';
+  return projectByIdMap.value.get(pid)?.name ?? '默认项目';
 }
 
 function projectColorById(pid?: string | null): string {
   if (!pid) return props.projects[0]?.color || 'var(--accent)';
-  return props.projects.find((p) => p.id === pid)?.color || 'var(--accent)';
+  return projectByIdMap.value.get(pid)?.color || 'var(--accent)';
 }
 
-// ==================== Unified Output Console (Default: ALL Projects) ====================
+// ==================== Unified Output Console (Windowed + Debounced) ====================
 const logProjectFilter = ref<string>('ALL');
 const logProfileFilter = ref<string>('ALL');
 const logOnlyErrors = ref<boolean>(false);
 const logSearchText = ref<string>('');
+const debouncedLogSearch = ref<string>('');
+let logSearchTimer: number | null = null;
+watch(logSearchText, (next) => {
+  if (logSearchTimer !== null) {
+    window.clearTimeout(logSearchTimer);
+    logSearchTimer = null;
+  }
+  if (!next.trim()) {
+    debouncedLogSearch.value = '';
+    return;
+  }
+  logSearchTimer = window.setTimeout(() => {
+    logSearchTimer = null;
+    debouncedLogSearch.value = logSearchText.value;
+  }, 120);
+});
+const visibleConsoleLogLimit = ref<number>(200);
 const quickConsoleSql = ref<string>('');
 const consoleScrollEl = ref<HTMLDivElement | null>(null);
 
@@ -2484,7 +2539,8 @@ const errorLogCount = computed(
 );
 
 const filteredConsoleLogs = computed(() => {
-  const q = logSearchText.value.trim().toLowerCase();
+  if (props.minimized || props.activeServiceTab !== 'output') return [];
+  const q = debouncedLogSearch.value.trim().toLowerCase();
   return logScopedEntries.value.filter((entry) => {
     if (logOnlyErrors.value && entry.level !== 'error') return false;
     if (q) {
@@ -2493,6 +2549,12 @@ const filteredConsoleLogs = computed(() => {
     }
     return true;
   });
+});
+
+const visibleConsoleLogs = computed(() => {
+  const list = filteredConsoleLogs.value;
+  if (list.length <= visibleConsoleLogLimit.value) return list;
+  return list.slice(list.length - visibleConsoleLogLimit.value);
 });
 
 watch([logProjectFilter, () => props.projects, () => props.connections], () => {
@@ -2558,25 +2620,54 @@ watch(
   },
 );
 
-// ==================== History Filtering (Consistent with Left Project Tree) ====================
+// ==================== History Filtering (Windowed + O(1) Lookup + Debounced) ====================
 const historyProjectFilter = ref<string>('ALL');
 const historyProfileFilter = ref<string>('ALL');
 const historyStatusFilter = ref<'ALL' | 'OK' | 'ERR'>('ALL');
 const historyPinnedOnly = ref<boolean>(false);
 const historyDateRange = ref<'all' | 'today' | '7d' | '30d'>('all');
 const historySearchText = ref<string>('');
+const debouncedHistorySearch = ref<string>('');
+let historySearchTimer: number | null = null;
+const HISTORY_PAGE_STEP = 120;
+const visibleHistoryLimit = ref<number>(HISTORY_PAGE_STEP);
+
+watch(historySearchText, (next) => {
+  if (historySearchTimer !== null) {
+    window.clearTimeout(historySearchTimer);
+    historySearchTimer = null;
+  }
+  if (!next.trim()) {
+    debouncedHistorySearch.value = '';
+    visibleHistoryLimit.value = HISTORY_PAGE_STEP;
+    return;
+  }
+  historySearchTimer = window.setTimeout(() => {
+    historySearchTimer = null;
+    debouncedHistorySearch.value = historySearchText.value;
+    visibleHistoryLimit.value = HISTORY_PAGE_STEP;
+  }, 120);
+});
+
+watch(
+  [historyProjectFilter, historyProfileFilter, historyStatusFilter, historyPinnedOnly, historyDateRange],
+  () => {
+    visibleHistoryLimit.value = HISTORY_PAGE_STEP;
+  },
+);
 
 function resolveHistoryProjectId(entry: QueryHistoryEntry): string {
   if (entry.projectId) return entry.projectId;
-  const conn = props.connections.find((c) => c.id === entry.profileId);
+  const conn = connectionByIdMap.value.get(entry.profileId);
   return conn?.projectId || defaultProjectId.value;
 }
 
 const legacyHistoryProfiles = computed(() => {
-  const activeIds = new Set(props.connections.map((c) => c.id));
+  if (props.minimized || props.activeServiceTab !== 'history') return [];
+  const activeMap = connectionByIdMap.value;
   const map = new Map<string, string>();
   for (const h of props.historyEntries) {
-    if (activeIds.has(h.profileId)) continue;
+    if (activeMap.has(h.profileId)) continue;
     const pid = resolveHistoryProjectId(h);
     if (historyProjectFilter.value === 'ALL' || pid === historyProjectFilter.value) {
       if (!map.has(h.profileId)) {
@@ -2609,7 +2700,8 @@ watch([historyProjectFilter, () => props.projects, () => props.connections], () 
 });
 
 const filteredHistoryEntries = computed(() => {
-  const q = historySearchText.value.trim().toLowerCase();
+  if (props.minimized || props.activeServiceTab !== 'history') return [];
+  const q = debouncedHistorySearch.value.trim().toLowerCase();
   const nowMs = Date.now();
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
@@ -2622,27 +2714,38 @@ const filteredHistoryEntries = computed(() => {
           ? nowMs - 30 * 86_400_000
           : 0;
 
-  const list = props.historyEntries.filter((item) => {
+  const pinned: QueryHistoryEntry[] = [];
+  const regular: QueryHistoryEntry[] = [];
+  for (let i = 0; i < props.historyEntries.length; i += 1) {
+    const item = props.historyEntries[i];
     const pid = resolveHistoryProjectId(item);
-    if (historyProjectFilter.value !== 'ALL' && pid !== historyProjectFilter.value) return false;
+    if (historyProjectFilter.value !== 'ALL' && pid !== historyProjectFilter.value) continue;
     if (historyProfileFilter.value !== 'ALL' && item.profileId !== historyProfileFilter.value) {
-      return false;
+      continue;
     }
-    if (historyStatusFilter.value === 'OK' && !item.success) return false;
-    if (historyStatusFilter.value === 'ERR' && item.success) return false;
-    if (historyPinnedOnly.value && !item.pinned) return false;
+    if (historyStatusFilter.value === 'OK' && !item.success) continue;
+    if (historyStatusFilter.value === 'ERR' && item.success) continue;
+    if (historyPinnedOnly.value && !item.pinned) continue;
     if (cutoffMs > 0) {
       const ts = Date.parse(item.timestamp.replace(' ', 'T'));
-      if (Number.isFinite(ts) && ts < cutoffMs) return false;
+      if (Number.isFinite(ts) && ts < cutoffMs) continue;
     }
     if (q) {
       const hay = `${projectNameById(pid)} ${item.profileName} ${item.database ?? ''} ${item.sql} ${item.errorMessage ?? ''}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+      if (!hay.includes(q)) continue;
     }
-    return true;
-  });
+    if (item.pinned) pinned.push(item);
+    else regular.push(item);
+  }
 
-  return [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+  return pinned.length > 0 ? pinned.concat(regular) : regular;
+});
+
+const visibleHistoryEntries = computed(() => {
+  const list = filteredHistoryEntries.value;
+  return list.length > visibleHistoryLimit.value
+    ? list.slice(0, visibleHistoryLimit.value)
+    : list;
 });
 
 const astWarnings = computed(
@@ -2656,7 +2759,7 @@ const scrollLeft = ref(0);
 const viewportHeight = ref(360);
 const viewportWidth = ref(1100);
 
-const VIRTUAL_ROW_HEIGHT = 27;
+const VIRTUAL_ROW_HEIGHT = 30;
 const COL_VIRTUAL_THRESHOLD = 20;
 
 let scrollRafId: number | null = null;
@@ -2704,6 +2807,14 @@ onBeforeUnmount(() => {
   if (filterDebounceTimer !== null) {
     window.clearTimeout(filterDebounceTimer);
     filterDebounceTimer = null;
+  }
+  if (logSearchTimer !== null) {
+    window.clearTimeout(logSearchTimer);
+    logSearchTimer = null;
+  }
+  if (historySearchTimer !== null) {
+    window.clearTimeout(historySearchTimer);
+    historySearchTimer = null;
   }
   if (scrollRafId !== null) {
     window.cancelAnimationFrame(scrollRafId);
@@ -3282,7 +3393,7 @@ function exportQuickChartSvg() {
               <button
                 class="icon-btn compact"
                 :class="{ 'is-view-blocked': isTargetView }"
-                :disabled="currentResult.readOnly || batchEditablePageRows.length === 0"
+                :disabled="currentResult.readOnly || !hasEditablePageRows"
                 :title="
                   isTargetView
                     ? '当前为数据库视图，不能修改数据'
@@ -4563,7 +4674,19 @@ function exportQuickChartSvg() {
           </div>
 
           <div
-            v-for="entry in filteredConsoleLogs"
+            v-if="filteredConsoleLogs.length > visibleConsoleLogs.length"
+            style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 6px 8px"
+          >
+            <button
+              class="btn btn-sm"
+              @click="visibleConsoleLogLimit += 200"
+            >
+              加载更早日志（当前显示最新 {{ visibleConsoleLogs.length }} / {{ filteredConsoleLogs.length }} 条）
+            </button>
+          </div>
+
+          <div
+            v-for="entry in visibleConsoleLogs"
             :key="entry.id"
             class="log-entry"
             :class="`level-${entry.level}`"
@@ -4766,7 +4889,7 @@ function exportQuickChartSvg() {
             </thead>
             <tbody>
               <tr
-                v-for="item in filteredHistoryEntries"
+                v-for="item in visibleHistoryEntries"
                 :key="item.id"
                 style="cursor: pointer"
                 @click="emit('load-history-sql', item)"
@@ -4837,6 +4960,23 @@ function exportQuickChartSvg() {
               </tr>
             </tbody>
           </table>
+          <div
+            v-if="filteredHistoryEntries.length > visibleHistoryEntries.length"
+            style="display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 12px"
+          >
+            <button
+              class="btn btn-sm"
+              @click="visibleHistoryLimit += HISTORY_PAGE_STEP"
+            >
+              加载更多历史（已显示 {{ visibleHistoryEntries.length }} / {{ filteredHistoryEntries.length }} 条）
+            </button>
+            <button
+              class="btn btn-sm"
+              @click="visibleHistoryLimit = filteredHistoryEntries.length"
+            >
+              显示全部
+            </button>
+          </div>
         </div>
       </template>
 
@@ -5289,13 +5429,13 @@ function exportQuickChartSvg() {
             {{ editingCell.setNullFlag ? '已选 NULL ✓' : '设为 NULL' }}
           </button>
           <button
-            v-if="!editingCell.isInserted && batchEditablePageRows.length > 1"
+            v-if="!editingCell.isInserted && displayedRows.length > 1"
             class="btn btn-sm"
             :disabled="editingCell.submitting"
-            :title="`将当前页全部 ${batchEditablePageRows.length} 行的 [${editingCell.col}] 统一改为此值，并按主键预览 SQL`"
+            :title="`将当前页全部 ${displayedRows.length} 行的 [${editingCell.col}] 统一改为此值，并按主键预览 SQL`"
             @click="openBatchEditFromFloatingCell"
           >
-            整页同列改此值 ({{ batchEditablePageRows.length }})
+            整页同列改此值 ({{ displayedRows.length }})
           </button>
         </div>
         <div style="display: flex; align-items: center; gap: 6px">

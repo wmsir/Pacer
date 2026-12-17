@@ -436,9 +436,16 @@ function buildInsertCursorSummary(pair: ActiveInsertPair | null): InsertCursorSu
 let parsedInsertWindowFrom = 0;
 let parsedInsertWindowTo = 0;
 
+const INSERT_KEYWORD_FAST_RE = /\binsert\b/i;
+const UPDATE_KEYWORD_FAST_RE = /\bupdate\b/i;
+
+function isSqlOrMarkdownKind(kind: string): boolean {
+  return kind === 'sql' || kind === 'markdown' || !kind;
+}
+
 function parseInsertForState(state: EditorState): InsertStatementInfo[] {
   const docLen = state.doc.length;
-  if (docLen === 0) {
+  if (docLen === 0 || !isSqlOrMarkdownKind(props.fileKind)) {
     parsedInsertWindowFrom = 0;
     parsedInsertWindowTo = 0;
     return [];
@@ -447,7 +454,9 @@ function parseInsertForState(state: EditorState): InsertStatementInfo[] {
   if (docLen <= MAX_FULL_PARSE_CHARS) {
     parsedInsertWindowFrom = 0;
     parsedInsertWindowTo = docLen;
-    return parseInsertStatements(getDocString(state.doc), {
+    const text = getDocString(state.doc);
+    if (!INSERT_KEYWORD_FAST_RE.test(text)) return [];
+    return parseInsertStatements(text, {
       engineKey: props.engineKey,
       schemaMap: props.schemaMap,
       fileKind: props.fileKind,
@@ -471,6 +480,7 @@ function parseInsertForState(state: EditorState): InsertStatementInfo[] {
   parsedInsertWindowFrom = winFrom;
   parsedInsertWindowTo = winTo;
   const slice = state.sliceDoc(winFrom, winTo);
+  if (!INSERT_KEYWORD_FAST_RE.test(slice)) return [];
   return parseInsertStatements(slice, {
     engineKey: props.engineKey,
     schemaMap: props.schemaMap,
@@ -545,7 +555,7 @@ function findActiveStatementBinary(
 }
 
 function parseStatementsState(state: EditorState): SqlStatementsState {
-  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) {
+  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS || !isSqlOrMarkdownKind(props.fileKind)) {
     return { statements: [], byStartLine: new Map(), activeStmt: null };
   }
   const statements = splitSqlStatementsWithRanges(getDocString(state.doc), {
@@ -591,8 +601,12 @@ const sqlStatementsField = StateField.define<SqlStatementsState>({
 });
 
 function parseUpdateForState(state: EditorState): UpdateStatementInfo[] {
-  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS) return [];
-  return parseUpdateStatements(getDocString(state.doc), {
+  if (state.doc.length === 0 || state.doc.length > MAX_FULL_PARSE_CHARS || !isSqlOrMarkdownKind(props.fileKind)) {
+    return [];
+  }
+  const text = getDocString(state.doc);
+  if (!UPDATE_KEYWORD_FAST_RE.test(text)) return [];
+  return parseUpdateStatements(text, {
     engineKey: props.engineKey,
     fileKind: props.fileKind,
   });

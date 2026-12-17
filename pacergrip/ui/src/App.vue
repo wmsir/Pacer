@@ -1,5 +1,17 @@
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import {
+  computed,
+  markRaw,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  shallowReactive,
+  shallowRef,
+  triggerRef,
+  watch,
+} from 'vue';
 import { initLocaleFromHost, SUPPORTED_LOCALES, useI18n } from './i18n';
 import {
   analyzeSql,
@@ -246,10 +258,13 @@ const ohosPrivacyModalOpen = ref(false);
 const ohosLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
 let disposeOhosOpenFileSub: (() => void) | null = null;
 
+let windowResizeRafId: number | null = null;
 function handleWindowResize() {
-  if (typeof window !== 'undefined') {
+  if (typeof window === 'undefined' || windowResizeRafId !== null) return;
+  windowResizeRafId = window.requestAnimationFrame(() => {
+    windowResizeRafId = null;
     viewportWidth.value = window.innerWidth;
-  }
+  });
 }
 
 function selectMobilePane(pane: 'database' | 'editor' | 'results' | 'files') {
@@ -553,38 +568,51 @@ function toggleFilesPanel() {
   }
 }
 
-// Resize Dragging
+// Resize Dragging (RAF-throttled for 60fps smooth split resizing)
 const draggingPane = ref<'left' | 'right' | 'bottom' | null>(null);
 let dragStartPos = 0;
 let dragStartSize = 0;
+let resizeDragRafId: number | null = null;
+let pendingResizePos = 0;
 
 function startResize(pane: 'left' | 'right' | 'bottom', e: MouseEvent) {
   e.preventDefault();
   draggingPane.value = pane;
   dragStartPos = pane === 'bottom' ? e.clientY : e.clientX;
+  pendingResizePos = dragStartPos;
   dragStartSize =
     pane === 'left' ? leftWidth.value : pane === 'right' ? rightWidth.value : bottomHeight.value;
   window.addEventListener('mousemove', onResizeMove);
   window.addEventListener('mouseup', stopResize);
 }
 
-function onResizeMove(e: MouseEvent) {
+function flushResizeMove() {
+  resizeDragRafId = null;
   if (!draggingPane.value) return;
   if (draggingPane.value === 'left') {
-    const next = Math.max(200, Math.min(480, dragStartSize + (e.clientX - dragStartPos)));
-    leftWidth.value = next;
+    leftWidth.value = Math.max(200, Math.min(480, dragStartSize + (pendingResizePos - dragStartPos)));
   } else if (draggingPane.value === 'right') {
-    const next = Math.max(210, Math.min(460, dragStartSize - (e.clientX - dragStartPos)));
-    rightWidth.value = next;
+    rightWidth.value = Math.max(210, Math.min(460, dragStartSize - (pendingResizePos - dragStartPos)));
   } else if (draggingPane.value === 'bottom') {
     const maxBottomH =
       typeof window !== 'undefined' ? Math.max(540, Math.round(window.innerHeight * 0.72)) : 540;
-    const next = Math.max(130, Math.min(maxBottomH, dragStartSize - (e.clientY - dragStartPos)));
-    bottomHeight.value = next;
+    bottomHeight.value = Math.max(130, Math.min(maxBottomH, dragStartSize - (pendingResizePos - dragStartPos)));
+  }
+}
+
+function onResizeMove(e: MouseEvent) {
+  if (!draggingPane.value) return;
+  pendingResizePos = draggingPane.value === 'bottom' ? e.clientY : e.clientX;
+  if (resizeDragRafId === null) {
+    resizeDragRafId = window.requestAnimationFrame(flushResizeMove);
   }
 }
 
 function stopResize() {
+  if (resizeDragRafId !== null) {
+    window.cancelAnimationFrame(resizeDragRafId);
+    flushResizeMove();
+  }
   if (draggingPane.value === 'left') {
     localStorage.setItem('pacergrip.leftWidth', String(leftWidth.value));
   } else if (draggingPane.value === 'right') {
@@ -690,13 +718,13 @@ function saveFileDbBinding(
 }
 
 const connections = ref<ConnectionProfile[]>([]);
-const rawDatabasesByProfile = reactive<Record<string, DatabaseMeta[]>>({});
-const databasesByProfile = reactive<Record<string, DatabaseMeta[]>>({});
-const tablesByKey = reactive<Record<string, TableMeta[]>>({});
-const columnsByKey = reactive<Record<string, ColumnMeta[]>>({});
-const indexesByKey = reactive<Record<string, IndexMeta[]>>({});
-const foreignKeysByKey = reactive<Record<string, ForeignKeyMeta[]>>({});
-const routinesByKey = reactive<Record<string, RoutineMeta[]>>({});
+const rawDatabasesByProfile = shallowReactive<Record<string, DatabaseMeta[]>>({});
+const databasesByProfile = shallowReactive<Record<string, DatabaseMeta[]>>({});
+const tablesByKey = shallowReactive<Record<string, TableMeta[]>>({});
+const columnsByKey = shallowReactive<Record<string, ColumnMeta[]>>({});
+const indexesByKey = shallowReactive<Record<string, IndexMeta[]>>({});
+const foreignKeysByKey = shallowReactive<Record<string, ForeignKeyMeta[]>>({});
+const routinesByKey = shallowReactive<Record<string, RoutineMeta[]>>({});
 const MAX_META_CACHE_KEYS = 400;
 
 function setBoundedCacheEntry<T>(cache: Record<string, T>, key: string, value: T) {
@@ -711,7 +739,7 @@ function setBoundedCacheEntry<T>(cache: Record<string, T>, key: string, value: T
       }
     }
   }
-  cache[key] = value;
+  cache[key] = (Array.isArray(value) ? markRaw(value) : value) as T;
 }
 const txStatusByProfile = reactive<Record<string, TransactionStatus>>({});
 const expandedProfiles = reactive<Record<string, boolean>>({});
@@ -1054,10 +1082,10 @@ const activeServiceTab = ref<'result' | 'output' | 'ddl' | 'history' | 'problems
 const resultTabs = ref<ResultTabItem[]>([]);
 const activeResultTabId = ref<string>('');
 const resultGridRef = ref<InstanceType<typeof ResultGrid> | null>(null);
-const consoleLogs = ref<ConsoleLogEntry[]>([]);
+const consoleLogs = shallowRef<ConsoleLogEntry[]>([]);
 const ddlText = ref<string>('');
 const ddlTitle = ref<string>('');
-const historyEntries = ref<QueryHistoryEntry[]>([]);
+const historyEntries = shallowRef<QueryHistoryEntry[]>([]);
 const astAnalysis = ref<ScriptAnalysis | null>(null);
 const busy = ref(false);
 const queryExecuting = ref(false);
@@ -1366,24 +1394,27 @@ function pushProjectLog(opts: {
   const defaultPid = projects.value[0]?.id || 'default-project';
   const pid = opts.projectId || (opts.profileId ? activeProjectId.value : defaultPid) || defaultPid;
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  consoleLogs.value.push({
-    id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    timestamp: ts,
-    projectId: pid,
-    profileId: opts.profileId,
-    profileName: opts.profileName,
-    dbName: opts.dbName,
-    level: opts.level,
-    summary: opts.summary,
-    detail: opts.detail,
-    durationMs: opts.durationMs,
-    sourceTabId: opts.sourceTabId,
-    errorFrom: opts.errorFrom,
-    errorTo: opts.errorTo,
-  });
+  consoleLogs.value.push(
+    markRaw({
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: ts,
+      projectId: pid,
+      profileId: opts.profileId,
+      profileName: opts.profileName,
+      dbName: opts.dbName,
+      level: opts.level,
+      summary: opts.summary,
+      detail: opts.detail,
+      durationMs: opts.durationMs,
+      sourceTabId: opts.sourceTabId,
+      errorFrom: opts.errorFrom,
+      errorTo: opts.errorTo,
+    }),
+  );
   if (consoleLogs.value.length > 1200) {
     consoleLogs.value.splice(0, consoleLogs.value.length - 1200);
   }
+  triggerRef(consoleLogs);
 }
 
 function appendLog(line: string, level: ConsoleLogEntry['level'] = 'info', profileName = 'Pacer') {
@@ -3983,7 +4014,7 @@ function startQueryTimer(): string {
   const startedAt = Date.now();
   queryTimerHandle = window.setInterval(() => {
     queryElapsedMs.value = Date.now() - startedAt;
-  }, 100);
+  }, 250);
   return qid;
 }
 
@@ -5194,7 +5225,9 @@ function loadHistorySqlIntoEditor(entry: QueryHistoryEntry) {
 async function handleToggleHistoryPin(entry: QueryHistoryEntry) {
   try {
     const next = await toggleHistoryPin(entry.id);
-    entry.pinned = next;
+    historyEntries.value = historyEntries.value.map((item) =>
+      item.id === entry.id ? { ...item, pinned: next } : item,
+    );
     void refreshHistory();
     setStatus(next ? '已置顶收藏该历史记录' : '已取消历史记录置顶');
   } catch (err) {
@@ -6141,6 +6174,8 @@ function removeCustomSnippet(id: string) {
 // ==================== Search Everywhere (Ctrl+K) ====================
 
 const searchItems = computed<SearchEverywhereItem[]>(() => {
+  // Strictly lazy: skip building thousands of table/action entries when Search modal is closed.
+  if (activeModal.value !== 'search') return [];
   const items: SearchEverywhereItem[] = [
     { id: 'act-open-file', category: 'action', label: t('openFile'), detail: '打开本地 Markdown / SQL 文件并检测编码', badge: keymap.getDisplay('openFile') },
     { id: 'act-open-folder', category: 'action', label: t('openFolder'), detail: '挂载本地目录到文件资源管理器', badge: '文件' },
@@ -6150,16 +6185,16 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
     { id: 'act-locate-file', category: 'action', label: '在文件树中定位当前打开的文件', detail: '自动展开目录树并滚动高亮当前文档', badge: keymap.getDisplay('locateFile') },
     { id: 'act-new-conn', category: 'action', label: t('newConnection'), detail: '配置 TiDB / MySQL / PostgreSQL / SQLite / Redis 数据源', badge: '数据库' },
     { id: 'act-open-datasources', category: 'action', label: '数据源与连接配置管理器...', detail: '按快捷键快速打开数据源列表与连接属性设置窗', badge: keymap.getDisplay('openDataSources') },
-    { id: 'act-test-all-conn', category: 'action', label: '⚡ 批量测活当前项目数据源', detail: '并发探测数据源连通性并更新绿/红健康状态指示点', badge: '运维' },
+    { id: 'act-test-all-conn', category: 'action', label: '批量测活当前项目数据源', detail: '并发探测数据源连通性并更新健康状态指示点', badge: '运维' },
     { id: 'act-create-table', category: 'action', label: '可视化新建数据表...', detail: '零手写 DDL，可视化设计字段、主键、自增与索引并实时预览生成 SQL', badge: '建模' },
-    { id: 'act-object-search', category: 'action', label: '🔍 在数据库中全局查找表/字段/Key...', detail: '跨表检索表名、列名、注释与 Redis Key 模式', badge: '搜索' },
-    { id: 'act-schema-diff', category: 'action', label: '⚖️ 表结构对比与同步 DDL...', detail: '对比任意两张表或跨环境差异并生成 ALTER 同步脚本', badge: '比对' },
-    { id: 'act-data-diff', category: 'action', label: '🧬 表数据内容对比与同步 SQL...', detail: '按主键比对两表真实数据行差异并生成 INSERT/UPDATE/DELETE 同步脚本', badge: '同步' },
-    { id: 'act-data-transfer', category: 'action', label: '🚚 跨库 / 跨引擎数据迁移向导...', detail: '支持 MySQL/PostgreSQL/SQLite 自动方言建表与分批高效迁移数据', badge: '迁移' },
-    { id: 'act-data-dict', category: 'action', label: '📘 生成并导出数据库数据字典...', detail: '批量汇总字段/索引/外键/例程元数据并导出 Markdown / HTML 文档', badge: '文档' },
-    { id: 'act-split-editor', category: 'action', label: '⧉ 开启 / 关闭双栏分屏编辑器', detail: '同时并排查看或对照编辑两份 SQL 脚本', badge: '分屏' },
-    { id: 'act-er-diagram', category: 'action', label: '🗺️ 查看当前库 ER 关系图谱...', detail: '交互式画布展示数据表关联并支持导出 SVG', badge: 'ER图' },
-    { id: 'act-server-monitor', category: 'action', label: '📊 打开实例服务器监控与会话管理...', detail: '实时监控 QPS/内存/活跃会话，支持安全终止异常查询', badge: '监控' },
+    { id: 'act-object-search', category: 'action', label: '在数据库中全局查找表/字段/Key...', detail: '跨表检索表名、列名、注释与 Redis Key 模式', badge: '搜索' },
+    { id: 'act-schema-diff', category: 'action', label: '表结构对比与同步 DDL...', detail: '对比任意两张表或跨环境差异并生成 ALTER 同步脚本', badge: '比对' },
+    { id: 'act-data-diff', category: 'action', label: '表数据内容对比与同步 SQL...', detail: '按主键比对两表真实数据行差异并生成 INSERT/UPDATE/DELETE 同步脚本', badge: '同步' },
+    { id: 'act-data-transfer', category: 'action', label: '跨库 / 跨引擎数据迁移向导...', detail: '支持 MySQL/PostgreSQL/SQLite 自动方言建表与分批高效迁移数据', badge: '迁移' },
+    { id: 'act-data-dict', category: 'action', label: '生成并导出数据库数据字典...', detail: '批量汇总字段/索引/外键/例程元数据并导出 Markdown / HTML 文档', badge: '文档' },
+    { id: 'act-split-editor', category: 'action', label: '开启 / 关闭双栏分屏编辑器', detail: '同时并排查看或对照编辑两份 SQL 脚本', badge: '分屏' },
+    { id: 'act-er-diagram', category: 'action', label: '查看当前库 ER 关系图谱...', detail: '交互式画布展示数据表关联并支持导出 SVG', badge: 'ER图' },
+    { id: 'act-server-monitor', category: 'action', label: '打开实例服务器监控与会话管理...', detail: '实时监控 QPS/内存/活跃会话，支持安全终止异常查询', badge: '监控' },
     { id: 'act-import', category: 'action', label: t('importDbeaver'), detail: '扫描本机 DBeaver 或导入 data-sources.json / .dbp / .xml', badge: 'DBeaver' },
     { id: 'act-new-console', category: 'action', label: t('newConsole'), detail: '新建 SQL 查询控制台标签页', badge: keymap.getDisplay('newConsole') },
     {
@@ -6172,16 +6207,18 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
     { id: 'act-format', category: 'action', label: t('formatSql'), detail: '格式化当前控制台 SQL', badge: keymap.getDisplay('formatSql') },
     { id: 'act-minify-sql', category: 'action', label: '压缩为单行 SQL', detail: '去除换行与注释，适合日志/命令行快速复制粘贴', badge: 'SQL' },
     { id: 'act-copy-java-sql', category: 'action', label: '复制 SQL 为 Java 代码字符串', detail: '自动转义引号与换行，直接粘贴进 Java/Spring 代码', badge: '代码' },
-    { id: 'act-theme-dark', category: 'action', label: `切换主题：${t('themeDark')}`, detail: '经典深色 Darcula 界面与编辑器配色', badge: '主题' },
-    { id: 'act-theme-light', category: 'action', label: `切换主题：${t('themeLight')}`, detail: '明亮清爽 IntelliJ Light 界面与编辑器配色', badge: '主题' },
-    { id: 'act-theme-eyecare', category: 'action', label: `切换主题：${t('themeEyecare')}`, detail: '柔和绿豆沙护眼色（#CCE8CF），适合长时间阅读', badge: '护眼' },
+    { id: 'act-theme-light', category: 'action', label: `切换主题：${t('themeLight')}`, detail: '清爽明亮的浅色外观与编辑器配色', badge: '主题' },
+    { id: 'act-theme-dark', category: 'action', label: `切换主题：${t('themeDark')}`, detail: '沉稳柔和的深色外观与编辑器配色', badge: '主题' },
+    { id: 'act-theme-eyecare', category: 'action', label: `切换主题：${t('themeEyecare')}`, detail: '柔和护眼纸感配色，适合长时间阅读', badge: '护眼' },
     { id: 'act-lang', category: 'action', label: `${t('langLabel')} (${getLocaleNativeName(locale.value)})`, detail: '16 languages / 17 locales instant switch', badge: 'i18n' },
     { id: 'act-encoding', category: 'action', label: t('encodingModalTitle'), detail: '重新解码 GBK/UTF-8 BOM 或转换保存编码', badge: '编码' },
     { id: 'act-shortcuts', category: 'action', label: '快捷键配置 (Keymap)', detail: '自定义修改所有菜单与编辑器快捷键，支持 IDEA / VS Code 预设', badge: keymap.getDisplay('openKeymap') },
     { id: 'act-live-templates', category: 'action', label: 'SQL 缩写模板配置 (sel + Tab)', detail: '自定义输入缩写按 Tab 展开 SQL，并自动弹出当前库表与字段列表', badge: 'Tab' },
   ];
 
+  const connById = new Map<string, ConnectionProfile>();
   for (const prof of connections.value) {
+    connById.set(prof.id, prof);
     items.push({
       id: `conn-${prof.id}`,
       category: 'connection',
@@ -6197,7 +6234,7 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
     if (sepIdx < 0) continue;
     const profileId = k.slice(0, sepIdx);
     const dbName = k.slice(sepIdx + 1);
-    const prof = connections.value.find((c) => c.id === profileId);
+    const prof = connById.get(profileId);
     if (!prof) continue;
     for (const tbl of tables) {
       items.push({
@@ -6705,57 +6742,64 @@ async function restoreEditorSession() {
     if (saved.selectedDbName) selectedDbName.value = saved.selectedDbName;
     if (!Array.isArray(saved.tabs)) return;
 
-    const restored: EditorTab[] = [];
-    for (let i = 0; i < saved.tabs.length; i++) {
-      const s = saved.tabs[i];
-      if (s.path && isTauriRuntime()) {
-        try {
-          const dto = await openTextFile(s.path);
-          const fileBinding = getFileDbBinding(dto.path);
-          const fallbackProfId = s.profileId || fileBinding?.profileId || selectedProfileId.value || connections.value[0]?.id || '';
-          const fallbackDb = s.dbName || fileBinding?.dbName || '';
-          restored.push({
-            id: `restored-${Date.now()}-${i}`,
-            title: dto.name,
-            path: dto.path,
-            fileKind: dto.fileKind,
-            content: dto.content,
-            savedContent: dto.content,
-            encoding: dto.encoding,
-            hasBom: dto.hasBom,
-            lineEnding: dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
-            byteSize: dto.byteSize,
-            readOnly: Boolean(s.readOnly),
-            profileId: fallbackProfId,
-            dbName: fallbackDb,
-            mdViewMode: dto.fileKind === 'markdown' ? (s.mdViewMode || 'preview') : 'source',
-            cursor: createEmptyCursor(dto.content),
-          });
-        } catch {
-          // File may have been moved/deleted; skip silently
+    const baseTs = Date.now();
+    const isDesktop = isTauriRuntime();
+    const restoredSlots = await Promise.all(
+      saved.tabs.map(async (s, i): Promise<EditorTab | null> => {
+        if (s.path && isDesktop) {
+          try {
+            const dto = await openTextFile(s.path);
+            const fileBinding = getFileDbBinding(dto.path);
+            const fallbackProfId =
+              s.profileId || fileBinding?.profileId || selectedProfileId.value || connections.value[0]?.id || '';
+            const fallbackDb = s.dbName || fileBinding?.dbName || '';
+            return {
+              id: `restored-${baseTs}-${i}`,
+              title: dto.name,
+              path: dto.path,
+              fileKind: dto.fileKind,
+              content: dto.content,
+              savedContent: dto.content,
+              encoding: dto.encoding,
+              hasBom: dto.hasBom,
+              lineEnding: dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
+              byteSize: dto.byteSize,
+              readOnly: Boolean(s.readOnly),
+              profileId: fallbackProfId,
+              dbName: fallbackDb,
+              mdViewMode: dto.fileKind === 'markdown' ? (s.mdViewMode || 'preview') : 'source',
+              cursor: createEmptyCursor(dto.content),
+            };
+          } catch {
+            // File may have been moved/deleted; skip silently
+            return null;
+          }
         }
-      } else if (!s.path) {
-        const content = s.content ?? '';
-        consoleCounter += 1;
-        restored.push({
-          id: `restored-console-${Date.now()}-${i}`,
-          title: s.title || `console_${consoleCounter}.sql`,
-          path: null,
-          fileKind: s.fileKind || 'sql',
-          content,
-          savedContent: content,
-          encoding: 'UTF-8',
-          hasBom: false,
-          lineEnding: 'LF',
-          byteSize: estimateUtf8Bytes(content),
-          readOnly: Boolean(s.readOnly),
-          profileId: s.profileId || selectedProfileId.value || connections.value[0]?.id || '',
-          dbName: s.dbName || '',
-          mdViewMode: 'source',
-          cursor: createEmptyCursor(content),
-        });
-      }
-    }
+        if (!s.path) {
+          const content = s.content ?? '';
+          consoleCounter += 1;
+          return {
+            id: `restored-console-${baseTs}-${i}`,
+            title: s.title || `console_${consoleCounter}.sql`,
+            path: null,
+            fileKind: s.fileKind || 'sql',
+            content,
+            savedContent: content,
+            encoding: 'UTF-8',
+            hasBom: false,
+            lineEnding: 'LF',
+            byteSize: estimateUtf8Bytes(content),
+            readOnly: Boolean(s.readOnly),
+            profileId: s.profileId || selectedProfileId.value || connections.value[0]?.id || '',
+            dbName: s.dbName || '',
+            mdViewMode: 'source',
+            cursor: createEmptyCursor(content),
+          };
+        }
+        return null;
+      }),
+    );
+    const restored = restoredSlots.filter((item): item is EditorTab => item !== null);
     if (saved.tabs.length === 0) {
       tabs.value = [];
       activeTabId.value = '';
@@ -6856,14 +6900,21 @@ onMounted(async () => {
   window.addEventListener('keyup', onGlobalKeyup);
   window.addEventListener('click', onGlobalClick);
 
-  await refreshProjectsAndConnections();
+  // Parallelize startup IPC hydration to eliminate cold-start waterfalls
+  const isDesktop = isTauriRuntime();
+  const [wsInfo, extList, pluginList] = await Promise.all([
+    isDesktop ? getWorkspaceInfo().catch(() => null) : Promise.resolve(null),
+    isDesktop ? listExtensions().catch(() => []) : Promise.resolve([]),
+    isDesktop ? listLocalPlugins().catch(() => []) : Promise.resolve([]),
+    refreshProjectsAndConnections(),
+    refreshActiveConnections(),
+    refreshHistory(),
+  ]);
   await restoreEditorSession();
-  await refreshActiveConnections();
-  await refreshHistory();
-  if (isTauriRuntime()) {
-    workspaceInfo.value = await getWorkspaceInfo().catch(() => null);
-    extensions.value = await listExtensions().catch(() => []);
-    localPlugins.value = await listLocalPlugins().catch(() => []);
+  if (isDesktop) {
+    workspaceInfo.value = wsInfo;
+    extensions.value = extList;
+    localPlugins.value = pluginList;
     for (const tab of tabs.value) {
       if (!tab.path) {
         void saveConsoleScratch(tab.title, tab.content)
@@ -6878,7 +6929,7 @@ onMounted(async () => {
     }
     const dirToMount = mountedDir.value || workspaceInfo.value?.workspaceDir || '';
     if (dirToMount) {
-      await loadDirectory(dirToMount);
+      void loadDirectory(dirToMount);
     }
   }
   if (isOhosEnv) {
@@ -6903,6 +6954,14 @@ onBeforeUnmount(() => {
     delete window.__PACER_HANDLE_BACK__;
   }
   window.removeEventListener('resize', handleWindowResize);
+  if (windowResizeRafId !== null) {
+    window.cancelAnimationFrame(windowResizeRafId);
+    windowResizeRafId = null;
+  }
+  if (resizeDragRafId !== null) {
+    window.cancelAnimationFrame(resizeDragRafId);
+    resizeDragRafId = null;
+  }
   stopQueryTimer();
   if (startupUpdateTimer !== null) {
     window.clearTimeout(startupUpdateTimer);
