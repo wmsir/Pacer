@@ -78,7 +78,10 @@
           "Indonesian": "nsis/Indonesian.nsh"
         },
         "installerHooks": "windows/hooks.nsh",
-        "displayLanguageSelector": true
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico",
+        "sidebarImage": "nsis/sidebar.bmp",
+        "headerImage": "nsis/header.bmp"
       }
     }
   }
