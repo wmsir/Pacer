@@ -92,8 +92,102 @@ jobs:
         with:
           channel: 'stable'
           cache: true
-      - name: Install dependencies and Analyze
+      - name: Install dependencies, Analyze and Test
         run: |
           cd app
           flutter pub get
           flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+
+  check-pacergrip-ui:
+    name: PacerGrip UI (Vue 3 + TypeScript + i18n)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: pacergrip/ui/package-lock.json
+      - name: Install UI dependencies
+        working-directory: pacergrip/ui
+        run: npm ci
+      - name: Type check (vue-tsc)
+        working-directory: pacergrip/ui
+        run: npx vue-tsc --noEmit
+      - name: Build UI bundle
+        working-directory: pacergrip/ui
+        run: npm run build
+      - name: Validate 17-locale i18n parity
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          locales = ["en", "zh-CN", "zh-TW", "de", "ja", "hi", "fr", "ru", "it", "pt", "ko", "es", "tr", "id", "nl", "ar", "vi"]
+          placeholder_re = re.compile(r"\{\{[a-zA-Z0-9_.]+\}\}|\{[a-zA-Z0-9_.]+\}")
+
+          def flatten(obj, prefix=""):
+              out = {}
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      out.update(flatten(v, f"{prefix}.{k}" if prefix else str(k)))
+              elif isinstance(obj, list):
+                  out[f"{prefix}.__len__"] = len(obj)
+                  for i, v in enumerate(obj):
+                      out.update(flatten(v, f"{prefix}[{i}]"))
+              else:
+                  out[prefix] = obj
+              return out
+
+          root = Path("pacergrip/ui/src/i18n/locales")
+          data = {loc: json.loads((root / f"{loc}.json").read_text(encoding="utf-8")) for loc in locales}
+          en_flat = flatten(data["en"])
+          en_keys = set(en_flat.keys())
+          errors = []
+          for loc in locales:
+              flat = flatten(data[loc])
+              keys = set(flat.keys())
+              missing = sorted(en_keys - keys)
+              extra = sorted(keys - en_keys)
+              if missing:
+                  errors.append(f"[{loc}] Missing {len(missing)} keys: {missing[:10]}")
+              if extra:
+                  errors.append(f"[{loc}] Extra {len(extra)} keys: {extra[:10]}")
+              for k in sorted(en_keys & keys):
+                  if k.endswith(".__len__"):
+                      if en_flat[k] != flat[k]:
+                          errors.append(f"[{loc}] Array length mismatch at {k}")
+                  elif isinstance(en_flat[k], str):
+                      if not isinstance(flat[k], str) or not flat[k].strip():
+                          errors.append(f"[{loc}] Empty value at {k}")
+                      elif sorted(placeholder_re.findall(en_flat[k])) != sorted(placeholder_re.findall(flat[k])):
+                          errors.append(f"[{loc}] Placeholder mismatch at {k}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {len(locales)}/{len(locales)} locales verified ({len(en_keys)} keys each)")
+          PY
+
+  check-pacergrip-rust:
+    name: PacerGrip Core (Rust Workspace Check & Test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: pacergrip
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'pacergrip -> target'
+          shared-key: pacergrip-ci-linux
+      - name: Cargo check (workspace crates)
+        run: cargo check --workspace --exclude pacergrip-app --all-targets
+      - name: Cargo test (workspace crates)
+        run: cargo test --workspace --exclude pacergrip-app

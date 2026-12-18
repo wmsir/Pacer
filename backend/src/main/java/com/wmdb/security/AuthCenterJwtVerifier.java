@@ -41,22 +41,22 @@ public class AuthCenterJwtVerifier {
     private final HttpClient httpClient;
 
     @Value("${wmdb.auth-center.enabled:true}")
-    private boolean enabled;
+    private boolean enabled = true;
 
     @Value("${wmdb.auth-center.issuer:https://fwpt.cn/auth}")
-    private String expectedIssuer;
+    private String expectedIssuer = "https://fwpt.cn/auth";
 
     @Value("${wmdb.auth-center.jwks-url:http://172.17.0.1:8092/auth/.well-known/jwks.json}")
-    private String jwksUrl;
+    private String jwksUrl = "http://172.17.0.1:8092/auth/.well-known/jwks.json";
 
-    @Value("${wmdb.auth-center.allowed-audiences:fwpt-all,fwpt-portal,pacer,wmdb}")
-    private String allowedAudiencesRaw;
+    @Value("${wmdb.auth-center.allowed-audiences:fwpt-all,fwpt-portal,pacer,pacer-web,pacer-ide,wmdb}")
+    private String allowedAudiencesRaw = "fwpt-all,fwpt-portal,pacer,pacer-web,pacer-ide,wmdb";
 
     @Value("${wmdb.auth-center.jwks-cache-seconds:300}")
-    private long jwksCacheSeconds;
+    private long jwksCacheSeconds = 300L;
 
     @Value("${wmdb.auth-center.jwks-refresh-cooldown-seconds:30}")
-    private long jwksRefreshCooldownSeconds;
+    private long jwksRefreshCooldownSeconds = 30L;
 
     private volatile Map<String, RSAPublicKey> jwksCache = new ConcurrentHashMap<>();
     private volatile long lastFetchMillis = 0L;
@@ -159,7 +159,7 @@ public class AuthCenterJwtVerifier {
 
         String jti = claims.getId();
         String sid = stringClaim(claims, "sid");
-        Long legacyOneidId = longClaim(claims, "legacy_oneid_id");
+        Long legacyOneidId = positiveLongClaim(claims, "legacy_oneid_id");
         String username = stringClaim(claims, "username");
         String email = stringClaim(claims, "email");
         String phone = stringClaim(claims, "phone");
@@ -175,12 +175,12 @@ public class AuthCenterJwtVerifier {
                     );
                     if (!sessionRows.isEmpty()) {
                         Map<String, Object> sess = sessionRows.get(0);
-                        Object revokedObj = sess.get("revoked");
+                        Object revokedObj = getColumn(sess, "revoked");
                         if (revokedObj instanceof Number n && n.intValue() != 0) {
                             log.info("[AuthCenterJwtVerifier] Rejected token for revoked sid={}", sid);
                             return null;
                         }
-                        Object expObj = sess.get("expires_at");
+                        Object expObj = getColumn(sess, "expires_at");
                         if (isSessionExpired(expObj)) {
                             log.info("[AuthCenterJwtVerifier] Rejected token for expired sid={}", sid);
                             return null;
@@ -189,33 +189,43 @@ public class AuthCenterJwtVerifier {
                 }
 
                 List<Map<String, Object>> userRows = jdbcTemplate.queryForList(
-                        "SELECT legacy_oneid_id, username, display_name, email, phone, role, status FROM fwpt_auth.auth_user WHERE id = ? LIMIT 1",
+                        "SELECT legacy_oneid_id, display_name, email, phone, role_code, status FROM fwpt_auth.auth_user WHERE id = ? LIMIT 1",
                         subject
                 );
                 if (!userRows.isEmpty()) {
                     Map<String, Object> row = userRows.get(0);
-                    Object statusObj = row.get("status");
+                    Object statusObj = getColumn(row, "status");
                     if (statusObj instanceof Number n && n.intValue() != 1) {
                         log.info("[AuthCenterJwtVerifier] Rejected token for disabled auth_user id={}", subject);
                         return null;
                     }
-                    if (legacyOneidId == null && row.get("legacy_oneid_id") instanceof Number n) {
-                        legacyOneidId = n.longValue();
-                    }
-                    if (isBlank(username)) {
-                        username = asTrimmedString(row.get("username"));
+                    if (legacyOneidId == null) {
+                        legacyOneidId = positiveLongValue(getColumn(row, "legacy_oneid_id"));
                     }
                     if (isBlank(name)) {
-                        name = asTrimmedString(row.get("display_name"));
+                        name = asTrimmedString(getColumn(row, "display_name"));
                     }
                     if (isBlank(email)) {
-                        email = asTrimmedString(row.get("email"));
+                        email = asTrimmedString(getColumn(row, "email"));
                     }
                     if (isBlank(phone)) {
-                        phone = asTrimmedString(row.get("phone"));
+                        phone = asTrimmedString(getColumn(row, "phone"));
                     }
                     if (isBlank(role)) {
-                        role = asTrimmedString(row.get("role"));
+                        role = asTrimmedString(getColumn(row, "role_code"));
+                    }
+                }
+                if (isBlank(username)) {
+                    try {
+                        List<Map<String, Object>> credRows = jdbcTemplate.queryForList(
+                                "SELECT identifier FROM fwpt_auth.auth_credential WHERE user_id = ? AND cred_type = 'USERNAME' ORDER BY id ASC LIMIT 1",
+                                subject
+                        );
+                        if (!credRows.isEmpty()) {
+                            username = asTrimmedString(getColumn(credRows.get(0), "identifier"));
+                        }
+                    } catch (BadSqlGrammarException ignored) {
+                        // auth_credential table may be absent in minimal test schemas
                     }
                 }
             } catch (BadSqlGrammarException ex) {
@@ -385,16 +395,36 @@ public class AuthCenterJwtVerifier {
         return asTrimmedString(val);
     }
 
-    private static Long longClaim(Claims claims, String name) {
-        Object val = claims.get(name);
+    private static Long positiveLongClaim(Claims claims, String name) {
+        return positiveLongValue(claims.get(name));
+    }
+
+    private static Long positiveLongValue(Object val) {
         if (val instanceof Number n) {
-            return n.longValue();
+            long parsed = n.longValue();
+            return parsed > 0L ? parsed : null;
         }
         if (val instanceof String s && !s.trim().isEmpty()) {
             try {
-                return Long.parseLong(s.trim());
+                long parsed = Long.parseLong(s.trim());
+                return parsed > 0L ? parsed : null;
             } catch (NumberFormatException ignored) {
                 return null;
+            }
+        }
+        return null;
+    }
+
+    private static Object getColumn(Map<String, Object> row, String columnName) {
+        if (row == null || columnName == null) {
+            return null;
+        }
+        if (row.containsKey(columnName)) {
+            return row.get(columnName);
+        }
+        for (Map.Entry<String, Object> entry : row.entrySet()) {
+            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(columnName)) {
+                return entry.getValue();
             }
         }
         return null;

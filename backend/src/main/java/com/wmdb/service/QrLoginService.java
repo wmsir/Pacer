@@ -19,6 +19,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.UUID;
@@ -39,7 +41,28 @@ public class QrLoginService {
     private final JwtUtils jwtUtils;
 
     @Value("${spring.profiles.active:prod}")
-    private String activeProfile;
+    private String activeProfile = "prod";
+
+    @Value("${pacer.public-base-url:https://fwpt.cn}")
+    private String publicBaseUrl = "https://fwpt.cn";
+
+    @Value("${pacer.qr-login-base-url:https://fwpt.cn/pacer}")
+    private String qrLoginBaseUrl = "https://fwpt.cn/pacer";
+
+    @Value("${pacer.qr-login.wecom-app-id:}")
+    private String wecomAppId = "";
+
+    @Value("${pacer.qr-login.wecom-agent-id:}")
+    private String wecomAgentId = "";
+
+    @Value("${pacer.qr-login.dingtalk-client-id:}")
+    private String dingtalkClientId = "";
+
+    @Value("${pacer.qr-login.feishu-app-id:}")
+    private String feishuAppId = "";
+
+    @Value("${pacer.qr-login.sso-client-id:pacer-web}")
+    private String ssoClientId = "pacer-web";
 
     @Autowired(required = false)
     private DevProfileSafetyGuard devProfileSafetyGuard;
@@ -141,11 +164,34 @@ public class QrLoginService {
 
         saveSession(session);
 
+        String normalizedPublicBase = normalizeBaseUrl(publicBaseUrl, "https://fwpt.cn");
+        String normalizedQrBase = normalizeBaseUrl(qrLoginBaseUrl, normalizedPublicBase + "/pacer");
+        String callbackUri = normalizedQrBase + "/qr/callback";
+        String encodedCallbackUri = URLEncoder.encode(callbackUri, StandardCharsets.UTF_8);
+        String effectiveWecomAppId = nonBlankOrDefault(wecomAppId, "ww_enterprise");
+        String effectiveWecomAgentId = nonBlankOrDefault(wecomAgentId, "1000002");
+        String effectiveDingtalkClientId = nonBlankOrDefault(dingtalkClientId, "ding_pacer_app");
+        String effectiveFeishuAppId = nonBlankOrDefault(feishuAppId, "cli_pacer_feishu");
+        String effectiveSsoClientId = nonBlankOrDefault(ssoClientId, "pacer-web");
+
         String qrUrl = switch (channel) {
-            case "WECOM" -> "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?appid=ww_demo_enterprise&agentid=1000002&redirect_uri=http%3A%2F%2Fwmdb.local%2Fqr%2Fcallback&state=" + qrKey;
-            case "DINGTALK" -> "https://login.dingtalk.com/oauth2/auth?redirect_uri=http%3A%2F%2Fwmdb.local%2Fqr%2Fcallback&response_type=code&client_id=ding_demo_app&scope=openid&state=" + qrKey;
-            case "FEISHU" -> "https://passport.feishu.cn/suite/pas/oauth/authorize?app_id=cli_demo_feishu&redirect_uri=http%3A%2F%2Fwmdb.local%2Fqr%2Fcallback&response_type=code&state=" + qrKey;
-            default -> "http://wmdb.local/sso/login?client_id=wmdb_sso&state=" + qrKey;
+            case "WECOM" -> "https://open.work.weixin.qq.com/wwopen/sso/qrConnect?appid="
+                    + URLEncoder.encode(effectiveWecomAppId, StandardCharsets.UTF_8)
+                    + "&agentid=" + URLEncoder.encode(effectiveWecomAgentId, StandardCharsets.UTF_8)
+                    + "&redirect_uri=" + encodedCallbackUri
+                    + "&state=" + qrKey;
+            case "DINGTALK" -> "https://login.dingtalk.com/oauth2/auth?redirect_uri="
+                    + encodedCallbackUri
+                    + "&response_type=code&client_id=" + URLEncoder.encode(effectiveDingtalkClientId, StandardCharsets.UTF_8)
+                    + "&scope=openid&state=" + qrKey;
+            case "FEISHU" -> "https://passport.feishu.cn/suite/pas/oauth/authorize?app_id="
+                    + URLEncoder.encode(effectiveFeishuAppId, StandardCharsets.UTF_8)
+                    + "&redirect_uri=" + encodedCallbackUri
+                    + "&response_type=code&state=" + qrKey;
+            default -> normalizedPublicBase + "/auth/login?client_id="
+                    + URLEncoder.encode(effectiveSsoClientId, StandardCharsets.UTF_8)
+                    + "&redirect_uri=" + encodedCallbackUri
+                    + "&state=" + qrKey;
         };
 
         return QrLoginDTO.builder()
@@ -258,5 +304,17 @@ public class QrLoginService {
         }
         log.info("Received OAuth Callback from {}: state={}", channel, stateQrKey);
         return "开放平台回调需在 dev 环境通过 /mock-confirm 指定测试用户名完成授权";
+    }
+
+    private static String normalizeBaseUrl(String raw, String fallback) {
+        String candidate = (raw == null || raw.trim().isEmpty()) ? fallback : raw.trim();
+        while (candidate.endsWith("/")) {
+            candidate = candidate.substring(0, candidate.length() - 1);
+        }
+        return candidate;
+    }
+
+    private static String nonBlankOrDefault(String raw, String fallback) {
+        return (raw == null || raw.trim().isEmpty()) ? fallback : raw.trim();
     }
 }

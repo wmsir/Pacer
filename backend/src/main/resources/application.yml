@@ -95,7 +95,7 @@ wmdb:
     enabled: ${WMDB_AUTH_CENTER_ENABLED:true}
     issuer: ${WMDB_AUTH_CENTER_ISSUER:https://fwpt.cn/auth}
     jwks-url: ${WMDB_AUTH_CENTER_JWKS_URL:http://172.17.0.1:8092/auth/.well-known/jwks.json}
-    allowed-audiences: ${WMDB_AUTH_CENTER_AUDIENCES:fwpt-all,fwpt-portal,pacer,wmdb}
+    allowed-audiences: ${WMDB_AUTH_CENTER_AUDIENCES:fwpt-all,fwpt-portal,pacer,pacer-web,pacer-ide,wmdb}
     jwks-cache-seconds: ${WMDB_AUTH_CENTER_JWKS_CACHE_SECONDS:300}
     jwks-refresh-cooldown-seconds: ${WMDB_AUTH_CENTER_JWKS_REFRESH_COOLDOWN_SECONDS:30}
   minio:
@@ -159,6 +159,10 @@ wmdb:
     github-tag-prefix: ${WMDB_CLIENT_GITHUB_TAG_PREFIX:pacer-v}
     github-sync-enabled: ${WMDB_CLIENT_GITHUB_SYNC_ENABLED:true}
     github-cache-seconds: ${WMDB_CLIENT_GITHUB_CACHE_SECONDS:600}
+
+pacer:
+  public-base-url: ${PACER_PUBLIC_BASE_URL:https://fwpt.cn}
+  qr-login-base-url: ${PACER_QR_LOGIN_BASE_URL:https://fwpt.cn/pacer}
 
 # Prometheus / Actuator 监控暴露（S9）
 management:
