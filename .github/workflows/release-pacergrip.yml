@@ -280,7 +280,14 @@ jobs:
 
           APP_FILE=$(find harmonyos/build -type f -name "*.app" | head -n 1 || true)
           if [ -n "$APP_FILE" ]; then
-            cp -v "$APP_FILE" "dist-ohos/Pacer-${PACER_VERSION}-harmonyos-arm64-unsigned.app"
+            APP_BASENAME="Pacer-${PACER_VERSION}-harmonyos-arm64-unsigned.app"
+            cp -v "$APP_FILE" "dist-ohos/${APP_BASENAME}"
+            # GitHub Releases API rejects raw .app file extensions; package as .app.zip
+            (
+              cd dist-ohos
+              python3 -c "import sys, zipfile; src=sys.argv[1]; zipfile.ZipFile(src + '.zip', 'w', zipfile.ZIP_DEFLATED).write(src, arcname=src)" "${APP_BASENAME}"
+              rm -f "${APP_BASENAME}"
+            )
           fi
           ls -lh dist-ohos/
 
@@ -310,7 +317,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           shopt -s nullglob
-          ASSETS=(*.exe *.dmg *.hap *.app)
+          ASSETS=(*.exe *.dmg *.hap *.zip)
           if [ ${#ASSETS[@]} -eq 0 ]; then
             echo "No release assets found in release-assets!" >&2
             exit 1
@@ -333,7 +340,7 @@ jobs:
 
             | 平台 / Platform | 安装包 / Artifact | 说明 / Notes |
             | :--- | :--- | :--- |
-            | **HarmonyOS 鸿蒙（PC / 平板 / 手机）** | `Pacer-*-harmonyos-arm64-unsigned.hap` / `.app` | 纯血鸿蒙 `arm64` 原生 Rust N-API 数据库引擎包（支持直连 SQLite/MySQL/PG/Redis/SQL Server/ClickHouse；正式签名上架包通过华为 AGC 发布） |
+            | **HarmonyOS 鸿蒙（PC / 平板 / 手机）** | `Pacer-*-harmonyos-arm64-unsigned.hap` / `.app.zip` | 纯血鸿蒙 `arm64` 原生 Rust N-API 数据库引擎包（支持直连 SQLite/MySQL/PG/Redis/SQL Server/ClickHouse；`.app` 因 GitHub Release 扩展名限制以 `.app.zip` 归档提供，解压即得 `.app`；正式签名上架包通过华为 AGC 发布） |
             | **macOS Apple Silicon (M1–M4)** | `Pacer_*_aarch64.dmg` | 原生 ARM64 `.app` 镜像，拖入「应用程序 / Applications」即可 |
             | **macOS Intel (x86_64)** | `Pacer_*_x64.dmg` | Intel Mac 原生镜像，拖入「应用程序 / Applications」即可 |
             | **Windows x64（安装版）** | `Pacer_*_x64-setup.exe` | NSIS 安装包（简中/英文向导，自动引导安装 WebView2） |
