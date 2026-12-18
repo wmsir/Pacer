@@ -7340,7 +7340,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.7' }}</span>
               </button>
               <button
                 v-if="isOhosEnv"
@@ -9345,7 +9345,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.6'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.7'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -9353,7 +9353,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.6' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.7' }}</span>
         </button>
       </div>
     </footer>
@@ -9530,7 +9530,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.6'"
+      :current-version="workspaceInfo?.appVersion || '0.10.7'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"

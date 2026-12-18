@@ -309,7 +309,13 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum *.exe *.dmg *.hap *.app > SHA256SUMS.txt
+          shopt -s nullglob
+          ASSETS=(*.exe *.dmg *.hap *.app)
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "No release assets found in release-assets!" >&2
+            exit 1
+          fi
+          sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
@@ -340,6 +346,16 @@ jobs:
             > xattr -cr /Applications/Pacer.app
             > ```
             > 或右键点击 `Pacer.app` 选择「打开」并在「系统设置 → 隐私与安全性」中点击「仍要打开」。
+
+            ### v0.10.7 新增与优化 / What's New in v0.10.7
+            - **全新类苹果极简无小图标 UI 重构**：
+              - 全面重塑工作台布局与浅色 / 深色 / 护眼三套视觉体系：48px 统一毛玻璃顶栏、分段控制器替代左右冗余小图标条、Safari 胶囊风格标签页、14px 柔和圆角弹框与卡片，全软件清理装饰性小图标与 Emoji，排版清爽自然。
+            - **整页批量修改列值 & 主键唯一性 SQL 预览**：
+              - 查询结果网格新增「批量修改本页列值」：支持将当前页目标列一键统一赋值，并实时预览即将执行的 `UPDATE` SQL；严格优先按表主键 / 唯一索引生成 `WHERE` 定位条件确保单条数据修改唯一性，支持逐条执行或合并 `IN` 语句双模式。
+            - **指定 SQL 归档至文档（附用途描述）**：
+              - 编辑器与执行历史记录支持一键将 SQL 语句写入指定本地 `.md` / `.sql` / `.txt` 文档，附带用途描述、数据源/库名与执行时间，支持注释自动提取及头部插入 / 尾部追加。
+            - **全链路前端性能优化**：
+              - 启动阶段配置/连接/工作区 IPC 并行加载，多标签恢复并发化；大对象与查询结果改用 `shallowReactive` / `shallowRef` / `markRaw` 消除深层 Proxy 开销；数据库树大库分批渲染与结果网格 30px 虚拟行高精准对齐、历史/日志窗口化、代码编辑器快速路径与增量监听，显著降低卡顿与内存占用。
 
             ### macOS 专项适配亮点 / macOS Highlights
             - **原生 Apple Icon & Retina 桌面集成**：新增 `icon.icns` 多分辨率应用图标与 macOS 11+ 最低系统适配（同步发布 Apple Silicon ARM64 与 Intel x64 双架构 `.dmg`）。

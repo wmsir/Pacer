@@ -152,9 +152,9 @@ wmdb:
     sender-name: ${WMDB_MAIL_SENDER_NAME:稳骥 Pacer 平台通知}
     enabled: ${WMDB_MAIL_ENABLED:true}
   client:
-    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.6}
+    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.7}
     min-version: ${WMDB_CLIENT_MIN_VERSION:0.0.0}
-    download-url: ${WMDB_CLIENT_DOWNLOAD_URL:https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.6}
+    download-url: ${WMDB_CLIENT_DOWNLOAD_URL:https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.7}
     github-repo: ${WMDB_CLIENT_GITHUB_REPO:wmsir/Pacer}
     github-tag-prefix: ${WMDB_CLIENT_GITHUB_TAG_PREFIX:pacer-v}
     github-sync-enabled: ${WMDB_CLIENT_GITHUB_SYNC_ENABLED:true}

@@ -1,6 +1,6 @@
 {
   "name": "libpacer_ohos.so",
   "types": "./index.d.ts",
-  "version": "0.10.6",
+  "version": "0.10.7",
   "description": "Pacer Rust N-API database engine"
 }

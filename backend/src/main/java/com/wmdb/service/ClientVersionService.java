@@ -42,9 +42,9 @@ public class ClientVersionService {
     private static final Pattern SAFE_IP_PATTERN = Pattern.compile("^[0-9a-fA-F.:%-]{1,64}$");
     private static final Pattern SAFE_GITHUB_REPO_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$");
     private static final int MAX_GITHUB_RESPONSE_BYTES = 512 * 1024;
-    private static final String DEFAULT_DOWNLOAD_URL = "https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.6";
+    private static final String DEFAULT_DOWNLOAD_URL = "https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.7";
     private static final String DEFAULT_RELEASE_NOTES =
-            "Pacer v0.10.6 桌面端更新：新增启动自动检测最新版本与服务器状态/IP 上报能力。";
+            "Pacer v0.10.7 更新：全新类苹果极简无小图标 UI 重构、整页批量修改列值与主键唯一性 SQL 预览、指定 SQL 归档至文档、全链路前端性能优化。";
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
@@ -57,8 +57,8 @@ public class ClientVersionService {
     private volatile CachedRelease cachedRelease;
     private final Object refreshLock = new Object();
 
-    @Value("${wmdb.client.latest-version:0.10.6}")
-    private String configuredLatestVersion = "0.10.6";
+    @Value("${wmdb.client.latest-version:0.10.7}")
+    private String configuredLatestVersion = "0.10.7";
 
     @Value("${wmdb.client.min-version:0.0.0}")
     private String configuredMinVersion = "0.0.0";
@@ -92,7 +92,7 @@ public class ClientVersionService {
      * 用于离线单元测试或显式配置覆盖
      */
     public void configureForTest(String latestVersion, String minVersion, String downloadUrl, boolean githubSyncEnabled) {
-        this.configuredLatestVersion = sanitizeVersionOrDefault(latestVersion, "0.10.6");
+        this.configuredLatestVersion = sanitizeVersionOrDefault(latestVersion, "0.10.7");
         this.configuredMinVersion = sanitizeVersionOrDefault(minVersion, "0.0.0");
         this.configuredDownloadUrl = sanitizeToken(downloadUrl, 512, DEFAULT_DOWNLOAD_URL);
         this.githubSyncEnabled = githubSyncEnabled;
@@ -447,7 +447,7 @@ public class ClientVersionService {
     }
 
     private LatestVersionInfo resolveLatestVersion() {
-        String baseLatest = sanitizeVersionOrDefault(configuredLatestVersion, "0.10.6");
+        String baseLatest = sanitizeVersionOrDefault(configuredLatestVersion, "0.10.7");
         String baseMin = sanitizeVersionOrDefault(configuredMinVersion, "0.0.0");
         String baseUrl = sanitizeToken(configuredDownloadUrl, 512, DEFAULT_DOWNLOAD_URL);
         String baseNotes = sanitizeToken(configuredReleaseNotes, 1200, DEFAULT_RELEASE_NOTES);

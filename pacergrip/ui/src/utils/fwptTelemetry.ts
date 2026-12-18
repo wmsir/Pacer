@@ -61,7 +61,7 @@ async function sendPing(): Promise<void> {
       body: JSON.stringify({
         appKey: 'pacer',
         deviceId: getOrCreateDeviceId(),
-        appVersion: '0.10.6',
+        appVersion: '0.10.7',
         os: detectOs(),
         channel: detectChannel(),
         locale: (typeof navigator !== 'undefined' ? navigator.language : '').slice(0, 24),
