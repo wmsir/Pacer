@@ -353,6 +353,14 @@ pub fn run() {
             commands::pacer_ticket_action_cmd,
             commands::pacer_list_sessions_cmd,
             commands::pacer_kill_session_cmd,
+            commands::toggle_local_plugin_cmd,
+            commands::save_governance_plugin_cmd,
+            commands::pacer_get_client_prefs_cmd,
+            commands::pacer_save_client_prefs_cmd,
+            commands::pacer_get_non_prod_policy_cmd,
+            commands::pacer_update_non_prod_policy_cmd,
+            commands::pacer_record_change_cmd,
+            commands::pacer_custom_plugin_invoke_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

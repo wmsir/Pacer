@@ -43,6 +43,8 @@
             <el-form-item label="运行环境" prop="env">
               <el-select v-model="form.env" style="width: 100%;">
                 <el-option label="DEV 开发环境" value="DEV" />
+                <el-option label="SIT 集成测试环境" value="SIT" />
+                <el-option label="UAT 用户验收环境" value="UAT" />
                 <el-option label="TEST 测试环境" value="TEST" />
                 <el-option label="PROD 生产环境" value="PROD" />
               </el-select>

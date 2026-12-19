@@ -93,7 +93,7 @@
 
               <el-table-column prop="env" label="运行环境" width="100" align="center">
                 <template #default="scope">
-                  <el-tag size="small" :type="scope.row.env === 'PROD' ? 'danger' : (scope.row.env === 'TEST' ? 'warning' : 'info')">
+                  <el-tag size="small" :type="scope.row.env === 'PROD' ? 'danger' : (['TEST', 'SIT', 'UAT'].includes(scope.row.env) ? 'warning' : 'success')">
                     {{ scope.row.env }}
                   </el-tag>
                 </template>

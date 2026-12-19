@@ -2,7 +2,7 @@ pub mod client;
 pub mod proxy_backend;
 pub mod types;
 
-pub use client::PacerClient;
+pub use client::{validate_base_url, PacerClient};
 pub use proxy_backend::PacerProxyBackend;
 pub use types::*;
 

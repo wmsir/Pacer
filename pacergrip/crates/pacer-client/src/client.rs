@@ -13,14 +13,15 @@ use pacer_core::{CoreError, CoreResult};
 const MAX_PACER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::types::{
-    AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, DbSchemaDetailDto,
-    DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto, EnterpriseProvidersDto,
-    LoginRequest, LoginResponse, MaskingRuleDto, PacerInstance, PageResultDto, PendingApprovalDto,
-    PublicConfigDto, QrLoginDto, RescheduleTicketRequest, ResubmitTicketRequest,
-    RoutingPreviewRequest, SaveInstancePayload, SqlAuditCheckRequest, SqlQueryRequest,
-    SqlQueryResultDto, SqlTicketDto, SubmitTicketRequest, TestConnectionParamsRequest,
-    TestConnectionResultDto, TicketOperationLogDto, TicketStatusCountsDto,
-    TicketWorkbenchItemDto, TicketWorkbenchResponseDto, UserInfoDto,
+    AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, ClientChangeRecordRequest,
+    DbSchemaDetailDto, DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto,
+    EnterpriseProvidersDto, LoginRequest, LoginResponse, MaskingRuleDto,
+    NonProdGovernancePolicyDto, PacerInstance, PageResultDto, PendingApprovalDto, PublicConfigDto,
+    QrLoginDto, RescheduleTicketRequest, ResubmitTicketRequest, RoutingPreviewRequest,
+    SaveInstancePayload, SqlAuditCheckRequest, SqlQueryRequest, SqlQueryResultDto, SqlTicketDto,
+    SubmitTicketRequest, TestConnectionParamsRequest, TestConnectionResultDto,
+    TicketOperationLogDto, TicketStatusCountsDto, TicketWorkbenchItemDto,
+    TicketWorkbenchResponseDto, UserInfoDto,
 };
 
 /// Async HTTP SDK for `wmsir/Pacer` (`wmDB`) governance platform.
@@ -631,9 +632,54 @@ impl PacerClient {
             {
                 form = form.text("customFieldValues", cf.to_string());
             }
+            if req.record_only == Some(true) {
+                form = form.text("recordOnly", "true");
+            }
 
             self.prepare(Method::POST, "/api/v1/ticket/submit")
                 .multipart(form)
+        })
+        .await
+    }
+
+    /// Calls `GET /api/v1/config/non-prod-policy` (falls back cleanly to defaults on older servers).
+    pub async fn get_non_prod_policy(&self) -> CoreResult<NonProdGovernancePolicyDto> {
+        match self
+            .send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/config/non-prod-policy"))
+            .await
+        {
+            Ok(p) => Ok(p),
+            Err(CoreError::Transport(m)) if m.contains("404") => {
+                Ok(NonProdGovernancePolicyDto::default())
+            }
+            Err(CoreError::ApiError { code, .. }) if code == "404" => {
+                Ok(NonProdGovernancePolicyDto::default())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Calls `POST /api/v1/config/non-prod-policy` (Admin / DBA only).
+    pub async fn update_non_prod_policy(
+        &self,
+        dto: &NonProdGovernancePolicyDto,
+    ) -> CoreResult<NonProdGovernancePolicyDto> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/config/non-prod-policy")
+                .json(dto)
+        })
+        .await
+    }
+
+    /// Calls `POST /api/v1/ticket/record-change` to record a non-production (DEV/SIT/UAT/TEST/LOCAL)
+    /// client modification as auto-approved change history.
+    pub async fn record_client_change(
+        &self,
+        req: &ClientChangeRecordRequest,
+    ) -> CoreResult<SqlTicketDto> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/ticket/record-change")
+                .json(req)
         })
         .await
     }
@@ -1033,7 +1079,7 @@ fn is_rfc1918_ipv4_url(parsed: &Url) -> bool {
     }
 }
 
-fn validate_base_url(raw: &str, allow_insecure_lan_http: bool) -> CoreResult<String> {
+pub fn validate_base_url(raw: &str, allow_insecure_lan_http: bool) -> CoreResult<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed)
         .map_err(|e| CoreError::InvalidConfig(format!("无效的 Pacer 服务端 URL: {e}")))?;

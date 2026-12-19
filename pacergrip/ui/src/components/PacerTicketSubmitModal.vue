@@ -2,38 +2,59 @@
 import { computed, ref, watch } from 'vue';
 import {
   getPacerManagedInfo,
+  isPacerManagedProfile,
   pacerAuditCheck,
+  pacerCustomPluginInvoke,
   pacerDryRun,
   pacerPreviewWorkflow,
+  pacerRecordChange,
   pacerSubmitTicket,
   parsePacerError,
   type ConnectionProfile,
   type DatabaseMeta,
+  type LocalPluginManifest,
+  type NonProdGovernancePolicyDto,
+  type PacerClientPrefsDto,
   type PacerDryRunResultDto,
   type PacerSqlTicketDto,
 } from '../api/ipc';
+import {
+  buildSmartTicketDefaults,
+  getEnvPillClass,
+  isNonProdEnv,
+} from '../utils/pacerDefaults';
 
 export interface PacerTicketDraftContext {
   profileId?: string;
+  sourceProfile?: ConnectionProfile | null;
   instanceId?: number;
   dbName?: string;
+  tabTitle?: string;
   sqlText: string;
   rollbackSqlText?: string;
   reason?: string;
   ticketType?: 'SQL_AUDIT' | 'DML_CHANGE' | 'DDL_CHANGE';
   interceptNotice?: string;
+  recordOnly?: boolean;
 }
+
+const LOCAL_RECORD_SENTINEL = '__LOCAL_NON_PROD_RECORD__';
 
 const props = defineProps<{
   visible: boolean;
   draft: PacerTicketDraftContext | null;
   managedConnections: ConnectionProfile[];
   databasesByProfile: Record<string, DatabaseMeta[]>;
+  clientPrefs?: PacerClientPrefsDto | null;
+  nonProdPolicy?: NonProdGovernancePolicyDto | null;
+  activeCustomPlugin?: LocalPluginManifest | null;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'submitted', ticket: PacerSqlTicketDto): void;
+  (e: 'custom-submitted', result: { pluginName: string; message: string }): void;
+  (e: 'open-plugin-hub'): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
 }>();
 
@@ -45,6 +66,7 @@ const sqlText = ref('');
 const rollbackSqlText = ref('');
 const expectedRows = ref<number | undefined>(undefined);
 const showRollback = ref(false);
+const recordOnly = ref(false);
 
 const checking = ref(false);
 const submitting = ref(false);
@@ -61,18 +83,50 @@ const auditChecked = ref(false);
 const dryRunResult = ref<PacerDryRunResultDto | null>(null);
 const workflowPreview = ref<Record<string, unknown> | null>(null);
 
-const selectedProfile = computed(
-  () => props.managedConnections.find((p) => p.id === selectedProfileId.value) ?? null,
+const isCustomWebhookActive = computed(
+  () =>
+    Boolean(props.activeCustomPlugin?.enabled) &&
+    props.activeCustomPlugin?.governanceProvider?.kind === 'http-webhook',
 );
 
+const isLocalRecordTarget = computed(() => selectedProfileId.value === LOCAL_RECORD_SENTINEL);
+
+const selectedProfile = computed(() => {
+  if (isLocalRecordTarget.value) return props.draft?.sourceProfile ?? null;
+  return props.managedConnections.find((p) => p.id === selectedProfileId.value) ?? null;
+});
+
+const effectiveEnv = computed(() => {
+  const e = selectedProfile.value?.env ?? props.draft?.sourceProfile?.env ?? 'UNKNOWN';
+  return String(e).toUpperCase();
+});
+
+const isTargetNonProd = computed(() => isNonProdEnv(effectiveEnv.value));
+
+const isServerAutoApproveForTarget = computed(() => {
+  if (!isTargetNonProd.value) return false;
+  if (workflowPreview.value?.autoExecute === true) return true;
+  const pol = props.nonProdPolicy;
+  if (!pol) return false;
+  const envs = (pol.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
+  const envMatched = envs.includes(effectiveEnv.value);
+  if (!envMatched) return false;
+  if (isLocalRecordTarget.value) return pol.recordClientChangesEnabled !== false;
+  return Boolean(pol.autoApproveNonProdEnabled);
+});
+
 const selectedInstanceId = computed(() => {
+  if (isLocalRecordTarget.value) return null;
   const info = getPacerManagedInfo(selectedProfile.value);
   return info?.instanceId ?? props.draft?.instanceId ?? null;
 });
 
 const availableDbs = computed(() => {
-  if (!selectedProfileId.value) return [];
-  return props.databasesByProfile[selectedProfileId.value] ?? [];
+  const pid = isLocalRecordTarget.value
+    ? props.draft?.sourceProfile?.id || ''
+    : selectedProfileId.value;
+  if (!pid) return [];
+  return props.databasesByProfile[pid] ?? [];
 });
 
 const blockingViolations = computed(() =>
@@ -93,17 +147,34 @@ const previewStages = computed(() => {
   }));
 });
 
-function inferTicketType(sql: string): 'SQL_AUDIT' | 'DML_CHANGE' | 'DDL_CHANGE' {
-  const upper = sql.trim().toUpperCase();
-  if (/^\s*(CREATE|ALTER|DROP|TRUNCATE|RENAME)\b/.test(upper)) return 'DDL_CHANGE';
-  if (/^\s*(INSERT|UPDATE|DELETE|REPLACE|MERGE)\b/.test(upper)) return 'DML_CHANGE';
-  return 'SQL_AUDIT';
-}
-
 function engineString(profile: ConnectionProfile | null): string | null {
   if (!profile) return null;
   if (typeof profile.dbType === 'string') return profile.dbType;
   return Object.values(profile.dbType)[0] ?? null;
+}
+
+function applyAutoFilledDefaults(forceReason = false) {
+  const tpl =
+    props.activeCustomPlugin?.governanceProvider?.defaultReasonTemplate ||
+    props.clientPrefs?.defaultReasonTemplate ||
+    props.nonProdPolicy?.defaultReasonTemplate ||
+    null;
+  const smart = buildSmartTicketDefaults({
+    sql: sqlText.value,
+    profile: selectedProfile.value,
+    env: effectiveEnv.value,
+    dbName: dbName.value,
+    tabTitle: props.draft?.tabTitle ?? null,
+    reasonTemplate: tpl,
+  });
+  ticketType.value = props.draft?.ticketType || smart.ticketType;
+  if (forceReason || !reason.value.trim()) {
+    reason.value = smart.reason;
+  }
+  if (!rollbackSqlText.value.trim() && smart.rollbackSqlText) {
+    rollbackSqlText.value = smart.rollbackSqlText;
+    showRollback.value = true;
+  }
 }
 
 watch(
@@ -116,26 +187,51 @@ watch(
     dryRunResult.value = null;
     workflowPreview.value = null;
 
-    let targetProfileId = d?.profileId || '';
-    if (!targetProfileId && d?.instanceId) {
+    let targetProfileId = '';
+    if (d?.profileId && props.managedConnections.some((p) => p.id === d.profileId)) {
+      targetProfileId = d.profileId;
+    } else if (d?.instanceId) {
       const match = props.managedConnections.find(
         (p) => getPacerManagedInfo(p)?.instanceId === d.instanceId,
       );
       if (match) targetProfileId = match.id;
+    } else if (d?.sourceProfile && !isPacerManagedProfile(d.sourceProfile)) {
+      // Check persisted local connection -> server instance binding first!
+      const boundId = props.clientPrefs?.localInstanceBindings?.[d.sourceProfile.id];
+      if (boundId) {
+        const match = props.managedConnections.find(
+          (p) => getPacerManagedInfo(p)?.instanceId === boundId,
+        );
+        if (match) targetProfileId = match.id;
+      }
+      // If still unbound and on a non-prod local connection, default straight to non-prod change-record mode!
+      if (!targetProfileId && isNonProdEnv(d.sourceProfile.env)) {
+        targetProfileId = LOCAL_RECORD_SENTINEL;
+      }
     }
     if (!targetProfileId && props.managedConnections.length > 0) {
       targetProfileId = props.managedConnections[0].id;
+    } else if (!targetProfileId && d?.sourceProfile && isNonProdEnv(d.sourceProfile.env)) {
+      targetProfileId = LOCAL_RECORD_SENTINEL;
     }
+
     selectedProfileId.value = targetProfileId;
     dbName.value = d?.dbName || '';
     sqlText.value = d?.sqlText || '';
     rollbackSqlText.value = d?.rollbackSqlText || '';
     showRollback.value = Boolean(d?.rollbackSqlText?.trim());
     reason.value = d?.reason || '';
-    ticketType.value = d?.ticketType || inferTicketType(sqlText.value);
     expectedRows.value = undefined;
+    recordOnly.value = Boolean(
+      d?.recordOnly ||
+        targetProfileId === LOCAL_RECORD_SENTINEL ||
+        (isNonProdEnv(selectedProfile.value?.env ?? d?.sourceProfile?.env) &&
+          props.nonProdPolicy?.recordOnlyMode),
+    );
 
-    if (selectedInstanceId.value && sqlText.value.trim()) {
+    applyAutoFilledDefaults(false);
+
+    if (sqlText.value.trim() && (selectedInstanceId.value || isLocalRecordTarget.value || isCustomWebhookActive.value)) {
       void runPreflightChecks();
     }
   },
@@ -143,12 +239,7 @@ watch(
 );
 
 async function runPreflightChecks() {
-  const instId = selectedInstanceId.value;
   const sql = sqlText.value.trim();
-  if (!instId) {
-    errorMsg.value = '请先选择 Pacer 托管目标实例';
-    return;
-  }
   if (!sql) {
     errorMsg.value = '请输入需要变更的 SQL 脚本';
     return;
@@ -157,19 +248,53 @@ async function runPreflightChecks() {
   checking.value = true;
   errorMsg.value = '';
   try {
-    const [auditRes, dryRes, wfRes] = await Promise.allSettled([
-      pacerAuditCheck(sql, engineString(selectedProfile.value), selectedProfile.value?.env ?? null),
-      pacerDryRun(instId, dbName.value.trim() || null, sql),
-      pacerPreviewWorkflow(instId, {
-        ticketType: ticketType.value,
-        expectedRows: expectedRows.value ?? null,
-        sqlSnippet: sql.slice(0, 600),
-      }),
-    ]);
-
-    if (auditRes.status === 'fulfilled') {
+    if (isCustomWebhookActive.value && props.activeCustomPlugin) {
+      const auditData = await pacerCustomPluginInvoke({
+        pluginId: props.activeCustomPlugin.id,
+        action: 'audit',
+        payload: {
+          sql,
+          dbName: dbName.value.trim() || null,
+          dbType: engineString(selectedProfile.value) || 'mysql',
+          env: effectiveEnv.value,
+          connectionName: selectedProfile.value?.name || '',
+        },
+      });
       auditChecked.value = true;
-      const data = auditRes.value;
+      const rawList = (auditData.violations ??
+        auditData.results ??
+        auditData.items ??
+        (Array.isArray(auditData.data) ? auditData.data : [])) as Array<Record<string, unknown>>;
+      auditViolations.value = Array.isArray(rawList)
+        ? rawList.map((v) => ({
+            level: String(v.level ?? v.severity ?? 'WARN'),
+            ruleName: String(v.ruleName ?? v.ruleCode ?? v.code ?? '平台规范'),
+            message: String(v.message ?? v.description ?? ''),
+          }))
+        : [];
+      return;
+    }
+
+    const instId = selectedInstanceId.value;
+    const tasks: Array<Promise<unknown>> = [
+      pacerAuditCheck(sql, engineString(selectedProfile.value), effectiveEnv.value),
+    ];
+    if (instId) {
+      tasks.push(pacerDryRun(instId, dbName.value.trim() || null, sql));
+      tasks.push(
+        pacerPreviewWorkflow(instId, {
+          ticketType: ticketType.value,
+          expectedRows: expectedRows.value ?? null,
+          sqlSnippet: sql.slice(0, 600),
+        }),
+      );
+    }
+
+    const [auditRes, dryRes, wfRes] = await Promise.allSettled(tasks);
+
+    if (auditRes && auditRes.status === 'fulfilled') {
+      auditChecked.value = true;
+      const data = (auditRes.value ?? {}) as Record<string, unknown>;
       const rawList = (data.violations ?? data.results ?? data.items ?? (Array.isArray(data) ? data : [])) as Array<
         Record<string, unknown>
       >;
@@ -182,19 +307,19 @@ async function runPreflightChecks() {
         : [];
     }
 
-    if (dryRes.status === 'fulfilled') {
-      dryRunResult.value = dryRes.value;
-      if (
-        expectedRows.value === undefined &&
-        Number.isFinite(dryRes.value.totalActualRows) &&
-        dryRes.value.totalActualRows >= 0
-      ) {
-        expectedRows.value = dryRes.value.totalActualRows;
+    if (dryRes && dryRes.status === 'fulfilled') {
+      const dr = dryRes.value as PacerDryRunResultDto;
+      dryRunResult.value = dr;
+      if (expectedRows.value === undefined && Number.isFinite(dr.totalActualRows) && dr.totalActualRows >= 0) {
+        expectedRows.value = dr.totalActualRows;
       }
     }
 
-    if (wfRes.status === 'fulfilled') {
-      workflowPreview.value = wfRes.value;
+    if (wfRes && wfRes.status === 'fulfilled') {
+      workflowPreview.value = wfRes.value as Record<string, unknown>;
+      if (workflowPreview.value?.recordOnly === true) {
+        recordOnly.value = true;
+      }
     }
   } catch (err) {
     errorMsg.value = parsePacerError(err).message;
@@ -203,26 +328,85 @@ async function runPreflightChecks() {
   }
 }
 
+const canSubmit = computed(() => {
+  if (submitting.value || !sqlText.value.trim()) return false;
+  if (isCustomWebhookActive.value) return true;
+  if (isLocalRecordTarget.value) return isTargetNonProd.value;
+  return Boolean(selectedInstanceId.value);
+});
+
 async function handleSubmit() {
-  const instId = selectedInstanceId.value;
   const sql = sqlText.value.trim();
-  const rsn = reason.value.trim();
-  if (!instId) {
-    errorMsg.value = '请选择 Pacer 托管目标实例';
-    return;
-  }
   if (!sql) {
     errorMsg.value = '变更 SQL 不能为空';
     return;
   }
-  if (!rsn) {
-    errorMsg.value = '请填写变更说明 / 业务原因，方便审批人快速确认';
-    return;
+  if (!reason.value.trim()) {
+    applyAutoFilledDefaults(true);
   }
+  const rsn = reason.value.trim();
 
   submitting.value = true;
   errorMsg.value = '';
   try {
+    // Path 1: Custom External HTTP Governance Plugin
+    if (isCustomWebhookActive.value && props.activeCustomPlugin) {
+      const useRecord = isTargetNonProd.value && recordOnly.value;
+      const res = await pacerCustomPluginInvoke({
+        pluginId: props.activeCustomPlugin.id,
+        action: useRecord ? 'record_change' : 'submit',
+        payload: {
+          instanceId: selectedInstanceId.value,
+          connectionName: selectedProfile.value?.name || props.draft?.sourceProfile?.name || '',
+          dbName: dbName.value.trim() || null,
+          dbType: engineString(selectedProfile.value) || 'mysql',
+          env: effectiveEnv.value,
+          ticketType: ticketType.value,
+          reason: rsn,
+          sqlText: sql,
+          rollbackSqlText: rollbackSqlText.value.trim() || null,
+          expectedRows: expectedRows.value ?? null,
+          recordOnly: useRecord,
+        },
+      });
+      const msg = String(
+        res.message ??
+          (useRecord
+            ? `已向插件「${props.activeCustomPlugin.name}」上报非生产修改记录`
+            : `已通过插件「${props.activeCustomPlugin.name}」提交审核工单`),
+      );
+      emit('notify', msg, 'info');
+      emit('custom-submitted', { pluginName: props.activeCustomPlugin.name, message: msg });
+      return;
+    }
+
+    // Path 2: Non-Production Local Change Record (Auto-Approved Record-Only!)
+    if (isLocalRecordTarget.value || (isTargetNonProd.value && recordOnly.value && !selectedInstanceId.value)) {
+      const ticket = await pacerRecordChange({
+        instanceId: selectedInstanceId.value,
+        connectionName: props.draft?.sourceProfile?.name || selectedProfile.value?.name || '本地测试库',
+        dbType: engineString(selectedProfile.value) || 'mysql',
+        env: effectiveEnv.value,
+        dbName: dbName.value.trim() || null,
+        ticketType: ticketType.value,
+        reason: rsn,
+        sqlText: sql,
+        rollbackSqlText: rollbackSqlText.value.trim() || null,
+        affectedRows: expectedRows.value ?? null,
+        executionStatus: 'EXECUTED',
+        clientSource: 'Pacer Desktop',
+      });
+      emit('notify', `非生产环境 [${effectiveEnv.value}] 默认审核通过，已留存修改记录 (#${ticket.businessKey || ticket.id})`, 'info');
+      emit('submitted', ticket);
+      return;
+    }
+
+    // Path 3: Standard Pacer Ticket Submit (with optional recordOnly flag for non-prod)
+    const instId = selectedInstanceId.value;
+    if (!instId) {
+      errorMsg.value = '请选择目标托管实例（非生产测试库也可选择「非生产免审留痕」）';
+      return;
+    }
     const ticket = await pacerSubmitTicket({
       instanceId: instId,
       dbName: dbName.value.trim() || null,
@@ -231,8 +415,15 @@ async function handleSubmit() {
       sqlText: sql,
       expectedRows: expectedRows.value ?? null,
       rollbackSqlText: rollbackSqlText.value.trim() || null,
+      recordOnly: isTargetNonProd.value && recordOnly.value ? true : undefined,
     });
-    emit('notify', `工单已提交（#${ticket.businessKey || ticket.id}），正在打开流程进度视图`, 'info');
+    const autoText =
+      ticket.status === 'EXECUTED'
+        ? `非生产环境 [${effectiveEnv.value}] 已默认审核通过并留存修改记录 (#${ticket.businessKey || ticket.id})`
+        : ticket.status === 'APPROVED'
+          ? `测试环境已自动审核通过并进入执行队列 (#${ticket.businessKey || ticket.id})`
+          : `工单已提交 (#${ticket.businessKey || ticket.id})，正在打开流程进度视图`;
+    emit('notify', autoText, 'info');
     emit('submitted', ticket);
   } catch (err) {
     errorMsg.value = parsePacerError(err).message;
@@ -247,21 +438,34 @@ async function handleSubmit() {
     <div class="modal-card pacer-ticket-modal">
       <div class="modal-header">
         <div style="display: inline-flex; align-items: center; gap: 8px; font-weight: 600">
-          <span>提交 Pacer SQL 变更审批工单</span>
-          <span
-            v-if="selectedProfile"
-            class="pill"
-            :class="selectedProfile.env === 'PROD' ? 'pill-prod' : selectedProfile.env === 'TEST' ? 'pill-test' : 'pill-dev'"
-          >
-            {{ selectedProfile.env }}
+          <span>
+            {{
+              isCustomWebhookActive
+                ? `提交审核 · ${activeCustomPlugin?.name}`
+                : isLocalRecordTarget || (isTargetNonProd && recordOnly)
+                  ? '非生产免审留痕 · 一键上报修改记录'
+                  : '一键提交 SQL 审核工单'
+            }}
+          </span>
+          <span class="pill" :class="getEnvPillClass(effectiveEnv)">
+            {{ effectiveEnv }}
+          </span>
+          <span v-if="isServerAutoApproveForTarget" class="pill pill-dev">
+            非生产默认审核通过
           </span>
         </div>
-        <button class="icon-btn compact" title="关闭" @click="emit('close')">×</button>
+        <div style="display: flex; align-items: center; gap: 6px">
+          <button class="btn btn-sm" @click="emit('open-plugin-hub')">插件与免审策略</button>
+          <button class="icon-btn compact" title="关闭" @click="emit('close')">×</button>
+        </div>
       </div>
 
       <div class="modal-body pacer-ticket-body">
         <div v-if="draft?.interceptNotice" class="pacer-banner tone-info">
           <strong>治理安全拦截：</strong>{{ draft.interceptNotice }}
+        </div>
+        <div v-if="isServerAutoApproveForTarget" class="pacer-banner tone-success">
+          <strong>非生产环境免审直通：</strong>当前目标为 <strong>{{ effectiveEnv }}</strong> 非生产环境，服务端已配置默认审核通过策略，提交并通过基础校验后无需人工等待，自动放行并完整留存修改记录。
         </div>
         <div v-if="errorMsg" class="pacer-banner tone-error">
           {{ errorMsg }}
@@ -270,11 +474,16 @@ async function handleSubmit() {
         <!-- Target Selector Row -->
         <div class="pacer-ticket-grid-3">
           <div>
-            <label class="form-label">目标托管实例</label>
+            <label class="form-label">目标审核实例 / 通道</label>
             <select v-model="selectedProfileId" class="field">
-              <option value="">请选择托管实例...</option>
+              <option v-if="draft?.sourceProfile && isNonProdEnv(draft.sourceProfile.env)" :value="LOCAL_RECORD_SENTINEL">
+                [本地直连留痕] {{ draft.sourceProfile.name }} ({{ draft.sourceProfile.env }} · 默认通过)
+              </option>
               <option v-for="p in managedConnections" :key="p.id" :value="p.id">
                 {{ p.name }} [{{ p.env }}]
+              </option>
+              <option v-if="managedConnections.length === 0 && (!draft?.sourceProfile || !isNonProdEnv(draft.sourceProfile.env))" value="">
+                暂无可用托管实例（请先同步或在插件中心绑定）
               </option>
             </select>
           </div>
@@ -303,11 +512,14 @@ async function handleSubmit() {
         <!-- Reason + Expected Rows -->
         <div class="pacer-ticket-grid-reason">
           <div style="flex: 1">
-            <label class="form-label">变更原因 / 业务背景 <span style="color: var(--prod)">*</span></label>
+            <div class="pacer-label-row">
+              <label class="form-label" style="margin: 0">变更原因 / 默认自动生成 <span style="color: var(--prod)">*</span></label>
+              <button class="cell-inline-btn" @click="applyAutoFilledDefaults(true)">按 SQL 重填默认说明</button>
+            </div>
             <input
               v-model="reason"
               class="field"
-              placeholder="例如：修复订单 #20261219 异常状态，影响 3 条记录"
+              placeholder="已根据 SQL 自动填充默认说明，可直接使用或微调..."
             />
           </div>
           <div style="width: 140px">
@@ -321,6 +533,15 @@ async function handleSubmit() {
             />
           </div>
         </div>
+
+        <!-- Non-Prod Record-Only Toggle -->
+        <label v-if="isTargetNonProd" class="pacer-record-only-check">
+          <input v-model="recordOnly" type="checkbox" :disabled="isLocalRecordTarget" />
+          <span>
+            <strong>仅留存修改记录（默认审核通过，不重复在服务端执行 SQL）</strong>
+            — 适合 SIT / UAT / DEV / TEST 本地直接调试修改后归档留痕
+          </span>
+        </label>
 
         <!-- SQL Textarea -->
         <div>
@@ -344,7 +565,7 @@ async function handleSubmit() {
         </div>
 
         <div v-if="showRollback">
-          <label class="form-label">回滚方案 SQL（可选，建议生产高危变更提供）</label>
+          <label class="form-label">回滚方案 SQL（已尝试自动生成建议，可按需调整）</label>
           <textarea
             v-model="rollbackSqlText"
             class="field pacer-sql-area"
@@ -364,27 +585,27 @@ async function handleSubmit() {
             <span v-else-if="dryRunResult?.passed" class="pill pill-dev">
               预检通过 · 预计影响 {{ dryRunResult.totalActualRows }} 行
             </span>
-            <span v-else class="pill pill-neutral">预检完成</span>
+            <span v-else class="pill pill-dev">规则校验已通过</span>
           </div>
 
           <!-- Workflow Routing Preview -->
           <div v-if="workflowPreview" class="pacer-preview-block">
             <div class="pacer-preview-sub">
               <span>匹配审批流程：<strong>{{ workflowPreview.templateName || workflowPreview.workflowTemplateName || '默认审批流' }}</strong></span>
-              <span v-if="workflowPreview.matchedRule || workflowPreview.routeReason" class="pill pill-neutral">
-                {{ workflowPreview.matchedRule || workflowPreview.routeReason }}
+              <span v-if="workflowPreview.autoExecute" class="pill pill-dev">
+                {{ workflowPreview.recordOnly ? '非生产免审 · 仅留存修改记录' : '测试环境自动审核通过' }}
+              </span>
+              <span v-else-if="workflowPreview.matchedRule || workflowPreview.routingReason" class="pill pill-neutral">
+                {{ workflowPreview.matchedRule || workflowPreview.routingReason }}
               </span>
             </div>
             <div v-if="previewStages.length > 0" class="pacer-mini-stepper">
-              <span class="pacer-mini-step done">提交申请</span>
               <template v-for="(st, i) in previewStages" :key="i">
-                <span class="pacer-mini-arrow">→</span>
-                <span class="pacer-mini-step">
+                <span v-if="i > 0" class="pacer-mini-arrow">→</span>
+                <span class="pacer-mini-step" :class="{ done: i === 0 || workflowPreview.autoExecute }">
                   {{ st.name }}<template v-if="st.role"> ({{ st.role }})</template>
                 </span>
               </template>
-              <span class="pacer-mini-arrow">→</span>
-              <span class="pacer-mini-step">执行归档</span>
             </div>
           </div>
 
@@ -455,15 +676,25 @@ async function handleSubmit() {
 
       <div class="modal-footer">
         <span style="margin-right: auto; font-size: 11.5px; color: var(--text-muted)">
-          提交后可在「流程进度中心」实时追踪审批节点与逐句执行状态
+          {{
+            isLocalRecordTarget || (isTargetNonProd && recordOnly)
+              ? '提交后将立即自动审核通过并归档为修改留痕记录'
+              : '已自动填充默认内容，提交后可在「流程进度中心」实时追踪状态'
+          }}
         </span>
         <button class="btn" @click="emit('close')">取消</button>
         <button
           class="btn btn-primary"
-          :disabled="submitting || !selectedInstanceId || !sqlText.trim() || !reason.trim()"
+          :disabled="!canSubmit"
           @click="handleSubmit"
         >
-          {{ submitting ? '提交中...' : '确认提交审批工单' }}
+          {{
+            submitting
+              ? '提交中...'
+              : isLocalRecordTarget || (isTargetNonProd && recordOnly)
+                ? '一键默认通过并留存记录'
+                : '⚡ 确认一键提交审核'
+          }}
         </button>
       </div>
     </div>
@@ -472,7 +703,7 @@ async function handleSubmit() {
 
 <style scoped>
 .pacer-ticket-modal {
-  width: min(820px, 95vw);
+  width: min(840px, 95vw);
   max-height: 90vh;
   display: flex;
   flex-direction: column;
@@ -496,6 +727,11 @@ async function handleSubmit() {
   color: var(--accent);
   border-color: rgba(0, 122, 255, 0.25);
 }
+.pacer-banner.tone-success {
+  background: var(--dev-bg);
+  color: var(--dev);
+  border-color: rgba(36, 158, 72, 0.28);
+}
 .pacer-banner.tone-error {
   background: var(--prod-bg);
   color: var(--prod);
@@ -503,13 +739,24 @@ async function handleSubmit() {
 }
 .pacer-ticket-grid-3 {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 0.9fr;
+  grid-template-columns: 1.45fr 1fr 0.9fr;
   gap: 10px;
 }
 .pacer-ticket-grid-reason {
   display: flex;
   gap: 10px;
   align-items: flex-end;
+}
+.pacer-record-only-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  cursor: pointer;
 }
 .pacer-label-row {
   display: flex;

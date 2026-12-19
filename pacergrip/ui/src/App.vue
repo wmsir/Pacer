@@ -64,8 +64,14 @@ import {
   onOhosEvent,
   openExternalUrl,
   openTextFile,
+  pacerAuditCheck,
+  pacerCustomPluginInvoke,
+  pacerGetClientPrefs,
+  pacerGetNonProdPolicy,
   pacerGetSession,
   pacerPendingApprovals,
+  pacerRecordChange,
+  pacerSubmitTicket,
   pacerSyncInstances,
   pacerTicketWorkbench,
   parsePacerError,
@@ -101,7 +107,9 @@ import {
   type IndexMeta,
   type LocalPluginManifest,
   type MarkdownSqlBlock,
+  type NonProdGovernancePolicyDto,
   type OpenedFileDto,
+  type PacerClientPrefsDto,
   type PacerSessionDto,
   type PacerSqlTicketDto,
   type PacerSyncResultDto,
@@ -208,6 +216,8 @@ import PacerTicketSubmitModal, {
   type PacerTicketDraftContext,
 } from './components/PacerTicketSubmitModal.vue';
 import PacerWorkflowCenter from './components/PacerWorkflowCenter.vue';
+import PacerPluginHubModal from './components/PacerPluginHubModal.vue';
+import { buildSmartTicketDefaults, isNonProdEnv } from './utils/pacerDefaults';
 import SqlToDocModal, {
   type SqlDocCandidate,
   type SqlToDocContext,
@@ -328,6 +338,10 @@ function handleOhosBackPress(): boolean {
   }
   if (tabCtxMenu.visible) {
     tabCtxMenu.visible = false;
+    return true;
+  }
+  if (pacerPluginHubOpen.value) {
+    pacerPluginHubOpen.value = false;
     return true;
   }
   if (pacerTicketModalOpen.value) {
@@ -780,16 +794,58 @@ const pacerPendingCount = ref<number>(0);
 const pacerExecutingCount = ref<number>(0);
 const pacerServerModalOpen = ref(false);
 const pacerServerModalNotice = ref<string | null>(null);
+const pacerServerPreset = ref<{
+  serverUrl?: string;
+  tenantId?: string;
+  allowInsecureLanHttp?: boolean;
+} | null>(null);
 const pacerWorkflowOpen = ref(false);
 const pacerWorkflowFocusTicketId = ref<string | null>(null);
 const pacerWorkflowInitialScope = ref<'ALL' | 'MY_SUBMIT' | 'PENDING_ME'>('ALL');
 const pacerTicketModalOpen = ref(false);
 const pacerTicketDraft = ref<PacerTicketDraftContext | null>(null);
+const pacerPluginHubOpen = ref(false);
+const pacerPluginHubTab = ref<'plugins' | 'policy' | 'bindings'>('plugins');
 const pacerSyncing = ref(false);
+const pacerQuickAuditing = ref(false);
+const pacerOneClickSubmitting = ref(false);
+const pacerClientPrefs = ref<PacerClientPrefsDto>({
+  pluginEnabled: true,
+  activePluginId: null,
+  directAuditMode: 'audit_and_record_non_prod',
+  defaultReasonTemplate: '[{env}][{op}] 变更 {tables}（{count} 条语句）',
+  oneClickSkipModalNonProd: true,
+  localInstanceBindings: {},
+  savedServers: [],
+});
+const pacerNonProdPolicy = ref<NonProdGovernancePolicyDto>({
+  autoApproveNonProdEnabled: false,
+  recordClientChangesEnabled: true,
+  recordOnlyMode: false,
+  blockOnAuditError: true,
+  autoApproveEnvs: ['DEV', 'SIT', 'UAT', 'TEST', 'LOCAL'],
+  defaultReasonTemplate: '[{env}][{op}] 变更 {tables}（{count} 条语句）',
+});
 let pacerPollTimer: number | null = null;
 
 const managedConnections = computed(() =>
   connections.value.filter((c) => isPacerManagedProfile(c)),
+);
+
+const activeCustomGovernancePlugin = computed(() => {
+  const aid = pacerClientPrefs.value.activePluginId;
+  if (!aid) return null;
+  return (
+    localPlugins.value.find(
+      (p) => p.id === aid && p.enabled && p.governanceProvider?.kind === 'http-webhook',
+    ) ?? null
+  );
+});
+
+const canUseGovernanceActions = computed(
+  () =>
+    pacerClientPrefs.value.pluginEnabled &&
+    (Boolean(pacerSession.value?.connected) || Boolean(activeCustomGovernancePlugin.value)),
 );
 
 function stopPacerPoller() {
@@ -844,6 +900,10 @@ function startPacerPoller() {
 async function hydratePacerSession(verifyRemote = true) {
   if (!isTauriRuntime()) return;
   try {
+    const prefs = await pacerGetClientPrefs().catch(() => null);
+    if (prefs) {
+      pacerClientPrefs.value = prefs;
+    }
     const prevManaged = managedConnections.value.length;
     const sess = await pacerGetSession(verifyRemote);
     pacerSession.value = sess;
@@ -851,8 +911,17 @@ async function hydratePacerSession(verifyRemote = true) {
       if (sess.managedCount !== prevManaged) {
         await refreshProjectsAndConnections();
       }
-      extensions.value = await listExtensions().catch(() => extensions.value);
-      startPacerPoller();
+      const [extList, policy] = await Promise.all([
+        listExtensions().catch(() => extensions.value),
+        pacerGetNonProdPolicy().catch(() => null),
+      ]);
+      extensions.value = extList;
+      if (policy) {
+        pacerNonProdPolicy.value = policy;
+      }
+      if (pacerClientPrefs.value.pluginEnabled) {
+        startPacerPoller();
+      }
     } else {
       stopPacerPoller();
       pacerPendingCount.value = 0;
@@ -863,9 +932,18 @@ async function hydratePacerSession(verifyRemote = true) {
   }
 }
 
-function openPacerServerModal(notice?: string | null) {
+function openPacerServerModal(
+  notice?: string | null,
+  preset?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean } | null,
+) {
   pacerServerModalNotice.value = notice ?? null;
+  pacerServerPreset.value = preset ?? null;
   pacerServerModalOpen.value = true;
+}
+
+function openPacerPluginHub(tab: 'plugins' | 'policy' | 'bindings' = 'plugins') {
+  pacerPluginHubTab.value = tab;
+  pacerPluginHubOpen.value = true;
 }
 
 function openPacerWorkflow(
@@ -882,28 +960,288 @@ function openPacerWorkflow(
 }
 
 function openPacerTicketSubmit(draft?: Partial<PacerTicketDraftContext>) {
-  if (!pacerSession.value?.connected) {
-    openPacerServerModal('提交 SQL 变更工单前请先登录 Pacer 企业治理平台。');
+  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
+    openPacerServerModal('提交 SQL 审核工单前请先登录 Pacer 服务端或启用外部治理平台插件。');
     return;
   }
   const activeProf = activeProfile.value;
+  const boundId = activeProf ? pacerClientPrefs.value.localInstanceBindings?.[activeProf.id] : undefined;
   const fallbackProfileId =
     draft?.profileId ||
-    (isPacerManagedProfile(activeProf) ? activeProf!.id : managedConnections.value[0]?.id || '');
+    (isPacerManagedProfile(activeProf) ? activeProf!.id : '');
   const fallbackSql =
     draft?.sqlText ??
     (activeTab.value?.cursor.selectedText.trim() || activeTab.value?.content.trim() || '');
   pacerTicketDraft.value = {
     profileId: fallbackProfileId,
-    instanceId: draft?.instanceId,
+    sourceProfile: draft?.sourceProfile ?? activeProf ?? null,
+    instanceId: draft?.instanceId ?? boundId,
     dbName: draft?.dbName ?? activeTab.value?.dbName ?? selectedDbName.value ?? '',
+    tabTitle: draft?.tabTitle ?? activeTab.value?.title ?? '',
     sqlText: fallbackSql,
     rollbackSqlText: draft?.rollbackSqlText,
     reason: draft?.reason,
     ticketType: draft?.ticketType,
     interceptNotice: draft?.interceptNotice,
+    recordOnly: draft?.recordOnly,
   };
   pacerTicketModalOpen.value = true;
+}
+
+async function handleQuickServerAuditSql() {
+  const tab = activeTab.value;
+  const sql = (tab?.cursor.selectedText.trim() || tab?.content.trim() || '').trim();
+  if (!sql) {
+    showToast('当前编辑器为空，没有可校验的 SQL 语句', 'warn');
+    return;
+  }
+  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
+    openPacerServerModal('请先登录 Pacer 治理平台（或启用外部平台插件）即可对任意本地/托管 SQL 执行服务端规范校验。');
+    return;
+  }
+  const prof = activeProfile.value;
+  const dbType = prof ? engineKeyOf(prof) : 'mysql';
+  const envStr = prof?.env ?? 'DEV';
+
+  pacerQuickAuditing.value = true;
+  try {
+    let data: Record<string, unknown>;
+    if (activeCustomGovernancePlugin.value) {
+      data = await pacerCustomPluginInvoke({
+        pluginId: activeCustomGovernancePlugin.value.id,
+        action: 'audit',
+        payload: { sql, dbType, env: envStr, dbName: tab?.dbName || null },
+      });
+    } else {
+      data = await pacerAuditCheck(sql, dbType, envStr);
+    }
+    const rawList = (data.violations ?? data.results ?? data.items ?? (Array.isArray(data) ? data : [])) as Array<
+      Record<string, unknown>
+    >;
+    const violations = Array.isArray(rawList) ? rawList : [];
+    const blocking = violations.filter((v) =>
+      ['ERROR', 'CRITICAL', 'BLOCK'].includes(String(v.level ?? v.severity ?? '').toUpperCase()),
+    );
+    const warnings = violations.length - blocking.length;
+    const summaryText =
+      violations.length === 0
+        ? `服务端 SQL 规范校验通过（${envStr} · 0 项违规）`
+        : `服务端 SQL 校验发现 ${blocking.length} 项阻断级错误、${warnings} 项规范告警`;
+    const detailLines = violations
+      .map((v, i) => `${i + 1}. [${v.level ?? v.severity ?? 'WARN'}] ${v.ruleName ?? v.code ?? '规则'}: ${v.message ?? v.description ?? ''}`)
+      .join('\n');
+
+    pushProjectLog({
+      projectId: prof?.projectId || activeProjectId.value,
+      profileId: prof?.id,
+      profileName: prof?.name || '服务端规范校验',
+      dbName: tab?.dbName || undefined,
+      level: blocking.length > 0 ? 'error' : warnings > 0 ? 'warn' : 'success',
+      summary: summaryText,
+      detail: detailLines || '全部 SQL 规范规则检查通过，可放心执行或一键提交审核。',
+    });
+    if (violations.length > 0) {
+      openServiceTab('output');
+    }
+    showToast(summaryText, blocking.length > 0 ? 'error' : warnings > 0 ? 'warn' : 'info');
+    setStatus(summaryText, blocking.length > 0);
+  } catch (err) {
+    const parsed = parsePacerError(err);
+    if (parsed.kind === 'auth') {
+      openPacerServerModal(parsed.message);
+    } else {
+      showToast(`服务端校验失败: ${parsed.message}`, 'error');
+    }
+  } finally {
+    pacerQuickAuditing.value = false;
+  }
+}
+
+async function handleOneClickSubmitAudit() {
+  const tab = activeTab.value;
+  const sql = (tab?.cursor.selectedText.trim() || tab?.content.trim() || '').trim();
+  if (!sql) {
+    showToast('当前编辑器为空，请先输入或选中要提交审核的 SQL', 'warn');
+    return;
+  }
+  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
+    openPacerServerModal('登录后即可使用「⚡ 一键提审」，自动填充默认内容并同步流程进度。');
+    return;
+  }
+
+  const prof = activeProfile.value;
+  const dbName = tab?.dbName || selectedDbName.value || '';
+  const envStr = String(prof?.env || 'DEV').toUpperCase();
+  const tpl =
+    activeCustomGovernancePlugin.value?.governanceProvider?.defaultReasonTemplate ||
+    pacerClientPrefs.value.defaultReasonTemplate ||
+    pacerNonProdPolicy.value.defaultReasonTemplate;
+  const smart = buildSmartTicketDefaults({
+    sql,
+    profile: prof,
+    env: envStr,
+    dbName,
+    tabTitle: tab?.title,
+    reasonTemplate: tpl,
+  });
+
+  // Fast 1-click zero-dialog path for Non-Prod (DEV/SIT/UAT/TEST) when enabled!
+  const managedInfo = getPacerManagedInfo(prof);
+  const boundInstId = prof ? pacerClientPrefs.value.localInstanceBindings?.[prof.id] : undefined;
+  const targetInstanceId = managedInfo?.instanceId ?? boundInstId ?? null;
+  const nonProdEnvs = (pacerNonProdPolicy.value.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
+  const canFastAutoRecord =
+    !activeCustomGovernancePlugin.value &&
+    Boolean(pacerSession.value?.connected) &&
+    pacerClientPrefs.value.oneClickSkipModalNonProd &&
+    isNonProdEnv(envStr) &&
+    nonProdEnvs.includes(envStr) &&
+    ((!managedInfo && pacerNonProdPolicy.value.recordClientChangesEnabled) ||
+      (Boolean(targetInstanceId) && pacerNonProdPolicy.value.autoApproveNonProdEnabled));
+
+  if (canFastAutoRecord) {
+    pacerOneClickSubmitting.value = true;
+    try {
+      // Quick server rule check first so catastrophic errors still surface in modal!
+      const auditData = await pacerAuditCheck(sql, prof ? engineKeyOf(prof) : 'mysql', envStr).catch(() => null);
+      const rawViol = auditData
+        ? ((auditData.violations ?? auditData.results ?? auditData.items ?? []) as Array<Record<string, unknown>>)
+        : [];
+      const hasBlocking =
+        Array.isArray(rawViol) &&
+        rawViol.some((v) => ['ERROR', 'CRITICAL', 'BLOCK'].includes(String(v.level ?? v.severity ?? '').toUpperCase()));
+      if (hasBlocking && pacerNonProdPolicy.value.blockOnAuditError) {
+        openPacerTicketSubmit({
+          sqlText: sql,
+          reason: smart.reason,
+          rollbackSqlText: smart.rollbackSqlText,
+          ticketType: smart.ticketType,
+          interceptNotice: '服务端规则预检发现阻断级规范问题，已为您自动填好默认表单，请核对修改后再提交。',
+        });
+        return;
+      }
+
+      if (!managedInfo && (!targetInstanceId || pacerNonProdPolicy.value.recordOnlyMode)) {
+        const ticket = await pacerRecordChange({
+          instanceId: targetInstanceId,
+          connectionName: prof?.name || '本地测试库',
+          dbType: prof ? engineKeyOf(prof) : 'mysql',
+          env: envStr,
+          dbName: dbName || null,
+          ticketType: smart.ticketType,
+          reason: smart.reason,
+          sqlText: sql,
+          rollbackSqlText: smart.rollbackSqlText || null,
+          executionStatus: 'EXECUTED',
+          clientSource: 'Pacer Desktop (One-Click)',
+        });
+        showToast(
+          `⚡ 非生产 [${envStr}] 一键提交成功：已默认审核通过并留存修改记录 (#${ticket.businessKey || ticket.id})`,
+          'info',
+        );
+        setStatus(`非生产 [${envStr}] 默认审核通过并留痕 · #${ticket.businessKey || ticket.id}`);
+        void pollPacerWorkflowCounts(false);
+        return;
+      }
+
+      if (targetInstanceId) {
+        const ticket = await pacerSubmitTicket({
+          instanceId: targetInstanceId,
+          dbName: dbName || null,
+          ticketType: smart.ticketType,
+          reason: smart.reason,
+          sqlText: sql,
+          rollbackSqlText: smart.rollbackSqlText || null,
+          recordOnly: pacerNonProdPolicy.value.recordOnlyMode ? true : undefined,
+        });
+        showToast(
+          `⚡ 非生产 [${envStr}] 一键提交成功 (#${ticket.businessKey || ticket.id})：${ticket.status === 'EXECUTED' ? '已默认通过并留存记录' : '已自动进入执行队列'}`,
+          'info',
+        );
+        setStatus(`一键提交成功 · #${ticket.businessKey || ticket.id}`);
+        void pollPacerWorkflowCounts(false);
+        return;
+      }
+    } catch (err) {
+      const parsed = parsePacerError(err);
+      if (parsed.kind === 'auth') {
+        openPacerServerModal(parsed.message);
+        return;
+      }
+      // Fall back to pre-filled modal so user can inspect error details cleanly
+    } finally {
+      pacerOneClickSubmitting.value = false;
+    }
+  }
+
+  // Standard path: open modal with ALL defaults already smartly filled!
+  openPacerTicketSubmit({
+    sqlText: sql,
+    reason: smart.reason,
+    rollbackSqlText: smart.rollbackSqlText,
+    ticketType: smart.ticketType,
+  });
+}
+
+function recordNonProdDirectChangeInBackground(
+  profile: ConnectionProfile,
+  dbName: string,
+  sqlText: string,
+  affectedRows: number,
+  durationMs: number,
+  failed: boolean,
+) {
+  if (
+    !pacerClientPrefs.value.pluginEnabled ||
+    !pacerSession.value?.connected ||
+    pacerClientPrefs.value.directAuditMode === 'off' ||
+    isPacerManagedProfile(profile) ||
+    !isNonProdEnv(profile.env) ||
+    !pacerNonProdPolicy.value.recordClientChangesEnabled
+  ) {
+    return;
+  }
+  const envStr = String(profile.env).toUpperCase();
+  const allowedEnvs = (pacerNonProdPolicy.value.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
+  if (allowedEnvs.length > 0 && !allowedEnvs.includes(envStr)) {
+    return;
+  }
+  const smart = buildSmartTicketDefaults({
+    sql: sqlText,
+    profile,
+    env: envStr,
+    dbName,
+    reasonTemplate: pacerClientPrefs.value.defaultReasonTemplate,
+  });
+  const boundInstId = pacerClientPrefs.value.localInstanceBindings?.[profile.id] ?? null;
+  void pacerRecordChange({
+    instanceId: boundInstId,
+    connectionName: profile.name,
+    dbType: engineKeyOf(profile),
+    env: envStr,
+    dbName: dbName || null,
+    ticketType: smart.ticketType,
+    reason: smart.reason,
+    sqlText,
+    rollbackSqlText: smart.rollbackSqlText || null,
+    affectedRows,
+    durationMs,
+    executionStatus: failed ? 'FAILED' : 'EXECUTED',
+    clientSource: 'Pacer Desktop (Local Direct)',
+  })
+    .then((ticket) => {
+      pushProjectLog({
+        projectId: profile.projectId || activeProjectId.value,
+        profileId: profile.id,
+        profileName: profile.name,
+        dbName: dbName || undefined,
+        level: 'info',
+        summary: `已自动留存非生产 [${envStr}] 修改记录 (#${ticket.businessKey || ticket.id} · 默认审核通过)`,
+      });
+    })
+    .catch(() => {
+      // Never disturb local direct execution on transient archive failure
+    });
 }
 
 async function handlePacerAuthenticated(payload: {
@@ -914,8 +1252,17 @@ async function handlePacerAuthenticated(payload: {
   pacerSession.value = payload.session;
   pacerServerModalNotice.value = null;
   await refreshProjectsAndConnections();
-  extensions.value = await listExtensions().catch(() => extensions.value);
-  startPacerPoller();
+  const [extList, prefs, policy] = await Promise.all([
+    listExtensions().catch(() => extensions.value),
+    pacerGetClientPrefs().catch(() => null),
+    pacerGetNonProdPolicy().catch(() => null),
+  ]);
+  extensions.value = extList;
+  if (prefs) pacerClientPrefs.value = prefs;
+  if (policy) pacerNonProdPolicy.value = policy;
+  if (pacerClientPrefs.value.pluginEnabled) {
+    startPacerPoller();
+  }
   const who = payload.session.user?.realName || payload.session.user?.username || '用户';
   const matchNote =
     payload.localMatchCount > 0
@@ -4067,6 +4414,7 @@ async function runStatementsWithGuard(
   }
 
   const isPacerWrite =
+    pacerClientPrefs.value.pluginEnabled &&
     isPacerManagedProfile(profile) &&
     analysis !== null &&
     analysis.overallKind !== 'READ_ONLY';
@@ -4074,10 +4422,33 @@ async function runStatementsWithGuard(
   if (isPacerWrite) {
     openPacerTicketSubmit({
       profileId: profile.id,
+      sourceProfile: profile,
       dbName,
       sqlText: joined,
       interceptNotice:
-        '该数据源由 Pacer 平台安全托管，写操作（DML / DDL / DCL）已自动转入 SQL 变更审批工单流程，审核通过后由服务端安全执行。',
+        '该数据源由 Pacer 平台安全托管，写操作（DML / DDL / DCL）已自动转入 SQL 变更审批工单流程，已为您预填默认说明。',
+    });
+    return;
+  }
+
+  const isBoundProdDirectWrite =
+    pacerClientPrefs.value.pluginEnabled &&
+    Boolean(pacerSession.value?.connected) &&
+    pacerClientPrefs.value.directAuditMode === 'enforce_prod_ticket' &&
+    !isPacerManagedProfile(profile) &&
+    profile.env === 'PROD' &&
+    Boolean(pacerClientPrefs.value.localInstanceBindings?.[profile.id]) &&
+    analysis !== null &&
+    analysis.overallKind !== 'READ_ONLY';
+
+  if (isBoundProdDirectWrite) {
+    openPacerTicketSubmit({
+      sourceProfile: profile,
+      instanceId: pacerClientPrefs.value.localInstanceBindings[profile.id],
+      dbName,
+      sqlText: joined,
+      interceptNotice:
+        '当前本地 PROD 连接已开启「生产写操作转交治理平台审批」，已自动关联服务端实例并预填默认内容。',
     });
     return;
   }
@@ -4527,6 +4898,16 @@ async function executeStatementsBatch(
               : `查询成功，返回 ${summary.totalRows} 行`
           } (${summary.durationMs} ms)`,
         });
+        if (summary.isDmlOrDdl) {
+          recordNonProdDirectChangeInBackground(
+            profile,
+            effectiveDb || '',
+            sql,
+            summary.affectedRows ?? 0,
+            summary.durationMs,
+            false,
+          );
+        }
       } else {
         const rawErr = summary.errorMessage ?? '执行失败';
         const friendlyViewErr = formatViewMutationError(rawErr);
@@ -5138,6 +5519,14 @@ async function runGridSqlExecution(
           targetTab.summary = summary;
         }
       }
+      recordNonProdDirectChangeInBackground(
+        profile,
+        payload.dbName || '',
+        stmts.join(';\n'),
+        totalAffected,
+        0,
+        false,
+      );
       void refreshHistory();
       opts?.onDone?.(true);
     }
@@ -7165,6 +7554,7 @@ watch(
     pacerServerModalOpen,
     pacerWorkflowOpen,
     pacerTicketModalOpen,
+    pacerPluginHubOpen,
     () => redisExpireModal.visible,
     commercialModalKind,
     erDiagramVisible,
@@ -7188,6 +7578,7 @@ watch(
       pacerServerModalOpen.value ||
       pacerWorkflowOpen.value ||
       pacerTicketModalOpen.value ||
+      pacerPluginHubOpen.value ||
       redisExpireModal.visible ||
       commercialModalKind.value !== 'none' ||
       erDiagramVisible.value ||
@@ -7634,6 +8025,10 @@ onBeforeUnmount(() => {
                 </div>
               </div>
               <div class="dropdown-sep" />
+              <button class="dropdown-item" @click="openMenu = null; openPacerPluginHub('plugins')">
+                <span>治理平台插件中心与非生产免审策略...</span>
+                <span class="shortcut-hint">{{ pacerClientPrefs.pluginEnabled ? '已启用' : '独立模式' }}</span>
+              </button>
               <button class="dropdown-item" @click="openMenu = null; openPacerWorkflow('ALL')">
                 <span>Pacer 流程进度与审批中心...</span>
                 <span v-if="pacerPendingCount > 0" class="shortcut-hint">待审 {{ pacerPendingCount }}</span>
@@ -7845,36 +8240,50 @@ onBeforeUnmount(() => {
 
       <!-- Right Global Actions (Pure Text, Calm Hierarchy) -->
       <div class="header-right">
-        <!-- Pacer Integrated Governance Pill & Workflow Progress Entry -->
-        <template v-if="pacerSession?.connected && pacerSession.user">
+        <!-- Pacer Integrated Governance Pill & Workflow Progress Entry (Opt-in via Plugin Switch) -->
+        <template v-if="pacerClientPrefs.pluginEnabled">
+          <template v-if="pacerSession?.connected && pacerSession.user">
+            <button
+              class="header-toggle-btn pacer-header-wf-btn"
+              :class="{ 'has-pending': pacerPendingCount > 0 }"
+              title="打开 Pacer 审批与执行流程进度中心"
+              @click="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
+            >
+              <span v-if="pacerExecutingCount > 0" class="pacer-pulse-dot" title="有工单正在执行中" />
+              <span>流程进度</span>
+              <span v-if="pacerPendingCount > 0" class="pacer-nav-badge">
+                {{ pacerPendingCount > 99 ? '99+' : pacerPendingCount }}
+              </span>
+            </button>
+            <button
+              class="header-toggle-btn pacer-header-acct-btn"
+              :title="`已连接 Pacer 平台 (${pacerSession.serverUrl}) · 点击管理账号与托管同步`"
+              @click="openPacerServerModal()"
+            >
+              <span class="pacer-online-dot" />
+              <span class="pacer-acct-label">{{ pacerSession.user.realName || pacerSession.user.username }}</span>
+            </button>
+          </template>
           <button
-            class="header-toggle-btn pacer-header-wf-btn"
-            :class="{ 'has-pending': pacerPendingCount > 0 }"
-            title="打开 Pacer 审批与执行流程进度中心"
-            @click="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
-          >
-            <span v-if="pacerExecutingCount > 0" class="pacer-pulse-dot" title="有工单正在执行中" />
-            <span>流程进度</span>
-            <span v-if="pacerPendingCount > 0" class="pacer-nav-badge">
-              {{ pacerPendingCount > 99 ? '99+' : pacerPendingCount }}
-            </span>
-          </button>
-          <button
-            class="header-toggle-btn pacer-header-acct-btn"
-            :title="`已连接 Pacer 平台 (${pacerSession.serverUrl}) · 点击管理账号与托管同步`"
+            v-else
+            class="header-toggle-btn pacer-header-login-btn"
+            title="登录 Pacer 企业治理平台：本地连接校验审核、非生产免审留痕与流程进度追踪"
             @click="openPacerServerModal()"
           >
-            <span class="pacer-online-dot" />
-            <span class="pacer-acct-label">{{ pacerSession.user.realName || pacerSession.user.username }}</span>
+            <span>登录平台</span>
           </button>
         </template>
+
         <button
-          v-else
-          class="header-toggle-btn pacer-header-login-btn"
-          title="登录 Pacer 企业治理平台：零密码同步托管数据源、查看流程进度与在线审批"
-          @click="openPacerServerModal()"
+          class="header-toggle-btn"
+          :title="
+            pacerClientPrefs.pluginEnabled
+              ? '治理平台插件中心：管理外部系统接入插件、非生产（SIT/UAT）免审留痕与一键提单默认值'
+              : '当前为纯独立客户端模式 · 点击打开治理平台插件中心'
+          "
+          @click="openPacerPluginHub('plugins')"
         >
-          <span>登录 Pacer</span>
+          插件
         </button>
 
         <button
@@ -8022,6 +8431,7 @@ onBeforeUnmount(() => {
           :active-connected-ids="activeConnectedIds"
           :favorites="favorites"
           :batch-testing="batchTesting"
+          :local-instance-bindings="pacerClientPrefs.localInstanceBindings"
           @new-project="openProjectModal(null)"
           @edit-project="openProjectModal"
           @delete-project="handleDeleteProject"
@@ -8464,16 +8874,33 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="subbar-group subbar-right">
-            <button
-              v-if="pacerSession?.connected && managedConnections.length > 0 && !isMarkdownTab"
-              class="btn btn-sm"
-              style="color: var(--accent); border-color: rgba(0, 122, 255, 0.3)"
-              :disabled="busy || !activeTab"
-              title="将当前选中或编辑区 SQL 提交为 Pacer 审批工单（含规则预检与影响行数预演）"
-              @click="openPacerTicketSubmit()"
-            >
-              提交工单
-            </button>
+            <template v-if="canUseGovernanceActions && !isMarkdownTab">
+              <button
+                class="icon-btn compact"
+                :disabled="busy || pacerQuickAuditing || !activeTab"
+                title="使用已连接的治理平台规则引擎校验当前 SQL（支持任意本地直连与托管连接）"
+                @click="handleQuickServerAuditSql"
+              >
+                {{ pacerQuickAuditing ? '校验中...' : '校验 SQL' }}
+              </button>
+              <button
+                class="btn btn-sm"
+                style="color: var(--accent); border-color: rgba(0, 122, 255, 0.34); background: var(--accent-soft)"
+                :disabled="busy || pacerOneClickSubmitting || !activeTab"
+                title="自动填充默认变更说明/类型/回滚建议并一键提交审核（SIT/UAT 等非生产环境支持免审直通留痕）"
+                @click="handleOneClickSubmitAudit"
+              >
+                {{ pacerOneClickSubmitting ? '提交中...' : '⚡ 一键提审' }}
+              </button>
+              <button
+                class="icon-btn compact"
+                :disabled="busy || !activeTab"
+                title="打开带默认填充内容的 SQL 工单表单（可查看预检、Dry-Run 与审批路径后再提交）"
+                @click="openPacerTicketSubmit()"
+              >
+                工单表单
+              </button>
+            </template>
 
             <button
               v-if="!isMarkdownTab"
@@ -9389,6 +9816,12 @@ onBeforeUnmount(() => {
                 >
                   {{ pacerSyncing ? '同步中...' : '同步托管库' }}
                 </button>
+                <button
+                  class="btn btn-sm"
+                  @click="openPacerPluginHub('plugins')"
+                >
+                  插件与免审策略
+                </button>
               </div>
             </div>
 
@@ -9976,11 +10409,14 @@ onBeforeUnmount(() => {
       :session="pacerSession"
       :pending-count="pacerPendingCount"
       :initial-notice="pacerServerModalNotice"
+      :preset-server="pacerServerPreset"
+      :saved-servers="pacerClientPrefs.savedServers"
       @close="pacerServerModalOpen = false"
       @authenticated="handlePacerAuthenticated"
       @synced="handlePacerSynced"
       @logged-out="handlePacerLoggedOut"
       @open-workflow="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
+      @open-plugin-hub="openPacerPluginHub('plugins')"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 
@@ -9989,8 +10425,13 @@ onBeforeUnmount(() => {
       :draft="pacerTicketDraft"
       :managed-connections="managedConnections"
       :databases-by-profile="databasesByProfile"
+      :client-prefs="pacerClientPrefs"
+      :non-prod-policy="pacerNonProdPolicy"
+      :active-custom-plugin="activeCustomGovernancePlugin"
       @close="pacerTicketModalOpen = false"
       @submitted="handlePacerTicketSubmitted"
+      @custom-submitted="pacerTicketModalOpen = false"
+      @open-plugin-hub="openPacerPluginHub('policy')"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 
@@ -10004,8 +10445,33 @@ onBeforeUnmount(() => {
       @open-new-ticket="(payload) => openPacerTicketSubmit(payload)"
       @open-sql-in-editor="handleOpenTicketSqlInEditor"
       @open-server-modal="openPacerServerModal()"
+      @open-plugin-hub="openPacerPluginHub('policy')"
       @sync-instances="handlePacerSyncInstances"
       @pending-count-updated="(cnt) => (pacerPendingCount = cnt)"
+      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
+    />
+
+    <PacerPluginHubModal
+      :visible="pacerPluginHubOpen"
+      :initial-tab="pacerPluginHubTab"
+      :session="pacerSession"
+      :client-prefs="pacerClientPrefs"
+      :non-prod-policy="pacerNonProdPolicy"
+      :local-plugins="localPlugins"
+      :connections="connections"
+      @close="pacerPluginHubOpen = false"
+      @prefs-updated="
+        (next) => {
+          pacerClientPrefs = next;
+          if (!next.pluginEnabled) stopPacerPoller();
+          else if (pacerSession?.connected) startPacerPoller();
+        }
+      "
+      @policy-updated="(next) => (pacerNonProdPolicy = next)"
+      @plugins-updated="(list) => (localPlugins = list)"
+      @open-server-login="(preset) => openPacerServerModal(null, preset)"
+      @open-workflow="openPacerWorkflow('ALL')"
+      @open-plugin-file="(path) => { pacerPluginHubOpen = false; openLocalFileByPath(path); }"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 

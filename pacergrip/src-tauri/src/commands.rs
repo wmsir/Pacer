@@ -837,6 +837,69 @@ pub async fn pacer_kill_session_cmd(
     pacer_runtime::pacer_server::pacer_kill_session_cmd(&state, instance_id, process_id).await
 }
 
+#[tauri::command]
+pub async fn toggle_local_plugin_cmd(
+    state: State<'_, AppState>,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<Vec<LocalPluginManifest>, String> {
+    rt::toggle_local_plugin_cmd(&state, plugin_id, enabled).await
+}
+
+#[tauri::command]
+pub async fn save_governance_plugin_cmd(
+    state: State<'_, AppState>,
+    manifest: LocalPluginManifest,
+) -> Result<Vec<LocalPluginManifest>, String> {
+    rt::save_governance_plugin_cmd(&state, manifest).await
+}
+
+#[tauri::command]
+pub fn pacer_get_client_prefs_cmd(
+    state: State<'_, AppState>,
+) -> Result<pacer_runtime::pacer_server::PacerClientPrefsDto, String> {
+    pacer_runtime::pacer_server::pacer_get_client_prefs_cmd(&state)
+}
+
+#[tauri::command]
+pub fn pacer_save_client_prefs_cmd(
+    state: State<'_, AppState>,
+    prefs: pacer_runtime::pacer_server::PacerClientPrefsDto,
+) -> Result<pacer_runtime::pacer_server::PacerClientPrefsDto, String> {
+    pacer_runtime::pacer_server::pacer_save_client_prefs_cmd(&state, prefs)
+}
+
+#[tauri::command]
+pub async fn pacer_get_non_prod_policy_cmd(
+    state: State<'_, AppState>,
+) -> Result<pacer_client::NonProdGovernancePolicyDto, String> {
+    pacer_runtime::pacer_server::pacer_get_non_prod_policy_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_update_non_prod_policy_cmd(
+    state: State<'_, AppState>,
+    policy: pacer_client::NonProdGovernancePolicyDto,
+) -> Result<pacer_client::NonProdGovernancePolicyDto, String> {
+    pacer_runtime::pacer_server::pacer_update_non_prod_policy_cmd(&state, policy).await
+}
+
+#[tauri::command]
+pub async fn pacer_record_change_cmd(
+    state: State<'_, AppState>,
+    req: pacer_client::ClientChangeRecordRequest,
+) -> Result<pacer_client::SqlTicketDto, String> {
+    pacer_runtime::pacer_server::pacer_record_change_cmd(&state, req).await
+}
+
+#[tauri::command]
+pub async fn pacer_custom_plugin_invoke_cmd(
+    state: State<'_, AppState>,
+    req: pacer_runtime::pacer_server::CustomPluginInvokeInput,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_custom_plugin_invoke_cmd(&state, req).await
+}
+
 #[cfg(target_os = "windows")]
 fn read_windows_install_locale() -> Option<String> {
     use std::ffi::OsString;

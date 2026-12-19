@@ -15,6 +15,7 @@ import {
   type PacerServerProbeDto,
   type PacerSessionDto,
   type PacerSyncResultDto,
+  type SavedGovernanceServer,
 } from '../api/ipc';
 
 const DEFAULT_PACER_URL = 'https://fwpt.cn/pacer';
@@ -24,6 +25,8 @@ const props = defineProps<{
   session: PacerSessionDto | null;
   pendingCount: number;
   initialNotice?: string | null;
+  presetServer?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean } | null;
+  savedServers?: SavedGovernanceServer[];
 }>();
 
 const emit = defineEmits<{
@@ -32,6 +35,7 @@ const emit = defineEmits<{
   (e: 'synced', payload: PacerSyncResultDto): void;
   (e: 'logged-out', session: PacerSessionDto): void;
   (e: 'open-workflow'): void;
+  (e: 'open-plugin-hub'): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
 }>();
 
@@ -122,16 +126,19 @@ watch(
       requires2fa.value = false;
       totpCode.value = '';
       twoFaHint.value = '';
-      if (props.session?.serverUrl) {
+      if (props.presetServer?.serverUrl) {
+        serverUrl.value = props.presetServer.serverUrl;
+        tenantId.value = props.presetServer.tenantId || '1';
+        allowInsecureLanHttp.value = Boolean(props.presetServer.allowInsecureLanHttp);
+      } else if (props.session?.serverUrl) {
         serverUrl.value = props.session.serverUrl;
+        if (props.session.tenantId) tenantId.value = props.session.tenantId;
+        allowInsecureLanHttp.value = Boolean(props.session.allowInsecureLanHttp);
       } else {
         const saved = localStorage.getItem('pacer.serverUrl');
         if (saved) serverUrl.value = saved;
+        allowInsecureLanHttp.value = false;
       }
-      if (props.session?.tenantId) {
-        tenantId.value = props.session.tenantId;
-      }
-      allowInsecureLanHttp.value = Boolean(props.session?.allowInsecureLanHttp);
       if (!isConnected.value && serverUrl.value.trim()) {
         void handleProbeServer(true);
       }
@@ -457,6 +464,9 @@ const isQrImageData = computed(() => {
             <button class="btn" :disabled="syncing" @click="handleSyncNow">
               {{ syncing ? '正在同步...' : '立即同步托管数据源' }}
             </button>
+            <button class="btn" @click="emit('close'); emit('open-plugin-hub')">
+              插件与免审策略
+            </button>
             <button class="btn" @click="handleOpenWebConsole">
               打开 Web 控制台
             </button>
@@ -490,6 +500,24 @@ const isQrImageData = computed(() => {
               />
               <button class="btn" :disabled="probing" @click="handleProbeServer(false)">
                 {{ probing ? '探测中...' : '检测连通性' }}
+              </button>
+            </div>
+
+            <div v-if="savedServers && savedServers.length > 0" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <span style="font-size: 11px; color: var(--text-muted)">历史服务器：</span>
+              <button
+                v-for="srv in savedServers"
+                :key="srv.id"
+                type="button"
+                class="cell-inline-btn"
+                @click="
+                  serverUrl = srv.serverUrl;
+                  tenantId = srv.tenantId || '1';
+                  allowInsecureLanHttp = Boolean(srv.allowInsecureLanHttp);
+                  handleProbeServer(false);
+                "
+              >
+                {{ srv.name }}
               </button>
             </div>
 
@@ -703,6 +731,9 @@ const isQrImageData = computed(() => {
 
           <div class="pacer-security-footnote">
             <span>安全保障：登录令牌仅存于本机加密保险库（Windows DPAPI / macOS Keychain），退出即同步吊销服务端会话并清除托管缓存。</span>
+            <button class="btn btn-sm" style="flex-shrink: 0" @click="emit('close'); emit('open-plugin-hub')">
+              治理插件与免审设置
+            </button>
           </div>
         </template>
       </div>

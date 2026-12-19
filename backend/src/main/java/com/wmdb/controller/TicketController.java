@@ -102,9 +102,36 @@ public class TicketController {
                                           @RequestParam(value = "file", required = false) MultipartFile file,
                                           @RequestParam(value = "rollbackSqlText", required = false) String rollbackSqlText,
                                           @RequestParam(value = "rollbackFile", required = false) MultipartFile rollbackFile,
-                                          @RequestParam(value = "customFieldValues", required = false) String customFieldValues) throws Exception {
+                                          @RequestParam(value = "customFieldValues", required = false) String customFieldValues,
+                                          @RequestParam(value = "recordOnly", required = false, defaultValue = "false") Boolean recordOnly) throws Exception {
         String idCard = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
-        SqlTicket ticket = ticketService.submitTicket(idCard, instanceId, dbName, type, reason, sqlText, file, expectedRows, rollbackSqlText, rollbackFile, customFieldValues);
+        SqlTicket ticket = ticketService.submitTicket(idCard, instanceId, dbName, type, reason, sqlText, file, expectedRows, rollbackSqlText, rollbackFile, customFieldValues, Boolean.TRUE.equals(recordOnly));
+        return Result.success(ticket);
+    }
+
+    /**
+     * 非生产环境（DEV / SIT / UAT / TEST / LOCAL）客户端变更留痕上报（默认审核通过，仅留存修改记录）
+     */
+    @Operation(summary = "非生产环境免审留痕记录", description = "供桌面客户端或测试环境在开启非生产免审策略时直接上报修改记录，自动标记审核通过并写入防篡改审计链；生产环境严格禁止调用")
+    @PostMapping("/record-change")
+    public Result<SqlTicket> recordClientChange(@RequestBody ClientChangeRecordRequest request) {
+        String principal = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        SqlTicket ticket = ticketService.recordNonProdClientChange(
+                principal,
+                request != null ? request.getInstanceId() : null,
+                request != null ? request.getConnectionName() : null,
+                request != null ? request.getDbType() : null,
+                request != null ? request.getEnv() : null,
+                request != null ? request.getDbName() : null,
+                request != null ? request.getTicketType() : null,
+                request != null ? request.getReason() : null,
+                request != null ? request.getSqlText() : null,
+                request != null ? request.getRollbackSqlText() : null,
+                request != null ? request.getAffectedRows() : null,
+                request != null ? request.getDurationMs() : null,
+                request != null ? request.getExecutionStatus() : null,
+                request != null ? request.getClientSource() : null
+        );
         return Result.success(ticket);
     }
 
@@ -461,5 +488,25 @@ public class TicketController {
         private String reason;
         private Integer expectedRows;
         private String customFieldValues;
+    }
+
+    /**
+     * 客户端非生产环境变更留痕上报请求体
+     */
+    @Data
+    public static class ClientChangeRecordRequest {
+        private Long instanceId;
+        private String connectionName;
+        private String dbType;
+        private String env;
+        private String dbName;
+        private String ticketType;
+        private String reason;
+        private String sqlText;
+        private String rollbackSqlText;
+        private Integer affectedRows;
+        private Long durationMs;
+        private String executionStatus;
+        private String clientSource;
     }
 }

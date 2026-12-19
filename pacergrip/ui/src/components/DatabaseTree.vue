@@ -48,6 +48,7 @@ const props = defineProps<{
   activeConnectedIds?: string[];
   favorites?: FavoriteTableEntry[];
   batchTesting?: boolean;
+  localInstanceBindings?: Record<string, number>;
 }>();
 
 const emit = defineEmits<{
@@ -807,6 +808,14 @@ function closeContext() {
                 托管
               </span>
               <span
+                v-else-if="localInstanceBindings?.[p.id]"
+                class="pill"
+                style="font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--dev-bg); color: var(--dev)"
+                title="本地直连已关联至治理平台实例：支持一键校验、提单审核与非生产免审留痕"
+              >
+                联审
+              </span>
+              <span
                 v-if="activeConnectedIds?.includes(p.id)"
                 class="pill pill-dev"
                 style="font-size: 9px; padding: 0 5px; flex-shrink: 0"
@@ -815,7 +824,7 @@ function closeContext() {
                 LIVE
               </span>
               <span
-                v-if="p.env === 'PROD' || p.env === 'TEST'"
+                v-if="p.env === 'PROD' || p.env === 'TEST' || p.env === 'SIT' || p.env === 'UAT'"
                 class="pill"
                 :class="p.env === 'PROD' ? 'pill-prod' : 'pill-test'"
                 style="font-size: 9px; padding: 0 5px; flex-shrink: 0"

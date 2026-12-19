@@ -40,6 +40,9 @@ public class WorkflowTemplateService {
     private final DataSource dataSource;
     private final ObjectMapper objectMapper;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private SystemConfigService systemConfigService;
+
     @PostConstruct
     public void initTableAndDefaults() {
         try (Connection conn = dataSource.getConnection()) {
@@ -331,6 +334,7 @@ public class WorkflowTemplateService {
             return null;
         }
         dto.setAutoExecute(false);
+        dto.setRecordOnly(false);
         if (instance == null || !DeployEnv.isNonProd(instance.getEnv())) {
             return dto;
         }
@@ -338,19 +342,28 @@ public class WorkflowTemplateService {
         WorkflowTemplate tpl = dto.getTemplateId() != null && dto.getTemplateId() > 0
                 ? workflowTemplateMapper.selectById(dto.getTemplateId()) : null;
         String baseReason = dto.getRoutingReason() != null ? dto.getRoutingReason() : "";
-        if (tpl == null || !Boolean.TRUE.equals(tpl.getAutoExecuteNonProd())) {
+        boolean templateAuto = tpl != null && Boolean.TRUE.equals(tpl.getAutoExecuteNonProd());
+        boolean globalPolicyAuto = systemConfigService != null && systemConfigService.isGlobalNonProdAutoApprove(envName);
+        if (!templateAuto && !globalPolicyAuto) {
             dto.setRoutingReason(baseReason + "；目标实例属于【" + envName + "】测试类环境，但该审批流未开启「测试环境自动通过并执行」，按流程人工审批");
             return dto;
         }
+        boolean recordOnly = globalPolicyAuto && systemConfigService != null
+                && Boolean.TRUE.equals(systemConfigService.getNonProdPolicy().getRecordOnlyMode());
         dto.setAutoExecute(true);
-        dto.setRoutingReason(baseReason + "；目标实例属于【" + envName + "】测试类环境，且该审批流开启了「测试环境自动通过并执行」：提交并通过预检后自动审批通过并执行，无需人工审核");
+        dto.setRecordOnly(recordOnly);
+        if (recordOnly) {
+            dto.setRoutingReason(baseReason + "；目标实例属于【" + envName + "】非生产环境，平台已开启「默认审核通过（仅留存修改记录）」，提交并通过校验后自动归档留痕，无需人工审核");
+        } else {
+            dto.setRoutingReason(baseReason + "；目标实例属于【" + envName + "】测试类环境，且已开启「测试环境自动通过并执行」：提交并通过预检后自动审批通过并执行，无需人工审核");
+        }
         dto.setHighRiskRole("系统自动通过");
         dto.setLowRiskRole("系统自动通过");
         dto.setNodes(List.of(
                 RoutingPreviewDTO.PreviewNodeDTO.builder().step(1).nodeName("申请人发起工单").role("START").approverRole("工单发起人").eligibleApprovers(List.of("当前登录申请人")).build(),
                 RoutingPreviewDTO.PreviewNodeDTO.builder().step(2).nodeName("SQL 语法与影响行数预检").role("SYSTEM").approverRole("系统预检引擎").eligibleApprovers(List.of("静态语法与事务预检")).build(),
                 RoutingPreviewDTO.PreviewNodeDTO.builder().step(3).nodeName("测试环境自动审批通过").role("SYSTEM").approverRole("系统自动放行").eligibleApprovers(List.of("无需人工审核")).build(),
-                RoutingPreviewDTO.PreviewNodeDTO.builder().step(4).nodeName("自动执行并归档").role("SERVICE").approverRole("异步执行引擎").eligibleApprovers(List.of("系统自动执行")).build()
+                RoutingPreviewDTO.PreviewNodeDTO.builder().step(4).nodeName(recordOnly ? "仅留存修改记录并归档" : "自动执行并归档").role("SERVICE").approverRole(recordOnly ? "变更留痕归档引擎" : "异步执行引擎").eligibleApprovers(List.of(recordOnly ? "默认通过留痕" : "系统自动执行")).build()
         ));
         return dto;
     }

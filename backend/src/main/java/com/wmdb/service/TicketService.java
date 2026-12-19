@@ -518,6 +518,12 @@ public class TicketService {
     @Transactional(rollbackFor = Exception.class)
     public SqlTicket submitTicket(String principal, Long instanceId, String dbName, String type, String reason,
                                   String sqlText, MultipartFile file, Integer expectedRows, String rollbackSqlText, MultipartFile rollbackFile, String customFieldValues) throws Exception {
+        return submitTicket(principal, instanceId, dbName, type, reason, sqlText, file, expectedRows, rollbackSqlText, rollbackFile, customFieldValues, false);
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public SqlTicket submitTicket(String principal, Long instanceId, String dbName, String type, String reason,
+                                  String sqlText, MultipartFile file, Integer expectedRows, String rollbackSqlText, MultipartFile rollbackFile, String customFieldValues, boolean recordOnlyRequested) throws Exception {
         SysUser applicantUser = getSysUserByPrincipal(principal);
         DbInstance instance = (applicantUser != null)
                 ? dbInstanceService.requireInstanceAccess(instanceId, applicantUser)
@@ -570,6 +576,10 @@ public class TicketService {
         long ticketId = Long.parseLong(ts14 + String.format("%04d", (int) (Math.random() * 10000)));
         String applicantName = applicantUser != null ? userDisplayNameService.getDisplayName(applicantUser) : principal;
 
+        String effectiveReason = (reason != null && !reason.trim().isEmpty())
+                ? reason.trim()
+                : buildDefaultTicketReason(instance.getEnv(), type, safeDbName, rawSqlContent);
+
         SqlTicket ticket = new SqlTicket();
         ticket.setId(ticketId);
         ticket.setApplicantIdCard(principal);
@@ -577,12 +587,13 @@ public class TicketService {
         ticket.setInstanceId(instanceId);
         ticket.setDbName(safeDbName);
         ticket.setType(type);
-        ticket.setReason(reason);
+        ticket.setReason(effectiveReason);
         ticket.setStatus("AUDITING");
         ticket.setBusinessKey(UUID.randomUUID().toString());
         ticket.setCreateTime(now);
 
         boolean autoExecute = false;
+        boolean recordOnlyMode = false;
         try {
             RoutingPreviewDTO preview = workflowTemplateService.previewRouting(RoutingPreviewRequestDTO.builder()
                     .instanceId(instanceId).ticketType(type).expectedRows(totalExpectedRows).sqlSnippet(rawSqlContent).build());
@@ -591,14 +602,32 @@ public class TicketService {
                 ticket.setWorkflowTemplateName(preview.getTemplateName());
             }
             autoExecute = isAutoExecute(preview, instance);
+            if (autoExecute && preview != null && Boolean.TRUE.equals(preview.getRecordOnly())) {
+                recordOnlyMode = true;
+            }
         } catch (Exception e) {
             // 路由失败时按人工审批处理，绝不自动执行
             log.warn("Resolve workflow template failed: {}", e.getMessage());
         }
+        if (!autoExecute && systemConfigService != null && systemConfigService.isGlobalNonProdAutoApprove(instance.getEnv())) {
+            autoExecute = true;
+            recordOnlyMode = Boolean.TRUE.equals(systemConfigService.getNonProdPolicy().getRecordOnlyMode());
+            if (ticket.getWorkflowTemplateName() == null || ticket.getWorkflowTemplateName().isBlank()) {
+                ticket.setWorkflowTemplateName("非生产免审直通策略");
+            }
+        }
+        if (autoExecute && recordOnlyRequested) {
+            recordOnlyMode = true;
+        }
 
         if (autoExecute) {
-            ticket.setStatus("APPROVED");
-            ticket.setExecutionWindow(AUTO_EXECUTE_WINDOW);
+            if (recordOnlyMode) {
+                ticket.setStatus("EXECUTED");
+                ticket.setExecutionWindow(AUTO_RECORD_WINDOW);
+            } else {
+                ticket.setStatus("APPROVED");
+                ticket.setExecutionWindow(AUTO_EXECUTE_WINDOW);
+            }
         }
 
         SqlTicketDetail detail = new SqlTicketDetail();
@@ -620,6 +649,14 @@ public class TicketService {
         }
 
         if (autoExecute) {
+            if (recordOnlyMode) {
+                String envStr = instance.getEnv() != null ? instance.getEnv().trim().toUpperCase(Locale.ROOT) : "";
+                appendLog(ticketId, "SYSTEM", "系统免审留痕策略", "AUTO_APPROVE", "非生产环境默认审核通过",
+                        "目标实例【" + instance.getName() + "】属于【" + envStr + "】非生产环境，已启用默认审核通过策略，本次变更自动通过并仅留存修改记录（不重复执行）。");
+                writeAuditRecordSafe(ticketId, principal, rawSqlContent, 0L, "SUCCESS", null);
+                eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "EXECUTED"));
+                return ticket;
+            }
             appendAutoExecuteLog(ticket, instance);
             dispatchAsyncExecutionAfterCommit(ticketId, null, null);
             // S11: 发布事务后异步通知事件，绝不在 @Transactional 内同步阻塞发送外部 HTTP
@@ -659,7 +696,128 @@ public class TicketService {
         }
 
         // S11: 事务提交后异步发送审批通知
-        eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "SUBMITTED", "工单创建提交", applicantName, reason));
+        eventPublisher.publishEvent(TicketNotificationEvent.stage(ticket, "SUBMITTED", "工单创建提交", applicantName, effectiveReason));
+        return ticket;
+    }
+
+    /**
+     * 非生产环境（DEV / SIT / UAT / TEST / LOCAL）客户端变更留痕上报：
+     * 默认自动审核通过，仅留存完整变更记录、SQL 规则检查摘要与 SM3 防篡改审计链。
+     * 生产环境（PROD）及未识别环境严格拒绝。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public SqlTicket recordNonProdClientChange(String principal, Long instanceId, String connectionName,
+                                               String dbType, String env, String dbName, String ticketType,
+                                               String reason, String sqlText, String rollbackSqlText,
+                                               Integer affectedRows, Long durationMs,
+                                               String executionStatus, String clientSource) {
+        if (sqlText == null || sqlText.trim().isEmpty()) {
+            throw new BusinessException("A0400", "变更 SQL 内容不能为空");
+        }
+        SysUser applicantUser = getSysUserByPrincipal(principal);
+        DbInstance instance = null;
+        if (instanceId != null && instanceId > 0) {
+            instance = (applicantUser != null)
+                    ? dbInstanceService.requireInstanceAccess(instanceId, applicantUser)
+                    : dbInstanceMapper.selectById(instanceId);
+            if (instance == null) {
+                throw new BusinessException("A0404", "目标数据库实例不存在: #" + instanceId);
+            }
+        }
+
+        String effectiveEnv = (instance != null && instance.getEnv() != null && !instance.getEnv().isBlank())
+                ? instance.getEnv().trim().toUpperCase(Locale.ROOT)
+                : (env != null ? env.trim().toUpperCase(Locale.ROOT) : "");
+        if (!DeployEnv.isNonProd(effectiveEnv)) {
+            throw new BusinessException("A0403",
+                    "安全拦截：环境【" + (effectiveEnv.isEmpty() ? "未指定" : effectiveEnv)
+                            + "】不属于非生产测试环境（DEV/SIT/UAT/TEST/LOCAL），严禁走免审留痕通道，请提交正式审批工单！");
+        }
+        if (systemConfigService != null && !systemConfigService.isNonProdRecordAllowed(effectiveEnv)) {
+            throw new BusinessException("A0403",
+                    "平台策略当前未对【" + effectiveEnv + "】环境开启非生产免审留痕，请在系统设置中启用或走标准审批流");
+        }
+
+        String effectiveDbType = (instance != null && instance.getDbType() != null && !instance.getDbType().isBlank())
+                ? instance.getDbType().trim()
+                : (dbType != null && !dbType.isBlank() ? dbType.trim() : "mysql");
+        String effectiveConnName = (instance != null && instance.getName() != null)
+                ? instance.getName()
+                : ((connectionName != null && !connectionName.isBlank()) ? connectionName.trim() : "本地直连测试库");
+        String effectiveType = (ticketType != null && !ticketType.isBlank()) ? ticketType.trim().toUpperCase(Locale.ROOT) : "DML_CHANGE";
+        String safeDbName = (dbName != null && !dbName.isBlank()) ? dbName.trim() : "";
+        String effectiveReason = (reason != null && !reason.trim().isEmpty())
+                ? reason.trim()
+                : buildDefaultTicketReason(effectiveEnv, effectiveType, safeDbName, sqlText);
+
+        SqlAuditRuleEngine.AuditReport ruleAuditReport = null;
+        if (sqlAuditRuleEngine != null) {
+            ruleAuditReport = sqlAuditRuleEngine.evaluate(sqlText, effectiveDbType, effectiveEnv);
+            boolean blockOnError = systemConfigService == null
+                    || Boolean.TRUE.equals(systemConfigService.getNonProdPolicy().getBlockOnAuditError());
+            boolean alreadyExecutedLocally = "EXECUTED".equalsIgnoreCase(executionStatus) || "FAILED".equalsIgnoreCase(executionStatus);
+            if (!alreadyExecutedLocally && blockOnError && ruleAuditReport != null && !ruleAuditReport.isPassed()) {
+                throw new BusinessException("A0400", SqlAuditRuleEngine.formatBlockingMessage(ruleAuditReport));
+            }
+        }
+
+        String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
+        String ts14 = new SimpleDateFormat("yyyyMMddHHmmss").format(new Date());
+        long ticketId = Long.parseLong(ts14 + String.format("%04d", (int) (Math.random() * 10000)));
+        String applicantName = applicantUser != null ? userDisplayNameService.getDisplayName(applicantUser) : principal;
+        boolean failed = "FAILED".equalsIgnoreCase(executionStatus) || "EXECUTION_FAILED".equalsIgnoreCase(executionStatus);
+
+        SqlTicket ticket = new SqlTicket();
+        ticket.setId(ticketId);
+        ticket.setApplicantIdCard(principal);
+        ticket.setApplicantName(applicantName);
+        ticket.setInstanceId(instance != null ? instance.getId() : 0L);
+        ticket.setDbName(safeDbName);
+        ticket.setType(effectiveType);
+        ticket.setReason(effectiveReason);
+        ticket.setRiskLevel("LOW");
+        ticket.setStatus(failed ? "FAILED" : "EXECUTED");
+        ticket.setBusinessKey("REC-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT));
+        ticket.setWorkflowTemplateName("非生产免审留痕 (" + effectiveEnv + ")");
+        ticket.setExecutionWindow(AUTO_RECORD_WINDOW);
+        ticket.setCreateTime(now);
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("clientRecordOnly", true);
+        meta.put("clientConnectionName", effectiveConnName);
+        meta.put("env", effectiveEnv);
+        meta.put("dbType", effectiveDbType);
+        meta.put("clientSource", (clientSource != null && !clientSource.isBlank()) ? clientSource.trim() : "Pacer Desktop");
+        if (durationMs != null) meta.put("durationMs", durationMs);
+        String metaJson = null;
+        try {
+            metaJson = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(meta);
+        } catch (Exception ignored) {}
+
+        SqlTicketDetail detail = new SqlTicketDetail();
+        detail.setId(IdWorker.getId());
+        detail.setTicketId(ticketId);
+        detail.setSqlText(sqlText);
+        detail.setAffectRowsEstimate(affectedRows != null ? Math.max(0, affectedRows) : computeExpectedRows(null, sqlText, effectiveDbType));
+        detail.setRollbackSqlText(rollbackSqlText);
+        detail.setCustomFieldValues(metaJson);
+
+        sqlTicketMapper.insert(ticket);
+        sqlTicketDetailMapper.insert(detail);
+
+        appendLog(ticketId, principal, applicantName, "SUBMIT", "客户端变更上报",
+                String.format("来源【%s】· 连接【%s (%s)】· 库【%s】· 原因：%s",
+                        meta.get("clientSource"), effectiveConnName, effectiveEnv, safeDbName, effectiveReason));
+        appendLog(ticketId, "SYSTEM", "系统免审留痕策略", "AUTO_APPROVE", "非生产环境默认审核通过",
+                String.format("环境【%s】已配置默认审核通过（仅留存修改记录），影响行数：%d，耗时：%d ms，状态：%s。",
+                        effectiveEnv, detail.getAffectRowsEstimate(), durationMs != null ? durationMs : 0L, ticket.getStatus()));
+        if (ruleAuditReport != null && (ruleAuditReport.getErrorCount() > 0 || ruleAuditReport.getWarnCount() > 0)) {
+            appendLog(ticketId, "SYSTEM", "SQL 审核规则引擎", "RULE_AUDIT_WARN", "留痕规则提示",
+                    String.format("规则扫描发现 %d 项严重提示、%d 项规范告警（已随变更记录一并归档）。",
+                            ruleAuditReport.getErrorCount(), ruleAuditReport.getWarnCount()));
+        }
+        writeAuditRecordSafe(ticketId, principal, sqlText, durationMs != null ? durationMs : 0L,
+                failed ? "FAILED" : "SUCCESS", failed ? "客户端执行返回失败（已留痕）" : null);
         return ticket;
     }
 
@@ -1402,11 +1560,20 @@ public class TicketService {
         result.put("gatewayDecision", gwDecision);
         result.put("isFinalApprovalStep", isFinalApprovalStep);
 
+        Map<String, String> clientMeta = parseClientRecordMeta(detail != null ? detail.getCustomFieldValues() : null);
         result.put("flowNodes", buildFlowNodes(ticket, detail, auditLogs, opLogs, approverInfo));
         result.put("operationLogs", opLogs);
-        result.put("instanceName", targetInst != null ? targetInst.getName() : ("实例 #" + ticket.getInstanceId()));
-        result.put("env", targetInst != null && targetInst.getEnv() != null ? targetInst.getEnv() : "UNKNOWN");
-        result.put("dbType", targetInst != null && targetInst.getDbType() != null ? targetInst.getDbType() : "");
+        result.put("instanceName", targetInst != null
+                ? targetInst.getName()
+                : (clientMeta.containsKey("clientConnectionName")
+                        ? ("[本地直连] " + clientMeta.get("clientConnectionName"))
+                        : ("实例 #" + ticket.getInstanceId())));
+        result.put("env", targetInst != null && targetInst.getEnv() != null
+                ? targetInst.getEnv()
+                : clientMeta.getOrDefault("env", "UNKNOWN"));
+        result.put("dbType", targetInst != null && targetInst.getDbType() != null
+                ? targetInst.getDbType()
+                : clientMeta.getOrDefault("dbType", ""));
         result.put("statementResults", statementResultMapper != null
                 ? statementResultMapper.selectList(new QueryWrapper<TicketStatementResult>()
                         .eq("ticket_id", ticketId).orderByAsc("stmt_index"))
@@ -1492,7 +1659,18 @@ public class TicketService {
         SysUser applicantUser = getSysUserByPrincipal(ticket.getApplicantIdCard());
         List<String> applicantGroups = applicantUser != null ? userDisplayNameService.parseResourceGroups(applicantUser.getResourceGroup()) : Collections.emptyList();
 
-        DbInstance instance = dbInstanceMapper.selectById(ticket.getInstanceId());
+        DbInstance instance = (ticket.getInstanceId() != null && ticket.getInstanceId() > 0)
+                ? dbInstanceMapper.selectById(ticket.getInstanceId()) : null;
+        if (AUTO_RECORD_WINDOW.equals(ticket.getExecutionWindow())) {
+            info.nodeName = "非生产环境默认审核通过（仅留存修改记录）";
+            info.roleDesc = "系统非生产免审留痕策略";
+            info.targetRole = "SYSTEM";
+            info.isHighRisk = false;
+            info.threshold = 999999;
+            info.spelExpression = "#{env in {'DEV','SIT','UAT','TEST','LOCAL'}}";
+            info.eligibleApprovers = List.of("系统默认审核通过（仅留痕）");
+            return info;
+        }
         if (instance != null && isNonProdEnv(instance.getEnv())
                 && (AUTO_EXECUTE_WINDOW.equals(ticket.getExecutionWindow()) || "测试环境免审批直通执行".equals(ticket.getExecutionWindow()))) {
             info.nodeName = "测试环境免审批直通 (自动放行执行)";
@@ -1500,7 +1678,7 @@ public class TicketService {
             info.targetRole = "SYSTEM";
             info.isHighRisk = false;
             info.threshold = 999999;
-            info.spelExpression = "#{env == 'TEST' || env == 'DEV'}";
+            info.spelExpression = "#{env in {'DEV','SIT','UAT','TEST','LOCAL'}}";
             info.eligibleApprovers = List.of("系统免审直通执行引擎");
             return info;
         }
@@ -2227,7 +2405,7 @@ public class TicketService {
         if (!allIds.isEmpty()) {
             for (SqlTicketDetail d : sqlTicketDetailMapper.selectList(
                     new QueryWrapper<SqlTicketDetail>()
-                            .select("ticket_id", "affect_rows_estimate")
+                            .select("ticket_id", "affect_rows_estimate", "custom_field_values")
                             .in("ticket_id", allIds))) {
                 if (d != null && d.getTicketId() != null) {
                     detailMap.putIfAbsent(d.getTicketId(), d);
@@ -2307,7 +2485,20 @@ public class TicketService {
             if (!normStatus.isEmpty() && !normStatus.equals(st)) continue;
             if (instanceId != null && !instanceId.equals(t.getInstanceId())) continue;
 
-            String instName = inst != null && inst.getName() != null ? inst.getName() : ("实例 #" + t.getInstanceId());
+            SqlTicketDetail det = detailMap.get(t.getId());
+            Map<String, String> clientMeta = (inst == null && det != null)
+                    ? parseClientRecordMeta(det.getCustomFieldValues()) : Collections.emptyMap();
+            String instName = inst != null && inst.getName() != null
+                    ? inst.getName()
+                    : (clientMeta.containsKey("clientConnectionName")
+                            ? ("[本地直连] " + clientMeta.get("clientConnectionName"))
+                            : ("实例 #" + t.getInstanceId()));
+            String itemEnv = inst != null && inst.getEnv() != null
+                    ? inst.getEnv()
+                    : clientMeta.getOrDefault("env", "UNKNOWN");
+            String itemDbType = inst != null && inst.getDbType() != null
+                    ? inst.getDbType()
+                    : clientMeta.getOrDefault("dbType", "");
             if (!normKw.isEmpty()) {
                 String hay = (String.valueOf(t.getId()) + " "
                         + (t.getBusinessKey() != null ? t.getBusinessKey() : "") + " "
@@ -2328,7 +2519,9 @@ public class TicketService {
             String currentStageName = activeStage != null && activeStage.getStageName() != null
                     ? activeStage.getStageName()
                     : switch (st) {
-                        case "EXECUTED" -> "执行完成并归档";
+                        case "EXECUTED" -> AUTO_RECORD_WINDOW.equals(t.getExecutionWindow())
+                                ? "默认审核通过 · 已留痕"
+                                : "执行完成并归档";
                         case "EXECUTING" -> "目标库流式执行中";
                         case "WAITING_EXECUTION", "SCHEDULED", "APPROVED" -> "审批通过 · 待执行";
                         case "MANUAL_PROCESSING" -> "待 DBA 线下执行反馈";
@@ -2338,14 +2531,13 @@ public class TicketService {
                         default -> "审批流转中";
                     };
 
-            SqlTicketDetail det = detailMap.get(t.getId());
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("id", String.valueOf(t.getId()));
             item.put("businessKey", t.getBusinessKey());
             item.put("instanceId", t.getInstanceId());
             item.put("instanceName", instName);
-            item.put("env", inst != null && inst.getEnv() != null ? inst.getEnv() : "UNKNOWN");
-            item.put("dbType", inst != null && inst.getDbType() != null ? inst.getDbType() : "");
+            item.put("env", itemEnv);
+            item.put("dbType", itemDbType);
             item.put("dbName", t.getDbName());
             item.put("type", t.getType());
             item.put("status", st);
@@ -2419,6 +2611,59 @@ public class TicketService {
 
     /** 自动执行的工单在 executionWindow 上打的标记，详情页据此展示“测试环境自动通过”节点 */
     static final String AUTO_EXECUTE_WINDOW = "测试环境自动通过并执行";
+
+    /** 非生产环境免审留痕工单标记（默认审核通过，仅留存修改记录） */
+    static final String AUTO_RECORD_WINDOW = "非生产免审默认通过（仅留存修改记录）";
+
+    private void writeAuditRecordSafe(Long ticketId, String executor, String sqlText, long costMs, String status, String errorTrace) {
+        try {
+            if (auditChainService != null) {
+                auditChainService.appendAuditLog(ticketId, executor, sqlText, costMs, status, errorTrace);
+            } else {
+                SqlAuditLog al = new SqlAuditLog();
+                al.setTicketId(ticketId);
+                al.setExecutor(executor);
+                al.setExecuteSql(sqlText);
+                al.setCostTimeMs(costMs);
+                al.setStatus(status);
+                al.setErrorTrace(errorTrace);
+                sqlAuditLogMapper.insert(al);
+            }
+        } catch (Exception e) {
+            log.warn("Write audit record failed for ticket {}: {}", ticketId, e.getMessage());
+        }
+    }
+
+    private static String buildDefaultTicketReason(String env, String type, String dbName, String sqlText) {
+        String envTag = (env != null && !env.isBlank()) ? env.trim().toUpperCase(Locale.ROOT) : "DB";
+        String opTag = (type != null && !type.isBlank()) ? type.trim().toUpperCase(Locale.ROOT) : "SQL";
+        String dbPart = (dbName != null && !dbName.isBlank()) ? (" · " + dbName.trim()) : "";
+        String snippet = sqlText != null ? sqlText.replaceAll("\\s+", " ").trim() : "";
+        if (snippet.length() > 48) {
+            snippet = snippet.substring(0, 48) + "...";
+        }
+        return String.format("[%s][%s]%s %s", envTag, opTag, dbPart, snippet.isEmpty() ? "SQL 变更" : snippet);
+    }
+
+    private static Map<String, String> parseClientRecordMeta(String customFieldValues) {
+        if (customFieldValues == null || customFieldValues.isBlank() || !customFieldValues.trim().startsWith("{")) {
+            return Collections.emptyMap();
+        }
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> raw = new com.fasterxml.jackson.databind.ObjectMapper().readValue(customFieldValues, Map.class);
+            Map<String, String> out = new HashMap<>();
+            for (String key : List.of("clientConnectionName", "env", "dbType", "clientSource")) {
+                Object v = raw.get(key);
+                if (v != null && !String.valueOf(v).isBlank()) {
+                    out.put(key, String.valueOf(v).trim());
+                }
+            }
+            return out;
+        } catch (Exception ignored) {
+            return Collections.emptyMap();
+        }
+    }
 
     /**
      * 只有路由结果标记自动执行、且目标实例确实是测试类环境时才自动执行（双重校验，生产环境永远不会自动执行）。

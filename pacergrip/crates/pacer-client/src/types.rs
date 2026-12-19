@@ -586,6 +586,80 @@ pub struct SubmitTicketRequest {
     pub expected_rows: Option<i64>,
     pub rollback_sql_text: Option<String>,
     pub custom_field_values: Option<String>,
+    #[serde(default)]
+    pub record_only: Option<bool>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NonProdGovernancePolicyDto {
+    #[serde(default)]
+    pub auto_approve_non_prod_enabled: bool,
+    #[serde(default = "default_true_bool")]
+    pub record_client_changes_enabled: bool,
+    #[serde(default)]
+    pub record_only_mode: bool,
+    #[serde(default = "default_true_bool")]
+    pub block_on_audit_error: bool,
+    #[serde(default)]
+    pub auto_approve_envs: Vec<String>,
+    #[serde(default)]
+    pub default_reason_template: Option<String>,
+    #[serde(default)]
+    pub update_time: Option<String>,
+}
+
+impl Default for NonProdGovernancePolicyDto {
+    fn default() -> Self {
+        Self {
+            auto_approve_non_prod_enabled: false,
+            record_client_changes_enabled: true,
+            record_only_mode: false,
+            block_on_audit_error: true,
+            auto_approve_envs: vec![
+                "DEV".to_string(),
+                "SIT".to_string(),
+                "UAT".to_string(),
+                "TEST".to_string(),
+                "LOCAL".to_string(),
+            ],
+            default_reason_template: Some("[{env}][{op}] 变更 {tables}（{count} 条语句）".to_string()),
+            update_time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientChangeRecordRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_type: Option<String>,
+    pub env: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub sql_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_sql_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected_rows: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -34,9 +34,14 @@ public class RoutingPreviewDTO {
     private Boolean isPinned;
 
     /**
-     * 是否将自动通过并执行（目标实例为测试类环境，且命中的审批流开启了“测试环境自动通过并执行”）
+     * 是否将自动通过并执行（目标实例为测试类环境，且命中的审批流或全局策略开启了非生产免审）
      */
     private Boolean autoExecute;
+
+    /**
+     * 当 autoExecute 为 true 时，是否仅留存修改记录（不重复执行 SQL）
+     */
+    private Boolean recordOnly;
 
     /**
      * 是否为条件网关分支流 (true: SpEL 双分支网关, false: 顺序多级递进审批流)

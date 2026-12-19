@@ -1,35 +1,100 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Local;
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 
 use pacer_client::{
-    ApprovalActionRequest, DbSessionDto, DbaFeedbackRequest, DryRunResultDto, LoginRequest,
-    PacerClient, PacerInstance, PacerProxyBackend, PendingApprovalDto, QrLoginDto,
-    RescheduleTicketRequest, ResubmitTicketRequest, RoutingPreviewRequest, SqlAuditCheckRequest,
-    SqlTicketDto, SubmitTicketRequest, TicketWorkbenchResponseDto, UserInfoDto,
+    validate_base_url, ApprovalActionRequest, ClientChangeRecordRequest, DbSessionDto,
+    DbaFeedbackRequest, DryRunResultDto, LoginRequest, NonProdGovernancePolicyDto, PacerClient,
+    PacerInstance, PacerProxyBackend, PendingApprovalDto, QrLoginDto, RescheduleTicketRequest,
+    ResubmitTicketRequest, RoutingPreviewRequest, SqlAuditCheckRequest, SqlTicketDto,
+    SubmitTicketRequest, TicketWorkbenchResponseDto, UserInfoDto,
 };
 use pacer_core::{
     write_atomic_restricted_file, AuditEvent, ConnectionMode, ConnectionProfile, CoreError,
-    CoreResult, DbBackend, ExtensionKind, ExtensionMeta, GovernanceExtension, PreExecuteDecision,
-    WorkspaceProject,
+    CoreResult, DbBackend, EnvLevel, ExtensionKind, ExtensionMeta, GovernanceExtension,
+    PreExecuteDecision, WorkspaceProject,
 };
 use pacer_dbeaver_io::{match_profiles_with_pacer, MatchKind, MatchResult};
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
-use crate::commands::AppState;
+use crate::commands::{AppState, GovernanceProviderConfig};
 
 pub const PACER_ACCESS_TOKEN_KEY: &str = "__pacer_server_access_token__";
 pub const PACER_REFRESH_TOKEN_KEY: &str = "__pacer_server_refresh_token__";
+pub const PACER_PLUGIN_TOKEN_PREFIX: &str = "__pacer_plugin_token_";
 pub const PACER_MANAGED_PROJECT_ID: &str = "pacer-managed-project";
 pub const PACER_SERVER_CONFIG_FILE: &str = "pacer_server.json";
+
+fn default_true_val() -> bool {
+    true
+}
+
+fn default_direct_audit_mode() -> String {
+    "audit_and_record_non_prod".to_string()
+}
+
+fn default_reason_template() -> String {
+    "[{env}][{op}] 变更 {tables}（{count} 条语句）".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedGovernanceServer {
+    pub id: String,
+    pub name: String,
+    pub server_url: String,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub allow_insecure_lan_http: bool,
+    #[serde(default)]
+    pub plugin_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PacerClientPrefsDto {
+    #[serde(default = "default_true_val")]
+    pub plugin_enabled: bool,
+    #[serde(default)]
+    pub active_plugin_id: Option<String>,
+    /// "off" | "audit_and_record_non_prod" | "enforce_prod_ticket"
+    #[serde(default = "default_direct_audit_mode")]
+    pub direct_audit_mode: String,
+    #[serde(default = "default_reason_template")]
+    pub default_reason_template: String,
+    #[serde(default = "default_true_val")]
+    pub one_click_skip_modal_non_prod: bool,
+    #[serde(default)]
+    pub local_instance_bindings: HashMap<String, i64>,
+    #[serde(default)]
+    pub saved_servers: Vec<SavedGovernanceServer>,
+}
+
+impl Default for PacerClientPrefsDto {
+    fn default() -> Self {
+        Self {
+            plugin_enabled: true,
+            active_plugin_id: None,
+            direct_audit_mode: default_direct_audit_mode(),
+            default_reason_template: default_reason_template(),
+            one_click_skip_modal_non_prod: true,
+            local_instance_bindings: HashMap::new(),
+            saved_servers: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedPacerServerConfig {
+    #[serde(default)]
     pub server_url: String,
     #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
@@ -41,6 +106,22 @@ pub struct PersistedPacerServerConfig {
     pub last_sync_at: Option<String>,
     #[serde(default)]
     pub user: Option<UserInfoDto>,
+    #[serde(default)]
+    pub prefs: PacerClientPrefsDto,
+}
+
+impl Default for PersistedPacerServerConfig {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            tenant_id: default_tenant_id(),
+            allow_insecure_lan_http: false,
+            product_name: None,
+            last_sync_at: None,
+            user: None,
+            prefs: PacerClientPrefsDto::default(),
+        }
+    }
 }
 
 fn default_tenant_id() -> String {
@@ -192,16 +273,42 @@ impl GovernanceExtension for PacerGovernanceExtension {
         _db: Option<&str>,
         sql: &str,
     ) -> CoreResult<PreExecuteDecision> {
-        if !matches!(profile.mode, ConnectionMode::PacerManaged { .. }) {
+        let prefs = self
+            .server
+            .config
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.prefs.clone()))
+            .unwrap_or_default();
+        if !prefs.plugin_enabled {
             return Ok(PreExecuteDecision::Allow);
         }
-        let analysis = analyze_sql(sql, &profile.db_type);
-        if analysis.overall_kind == SqlAccessKind::ReadOnly {
-            return Ok(PreExecuteDecision::Allow);
+
+        if matches!(profile.mode, ConnectionMode::PacerManaged { .. }) {
+            let analysis = analyze_sql(sql, &profile.db_type);
+            if analysis.overall_kind == SqlAccessKind::ReadOnly {
+                return Ok(PreExecuteDecision::Allow);
+            }
+            return Ok(PreExecuteDecision::RequireApproval {
+                reason: "该数据源由 Pacer 平台安全托管（生产/受控环境禁止直连写入），请提交 SQL 变更工单经审核通过后自动执行。".to_string(),
+            });
         }
-        Ok(PreExecuteDecision::RequireApproval {
-            reason: "该数据源由 Pacer 平台安全托管（生产/受控环境禁止直连写入），请提交 SQL 变更工单经审核通过后自动执行。".to_string(),
-        })
+
+        // Optional PROD write governance for local Direct connections explicitly bound to a server instance
+        if prefs.direct_audit_mode == "enforce_prod_ticket"
+            && profile.env == EnvLevel::Prod
+            && prefs.local_instance_bindings.contains_key(&profile.id)
+            && self.server.is_connected()
+        {
+            let analysis = analyze_sql(sql, &profile.db_type);
+            if analysis.overall_kind != SqlAccessKind::ReadOnly {
+                return Ok(PreExecuteDecision::RequireApproval {
+                    reason: "该本地生产库连接已开启「生产写操作转交治理平台审批」，请通过一键工单提交审核后执行。".to_string(),
+                });
+            }
+        }
+
+        Ok(PreExecuteDecision::Allow)
     }
 
     async fn report_audit(&self, _event: &AuditEvent) -> CoreResult<()> {
@@ -785,13 +892,45 @@ async fn finalize_authenticated_session(
 
     sync_tokens_to_vault(state, &client);
 
+    let mut existing_prefs = state
+        .pacer_server
+        .config
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.prefs.clone()))
+        .unwrap_or_default();
+
+    let base_url_str = client.base_url().to_string();
+    let display_name = product_name
+        .clone()
+        .unwrap_or_else(|| base_url_str.clone());
+    if let Some(srv) = existing_prefs
+        .saved_servers
+        .iter_mut()
+        .find(|s| s.server_url.eq_ignore_ascii_case(&base_url_str))
+    {
+        srv.name = display_name;
+        srv.tenant_id = tenant_id.clone();
+        srv.allow_insecure_lan_http = allow_insecure_lan_http;
+    } else {
+        existing_prefs.saved_servers.push(SavedGovernanceServer {
+            id: format!("srv-{}", chrono::Local::now().timestamp_millis()),
+            name: display_name,
+            server_url: base_url_str.clone(),
+            tenant_id: tenant_id.clone(),
+            allow_insecure_lan_http,
+            plugin_id: existing_prefs.active_plugin_id.clone(),
+        });
+    }
+
     let cfg = PersistedPacerServerConfig {
-        server_url: client.base_url().to_string(),
+        server_url: base_url_str,
         tenant_id,
         allow_insecure_lan_http,
         product_name,
         last_sync_at: None,
         user: Some(user_info.clone()),
+        prefs: existing_prefs,
     };
     persist_server_config(&state.storage_dir, Some(&cfg))?;
 
@@ -1230,4 +1369,319 @@ pub async fn pacer_kill_session_cmd(
         .map_err(format_pacer_err)?;
     sync_tokens_to_vault(state, &client);
     Ok(())
+}
+
+// ============================================================================
+// Client Governance Plugin Preferences, Non-Prod Policy & Custom HTTP Adapter
+// ============================================================================
+
+pub fn pacer_get_client_prefs_cmd(state: &AppState) -> Result<PacerClientPrefsDto, String> {
+    let prefs = state
+        .pacer_server
+        .config
+        .read()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(|c| c.prefs.clone())
+        .unwrap_or_default();
+    Ok(prefs)
+}
+
+pub fn pacer_save_client_prefs_cmd(
+    state: &AppState,
+    prefs: PacerClientPrefsDto,
+) -> Result<PacerClientPrefsDto, String> {
+    let mut guard = state.pacer_server.config.write().map_err(|e| e.to_string())?;
+    let mut cfg = guard.clone().unwrap_or_default();
+    cfg.prefs = prefs.clone();
+    persist_server_config(&state.storage_dir, Some(&cfg))?;
+    *guard = Some(cfg);
+    Ok(prefs)
+}
+
+pub async fn pacer_get_non_prod_policy_cmd(
+    state: &AppState,
+) -> Result<NonProdGovernancePolicyDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .get_non_prod_policy()
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_update_non_prod_policy_cmd(
+    state: &AppState,
+    policy: NonProdGovernancePolicyDto,
+) -> Result<NonProdGovernancePolicyDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .update_non_prod_policy(&policy)
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_record_change_cmd(
+    state: &AppState,
+    req: ClientChangeRecordRequest,
+) -> Result<SqlTicketDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .record_client_change(&req)
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomPluginInvokeInput {
+    pub plugin_id: String,
+    /// "session" | "login" | "logout" | "audit" | "submit" | "record_change" | "list_tickets"
+    pub action: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+fn plugin_token_vault_key(plugin_id: &str) -> String {
+    format!("{PACER_PLUGIN_TOKEN_PREFIX}{plugin_id}__")
+}
+
+fn extract_json_path_string(val: &serde_json::Value, path: &str) -> Option<String> {
+    let mut cur = val;
+    for seg in path.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+        cur = cur.get(seg)?;
+    }
+    cur.as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_custom_provider(
+    state: &AppState,
+    plugin_id: &str,
+) -> Result<GovernanceProviderConfig, String> {
+    let plugins_dir = state.storage_dir.join("plugins");
+    let entries = std::fs::read_dir(&plugins_dir)
+        .map_err(|e| format!("无法读取插件目录: {e}"))?;
+    for entry in entries.flatten() {
+        let manifest_path = entry.path().join("pacer-plugin.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<crate::commands::LocalPluginManifest>(&raw) else {
+            continue;
+        };
+        if parsed.id == plugin_id {
+            if !parsed.enabled {
+                return Err(format!("治理插件「{}」当前已禁用，请先在插件中心启用", parsed.name));
+            }
+            return parsed
+                .governance_provider
+                .ok_or_else(|| format!("插件「{}」未配置 governanceProvider 服务端接入参数", parsed.name));
+        }
+    }
+    Err(format!("未找到治理平台插件: {plugin_id}"))
+}
+
+fn read_plugin_token(state: &AppState, plugin_id: &str) -> Option<String> {
+    let key = plugin_token_vault_key(plugin_id);
+    state
+        .passwords
+        .read()
+        .ok()
+        .and_then(|m| m.get(&key).cloned())
+        .or_else(|| {
+            state
+                .persisted_passwords
+                .read()
+                .ok()
+                .and_then(|m| m.get(&key).cloned())
+        })
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn write_plugin_token(state: &AppState, plugin_id: &str, token: Option<String>) {
+    let key = plugin_token_vault_key(plugin_id);
+    let mut changed = false;
+    if let (Ok(mut mem), Ok(mut persisted)) =
+        (state.passwords.write(), state.persisted_passwords.write())
+    {
+        match token.filter(|s| !s.trim().is_empty()) {
+            Some(tok) => {
+                if persisted.get(&key) != Some(&tok) {
+                    persisted.insert(key.clone(), tok.clone());
+                    changed = true;
+                }
+                mem.insert(key, tok);
+            }
+            None => {
+                if persisted.remove(&key).is_some() {
+                    changed = true;
+                }
+                mem.remove(&key);
+            }
+        }
+    }
+    if changed {
+        let _ = state.persist_vault_pub();
+    }
+}
+
+pub async fn pacer_custom_plugin_invoke_cmd(
+    state: &AppState,
+    req: CustomPluginInvokeInput,
+) -> Result<serde_json::Value, String> {
+    let provider = resolve_custom_provider(state, &req.plugin_id)?;
+    let action = req.action.trim().to_ascii_lowercase();
+
+    if action == "session" {
+        let has_token = read_plugin_token(state, &req.plugin_id).is_some();
+        return Ok(serde_json::json!({
+            "connected": has_token,
+            "pluginId": req.plugin_id,
+            "displayName": provider.display_name,
+            "serverUrl": provider.server_url,
+            "kind": provider.kind,
+        }));
+    }
+
+    if action == "logout" {
+        write_plugin_token(state, &req.plugin_id, None);
+        return Ok(serde_json::json!({ "connected": false }));
+    }
+
+    let base_url = validate_base_url(&provider.server_url, provider.allow_insecure_lan_http)
+        .map_err(format_pacer_err)?;
+
+    let (method, path_opt) = match action.as_str() {
+        "login" => (
+            reqwest::Method::POST,
+            provider
+                .login_path
+                .clone()
+                .or_else(|| Some("/api/login".to_string())),
+        ),
+        "audit" => (
+            reqwest::Method::POST,
+            provider
+                .audit_path
+                .clone()
+                .or_else(|| Some("/api/sql/audit".to_string())),
+        ),
+        "submit" => (
+            reqwest::Method::POST,
+            provider
+                .submit_path
+                .clone()
+                .or_else(|| Some("/api/tickets/submit".to_string())),
+        ),
+        "record_change" => (
+            reqwest::Method::POST,
+            provider
+                .record_change_path
+                .clone()
+                .or_else(|| provider.submit_path.clone())
+                .or_else(|| Some("/api/tickets/record-change".to_string())),
+        ),
+        "list_tickets" => (
+            reqwest::Method::GET,
+            provider
+                .list_tickets_path
+                .clone()
+                .or_else(|| Some("/api/tickets".to_string())),
+        ),
+        other => return Err(format!("自定义治理插件不支持的操作类型: {other}")),
+    };
+
+    let rel = path_opt.unwrap_or_default();
+    let rel_clean = if rel.starts_with('/') {
+        rel
+    } else {
+        format!("/{rel}")
+    };
+    let full_url = format!("{base_url}{rel_clean}");
+
+    let http = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    let mut builder = http.request(method.clone(), &full_url);
+    if let Some(ref tid) = provider.tenant_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        builder = builder.header("X-Tenant-Id", *tid);
+    }
+    if action != "login" {
+        if let Some(tok) = read_plugin_token(state, &req.plugin_id) {
+            let hdr_name = if provider.auth_header_name.trim().is_empty() {
+                "Authorization"
+            } else {
+                provider.auth_header_name.trim()
+            };
+            let hdr_val = if provider.auth_scheme.trim().is_empty() {
+                tok
+            } else {
+                format!("{} {}", provider.auth_scheme.trim(), tok)
+            };
+            builder = builder.header(hdr_name, hdr_val);
+        }
+    }
+    if method != reqwest::Method::GET {
+        builder = builder.json(&req.payload);
+    }
+
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("PACER_NETWORK_ERROR: 调用外部治理平台失败: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("读取外部治理平台响应失败: {e}"))?;
+
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        write_plugin_token(state, &req.plugin_id, None);
+        return Err("PACER_AUTH_REQUIRED: 外部治理平台登录会话已失效，请重新登录".to_string());
+    }
+    if !status.is_success() {
+        let snippet: String = text.chars().take(400).collect();
+        return Err(format!(
+            "外部治理平台返回 HTTP {}：{}",
+            status.as_u16(),
+            snippet
+        ));
+    }
+
+    let parsed_json: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+
+    if action == "login" {
+        let token_path = if provider.token_json_path.trim().is_empty() {
+            "data.token"
+        } else {
+            provider.token_json_path.trim()
+        };
+        let found_token = extract_json_path_string(&parsed_json, token_path)
+            .or_else(|| extract_json_path_string(&parsed_json, "token"))
+            .or_else(|| extract_json_path_string(&parsed_json, "accessToken"))
+            .or_else(|| extract_json_path_string(&parsed_json, "data.accessToken"));
+        if let Some(tok) = found_token {
+            write_plugin_token(state, &req.plugin_id, Some(tok));
+        } else {
+            return Err(format!(
+                "登录响应中未在字段「{token_path}」找到有效访问令牌，请检查插件的 tokenJsonPath 配置"
+            ));
+        }
+    }
+
+    Ok(parsed_json)
 }

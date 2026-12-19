@@ -110,6 +110,8 @@ impl DbEngineType {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EnvLevel {
     Dev,
+    Sit,
+    Uat,
     Test,
     Prod,
     #[default]
@@ -120,9 +122,26 @@ impl EnvLevel {
     pub fn from_str_loose(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
             "DEV" | "DEVELOPMENT" | "LOCAL" => Self::Dev,
-            "TEST" | "TESTING" | "STAGING" | "UAT" | "QA" => Self::Test,
+            "SIT" | "INTEGRATION" => Self::Sit,
+            "UAT" | "ACCEPTANCE" => Self::Uat,
+            "TEST" | "TESTING" | "STAGING" | "QA" => Self::Test,
             "PROD" | "PRODUCTION" | "PRD" => Self::Prod,
             _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_non_prod(self) -> bool {
+        matches!(self, Self::Dev | Self::Sit | Self::Uat | Self::Test)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "DEV",
+            Self::Sit => "SIT",
+            Self::Uat => "UAT",
+            Self::Test => "TEST",
+            Self::Prod => "PROD",
+            Self::Unknown => "UNKNOWN",
         }
     }
 

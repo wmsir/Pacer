@@ -877,7 +877,7 @@ pub fn export_to_dbeaver_json_with_folders(
         let (provider, driver) = engine_to_dbeaver_driver(&direct.db_type);
         let dbeaver_type = match p.env {
             EnvLevel::Prod => "prod",
-            EnvLevel::Test => "test",
+            EnvLevel::Test | EnvLevel::Sit | EnvLevel::Uat => "test",
             EnvLevel::Dev | EnvLevel::Unknown => "dev",
         };
 

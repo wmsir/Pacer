@@ -163,6 +163,83 @@
         </el-form>
       </el-card>
 
+      <!-- 3.5 非生产环境（DEV / SIT / UAT / TEST）免审留痕与一键提单策略配置 -->
+      <el-card v-if="canEditNonProdPolicy" shadow="hover" class="settings-card">
+        <template #header>
+          <div class="card-header-title">
+            <el-icon><Setting /></el-icon>
+            <span>非生产环境（DEV / SIT / UAT / TEST）免审留痕策略</span>
+            <el-tag size="small" type="success" effect="plain" style="margin-left: 8px;">管理员 / DBA</el-tag>
+          </div>
+        </template>
+
+        <el-alert
+          type="info"
+          :closable="false"
+          show-icon
+          style="margin-bottom: 14px;"
+          title="测试环境可配置默认审核通过并仅留存修改记录；生产（PROD）与预发（PRE/STAGE）环境由后端强制锁定，永不允许绕过人工审批。"
+        />
+
+        <el-form :model="nonProdPolicyForm" label-position="left" label-width="190px">
+          <el-form-item label="允许免审留痕的非生产环境">
+            <el-checkbox-group v-model="nonProdPolicyForm.autoApproveEnvs">
+              <el-checkbox value="DEV">DEV 开发</el-checkbox>
+              <el-checkbox value="SIT">SIT 集成测试</el-checkbox>
+              <el-checkbox value="UAT">UAT 用户验收</el-checkbox>
+              <el-checkbox value="TEST">TEST 测试</el-checkbox>
+              <el-checkbox value="LOCAL">LOCAL 本机</el-checkbox>
+            </el-checkbox-group>
+          </el-form-item>
+
+          <el-form-item label="全局非生产工单默认审核通过">
+            <el-switch
+              v-model="nonProdPolicyForm.autoApproveNonProdEnabled"
+              active-text="开启（所选非生产环境提交即默认通过）"
+              inactive-text="按各审批流模板独立配置"
+            />
+          </el-form-item>
+
+          <el-form-item label="免审通过后仅留存修改记录">
+            <el-switch
+              v-model="nonProdPolicyForm.recordOnlyMode"
+              active-text="仅留痕归档（不重复执行 SQL）"
+              inactive-text="默认通过并由平台自动执行"
+            />
+          </el-form-item>
+
+          <el-form-item label="客户端直连非生产库上报留痕">
+            <el-switch
+              v-model="nonProdPolicyForm.recordClientChangesEnabled"
+              active-text="允许桌面端直连非生产库自动留痕"
+              inactive-text="关闭客户端留痕通道"
+            />
+          </el-form-item>
+
+          <el-form-item label="命中阻断级 SQL 规范仍拦截">
+            <el-switch
+              v-model="nonProdPolicyForm.blockOnAuditError"
+              active-text="严格拦截（防止 DROP DATABASE / 无 WHERE 删表）"
+              inactive-text="仅告警留痕"
+            />
+          </el-form-item>
+
+          <el-form-item label="客户端默认变更说明模板">
+            <el-input
+              v-model="nonProdPolicyForm.defaultReasonTemplate"
+              placeholder="[{env}][{op}] 变更 {tables}（{count} 条语句）"
+              style="max-width: 440px;"
+            />
+          </el-form-item>
+
+          <el-form-item>
+            <el-button type="primary" :loading="savingNonProdPolicy" @click="saveNonProdPolicy">
+              保存非生产免审留痕策略
+            </el-button>
+          </el-form-item>
+        </el-form>
+      </el-card>
+
       <!-- 4. OpenAPI 访问密钥生命周期管理（仅管理员可见，B17） -->
       <el-card v-if="userStore.isAdmin" shadow="hover" class="settings-card">
         <template #header>
@@ -469,6 +546,63 @@ const saveBrandConfig = async () => {
   }
 }
 
+const canEditNonProdPolicy = computed(() =>
+  userStore.isAdmin || String(userStore.userRole || '').toUpperCase().includes('DBA')
+)
+
+const savingNonProdPolicy = ref(false)
+const nonProdPolicyForm = reactive({
+  autoApproveNonProdEnabled: false,
+  recordClientChangesEnabled: true,
+  recordOnlyMode: false,
+  blockOnAuditError: true,
+  autoApproveEnvs: ['DEV', 'SIT', 'UAT', 'TEST', 'LOCAL'] as string[],
+  defaultReasonTemplate: '[{env}][{op}] 变更 {tables}（{count} 条语句）',
+})
+
+const fetchNonProdPolicy = async () => {
+  if (!canEditNonProdPolicy.value) return
+  try {
+    const res: any = await request.get('/v1/config/non-prod-policy', { silentError: true } as any)
+    if (res?.data) {
+      nonProdPolicyForm.autoApproveNonProdEnabled = Boolean(res.data.autoApproveNonProdEnabled)
+      nonProdPolicyForm.recordClientChangesEnabled = res.data.recordClientChangesEnabled !== false
+      nonProdPolicyForm.recordOnlyMode = Boolean(res.data.recordOnlyMode)
+      nonProdPolicyForm.blockOnAuditError = res.data.blockOnAuditError !== false
+      if (Array.isArray(res.data.autoApproveEnvs)) {
+        nonProdPolicyForm.autoApproveEnvs = res.data.autoApproveEnvs
+      }
+      if (res.data.defaultReasonTemplate) {
+        nonProdPolicyForm.defaultReasonTemplate = res.data.defaultReasonTemplate
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const saveNonProdPolicy = async () => {
+  savingNonProdPolicy.value = true
+  try {
+    const res: any = await request.post('/v1/config/non-prod-policy', {
+      autoApproveNonProdEnabled: nonProdPolicyForm.autoApproveNonProdEnabled,
+      recordClientChangesEnabled: nonProdPolicyForm.recordClientChangesEnabled,
+      recordOnlyMode: nonProdPolicyForm.recordOnlyMode,
+      blockOnAuditError: nonProdPolicyForm.blockOnAuditError,
+      autoApproveEnvs: nonProdPolicyForm.autoApproveEnvs,
+      defaultReasonTemplate: nonProdPolicyForm.defaultReasonTemplate,
+    })
+    if (res?.data && Array.isArray(res.data.autoApproveEnvs)) {
+      nonProdPolicyForm.autoApproveEnvs = res.data.autoApproveEnvs
+    }
+    ElMessage.success('非生产环境免审留痕策略已保存并即时生效')
+  } catch (err: any) {
+    if (!err?.__toastShown) ElMessage.error(err?.message || '保存策略失败')
+  } finally {
+    savingNonProdPolicy.value = false
+  }
+}
+
 // ==================== OpenAPI 访问密钥管理（管理员） ====================
 const apiKeys = ref<any[]>([])
 const loadingApiKeys = ref(false)
@@ -579,6 +713,9 @@ onMounted(() => {
   if (userStore.isAdmin) {
     void fetchBrandConfig()
     void fetchApiKeys()
+  }
+  if (canEditNonProdPolicy.value) {
+    void fetchNonProdPolicy()
   }
 
   const enabledStr = localStorage.getItem('wm_watermark_enabled')

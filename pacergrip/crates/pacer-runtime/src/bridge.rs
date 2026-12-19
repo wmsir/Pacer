@@ -1234,6 +1234,75 @@ async fn dispatch_command(
             crate::pacer_server::pacer_kill_session_cmd(state, a.instance_id, a.process_id).await?;
             Ok(Value::Null)
         }
+        "toggle_local_plugin_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                plugin_id: String,
+                enabled: bool,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::toggle_local_plugin_cmd(state, a.plugin_id, a.enabled).await?)
+        }
+        "save_governance_plugin_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                manifest: commands::LocalPluginManifest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::save_governance_plugin_cmd(state, a.manifest).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_get_client_prefs_cmd" => {
+            to_value(crate::pacer_server::pacer_get_client_prefs_cmd(state)?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_save_client_prefs_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                prefs: crate::pacer_server::PacerClientPrefsDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_save_client_prefs_cmd(state, a.prefs)?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_get_non_prod_policy_cmd" => {
+            to_value(crate::pacer_server::pacer_get_non_prod_policy_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_update_non_prod_policy_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                policy: pacer_client::NonProdGovernancePolicyDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_update_non_prod_policy_cmd(state, a.policy).await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_record_change_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: pacer_client::ClientChangeRecordRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_record_change_cmd(state, a.req).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_custom_plugin_invoke_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: crate::pacer_server::CustomPluginInvokeInput,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_custom_plugin_invoke_cmd(state, a.req).await?)
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

@@ -62,4 +62,18 @@ public class SystemConfigController {
         systemConfigService.updateExecutionPolicy(dto);
         return Result.success(systemConfigService.getExecutionPolicy());
     }
+
+    @Operation(summary = "获取非生产环境（DEV/SIT/UAT/TEST）免审留痕与客户端默认提单策略")
+    @GetMapping("/non-prod-policy")
+    public Result<SystemConfigService.NonProdGovernancePolicyDTO> getNonProdPolicy() {
+        return Result.success(systemConfigService.getNonProdPolicy());
+    }
+
+    @Operation(summary = "更新非生产环境免审留痕策略 (管理员/DBA权限，生产环境严格不可配置免审)")
+    @PostMapping("/non-prod-policy")
+    public Result<SystemConfigService.NonProdGovernancePolicyDTO> updateNonProdPolicy(
+            @RequestBody SystemConfigService.NonProdGovernancePolicyDTO dto) {
+        privilegeGuard.requireAdminOrDba();
+        return Result.success(systemConfigService.updateNonProdPolicy(dto));
+    }
 }

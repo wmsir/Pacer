@@ -27,6 +27,7 @@ const emit = defineEmits<{
   (e: 'open-new-ticket', payload?: { instanceId?: number; dbName?: string; sqlText?: string; reason?: string }): void;
   (e: 'open-sql-in-editor', payload: { instanceId?: number | null; dbName?: string | null; sqlText: string; title: string }): void;
   (e: 'open-server-modal'): void;
+  (e: 'open-plugin-hub'): void;
   (e: 'sync-instances'): void;
   (e: 'pending-count-updated', count: number): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
@@ -625,7 +626,10 @@ function handleOpenWebTicket() {
 
         <div class="pacer-wf-header-actions">
           <button class="btn btn-sm btn-primary" @click="emit('open-new-ticket')">
-            + 新建 SQL 工单
+            + 一键提交工单
+          </button>
+          <button class="btn btn-sm" @click="emit('open-plugin-hub')">
+            插件与免审策略
           </button>
           <button class="btn btn-sm" @click="emit('sync-instances')">
             同步托管库
@@ -739,7 +743,15 @@ function handleOpenWebTicket() {
                 </span>
                 <div class="pacer-card-badges">
                   <span
-                    v-if="item.env === 'PROD' || item.env === 'TEST'"
+                    v-if="item.executionWindow && item.executionWindow.includes('留存修改记录')"
+                    class="pill pill-dev"
+                    style="font-size: 9.5px; padding: 0 5px"
+                    title="非生产环境默认审核通过，仅留存修改记录"
+                  >
+                    免审留痕
+                  </span>
+                  <span
+                    v-if="item.env === 'PROD' || item.env === 'TEST' || item.env === 'SIT' || item.env === 'UAT'"
                     class="pill"
                     :class="item.env === 'PROD' ? 'pill-prod' : 'pill-test'"
                     style="font-size: 9.5px; padding: 0 5px"
@@ -838,9 +850,15 @@ function handleOpenWebTicket() {
                   </span>
                   <span
                     class="pill"
-                    :class="detailEnv === 'PROD' ? 'pill-prod' : detailEnv === 'TEST' ? 'pill-test' : 'pill-dev'"
+                    :class="detailEnv === 'PROD' ? 'pill-prod' : detailEnv === 'TEST' || detailEnv === 'SIT' || detailEnv === 'UAT' ? 'pill-test' : 'pill-dev'"
                   >
                     {{ detailEnv }}
+                  </span>
+                  <span
+                    v-if="String(detailTicket.executionWindow || '').includes('留存修改记录')"
+                    class="pill pill-dev"
+                  >
+                    非生产免审 · 仅留存修改记录
                   </span>
                   <span v-if="detailTicket.riskLevel" class="pill pill-neutral">
                     风险: {{ detailTicket.riskLevel }}

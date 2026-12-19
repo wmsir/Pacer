@@ -39,7 +39,7 @@ declare global {
   }
 }
 
-export type EnvLevel = 'DEV' | 'TEST' | 'PROD' | 'UNKNOWN';
+export type EnvLevel = 'DEV' | 'SIT' | 'UAT' | 'TEST' | 'PROD' | 'UNKNOWN';
 export type SqlAccessKind = 'READ_ONLY' | 'WRITE_DML' | 'WRITE_DDL' | 'ADMIN_OR_DCL' | 'UNKNOWN';
 export type RiskLevel = 'INFO' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
@@ -1339,6 +1339,26 @@ export interface PluginSqlRule {
   message: string;
 }
 
+export interface GovernanceProviderConfig {
+  kind: 'pacer' | 'http-webhook' | string;
+  displayName: string;
+  serverUrl: string;
+  tenantId?: string | null;
+  allowInsecureLanHttp?: boolean;
+  loginPath?: string | null;
+  auditPath?: string | null;
+  submitPath?: string | null;
+  listTicketsPath?: string | null;
+  recordChangePath?: string | null;
+  authHeaderName?: string;
+  authScheme?: string;
+  tokenJsonPath?: string;
+  defaultReasonTemplate?: string | null;
+  defaultTicketType?: string | null;
+  autoApproveEnvs?: string[];
+  autoRecordNonProdDirect?: boolean;
+}
+
 export interface LocalPluginManifest {
   id: string;
   name: string;
@@ -1348,6 +1368,7 @@ export interface LocalPluginManifest {
   enabled: boolean;
   snippets: PluginSnippetItem[];
   sqlRules: PluginSqlRule[];
+  governanceProvider?: GovernanceProviderConfig | null;
   manifestPath: string;
 }
 
@@ -1797,6 +1818,60 @@ export interface PacerSubmitTicketInput {
   expectedRows?: number | null;
   rollbackSqlText?: string | null;
   customFieldValues?: string | null;
+  recordOnly?: boolean | null;
+}
+
+export interface SavedGovernanceServer {
+  id: string;
+  name: string;
+  serverUrl: string;
+  tenantId: string;
+  allowInsecureLanHttp: boolean;
+  pluginId?: string | null;
+}
+
+export type DirectAuditMode = 'off' | 'audit_and_record_non_prod' | 'enforce_prod_ticket';
+
+export interface PacerClientPrefsDto {
+  pluginEnabled: boolean;
+  activePluginId?: string | null;
+  directAuditMode: DirectAuditMode | string;
+  defaultReasonTemplate: string;
+  oneClickSkipModalNonProd: boolean;
+  localInstanceBindings: Record<string, number>;
+  savedServers: SavedGovernanceServer[];
+}
+
+export interface NonProdGovernancePolicyDto {
+  autoApproveNonProdEnabled: boolean;
+  recordClientChangesEnabled: boolean;
+  recordOnlyMode: boolean;
+  blockOnAuditError: boolean;
+  autoApproveEnvs: string[];
+  defaultReasonTemplate?: string | null;
+  updateTime?: string | null;
+}
+
+export interface ClientChangeRecordInput {
+  instanceId?: number | null;
+  connectionName?: string | null;
+  dbType?: string | null;
+  env: string;
+  dbName?: string | null;
+  ticketType?: string | null;
+  reason?: string | null;
+  sqlText: string;
+  rollbackSqlText?: string | null;
+  affectedRows?: number | null;
+  durationMs?: number | null;
+  executionStatus?: 'EXECUTED' | 'FAILED' | string | null;
+  clientSource?: string | null;
+}
+
+export interface CustomPluginInvokeInput {
+  pluginId: string;
+  action: 'session' | 'login' | 'logout' | 'audit' | 'submit' | 'record_change' | 'list_tickets';
+  payload?: Record<string, unknown>;
 }
 
 export interface PacerSqlTicketDto {
@@ -2097,4 +2172,65 @@ export async function pacerListSessions(instanceId: number): Promise<PacerDbSess
 export async function pacerKillSession(instanceId: number, processId: number): Promise<void> {
   assertTauri();
   return invoke('pacer_kill_session_cmd', { instanceId, processId });
+}
+
+export async function toggleLocalPlugin(
+  pluginId: string,
+  enabled: boolean,
+): Promise<LocalPluginManifest[]> {
+  assertTauri();
+  return invoke('toggle_local_plugin_cmd', { pluginId, enabled });
+}
+
+export async function saveGovernancePlugin(
+  manifest: Omit<LocalPluginManifest, 'manifestPath'> & { manifestPath?: string },
+): Promise<LocalPluginManifest[]> {
+  assertTauri();
+  return invoke('save_governance_plugin_cmd', {
+    manifest: { ...manifest, manifestPath: manifest.manifestPath ?? '' },
+  });
+}
+
+export async function pacerGetClientPrefs(): Promise<PacerClientPrefsDto> {
+  assertTauri();
+  return invoke('pacer_get_client_prefs_cmd');
+}
+
+export async function pacerSaveClientPrefs(
+  prefs: PacerClientPrefsDto,
+): Promise<PacerClientPrefsDto> {
+  assertTauri();
+  return invoke('pacer_save_client_prefs_cmd', { prefs });
+}
+
+export async function pacerGetNonProdPolicy(): Promise<NonProdGovernancePolicyDto> {
+  assertTauri();
+  return invoke('pacer_get_non_prod_policy_cmd');
+}
+
+export async function pacerUpdateNonProdPolicy(
+  policy: NonProdGovernancePolicyDto,
+): Promise<NonProdGovernancePolicyDto> {
+  assertTauri();
+  return invoke('pacer_update_non_prod_policy_cmd', { policy });
+}
+
+export async function pacerRecordChange(
+  req: ClientChangeRecordInput,
+): Promise<PacerSqlTicketDto> {
+  assertTauri();
+  return invoke('pacer_record_change_cmd', { req });
+}
+
+export async function pacerCustomPluginInvoke(
+  req: CustomPluginInvokeInput,
+): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_custom_plugin_invoke_cmd', {
+    req: {
+      pluginId: req.pluginId,
+      action: req.action,
+      payload: req.payload ?? {},
+    },
+  });
 }

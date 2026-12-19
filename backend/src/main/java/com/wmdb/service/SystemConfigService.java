@@ -1,9 +1,14 @@
 package com.wmdb.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.wmdb.utils.DeployEnv;
+import jakarta.annotation.PostConstruct;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.io.File;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -18,6 +23,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class SystemConfigService {
 
+    private static final String NON_PROD_POLICY_FILE = "config/non_prod_policy.json";
+    private final ObjectMapper objectMapper = new ObjectMapper();
     private final ConcurrentHashMap<String, Object> configStore = new ConcurrentHashMap<>();
 
     public SystemConfigService() {
@@ -26,6 +33,7 @@ public class SystemConfigService {
         configStore.put("requireBackup", true);
         configStore.put("maxQueryRows", 1000);
         configStore.put("allowDbaManualTool", true);
+        configStore.put("nonProdPolicy", buildDefaultNonProdPolicy());
 
         // 默认集群执行策略：查询走从节点，执行走主节点
         ExecutionPolicyDTO defaultPolicy = ExecutionPolicyDTO.builder()
@@ -108,6 +116,138 @@ public class SystemConfigService {
         }
     }
 
+    @PostConstruct
+    public void loadPersistedPolicies() {
+        File file = new File(NON_PROD_POLICY_FILE);
+        if (file.isFile()) {
+            try {
+                NonProdGovernancePolicyDTO loaded = objectMapper.readValue(file, NonProdGovernancePolicyDTO.class);
+                if (loaded != null) {
+                    configStore.put("nonProdPolicy", sanitizeNonProdPolicy(loaded, buildDefaultNonProdPolicy()));
+                }
+            } catch (Exception e) {
+                log.warn("Load non-prod governance policy failed, using defaults: {}", e.getMessage());
+            }
+        }
+    }
+
+    public static NonProdGovernancePolicyDTO buildDefaultNonProdPolicy() {
+        return NonProdGovernancePolicyDTO.builder()
+                .autoApproveNonProdEnabled(false)
+                .recordClientChangesEnabled(true)
+                .recordOnlyMode(false)
+                .blockOnAuditError(true)
+                .autoApproveEnvs(new ArrayList<>(List.of("DEV", "SIT", "UAT", "TEST", "LOCAL")))
+                .defaultReasonTemplate("[{env}][{op}] 变更 {tables}（{count} 条语句）")
+                .updateTime(java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")))
+                .build();
+    }
+
+    public NonProdGovernancePolicyDTO getNonProdPolicy() {
+        Object val = configStore.get("nonProdPolicy");
+        if (val instanceof NonProdGovernancePolicyDTO dto) {
+            return dto;
+        }
+        NonProdGovernancePolicyDTO def = buildDefaultNonProdPolicy();
+        configStore.put("nonProdPolicy", def);
+        return def;
+    }
+
+    public synchronized NonProdGovernancePolicyDTO updateNonProdPolicy(NonProdGovernancePolicyDTO incoming) {
+        NonProdGovernancePolicyDTO base = getNonProdPolicy();
+        NonProdGovernancePolicyDTO updated = sanitizeNonProdPolicy(incoming, base);
+        updated.setUpdateTime(java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+        configStore.put("nonProdPolicy", updated);
+        persistNonProdPolicy(updated);
+        log.info("Updated non-prod governance policy: autoApprove={}, recordClient={}, recordOnly={}, envs={}",
+                updated.getAutoApproveNonProdEnabled(), updated.getRecordClientChangesEnabled(),
+                updated.getRecordOnlyMode(), updated.getAutoApproveEnvs());
+        return updated;
+    }
+
+    /**
+     * 仅当管理员显式开启全局非生产免审且目标环境属于合法非生产环境（DEV/SIT/UAT/TEST/LOCAL）时返回 true。
+     * PROD / PRE / STAGE 永远返回 false。
+     */
+    public boolean isGlobalNonProdAutoApprove(String env) {
+        if (!DeployEnv.isNonProd(env)) {
+            return false;
+        }
+        NonProdGovernancePolicyDTO p = getNonProdPolicy();
+        if (!Boolean.TRUE.equals(p.getAutoApproveNonProdEnabled())) {
+            return false;
+        }
+        return containsEnv(p.getAutoApproveEnvs(), env);
+    }
+
+    /**
+     * 判断指定非生产环境是否允许客户端直连执行后自动上报「默认审核通过（仅留存修改记录）」。
+     * PROD / PRE / STAGE 永远返回 false。
+     */
+    public boolean isNonProdRecordAllowed(String env) {
+        if (!DeployEnv.isNonProd(env)) {
+            return false;
+        }
+        NonProdGovernancePolicyDTO p = getNonProdPolicy();
+        if (!Boolean.TRUE.equals(p.getRecordClientChangesEnabled())) {
+            return false;
+        }
+        return containsEnv(p.getAutoApproveEnvs(), env);
+    }
+
+    private static boolean containsEnv(List<String> envs, String target) {
+        if (envs == null || target == null) return false;
+        String norm = target.trim().toUpperCase(Locale.ROOT);
+        for (String e : envs) {
+            if (e != null && e.trim().toUpperCase(Locale.ROOT).equals(norm)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static NonProdGovernancePolicyDTO sanitizeNonProdPolicy(NonProdGovernancePolicyDTO in, NonProdGovernancePolicyDTO base) {
+        if (in == null) return base;
+        List<String> rawEnvs = in.getAutoApproveEnvs() != null ? in.getAutoApproveEnvs() : base.getAutoApproveEnvs();
+        LinkedHashSet<String> cleanEnvs = new LinkedHashSet<>();
+        if (rawEnvs != null) {
+            for (String e : rawEnvs) {
+                if (e != null && DeployEnv.isNonProd(e)) {
+                    cleanEnvs.add(e.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+        }
+        String tpl = (in.getDefaultReasonTemplate() != null && !in.getDefaultReasonTemplate().trim().isEmpty())
+                ? in.getDefaultReasonTemplate().trim()
+                : base.getDefaultReasonTemplate();
+        return NonProdGovernancePolicyDTO.builder()
+                .autoApproveNonProdEnabled(in.getAutoApproveNonProdEnabled() != null
+                        ? in.getAutoApproveNonProdEnabled() : Boolean.TRUE.equals(base.getAutoApproveNonProdEnabled()))
+                .recordClientChangesEnabled(in.getRecordClientChangesEnabled() != null
+                        ? in.getRecordClientChangesEnabled() : Boolean.TRUE.equals(base.getRecordClientChangesEnabled()))
+                .recordOnlyMode(in.getRecordOnlyMode() != null
+                        ? in.getRecordOnlyMode() : Boolean.TRUE.equals(base.getRecordOnlyMode()))
+                .blockOnAuditError(in.getBlockOnAuditError() != null
+                        ? in.getBlockOnAuditError() : Boolean.TRUE.equals(base.getBlockOnAuditError()))
+                .autoApproveEnvs(new ArrayList<>(cleanEnvs))
+                .defaultReasonTemplate(tpl)
+                .updateTime(base.getUpdateTime())
+                .build();
+    }
+
+    private void persistNonProdPolicy(NonProdGovernancePolicyDTO dto) {
+        try {
+            File file = new File(NON_PROD_POLICY_FILE);
+            File parent = file.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(file, dto);
+        } catch (Exception e) {
+            log.warn("Persist non-prod governance policy failed: {}", e.getMessage());
+        }
+    }
+
     @Data
     @lombok.Builder
     @lombok.NoArgsConstructor
@@ -167,5 +307,26 @@ public class SystemConfigService {
         private Boolean enforceDryRun;
         private Boolean requireBackup;
         private Integer maxQueryRows;
+    }
+
+    @Data
+    @lombok.Builder
+    @lombok.NoArgsConstructor
+    @lombok.AllArgsConstructor
+    public static class NonProdGovernancePolicyDTO {
+        /** 是否开启全局非生产环境（DEV/SIT/UAT/TEST）默认审核通过 */
+        private Boolean autoApproveNonProdEnabled;
+        /** 是否允许本地桌面客户端在非生产环境执行变更后上报默认通过的留痕记录 */
+        private Boolean recordClientChangesEnabled;
+        /** 非生产环境免审通过后是否仅留存变更记录（不重复执行，适合客户端直连或留痕归档场景） */
+        private Boolean recordOnlyMode;
+        /** 非生产环境命中阻断级 SQL 规范错误（如无 WHERE 全表删除、DROP DATABASE）时是否仍然拦截 */
+        private Boolean blockOnAuditError;
+        /** 允许自动审核通过的非生产环境列表（服务端强制过滤，绝不允许 PROD/PRE/STAGE） */
+        private List<String> autoApproveEnvs;
+        /** 客户端一键提交审核默认变更说明模板 */
+        private String defaultReasonTemplate;
+        /** 最近更新时间 */
+        private String updateTime;
     }
 }

@@ -867,7 +867,9 @@ impl AppState {
             }
         }
         // 严禁在 DBeaver 导出等场景泄露 Pacer 服务端会话令牌
-        merged.retain(|k, _| !k.starts_with("__pacer_server_"));
+        merged.retain(|k, _| {
+            !k.starts_with("__pacer_server_") && !k.starts_with("__pacer_plugin_")
+        });
         merged
     }
 
@@ -3052,6 +3054,8 @@ pub async fn export_connections_xlsx_cmd(
             };
             let env_str = match p.env {
                 EnvLevel::Dev => "DEV",
+                EnvLevel::Sit => "SIT",
+                EnvLevel::Uat => "UAT",
                 EnvLevel::Test => "TEST",
                 EnvLevel::Prod => "PROD",
                 EnvLevel::Unknown => "UNKNOWN",
@@ -3696,6 +3700,64 @@ pub struct PluginSqlRule {
     pub message: String,
 }
 
+fn default_governance_kind() -> String {
+    "pacer".to_string()
+}
+
+fn default_auth_header() -> String {
+    "Authorization".to_string()
+}
+
+fn default_auth_scheme() -> String {
+    "Bearer".to_string()
+}
+
+fn default_token_json_path() -> String {
+    "data.token".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GovernanceProviderConfig {
+    /// "pacer" (native Pacer server) | "http-webhook" (custom third-party approval/audit platform)
+    #[serde(default = "default_governance_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub server_url: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_lan_http: bool,
+    /// Endpoint paths used by custom `http-webhook` external systems
+    #[serde(default)]
+    pub login_path: Option<String>,
+    #[serde(default)]
+    pub audit_path: Option<String>,
+    #[serde(default)]
+    pub submit_path: Option<String>,
+    #[serde(default)]
+    pub list_tickets_path: Option<String>,
+    #[serde(default)]
+    pub record_change_path: Option<String>,
+    /// Auth header formatting for custom HTTP plugins
+    #[serde(default = "default_auth_header")]
+    pub auth_header_name: String,
+    #[serde(default = "default_auth_scheme")]
+    pub auth_scheme: String,
+    #[serde(default = "default_token_json_path")]
+    pub token_json_path: String,
+    /// Optional default form templates & non-prod auto-approve overrides
+    #[serde(default)]
+    pub default_reason_template: Option<String>,
+    #[serde(default)]
+    pub default_ticket_type: Option<String>,
+    #[serde(default)]
+    pub auto_approve_envs: Vec<String>,
+    #[serde(default)]
+    pub auto_record_non_prod_direct: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPluginManifest {
@@ -3713,6 +3775,8 @@ pub struct LocalPluginManifest {
     pub snippets: Vec<PluginSnippetItem>,
     #[serde(default)]
     pub sql_rules: Vec<PluginSqlRule>,
+    #[serde(default)]
+    pub governance_provider: Option<GovernanceProviderConfig>,
     #[serde(default)]
     pub manifest_path: String,
 }
@@ -3869,11 +3933,85 @@ pub async fn create_sample_plugin_cmd(
                     pattern: "TRUNCATE TABLE".to_string(),
                     message: "团队规范插件拦截：禁止直接执行 TRUNCATE TABLE，请先备份数据或提交变更审批。".to_string(),
                 }],
+                governance_provider: None,
                 manifest_path: String::new(),
             };
             let json = serde_json::to_string_pretty(&sample).map_err(|e| e.to_string())?;
             std::fs::write(&manifest_file, json).map_err(|e| e.to_string())?;
         }
+        Ok(scan_plugins_dir(&plugins_root))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn sanitize_plugin_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("custom-governance-{}", chrono::Local::now().timestamp())
+    } else {
+        trimmed
+    }
+}
+
+pub async fn toggle_local_plugin_cmd(
+    state: &AppState,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<Vec<LocalPluginManifest>, String> {
+    let plugins_root = state.storage_dir.join("plugins");
+    tokio::task::spawn_blocking(move || {
+        let list = scan_plugins_dir(&plugins_root);
+        let target = list
+            .into_iter()
+            .find(|p| p.id == plugin_id)
+            .ok_or_else(|| format!("未找到插件: {plugin_id}"))?;
+        let manifest_path = PathBuf::from(&target.manifest_path);
+        let mut updated = target;
+        updated.enabled = enabled;
+        let path_copy = updated.manifest_path.clone();
+        updated.manifest_path = String::new();
+        let json = serde_json::to_string_pretty(&updated).map_err(|e| e.to_string())?;
+        write_atomic_restricted_file(&manifest_path, json.as_bytes())
+            .map_err(|e| format!("写入插件清单失败 ({path_copy}): {e}"))?;
+        Ok(scan_plugins_dir(&plugins_root))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub async fn save_governance_plugin_cmd(
+    state: &AppState,
+    mut manifest: LocalPluginManifest,
+) -> Result<Vec<LocalPluginManifest>, String> {
+    let plugins_root = state.storage_dir.join("plugins");
+    tokio::task::spawn_blocking(move || {
+        let safe_id = sanitize_plugin_id(&manifest.id);
+        manifest.id = safe_id.clone();
+        if manifest.name.trim().is_empty() {
+            return Err("插件名称不能为空".to_string());
+        }
+        if manifest.version.trim().is_empty() {
+            manifest.version = "1.0.0".to_string();
+        }
+        let plugin_dir = plugins_root.join(&safe_id);
+        std::fs::create_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
+        let manifest_file = plugin_dir.join("pacer-plugin.json");
+        manifest.manifest_path = String::new();
+        let json = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+        write_atomic_restricted_file(&manifest_file, json.as_bytes())?;
         Ok(scan_plugins_dir(&plugins_root))
     })
     .await

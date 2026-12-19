@@ -2095,9 +2095,11 @@ function runImportLiveTemplates() {
           <div class="conn-row">
             <label class="conn-row-label">{{ t('connEnv') }}:</label>
             <select v-model="connForm.env" class="field">
-              <option value="DEV">DEV（开发环境 · 绿色标签条）</option>
-              <option value="TEST">TEST / UAT（测试环境 · 琥珀色标签条）</option>
-              <option value="PROD">PROD（生产环境 · 红色高危写拦截）</option>
+              <option value="DEV">DEV（开发环境 · 绿色标签条 · 支持免审留痕）</option>
+              <option value="SIT">SIT（集成测试环境 · 琥珀色标签条 · 支持免审留痕）</option>
+              <option value="UAT">UAT（用户验收环境 · 琥珀色标签条 · 支持免审留痕）</option>
+              <option value="TEST">TEST（测试环境 · 琥珀色标签条 · 支持免审留痕）</option>
+              <option value="PROD">PROD（生产环境 · 红色高危写拦截 · 强制审批）</option>
             </select>
           </div>
 
