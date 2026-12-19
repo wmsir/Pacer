@@ -53,6 +53,17 @@ jobs:
         run: |
           cd backend
           mvn -B test --file pom.xml
+      - name: Package backend jar
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        run: |
+          cd backend
+          mvn -B -DskipTests package --file pom.xml
+      - name: Upload backend jar artifact
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: actions/upload-artifact@v4
+        with:
+          name: pacer-backend-jar
+          path: backend/target/wmdb-backend-*.jar
 
   build-frontend:
     name: Frontend (Vue 3 + TypeScript + Vite)

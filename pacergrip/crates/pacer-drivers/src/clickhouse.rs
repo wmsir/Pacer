@@ -1156,6 +1156,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
 
         let ch = ClickHouseBackend::connect(&cfg, Some("pass")).await.unwrap();
@@ -1319,6 +1324,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let _ro = ClickHouseBackend::connect(&cfg, None).await.unwrap();
         let headers = captured.lock().unwrap();

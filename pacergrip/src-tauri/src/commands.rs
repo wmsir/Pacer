@@ -1011,6 +1011,133 @@ pub async fn pick_jdbc_driver_jar(
     state.approve_dialog_path("openFile", &pb).map(Some)
 }
 
+// ============================================================================
+// Local External Drivers Directory (JDBC / ODBC Direct Bridge) Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn local_drivers_overview(
+    state: State<'_, AppState>,
+) -> Result<rt::LocalDriverOverviewDto, String> {
+    rt::local_drivers_overview_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn local_drivers_rescan(
+    state: State<'_, AppState>,
+) -> Result<rt::LocalDriverOverviewDto, String> {
+    rt::local_drivers_rescan_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn local_drivers_set_config(
+    state: State<'_, AppState>,
+    drivers_dir: Option<String>,
+    custom_java_home: Option<String>,
+) -> Result<rt::LocalDriverOverviewDto, String> {
+    rt::local_drivers_set_config_cmd(&state, drivers_dir, custom_java_home).await
+}
+
+#[tauri::command]
+pub async fn local_drivers_import_jar(
+    state: State<'_, AppState>,
+    source_path: String,
+    db_type: Option<String>,
+    driver_class_name: Option<String>,
+) -> Result<rt::LocalDriverOverviewDto, String> {
+    rt::local_drivers_import_jar_cmd(&state, source_path, db_type, driver_class_name).await
+}
+
+#[tauri::command]
+pub async fn local_drivers_delete_jar(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<rt::LocalDriverOverviewDto, String> {
+    rt::local_drivers_delete_jar_cmd(&state, file_name).await
+}
+
+#[tauri::command]
+pub async fn local_drivers_bind_engine(
+    state: State<'_, AppState>,
+    db_type: String,
+    mode: String,
+    jar_file_name: Option<String>,
+    driver_class_name: Option<String>,
+    odbc_driver_name: Option<String>,
+    odbc_connection_string: Option<String>,
+) -> Result<rt::LocalDriverOverviewDto, String> {
+    rt::local_drivers_bind_engine_cmd(
+        &state,
+        db_type,
+        mode,
+        jar_file_name,
+        driver_class_name,
+        odbc_driver_name,
+        odbc_connection_string,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn local_drivers_test(
+    state: State<'_, AppState>,
+    db_type: String,
+    mode: String,
+    jar_file_name: Option<String>,
+    driver_class_name: Option<String>,
+    odbc_driver_name: Option<String>,
+    odbc_connection_string: Option<String>,
+    jdbc_url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<rt::LocalDriverTestResultDto, String> {
+    rt::local_drivers_test_cmd(
+        &state,
+        db_type,
+        mode,
+        jar_file_name,
+        driver_class_name,
+        odbc_driver_name,
+        odbc_connection_string,
+        jdbc_url,
+        username,
+        password,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn local_drivers_open_dir(state: State<'_, AppState>) -> Result<String, String> {
+    rt::local_drivers_open_dir_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pick_local_drivers_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut builder = app.dialog().file();
+    if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.set_title(t);
+    }
+    let (tx, rx) = oneshot::channel();
+    builder.pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(dir_path) = rx
+        .await
+        .map_err(|e| format!("等待系统目录选择对话框失败: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let pb = dir_path
+        .into_path()
+        .map_err(|e| format!("所选路径不是有效本地文件系统目录: {e}"))?;
+    state.approve_dialog_path("openDir", &pb).map(Some)
+}
+
 #[cfg(target_os = "windows")]
 fn read_windows_install_locale() -> Option<String> {
     use std::ffi::OsString;
@@ -1178,4 +1305,70 @@ pub fn get_initial_locale_cmd() -> Option<String> {
         }
     }
     detect_os_locale()
+}
+
+// ============================================================================
+// AI MCP Server Mode & High-Risk SQL Security Policy Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn mcp_get_status(state: State<'_, AppState>) -> Result<rt::McpStatusDto, String> {
+    rt::mcp_get_status_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn mcp_save_config(
+    state: State<'_, AppState>,
+    config: rt::McpServerConfigDto,
+) -> Result<rt::McpStatusDto, String> {
+    rt::mcp_save_config_cmd(&state, config).await
+}
+
+#[tauri::command]
+pub async fn mcp_start_server(state: State<'_, AppState>) -> Result<rt::McpStatusDto, String> {
+    rt::mcp_start_server_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn mcp_stop_server(state: State<'_, AppState>) -> Result<rt::McpStatusDto, String> {
+    rt::mcp_stop_server_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn mcp_regenerate_token(state: State<'_, AppState>) -> Result<rt::McpStatusDto, String> {
+    rt::mcp_regenerate_token_cmd(&state).await
+}
+
+#[tauri::command]
+pub fn mcp_evaluate_sql(
+    state: State<'_, AppState>,
+    sql: String,
+    db_type: String,
+    env: Option<String>,
+    read_only: Option<bool>,
+    policy: Option<rt::McpPolicyConfigDto>,
+) -> Result<rt::McpPolicyEvalResultDto, String> {
+    rt::mcp_evaluate_sql_cmd(&state, sql, db_type, env, read_only, policy)
+}
+
+#[tauri::command]
+pub fn mcp_list_audit_logs(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    decision: Option<String>,
+) -> Result<Vec<rt::McpAuditEntryDto>, String> {
+    rt::mcp_list_audit_logs_cmd(&state, limit, decision)
+}
+
+#[tauri::command]
+pub fn mcp_clear_audit_logs(state: State<'_, AppState>) -> Result<usize, String> {
+    rt::mcp_clear_audit_logs_cmd(&state)
+}
+
+#[tauri::command]
+pub async fn mcp_apply_preset(
+    state: State<'_, AppState>,
+    preset: String,
+) -> Result<rt::McpStatusDto, String> {
+    rt::mcp_apply_preset_cmd(&state, preset).await
 }

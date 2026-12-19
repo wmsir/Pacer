@@ -935,7 +935,7 @@
     "搜索日志或报错...": "Günlük veya hata ara...",
     "搜索缩写词、说明或 SQL...": "Kısaltma, açıklama veya SQL ara...",
     "操作": "İşlemler",
-    "操作系统信任库 (System)": "İşletim Sistemi Güven Deposu (System)",
+    "操作系统信任库 (System)": "İşletim Sistemi Güven Deposu",
     "支持 MySQL/PostgreSQL/SQLite 自动方言建表与分批高效迁移数据": "MySQL/PostgreSQL/SQLite otomatik lehçe DDL ve yüksek verimli toplu geçişi destekler",
     "收起详情": "Ayrıntıları Gizle",
     "放大编辑器字号": "Düzenleyici yazı tipi boyutunu büyüt",
@@ -977,7 +977,7 @@
     "无": "Yok",
     "日志模式": "Günlük Modu",
     "时间": "Zaman",
-    "明亮清爽 IntelliJ Light 界面与编辑器配色": "Net IntelliJ Light arayüz ve düzenleyici teması",
+    "明亮清爽 IntelliJ Light 界面与编辑器配色": "Ferah açık arayüz ve düzenleyici renk teması",
     "映射到目标表列": "Hedef Sütuna Eşle",
     "显示 / 隐藏私钥密码": "Özel anahtar parolasını göster / gizle",
     "显示 / 隐藏结果列（支持宽表快速筛选）": "Sonuç sütunlarını göster / gizle (geniş tablolar için hızlı filtre)",
@@ -1202,7 +1202,7 @@
     "紫色 · 备库/只读": "Mor · Replikasyon / Salt Okunur",
     "累计查询次数": "Toplam Sorgu",
     "红色 · PROD 生产": "Kırmızı · PROD",
-    "经典深色 Darcula 界面与编辑器配色": "Klasik koyu Darcula arayüzü ve düzenleyici renk şeması",
+    "经典深色 Darcula 界面与编辑器配色": "Klasik koyu arayüz ve düzenleyici renk teması",
     "绑定值（空值按 NULL）": "Değer bağla (boş olanlar NULL olarak)",
     "绑定目录:": "Bağlı dizin:",
     "结果集": "Sonuç",
@@ -1969,6 +1969,14 @@
     "打开编辑器": "Open in Editor",
     "仅置顶收藏": "Pinned Only",
     "缩写": "Templates",
-    "快存": "Quick Save"
+    "快存": "Quick Save",
+    "快捷键配置": "Kısayol Ayarları",
+    "快捷键配置...": "Kısayol Ayarları...",
+    "隐私政策与用户协议...": "Gizlilik Politikası ve Kullanım Koşulları...",
+    "隐私政策与用户协议": "Gizlilik Politikası ve Kullanım Koşulları",
+    "合规摘要": "Özet",
+    "《隐私政策》全文": "Gizlilik Politikası",
+    "《用户协议》全文": "Kullanım Koşulları",
+    "撤回隐私同意": "Gizlilik Onayını Geri Çek"
   }
 }

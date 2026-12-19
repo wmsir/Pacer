@@ -5,9 +5,13 @@ import {
   discoverDbeaver,
   getDirectConfig,
   getHybridProxyInfo,
+  getLocalDriverBadgeInfo,
   getPacerManagedInfo,
+  isNativeRuntime,
   isServerProxiedProfile,
   listDatabasesDraft,
+  localDriversOverview,
+  normalizeLocalDbType,
   parsePacerError,
   pickCertificateOrKeyFile,
   pickDbeaverFolder,
@@ -20,6 +24,10 @@ import {
   type DatabaseMeta,
   type DbeaverDiscoveryItem,
   type EnvLevel,
+  type LocalDriverEngineBindingDto,
+  type LocalDriverJarDto,
+  type LocalDriverOverviewDto,
+  type LocalDriverOverrideMode,
   type PacerSessionDto,
   type ProjectDraft,
   type RiskLevel,
@@ -139,6 +147,7 @@ const props = defineProps<{
   engineKey?: string;
   connections?: ConnectionProfile[];
   pacerSession?: PacerSessionDto | null;
+  localDriversVersion?: number;
   connHealthByProfile?: Record<
     string,
     { status: 'ok' | 'error' | 'testing'; message?: string; latencyMs?: number }
@@ -149,6 +158,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'open-pacer-server', section?: 'overview' | 'drivers'): void;
+  (e: 'open-local-drivers', dbType?: string): void;
   (e: 'save-project', draft: ProjectDraft): void;
   (e: 'delete-project', projectId: string): void;
   (e: 'execute-grid-sql', payload: GridMutationPreviewPayload, editedSql: string): void;
@@ -327,6 +337,12 @@ const connForm = reactive<{
   // Pacer Server Proxy Routing
   useServerProxy: boolean;
   pacerInstanceId: number | null;
+  // Local External Driver Override (JDBC / ODBC)
+  driverOverrideMode: LocalDriverOverrideMode;
+  externalDriverJar: string;
+  externalDriverClass: string;
+  odbcDriverName: string;
+  odbcConnectionString: string;
 }>({
   id: null,
   projectId: '',
@@ -383,6 +399,11 @@ const connForm = reactive<{
   advancedProps: [],
   useServerProxy: false,
   pacerInstanceId: null,
+  driverOverrideMode: 'auto',
+  externalDriverJar: '',
+  externalDriverClass: '',
+  odbcDriverName: '',
+  odbcConnectionString: '',
 });
 
 const isSqliteEngine = computed(() => connForm.dbType === 'sqlite');
@@ -391,6 +412,136 @@ const isPacerConnected = computed(() => Boolean(props.pacerSession?.connected));
 const isServerRecommendedEngine = computed(() =>
   ['oracle', 'dameng', 'mongoDb'].includes(connForm.dbType),
 );
+const supportsLocalExternalDriver = computed(
+  () => !isSqliteEngine.value && !isRedisEngine.value && connForm.dbType !== 'mongoDb',
+);
+const canonicalConnDbType = computed(() => normalizeLocalDbType(connForm.dbType));
+
+const localDriverOverview = ref<LocalDriverOverviewDto | null>(null);
+const localOdbcManualInput = ref(false);
+
+async function loadLocalDriverOverview() {
+  if (!isNativeRuntime()) return;
+  try {
+    localDriverOverview.value = await localDriversOverview();
+  } catch {
+    // Non-fatal in pure browser or older runtime
+  }
+}
+
+const currentGlobalEngineBinding = computed<LocalDriverEngineBindingDto | null>(() => {
+  const list = localDriverOverview.value?.engines ?? [];
+  const target = canonicalConnDbType.value;
+  if (!target) return null;
+  return list.find((e) => normalizeLocalDbType(e.dbType) === target) ?? null;
+});
+
+const currentEngineHasBuiltin = computed(() => {
+  if (currentGlobalEngineBinding.value) {
+    return currentGlobalEngineBinding.value.hasBuiltinDirect;
+  }
+  return !['oracle', 'dameng', 'mongoDb'].includes(connForm.dbType);
+});
+
+const hasConfiguredLocalExternal = computed(() => {
+  if (!supportsLocalExternalDriver.value) return false;
+  if (connForm.driverOverrideMode === 'jdbc' || connForm.driverOverrideMode === 'odbc') {
+    return true;
+  }
+  if (connForm.driverOverrideMode === 'auto' && currentGlobalEngineBinding.value) {
+    const b = currentGlobalEngineBinding.value;
+    return (b.mode === 'jdbc' || b.mode === 'odbc') && b.status === 'READY';
+  }
+  return false;
+});
+
+const globalBindingSummaryText = computed(() => {
+  const b = currentGlobalEngineBinding.value;
+  if (!b) {
+    return currentEngineHasBuiltin.value
+      ? '当前全局：使用客户端内置直连通道'
+      : '当前全局尚未配置本地外置驱动，可在「本地驱动目录」中放入官方 JDBC (.jar) 或选用系统 ODBC 驱动';
+  }
+  if (b.mode === 'jdbc') {
+    return `当前全局：本地 JDBC 接管${b.jarFileName ? ` (${b.jarFileName})` : ''}${b.status !== 'READY' && b.statusMessage ? ` · ${b.statusMessage}` : ''}`;
+  }
+  if (b.mode === 'odbc') {
+    return `当前全局：本地 ODBC 接管${b.odbcDriverName ? ` (${b.odbcDriverName})` : ''}${b.status !== 'READY' && b.statusMessage ? ` · ${b.statusMessage}` : ''}`;
+  }
+  return b.hasBuiltinDirect
+    ? '当前全局：内置直连（可在「本地驱动目录」统一切换为外置 JDBC / ODBC）'
+    : '当前全局尚未配置外置驱动（请点击右侧「管理本地驱动目录」配置 JDBC / ODBC，或切换至 Pacer 服务端纳管代理）';
+});
+
+function localJarMatchesConnEngine(jar: LocalDriverJarDto): boolean {
+  const target = canonicalConnDbType.value;
+  if (!target) return false;
+  if (jar.boundDbTypes.some((t) => normalizeLocalDbType(t) === target)) return true;
+  return jar.detectedDrivers.some((d) =>
+    d.inferredDbTypes.some((t) => normalizeLocalDbType(t) === target),
+  );
+}
+
+const sortedLocalJarsForConn = computed<LocalDriverJarDto[]>(() => {
+  const jars = localDriverOverview.value?.jars ?? [];
+  return [...jars].sort((a, b) => {
+    const am = localJarMatchesConnEngine(a) ? 1 : 0;
+    const bm = localJarMatchesConnEngine(b) ? 1 : 0;
+    if (am !== bm) return bm - am;
+    return a.fileName.localeCompare(b.fileName);
+  });
+});
+
+const selectedLocalJarClasses = computed<string[]>(() => {
+  const jarName = connForm.externalDriverJar.trim();
+  if (!jarName) return [];
+  const jar = (localDriverOverview.value?.jars ?? []).find((j) => j.fileName === jarName);
+  if (!jar) return [];
+  const target = canonicalConnDbType.value;
+  return [...jar.detectedDrivers]
+    .sort((a, b) => {
+      const am = a.inferredDbTypes.some((t) => normalizeLocalDbType(t) === target) ? 1 : 0;
+      const bm = b.inferredDbTypes.some((t) => normalizeLocalDbType(t) === target) ? 1 : 0;
+      return bm - am;
+    })
+    .map((d) => d.className);
+});
+
+const discoveredOdbcDrivers = computed(() => localDriverOverview.value?.env.odbcDrivers ?? []);
+
+function onConnDriverOverrideModeChange() {
+  if (connForm.driverOverrideMode === 'jdbc' && !connForm.externalDriverJar) {
+    const preferred =
+      currentGlobalEngineBinding.value?.jarFileName ||
+      sortedLocalJarsForConn.value.find((j) => localJarMatchesConnEngine(j))?.fileName ||
+      '';
+    if (preferred) {
+      onConnLocalJarChange(preferred);
+    }
+  } else if (connForm.driverOverrideMode === 'odbc' && !connForm.odbcDriverName) {
+    const preferred =
+      currentGlobalEngineBinding.value?.odbcDriverName ||
+      discoveredOdbcDrivers.value.find((d) =>
+        d.name.toLowerCase().includes(canonicalConnDbType.value),
+      )?.name ||
+      '';
+    if (preferred) {
+      connForm.odbcDriverName = preferred;
+    }
+  }
+}
+
+function onConnLocalJarChange(jarFileName: string) {
+  connForm.externalDriverJar = jarFileName;
+  if (!jarFileName) {
+    connForm.externalDriverClass = '';
+    return;
+  }
+  const classes = selectedLocalJarClasses.value;
+  if (classes.length > 0) {
+    connForm.externalDriverClass = classes[0];
+  }
+}
 
 interface PacerManagedOption {
   instanceId: number;
@@ -832,6 +983,34 @@ function buildDraftPayload(): ConnectionDraft {
     options: optionsConfig,
     preferServerProxy: connForm.useServerProxy,
     pacerInstanceId: connForm.pacerInstanceId,
+    driverOverrideMode:
+      !connForm.useServerProxy && supportsLocalExternalDriver.value
+        ? connForm.driverOverrideMode
+        : null,
+    externalDriverJar:
+      !connForm.useServerProxy &&
+      supportsLocalExternalDriver.value &&
+      connForm.driverOverrideMode === 'jdbc'
+        ? connForm.externalDriverJar.trim() || null
+        : null,
+    externalDriverClass:
+      !connForm.useServerProxy &&
+      supportsLocalExternalDriver.value &&
+      connForm.driverOverrideMode === 'jdbc'
+        ? connForm.externalDriverClass.trim() || null
+        : null,
+    odbcDriverName:
+      !connForm.useServerProxy &&
+      supportsLocalExternalDriver.value &&
+      connForm.driverOverrideMode === 'odbc'
+        ? connForm.odbcDriverName.trim() || null
+        : null,
+    odbcConnectionString:
+      !connForm.useServerProxy &&
+      supportsLocalExternalDriver.value &&
+      connForm.driverOverrideMode === 'odbc'
+        ? connForm.odbcConnectionString.trim() || null
+        : null,
   };
 }
 
@@ -1239,6 +1418,18 @@ function applyEditingProfileToForm(prof: ConnectionProfile | null) {
         key,
         value,
       }));
+      const rawOverride = String(cfg.driverOverrideMode ?? 'auto').trim().toLowerCase();
+      connForm.driverOverrideMode =
+        rawOverride === 'builtin' || rawOverride === 'jdbc' || rawOverride === 'odbc'
+          ? rawOverride
+          : 'auto';
+      connForm.externalDriverJar = cfg.externalDriverJar ?? '';
+      connForm.externalDriverClass = cfg.externalDriverClass ?? '';
+      connForm.odbcDriverName = cfg.odbcDriverName ?? '';
+      connForm.odbcConnectionString = cfg.odbcConnectionString ?? '';
+      localOdbcManualInput.value =
+        Boolean(connForm.odbcDriverName) &&
+        !discoveredOdbcDrivers.value.some((d) => d.name === connForm.odbcDriverName);
     } else {
       connForm.id = null;
       connForm.projectId = props.activeProjectId || props.projects[0]?.id || '';
@@ -1296,6 +1487,12 @@ function applyEditingProfileToForm(prof: ConnectionProfile | null) {
       connForm.advancedProps = [];
       connForm.useServerProxy = false;
       connForm.pacerInstanceId = null;
+      connForm.driverOverrideMode = 'auto';
+      connForm.externalDriverJar = '';
+      connForm.externalDriverClass = '';
+      connForm.odbcDriverName = '';
+      connForm.odbcConnectionString = '';
+      localOdbcManualInput.value = false;
     }
 }
 
@@ -1304,6 +1501,16 @@ watch(
   ([modal, prof]) => {
     if (modal !== 'connection') return;
     applyEditingProfileToForm(prof);
+    void loadLocalDriverOverview();
+  },
+);
+
+watch(
+  () => props.localDriversVersion,
+  () => {
+    if (props.activeModal === 'connection') {
+      void loadLocalDriverOverview();
+    }
   },
 );
 
@@ -1922,6 +2129,18 @@ function runImportLiveTemplates() {
               代理
             </span>
             <span
+              v-else-if="getLocalDriverBadgeInfo(c)"
+              class="pill"
+              :style="
+                getLocalDriverBadgeInfo(c)?.mode === 'jdbc'
+                  ? 'font-size: 9px; padding: 0 4px; flex-shrink: 0; background: var(--dev-bg); color: var(--dev)'
+                  : 'font-size: 9px; padding: 0 4px; flex-shrink: 0; background: var(--test-bg); color: var(--test)'
+              "
+              :title="getLocalDriverBadgeInfo(c)?.detail"
+            >
+              {{ getLocalDriverBadgeInfo(c)?.shortLabel }}
+            </span>
+            <span
               v-if="c.env === 'PROD' || c.env === 'TEST'"
               class="pill"
               :class="c.env === 'PROD' ? 'pill-prod' : 'pill-test'"
@@ -2055,13 +2274,18 @@ function runImportLiveTemplates() {
         <div v-if="connTab === 'general'" class="conn-rows">
           <!-- Gentle Guidance Banner for Oracle / Dameng DM8 / MongoDB -->
           <div
-            v-if="isServerRecommendedEngine && !connForm.useServerProxy"
+            v-if="isServerRecommendedEngine && !connForm.useServerProxy && !hasConfiguredLocalExternal"
             class="conn-proxy-guide-card"
           >
             <div class="conn-proxy-guide-text">
-              <strong>推荐使用 Pacer 服务端纳管代理</strong>
+              <strong>当前引擎未内置原生直连驱动 · 可任选以下方式连接</strong>
               <span>
-                当前所选引擎本地暂未内置直连驱动。通过 Pacer 服务端代理连接即可免配置本地驱动，且数据库升级时由服务端热换驱动，桌面端免重装立即生效。
+                <template v-if="supportsLocalExternalDriver">
+                  方式 ① 使用 Pacer 服务端纳管代理（免本地配置，服务端热换驱动免重装客户端）；方式 ② 在本地驱动目录放入官方 JDBC (.jar) 或选用系统 ODBC 驱动直接连接。
+                </template>
+                <template v-else>
+                  通过 Pacer 服务端纳管代理即可免配置本地驱动，且数据库升级时由服务端热换驱动，桌面端免重装立即生效。
+                </template>
               </span>
             </div>
             <div class="conn-proxy-guide-actions">
@@ -2072,7 +2296,7 @@ function runImportLiveTemplates() {
                   class="btn btn-primary btn-sm"
                   @click="switchToServerProxy(bestMatchingManagedInstance.instanceId)"
                 >
-                  一键绑定「{{ bestMatchingManagedInstance.name }}」并启用代理
+                  使用 Pacer 服务端纳管代理（推荐）
                 </button>
                 <button
                   v-else
@@ -2080,14 +2304,7 @@ function runImportLiveTemplates() {
                   class="btn btn-primary btn-sm"
                   @click="switchToServerProxy(null)"
                 >
-                  切换为服务端纳管代理
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  @click="emit('open-pacer-server', 'drivers')"
-                >
-                  查看服务端驱动
+                  使用 Pacer 服务端纳管代理（推荐）
                 </button>
               </template>
               <button
@@ -2096,7 +2313,15 @@ function runImportLiveTemplates() {
                 class="btn btn-primary btn-sm"
                 @click="emit('open-pacer-server', 'overview')"
               >
-                前往登录 Pacer 服务端
+                使用 Pacer 服务端纳管代理（推荐）
+              </button>
+              <button
+                v-if="supportsLocalExternalDriver"
+                type="button"
+                class="btn btn-sm"
+                @click="emit('open-local-drivers', canonicalConnDbType)"
+              >
+                配置本地官方 JDBC / ODBC 驱动直连
               </button>
             </div>
           </div>
@@ -2192,6 +2417,142 @@ function runImportLiveTemplates() {
                 {{ opt.label }}
               </option>
             </select>
+          </div>
+
+          <!-- Local Direct Driver Mode (when Local Direct channel selected) -->
+          <div
+            v-if="!connForm.useServerProxy && supportsLocalExternalDriver"
+            class="conn-local-driver-card"
+          >
+            <div class="conn-row">
+              <label class="conn-row-label">直连驱动:</label>
+              <div style="display: flex; align-items: center; gap: 6px; width: 100%">
+                <select
+                  v-model="connForm.driverOverrideMode"
+                  class="field"
+                  style="flex: 1"
+                  @change="onConnDriverOverrideModeChange"
+                >
+                  <option value="auto">跟随全局本地驱动配置</option>
+                  <option value="builtin" :disabled="!currentEngineHasBuiltin">
+                    强制内置直连{{ !currentEngineHasBuiltin ? '（该引擎暂未内置）' : '' }}
+                  </option>
+                  <option value="jdbc">指定本地 JDBC 驱动 (.jar)</option>
+                  <option value="odbc">指定本地 ODBC 驱动</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  title="打开本地驱动目录管理（导入官方 JDBC .jar 或查看系统 ODBC 驱动）"
+                  @click="emit('open-local-drivers', canonicalConnDbType)"
+                >
+                  管理本地驱动目录
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="connForm.driverOverrideMode === 'auto'"
+              class="conn-helper-hint"
+              style="padding-left: 82px; margin-top: 4px"
+            >
+              {{ globalBindingSummaryText }}
+            </div>
+
+            <template v-else-if="connForm.driverOverrideMode === 'jdbc'">
+              <div class="conn-row" style="margin-top: 7px">
+                <label class="conn-row-label">驱动包 (.jar):</label>
+                <div style="display: flex; align-items: center; gap: 6px; width: 100%">
+                  <select
+                    class="field"
+                    style="flex: 1"
+                    :value="connForm.externalDriverJar"
+                    @change="onConnLocalJarChange(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">请选择本地驱动目录中的 .jar 包...</option>
+                    <option
+                      v-for="jar in sortedLocalJarsForConn"
+                      :key="jar.fileName"
+                      :value="jar.fileName"
+                    >
+                      {{ jar.fileName }}{{ localJarMatchesConnEngine(jar) ? ' (推荐)' : '' }}{{ jar.manifestVersion ? ` · v${jar.manifestVersion}` : '' }}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    @click="emit('open-local-drivers', canonicalConnDbType)"
+                  >
+                    导入 .jar
+                  </button>
+                </div>
+              </div>
+              <div class="conn-row" style="margin-top: 6px">
+                <label class="conn-row-label">驱动类:</label>
+                <div style="width: 100%">
+                  <input
+                    v-model="connForm.externalDriverClass"
+                    list="conn-local-jdbc-classes"
+                    class="field"
+                    style="font-family: var(--font-mono)"
+                    placeholder="可选，留空自动从驱动包识别（如 oracle.jdbc.OracleDriver）"
+                  />
+                  <datalist id="conn-local-jdbc-classes">
+                    <option v-for="cls in selectedLocalJarClasses" :key="cls" :value="cls" />
+                  </datalist>
+                  <div v-if="sortedLocalJarsForConn.length === 0" class="conn-helper-hint">
+                    当前本地驱动目录尚无 .jar 文件，点击右侧「导入 .jar」即可快速添加。
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="connForm.driverOverrideMode === 'odbc'">
+              <div class="conn-row" style="margin-top: 7px">
+                <label class="conn-row-label">ODBC 驱动:</label>
+                <div style="display: flex; align-items: center; gap: 6px; width: 100%">
+                  <select
+                    v-if="discoveredOdbcDrivers.length > 0 && !localOdbcManualInput"
+                    v-model="connForm.odbcDriverName"
+                    class="field"
+                    style="flex: 1"
+                  >
+                    <option value="">请选择系统已安装的 ODBC 驱动...</option>
+                    <option
+                      v-for="drv in discoveredOdbcDrivers"
+                      :key="drv.name"
+                      :value="drv.name"
+                    >
+                      {{ drv.name }}
+                    </option>
+                  </select>
+                  <input
+                    v-else
+                    v-model="connForm.odbcDriverName"
+                    class="field"
+                    style="flex: 1"
+                    placeholder="输入系统 ODBC 驱动名（如 MySQL ODBC 9.1 Unicode Driver）"
+                  />
+                  <button
+                    v-if="discoveredOdbcDrivers.length > 0"
+                    type="button"
+                    class="btn btn-sm"
+                    @click="localOdbcManualInput = !localOdbcManualInput"
+                  >
+                    {{ localOdbcManualInput ? '选列表' : '手填' }}
+                  </button>
+                </div>
+              </div>
+              <div class="conn-row" style="margin-top: 6px">
+                <label class="conn-row-label">连接串:</label>
+                <input
+                  v-model="connForm.odbcConnectionString"
+                  class="field"
+                  style="font-family: var(--font-mono)"
+                  placeholder="可选，留空按上方主机/端口/库名自动构建 ODBC 连接串"
+                />
+              </div>
+            </template>
           </div>
 
           <!-- Connection type: default | Unix Socket | URL only -->
@@ -3035,6 +3396,20 @@ function runImportLiveTemplates() {
               @click="emit('open-pacer-server', 'overview')"
             >
               登录 Pacer 服务端
+            </button>
+            <button
+              v-if="
+                testResult &&
+                !testResult.ok &&
+                !connForm.useServerProxy &&
+                supportsLocalExternalDriver &&
+                (testResult.proxyHint || /unsupported|driver|驱动|jdbc|odbc|兼容/i.test(testResult.text))
+              "
+              class="btn btn-sm"
+              type="button"
+              @click="emit('open-local-drivers', canonicalConnDbType)"
+            >
+              配置本地驱动
             </button>
             <button
               v-if="testResult && !testResult.ok"
@@ -4534,7 +4909,8 @@ function runImportLiveTemplates() {
   flex-wrap: wrap;
   flex-shrink: 0;
 }
-.conn-channel-card {
+.conn-channel-card,
+.conn-local-driver-card {
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--bg-chrome);

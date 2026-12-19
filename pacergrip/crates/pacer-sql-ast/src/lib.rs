@@ -139,7 +139,7 @@ pub fn analyze_sql(sql: &str, db_type: &DbEngineType) -> ScriptAnalysis {
     }
 }
 
-fn dialect_for_engine(db_type: &DbEngineType) -> Box<dyn Dialect> {
+pub fn dialect_for_engine(db_type: &DbEngineType) -> Box<dyn Dialect> {
     match db_type {
         DbEngineType::MySql | DbEngineType::MariaDb | DbEngineType::TiDb | DbEngineType::OceanBase => {
             Box::new(MySqlDialect {})
@@ -1321,6 +1321,13 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
 /// dollar-quoting rules.
 pub fn split_sql_statements_for_dialect(sql: &str, db_type: &DbEngineType) -> Vec<String> {
     split_sql_statements_with_rules(sql, DialectLexRules::for_engine(db_type))
+}
+
+/// Strips SQL comments using the given database engine's lexical rules while unwrapping
+/// MySQL/MariaDB executable comments (`/*!...*/` / `/*M!...*/`) into active SQL tokens.
+/// Returns `(cleaned_sql, has_unclosed_construct)`.
+pub fn strip_sql_comments_for_dialect(sql: &str, db_type: &DbEngineType) -> (String, bool) {
+    strip_sql_comments_with_rules(sql, DialectLexRules::for_engine(db_type))
 }
 
 fn split_sql_statements_with_rules(sql: &str, rules: DialectLexRules) -> Vec<String> {

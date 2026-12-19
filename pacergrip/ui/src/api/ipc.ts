@@ -94,6 +94,8 @@ export interface ConnectionOptionsConfig {
   queryTimeoutSec?: number | null;
 }
 
+export type LocalDriverOverrideMode = 'auto' | 'builtin' | 'jdbc' | 'odbc';
+
 export interface DirectConfig {
   dbType: string | Record<string, string>;
   host?: string | null;
@@ -115,6 +117,11 @@ export interface DirectConfig {
   passwordSaveMode?: 'forever' | 'session' | 'never' | string | null;
   socketPath?: string | null;
   hasSavedPassword?: boolean;
+  driverOverrideMode?: LocalDriverOverrideMode | string | null;
+  externalDriverJar?: string | null;
+  externalDriverClass?: string | null;
+  odbcDriverName?: string | null;
+  odbcConnectionString?: string | null;
 }
 
 export interface ConnectionFingerprint {
@@ -187,6 +194,11 @@ export interface ConnectionDraft {
   options?: ConnectionOptionsConfig | null;
   preferServerProxy?: boolean | null;
   pacerInstanceId?: number | null;
+  driverOverrideMode?: LocalDriverOverrideMode | string | null;
+  externalDriverJar?: string | null;
+  externalDriverClass?: string | null;
+  odbcDriverName?: string | null;
+  odbcConnectionString?: string | null;
 }
 
 export interface DbeaverDiscoveryItem {
@@ -1757,6 +1769,84 @@ export function getEffectivePacerInstanceId(
   return null;
 }
 
+export function normalizeLocalDbType(
+  dbType: string | Record<string, string> | null | undefined,
+): string {
+  if (!dbType) return '';
+  const raw = typeof dbType === 'string' ? dbType : (Object.values(dbType)[0] ?? '');
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return '';
+  if (norm === 'dm' || norm === 'dm8' || norm.includes('dameng')) return 'dameng';
+  if (norm === 'pg' || norm === 'postgres' || norm.includes('postgresql')) return 'postgresql';
+  if (norm === 'kingbase8' || norm.includes('kingbase')) return 'kingbase';
+  if (norm === 'mssql' || norm.includes('sqlserver')) return 'sqlserver';
+  if (norm.includes('opengauss') || norm === 'gauss') return 'opengauss';
+  if (norm.includes('mariadb')) return 'mariadb';
+  if (norm.includes('tidb')) return 'tidb';
+  if (norm.includes('oceanbase')) return 'oceanbase';
+  if (norm.includes('clickhouse')) return 'clickhouse';
+  if (norm.includes('oracle')) return 'oracle';
+  if (norm.includes('mysql')) return 'mysql';
+  if (norm.includes('mongo')) return 'mongodb';
+  if (norm.includes('sqlite')) return 'sqlite';
+  if (norm.includes('redis')) return 'redis';
+  return norm;
+}
+
+export interface LocalDriverBadgeInfo {
+  mode: 'jdbc' | 'odbc';
+  label: string;
+  shortLabel: string;
+  detail: string;
+}
+
+export function getLocalDriverOverrideMode(
+  profile: ConnectionProfile | null | undefined,
+): LocalDriverOverrideMode | null {
+  if (!profile || isServerProxiedProfile(profile)) return null;
+  const cfg = getDirectConfig(profile) as Record<string, unknown>;
+  const raw = String(cfg.driverOverrideMode ?? cfg.driver_override_mode ?? '')
+    .trim()
+    .toLowerCase();
+  if (raw === 'jdbc' || raw === 'odbc' || raw === 'builtin' || raw === 'auto') {
+    return raw;
+  }
+  return null;
+}
+
+export function getLocalDriverBadgeInfo(
+  profile: ConnectionProfile | null | undefined,
+): LocalDriverBadgeInfo | null {
+  const mode = getLocalDriverOverrideMode(profile);
+  if (mode !== 'jdbc' && mode !== 'odbc') return null;
+  const cfg = getDirectConfig(profile) as Record<string, unknown>;
+  if (mode === 'jdbc') {
+    const jar = String(cfg.externalDriverJar ?? cfg.external_driver_jar ?? '').trim();
+    const cls = String(cfg.externalDriverClass ?? cfg.external_driver_class ?? '').trim();
+    const suffix = [jar, cls].filter(Boolean).join(' · ');
+    return {
+      mode: 'jdbc',
+      label: '本地 JDBC',
+      shortLabel: 'JDBC',
+      detail: suffix
+        ? `本地外置 JDBC 驱动接管直连：${suffix}`
+        : '本地外置 JDBC 驱动接管直连（跟随驱动目录匹配）',
+    };
+  }
+  const drv = String(cfg.odbcDriverName ?? cfg.odbc_driver_name ?? '').trim();
+  const connStr = String(cfg.odbcConnectionString ?? cfg.odbc_connection_string ?? '').trim();
+  return {
+    mode: 'odbc',
+    label: '本地 ODBC',
+    shortLabel: 'ODBC',
+    detail: drv
+      ? `系统 ODBC 驱动接管直连：${drv}`
+      : connStr
+        ? '系统 ODBC 自定义连接串接管直连'
+        : '系统 ODBC 驱动接管直连',
+  };
+}
+
 export interface ParsedPacerError {
   kind: 'auth' | 'permission' | 'approval' | 'network' | 'api' | 'proxy_recommended' | 'unknown';
   code?: string;
@@ -2526,4 +2616,347 @@ export async function pickJdbcDriverJar(): Promise<string | null> {
     ]);
   }
   return tauriInvoke<string | null>('pick_jdbc_driver_jar');
+}
+
+// ==================== Local External Driver Directory (JDBC / ODBC) ====================
+
+export interface LocalOdbcDriverDto {
+  name: string;
+  platform: string;
+  attributes?: Record<string, string> | string | null;
+}
+
+export interface LocalOdbcDsnDto {
+  name: string;
+  driver?: string | null;
+  scope: string;
+}
+
+export interface LocalDriverEnvDto {
+  javaAvailable: boolean;
+  javacAvailable: boolean;
+  javaExecutable?: string | null;
+  javaVersion?: string | null;
+  customJavaHome?: string | null;
+  odbcBridgeAvailable: boolean;
+  odbcBridgeKind: string;
+  odbcDrivers: LocalOdbcDriverDto[];
+  odbcDsns: LocalOdbcDsnDto[];
+}
+
+export interface LocalDetectedJdbcDriverDto {
+  className: string;
+  inferredDbTypes: string[];
+}
+
+export interface LocalDriverJarDto {
+  fileName: string;
+  fullPath: string;
+  sizeBytes: number;
+  sha256: string;
+  modifiedAt?: string | null;
+  manifestVersion?: string | null;
+  detectedDrivers: LocalDetectedJdbcDriverDto[];
+  boundDbTypes: string[];
+}
+
+export interface LocalDriverEngineBindingDto {
+  dbType: string;
+  displayName: string;
+  hasBuiltinDirect: boolean;
+  mode: 'builtin' | 'jdbc' | 'odbc' | string;
+  jarFileName?: string | null;
+  driverClassName?: string | null;
+  odbcDriverName?: string | null;
+  odbcConnectionString?: string | null;
+  status: 'READY' | 'NEEDS_RUNTIME' | 'MISSING' | string;
+  statusMessage: string;
+}
+
+export interface LocalDriverOverviewDto {
+  driversDir: string;
+  isCustomDir: boolean;
+  env: LocalDriverEnvDto;
+  jars: LocalDriverJarDto[];
+  engines: LocalDriverEngineBindingDto[];
+  lastScannedAt?: string | null;
+}
+
+export interface LocalDriverTestResultDto {
+  success: boolean;
+  mode: string;
+  dbType: string;
+  driverInfo?: string | null;
+  serverVersion?: string | null;
+  latencyMs: number;
+  message: string;
+}
+
+export async function localDriversOverview(): Promise<LocalDriverOverviewDto> {
+  assertTauri();
+  return invoke('local_drivers_overview');
+}
+
+export async function localDriversRescan(): Promise<LocalDriverOverviewDto> {
+  assertTauri();
+  return invoke('local_drivers_rescan');
+}
+
+export async function localDriversSetConfig(opts: {
+  driversDir?: string | null;
+  customJavaHome?: string | null;
+}): Promise<LocalDriverOverviewDto> {
+  assertTauri();
+  return invoke('local_drivers_set_config', {
+    driversDir: opts.driversDir ?? null,
+    customJavaHome: opts.customJavaHome ?? null,
+  });
+}
+
+export async function localDriversImportJar(req: {
+  sourcePath: string;
+  dbType?: string | null;
+  driverClassName?: string | null;
+}): Promise<LocalDriverOverviewDto> {
+  assertTauri();
+  return invoke('local_drivers_import_jar', {
+    sourcePath: req.sourcePath,
+    dbType: req.dbType ?? null,
+    driverClassName: req.driverClassName ?? null,
+  });
+}
+
+export async function localDriversDeleteJar(fileName: string): Promise<LocalDriverOverviewDto> {
+  assertTauri();
+  return invoke('local_drivers_delete_jar', { fileName });
+}
+
+export async function localDriversBindEngine(req: {
+  dbType: string;
+  mode: string;
+  jarFileName?: string | null;
+  driverClassName?: string | null;
+  odbcDriverName?: string | null;
+  odbcConnectionString?: string | null;
+}): Promise<LocalDriverOverviewDto> {
+  assertTauri();
+  return invoke('local_drivers_bind_engine', {
+    dbType: req.dbType,
+    mode: req.mode,
+    jarFileName: req.jarFileName ?? null,
+    driverClassName: req.driverClassName ?? null,
+    odbcDriverName: req.odbcDriverName ?? null,
+    odbcConnectionString: req.odbcConnectionString ?? null,
+  });
+}
+
+export async function localDriversTest(req: {
+  dbType: string;
+  mode: string;
+  jarFileName?: string | null;
+  driverClassName?: string | null;
+  odbcDriverName?: string | null;
+  odbcConnectionString?: string | null;
+  jdbcUrl?: string | null;
+  username?: string | null;
+  password?: string | null;
+}): Promise<LocalDriverTestResultDto> {
+  assertTauri();
+  return invoke('local_drivers_test', {
+    dbType: req.dbType,
+    mode: req.mode,
+    jarFileName: req.jarFileName ?? null,
+    driverClassName: req.driverClassName ?? null,
+    odbcDriverName: req.odbcDriverName ?? null,
+    odbcConnectionString: req.odbcConnectionString ?? null,
+    jdbcUrl: req.jdbcUrl ?? null,
+    username: req.username ?? null,
+    password: req.password ?? null,
+  });
+}
+
+export async function localDriversOpenDir(): Promise<string> {
+  assertTauri();
+  return invoke('local_drivers_open_dir');
+}
+
+export async function pickLocalDriversDir(title?: string | null): Promise<string | null> {
+  assertTauri();
+  if (isOhosRuntime()) {
+    return pickViaBackendDialog('openDir');
+  }
+  return tauriInvoke<string | null>('pick_local_drivers_dir', {
+    title: title ?? null,
+  });
+}
+
+// ==================== AI MCP Server Mode & High-Risk Security Policy ====================
+
+export type McpPolicyPreset = 'strict_readonly' | 'dev_safe_write' | 'custom';
+
+export interface McpAllowedOperationsDto {
+  allowMetadata: boolean;
+  allowSelect: boolean;
+  allowInsert: boolean;
+  allowUpdate: boolean;
+  allowDelete: boolean;
+  allowDdlCreate: boolean;
+  allowDdlAlter: boolean;
+  allowDdlDrop: boolean;
+  allowTruncate: boolean;
+  allowDclAdmin: boolean;
+  allowRedisRead: boolean;
+  allowRedisWrite: boolean;
+}
+
+export interface McpHighRiskRulesDto {
+  blockDeleteWithoutWhere: boolean;
+  blockUpdateWithoutWhere: boolean;
+  blockTautologyWhere: boolean;
+  blockTruncate: boolean;
+  blockDropDatabaseOrSchema: boolean;
+  blockDropTable: boolean;
+  blockMultiStatement: boolean;
+  blockProdWrite: boolean;
+  blockReadOnlyConnWrite: boolean;
+  blockUnparseableSql: boolean;
+  blockRedisDangerousCmds: boolean;
+  blockSelectStarWithoutLimit: boolean;
+}
+
+export interface McpPolicyConfigDto {
+  preset: McpPolicyPreset | string;
+  operations: McpAllowedOperationsDto;
+  highRiskRules: McpHighRiskRulesDto;
+  maxQueryRows: number;
+  queryTimeoutSec: number;
+  restrictConnections: boolean;
+  allowedConnectionIds: string[];
+  customBlockedPatterns: string[];
+}
+
+export interface McpServerConfigDto {
+  enabled: boolean;
+  host: string;
+  port: number;
+  requireAuthToken: boolean;
+  authToken: string;
+  policy: McpPolicyConfigDto;
+}
+
+export interface McpClientSnippetsDto {
+  streamableHttpUrl: string;
+  sseUrl: string;
+  executablePath: string;
+  streamableHttpJson: string;
+  sseJson: string;
+  stdioJson: string;
+}
+
+export interface McpStatusDto {
+  running: boolean;
+  boundAddress?: string | null;
+  startedAt?: string | null;
+  activeSseSessions: number;
+  totalRequests: number;
+  allowedRequests: number;
+  blockedRequests: number;
+  lastError?: string | null;
+  toolCount: number;
+  config: McpServerConfigDto;
+  snippets: McpClientSnippetsDto;
+}
+
+export interface McpRuleViolationDto {
+  ruleId: string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | string;
+  statementIndex: number;
+  message: string;
+  suggestion?: string | null;
+}
+
+export interface McpPolicyEvalResultDto {
+  allowed: boolean;
+  operationKind: string;
+  summary: string;
+  violations: McpRuleViolationDto[];
+}
+
+export interface McpAuditEntryDto {
+  id: string;
+  timestamp: string;
+  transport: string;
+  toolName: string;
+  profileId?: string | null;
+  profileName?: string | null;
+  database?: string | null;
+  statementPreview: string;
+  decision: 'ALLOWED' | 'BLOCKED' | 'ERROR' | string;
+  ruleIds: string[];
+  message: string;
+  durationMs: number;
+  rowCount?: number | null;
+}
+
+export async function mcpGetStatus(): Promise<McpStatusDto> {
+  assertTauri();
+  return invoke('mcp_get_status');
+}
+
+export async function mcpSaveConfig(config: McpServerConfigDto): Promise<McpStatusDto> {
+  assertTauri();
+  return invoke('mcp_save_config', { config });
+}
+
+export async function mcpStartServer(): Promise<McpStatusDto> {
+  assertTauri();
+  return invoke('mcp_start_server');
+}
+
+export async function mcpStopServer(): Promise<McpStatusDto> {
+  assertTauri();
+  return invoke('mcp_stop_server');
+}
+
+export async function mcpRegenerateToken(): Promise<McpStatusDto> {
+  assertTauri();
+  return invoke('mcp_regenerate_token');
+}
+
+export async function mcpEvaluateSql(req: {
+  sql: string;
+  dbType: string;
+  env?: string | null;
+  readOnly?: boolean | null;
+  policy?: McpPolicyConfigDto | null;
+}): Promise<McpPolicyEvalResultDto> {
+  assertTauri();
+  return invoke('mcp_evaluate_sql', {
+    sql: req.sql,
+    dbType: req.dbType,
+    env: req.env ?? null,
+    readOnly: req.readOnly ?? null,
+    policy: req.policy ?? null,
+  });
+}
+
+export async function mcpListAuditLogs(opts?: {
+  limit?: number | null;
+  decision?: string | null;
+}): Promise<McpAuditEntryDto[]> {
+  assertTauri();
+  return invoke('mcp_list_audit_logs', {
+    limit: opts?.limit ?? null,
+    decision: opts?.decision ?? null,
+  });
+}
+
+export async function mcpClearAuditLogs(): Promise<number> {
+  assertTauri();
+  return invoke('mcp_clear_audit_logs');
+}
+
+export async function mcpApplyPreset(preset: McpPolicyPreset | string): Promise<McpStatusDto> {
+  assertTauri();
+  return invoke('mcp_apply_preset', { preset });
 }

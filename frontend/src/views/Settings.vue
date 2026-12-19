@@ -13,7 +13,7 @@
         <template #header>
           <div class="card-header-title">
             <el-icon><Brush /></el-icon>
-            <span>基础外观与色彩 (Theme & Colors)</span>
+            <span>基础外观与色彩</span>
           </div>
         </template>
 
@@ -49,7 +49,7 @@
         <template #header>
           <div class="card-header-title">
             <el-icon><Stamp /></el-icon>
-            <span>背景安全水印配置 (Security Watermark Settings)</span>
+            <span>背景安全水印配置</span>
             <el-tag size="small" type="success" effect="plain" style="margin-left: 8px;">即时全局生效</el-tag>
           </div>
         </template>
@@ -468,13 +468,13 @@ const primaryColor = ref(getSavedPrimaryColor())
 
 const themePresets = [
   { label: '钴蓝（默认）', value: DEFAULT_PRIMARY },
-  { label: '经典蓝 (Element)', value: '#409EFF' },
-  { label: '极光绿 (Emerald)', value: '#10B981' },
-  { label: '深邃紫 (Violet)', value: '#8B5CF6' },
-  { label: '赤焰红 (Rose)', value: '#EF4444' },
-  { label: '琥珀金 (Amber)', value: '#F59E0B' },
-  { label: '商务藏青 (Navy)', value: '#1E40AF' },
-  { label: '暗夜灰黑 (Slate)', value: '#475569' }
+  { label: '经典蓝', value: '#409EFF' },
+  { label: '极光绿', value: '#10B981' },
+  { label: '深邃紫', value: '#8B5CF6' },
+  { label: '赤焰红', value: '#EF4444' },
+  { label: '琥珀金', value: '#F59E0B' },
+  { label: '商务藏青', value: '#1E40AF' },
+  { label: '暗夜灰黑', value: '#475569' }
 ]
 
 const handleColorChange = (color: string) => {

@@ -935,7 +935,7 @@
     "搜索日志或报错...": "Search logs or errors...",
     "搜索缩写词、说明或 SQL...": "Search abbreviation, description, or SQL...",
     "操作": "Actions",
-    "操作系统信任库 (System)": "OS Trust Store (System)",
+    "操作系统信任库 (System)": "OS Trust Store",
     "支持 MySQL/PostgreSQL/SQLite 自动方言建表与分批高效迁移数据": "Supports MySQL/PostgreSQL/SQLite auto-dialect DDL and high-throughput batch migration",
     "收起详情": "Hide Details",
     "放大编辑器字号": "Increase editor font size",
@@ -977,7 +977,7 @@
     "无": "None",
     "日志模式": "Log Mode",
     "时间": "Time",
-    "明亮清爽 IntelliJ Light 界面与编辑器配色": "Crisp IntelliJ Light UI and editor theme",
+    "明亮清爽 IntelliJ Light 界面与编辑器配色": "Crisp light UI and editor color scheme",
     "映射到目标表列": "Map to Target Column",
     "显示 / 隐藏私钥密码": "Show / hide private key passphrase",
     "显示 / 隐藏结果列（支持宽表快速筛选）": "Show / hide result columns (quick filter for wide tables)",
@@ -1202,7 +1202,7 @@
     "紫色 · 备库/只读": "Purple · Replica / Read-Only",
     "累计查询次数": "Total Queries",
     "红色 · PROD 生产": "Red · PROD",
-    "经典深色 Darcula 界面与编辑器配色": "Classic dark Darcula UI and editor color scheme",
+    "经典深色 Darcula 界面与编辑器配色": "Classic dark UI and editor color scheme",
     "绑定值（空值按 NULL）": "Bind value (empty as NULL)",
     "绑定目录:": "Bound directory:",
     "结果集": "Result",
@@ -1969,6 +1969,14 @@
     "打开编辑器": "Open in Editor",
     "仅置顶收藏": "Pinned Only",
     "缩写": "Templates",
-    "快存": "Quick Save"
+    "快存": "Quick Save",
+    "快捷键配置": "Keymap Settings",
+    "快捷键配置...": "Keymap Settings...",
+    "隐私政策与用户协议...": "Privacy Policy & Terms of Service...",
+    "隐私政策与用户协议": "Privacy Policy & Terms of Service",
+    "合规摘要": "Compliance Summary",
+    "《隐私政策》全文": "Privacy Policy",
+    "《用户协议》全文": "Terms of Service",
+    "撤回隐私同意": "Withdraw Privacy Consent"
   }
 }

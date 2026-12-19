@@ -431,9 +431,9 @@ mod tests {
                         assert!(req_text.contains("name=\"file\""));
                         assert!(req_text.contains("name=\"dbType\""));
                         r#"{"code":"00000","data":{"overview":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[{"fileName":"fake_dm.jar","sizeBytes":12,"sha256":"123","boundDbTypes":["dameng"]}]},"uploadedJar":{"fileName":"fake_dm.jar","sizeBytes":12,"sha256":"123","boundDbTypes":["dameng"]},"evictedPools":1}}"#.to_string()
-                    } else if first_line.starts_with("POST /api/v1/drivers/bind ") {
-                        r#"{"code":"00000","data":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[]}}"#.to_string()
-                    } else if first_line.starts_with("DELETE /api/v1/drivers/fake_dm.jar ") {
+                    } else if first_line.starts_with("POST /api/v1/drivers/bind ")
+                        || first_line.starts_with("DELETE /api/v1/drivers/fake_dm.jar ")
+                    {
                         r#"{"code":"00000","data":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[]}}"#.to_string()
                     } else if first_line.starts_with("POST /api/v1/drivers/test ") {
                         r#"{"code":"00000","data":{"success":true,"dbType":"dameng","driverClassName":"dm.jdbc.driver.DmDriver","driverVersion":"8.1","source":"EXTERNAL_HOT","latencyMs":9,"message":"驱动热加载正常"}}"#.to_string()

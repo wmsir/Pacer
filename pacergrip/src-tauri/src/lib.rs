@@ -27,6 +27,8 @@ fn migrate_legacy_storage(target_dir: &Path, fallback_app_data: &Path) {
         "vault.dpapi",
         "vault_v3.dpapi",
         "history.json",
+        "mcp_config.json",
+        "mcp_audit.json",
         "demo_store.sqlite",
         "示例查询手册.md",
     ];
@@ -236,6 +238,66 @@ fn resolve_workspace_dir(fallback_app_data: &Path) -> (std::path::PathBuf, bool)
     (fallback_app_data.to_path_buf(), is_portable)
 }
 
+fn default_fallback_app_data_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed).join("cn.fwpt.pacer");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("cn.fwpt.pacer");
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed).join("cn.fwpt.pacer");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("cn.fwpt.pacer");
+            }
+        }
+    }
+    std::env::temp_dir().join("pacer")
+}
+
+/// Runs headless MCP JSON-RPC 2.0 server over stdin/stdout (`--mcp-stdio`) without opening a GUI window.
+pub fn run_mcp_stdio_cli() -> Result<(), String> {
+    let fallback_app_data = default_fallback_app_data_dir();
+    let (workspace_dir, is_portable) = resolve_workspace_dir(&fallback_app_data);
+    migrate_legacy_storage(&workspace_dir, &fallback_app_data);
+    for sub in ["consoles", "plugins", "docs"] {
+        let _ = std::fs::create_dir_all(workspace_dir.join(sub));
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
+    let state = std::sync::Arc::new(AppState::new(workspace_dir, is_portable));
+    rt.block_on(pacer_runtime::mcp_server::run_mcp_stdio(state))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -257,7 +319,18 @@ pub fn run() {
             for sub in ["consoles", "plugins", "docs"] {
                 let _ = std::fs::create_dir_all(workspace_dir.join(sub));
             }
-            app.manage(AppState::new(workspace_dir, is_portable));
+            let app_state = AppState::new(workspace_dir, is_portable);
+            let auto_start_mcp = app_state.mcp_server.current_config().enabled;
+            app.manage(app_state);
+            if auto_start_mcp {
+                let mcp_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = mcp_handle.state::<AppState>();
+                    if let Err(err) = pacer_runtime::mcp_server::mcp_start_server_cmd(&st).await {
+                        eprintln!("[pacer-mcp] auto-start local MCP server failed: {err}");
+                    }
+                });
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -373,6 +446,24 @@ pub fn run() {
             commands::pacer_delete_server_driver,
             commands::pacer_test_server_driver,
             commands::pick_jdbc_driver_jar,
+            commands::local_drivers_overview,
+            commands::local_drivers_rescan,
+            commands::local_drivers_set_config,
+            commands::local_drivers_import_jar,
+            commands::local_drivers_delete_jar,
+            commands::local_drivers_bind_engine,
+            commands::local_drivers_test,
+            commands::local_drivers_open_dir,
+            commands::pick_local_drivers_dir,
+            commands::mcp_get_status,
+            commands::mcp_save_config,
+            commands::mcp_start_server,
+            commands::mcp_stop_server,
+            commands::mcp_regenerate_token,
+            commands::mcp_evaluate_sql,
+            commands::mcp_list_audit_logs,
+            commands::mcp_clear_audit_logs,
+            commands::mcp_apply_preset,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

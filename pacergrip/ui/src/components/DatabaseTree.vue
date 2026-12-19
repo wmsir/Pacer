@@ -2,9 +2,11 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import {
+  getLocalDriverBadgeInfo,
   isHybridServerProxyProfile,
   isPacerManagedProfile,
   isServerProxiedProfile,
+  normalizeLocalDbType,
   type ColumnMeta,
   type ConnectionProfile,
   type DatabaseMeta,
@@ -114,6 +116,7 @@ const emit = defineEmits<{
   (e: 'disconnect-profile', profile: ConnectionProfile): void;
   (e: 'toggle-proxy-mode', profile: ConnectionProfile, useServerProxy: boolean): void;
   (e: 'open-server-drivers'): void;
+  (e: 'open-local-drivers', dbType?: string): void;
   (e: 'redis-prefix-action', action: 'unlink' | 'expire' | 'bigkeys', profile: ConnectionProfile, dbName: string, prefix: string): void;
   (e: 'copy-text', text: string): void;
   (e: 'minimize-panel'): void;
@@ -608,6 +611,12 @@ function closeContext() {
             >
               <span>刷新 / 查看服务端驱动状态...</span>
             </button>
+            <button
+              class="dropdown-item"
+              @click="moreMenuOpen = false; emit('open-local-drivers')"
+            >
+              <span>本地驱动目录 (JDBC / ODBC)...</span>
+            </button>
             <button class="dropdown-item" @click="moreMenuOpen = false; emit('collapse-all-tree')">
               <span>全部折叠</span>
             </button>
@@ -830,7 +839,19 @@ function closeContext() {
                 服务端代理
               </span>
               <span
-                v-else-if="localInstanceBindings?.[p.id]"
+                v-if="!isServerProxiedProfile(p) && getLocalDriverBadgeInfo(p)"
+                class="pill"
+                :style="
+                  getLocalDriverBadgeInfo(p)?.mode === 'jdbc'
+                    ? 'font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--dev-bg); color: var(--dev)'
+                    : 'font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--test-bg); color: var(--test)'
+                "
+                :title="getLocalDriverBadgeInfo(p)?.detail"
+              >
+                {{ getLocalDriverBadgeInfo(p)?.label }}
+              </span>
+              <span
+                v-if="!isServerProxiedProfile(p) && localInstanceBindings?.[p.id]"
                 class="pill"
                 style="font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--dev-bg); color: var(--dev)"
                 title="本地直连已关联至治理平台实例：支持一键校验、提单审核与非生产免审留痕"
@@ -1359,6 +1380,17 @@ function closeContext() {
           @click="emit('open-server-drivers')"
         >
           <span>刷新 / 查看服务端驱动状态...</span>
+        </button>
+        <button
+          v-if="
+            !isServerProxiedProfile(ctxMenu.profile) &&
+            !isRedisProfile(ctxMenu.profile) &&
+            !isSqliteProfile(ctxMenu.profile)
+          "
+          class="dropdown-item"
+          @click="emit('open-local-drivers', normalizeLocalDbType(ctxMenu.profile.dbType))"
+        >
+          <span>管理本地驱动目录 (JDBC / ODBC)...</span>
         </button>
         <button class="dropdown-item" @click="emit('open-server-monitor', ctxMenu.profile)">
           <span>服务器监控与活跃会话管理...</span>

@@ -1,6 +1,8 @@
 pub mod bridge;
 pub mod commands;
 pub mod files;
+pub mod mcp_policy;
+pub mod mcp_server;
 #[cfg(feature = "pacer-extension")]
 pub mod pacer_server;
 pub mod updater;

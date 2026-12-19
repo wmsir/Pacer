@@ -60,7 +60,12 @@ use pacer_dbeaver_io::{
     ImportedDbeaverConnection, SqlDumpFormatOptions, SqlScriptStreamReader, StreamingXlsxWriter,
     MAX_XLSX_PREVIEW_ROWS,
 };
-use pacer_drivers::{connect_direct, create_demo_sqlite_db};
+use pacer_drivers::{
+    connect_direct_with_local_drivers, create_demo_sqlite_db, sanitize_odbc_connection_string,
+    test_local_jdbc_driver, test_local_odbc_driver, validate_driver_class_name,
+    validate_safe_jar_file_name, LocalDriverRegistry,
+};
+pub use pacer_drivers::{LocalDriverOverviewDto, LocalDriverTestResultDto};
 use pacer_sql_ast::{
     analyze_sql, extract_markdown_sql_blocks, extract_statement_at_cursor, format_sql,
     ScriptAnalysis, SqlAccessKind,
@@ -121,7 +126,7 @@ struct DirectPathValidationCtx {
     temp_root: Option<PathBuf>,
 }
 
-pub struct AppState {
+pub struct AppStateInner {
     pub projects: RwLock<Vec<WorkspaceProject>>,
     pub connections: RwLock<Vec<ConnectionProfile>>,
     /// Active session + persisted passwords in memory.
@@ -139,12 +144,25 @@ pub struct AppState {
     pub extensions: ExtensionRegistry,
     #[cfg(feature = "pacer-extension")]
     pub pacer_server: Arc<crate::pacer_server::PacerServerState>,
+    pub local_drivers: Arc<LocalDriverRegistry>,
+    pub mcp_server: Arc<crate::mcp_server::McpServerState>,
     pub storage_dir: PathBuf,
     pub is_portable: bool,
     pub approved_read_paths: RwLock<HashSet<PathBuf>>,
     pub approved_write_paths: RwLock<HashSet<PathBuf>>,
     pub approved_dirs: RwLock<HashSet<PathBuf>>,
     pub approved_config_paths: RwLock<HashSet<PathBuf>>,
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl AppState {
@@ -197,6 +215,7 @@ impl AppState {
         let _ = std::fs::create_dir_all(storage_dir.join("docs"));
         let _ = std::fs::create_dir_all(storage_dir.join("exports"));
 
+        let local_drivers = Arc::new(LocalDriverRegistry::new(&storage_dir));
         let mut initial_dirs = HashSet::new();
         for proj in &projects {
             if let Some(ref rd) = proj.root_dir {
@@ -204,6 +223,13 @@ impl AppState {
                     if canon.is_dir() {
                         initial_dirs.insert(canon);
                     }
+                }
+            }
+        }
+        if let Some(custom_drv_dir) = local_drivers.custom_drivers_dir() {
+            if let Ok(canon) = canonicalize_existing_path(&custom_drv_dir) {
+                if canon.is_dir() {
+                    initial_dirs.insert(canon);
                 }
             }
         }
@@ -217,7 +243,9 @@ impl AppState {
             crate::pacer_server::PacerGovernanceExtension::new(Arc::clone(&pacer_server)),
         ));
 
-        let state = Self {
+        let mcp_server = crate::mcp_server::McpServerState::load(&storage_dir);
+
+        let state = Self(Arc::new(AppStateInner {
             projects: RwLock::new(projects),
             connections: RwLock::new(connections),
             passwords: RwLock::new(persisted.clone()),
@@ -231,13 +259,15 @@ impl AppState {
             extensions,
             #[cfg(feature = "pacer-extension")]
             pacer_server,
+            local_drivers,
+            mcp_server,
             storage_dir,
             is_portable,
             approved_read_paths: RwLock::new(HashSet::new()),
             approved_write_paths: RwLock::new(HashSet::new()),
             approved_dirs: RwLock::new(initial_dirs),
             approved_config_paths: RwLock::new(HashSet::new()),
-        };
+        }));
 
         // Pre-authorize existing non-protected local paths already persisted on user profiles.
         if let Ok(conns) = state.connections.read() {
@@ -290,6 +320,9 @@ impl AppState {
             "projects.json",
             "history.json",
             "pacer_server.json",
+            "local_drivers.json",
+            "mcp_config.json",
+            "mcp_audit.json",
             "demo_store.sqlite",
             ".pacer-portable",
             "pacer.portable",
@@ -640,6 +673,22 @@ impl AppState {
         direct: &DirectConfig,
         existing_profile_id: Option<&str>,
     ) -> Result<(), String> {
+        if let Some(jar) = direct
+            .external_driver_jar
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_safe_jar_file_name(jar).map_err(map_err)?;
+        }
+        if let Some(cls) = direct
+            .external_driver_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_driver_class_name(cls).map_err(map_err)?;
+        }
         let paths = collect_direct_local_paths(direct);
         if paths.is_empty() {
             return Ok(());
@@ -831,6 +880,49 @@ impl AppState {
         self.remove_active_backends(profile_ids).await;
     }
 
+    pub(crate) async fn evict_local_direct_backends(&self, db_type_filter: Option<&str>) -> usize {
+        let filter_engine = db_type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(DbEngineType::from_str_loose);
+        let target_ids: Vec<String> = self
+            .connections
+            .read()
+            .map(|list| {
+                list.iter()
+                    .filter(|p| {
+                        let is_local_direct = matches!(
+                            p.mode,
+                            ConnectionMode::Direct(_)
+                                | ConnectionMode::Hybrid {
+                                    prefer_server_proxy: false,
+                                    ..
+                                }
+                        );
+                        if !is_local_direct {
+                            return false;
+                        }
+                        match &filter_engine {
+                            Some(target) => {
+                                p.db_type == *target
+                                    || p.db_type
+                                        .canonical_family()
+                                        .eq_ignore_ascii_case(target.canonical_family())
+                            }
+                            None => true,
+                        }
+                    })
+                    .map(|p| p.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = target_ids.len();
+        if count > 0 {
+            self.remove_active_backends(&target_ids).await;
+        }
+        count
+    }
+
     #[cfg(feature = "pacer-extension")]
     pub(crate) async fn evict_pacer_proxy_backends(&self, db_type_filter: Option<&str>) -> usize {
         let filter_engine = db_type_filter
@@ -918,15 +1010,15 @@ impl AppState {
 
             if let Some((inst_id, inst_name)) = matched {
                 return format!(
-                    "PACER_PROXY_RECOMMENDED[instanceId={inst_id}]: 本地客户端暂未内置 {engine_label} 直连驱动，已匹配到 Pacer 服务端纳管实例「{inst_name}」，可一键切换为「Pacer 服务端纳管代理」通道免驱动直连（服务端热换驱动免重装客户端）。"
+                    "PACER_PROXY_RECOMMENDED[instanceId={inst_id}]: 本地客户端暂未内置 {engine_label} 直连驱动，已匹配到 Pacer 服务端纳管实例「{inst_name}」，可一键切换为「Pacer 服务端纳管代理」通道免驱动直连，或在「本地驱动目录」放入官方 JDBC (.jar) / 配置本地 ODBC 驱动直连。"
                 );
             }
             return format!(
-                "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {engine_label} 直连驱动。可在连接设置中切换为「Pacer 服务端纳管代理」并绑定服务端实例，或直接使用左侧「Pacer 托管数据源」中的对应实例（支持服务端热换驱动）。"
+                "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {engine_label} 直连驱动。可在「本地驱动目录」放入官方 JDBC (.jar) 或选择系统 ODBC 驱动直连，也可切换为「Pacer 服务端纳管代理」通道绑定服务端实例。"
             );
         }
         format!(
-            "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {engine_label} 直连驱动（{raw_reason}）。请登录 Pacer 服务端并通过「服务端纳管代理」通道连接（免客户端驱动，数据库升级时服务端热换驱动免重装客户端）。"
+            "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {engine_label} 直连驱动（{raw_reason}）。可在「本地驱动目录」放入官方 JDBC (.jar) 或配置系统 ODBC 驱动直连，也可登录 Pacer 服务端通过「服务端纳管代理」通道连接。"
         )
     }
 
@@ -939,7 +1031,7 @@ impl AppState {
         raw_reason: &str,
     ) -> String {
         format!(
-            "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {} 直连驱动（{raw_reason}）。",
+            "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {} 直连驱动（{raw_reason}）。可在「本地驱动目录」放入官方 JDBC (.jar) 或配置系统 ODBC 驱动直连。",
             fp.db_type.as_pacer_db_type().to_ascii_uppercase()
         )
     }
@@ -1282,7 +1374,10 @@ impl AppState {
             .map(|o| u64::from(o.auto_disconnect_sec.unwrap_or(300).clamp(30, 86_400)))
             .unwrap_or(1800);
 
-        let backend = match connect_direct(&direct, effective_pwd).await {
+        let backend =
+            match connect_direct_with_local_drivers(&direct, effective_pwd, &self.local_drivers)
+                .await
+            {
             Ok(b) => b,
             Err(CoreError::Unsupported(reason)) => {
                 return Err(self.format_unsupported_direct_error(
@@ -1383,6 +1478,12 @@ fn write_history_snapshot_atomic(
 fn sanitize_direct_config_in_place(direct: &mut DirectConfig) {
     if !direct.jdbc_url.trim().is_empty() {
         direct.jdbc_url = sanitize_connection_url(&direct.jdbc_url);
+    }
+    if let Some(ref cs) = direct.odbc_connection_string {
+        if !cs.trim().is_empty() {
+            let (sanitized, _) = sanitize_odbc_connection_string(cs);
+            direct.odbc_connection_string = Some(sanitized);
+        }
     }
     strip_sensitive_driver_properties(&mut direct.driver_properties);
     if let Some(ref mut ssh) = direct.ssh {
@@ -1824,6 +1925,8 @@ pub(crate) fn db_endpoint_matches(saved: &DirectConfig, candidate: &DirectConfig
         && ssh_tunnel_equivalent(saved.ssh.as_ref(), candidate.ssh.as_ref())
         && effective_socket_path(saved) == effective_socket_path(candidate)
         && saved_conn_type == cand_conn_type
+        && norm_opt_ci(saved.odbc_connection_string.as_deref())
+            == norm_opt_ci(candidate.odbc_connection_string.as_deref())
 }
 
 pub(crate) fn ssh_endpoint_matches(
@@ -2207,6 +2310,16 @@ pub struct ConnectionDraft {
     pub prefer_server_proxy: Option<bool>,
     #[serde(default)]
     pub pacer_instance_id: Option<i64>,
+    #[serde(default)]
+    pub driver_override_mode: Option<String>,
+    #[serde(default)]
+    pub external_driver_jar: Option<String>,
+    #[serde(default)]
+    pub external_driver_class: Option<String>,
+    #[serde(default)]
+    pub odbc_driver_name: Option<String>,
+    #[serde(default)]
+    pub odbc_connection_string: Option<String>,
 }
 
 /// Resolves a `DirectConfig` + optional URL-embedded password from a `ConnectionDraft`.
@@ -2306,6 +2419,45 @@ fn resolve_direct_from_draft(
             })
     };
 
+    let driver_override_mode = draft
+        .driver_override_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let external_driver_jar = draft
+        .external_driver_jar
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let external_driver_class = draft
+        .external_driver_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let odbc_driver_name = draft
+        .odbc_driver_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let odbc_connection_string = draft
+        .odbc_connection_string
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw_cs| {
+            let (sanitized, extracted_pwd) = sanitize_odbc_connection_string(raw_cs);
+            if url_password.is_none() {
+                if let Some(ep) = extracted_pwd.filter(|s| !s.is_empty()) {
+                    url_password = Some(ep);
+                }
+            }
+            sanitized
+        });
+
     let direct = DirectConfig {
         db_type: db_type.clone(),
         host,
@@ -2339,6 +2491,11 @@ fn resolve_direct_from_draft(
             .or_else(|| Some("forever".to_string())),
         socket_path,
         has_saved_password: false,
+        driver_override_mode,
+        external_driver_jar,
+        external_driver_class,
+        odbc_driver_name,
+        odbc_connection_string,
     };
 
     (db_type, direct, url_password)
@@ -2972,7 +3129,13 @@ pub async fn test_connection_draft_cmd(
         port: direct.port,
         database: direct.database.clone(),
     };
-    let backend = match connect_direct(&direct, effective_pwd.as_deref()).await {
+    let backend = match connect_direct_with_local_drivers(
+        &direct,
+        effective_pwd.as_deref(),
+        &state.local_drivers,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(CoreError::Unsupported(reason)) => {
             return Err(state.format_unsupported_direct_error(
@@ -3032,7 +3195,13 @@ pub async fn list_databases_draft_cmd(
         port: direct.port,
         database: direct.database.clone(),
     };
-    let backend = match connect_direct(&direct, effective_pwd.as_deref()).await {
+    let backend = match connect_direct_with_local_drivers(
+        &direct,
+        effective_pwd.as_deref(),
+        &state.local_drivers,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(CoreError::Unsupported(reason)) => {
             return Err(state.format_unsupported_direct_error(
@@ -3138,6 +3307,11 @@ pub async fn create_demo_sqlite_connection(
         password_save_mode: Some("session".to_string()),
         socket_path: None,
         has_saved_password: false,
+        driver_override_mode: None,
+        external_driver_jar: None,
+        external_driver_class: None,
+        odbc_driver_name: None,
+        odbc_connection_string: None,
     };
 
     let profile = ConnectionProfile {
@@ -5443,6 +5617,272 @@ pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 
+// ============================================================================
+// Local External Drivers Directory (JDBC / ODBC Direct Bridge) Commands
+// ============================================================================
+
+pub async fn local_drivers_overview_cmd(
+    state: &AppState,
+) -> Result<LocalDriverOverviewDto, String> {
+    let reg = Arc::clone(&state.local_drivers);
+    tokio::task::spawn_blocking(move || reg.overview())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn local_drivers_rescan_cmd(state: &AppState) -> Result<LocalDriverOverviewDto, String> {
+    let reg = Arc::clone(&state.local_drivers);
+    tokio::task::spawn_blocking(move || reg.rescan())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn local_drivers_set_config_cmd(
+    state: &AppState,
+    drivers_dir: Option<String>,
+    custom_java_home: Option<String>,
+) -> Result<LocalDriverOverviewDto, String> {
+    let validated_dir = match drivers_dir {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(String::new()),
+        Some(raw) => {
+            let canon = state.validate_dir_path(&raw, false)?;
+            if state.is_protected_storage_target(&canon) {
+                return Err("安全限制：本地驱动目录不能指向内部凭据或状态路径".to_string());
+            }
+            if let Ok(plugins_dir) = canonicalize_existing_path(&state.storage_dir.join("plugins")) {
+                if is_path_within_any_root(&canon, &[plugins_dir]) {
+                    return Err("安全限制：本地驱动目录不能指向本地插件目录".to_string());
+                }
+            }
+            Some(normalize_display_path(&canon))
+        }
+    };
+
+    let validated_java = match custom_java_home {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(String::new()),
+        Some(raw) => {
+            reject_traversal_components(Path::new(&raw)).map_err(map_err)?;
+            let canon = canonicalize_existing_path(Path::new(&raw)).map_err(map_err)?;
+            if !canon.is_dir() {
+                return Err(format!("指定的 Java 目录不存在: {raw}"));
+            }
+            if state.is_protected_storage_target(&canon) {
+                return Err("安全限制：Java 目录不能指向内部存储路径".to_string());
+            }
+            Some(normalize_display_path(&canon))
+        }
+    };
+
+    let reg = Arc::clone(&state.local_drivers);
+    let overview = tokio::task::spawn_blocking(move || reg.set_config(validated_dir, validated_java))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(map_err)?;
+
+    state.evict_local_direct_backends(None).await;
+    Ok(overview)
+}
+
+pub async fn local_drivers_import_jar_cmd(
+    state: &AppState,
+    source_path: String,
+    db_type: Option<String>,
+    driver_class_name: Option<String>,
+) -> Result<LocalDriverOverviewDto, String> {
+    let canon = state.validate_read_path(&source_path)?;
+    let reg = Arc::clone(&state.local_drivers);
+    let (overview, affected) = tokio::task::spawn_blocking(move || {
+        reg.import_jar(&canon, db_type.as_deref(), driver_class_name.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(map_err)?;
+
+    if affected.is_empty() {
+        state.evict_local_direct_backends(None).await;
+    } else {
+        for dt in &affected {
+            state.evict_local_direct_backends(Some(dt)).await;
+        }
+    }
+    Ok(overview)
+}
+
+pub async fn local_drivers_delete_jar_cmd(
+    state: &AppState,
+    file_name: String,
+) -> Result<LocalDriverOverviewDto, String> {
+    let reg = Arc::clone(&state.local_drivers);
+    let (overview, affected) = tokio::task::spawn_blocking(move || reg.delete_jar(&file_name))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(map_err)?;
+
+    if affected.is_empty() {
+        state.evict_local_direct_backends(None).await;
+    } else {
+        for dt in &affected {
+            state.evict_local_direct_backends(Some(dt)).await;
+        }
+    }
+    Ok(overview)
+}
+
+pub async fn local_drivers_bind_engine_cmd(
+    state: &AppState,
+    db_type: String,
+    mode: String,
+    jar_file_name: Option<String>,
+    driver_class_name: Option<String>,
+    odbc_driver_name: Option<String>,
+    odbc_connection_string: Option<String>,
+) -> Result<LocalDriverOverviewDto, String> {
+    let reg = Arc::clone(&state.local_drivers);
+    let db_type_for_evict = db_type.clone();
+    let overview = tokio::task::spawn_blocking(move || {
+        reg.bind_engine(
+            &db_type,
+            &mode,
+            jar_file_name.as_deref(),
+            driver_class_name.as_deref(),
+            odbc_driver_name.as_deref(),
+            odbc_connection_string.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(map_err)?;
+
+    state
+        .evict_local_direct_backends(Some(&db_type_for_evict))
+        .await;
+    Ok(overview)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn local_drivers_test_cmd(
+    state: &AppState,
+    db_type: String,
+    mode: String,
+    jar_file_name: Option<String>,
+    driver_class_name: Option<String>,
+    odbc_driver_name: Option<String>,
+    odbc_connection_string: Option<String>,
+    jdbc_url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<LocalDriverTestResultDto, String> {
+    let norm_mode = mode.trim().to_ascii_lowercase();
+    match norm_mode.as_str() {
+        "jdbc" => Ok(test_local_jdbc_driver(
+            &state.local_drivers,
+            &db_type,
+            jar_file_name.as_deref(),
+            driver_class_name.as_deref(),
+            jdbc_url.as_deref(),
+            username.as_deref(),
+            password.as_deref(),
+        )
+        .await),
+        "odbc" => Ok(test_local_odbc_driver(
+            &state.local_drivers,
+            &db_type,
+            odbc_driver_name.as_deref(),
+            odbc_connection_string.as_deref(),
+            jdbc_url.as_deref(),
+            username.as_deref(),
+            password.as_deref(),
+        )
+        .await),
+        "builtin" => {
+            let engine = DbEngineType::from_str_loose(&db_type);
+            let ok = engine.has_native_direct_driver();
+            Ok(LocalDriverTestResultDto {
+                success: ok,
+                mode: "builtin".to_string(),
+                db_type: engine.as_pacer_db_type().to_string(),
+                driver_info: if ok {
+                    Some("内置直连驱动".to_string())
+                } else {
+                    None
+                },
+                server_version: None,
+                latency_ms: 0,
+                message: if ok {
+                    "当前引擎已内置客户端直连驱动，可直接创建连接使用".to_string()
+                } else {
+                    "当前引擎暂未内置客户端直连驱动，请切换为本地 JDBC / ODBC 或使用 Pacer 服务端纳管代理"
+                        .to_string()
+                },
+            })
+        }
+        other => Err(format!(
+            "不支持的驱动测试模式: {other}（仅支持 builtin / jdbc / odbc）"
+        )),
+    }
+}
+
+pub async fn local_drivers_open_dir_cmd(state: &AppState) -> Result<String, String> {
+    let dir = state.local_drivers.drivers_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建本地驱动目录: {e}"))?;
+    let display = normalize_display_path(&dir);
+
+    let dir_clone = dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let win_path = dir_clone.to_string_lossy().replace('/', "\\");
+            std::process::Command::new("explorer")
+                .arg(&win_path)
+                .spawn()
+                .map_err(|e| format!("无法打开资源管理器: {e}"))?;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&dir_clone)
+                .spawn()
+                .map_err(|e| format!("无法打开 Finder: {e}"))?;
+        }
+
+        #[cfg(target_env = "ohos")]
+        {
+            let _ = dir_clone;
+            return Err(format!(
+                "当前沙箱平台暂不支持直接打开系统文件管理器，驱动目录位于：{}",
+                dir.display()
+            ));
+        }
+
+        #[cfg(all(unix, not(target_os = "macos"), not(target_env = "ohos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&dir_clone)
+                .spawn()
+                .map_err(|e| format!("无法打开文件管理器: {e}"))?;
+        }
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(display)
+}
+
+pub use crate::mcp_policy::{
+    McpAllowedOperationsDto, McpAuditEntryDto, McpHighRiskRulesDto, McpPolicyConfigDto,
+    McpPolicyEvalResultDto, McpRuleViolationDto, McpServerConfigDto,
+};
+pub use crate::mcp_server::{
+    mcp_apply_preset_cmd, mcp_clear_audit_logs_cmd, mcp_evaluate_sql_cmd, mcp_get_status_cmd,
+    mcp_list_audit_logs_cmd, mcp_regenerate_token_cmd, mcp_save_config_cmd, mcp_start_server_cmd,
+    mcp_stop_server_cmd, McpClientSnippetsDto, McpStatusDto,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5535,6 +5975,11 @@ mod tests {
             options: None,
             prefer_server_proxy: None,
             pacer_instance_id: None,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
 
         let (_, direct, extracted_pwd) = resolve_direct_from_draft(&draft);
@@ -5591,6 +6036,11 @@ mod tests {
             password_save_mode: Some("forever".to_string()),
             socket_path: None,
             has_saved_password: true,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let profile = ConnectionProfile {
             id: "prod-1".to_string(),
@@ -5692,6 +6142,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
 
         // Protected vault file as SQLite DB or SSL key MUST be rejected.
@@ -5802,6 +6257,11 @@ mod tests {
             password_save_mode: Some("forever".to_string()),
             socket_path: None,
             has_saved_password: true,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let profile = ConnectionProfile {
             id: "rc4-mysql".to_string(),
@@ -5919,6 +6379,11 @@ mod tests {
             password_save_mode: Some("forever".to_string()),
             socket_path: None,
             has_saved_password: true,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let mut downgraded_redis = saved_redis.clone();
         downgraded_redis.jdbc_url = "redis://redis.internal:6380/0".to_string();
@@ -5945,6 +6410,11 @@ mod tests {
             password_save_mode: Some("forever".to_string()),
             socket_path: None,
             has_saved_password: true,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let mut downgraded_ch = saved_ch.clone();
         downgraded_ch.jdbc_url = "jdbc:clickhouse://ch.internal:8123/default".to_string();
@@ -6042,6 +6512,11 @@ mod tests {
                 password_save_mode: Some("session".to_string()),
                 socket_path: sock,
                 has_saved_password: false,
+                driver_override_mode: None,
+                external_driver_jar: None,
+                external_driver_class: None,
+                odbc_driver_name: None,
+                odbc_connection_string: None,
             };
             ImportedDbeaverConnection {
                 profile: ConnectionProfile {
@@ -6098,5 +6573,211 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn test_local_drivers_runtime_commands_odbc_sanitization_and_eviction() {
+        let dir = std::env::temp_dir().join(format!("pacergrip_ldrv_rt_{}", Uuid::new_v4()));
+        let custom_dir = std::env::temp_dir().join(format!("pacergrip_ldrv_cust_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&custom_dir);
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let state = AppState::new(dir.clone(), true);
+
+        // 1. Overview & rescan succeed with 11 managed engines
+        let ov = local_drivers_overview_cmd(&state).await.unwrap();
+        assert_eq!(ov.engines.len(), 11);
+        assert!(!ov.is_custom_dir);
+
+        // 2. Custom drivers dir requires approval; approving via dialog allows switching & resetting
+        assert!(
+            local_drivers_set_config_cmd(
+                &state,
+                Some(custom_dir.to_string_lossy().to_string()),
+                None
+            )
+            .await
+            .is_err()
+        );
+        let approved_dir = state.approve_dialog_path("openDir", &custom_dir).unwrap();
+        let ov_custom = local_drivers_set_config_cmd(&state, Some(approved_dir), None)
+            .await
+            .unwrap();
+        assert!(ov_custom.is_custom_dir);
+
+        let ov_reset = local_drivers_set_config_cmd(&state, Some(String::new()), None)
+            .await
+            .unwrap();
+        assert!(!ov_reset.is_custom_dir);
+
+        // 3. save_connection strips embedded ODBC Pwd= to {password} and persists secret in vault
+        let draft = ConnectionDraft {
+            id: Some("odbc-conn-1".to_string()),
+            project_id: None,
+            name: "ODBC ERP".to_string(),
+            db_type: DbEngineType::SqlServer,
+            host: Some("mssql.internal".to_string()),
+            port: Some(1433),
+            database: Some("erp".to_string()),
+            jdbc_url: None,
+            username: Some("sa".to_string()),
+            env: Some(EnvLevel::Dev),
+            color: None,
+            read_only: Some(true),
+            comment: None,
+            connection_type: Some("default".to_string()),
+            auth_type: Some("userPassword".to_string()),
+            password_save_mode: Some("forever".to_string()),
+            socket_path: None,
+            driver_properties: None,
+            ssl_mode: None,
+            ssl: None,
+            ssh: None,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            prefer_server_proxy: None,
+            pacer_instance_id: None,
+            driver_override_mode: Some("odbc".to_string()),
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: Some("ODBC Driver 18 for SQL Server".to_string()),
+            odbc_connection_string: Some(
+                "Driver={ODBC Driver 18 for SQL Server};Server=mssql.internal,1433;Uid=sa;Pwd=TopSecret!123;Encrypt=yes"
+                    .to_string(),
+            ),
+        };
+        let saved = save_connection(&state, draft.clone(), None).await.unwrap();
+        let ConnectionMode::Direct(ref saved_direct) = saved.mode else {
+            panic!("expected direct mode");
+        };
+        assert_eq!(saved_direct.driver_override_mode.as_deref(), Some("odbc"));
+        assert!(saved_direct.has_saved_password);
+        assert!(
+            saved_direct
+                .odbc_connection_string
+                .as_deref()
+                .unwrap()
+                .contains("Pwd={password}")
+        );
+        assert!(
+            !saved_direct
+                .odbc_connection_string
+                .as_deref()
+                .unwrap()
+                .contains("TopSecret!123")
+        );
+        assert_eq!(
+            state
+                .passwords
+                .read()
+                .unwrap()
+                .get("odbc-conn-1")
+                .map(String::as_str),
+            Some("TopSecret!123")
+        );
+
+        // 4. Reject traversal in external_driver_jar
+        let mut bad_jar_draft = draft.clone();
+        bad_jar_draft.id = Some("bad-jar-conn".to_string());
+        bad_jar_draft.driver_override_mode = Some("jdbc".to_string());
+        bad_jar_draft.external_driver_jar = Some("../evil.jar".to_string());
+        assert!(save_connection(&state, bad_jar_draft, None).await.is_err());
+
+        // 5. Builtin test command reports built-in vs missing status cleanly
+        let test_mysql = local_drivers_test_cmd(
+            &state,
+            "mysql".to_string(),
+            "builtin".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(test_mysql.success);
+
+        let test_ora = local_drivers_test_cmd(
+            &state,
+            "oracle".to_string(),
+            "builtin".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!test_ora.success);
+
+        // 6. Bind engine evicts active direct backends of matching engine
+        let demo_path = dir.join("demo_store.sqlite");
+        create_demo_sqlite_db(&demo_path).await.unwrap();
+        let demo_backend = pacer_drivers::connect_direct(
+            &DirectConfig {
+                db_type: DbEngineType::Sqlite,
+                host: None,
+                port: None,
+                database: Some(demo_path.to_string_lossy().to_string()),
+                jdbc_url: format!("jdbc:sqlite:{}", demo_path.to_string_lossy().replace('\\', "/")),
+                driver_ref: None,
+                driver_class: None,
+                username: None,
+                driver_properties: BTreeMap::new(),
+                ssh: None,
+                ssl: None,
+                read_only: true,
+                schema_pattern: None,
+                object_filter: None,
+                options: None,
+                connection_type: Some("default".to_string()),
+                auth_type: Some("noAuth".to_string()),
+                password_save_mode: Some("session".to_string()),
+                socket_path: None,
+                has_saved_password: false,
+                driver_override_mode: None,
+                external_driver_jar: None,
+                external_driver_class: None,
+                odbc_driver_name: None,
+                odbc_connection_string: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        state
+            .insert_active_backend(
+                "odbc-conn-1".to_string(),
+                CachedBackend::new(demo_backend, 300),
+            )
+            .await;
+        assert!(state.active_backends.read().await.contains_key("odbc-conn-1"));
+
+        local_drivers_bind_engine_cmd(
+            &state,
+            "sqlserver".to_string(),
+            "odbc".to_string(),
+            None,
+            None,
+            Some("ODBC Driver 18 for SQL Server".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !state.active_backends.read().await.contains_key("odbc-conn-1"),
+            "rebinding engine driver must evict cached local direct backends"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&custom_dir);
     }
 }

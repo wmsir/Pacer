@@ -1,5 +1,8 @@
 pub mod clickhouse;
+pub mod jdbc_bridge;
+pub mod local_driver_registry;
 pub mod mysql;
+pub mod odbc_bridge;
 pub mod postgres;
 pub mod redis;
 pub mod sqlite;
@@ -15,7 +18,18 @@ use pacer_core::{
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
 pub use clickhouse::ClickHouseBackend;
+pub use jdbc_bridge::{test_local_jdbc_driver, JdbcBridgeBackend};
+pub use local_driver_registry::{
+    normalize_local_db_type, validate_driver_class_name, validate_safe_jar_file_name,
+    LocalDetectedJdbcDriverDto, LocalDriverEngineBindingDto, LocalDriverEnvDto, LocalDriverJarDto,
+    LocalDriverOverviewDto, LocalDriverRegistry, LocalDriverTestResultDto,
+    LocalEngineDriverBinding, LocalOdbcDriverDto, LocalOdbcDsnDto,
+};
 pub use mysql::MySqlBackend;
+pub use odbc_bridge::{
+    build_odbc_connection_string, sanitize_odbc_connection_string, test_local_odbc_driver,
+    OdbcBridgeBackend,
+};
 pub use postgres::PostgresBackend;
 pub use redis::RedisBackend;
 pub use sqlite::{create_demo_sqlite_db, SqliteBackend};
@@ -334,8 +348,162 @@ pub async fn connect_direct(
         }
         DbEngineType::Redis => Ok(Arc::new(RedisBackend::connect(config, password).await?)),
         other => Err(CoreError::Unsupported(format!(
-            "Direct native driver for {:?} is not yet bundled (requires external ODBC/OCI runtime); URL / DBeaver config import & AST parsing remain supported.",
+            "客户端暂未内置 {:?} 原生直连驱动；可在「本地驱动目录」放入官方 JDBC (.jar) 或配置系统 ODBC 驱动直连，或切换至「Pacer 服务端纳管代理」通道。",
             other
+        ))),
+    }
+}
+
+/// Connects directly to a database engine with optional local external JDBC / ODBC driver routing.
+/// Preserves the original `connect_direct` contract while honoring per-connection overrides and
+/// workspace-level `LocalDriverRegistry` engine bindings.
+pub async fn connect_direct_with_local_drivers(
+    config: &DirectConfig,
+    password: Option<&str>,
+    registry: &LocalDriverRegistry,
+) -> CoreResult<Arc<dyn DbBackend>> {
+    let override_mode = config
+        .driver_override_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "auto".to_string());
+
+    let binding = registry.binding_for(&config.db_type);
+
+    match override_mode.as_str() {
+        "builtin" => connect_direct(config, password).await,
+        "jdbc" => {
+            let jar_name = config
+                .external_driver_jar
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    binding
+                        .as_ref()
+                        .filter(|b| b.mode.eq_ignore_ascii_case("jdbc"))
+                        .and_then(|b| b.jar_file_name.clone())
+                })
+                .or_else(|| registry.find_matching_jar_for(&config.db_type).map(|(j, _)| j))
+                .ok_or_else(|| {
+                    CoreError::InvalidConfig(
+                        "当前连接已指定「本地 JDBC 驱动」模式，但未选择 .jar 驱动包；请在连接设置或「本地驱动目录」中导入并绑定官方 JDBC 驱动包"
+                            .to_string(),
+                    )
+                })?;
+            let driver_class = config
+                .external_driver_class
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    binding
+                        .as_ref()
+                        .filter(|b| b.mode.eq_ignore_ascii_case("jdbc"))
+                        .and_then(|b| b.driver_class_name.clone())
+                });
+            let backend = JdbcBridgeBackend::connect(
+                config,
+                password,
+                registry,
+                &jar_name,
+                driver_class.as_deref(),
+            )
+            .await?;
+            Ok(Arc::new(backend))
+        }
+        "odbc" => {
+            let drv_name = config
+                .odbc_driver_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    binding
+                        .as_ref()
+                        .filter(|b| b.mode.eq_ignore_ascii_case("odbc"))
+                        .and_then(|b| b.odbc_driver_name.clone())
+                });
+            let conn_tpl = config
+                .odbc_connection_string
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    binding
+                        .as_ref()
+                        .filter(|b| b.mode.eq_ignore_ascii_case("odbc"))
+                        .and_then(|b| b.odbc_connection_string.clone())
+                });
+            if drv_name.is_none() && conn_tpl.is_none() {
+                return Err(CoreError::InvalidConfig(
+                    "当前连接已指定「本地 ODBC 驱动」模式，但未选择系统 ODBC 驱动或填写连接串"
+                        .to_string(),
+                ));
+            }
+            let backend = OdbcBridgeBackend::connect(
+                config,
+                password,
+                drv_name.as_deref(),
+                conn_tpl.as_deref(),
+            )
+            .await?;
+            Ok(Arc::new(backend))
+        }
+        "auto" => {
+            if let Some(ref b) = binding {
+                if b.mode.eq_ignore_ascii_case("jdbc") {
+                    if let Some(ref jar_name) = b.jar_file_name {
+                        let backend = JdbcBridgeBackend::connect(
+                            config,
+                            password,
+                            registry,
+                            jar_name,
+                            b.driver_class_name.as_deref(),
+                        )
+                        .await?;
+                        return Ok(Arc::new(backend));
+                    }
+                } else if b.mode.eq_ignore_ascii_case("odbc") {
+                    let backend = OdbcBridgeBackend::connect(
+                        config,
+                        password,
+                        b.odbc_driver_name.as_deref(),
+                        b.odbc_connection_string.as_deref(),
+                    )
+                    .await?;
+                    return Ok(Arc::new(backend));
+                }
+            }
+
+            if config.db_type.has_native_direct_driver() {
+                return connect_direct(config, password).await;
+            }
+
+            // For engines without a bundled native direct driver (e.g. Oracle / Dameng),
+            // automatically adopt a matching JAR already present in the local drivers directory.
+            if let Some((jar_name, class_opt)) = registry.find_matching_jar_for(&config.db_type) {
+                let backend = JdbcBridgeBackend::connect(
+                    config,
+                    password,
+                    registry,
+                    &jar_name,
+                    class_opt.as_deref(),
+                )
+                .await?;
+                return Ok(Arc::new(backend));
+            }
+
+            connect_direct(config, password).await
+        }
+        other => Err(CoreError::InvalidConfig(format!(
+            "不支持的直连驱动模式: {other}（仅支持 auto / builtin / jdbc / odbc）"
         ))),
     }
 }
@@ -373,6 +541,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         }
     }
 
@@ -643,6 +816,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let err = match connect_direct(&cfg, Some("tiger")).await {
             Ok(_) => panic!("expected Unsupported error for Oracle"),
@@ -943,6 +1121,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
 
         let backend = connect_direct(&make_cfg(false), Some("secret_pass"))
@@ -1647,6 +1830,11 @@ mod tests {
             password_save_mode: Some("session".to_string()),
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
         let backend = RedisBackend::connect(&cfg, None).await.unwrap();
 

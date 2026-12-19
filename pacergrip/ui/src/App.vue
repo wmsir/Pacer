@@ -39,6 +39,7 @@ import {
   formatSql,
   getEffectivePacerInstanceId,
   getHybridProxyInfo,
+  getLocalDriverBadgeInfo,
   getOhosPlatformInfo,
   getPacerManagedInfo,
   getTableDdl,
@@ -66,6 +67,8 @@ import {
   listRoutines,
   listTables,
   listWorkspaceFiles,
+  mcpGetStatus,
+  normalizeLocalDbType,
   onOhosEvent,
   openExternalUrl,
   openTextFile,
@@ -113,6 +116,7 @@ import {
   type IndexMeta,
   type LocalPluginManifest,
   type MarkdownSqlBlock,
+  type McpStatusDto,
   type NonProdGovernancePolicyDto,
   type OpenedFileDto,
   type PacerClientPrefsDto,
@@ -218,6 +222,8 @@ import CommercialToolsModals, {
 } from './components/CommercialToolsModals.vue';
 import UpdateModal from './components/UpdateModal.vue';
 import PacerServerModal from './components/PacerServerModal.vue';
+import LocalDriversModal from './components/LocalDriversModal.vue';
+import McpServerModal from './components/McpServerModal.vue';
 import PacerTicketSubmitModal, {
   type PacerTicketDraftContext,
 } from './components/PacerTicketSubmitModal.vue';
@@ -358,6 +364,14 @@ function handleOhosBackPress(): boolean {
   }
   if (pacerWorkflowOpen.value) {
     pacerWorkflowOpen.value = false;
+    return true;
+  }
+  if (mcpServerModalOpen.value) {
+    mcpServerModalOpen.value = false;
+    return true;
+  }
+  if (localDriversModalOpen.value) {
+    localDriversModalOpen.value = false;
     return true;
   }
   if (pacerServerModalOpen.value) {
@@ -803,6 +817,11 @@ const pacerExecutingCount = ref<number>(0);
 const pacerServerModalOpen = ref(false);
 const pacerServerModalNotice = ref<string | null>(null);
 const pacerServerModalSection = ref<'overview' | 'drivers'>('overview');
+const localDriversModalOpen = ref(false);
+const localDriversInitialDbType = ref<string | null>(null);
+const localDriversVersion = ref(0);
+const mcpServerModalOpen = ref(false);
+const mcpStatus = ref<McpStatusDto | null>(null);
 const pacerServerPreset = ref<{
   serverUrl?: string;
   tenantId?: string;
@@ -1089,6 +1108,30 @@ async function handleServerDriversUpdated() {
     }
   }
   setStatus('服务端驱动已热更新，桌面端无需重装立即生效');
+}
+
+function openLocalDriversModal(dbType?: string | null) {
+  localDriversInitialDbType.value = dbType ? normalizeLocalDbType(dbType) : null;
+  localDriversModalOpen.value = true;
+}
+
+function openMcpServerModal() {
+  mcpServerModalOpen.value = true;
+}
+
+function handleMcpStatusChanged(next: McpStatusDto) {
+  mcpStatus.value = next;
+}
+
+async function handleLocalDriversUpdated() {
+  localDriversVersion.value += 1;
+  await refreshActiveConnections();
+  for (const c of connections.value) {
+    if (!isServerProxiedProfile(c) && connHealthByProfile[c.id]?.status === 'error') {
+      delete connHealthByProfile[c.id];
+    }
+  }
+  setStatus('本地驱动配置已更新，重新连接立即生效');
 }
 
 function openPacerPluginHub(tab: 'plugins' | 'policy' | 'bindings' = 'plugins') {
@@ -7267,6 +7310,8 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
     { id: 'act-locate-file', category: 'action', label: '在文件树中定位当前打开的文件', detail: '自动展开目录树并滚动高亮当前文档', badge: keymap.getDisplay('locateFile') },
     { id: 'act-new-conn', category: 'action', label: t('newConnection'), detail: '配置 TiDB / MySQL / PostgreSQL / SQLite / Redis 数据源', badge: '数据库' },
     { id: 'act-open-datasources', category: 'action', label: '数据源与连接配置管理器...', detail: '按快捷键快速打开数据源列表与连接属性设置窗', badge: keymap.getDisplay('openDataSources') },
+    { id: 'act-local-drivers', category: 'action', label: '本地驱动目录管理 (JDBC / ODBC)...', detail: '导入官方 JDBC (.jar) 或选用系统 ODBC 驱动接管本地直连，免等待客户端发版', badge: '驱动' },
+    { id: 'act-ai-mcp', category: 'action', label: 'AI MCP 模式与高危策略...', detail: '启动本地 MCP 服务供 AI 助手安全访问数据库，配置无 WHERE 拦截与只读防线', badge: 'MCP' },
     { id: 'act-test-all-conn', category: 'action', label: '批量测活当前项目数据源', detail: '并发探测数据源连通性并更新健康状态指示点', badge: '运维' },
     { id: 'act-create-table', category: 'action', label: '可视化新建数据表...', detail: '零手写 DDL，可视化设计字段、主键、自增与索引并实时预览生成 SQL', badge: '建模' },
     { id: 'act-object-search', category: 'action', label: '在数据库中全局查找表/字段/Key...', detail: '跨表检索表名、列名、注释与 Redis Key 模式', badge: '搜索' },
@@ -7294,7 +7339,7 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
     { id: 'act-theme-eyecare', category: 'action', label: `切换主题：${t('themeEyecare')}`, detail: '柔和护眼纸感配色，适合长时间阅读', badge: '护眼' },
     { id: 'act-lang', category: 'action', label: `${t('langLabel')} (${getLocaleNativeName(locale.value)})`, detail: '16 languages / 17 locales instant switch', badge: 'i18n' },
     { id: 'act-encoding', category: 'action', label: t('encodingModalTitle'), detail: '重新解码 GBK/UTF-8 BOM 或转换保存编码', badge: '编码' },
-    { id: 'act-shortcuts', category: 'action', label: '快捷键配置 (Keymap)', detail: '自定义修改所有菜单与编辑器快捷键，支持 IDEA / VS Code 预设', badge: keymap.getDisplay('openKeymap') },
+    { id: 'act-shortcuts', category: 'action', label: '快捷键配置', detail: '自定义修改所有菜单与编辑器快捷键，支持 IDEA / VS Code 预设', badge: keymap.getDisplay('openKeymap') },
     { id: 'act-live-templates', category: 'action', label: 'SQL 缩写模板配置 (sel + Tab)', detail: '自定义输入缩写按 Tab 展开 SQL，并自动弹出当前库表与字段列表', badge: 'Tab' },
   ];
 
@@ -7368,6 +7413,8 @@ async function handleSelectSearchItem(item: SearchEverywhereItem) {
       editingProfile.value = null;
       activeModal.value = 'connection';
     } else if (item.id === 'act-open-datasources') openDataSourcesDialog(false);
+    else if (item.id === 'act-local-drivers') openLocalDriversModal(null);
+    else if (item.id === 'act-ai-mcp') openMcpServerModal();
     else if (item.id === 'act-test-all-conn') await handleTestAllConnections();
     else if (item.id === 'act-create-table') openCreateTableFromToolbar();
     else if (item.id === 'act-object-search') handleOpenObjectSearch();
@@ -7605,7 +7652,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     openMenu.value = null;
     tabCtxMenu.visible = false;
-    if (activeModal.value !== 'none') {
+    if (mcpServerModalOpen.value) {
+      mcpServerModalOpen.value = false;
+    } else if (localDriversModalOpen.value) {
+      localDriversModalOpen.value = false;
+    } else if (activeModal.value !== 'none') {
       activeModal.value = 'none';
     } else {
       editorRef.value?.focus();
@@ -7931,6 +7982,8 @@ watch(
     openMenu,
     () => tabCtxMenu.visible,
     updateModalOpen,
+    mcpServerModalOpen,
+    localDriversModalOpen,
     pacerServerModalOpen,
     pacerWorkflowOpen,
     pacerTicketModalOpen,
@@ -7955,6 +8008,8 @@ watch(
       openMenu.value !== null ||
       tabCtxMenu.visible ||
       updateModalOpen.value ||
+      mcpServerModalOpen.value ||
+      localDriversModalOpen.value ||
       pacerServerModalOpen.value ||
       pacerWorkflowOpen.value ||
       pacerTicketModalOpen.value ||
@@ -8007,6 +8062,13 @@ onMounted(async () => {
     refreshHistory(),
   ]);
   void hydratePacerSession(true);
+  if (isDesktop) {
+    void mcpGetStatus()
+      .then((st) => {
+        mcpStatus.value = st;
+      })
+      .catch(() => {});
+  }
   await restoreEditorSession();
   if (isDesktop) {
     workspaceInfo.value = wsInfo;
@@ -8349,7 +8411,7 @@ onBeforeUnmount(() => {
                 <span class="shortcut-hint">{{ keymap.getDisplay('searchEverywhere') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('keymap')">
-                <span>快捷键配置 (Keymap)...</span>
+                <span>快捷键配置...</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('openKeymap') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('templates')">
@@ -8424,6 +8486,14 @@ onBeforeUnmount(() => {
               <button class="dropdown-item" @click="openMenu = null; openPacerServerModal()">
                 <span>{{ pacerSession?.connected ? 'Pacer 平台账号与托管数据源...' : '登录 Pacer 企业治理平台...' }}</span>
               </button>
+              <button class="dropdown-item" @click="openMenu = null; openLocalDriversModal(null)">
+                <span>本地驱动目录管理 (JDBC / ODBC)...</span>
+                <span class="shortcut-hint">外置驱动</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openMcpServerModal()">
+                <span>AI 大模型 MCP 模式与高危策略...</span>
+                <span class="shortcut-hint">{{ mcpStatus?.running ? '运行中' : '未启动' }}</span>
+              </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; rightTool = 'extensions'">
                 <span>{{ t('toolExtensions') }}</span>
@@ -8442,7 +8512,7 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="openMenu === 'help'" class="dropdown-menu">
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('keymap')">
-                <span>快捷键配置 (Keymap)...</span>
+                <span>快捷键配置...</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('openKeymap') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('templates')">
@@ -8461,7 +8531,6 @@ onBeforeUnmount(() => {
                 <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.7' }}</span>
               </button>
               <button
-                v-if="isOhosEnv"
                 class="dropdown-item"
                 @click="
                   openMenu = null;
@@ -8469,8 +8538,8 @@ onBeforeUnmount(() => {
                   ohosPrivacyModalOpen = true;
                 "
               >
-                <span>隐私政策与鸿蒙合规说明...</span>
-                <span class="shortcut-hint">{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }}</span>
+                <span>{{ isOhosEnv ? '隐私政策与鸿蒙合规说明...' : '隐私政策与用户协议...' }}</span>
+                <span v-if="isOhosEnv" class="shortcut-hint">{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }}</span>
               </button>
             </div>
           </div>
@@ -8704,6 +8773,28 @@ onBeforeUnmount(() => {
 
         <button
           class="header-toggle-btn"
+          :class="{ active: mcpStatus?.running }"
+          :title="
+            mcpStatus?.running
+              ? `AI MCP 服务运行中 (${mcpStatus.boundAddress || '127.0.0.1'}) · 点击管理高危策略与客户端接入`
+              : 'AI 大模型 MCP 模式与高危 SQL 安全策略中心'
+          "
+          @click="openMcpServerModal()"
+        >
+          <span v-if="mcpStatus?.running" class="pacer-online-dot" />
+          <span>AI MCP</span>
+        </button>
+
+        <button
+          class="header-toggle-btn"
+          title="管理本地驱动目录：导入官方 JDBC (.jar) 或选用系统 ODBC 驱动接管本地直连"
+          @click="openLocalDriversModal(null)"
+        >
+          本地驱动
+        </button>
+
+        <button
+          class="header-toggle-btn"
           :title="
             pacerClientPrefs.pluginEnabled
               ? '治理平台插件中心：管理外部系统接入插件、非生产（SIT/UAT）免审留痕与一键提单默认值'
@@ -8917,6 +9008,7 @@ onBeforeUnmount(() => {
           @disconnect-profile="handleDisconnectProfile"
           @toggle-proxy-mode="handleToggleProfileProxyMode"
           @open-server-drivers="openPacerServerModal(null, null, 'drivers')"
+          @open-local-drivers="(db) => openLocalDriversModal(db)"
           @redis-prefix-action="handleRedisPrefixAction"
           @edit-profile="openConnectionModal"
           @delete-profile="handleDeleteProfile"
@@ -10292,6 +10384,18 @@ onBeforeUnmount(() => {
                 >
                   插件与免审策略
                 </button>
+                <button
+                  class="btn btn-sm"
+                  @click="openLocalDriversModal(null)"
+                >
+                  本地驱动目录
+                </button>
+                <button
+                  class="btn btn-sm"
+                  @click="openMcpServerModal()"
+                >
+                  AI MCP 模式{{ mcpStatus?.running ? ' (运行中)' : '' }}
+                </button>
               </div>
             </div>
 
@@ -10521,6 +10625,20 @@ onBeforeUnmount(() => {
         >
           服务端代理
         </button>
+        <button
+          v-else-if="activeProfile && getLocalDriverBadgeInfo(activeProfile)"
+          type="button"
+          class="pill"
+          :style="
+            getLocalDriverBadgeInfo(activeProfile)?.mode === 'jdbc'
+              ? 'margin-right: 6px; background: var(--dev-bg); color: var(--dev); border: none; cursor: pointer'
+              : 'margin-right: 6px; background: var(--test-bg); color: var(--test); border: none; cursor: pointer'
+          "
+          :title="`${getLocalDriverBadgeInfo(activeProfile)?.detail}（点击管理本地驱动目录）`"
+          @click="openLocalDriversModal(normalizeLocalDbType(activeProfile.dbType))"
+        >
+          {{ getLocalDriverBadgeInfo(activeProfile)?.label }}
+        </button>
         <span class="status-msg" :class="{ error: statusIsError }" :title="statusMessage">
           {{ busy ? '正在执行... ' : '' }}{{ statusMessage }}
         </span>
@@ -10728,6 +10846,7 @@ onBeforeUnmount(() => {
       :engine-key="activeEngineKey"
       :connections="connections"
       :pacer-session="pacerSession"
+      :local-drivers-version="localDriversVersion"
       :conn-health-by-profile="connHealthByProfile"
       :busy="busy"
       @close="
@@ -10737,6 +10856,7 @@ onBeforeUnmount(() => {
         activeModal = 'none';
       "
       @open-pacer-server="(sec) => openPacerServerModal(null, null, sec || 'overview')"
+      @open-local-drivers="(db) => openLocalDriversModal(db)"
       @save-project="handleSaveProject"
       @delete-project="handleDeleteProject"
       @execute-grid-sql="handleExecuteGridSql"
@@ -10910,6 +11030,22 @@ onBeforeUnmount(() => {
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 
+    <LocalDriversModal
+      :visible="localDriversModalOpen"
+      :initial-db-type="localDriversInitialDbType"
+      @close="localDriversModalOpen = false"
+      @updated="handleLocalDriversUpdated"
+      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
+    />
+
+    <McpServerModal
+      :visible="mcpServerModalOpen"
+      :connections="connections"
+      @close="mcpServerModalOpen = false"
+      @status-changed="handleMcpStatusChanged"
+      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
+    />
+
     <PacerTicketSubmitModal
       :visible="pacerTicketModalOpen"
       :draft="pacerTicketDraft"
@@ -10968,15 +11104,15 @@ onBeforeUnmount(() => {
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 
-    <!-- HarmonyOS In-App Privacy Policy & Consent Withdrawal Modal -->
+    <!-- In-App Privacy Policy, Terms & Compliance Modal (All Desktop OSes + HarmonyOS) -->
     <div
       v-if="ohosPrivacyModalOpen"
       class="modal-backdrop"
       @click.self="ohosPrivacyModalOpen = false"
     >
-      <div class="modal-card" style="width: min(620px, 94vw); max-height: 86vh">
+      <div class="modal-card" style="width: min(640px, 94vw); max-height: 86vh">
         <div class="modal-header">
-          <span>隐私政策、用户协议与鸿蒙合规声明</span>
+          <span>{{ isOhosEnv ? '隐私政策、用户协议与鸿蒙合规声明' : '隐私政策与用户协议' }}</span>
           <button class="icon-btn" @click="ohosPrivacyModalOpen = false">×</button>
         </div>
         <div class="modal-body" style="display: flex; flex-direction: column; gap: 10px">
@@ -11004,8 +11140,9 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div
+            data-i18n-skip
             style="
-              max-height: 340px;
+              max-height: 360px;
               overflow: auto;
               padding: 12px;
               border: 1px solid var(--border);
@@ -11016,49 +11153,125 @@ onBeforeUnmount(() => {
               white-space: pre-wrap;
             "
           >
-            <template v-if="ohosLegalTab === 'summary'">
-              <strong>Pacer 鸿蒙原生数据库 IDE（包名：cn.fwpt.pacer）</strong>
-              {{ '\n' }}运营主体：fwpt.cn（陕ICP备2026025219号-1）
-              {{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 原生本地数据库引擎
+            <template v-if="locale === 'zh-CN'">
+              <template v-if="ohosLegalTab === 'summary'">
+                <strong>{{ isOhosEnv ? 'Pacer 鸿蒙原生数据库客户端（包名：cn.fwpt.pacer）' : '稳骥 Pacer 桌面数据库工作台（cn.fwpt.pacer）' }}</strong>
+                {{ '\n' }}运营主体：fwpt.cn（陕ICP备2026025219号-1）
+                <template v-if="isOhosEnv">{{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 本地直连数据库引擎</template>
 
-              {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在鸿蒙应用沙箱中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
-              {{ '\n' }}2. 最小必要权限：仅声明基础网络访问权限（INTERNET / GET_NETWORK_INFO），不申请定位、通讯录、相机、麦克风、剪贴板后台监听或广告标识符（OAID）。
-              {{ '\n' }}3. 零广告、零追踪 SDK：未集成任何商业广告或用户行为统计 SDK，您可随时点击下方「撤回隐私同意」清空本地缓存并返回首次启动授权页。
+                {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在本机受保护数据目录中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
+                {{ '\n' }}2. 最小必要权限：仅在您主动连接数据库、打开/导出本地文件或检查版本更新时发起必要系统操作，不采集与数据库管理无关的个人隐私信息。
+                {{ '\n' }}3. 零广告、零追踪 SDK：未集成任何商业广告或用户行为追踪 SDK。<template v-if="isOhosEnv">您可随时点击下方「撤回隐私同意」清空本地缓存并返回首次启动授权页。</template>
+              </template>
+              <template v-else-if="ohosLegalTab === 'privacy'">
+                稳骥 Pacer 客户端隐私政策（生效日期：2026 年 12 月 10 日）
+
+                一、运营主体
+                本应用（包名：cn.fwpt.pacer）由 fwpt.cn（网站备案号：陕ICP备2026025219号-1）研发与运营。
+
+                二、本地数据处理与最小必要联网
+                1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您本机数据目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过内置本地直连引擎直接与您指定的目标数据库通信。
+                2. 文件选择与导出：仅在您主动触发打开或导出 .sql / .md / .dbp / .xlsx / .csv / .json 文件时调用系统文件选择器，仅访问您单次明确授权的文件。
+                3. 版本检查（可选）：若您开启自动检查更新或手动点击检查更新，应用仅发送当前版本号、操作系统与架构信息以检测新版本，不上传任何数据库凭据、SQL 或业务表数据。
+
+                三、权限与第三方 SDK 声明
+                仅使用运行所需的网络通信与文件读写能力。不申请敏感个人权限，零第三方广告与追踪 SDK。
+
+                四、联系与权利保障
+                您可随时查看或导出本地工作空间数据，或删除本地连接配置与缓存。<template v-if="isOhosEnv">在鸿蒙设备上，您亦可随时点击下方「撤回隐私同意」清除本地缓存并退回首次启动授权页。</template>联系邮箱：admin@fwpt.cn。
+              </template>
+              <template v-else>
+                稳骥 Pacer 用户服务协议（更新日期：2026 年 12 月 10 日）
+
+                1. 授权范围：本软件采用 PolyForm Noncommercial License 1.0.0（个人非商业学习/自用免费）；商业与企业内部生产使用需向版权方（fwpt.cn / admin@fwpt.cn）获取商业授权。
+                2. 安全使用义务：用户应妥善保管数据库账号密码与私钥，仅对拥有合法授权的数据库实例进行查询和变更，在生产环境执行写操作前务必结合风险提示进行人工复核与数据备份。
+                3. 免责声明：因目标数据库故障、网络中断或用户误操作引发的业务影响，运营方在合理范围内提供技术协助但不承担间接损失责任。
+              </template>
             </template>
-            <template v-else-if="ohosLegalTab === 'privacy'">
-              Pacer 鸿蒙客户端隐私政策（生效日期：2026 年 12 月 10 日）
 
-              一、运营主体
-              本应用（包名：cn.fwpt.pacer）由 fwpt.cn（网站备案号：陕ICP备2026025219号-1）研发与运营。
+            <template v-else-if="locale === 'zh-TW'">
+              <template v-if="ohosLegalTab === 'summary'">
+                <strong>{{ isOhosEnv ? 'Pacer 鴻蒙原生資料庫用戶端（套件名稱：cn.fwpt.pacer）' : '穩驥 Pacer 桌面資料庫工作台（cn.fwpt.pacer）' }}</strong>
+                {{ '\n' }}營運主體：fwpt.cn（陝ICP備2026025219號-1）
+                <template v-if="isOhosEnv">{{ '\n' }}裝置形態：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 本機直連資料庫引擎</template>
 
-              二、本地数据处理与最小必要联网
-              1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您设备的应用沙箱目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过内置本地直连引擎直接与您指定的目标数据库通信。
-              2. 文件选择与导出：仅在您主动触发打开或导出 .sql / .md / .dbp / .xlsx / .csv / .json 文件时调用鸿蒙系统 DocumentViewPicker，仅访问您单次明确授权的文件。
-              3. 版本检查（可选）：若您开启自动检查更新或手动点击检查更新，应用仅发送当前版本号、操作系统与架构信息以检测新版本，不上传任何数据库凭据、SQL 或业务表数据。
+                {{ '\n\n' }}1. 純本機直連與憑證加密：您的資料庫連線設定、SQL 指令碼、查詢結果與本機憑證均僅儲存於本機受保護資料目錄中，直連目標資料庫（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不經任何第三方中轉伺服器。
+                {{ '\n' }}2. 最小必要權限：僅在您主動連線資料庫、開啟/匯出本機檔案或檢查版本更新時執行必要系統操作，不蒐集與資料庫管理無關的個人隱私資訊。
+                {{ '\n' }}3. 零廣告、零追蹤 SDK：未整合任何商業廣告或使用者行為追蹤 SDK。<template v-if="isOhosEnv">您可隨時點擊下方「撤回隱私權同意」清空本機快取並返回首次啟動授權頁。</template>
+              </template>
+              <template v-else-if="ohosLegalTab === 'privacy'">
+                穩驥 Pacer 用戶端隱私權政策（生效日期：2026 年 12 月 10 日）
 
-              三、权限与第三方 SDK 声明
-              仅申请 ohos.permission.INTERNET 与 ohos.permission.GET_NETWORK_INFO。不申请敏感个人权限，零第三方广告与追踪 SDK。
+                一、營運主體
+                本應用（套件名稱：cn.fwpt.pacer）由 fwpt.cn（網站備案號：陝ICP備2026025219號-1）研發與營運。
 
-              四、撤回同意与联系方式
-              您可随时在此页面点击「撤回隐私同意」以清除本地界面缓存并退回首次启动隐私授权页。联系邮箱：admin@fwpt.cn。
+                二、本機資料處理與最小必要連網
+                1. 資料庫連線與 SQL 資料：全部連線檔案、查詢歷史與 SQL 指令碼僅儲存於您本機資料目錄內；本機 SQLite 示範庫與本機指令碼編輯全程零連網；僅當您主動測試連線或執行遠端資料庫查詢時，應用透過內建本機直連引擎直接與您指定的目標資料庫通訊。
+                2. 檔案選擇與匯出：僅在您主動觸發開啟或匯出 .sql / .md / .dbp / .xlsx / .csv / .json 檔案時呼叫系統檔案選擇器，僅存取您單次明確授權的檔案。
+                3. 版本檢查（可選）：若您開啟自動檢查更新或手動點擊檢查更新，應用僅傳送目前版本號、作業系統與架構資訊以檢測新版本，不上傳任何資料庫憑證、SQL 或業務資料表內容。
+
+                三、權限與第三方 SDK 聲明
+                僅使用執行所需的網路通訊與檔案讀寫能力。不申請敏感個人權限，零第三方廣告與追蹤 SDK。
+
+                四、聯絡與權利保障
+                您可隨時檢視或匯出本機工作空間資料，或刪除本機連線設定與快取。<template v-if="isOhosEnv">於鴻蒙裝置上，您亦可隨時點擊下方「撤回隱私權同意」清除本機快取並返回首次啟動授權頁。</template>聯絡信箱：admin@fwpt.cn。
+              </template>
+              <template v-else>
+                穩驥 Pacer 使用者服務條款（更新日期：2026 年 12 月 10 日）
+
+                1. 授權範圍：本軟體採用 PolyForm Noncommercial License 1.0.0（個人非商業學習/自用免費）；商業與企業內部生產使用須向版權方（fwpt.cn / admin@fwpt.cn）取得商業授權。
+                2. 安全使用義務：使用者應妥善保管資料庫帳號密碼與私鑰，僅對擁有合法授權的資料庫執行個體進行查詢和變更，在正式環境執行寫入操作前務必結合風險提示進行人工複核與資料備份。
+                3. 免責聲明：因目標資料庫故障、網路中斷或使用者誤操作引發的業務影響，營運方在合理範圍內提供技術協助但不承擔間接損失責任。
+              </template>
             </template>
+
             <template v-else>
-              Pacer 用户服务协议（更新日期：2026 年 12 月 10 日）
+              <template v-if="ohosLegalTab === 'summary'">
+                <strong>{{ isOhosEnv ? 'Pacer HarmonyOS Database Client (cn.fwpt.pacer)' : 'Pacer Desktop Database Workbench (cn.fwpt.pacer)' }}</strong>
+                {{ '\n' }}Operator: fwpt.cn (ICP Filing: 陕ICP备2026025219号-1)
+                <template v-if="isOhosEnv">{{ '\n' }}Device: {{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · Local Direct Database Engine</template>
 
-              1. 授权范围：本软件采用 PolyForm Noncommercial License 1.0.0（个人非商业学习/自用免费）；商业与企业内部使用需向版权方（fwpt.cn / admin@fwpt.cn）获取商业授权。
-              2. 安全使用义务：用户应妥善保管数据库账号密码与私钥，仅对拥有合法授权的数据库实例进行查询和变更，在生产环境执行写操作前务必结合 AST 风险提示进行人工复核。
-              3. 免责声明：因目标数据库故障、网络中断或用户误操作引发的业务影响，运营方在合理范围内提供技术协助但不承担间接损失责任。
+                {{ '\n\n' }}1. Local-First Direct Connections &amp; Credential Protection: All connection profiles, SQL scripts, query results, and local credentials are stored solely in your local protected application directory. Connections go directly to your target databases (SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse) with no third-party relay servers.
+                {{ '\n' }}2. Minimal Necessary Permissions: Network and file access are invoked strictly when you connect to a database, open/export files, or check for software updates. No unrelated personal data is collected.
+                {{ '\n' }}3. Zero Ads &amp; Zero Tracking SDKs: No advertising or behavioral tracking SDKs are bundled.<template v-if="isOhosEnv"> You may withdraw consent at any time using the button below to clear local cache and return to the initial consent screen.</template>
+              </template>
+              <template v-else-if="ohosLegalTab === 'privacy'">
+                Pacer Client Privacy Policy (Effective Date: December 10, 2026)
+
+                1. Operator
+                This application (identifier: cn.fwpt.pacer) is developed and operated by fwpt.cn (ICP Filing: 陕ICP备2026025219号-1).
+
+                2. Local Processing &amp; Minimal Network Activity
+                (1) Database Connections &amp; SQL Data: All connection profiles, query histories, and SQL scripts remain inside your local data directory. Local SQLite databases and script editing work 100% offline. Network traffic occurs only when you actively test or query a remote database you configured.
+                (2) File Selection &amp; Export: Opening or exporting .sql / .md / .dbp / .xlsx / .csv / .json files invokes the OS file picker and accesses only the specific files you explicitly choose.
+                (3) Optional Update Checks: When automatic or manual update checks run, only the app version, OS, and architecture are checked against fwpt.cn. No database credentials, SQL statements, or table data are ever uploaded.
+
+                3. Permissions &amp; Third-Party SDKs
+                Only standard network and user-authorized file I/O are used. No sensitive personal permissions, advertising SDKs, or behavioral trackers are included.
+
+                4. Your Rights &amp; Contact
+                You may inspect, export, or delete your local workspace data and connection settings at any time.<template v-if="isOhosEnv"> On HarmonyOS, you may also click "Withdraw Privacy Consent" below to clear local cache and return to the first-launch consent prompt.</template> Contact: admin@fwpt.cn.
+              </template>
+              <template v-else>
+                Pacer Terms of Service (Last Updated: December 10, 2026)
+
+                1. License Scope: This software is dual-licensed under the PolyForm Noncommercial License 1.0.0 (free for personal noncommercial study and evaluation). Commercial or internal business production use requires a commercial license from fwpt.cn (admin@fwpt.cn).
+                2. Safe Usage Obligations: You are responsible for protecting your database credentials and private keys, accessing only authorized database instances, and maintaining backups and human review before running write or schema changes in production.
+                3. Disclaimer: While reasonable technical assistance is provided, the operator is not liable for indirect business losses caused by target database failures, network outages, or user misconfiguration.
+              </template>
             </template>
           </div>
         </div>
         <div class="modal-footer" style="justify-content: space-between">
           <button
+            v-if="isOhosEnv"
             class="btn"
             style="color: var(--stop-red); border-color: var(--stop-red)"
             @click="handleOhosWithdrawPrivacy"
           >
             撤回隐私同意
           </button>
+          <span v-else />
           <button class="btn btn-primary" @click="ohosPrivacyModalOpen = false">我知道了</button>
         </div>
       </div>

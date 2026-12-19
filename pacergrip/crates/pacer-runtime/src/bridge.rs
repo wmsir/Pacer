@@ -984,6 +984,126 @@ async fn dispatch_command(
             commands::open_external_url_cmd(a.url).await?;
             Ok(Value::Null)
         }
+        "local_drivers_overview" => {
+            to_value(commands::local_drivers_overview_cmd(state).await?)
+        }
+        "local_drivers_rescan" => to_value(commands::local_drivers_rescan_cmd(state).await?),
+        "local_drivers_set_config" => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                drivers_dir: Option<String>,
+                #[serde(default)]
+                custom_java_home: Option<String>,
+            }
+            let a: A = parse_args(payload_json).unwrap_or_default();
+            to_value(
+                commands::local_drivers_set_config_cmd(state, a.drivers_dir, a.custom_java_home)
+                    .await?,
+            )
+        }
+        "local_drivers_import_jar" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                source_path: String,
+                #[serde(default)]
+                db_type: Option<String>,
+                #[serde(default)]
+                driver_class_name: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                commands::local_drivers_import_jar_cmd(
+                    state,
+                    a.source_path,
+                    a.db_type,
+                    a.driver_class_name,
+                )
+                .await?,
+            )
+        }
+        "local_drivers_delete_jar" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                file_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::local_drivers_delete_jar_cmd(state, a.file_name).await?)
+        }
+        "local_drivers_bind_engine" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                db_type: String,
+                mode: String,
+                #[serde(default)]
+                jar_file_name: Option<String>,
+                #[serde(default)]
+                driver_class_name: Option<String>,
+                #[serde(default)]
+                odbc_driver_name: Option<String>,
+                #[serde(default)]
+                odbc_connection_string: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                commands::local_drivers_bind_engine_cmd(
+                    state,
+                    a.db_type,
+                    a.mode,
+                    a.jar_file_name,
+                    a.driver_class_name,
+                    a.odbc_driver_name,
+                    a.odbc_connection_string,
+                )
+                .await?,
+            )
+        }
+        "local_drivers_test" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                db_type: String,
+                mode: String,
+                #[serde(default)]
+                jar_file_name: Option<String>,
+                #[serde(default)]
+                driver_class_name: Option<String>,
+                #[serde(default)]
+                odbc_driver_name: Option<String>,
+                #[serde(default)]
+                odbc_connection_string: Option<String>,
+                #[serde(default)]
+                jdbc_url: Option<String>,
+                #[serde(default)]
+                username: Option<String>,
+                #[serde(default)]
+                password: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                commands::local_drivers_test_cmd(
+                    state,
+                    a.db_type,
+                    a.mode,
+                    a.jar_file_name,
+                    a.driver_class_name,
+                    a.odbc_driver_name,
+                    a.odbc_connection_string,
+                    a.jdbc_url,
+                    a.username,
+                    a.password,
+                )
+                .await?,
+            )
+        }
+        "local_drivers_open_dir" => to_value(commands::local_drivers_open_dir_cmd(state).await?),
+        "pick_local_drivers_dir" => Err(
+            "当前运行环境不支持直接拉起桌面目录选择框，请通过平台文件选择器选取目录".to_string(),
+        ),
         #[cfg(feature = "pacer-extension")]
         "pacer_probe_server_cmd" => {
             #[derive(Deserialize)]
@@ -1409,6 +1529,64 @@ async fn dispatch_command(
                 )
                 .await?,
             )
+        }
+        "mcp_get_status" => to_value(commands::mcp_get_status_cmd(state).await?),
+        "mcp_save_config" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                config: commands::McpServerConfigDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::mcp_save_config_cmd(state, a.config).await?)
+        }
+        "mcp_start_server" => to_value(commands::mcp_start_server_cmd(state).await?),
+        "mcp_stop_server" => to_value(commands::mcp_stop_server_cmd(state).await?),
+        "mcp_regenerate_token" => to_value(commands::mcp_regenerate_token_cmd(state).await?),
+        "mcp_evaluate_sql" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                sql: String,
+                db_type: String,
+                #[serde(default)]
+                env: Option<String>,
+                #[serde(default)]
+                read_only: Option<bool>,
+                #[serde(default)]
+                policy: Option<commands::McpPolicyConfigDto>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::mcp_evaluate_sql_cmd(
+                state,
+                a.sql,
+                a.db_type,
+                a.env,
+                a.read_only,
+                a.policy,
+            )?)
+        }
+        "mcp_list_audit_logs" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                limit: Option<usize>,
+                #[serde(default)]
+                decision: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::mcp_list_audit_logs_cmd(state, a.limit, a.decision)?)
+        }
+        "mcp_clear_audit_logs" => to_value(commands::mcp_clear_audit_logs_cmd(state)?),
+        "mcp_apply_preset" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                preset: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::mcp_apply_preset_cmd(state, a.preset).await?)
         }
         other => Err(format!("未知原生命令: {other}")),
     }

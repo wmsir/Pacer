@@ -1525,7 +1525,7 @@ pub async fn pacer_upload_server_driver_cmd(
         .as_ref()
         .map(|j| j.bound_db_types.clone())
         .unwrap_or_default();
-    if let Some(ref dt) = db_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(dt) = db_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         state.evict_pacer_proxy_backends(Some(dt)).await;
     } else if !bound_types.is_empty() {
         for dt in &bound_types {

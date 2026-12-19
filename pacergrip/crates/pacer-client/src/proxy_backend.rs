@@ -62,15 +62,15 @@ impl DbBackend for PacerProxyBackend {
                     if let Some(src) = source_label {
                         parts.push(src.to_string());
                     }
-                    if let Some(ref dn) = res.driver_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        parts.push((*dn).to_string());
+                    if let Some(dn) = res.driver_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        parts.push(dn.to_string());
                     }
-                    if let Some(ref dv) = res.driver_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(dv) = res.driver_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         if !parts.iter().any(|p| p.contains(dv)) {
                             parts.push(format!("v{dv}"));
                         }
                     }
-                    if let Some(ref jf) = res.jar_file_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(jf) = res.jar_file_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         parts.push(jf.to_string());
                     }
                     if parts.is_empty() {

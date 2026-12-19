@@ -1321,6 +1321,11 @@ mod tests {
             password_save_mode: None,
             socket_path: None,
             has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
 
         assert!(!should_trust_sqlserver_cert(&base_ssl(None)));

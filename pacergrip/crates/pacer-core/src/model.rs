@@ -338,6 +338,21 @@ pub struct DirectConfig {
     /// Indicates whether a password is already saved (either in encrypted store or current session).
     #[serde(default)]
     pub has_saved_password: bool,
+    /// Optional local driver override mode: `"auto"` | `"builtin"` | `"jdbc"` | `"odbc"`.
+    #[serde(default)]
+    pub driver_override_mode: Option<String>,
+    /// Optional external JDBC `.jar` file name inside the local drivers directory.
+    #[serde(default)]
+    pub external_driver_jar: Option<String>,
+    /// Optional explicit JDBC driver class name for external `.jar` connections.
+    #[serde(default)]
+    pub external_driver_class: Option<String>,
+    /// Optional system ODBC driver name for local ODBC connections.
+    #[serde(default)]
+    pub odbc_driver_name: Option<String>,
+    /// Optional custom ODBC connection string template for local ODBC connections.
+    #[serde(default)]
+    pub odbc_connection_string: Option<String>,
 }
 
 /// Execution mode governing whether queries run locally or through Pacer governance proxy.

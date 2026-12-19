@@ -935,7 +935,7 @@
     "搜索日志或报错...": "Pesquisar logs ou erros...",
     "搜索缩写词、说明或 SQL...": "Pesquisar abreviação, descrição ou SQL...",
     "操作": "Ações",
-    "操作系统信任库 (System)": "Repositório de confiança do SO (System)",
+    "操作系统信任库 (System)": "Armazenamento confiável do sistema",
     "支持 MySQL/PostgreSQL/SQLite 自动方言建表与分批高效迁移数据": "Suporta DDL automático para MySQL/PostgreSQL/SQLite e migração eficiente em lotes",
     "收起详情": "Ocultar detalhes",
     "放大编辑器字号": "Aumentar fonte do editor",
@@ -977,7 +977,7 @@
     "无": "Nenhum",
     "日志模式": "Modo de log",
     "时间": "Horário",
-    "明亮清爽 IntelliJ Light 界面与编辑器配色": "Tema claro IntelliJ Light nítido para interface e editor",
+    "明亮清爽 IntelliJ Light 界面与编辑器配色": "Tema claro nítido para interface e editor",
     "映射到目标表列": "Mapear para coluna de destino",
     "显示 / 隐藏私钥密码": "Mostrar / ocultar senha da chave privada",
     "显示 / 隐藏结果列（支持宽表快速筛选）": "Mostrar / ocultar colunas de resultado (filtro rápido para tabelas largas)",
@@ -1202,7 +1202,7 @@
     "紫色 · 备库/只读": "Roxo · Réplica / Somente Leitura",
     "累计查询次数": "Total de Consultas",
     "红色 · PROD 生产": "Vermelho · PROD",
-    "经典深色 Darcula 界面与编辑器配色": "Interface e esquema de cores clássico escuro Darcula",
+    "经典深色 Darcula 界面与编辑器配色": "Tema escuro clássico para interface e editor",
     "绑定值（空值按 NULL）": "Valor de vínculo (vazio como NULL)",
     "绑定目录:": "Diretório vinculado:",
     "结果集": "Resultado",
@@ -1969,6 +1969,14 @@
     "打开编辑器": "Open in Editor",
     "仅置顶收藏": "Pinned Only",
     "缩写": "Templates",
-    "快存": "Quick Save"
+    "快存": "Quick Save",
+    "快捷键配置": "Configurações de atalhos",
+    "快捷键配置...": "Configurações de atalhos...",
+    "隐私政策与用户协议...": "Política de privacidade e termos...",
+    "隐私政策与用户协议": "Política de privacidade e termos",
+    "合规摘要": "Resumo",
+    "《隐私政策》全文": "Política de privacidade",
+    "《用户协议》全文": "Termos de serviço",
+    "撤回隐私同意": "Revogar consentimento de privacidade"
   }
 }

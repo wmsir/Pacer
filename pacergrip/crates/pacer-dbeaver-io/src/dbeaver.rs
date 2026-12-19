@@ -641,6 +641,11 @@ pub fn parse_dbeaver_json(
             password_save_mode,
             socket_path: None,
             has_saved_password: password.is_some(),
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
         };
 
         let profile = ConnectionProfile {
@@ -820,6 +825,11 @@ pub fn parse_dbeaver_xml(xml_text: &str) -> CoreResult<Vec<ImportedDbeaverConnec
                         }),
                         socket_path: None,
                         has_saved_password: false,
+                        driver_override_mode: None,
+                        external_driver_jar: None,
+                        external_driver_class: None,
+                        odbc_driver_name: None,
+                        odbc_connection_string: None,
                     };
                     out.push(ImportedDbeaverConnection {
                         profile: ConnectionProfile {
