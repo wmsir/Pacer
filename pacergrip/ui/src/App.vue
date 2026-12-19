@@ -37,6 +37,8 @@ import {
   exportSqlDump,
   extractStatementAtCursor,
   formatSql,
+  getEffectivePacerInstanceId,
+  getHybridProxyInfo,
   getOhosPlatformInfo,
   getPacerManagedInfo,
   getTableDdl,
@@ -45,8 +47,10 @@ import {
   importDbeaverPath,
   importDbeaverText,
   installOhosClipboardBridge,
+  isHybridServerProxyProfile,
   isOhosRuntime,
   isPacerManagedProfile,
+  isServerProxiedProfile,
   isTauriRuntime,
   isThirdPartyGovernancePlugin,
   listActiveConnections,
@@ -94,6 +98,7 @@ import {
   saveProject,
   saveTextFile,
   setOhosCanConsumeBack,
+  setProfileProxyMode,
   setTransactionMode,
   syncOhosWindowTheme,
   testConnection,
@@ -797,6 +802,7 @@ const pacerPendingCount = ref<number>(0);
 const pacerExecutingCount = ref<number>(0);
 const pacerServerModalOpen = ref(false);
 const pacerServerModalNotice = ref<string | null>(null);
+const pacerServerModalSection = ref<'overview' | 'drivers'>('overview');
 const pacerServerPreset = ref<{
   serverUrl?: string;
   tenantId?: string;
@@ -974,10 +980,115 @@ async function hydratePacerSession(verifyRemote = true) {
 function openPacerServerModal(
   notice?: string | null,
   preset?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean } | null,
+  section: 'overview' | 'drivers' = 'overview',
 ) {
   pacerServerModalNotice.value = notice ?? null;
   pacerServerPreset.value = preset ?? null;
+  pacerServerModalSection.value = section;
   pacerServerModalOpen.value = true;
+}
+
+function findMatchingManagedInstanceId(profile: ConnectionProfile): number | null {
+  const existing = getEffectivePacerInstanceId(profile);
+  if (existing) return existing;
+  const bound = pacerClientPrefs.value.localInstanceBindings?.[profile.id];
+  if (bound && bound > 0) return bound;
+  const targetEngine = engineKeyOf(profile);
+  const targetHost = (profile.fingerprint.host ?? '').trim().toLowerCase();
+  const targetPort = profile.fingerprint.port ?? null;
+  const exact = managedConnections.value.find((m) => {
+    const mh = (m.fingerprint.host ?? '').trim().toLowerCase();
+    return (
+      engineKeyOf(m) === targetEngine &&
+      Boolean(targetHost) &&
+      mh === targetHost &&
+      (targetPort === null || m.fingerprint.port === targetPort)
+    );
+  });
+  if (exact) return getPacerManagedInfo(exact)?.instanceId ?? null;
+  const sameEngine = managedConnections.value.filter((m) => engineKeyOf(m) === targetEngine);
+  if (sameEngine.length === 1) {
+    return getPacerManagedInfo(sameEngine[0])?.instanceId ?? null;
+  }
+  return null;
+}
+
+async function handleToggleProfileProxyMode(
+  profile: ConnectionProfile,
+  useServerProxy: boolean,
+) {
+  if (isPacerManagedProfile(profile)) return;
+  if (useServerProxy) {
+    if (!pacerSession.value?.connected) {
+      openPacerServerModal(
+        '请先登录 Pacer 服务端，再将连接切换为「Pacer 服务端纳管代理」模式（免客户端驱动、支持服务端热换驱动）。',
+      );
+      return;
+    }
+    const instId = findMatchingManagedInstanceId(profile);
+    if (!instId) {
+      openConnectionModal(profile);
+      showToast(
+        `请为「${profile.name}」选择要绑定的 Pacer 服务端纳管实例并开启服务端代理`,
+        'info',
+      );
+      return;
+    }
+    busy.value = true;
+    try {
+      const updated = await setProfileProxyMode(profile.id, true, instId);
+      connections.value = await listConnections();
+      const prefs = await pacerGetClientPrefs().catch(() => null);
+      if (prefs) pacerClientPrefs.value = prefs;
+      delete rawDatabasesByProfile[profile.id];
+      for (const k of Object.keys(tablesByKey)) {
+        if (k.startsWith(`${profile.id}:`)) delete tablesByKey[k];
+      }
+      await refreshActiveConnections();
+      showToast(
+        `已切换「${updated.name}」为 Pacer 服务端纳管代理（免驱动 · 支持服务端热换驱动）`,
+        'info',
+      );
+      setStatus(`「${updated.name}」已启用 Pacer 服务端纳管代理通道`);
+      void handleTestProfile(updated);
+    } catch (err) {
+      const parsed = parsePacerError(err);
+      showToast(`切换服务端代理失败: ${parsed.message}`, 'error');
+      setStatus(`切换服务端代理失败: ${parsed.message}`, true);
+    } finally {
+      busy.value = false;
+    }
+    return;
+  }
+
+  busy.value = true;
+  try {
+    const updated = await setProfileProxyMode(profile.id, false, getHybridProxyInfo(profile)?.pacerInstanceId ?? null);
+    connections.value = await listConnections();
+    delete rawDatabasesByProfile[profile.id];
+    for (const k of Object.keys(tablesByKey)) {
+      if (k.startsWith(`${profile.id}:`)) delete tablesByKey[k];
+    }
+    await refreshActiveConnections();
+    showToast(`已将「${updated.name}」切回本地直连模式`, 'info');
+    setStatus(`「${updated.name}」已切换为本地直连模式`);
+  } catch (err) {
+    const msg = parsePacerError(err).message;
+    showToast(`切回本地直连失败: ${msg}`, 'error');
+    setStatus(`切回本地直连失败: ${msg}`, true);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function handleServerDriversUpdated() {
+  await refreshActiveConnections();
+  for (const c of connections.value) {
+    if (isServerProxiedProfile(c) && connHealthByProfile[c.id]?.status === 'error') {
+      delete connHealthByProfile[c.id];
+    }
+  }
+  setStatus('服务端驱动已热更新，桌面端无需重装立即生效');
 }
 
 function openPacerPluginHub(tab: 'plugins' | 'policy' | 'bindings' = 'plugins') {
@@ -1270,7 +1381,7 @@ async function handleOneClickSubmitAudit() {
   // Fast 1-click zero-dialog path for Non-Prod (DEV/SIT/UAT/TEST) when enabled!
   const managedInfo = getPacerManagedInfo(prof);
   const boundInstId = prof ? pacerClientPrefs.value.localInstanceBindings?.[prof.id] : undefined;
-  const targetInstanceId = managedInfo?.instanceId ?? boundInstId ?? null;
+  const targetInstanceId = getEffectivePacerInstanceId(prof) ?? boundInstId ?? null;
   const nonProdEnvs = (pacerNonProdPolicy.value.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
   const canFastAutoRecord =
     !activeCustomGovernancePlugin.value &&
@@ -3239,9 +3350,13 @@ async function handleTestProfile(profile: ConnectionProfile) {
       });
     }
   } catch (err) {
-    const msg = String(err);
+    const parsed = parsePacerError(err);
+    const msg = parsed.kind === 'proxy_recommended' ? parsed.message : String(err);
     setConnHealth(profile.id, 'error', msg);
     setStatus(`连接测试出错: ${msg}`, true);
+    if (parsed.kind === 'proxy_recommended') {
+      showToast(msg, 'warn');
+    }
     pushProjectLog({
       projectId: profile.projectId,
       profileId: profile.id,
@@ -8562,9 +8677,16 @@ onBeforeUnmount(() => {
               </span>
             </button>
             <button
+              class="header-toggle-btn"
+              title="查看或热更新 Pacer 服务端数据库驱动状态（服务端热换驱动免重装客户端）"
+              @click="openPacerServerModal(null, null, 'drivers')"
+            >
+              <span>服务端驱动</span>
+            </button>
+            <button
               class="header-toggle-btn pacer-header-acct-btn"
               :title="`已连接 Pacer 平台 (${pacerSession.serverUrl}) · 点击管理账号与托管同步`"
-              @click="openPacerServerModal()"
+              @click="openPacerServerModal(null, null, 'overview')"
             >
               <span class="pacer-online-dot" />
               <span class="pacer-acct-label">{{ pacerSession.user.realName || pacerSession.user.username }}</span>
@@ -8737,6 +8859,7 @@ onBeforeUnmount(() => {
           :active-connected-ids="activeConnectedIds"
           :favorites="favorites"
           :batch-testing="batchTesting"
+          :pacer-connected="Boolean(pacerSession?.connected)"
           :local-instance-bindings="pacerClientPrefs.localInstanceBindings"
           @new-project="openProjectModal(null)"
           @edit-project="openProjectModal"
@@ -8792,6 +8915,8 @@ onBeforeUnmount(() => {
           @edit-redis-key="handleOpenRedisEditKey"
           @toggle-favorite="toggleFavorite"
           @disconnect-profile="handleDisconnectProfile"
+          @toggle-proxy-mode="handleToggleProfileProxyMode"
+          @open-server-drivers="openPacerServerModal(null, null, 'drivers')"
           @redis-prefix-action="handleRedisPrefixAction"
           @edit-profile="openConnectionModal"
           @delete-profile="handleDeleteProfile"
@@ -10155,6 +10280,13 @@ onBeforeUnmount(() => {
                   {{ pacerSyncing ? '同步中...' : '同步托管库' }}
                 </button>
                 <button
+                  v-if="pacerSession?.connected"
+                  class="btn btn-sm"
+                  @click="openPacerServerModal(null, null, 'drivers')"
+                >
+                  服务端驱动状态
+                </button>
+                <button
                   class="btn btn-sm"
                   @click="openPacerPluginHub('plugins')"
                 >
@@ -10373,6 +10505,22 @@ onBeforeUnmount(() => {
         >
           {{ activeProfile.env }}
         </span>
+        <button
+          v-if="activeProfile && isServerProxiedProfile(activeProfile)"
+          type="button"
+          class="pill"
+          style="
+            margin-right: 6px;
+            background: var(--accent-soft);
+            color: var(--accent);
+            border: none;
+            cursor: pointer;
+          "
+          title="当前连接通过 Pacer 服务端纳管代理执行（点击查看或热更新服务端驱动状态）"
+          @click="openPacerServerModal(null, null, 'drivers')"
+        >
+          服务端代理
+        </button>
         <span class="status-msg" :class="{ error: statusIsError }" :title="statusMessage">
           {{ busy ? '正在执行... ' : '' }}{{ statusMessage }}
         </span>
@@ -10579,6 +10727,7 @@ onBeforeUnmount(() => {
       :max-rows-limit="maxRowsLimit"
       :engine-key="activeEngineKey"
       :connections="connections"
+      :pacer-session="pacerSession"
       :conn-health-by-profile="connHealthByProfile"
       :busy="busy"
       @close="
@@ -10587,6 +10736,7 @@ onBeforeUnmount(() => {
         unsavedContext = null;
         activeModal = 'none';
       "
+      @open-pacer-server="(sec) => openPacerServerModal(null, null, sec || 'overview')"
       @save-project="handleSaveProject"
       @delete-project="handleDeleteProject"
       @execute-grid-sql="handleExecuteGridSql"
@@ -10747,12 +10897,14 @@ onBeforeUnmount(() => {
       :session="pacerSession"
       :pending-count="pacerPendingCount"
       :initial-notice="pacerServerModalNotice"
+      :initial-section="pacerServerModalSection"
       :preset-server="pacerServerPreset"
       :saved-servers="pacerClientPrefs.savedServers"
       @close="pacerServerModalOpen = false"
       @authenticated="handlePacerAuthenticated"
       @synced="handlePacerSynced"
       @logged-out="handlePacerLoggedOut"
+      @drivers-updated="handleServerDriversUpdated"
       @open-workflow="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
       @open-plugin-hub="openPacerPluginHub('plugins')"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"

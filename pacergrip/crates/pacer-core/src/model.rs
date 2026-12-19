@@ -18,6 +18,7 @@ pub enum DbEngineType {
     SqlServer,
     Sqlite,
     ClickHouse,
+    MongoDb,
     Redis,
     Unknown(String),
 }
@@ -53,6 +54,8 @@ impl DbEngineType {
             Self::Sqlite
         } else if norm.contains("clickhouse") {
             Self::ClickHouse
+        } else if norm.contains("mongo") {
+            Self::MongoDb
         } else if norm.contains("redis") {
             Self::Redis
         } else {
@@ -60,10 +63,11 @@ impl DbEngineType {
         }
     }
 
-    /// Maps engine type to the string identifier expected by `wmsir/Pacer` backend.
+    /// Maps engine type to the string identifier expected by Pacer backend.
     pub fn as_pacer_db_type(&self) -> &str {
         match self {
-            Self::MySql | Self::MariaDb => "mysql",
+            Self::MySql => "mysql",
+            Self::MariaDb => "mariadb",
             Self::PostgreSql => "postgresql",
             Self::Oracle => "oracle",
             Self::Dameng => "dameng",
@@ -74,9 +78,28 @@ impl DbEngineType {
             Self::SqlServer => "sqlserver",
             Self::Sqlite => "sqlite",
             Self::ClickHouse => "clickhouse",
+            Self::MongoDb => "mongodb",
             Self::Redis => "redis",
             Self::Unknown(s) => s.as_str(),
         }
+    }
+
+    /// Returns true if the desktop client ships a built-in local direct driver for this engine.
+    pub fn has_native_direct_driver(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite
+                | Self::MySql
+                | Self::MariaDb
+                | Self::TiDb
+                | Self::OceanBase
+                | Self::PostgreSql
+                | Self::OpenGauss
+                | Self::Kingbase
+                | Self::ClickHouse
+                | Self::SqlServer
+                | Self::Redis
+        )
     }
 
     /// Returns the conventional default TCP port for this database engine, if applicable.
@@ -91,6 +114,7 @@ impl DbEngineType {
             Self::TiDb => Some(4000),
             Self::SqlServer => Some(1433),
             Self::ClickHouse => Some(8123),
+            Self::MongoDb => Some(27017),
             Self::Redis => Some(6379),
             Self::Sqlite | Self::Unknown(_) => None,
         }
@@ -323,7 +347,10 @@ pub enum ConnectionMode {
     Direct(DirectConfig),
     Hybrid {
         direct: DirectConfig,
+        #[serde(alias = "pacerInstanceId")]
         pacer_instance_id: i64,
+        #[serde(default, alias = "preferServerProxy")]
+        prefer_server_proxy: bool,
     },
     PacerManaged {
         workspace_url: String,
@@ -794,4 +821,95 @@ pub struct XlsxSheetPreview {
     pub rows: Vec<Vec<String>>,
     pub total_rows: usize,
     pub truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hybrid_mode_backward_compat_deserialization() {
+        let legacy_json = r#"{
+            "kind": "hybrid",
+            "config": {
+                "direct": {
+                    "dbType": "oracle",
+                    "host": "10.0.0.10",
+                    "port": 1521,
+                    "database": "ORCL",
+                    "jdbcUrl": "jdbc:oracle:thin:@//10.0.0.10:1521/ORCL",
+                    "driverRef": null,
+                    "driverClass": null,
+                    "username": "scott",
+                    "driverProperties": {},
+                    "ssh": null,
+                    "ssl": null,
+                    "readOnly": false,
+                    "schemaPattern": null
+                },
+                "pacer_instance_id": 42
+            }
+        }"#;
+        let mode: ConnectionMode = serde_json::from_str(legacy_json).expect("legacy hybrid json");
+        match mode {
+            ConnectionMode::Hybrid {
+                pacer_instance_id,
+                prefer_server_proxy,
+                ..
+            } => {
+                assert_eq!(pacer_instance_id, 42);
+                assert!(!prefer_server_proxy);
+            }
+            other => panic!("expected Hybrid, got {other:?}"),
+        }
+
+        let proxy_json = r#"{
+            "kind": "hybrid",
+            "config": {
+                "direct": {
+                    "dbType": "dameng",
+                    "host": "10.0.0.12",
+                    "port": 5236,
+                    "database": "SYSDBA",
+                    "jdbcUrl": "jdbc:dm://10.0.0.12:5236/SYSDBA",
+                    "driverRef": null,
+                    "driverClass": null,
+                    "username": "SYSDBA",
+                    "driverProperties": {},
+                    "ssh": null,
+                    "ssl": null,
+                    "readOnly": false,
+                    "schemaPattern": null
+                },
+                "pacerInstanceId": 99,
+                "preferServerProxy": true
+            }
+        }"#;
+        let mode2: ConnectionMode = serde_json::from_str(proxy_json).expect("camelCase hybrid json");
+        match mode2 {
+            ConnectionMode::Hybrid {
+                pacer_instance_id,
+                prefer_server_proxy,
+                ..
+            } => {
+                assert_eq!(pacer_instance_id, 99);
+                assert!(prefer_server_proxy);
+            }
+            other => panic!("expected Hybrid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_mongodb_and_mariadb_engine_mapping() {
+        assert_eq!(DbEngineType::from_str_loose("mongodb"), DbEngineType::MongoDb);
+        assert_eq!(DbEngineType::from_str_loose("mongo"), DbEngineType::MongoDb);
+        assert_eq!(DbEngineType::MongoDb.as_pacer_db_type(), "mongodb");
+        assert_eq!(DbEngineType::MongoDb.default_port(), Some(27017));
+        assert!(!DbEngineType::MongoDb.has_native_direct_driver());
+        assert!(!DbEngineType::Oracle.has_native_direct_driver());
+        assert!(!DbEngineType::Dameng.has_native_direct_driver());
+        assert!(DbEngineType::MySql.has_native_direct_driver());
+        assert_eq!(DbEngineType::MariaDb.as_pacer_db_type(), "mariadb");
+        assert_eq!(DbEngineType::MariaDb.canonical_family(), "mysql");
+    }
 }

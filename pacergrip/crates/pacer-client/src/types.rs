@@ -425,6 +425,14 @@ pub struct TestConnectionResultDto {
     #[serde(default)]
     pub driver_name: Option<String>,
     #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default)]
+    pub driver_source: Option<String>,
+    #[serde(default)]
+    pub driver_class_name: Option<String>,
+    #[serde(default, alias = "driverJarFileName")]
+    pub jar_file_name: Option<String>,
+    #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
     pub error_message: Option<String>,
@@ -988,4 +996,231 @@ pub struct MaskingRuleDto {
     pub status: Option<i32>,
     #[serde(default)]
     pub description: Option<String>,
+}
+
+// ============================================================================
+// Server Dynamic Driver Hot-Swap DTOs (`/api/v1/drivers/*`)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDetectedDriverDto {
+    #[serde(default)]
+    pub class_name: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDriverEngineDto {
+    #[serde(default)]
+    pub db_type: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub driver_class_name: Option<String>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default, alias = "driverJarFileName")]
+    pub jar_file_name: Option<String>,
+    #[serde(default)]
+    pub jar_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub jar_sha256: Option<String>,
+    #[serde(default)]
+    pub loaded_at: Option<String>,
+    #[serde(default)]
+    pub hot_swappable: bool,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerExternalJarDto {
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub uploaded_at: Option<String>,
+    #[serde(default)]
+    pub bound_db_types: Vec<String>,
+    #[serde(default)]
+    pub detected_drivers: Vec<ServerDetectedDriverDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDriverOverviewDto {
+    #[serde(default)]
+    pub drivers_dir: String,
+    #[serde(default)]
+    pub hot_swap_supported: bool,
+    #[serde(default)]
+    pub can_manage: bool,
+    #[serde(default)]
+    pub last_reload_at: Option<String>,
+    #[serde(default)]
+    pub engines: Vec<ServerDriverEngineDto>,
+    #[serde(default)]
+    pub external_jars: Vec<ServerExternalJarDto>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawServerDriverReloadResultDto {
+    #[serde(default)]
+    overview: ServerDriverOverviewDto,
+    #[serde(default)]
+    evicted_pools: u64,
+    #[serde(default)]
+    reloaded_jars: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawServerDriverReloadResultDto")]
+pub struct ServerDriverReloadResultDto {
+    #[serde(default)]
+    pub overview: ServerDriverOverviewDto,
+    #[serde(default)]
+    pub evicted_pools: u64,
+    #[serde(default)]
+    pub reloaded_jars: Vec<String>,
+    #[serde(default)]
+    pub reloaded_count: u64,
+}
+
+impl From<RawServerDriverReloadResultDto> for ServerDriverReloadResultDto {
+    fn from(raw: RawServerDriverReloadResultDto) -> Self {
+        let (reloaded_jars, reloaded_count) = match raw.reloaded_jars {
+            Some(serde_json::Value::Array(arr)) => {
+                let names: Vec<String> = arr
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        serde_json::Value::String(s) => Some(s),
+                        serde_json::Value::Object(map) => map
+                            .get("fileName")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        _ => None,
+                    })
+                    .collect();
+                let count = names.len() as u64;
+                (names, count)
+            }
+            Some(serde_json::Value::Number(n)) => (Vec::new(), n.as_u64().unwrap_or(0)),
+            _ => (Vec::new(), raw.overview.external_jars.len() as u64),
+        };
+        Self {
+            overview: raw.overview,
+            evicted_pools: raw.evicted_pools,
+            reloaded_jars,
+            reloaded_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawServerDriverUploadResultDto {
+    #[serde(default)]
+    overview: ServerDriverOverviewDto,
+    #[serde(default)]
+    uploaded_jar: Option<serde_json::Value>,
+    #[serde(default)]
+    evicted_pools: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RawServerDriverUploadResultDto")]
+pub struct ServerDriverUploadResultDto {
+    #[serde(default)]
+    pub overview: ServerDriverOverviewDto,
+    #[serde(default)]
+    pub uploaded_jar: Option<ServerExternalJarDto>,
+    #[serde(default)]
+    pub evicted_pools: u64,
+}
+
+impl From<RawServerDriverUploadResultDto> for ServerDriverUploadResultDto {
+    fn from(raw: RawServerDriverUploadResultDto) -> Self {
+        let uploaded_jar = match raw.uploaded_jar {
+            Some(serde_json::Value::String(name)) => raw
+                .overview
+                .external_jars
+                .iter()
+                .find(|j| j.file_name == name)
+                .cloned()
+                .or_else(|| {
+                    Some(ServerExternalJarDto {
+                        file_name: name,
+                        ..Default::default()
+                    })
+                }),
+            Some(val @ serde_json::Value::Object(_)) => {
+                serde_json::from_value::<ServerExternalJarDto>(val).ok()
+            }
+            _ => None,
+        };
+        Self {
+            overview: raw.overview,
+            uploaded_jar,
+            evicted_pools: raw.evicted_pools,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDriverBindRequest {
+    pub db_type: String,
+    #[serde(default)]
+    pub jar_file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_class_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDriverTestRequest {
+    pub db_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jdbc_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDriverTestResultDto {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub db_type: String,
+    #[serde(default)]
+    pub driver_class_name: Option<String>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub database_product_name: Option<String>,
+    #[serde(default)]
+    pub database_product_version: Option<String>,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub message: Option<String>,
 }

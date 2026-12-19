@@ -53,24 +53,15 @@
           <el-col :xs="24" :sm="12" :md="6">
             <el-form-item label="数据库引擎类型" prop="dbType">
               <el-select v-model="form.dbType" style="width: 100%;" @change="handleDbTypeChange">
-                <el-option label="MySQL (5.7 / 8.x / RDS)" value="mysql" />
-                <el-option label="达梦数据库 (DM8)" value="dameng" />
-                <el-option label="PostgreSQL (12+ / 14+)" value="postgresql" />
-                <el-option label="Oracle (11g / 19c)" value="oracle" />
-                <el-option label="TiDB (分布式数据库)" value="tidb" />
-                <el-option label="OceanBase (MySQL 模式)" value="oceanbase" />
-                <el-option label="人大金仓 (KingbaseES · 需自备驱动)" value="kingbase" />
-                <el-option label="华为 openGauss" value="opengauss" />
-                <el-option label="Microsoft SQL Server" value="sqlserver" />
-                <el-option label="ClickHouse (HTTP 只读分析)" value="clickhouse" />
-                <el-option label="MongoDB (文档库只读查询)" value="mongodb" />
-                <el-option label="Redis (键值库只读查询)" value="redis" />
+                <el-option
+                  v-for="opt in DB_ENGINE_OPTIONS"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
               </el-select>
-              <div v-if="['clickhouse', 'mongodb', 'redis'].includes(form.dbType)" style="font-size: 12px; color: #2563eb; margin-top: 4px;">
+              <div v-if="['clickhouse', 'mongodb', 'redis'].includes(form.dbType)" style="font-size: 12px; color: var(--c-accent); margin-top: 4px;">
                 该引擎当前在数据查询控制台支持受控只读检索与白名单命令校验。
-              </div>
-              <div v-if="form.dbType === 'kingbase'" style="font-size: 12px; color: var(--c-warning-strong, #d97706); margin-top: 4px;">
-                金仓驱动未托管于 Maven 中央仓库，请将官方 kingbase8-*.jar 放入后端 /app/drivers 目录后重启服务。
               </div>
             </el-form-item>
           </el-col>
@@ -83,6 +74,58 @@
             </el-form-item>
           </el-col>
         </el-row>
+
+        <!-- 当前所选数据库引擎的服务端驱动实时状态条 -->
+        <div
+          v-if="currentEngineDriver"
+          class="engine-driver-strip"
+          :class="`is-${currentDriverMeta.tone}`"
+        >
+          <div class="driver-strip-main">
+            <span class="driver-strip-dot"></span>
+            <span class="driver-strip-badge">{{ currentDriverMeta.label }}</span>
+            <template v-if="currentDriverMeta.tone === 'missing'">
+              <span class="driver-strip-text">
+                服务端尚未加载【{{ currentEngineDriver.displayName || formatDbEngineName(form.dbType) }}】驱动程序。
+                {{ currentEngineDriver.notes || '支持在线上传官方 .jar 驱动实现零重启热加载，上传后所有客户端免重装立即生效。' }}
+              </span>
+            </template>
+            <template v-else>
+              <span class="driver-strip-text">
+                服务端【{{ currentEngineDriver.displayName || formatDbEngineName(form.dbType) }}】驱动已就绪
+                <template v-if="currentEngineDriver.driverVersion">
+                  · 版本 <strong class="mono">v{{ currentEngineDriver.driverVersion }}</strong>
+                </template>
+                <template v-if="currentEngineDriver.jarFileName">
+                  · <code class="mono">{{ currentEngineDriver.jarFileName }}</code>
+                </template>
+                <template v-else-if="currentEngineDriver.driverClassName">
+                  · <code class="mono">{{ currentEngineDriver.driverClassName }}</code>
+                </template>
+              </span>
+            </template>
+          </div>
+          <div class="driver-strip-actions">
+            <el-button
+              v-if="currentDriverMeta.tone === 'missing'"
+              type="warning"
+              size="small"
+              plain
+              @click="goToDriverManager"
+            >
+              前往上传驱动
+            </el-button>
+            <el-button
+              v-else
+              link
+              type="primary"
+              size="small"
+              @click="goToDriverManager"
+            >
+              热换 / 管理驱动 →
+            </el-button>
+          </div>
+        </div>
 
         <!-- 结构化连接配置 (IP / 端口 / 库名) -->
         <div class="structured-box" style="margin-bottom: 16px;">
@@ -196,7 +239,11 @@
 
           <div v-if="testResult.success" class="feedback-body">
             <div><b>数据库引擎：</b>{{ testResult.databaseProductName }} (版本: {{ testResult.databaseProductVersion || '未知' }})</div>
-            <div><b>驱动程序：</b>{{ testResult.driverName || '官方 JDBC 驱动' }}</div>
+            <div>
+              <b>驱动程序：</b>{{ testResult.driverName || '官方驱动' }}
+              <template v-if="testResult.driverVersion"> (v{{ testResult.driverVersion }})</template>
+              <template v-if="testResult.driverSource"> · {{ formatDriverSourceLabel(testResult.driverSource) }}</template>
+            </div>
           </div>
           <div v-else class="feedback-body error-msg">
             <b>报错详情：</b>{{ testResult.errorMessage || testResult.message }}
@@ -544,9 +591,43 @@ import {
   Share
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import {
+  DB_ENGINE_OPTIONS,
+  formatDbEngineName,
+  formatDriverSourceLabel,
+  getDriverStatusMeta,
+  getDriversOverview
+} from '../api/driver'
+import type { DriverEngineItem, DriverOverviewDTO } from '../api/driver'
 
 const route = useRoute()
 const router = useRouter()
+
+const driverOverview = ref<DriverOverviewDTO | null>(null)
+const currentEngineDriver = computed<DriverEngineItem | null>(() => {
+  const list = driverOverview.value?.engines || []
+  const key = (form.value.dbType || '').trim().toLowerCase()
+  return list.find((item) => (item.dbType || '').trim().toLowerCase() === key) || null
+})
+const currentDriverMeta = computed(() => getDriverStatusMeta(currentEngineDriver.value))
+
+const fetchDriverOverviewSilently = async () => {
+  try {
+    driverOverview.value = await getDriversOverview({ silentError: true })
+  } catch {
+    driverOverview.value = null
+  }
+}
+
+const goToDriverManager = () => {
+  router.push({
+    path: '/settings',
+    query: {
+      tab: 'drivers',
+      ...(form.value.dbType ? { dbType: form.value.dbType } : {})
+    }
+  })
+}
 
 const pageLoading = ref(false)
 const saveLoading = ref(false)
@@ -669,8 +750,9 @@ const rules = ref<FormRules>({
 
 const defaultPorts: Record<string, number> = {
   mysql: 3306,
-  tidb: 3306,
-  oceanbase: 3306,
+  mariadb: 3306,
+  tidb: 4000,
+  oceanbase: 2881,
   postgresql: 5432,
   opengauss: 5432,
   oracle: 1521,
@@ -810,7 +892,12 @@ const syncStructuredToJdbcUrl = () => {
   const db = form.value.databaseName?.trim() || ''
   const type = form.value.dbType?.toLowerCase() || 'mysql'
 
-  if (type === 'postgresql') {
+  if (type === 'mariadb') {
+    const useMariaScheme = (currentEngineDriver.value?.driverClassName || '').toLowerCase().includes('mariadb')
+    form.value.jdbcUrl = useMariaScheme
+      ? `jdbc:mariadb://${host}:${port}/${db}`
+      : `jdbc:mysql://${host}:${port}/${db}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC`
+  } else if (type === 'postgresql') {
     form.value.jdbcUrl = `jdbc:postgresql://${host}:${port}/${db || 'postgres'}?ssl=false`
   } else if (type === 'opengauss') {
     form.value.jdbcUrl = `jdbc:opengauss://${host}:${port}/${db || 'postgres'}?ssl=false`
@@ -838,18 +925,23 @@ const syncJdbcUrlToStructured = () => {
   if (!url) return
 
   try {
-    if (url.startsWith('jdbc:mysql://') || url.startsWith('jdbc:tidb://') || url.startsWith('jdbc:oceanbase://')) {
-      const match = url.match(/jdbc:(?:mysql|tidb|oceanbase):\/\/([^:/]+)(?::(\d+))?(?:\/([^?]+))?/)
+    if (
+      url.startsWith('jdbc:mysql://') ||
+      url.startsWith('jdbc:mariadb://') ||
+      url.startsWith('jdbc:tidb://') ||
+      url.startsWith('jdbc:oceanbase://')
+    ) {
+      const match = url.match(/jdbc:(?:mysql|mariadb|tidb|oceanbase):\/\/([^:/]+)(?::(\d+))?(?:\/([^?]+))?/)
       if (match) {
         form.value.host = match[1]
         form.value.port = match[2] ? parseInt(match[2], 10) : 3306
         form.value.databaseName = match[3] || ''
       }
-    } else if (url.startsWith('jdbc:postgresql://') || url.startsWith('jdbc:opengauss://')) {
-      const match = url.match(/jdbc:(?:postgresql|opengauss):\/\/([^:/]+)(?::(\d+))?(?:\/([^?]+))?/)
+    } else if (url.startsWith('jdbc:postgresql://') || url.startsWith('jdbc:opengauss://') || url.startsWith('jdbc:kingbase8://')) {
+      const match = url.match(/jdbc:(?:postgresql|opengauss|kingbase8):\/\/([^:/]+)(?::(\d+))?(?:\/([^?]+))?/)
       if (match) {
         form.value.host = match[1]
-        form.value.port = match[2] ? parseInt(match[2], 10) : 5432
+        form.value.port = match[2] ? parseInt(match[2], 10) : (url.startsWith('jdbc:kingbase8://') ? 54321 : 5432)
         form.value.databaseName = match[3] || ''
       }
     } else if (url.startsWith('jdbc:dm://')) {
@@ -1055,6 +1147,7 @@ const handleBack = () => {
 }
 
 onMounted(async () => {
+  void fetchDriverOverviewSilently()
   await fetchSystemResourceGroups()
   await fetchAllWorkflowTemplates()
   if (isEdit.value && instanceId.value) {
@@ -1489,5 +1582,102 @@ onMounted(async () => {
   flex-wrap: wrap;
   align-items: center;
   margin-top: 4px;
+}
+
+/* 服务端驱动状态实时指示条 */
+.engine-driver-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-muted-bg);
+  flex-wrap: wrap;
+}
+
+.engine-driver-strip.is-hot {
+  background: var(--c-accent-soft);
+  border-color: var(--c-accent-border);
+}
+
+.engine-driver-strip.is-builtin {
+  background: var(--c-success-soft);
+  border-color: var(--c-success-border);
+}
+
+.engine-driver-strip.is-missing {
+  background: var(--c-warning-soft);
+  border-color: var(--c-warning-border);
+}
+
+.driver-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 240px;
+  flex-wrap: wrap;
+}
+
+.driver-strip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.engine-driver-strip.is-hot .driver-strip-dot {
+  background: var(--c-accent);
+}
+
+.engine-driver-strip.is-builtin .driver-strip-dot {
+  background: var(--c-success);
+}
+
+.engine-driver-strip.is-missing .driver-strip-dot {
+  background: var(--c-warning);
+}
+
+.driver-strip-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--c-surface);
+  color: var(--c-text-2);
+  border: 1px solid var(--c-border);
+  white-space: nowrap;
+}
+
+.engine-driver-strip.is-hot .driver-strip-badge {
+  color: var(--c-accent);
+  border-color: var(--c-accent-border);
+}
+
+.engine-driver-strip.is-builtin .driver-strip-badge {
+  color: var(--c-success-strong);
+  border-color: var(--c-success-border);
+}
+
+.engine-driver-strip.is-missing .driver-strip-badge {
+  color: var(--c-warning-strong);
+  border-color: var(--c-warning-border);
+}
+
+.driver-strip-text {
+  font-size: 12.5px;
+  color: var(--c-text-2);
+  line-height: 1.5;
+}
+
+.engine-driver-strip.is-missing .driver-strip-text {
+  color: var(--c-warning-strong);
+}
+
+.driver-strip-actions {
+  flex-shrink: 0;
 }
 </style>

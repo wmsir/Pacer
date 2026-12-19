@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
-import type {
-  ColumnMeta,
-  ConnectionProfile,
-  DatabaseMeta,
-  ForeignKeyMeta,
-  IndexMeta,
-  RoutineMeta,
-  TableMeta,
-  WorkspaceProject,
+import {
+  isHybridServerProxyProfile,
+  isPacerManagedProfile,
+  isServerProxiedProfile,
+  type ColumnMeta,
+  type ConnectionProfile,
+  type DatabaseMeta,
+  type ForeignKeyMeta,
+  type IndexMeta,
+  type RoutineMeta,
+  type TableMeta,
+  type WorkspaceProject,
 } from '../api/ipc';
 import { buildRedisNamespaceTree, type RedisNamespaceNode } from '../utils/commercialTools';
 import { isViewTableType } from '../utils/sqlTools';
@@ -48,6 +51,7 @@ const props = defineProps<{
   activeConnectedIds?: string[];
   favorites?: FavoriteTableEntry[];
   batchTesting?: boolean;
+  pacerConnected?: boolean;
   localInstanceBindings?: Record<string, number>;
 }>();
 
@@ -108,6 +112,8 @@ const emit = defineEmits<{
   (e: 'edit-redis-key', profile: ConnectionProfile, dbName: string, keyName: string): void;
   (e: 'toggle-favorite', profile: ConnectionProfile, dbName: string, tableName: string): void;
   (e: 'disconnect-profile', profile: ConnectionProfile): void;
+  (e: 'toggle-proxy-mode', profile: ConnectionProfile, useServerProxy: boolean): void;
+  (e: 'open-server-drivers'): void;
   (e: 'redis-prefix-action', action: 'unlink' | 'expire' | 'bigkeys', profile: ConnectionProfile, dbName: string, prefix: string): void;
   (e: 'copy-text', text: string): void;
   (e: 'minimize-panel'): void;
@@ -289,6 +295,7 @@ function engineShort(dbType: string | Record<string, string>): string {
   if (norm.includes('mysql')) return 'MySQL';
   if (norm.includes('maria')) return 'MariaDB';
   if (norm.includes('clickhouse')) return 'CH';
+  if (norm.includes('mongo')) return 'Mongo';
   if (norm.includes('oracle')) return 'Oracle';
   if (norm.includes('dameng') || norm === 'dm') return 'DM8';
   if (norm.includes('kingbase')) return 'KB';
@@ -594,6 +601,13 @@ function closeContext() {
             >
               <span>批量检测连接健康</span>
             </button>
+            <button
+              v-if="pacerConnected"
+              class="dropdown-item"
+              @click="moreMenuOpen = false; emit('open-server-drivers')"
+            >
+              <span>刷新 / 查看服务端驱动状态...</span>
+            </button>
             <button class="dropdown-item" @click="moreMenuOpen = false; emit('collapse-all-tree')">
               <span>全部折叠</span>
             </button>
@@ -800,12 +814,20 @@ function closeContext() {
               />
               <span class="tree-label" style="font-weight: 500">{{ p.name }}</span>
               <span
-                v-if="p.mode?.kind === 'pacerManaged'"
+                v-if="isPacerManagedProfile(p)"
                 class="pill"
                 style="font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--accent-soft); color: var(--accent)"
-                title="Pacer 平台安全托管：零密码代理直连、字段自动脱敏、写操作自动转审批工单"
+                title="Pacer 服务端纳管代理：免客户端驱动、服务端热换驱动即时生效、字段自动脱敏、写操作自动转审批工单"
               >
-                托管
+                服务端代理
+              </span>
+              <span
+                v-else-if="isHybridServerProxyProfile(p)"
+                class="pill"
+                style="font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--accent-soft); color: var(--accent)"
+                title="已开启 Pacer 服务端纳管代理通道：免本地驱动、服务端热换驱动免重装客户端（右键可一键切回本地直连）"
+              >
+                服务端代理
               </span>
               <span
                 v-else-if="localInstanceBindings?.[p.id]"
@@ -1314,6 +1336,29 @@ function closeContext() {
           @click="emit('disconnect-profile', ctxMenu.profile)"
         >
           <span>断开连接（释放连接池/隧道）</span>
+        </button>
+        <template v-if="!isPacerManagedProfile(ctxMenu.profile) && (pacerConnected || isHybridServerProxyProfile(ctxMenu.profile))">
+          <button
+            v-if="isHybridServerProxyProfile(ctxMenu.profile)"
+            class="dropdown-item"
+            @click="emit('toggle-proxy-mode', ctxMenu.profile, false)"
+          >
+            <span>切换为本地直连模式</span>
+          </button>
+          <button
+            v-else
+            class="dropdown-item"
+            @click="emit('toggle-proxy-mode', ctxMenu.profile, true)"
+          >
+            <span>切换为 Pacer 服务端代理（热换驱动）</span>
+          </button>
+        </template>
+        <button
+          v-if="pacerConnected && isServerProxiedProfile(ctxMenu.profile)"
+          class="dropdown-item"
+          @click="emit('open-server-drivers')"
+        >
+          <span>刷新 / 查看服务端驱动状态...</span>
         </button>
         <button class="dropdown-item" @click="emit('open-server-monitor', ctxMenu.profile)">
           <span>服务器监控与活跃会话管理...</span>

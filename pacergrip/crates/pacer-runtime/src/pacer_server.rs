@@ -12,13 +12,15 @@ use pacer_client::{
     validate_base_url, ApprovalActionRequest, ClientChangeRecordRequest, DbSessionDto,
     DbaFeedbackRequest, DryRunResultDto, LoginRequest, NonProdGovernancePolicyDto, PacerClient,
     PacerInstance, PacerProxyBackend, PendingApprovalDto, QrLoginDto, RescheduleTicketRequest,
-    ResubmitTicketRequest, RoutingPreviewRequest, SqlAuditCheckRequest, SqlTicketDto,
-    SubmitTicketRequest, TicketWorkbenchResponseDto, UserInfoDto,
+    ResubmitTicketRequest, RoutingPreviewRequest, ServerDriverOverviewDto,
+    ServerDriverReloadResultDto, ServerDriverTestResultDto, ServerDriverUploadResultDto,
+    SqlAuditCheckRequest, SqlTicketDto, SubmitTicketRequest, TicketWorkbenchResponseDto,
+    UserInfoDto,
 };
 use pacer_core::{
-    write_atomic_restricted_file, AuditEvent, ConnectionMode, ConnectionProfile, CoreError,
-    CoreResult, DbBackend, EnvLevel, ExtensionKind, ExtensionMeta, GovernanceExtension,
-    PreExecuteDecision, WorkspaceProject,
+    write_atomic_restricted_file, AuditEvent, ConnectionFingerprint, ConnectionMode,
+    ConnectionProfile, CoreError, CoreResult, DbBackend, DbEngineType, EnvLevel, ExtensionKind,
+    ExtensionMeta, GovernanceExtension, PreExecuteDecision, WorkspaceProject,
 };
 use pacer_dbeaver_io::{match_profiles_with_pacer, MatchKind, MatchResult};
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
@@ -200,6 +202,14 @@ impl PacerServerState {
     }
 
     pub fn resolve_proxy_backend(&self, instance_id: i64) -> Result<Arc<dyn DbBackend>, String> {
+        self.resolve_proxy_backend_with_hint(instance_id, None)
+    }
+
+    pub fn resolve_proxy_backend_with_hint(
+        &self,
+        instance_id: i64,
+        db_type_hint: Option<&DbEngineType>,
+    ) -> Result<Arc<dyn DbBackend>, String> {
         let client = self.current_client()?;
         let cached_instance = self
             .instances
@@ -207,11 +217,14 @@ impl PacerServerState {
             .map_err(|e| e.to_string())?
             .get(&instance_id)
             .cloned();
+        let fallback_db_type = db_type_hint
+            .map(|e| e.as_pacer_db_type().to_string())
+            .unwrap_or_else(|| "mysql".to_string());
         let instance = cached_instance.unwrap_or(PacerInstance {
             tenant_id: Some(client.tenant_id()),
             id: instance_id,
             name: format!("Pacer Instance #{instance_id}"),
-            db_type: Some("mysql".to_string()),
+            db_type: Some(fallback_db_type),
             host: None,
             port: None,
             database_name: None,
@@ -230,6 +243,27 @@ impl PacerServerState {
             instance_config: None,
         });
         Ok(Arc::new(PacerProxyBackend::new(client, instance)))
+    }
+
+    pub fn find_matching_instance(&self, fp: &ConnectionFingerprint) -> Option<(i64, String)> {
+        let map = self.instances.read().ok()?;
+        let mut host_port_match: Option<(i64, String)> = None;
+        for inst in map.values() {
+            let engine = DbEngineType::from_str_loose(inst.db_type.as_deref().unwrap_or("mysql"));
+            let cand_fp = ConnectionFingerprint {
+                db_type: engine.clone(),
+                host: inst.host.clone(),
+                port: inst.port.or_else(|| engine.default_port()),
+                database: inst.database_name.clone(),
+            };
+            if fp.matches_exact_host_port_db(&cand_fp) {
+                return Some((inst.id, inst.name.clone()));
+            }
+            if host_port_match.is_none() && fp.matches_host_port(&cand_fp) {
+                host_port_match = Some((inst.id, inst.name.clone()));
+            }
+        }
+        host_port_match
     }
 }
 
@@ -289,13 +323,20 @@ impl GovernanceExtension for PacerGovernanceExtension {
             return Ok(PreExecuteDecision::Allow);
         }
 
-        if matches!(profile.mode, ConnectionMode::PacerManaged { .. }) {
+        if matches!(
+            profile.mode,
+            ConnectionMode::PacerManaged { .. }
+                | ConnectionMode::Hybrid {
+                    prefer_server_proxy: true,
+                    ..
+                }
+        ) {
             let analysis = analyze_sql(sql, &profile.db_type);
             if analysis.overall_kind == SqlAccessKind::ReadOnly {
                 return Ok(PreExecuteDecision::Allow);
             }
             return Ok(PreExecuteDecision::RequireApproval {
-                reason: "该数据源由 Pacer 平台安全托管（生产/受控环境禁止直连写入），请提交 SQL 变更工单经审核通过后自动执行。".to_string(),
+                reason: "该数据源当前通过 Pacer 服务端纳管代理执行（禁止直连写入），请提交 SQL 变更工单经审核通过后自动执行。".to_string(),
             });
         }
 
@@ -1004,19 +1045,35 @@ pub async fn pacer_logout_cmd(state: &AppState) -> Result<PacerSessionDto, Strin
         }
     }
 
-    // Evict cached PacerManaged proxy backends and remove server-managed profiles (never touch Direct!)
-    let managed_ids: Vec<String> = state
+    // Evict cached PacerManaged and Hybrid-proxy backends and remove server-managed profiles (never touch Direct/Hybrid profiles!)
+    let proxy_evict_ids: Vec<String> = state
         .connections
         .read()
         .map(|list| {
             list.iter()
-                .filter(|c| matches!(c.mode, ConnectionMode::PacerManaged { .. }))
+                .filter(|c| {
+                    matches!(
+                        c.mode,
+                        ConnectionMode::PacerManaged { .. }
+                            | ConnectionMode::Hybrid {
+                                prefer_server_proxy: true,
+                                ..
+                            }
+                    )
+                })
                 .map(|c| c.id.clone())
                 .collect()
         })
         .unwrap_or_default();
-    if !managed_ids.is_empty() {
-        state.remove_active_backends_pub(&managed_ids).await;
+    let has_managed = state
+        .connections
+        .read()
+        .map(|list| list.iter().any(|c| matches!(c.mode, ConnectionMode::PacerManaged { .. })))
+        .unwrap_or(false);
+    if !proxy_evict_ids.is_empty() {
+        state.remove_active_backends_pub(&proxy_evict_ids).await;
+    }
+    if has_managed {
         if let Ok(mut list) = state.connections.write() {
             list.retain(|c| !matches!(c.mode, ConnectionMode::PacerManaged { .. }));
         }
@@ -1393,6 +1450,148 @@ pub async fn pacer_kill_session_cmd(
         .map_err(format_pacer_err)?;
     sync_tokens_to_vault(state, &client);
     Ok(())
+}
+
+// ============================================================================
+// Server Dynamic Driver Hot-Swap Commands
+// ============================================================================
+
+pub(crate) fn sync_local_instance_binding(
+    state: &AppState,
+    profile_id: &str,
+    instance_id: Option<i64>,
+) -> Result<(), String> {
+    let mut guard = state
+        .pacer_server
+        .config
+        .write()
+        .map_err(|e| e.to_string())?;
+    let mut cfg = guard.clone().unwrap_or_default();
+    match instance_id.filter(|&id| id > 0) {
+        Some(iid) => {
+            cfg.prefs
+                .local_instance_bindings
+                .insert(profile_id.to_string(), iid);
+        }
+        None => {
+            cfg.prefs.local_instance_bindings.remove(profile_id);
+        }
+    }
+    persist_server_config(&state.storage_dir, Some(&cfg))?;
+    *guard = Some(cfg);
+    Ok(())
+}
+
+pub async fn pacer_list_server_drivers_cmd(
+    state: &AppState,
+) -> Result<ServerDriverOverviewDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .list_server_drivers()
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_reload_server_drivers_cmd(
+    state: &AppState,
+) -> Result<ServerDriverReloadResultDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .reload_server_drivers()
+        .await
+        .map_err(format_pacer_err)?;
+    state.evict_pacer_proxy_backends(None).await;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_upload_server_driver_cmd(
+    state: &AppState,
+    file_path: String,
+    db_type: Option<String>,
+    driver_class_name: Option<String>,
+) -> Result<ServerDriverUploadResultDto, String> {
+    let canon = state.validate_read_path(&file_path)?;
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .upload_server_driver(&canon, db_type.as_deref(), driver_class_name.as_deref())
+        .await
+        .map_err(format_pacer_err)?;
+
+    let bound_types: Vec<String> = res
+        .uploaded_jar
+        .as_ref()
+        .map(|j| j.bound_db_types.clone())
+        .unwrap_or_default();
+    if let Some(ref dt) = db_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        state.evict_pacer_proxy_backends(Some(dt)).await;
+    } else if !bound_types.is_empty() {
+        for dt in &bound_types {
+            state.evict_pacer_proxy_backends(Some(dt)).await;
+        }
+    } else {
+        state.evict_pacer_proxy_backends(None).await;
+    }
+
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_bind_server_driver_cmd(
+    state: &AppState,
+    db_type: String,
+    jar_file_name: Option<String>,
+    driver_class_name: Option<String>,
+) -> Result<ServerDriverOverviewDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .bind_server_driver(
+            &db_type,
+            jar_file_name.as_deref(),
+            driver_class_name.as_deref(),
+        )
+        .await
+        .map_err(format_pacer_err)?;
+    state.evict_pacer_proxy_backends(Some(&db_type)).await;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_delete_server_driver_cmd(
+    state: &AppState,
+    file_name: String,
+) -> Result<ServerDriverOverviewDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .delete_server_driver(&file_name)
+        .await
+        .map_err(format_pacer_err)?;
+    state.evict_pacer_proxy_backends(None).await;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+pub async fn pacer_test_server_driver_cmd(
+    state: &AppState,
+    db_type: String,
+    jdbc_url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<ServerDriverTestResultDto, String> {
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .test_server_driver(
+            &db_type,
+            jdbc_url.as_deref(),
+            username.as_deref(),
+            password.as_deref(),
+        )
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
 }
 
 // ============================================================================

@@ -152,6 +152,7 @@ fn dialect_for_engine(db_type: &DbEngineType) -> Box<dyn Dialect> {
         DbEngineType::Oracle
         | DbEngineType::Dameng
         | DbEngineType::ClickHouse
+        | DbEngineType::MongoDb
         | DbEngineType::Redis
         | DbEngineType::Unknown(_) => Box::new(GenericDialect {}),
     }
@@ -221,6 +222,7 @@ impl DialectLexRules {
             },
             DbEngineType::Oracle
             | DbEngineType::Dameng
+            | DbEngineType::MongoDb
             | DbEngineType::Redis
             | DbEngineType::Unknown(_) => Self {
                 backslash_escapes_in_single_quote: false,

@@ -227,6 +227,13 @@ public class JwtTokenResolver {
         );
     }
 
+    private boolean isPrivilegedLocalUser(SysUser u) {
+        if (u == null) return false;
+        String r = u.getRole() == null ? "" : u.getRole().trim().toUpperCase();
+        String un = u.getUsername() == null ? "" : u.getUsername().trim().toLowerCase();
+        return r.contains("ADMIN") || r.equals("ROOT") || "admin".equals(un);
+    }
+
     private SysUser resolveSysUserForAuthCenter(AuthCenterClaims ac) {
         if (ac.getLegacyOneidId() != null && ac.getLegacyOneidId() > 0L) {
             SysUser byId = sysUserMapper.selectById(ac.getLegacyOneidId());
@@ -234,11 +241,12 @@ public class JwtTokenResolver {
                 return byId;
             }
         }
+        // 安全防线：绝不允许未绑定 legacy_oneid_id 的普通 OneID 账号通过模糊匹配用户名/邮箱/手机接管本地管理员账号
         if (ac.getUsername() != null && !ac.getUsername().trim().isEmpty()) {
             SysUser byUsername = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
                     .eq("username", ac.getUsername().trim())
                     .last("LIMIT 1"));
-            if (byUsername != null) {
+            if (byUsername != null && !isPrivilegedLocalUser(byUsername)) {
                 return byUsername;
             }
         }
@@ -247,7 +255,7 @@ public class JwtTokenResolver {
                     .eq("email", ac.getEmail().trim().toLowerCase())
                     .eq("email_verified", 1)
                     .last("LIMIT 1"));
-            if (byEmail != null) {
+            if (byEmail != null && !isPrivilegedLocalUser(byEmail)) {
                 return byEmail;
             }
         }
@@ -256,7 +264,7 @@ public class JwtTokenResolver {
                     .eq("phone", ac.getPhone().trim())
                     .eq("phone_verified", 1)
                     .last("LIMIT 1"));
-            if (byPhone != null) {
+            if (byPhone != null && !isPrivilegedLocalUser(byPhone)) {
                 return byPhone;
             }
         }

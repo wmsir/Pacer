@@ -3,7 +3,12 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import {
   discoverDbeaver,
+  getDirectConfig,
+  getHybridProxyInfo,
+  getPacerManagedInfo,
+  isServerProxiedProfile,
   listDatabasesDraft,
+  parsePacerError,
   pickCertificateOrKeyFile,
   pickDbeaverFolder,
   pickDbeaverImportFile,
@@ -14,8 +19,8 @@ import {
   type ConnectionProfile,
   type DatabaseMeta,
   type DbeaverDiscoveryItem,
-  type DirectConfig,
   type EnvLevel,
+  type PacerSessionDto,
   type ProjectDraft,
   type RiskLevel,
   type SshTunnelConfig,
@@ -133,6 +138,7 @@ const props = defineProps<{
   maxRowsLimit?: number | null;
   engineKey?: string;
   connections?: ConnectionProfile[];
+  pacerSession?: PacerSessionDto | null;
   connHealthByProfile?: Record<
     string,
     { status: 'ok' | 'error' | 'testing'; message?: string; latencyMs?: number }
@@ -142,6 +148,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'open-pacer-server', section?: 'overview' | 'drivers'): void;
   (e: 'save-project', draft: ProjectDraft): void;
   (e: 'delete-project', projectId: string): void;
   (e: 'execute-grid-sql', payload: GridMutationPreviewPayload, editedSql: string): void;
@@ -181,10 +188,11 @@ const ENGINE_OPTIONS = [
   { value: 'redis', label: 'Redis (原生直连)', badge: 'Redis', defaultPort: 6379, scheme: 'redis' },
   { value: 'kingbase', label: '人大金仓 KingbaseES', badge: 'KB', defaultPort: 54321, scheme: 'jdbc:kingbase8' },
   { value: 'openGauss', label: 'openGauss', badge: 'OG', defaultPort: 5432, scheme: 'jdbc:opengauss' },
-  { value: 'oracle', label: 'Oracle (元数据配置)', badge: 'ORA', defaultPort: 1521, scheme: 'jdbc:oracle:thin:@/' },
-  { value: 'dameng', label: '达梦 Dameng DM8 (元数据配置)', badge: 'DM8', defaultPort: 5236, scheme: 'jdbc:dm' },
-  { value: 'sqlServer', label: 'SQL Server (MSSQL 原生直连)', badge: 'MSSQL', defaultPort: 1433, scheme: 'jdbc:sqlserver' },
-  { value: 'clickHouse', label: 'ClickHouse (HTTP 原生直连)', badge: 'CH', defaultPort: 8123, scheme: 'jdbc:clickhouse' },
+  { value: 'oracle', label: 'Oracle（推荐服务端代理）', badge: 'ORA', defaultPort: 1521, scheme: 'jdbc:oracle:thin:@/' },
+  { value: 'dameng', label: '达梦 Dameng DM8（推荐服务端代理）', badge: 'DM8', defaultPort: 5236, scheme: 'jdbc:dm' },
+  { value: 'mongoDb', label: 'MongoDB（推荐服务端代理）', badge: 'Mongo', defaultPort: 27017, scheme: 'mongodb' },
+  { value: 'sqlServer', label: 'SQL Server', badge: 'MSSQL', defaultPort: 1433, scheme: 'jdbc:sqlserver' },
+  { value: 'clickHouse', label: 'ClickHouse', badge: 'CH', defaultPort: 8123, scheme: 'jdbc:clickhouse' },
 ];
 
 const COLOR_OPTIONS = [
@@ -216,7 +224,12 @@ const startupExpanded = ref(false);
 const schemaPatternExpanded = ref(false);
 const objectFilterExpanded = ref(false);
 const testingDraft = ref(false);
-const testResult = ref<{ ok: boolean; text: string } | null>(null);
+const testResult = ref<{
+  ok: boolean;
+  text: string;
+  proxyHint?: boolean;
+  matchedInstanceId?: number | null;
+} | null>(null);
 const bannerExpanded = ref(false);
 const fetchedSchemas = ref<DatabaseMeta[]>([]);
 const loadingSchemas = ref(false);
@@ -311,6 +324,9 @@ const connForm = reactive<{
   schemaPattern: string;
   objectFilter: string;
   advancedProps: Array<{ key: string; value: string }>;
+  // Pacer Server Proxy Routing
+  useServerProxy: boolean;
+  pacerInstanceId: number | null;
 }>({
   id: null,
   projectId: '',
@@ -365,10 +381,118 @@ const connForm = reactive<{
   schemaPattern: '',
   objectFilter: '',
   advancedProps: [],
+  useServerProxy: false,
+  pacerInstanceId: null,
 });
 
 const isSqliteEngine = computed(() => connForm.dbType === 'sqlite');
 const isRedisEngine = computed(() => connForm.dbType === 'redis');
+const isPacerConnected = computed(() => Boolean(props.pacerSession?.connected));
+const isServerRecommendedEngine = computed(() =>
+  ['oracle', 'dameng', 'mongoDb'].includes(connForm.dbType),
+);
+
+interface PacerManagedOption {
+  instanceId: number;
+  name: string;
+  dbType: string;
+  env: EnvLevel;
+  host: string;
+  port: number | null;
+  database: string;
+  profile: ConnectionProfile;
+}
+
+const pacerManagedOptions = computed<PacerManagedOption[]>(() => {
+  const list: PacerManagedOption[] = [];
+  for (const c of props.connections ?? []) {
+    const info = getPacerManagedInfo(c);
+    if (!info) continue;
+    list.push({
+      instanceId: info.instanceId,
+      name: c.name,
+      dbType: normalizeDbTypeString(c.dbType),
+      env: c.env,
+      host: c.fingerprint.host ?? '',
+      port: c.fingerprint.port ?? null,
+      database: c.fingerprint.database ?? '',
+      profile: c,
+    });
+  }
+  const curType = connForm.dbType.toLowerCase();
+  const curHost = connForm.host.trim().toLowerCase();
+  return list.sort((a, b) => {
+    const aTypeMatch = a.dbType.toLowerCase() === curType ? 2 : 0;
+    const bTypeMatch = b.dbType.toLowerCase() === curType ? 2 : 0;
+    const aHostMatch = curHost && a.host.toLowerCase() === curHost ? 1 : 0;
+    const bHostMatch = curHost && b.host.toLowerCase() === curHost ? 1 : 0;
+    return bTypeMatch + bHostMatch - (aTypeMatch + aHostMatch);
+  });
+});
+
+const bestMatchingManagedInstance = computed<PacerManagedOption | null>(() => {
+  const curType = connForm.dbType.toLowerCase();
+  const curHost = connForm.host.trim().toLowerCase();
+  const exact = pacerManagedOptions.value.find(
+    (item) => item.dbType.toLowerCase() === curType && curHost && item.host.toLowerCase() === curHost,
+  );
+  if (exact) return exact;
+  return pacerManagedOptions.value.find((item) => item.dbType.toLowerCase() === curType) ?? null;
+});
+
+const selectedManagedOption = computed<PacerManagedOption | null>(() => {
+  if (!connForm.pacerInstanceId) return null;
+  return pacerManagedOptions.value.find((o) => o.instanceId === connForm.pacerInstanceId) ?? null;
+});
+
+function applyManagedOptionDefaultsIfEmpty(opt: PacerManagedOption) {
+  if (!connForm.name.trim()) {
+    connForm.name = `${opt.name} (代理)`;
+  }
+  if (!connForm.id && opt.dbType) {
+    connForm.dbType = opt.dbType;
+    if (opt.host) connForm.host = opt.host;
+    if (opt.port) connForm.port = String(opt.port);
+    if (opt.database) connForm.database = opt.database;
+    connForm.env = opt.env;
+    syncUrlFromFields();
+  }
+}
+
+function switchToServerProxy(preferredInstanceId?: number | null) {
+  connForm.useServerProxy = true;
+  const targetId =
+    (preferredInstanceId && preferredInstanceId > 0 ? preferredInstanceId : null) ??
+    connForm.pacerInstanceId ??
+    bestMatchingManagedInstance.value?.instanceId ??
+    pacerManagedOptions.value[0]?.instanceId ??
+    null;
+  connForm.pacerInstanceId = targetId;
+  const chosen = pacerManagedOptions.value.find((o) => o.instanceId === targetId);
+  if (chosen) {
+    applyManagedOptionDefaultsIfEmpty(chosen);
+  }
+}
+
+function onSelectPacerInstance(rawValue: string) {
+  const num = Number(rawValue);
+  connForm.pacerInstanceId = Number.isFinite(num) && num > 0 ? num : null;
+  if (connForm.pacerInstanceId) {
+    const chosen = pacerManagedOptions.value.find((o) => o.instanceId === connForm.pacerInstanceId);
+    if (chosen) {
+      applyManagedOptionDefaultsIfEmpty(chosen);
+    }
+  }
+}
+
+async function handleOneClickProxyRetry() {
+  switchToServerProxy(testResult.value?.matchedInstanceId ?? null);
+  if (!connForm.pacerInstanceId) {
+    emit('notify', '请先在下方选择要绑定的 Pacer 服务端纳管实例');
+    return;
+  }
+  await runInlineTestConnection();
+}
 
 function normalizeDbTypeString(dbType: string | Record<string, string>): string {
   if (typeof dbType === 'string') return dbType;
@@ -403,6 +527,8 @@ function buildUrlFromFields(): string {
     base = `jdbc:dm://${h}${portPart}${dbPart}`;
   } else if (connForm.dbType === 'clickHouse') {
     base = `jdbc:clickhouse://${h}${portPart}${dbPart}`;
+  } else if (connForm.dbType === 'mongoDb') {
+    base = `mongodb://${h}${portPart}${dbPart}`;
   } else if (connForm.dbType === 'redis') {
     const scheme = connForm.sslEnabled ? 'rediss' : 'redis';
     base = `${scheme}://${h}${portPart}${dbPart}`;
@@ -508,6 +634,8 @@ function onUrlManualInput() {
     connForm.dbType = 'dameng';
   } else if (scheme === 'clickhouse') {
     connForm.dbType = 'clickHouse';
+  } else if (scheme === 'mongodb' || scheme === 'mongodb+srv') {
+    connForm.dbType = 'mongoDb';
   } else if (scheme === 'redis' || scheme === 'rediss') {
     connForm.dbType = 'redis';
     if (scheme === 'rediss') {
@@ -702,6 +830,8 @@ function buildDraftPayload(): ConnectionDraft {
     schemaPattern: connForm.schemaPattern.trim() || null,
     objectFilter: connForm.objectFilter.trim() || null,
     options: optionsConfig,
+    preferServerProxy: connForm.useServerProxy,
+    pacerInstanceId: connForm.pacerInstanceId,
   };
 }
 
@@ -925,20 +1055,32 @@ async function runInlineTestConnection() {
     const ping = await testConnectionDraft(draft, pwd);
     if (ping.success) {
       const label = formatServerVersion(ping.serverVersion, ping.message);
-      const text = `${label} (${ping.latencyMs} ms)`;
+      const text = connForm.useServerProxy
+        ? `${label} (${ping.latencyMs} ms) · Pacer 服务端纳管代理`
+        : `${label} (${ping.latencyMs} ms)`;
       testResult.value = { ok: true, text };
       if (connForm.id) {
         emit('test-profile-result', connForm.id, true, label, ping.latencyMs);
       }
     } else {
-      testResult.value = { ok: false, text: ping.message };
+      testResult.value = { ok: false, text: ping.message, proxyHint: !connForm.useServerProxy && isPacerConnected.value };
       if (connForm.id) {
         emit('test-profile-result', connForm.id, false, ping.message);
       }
     }
   } catch (err) {
-    const msg = String(err);
-    testResult.value = { ok: false, text: msg };
+    const parsed = parsePacerError(err);
+    const msg = parsed.kind === 'proxy_recommended' ? parsed.message : String(err);
+    const looksAuthOrCompat =
+      /auth|protocol|handshake|caching_sha2|plugin|unsupported|driver|驱动|兼容/i.test(msg);
+    testResult.value = {
+      ok: false,
+      text: msg,
+      proxyHint:
+        !connForm.useServerProxy &&
+        (parsed.kind === 'proxy_recommended' || (isPacerConnected.value && looksAuthOrCompat)),
+      matchedInstanceId: parsed.matchedInstanceId ?? null,
+    };
     if (connForm.id) {
       emit('test-profile-result', connForm.id, false, msg);
     }
@@ -977,12 +1119,17 @@ function sidebarEngineShort(dbType: string | Record<string, string>): string {
   if (norm.includes('tidb')) return 'TiDB';
   if (norm.includes('sqlite')) return 'SQLite';
   if (norm.includes('redis')) return 'Redis';
+  if (norm.includes('mongo')) return 'Mongo';
   if (norm.includes('postgres')) return 'PG';
   if (norm.includes('mysql')) return 'MySQL';
   if (norm.includes('maria')) return 'MariaDB';
   if (norm.includes('oceanbase')) return 'OB';
   if (norm.includes('kingbase')) return 'KB';
   if (norm.includes('gauss')) return 'OG';
+  if (norm.includes('oracle')) return 'ORA';
+  if (norm.includes('dameng') || norm === 'dm') return 'DM8';
+  if (norm.includes('clickhouse')) return 'CH';
+  if (norm.includes('sqlserver')) return 'MSSQL';
   return raw;
 }
 
@@ -1001,9 +1148,12 @@ function applyEditingProfileToForm(prof: ConnectionProfile | null) {
   fetchedSchemas.value = prof && props.editingProfileDatabases ? [...props.editingProfileDatabases] : [];
 
   if (prof) {
-      const cfg = (prof.mode?.config ?? {}) as Partial<DirectConfig>;
+      const cfg = getDirectConfig(prof);
+      const hybrid = getHybridProxyInfo(prof);
       const opt = cfg.options ?? {};
       connForm.id = prof.id ? prof.id : null;
+      connForm.useServerProxy = Boolean(hybrid?.preferServerProxy);
+      connForm.pacerInstanceId = hybrid?.pacerInstanceId ?? null;
       connForm.projectId = prof.projectId || props.activeProjectId || '';
       connForm.name = prof.name;
       connForm.color = prof.color ?? '';
@@ -1144,6 +1294,8 @@ function applyEditingProfileToForm(prof: ConnectionProfile | null) {
       connForm.schemaPattern = '';
       connForm.objectFilter = '';
       connForm.advancedProps = [];
+      connForm.useServerProxy = false;
+      connForm.pacerInstanceId = null;
     }
 }
 
@@ -1762,6 +1914,14 @@ function runImportLiveTemplates() {
             />
             <span class="conn-sidebar-item-name">{{ c.name }}</span>
             <span
+              v-if="isServerProxiedProfile(c)"
+              class="pill"
+              style="font-size: 9px; padding: 0 4px; flex-shrink: 0; background: var(--accent-soft); color: var(--accent)"
+              title="Pacer 服务端纳管代理（支持服务端热换驱动）"
+            >
+              代理
+            </span>
+            <span
               v-if="c.env === 'PROD' || c.env === 'TEST'"
               class="pill"
               :class="c.env === 'PROD' ? 'pill-prod' : 'pill-test'"
@@ -1893,6 +2053,127 @@ function runImportLiveTemplates() {
 
         <!-- TAB: GENERAL -->
         <div v-if="connTab === 'general'" class="conn-rows">
+          <!-- Gentle Guidance Banner for Oracle / Dameng DM8 / MongoDB -->
+          <div
+            v-if="isServerRecommendedEngine && !connForm.useServerProxy"
+            class="conn-proxy-guide-card"
+          >
+            <div class="conn-proxy-guide-text">
+              <strong>推荐使用 Pacer 服务端纳管代理</strong>
+              <span>
+                当前所选引擎本地暂未内置直连驱动。通过 Pacer 服务端代理连接即可免配置本地驱动，且数据库升级时由服务端热换驱动，桌面端免重装立即生效。
+              </span>
+            </div>
+            <div class="conn-proxy-guide-actions">
+              <template v-if="isPacerConnected">
+                <button
+                  v-if="bestMatchingManagedInstance"
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  @click="switchToServerProxy(bestMatchingManagedInstance.instanceId)"
+                >
+                  一键绑定「{{ bestMatchingManagedInstance.name }}」并启用代理
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  @click="switchToServerProxy(null)"
+                >
+                  切换为服务端纳管代理
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="emit('open-pacer-server', 'drivers')"
+                >
+                  查看服务端驱动
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="btn btn-primary btn-sm"
+                @click="emit('open-pacer-server', 'overview')"
+              >
+                前往登录 Pacer 服务端
+              </button>
+            </div>
+          </div>
+
+          <!-- Connection Channel Switcher (when Pacer Server connected or editing Hybrid profile) -->
+          <div
+            v-if="isPacerConnected || connForm.useServerProxy || connForm.pacerInstanceId"
+            class="conn-channel-card"
+          >
+            <div class="conn-row">
+              <label class="conn-row-label">连接通道:</label>
+              <div class="seg-group">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: !connForm.useServerProxy }"
+                  @click="connForm.useServerProxy = false"
+                >
+                  本地直连
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: connForm.useServerProxy }"
+                  @click="switchToServerProxy(connForm.pacerInstanceId)"
+                >
+                  Pacer 服务端纳管代理（推荐）
+                </button>
+              </div>
+            </div>
+
+            <div v-if="connForm.useServerProxy" class="conn-row" style="margin-top: 8px">
+              <label class="conn-row-label">纳管实例:</label>
+              <div style="display: flex; flex-direction: column; gap: 5px; width: 100%">
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <select
+                    class="field"
+                    style="flex: 1"
+                    :value="connForm.pacerInstanceId ?? ''"
+                    @change="onSelectPacerInstance(($event.target as HTMLSelectElement).value)"
+                  >
+                    <option value="">请选择已同步的 Pacer 服务端纳管实例...</option>
+                    <option
+                      v-for="opt in pacerManagedOptions"
+                      :key="opt.instanceId"
+                      :value="opt.instanceId"
+                    >
+                      {{ opt.name }} · {{ sidebarEngineShort(opt.dbType) }} · {{ opt.env }}{{ opt.host ? ` (${opt.host}${opt.port ? `:${opt.port}` : ''})` : '' }}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="打开 Pacer 服务端查看驱动状态与同步实例"
+                    @click="emit('open-pacer-server', 'drivers')"
+                  >
+                    驱动状态
+                  </button>
+                </div>
+                <div class="conn-helper-hint">
+                  <template v-if="selectedManagedOption">
+                    已绑定「{{ selectedManagedOption.name }}」· 支持 Oracle / 达梦 / 金仓 / openGauss 等全量库，服务端热换驱动免重装客户端，数据库密码由服务端统一保管。
+                  </template>
+                  <template v-else-if="pacerManagedOptions.length === 0">
+                    当前账号尚未同步到可用纳管实例，请先在 Pacer 服务端配置并同步实例。
+                  </template>
+                  <template v-else>
+                    选择服务端纳管实例后，所有查询与元数据探测将通过 Pacer 服务端代理执行（服务端热换驱动免重装客户端）。
+                  </template>
+                </div>
+              </div>
+            </div>
+            <div v-else class="conn-helper-hint" style="padding-left: 82px; margin-top: 4px">
+              直接从本机建立连接；遇到 Oracle / 达梦等引擎或服务端升级认证不兼容时，可一键切换为「Pacer 服务端纳管代理」。
+            </div>
+          </div>
+
           <!-- Project Binding (when multiple projects exist or creating new) -->
           <div v-if="projects.length > 0" class="conn-row">
             <label class="conn-row-label">所属项目:</label>
@@ -2739,6 +3020,22 @@ function runImportLiveTemplates() {
             </template>
           </span>
           <div style="display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0">
+            <button
+              v-if="testResult && !testResult.ok && testResult.proxyHint && isPacerConnected"
+              class="btn btn-primary btn-sm"
+              type="button"
+              @click="handleOneClickProxyRetry"
+            >
+              一键切换服务端代理重试
+            </button>
+            <button
+              v-else-if="testResult && !testResult.ok && testResult.proxyHint && !isPacerConnected"
+              class="btn btn-primary btn-sm"
+              type="button"
+              @click="emit('open-pacer-server', 'overview')"
+            >
+              登录 Pacer 服务端
+            </button>
             <button
               v-if="testResult && !testResult.ok"
               class="conn-link-btn"
@@ -4203,3 +4500,44 @@ function runImportLiveTemplates() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.conn-proxy-guide-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(0, 122, 255, 0.24);
+}
+.conn-proxy-guide-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 220px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.conn-proxy-guide-text strong {
+  font-size: 12.5px;
+  color: var(--accent);
+}
+.conn-proxy-guide-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.conn-channel-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border);
+}
+</style>

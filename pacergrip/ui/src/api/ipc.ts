@@ -185,6 +185,8 @@ export interface ConnectionDraft {
   schemaPattern?: string | null;
   objectFilter?: string | null;
   options?: ConnectionOptionsConfig | null;
+  preferServerProxy?: boolean | null;
+  pacerInstanceId?: number | null;
 }
 
 export interface DbeaverDiscoveryItem {
@@ -1681,6 +1683,45 @@ export interface PacerManagedModeInfo {
   env: EnvLevel;
 }
 
+export interface HybridProxyModeInfo {
+  pacerInstanceId: number;
+  preferServerProxy: boolean;
+  direct: Partial<DirectConfig>;
+}
+
+export function getDirectConfig(
+  profile: ConnectionProfile | null | undefined,
+): Partial<DirectConfig> {
+  if (!profile || !profile.mode) return {};
+  if (profile.mode.kind === 'direct') {
+    return (profile.mode.config ?? {}) as Partial<DirectConfig>;
+  }
+  if (profile.mode.kind === 'hybrid') {
+    const cfg = (profile.mode.config ?? {}) as Record<string, unknown>;
+    return ((cfg.direct as Partial<DirectConfig> | undefined) ?? {}) as Partial<DirectConfig>;
+  }
+  return {};
+}
+
+export function getHybridProxyInfo(
+  profile: ConnectionProfile | null | undefined,
+): HybridProxyModeInfo | null {
+  if (!profile || profile.mode?.kind !== 'hybrid') return null;
+  const cfg = (profile.mode.config ?? {}) as Record<string, unknown>;
+  const rawId = cfg.pacer_instance_id ?? cfg.pacerInstanceId;
+  const pacerInstanceId = typeof rawId === 'number' ? rawId : Number(rawId);
+  if (!Number.isFinite(pacerInstanceId) || pacerInstanceId <= 0) return null;
+  const preferServerProxy = Boolean(cfg.prefer_server_proxy ?? cfg.preferServerProxy ?? false);
+  const direct = ((cfg.direct as Partial<DirectConfig> | undefined) ?? {}) as Partial<DirectConfig>;
+  return { pacerInstanceId, preferServerProxy, direct };
+}
+
+export function isHybridServerProxyProfile(
+  profile: ConnectionProfile | null | undefined,
+): boolean {
+  return Boolean(getHybridProxyInfo(profile)?.preferServerProxy);
+}
+
 export function getPacerManagedInfo(
   profile: ConnectionProfile | null | undefined,
 ): PacerManagedModeInfo | null {
@@ -1700,9 +1741,26 @@ export function isPacerManagedProfile(
   return getPacerManagedInfo(profile) !== null;
 }
 
+export function isServerProxiedProfile(
+  profile: ConnectionProfile | null | undefined,
+): boolean {
+  return isPacerManagedProfile(profile) || isHybridServerProxyProfile(profile);
+}
+
+export function getEffectivePacerInstanceId(
+  profile: ConnectionProfile | null | undefined,
+): number | null {
+  const managed = getPacerManagedInfo(profile);
+  if (managed) return managed.instanceId;
+  const hybrid = getHybridProxyInfo(profile);
+  if (hybrid) return hybrid.pacerInstanceId;
+  return null;
+}
+
 export interface ParsedPacerError {
-  kind: 'auth' | 'permission' | 'approval' | 'network' | 'api' | 'unknown';
+  kind: 'auth' | 'permission' | 'approval' | 'network' | 'api' | 'proxy_recommended' | 'unknown';
   code?: string;
+  matchedInstanceId?: number | null;
   message: string;
   raw: string;
 }
@@ -1712,6 +1770,16 @@ export function parsePacerError(err: unknown): ParsedPacerError {
   const trimmed = raw.trim();
   const extract = (prefix: string) => trimmed.slice(trimmed.indexOf(prefix) + prefix.length).trim();
 
+  const proxyMatch = trimmed.match(/PACER_PROXY_RECOMMENDED(?:\[instanceId=(\d+)\])?:\s*(.*)$/);
+  if (proxyMatch) {
+    const matchedInstanceId = proxyMatch[1] ? Number(proxyMatch[1]) : null;
+    return {
+      kind: 'proxy_recommended',
+      matchedInstanceId: Number.isFinite(matchedInstanceId) ? matchedInstanceId : null,
+      message: proxyMatch[2].trim(),
+      raw,
+    };
+  }
   if (trimmed.includes('EXTENSION_APPROVAL_REQUIRED:')) {
     return { kind: 'approval', message: extract('EXTENSION_APPROVAL_REQUIRED:'), raw };
   }
@@ -2312,4 +2380,150 @@ export async function pacerCustomPluginInvoke(
       payload: req.payload ?? {},
     },
   });
+}
+
+// ==================== Server Proxy Routing & Dynamic Driver Hot-Swap ====================
+
+export interface ServerDetectedDriverDto {
+  className: string;
+  version: string;
+}
+
+export interface ServerDriverEngineDto {
+  dbType: string;
+  displayName: string;
+  category: string;
+  status: 'ACTIVE' | 'MISSING' | string;
+  source: 'EXTERNAL_HOT' | 'BUILTIN' | 'NONE' | string;
+  driverClassName?: string | null;
+  driverVersion?: string | null;
+  jarFileName?: string | null;
+  jarSizeBytes?: number | null;
+  jarSha256?: string | null;
+  loadedAt?: string | null;
+  hotSwappable: boolean;
+  notes?: string | null;
+}
+
+export interface ServerExternalJarDto {
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  uploadedAt?: string | null;
+  boundDbTypes: string[];
+  detectedDrivers: ServerDetectedDriverDto[];
+}
+
+export interface ServerDriverOverviewDto {
+  driversDir: string;
+  hotSwapSupported: boolean;
+  canManage: boolean;
+  lastReloadAt?: string | null;
+  engines: ServerDriverEngineDto[];
+  externalJars: ServerExternalJarDto[];
+}
+
+export interface ServerDriverReloadResultDto {
+  overview: ServerDriverOverviewDto;
+  evictedPools: number;
+  reloadedJars: string[];
+  reloadedCount: number;
+}
+
+export interface ServerDriverUploadResultDto {
+  overview: ServerDriverOverviewDto;
+  uploadedJar?: ServerExternalJarDto | null;
+  evictedPools: number;
+}
+
+export interface ServerDriverTestResultDto {
+  success: boolean;
+  dbType: string;
+  driverClassName?: string | null;
+  driverVersion?: string | null;
+  source?: string | null;
+  databaseProductName?: string | null;
+  databaseProductVersion?: string | null;
+  latencyMs: number;
+  message?: string | null;
+}
+
+export async function setProfileProxyMode(
+  profileId: string,
+  useServerProxy: boolean,
+  pacerInstanceId?: number | null,
+): Promise<ConnectionProfile> {
+  assertTauri();
+  return invoke('set_profile_proxy_mode', {
+    profileId,
+    useServerProxy,
+    pacerInstanceId: pacerInstanceId ?? null,
+  });
+}
+
+export async function pacerListServerDrivers(): Promise<ServerDriverOverviewDto> {
+  assertTauri();
+  return invoke('pacer_list_server_drivers');
+}
+
+export async function pacerReloadServerDrivers(): Promise<ServerDriverReloadResultDto> {
+  assertTauri();
+  return invoke('pacer_reload_server_drivers');
+}
+
+export async function pacerUploadServerDriver(
+  filePath: string,
+  opts?: { dbType?: string | null; driverClassName?: string | null },
+): Promise<ServerDriverUploadResultDto> {
+  assertTauri();
+  return invoke('pacer_upload_server_driver', {
+    filePath,
+    dbType: opts?.dbType ?? null,
+    driverClassName: opts?.driverClassName ?? null,
+  });
+}
+
+export async function pacerBindServerDriver(
+  dbType: string,
+  jarFileName: string | null,
+  driverClassName?: string | null,
+): Promise<ServerDriverOverviewDto> {
+  assertTauri();
+  return invoke('pacer_bind_server_driver', {
+    dbType,
+    jarFileName: jarFileName ?? '',
+    driverClassName: driverClassName ?? null,
+  });
+}
+
+export async function pacerDeleteServerDriver(
+  fileName: string,
+): Promise<ServerDriverOverviewDto> {
+  assertTauri();
+  return invoke('pacer_delete_server_driver', { fileName });
+}
+
+export async function pacerTestServerDriver(req: {
+  dbType: string;
+  jdbcUrl?: string | null;
+  username?: string | null;
+  password?: string | null;
+}): Promise<ServerDriverTestResultDto> {
+  assertTauri();
+  return invoke('pacer_test_server_driver', {
+    dbType: req.dbType,
+    jdbcUrl: req.jdbcUrl ?? null,
+    username: req.username ?? null,
+    password: req.password ?? null,
+  });
+}
+
+export async function pickJdbcDriverJar(): Promise<string | null> {
+  assertTauri();
+  if (isOhosRuntime()) {
+    return pickViaBackendDialog('openFile', undefined, [
+      { name: '数据库驱动包 (.jar)', extensions: ['jar'] },
+    ]);
+  }
+  return tauriInvoke<string | null>('pick_jdbc_driver_jar');
 }

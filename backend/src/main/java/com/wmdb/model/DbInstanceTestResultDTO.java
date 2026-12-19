@@ -1,5 +1,6 @@
 package com.wmdb.model;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -14,6 +15,7 @@ import lombok.NoArgsConstructor;
 @Builder
 @NoArgsConstructor
 @AllArgsConstructor
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public class DbInstanceTestResultDTO {
 
     /**
@@ -40,6 +42,26 @@ public class DbInstanceTestResultDTO {
      * 驱动名称
      */
     private String driverName;
+
+    /**
+     * 当前生效驱动版本号（向后兼容新增字段）
+     */
+    private String driverVersion;
+
+    /**
+     * 驱动来源：EXTERNAL_HOT | BUILTIN | NONE（向后兼容新增字段）
+     */
+    private String driverSource;
+
+    /**
+     * 当前生效驱动类名（向后兼容新增字段）
+     */
+    private String driverClassName;
+
+    /**
+     * 外置热加载驱动包文件名（仅 EXTERNAL_HOT 时非空，向后兼容新增字段）
+     */
+    private String driverJarFileName;
 
     /**
      * 提示说明

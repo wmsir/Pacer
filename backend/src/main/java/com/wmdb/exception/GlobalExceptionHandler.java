@@ -7,6 +7,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
 
 import java.util.Locale;
 import java.util.concurrent.RejectedExecutionException;
@@ -26,6 +27,13 @@ public class GlobalExceptionHandler {
         log.warn("执行线程池队列已满，拒绝新任务: {}", e.getMessage());
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .body(Result.error("B0503", "当前 SQL 变更执行队列繁忙已满，请稍后重试或选择定时维护窗口执行"));
+    }
+
+    @ExceptionHandler(MaxUploadSizeExceededException.class)
+    public ResponseEntity<Result<Void>> handleMaxUploadSizeExceeded(MaxUploadSizeExceededException e) {
+        log.warn("上传文件超过大小限制: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+                .body(Result.error("A0413", "上传文件超过 64MB 安全大小上限，请检查后重试"));
     }
 
     @ExceptionHandler(Exception.class)

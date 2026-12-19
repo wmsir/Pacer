@@ -10,6 +10,10 @@ server:
 spring:
   application:
     name: wmdb-backend
+  servlet:
+    multipart:
+      max-file-size: 64MB
+      max-request-size: 70MB
   data:
     redis:
       host: localhost
@@ -114,6 +118,9 @@ wmdb:
     type: ${WMDB_DB_TYPE:auto}
     # 遇到已存在的表或对象时是否忽略报错平滑继续执行
     continue-on-error: ${WMDB_DB_CONTINUE_ON_ERROR:true}
+  drivers:
+    # 外置 JDBC 驱动热加载与持久化目录（不可写时自动回退至 ${wmdb.data.dir:./data}/drivers）
+    dir: ${WMDB_DRIVERS_DIR:/app/drivers}
   execution:
     # DML 变更默认超时时间（秒，0 表示不限时；可在实例参数或工单中覆盖）
     dml-timeout-sec: ${WMDB_EXEC_DML_TIMEOUT_SEC:300}

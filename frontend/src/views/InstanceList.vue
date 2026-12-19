@@ -23,6 +23,9 @@
               <div class="page-subtitle">配置和纳管 MySQL、达梦、PostgreSQL 等异构数据源，支持资源组授权、参数安全管控与工单扩展字段定制</div>
             </div>
             <div class="action-btns">
+              <el-button plain @click="goToDriverManager()">
+                驱动管理
+              </el-button>
               <el-button type="warning" plain :icon="Share" @click="goToWorkflowDesigner">
                 审批流设计中心
               </el-button>
@@ -83,11 +86,38 @@
                 </template>
               </el-table-column>
 
-              <el-table-column prop="dbType" label="引擎类型" width="120" align="center">
+              <el-table-column prop="dbType" label="引擎类型" width="142" align="center">
                 <template #default="scope">
-                  <el-tag size="small" :type="getDbTypeTagType(scope.row.dbType)">
-                    {{ formatDbType(scope.row.dbType) }}
-                  </el-tag>
+                  <div class="engine-col-cell">
+                    <el-tag size="small" :type="getDbTypeTagType(scope.row.dbType)">
+                      {{ formatDbType(scope.row.dbType) }}
+                    </el-tag>
+                    <template v-if="getDriverEngineFor(scope.row.dbType)">
+                      <button
+                        v-if="getDriverStatusMeta(getDriverEngineFor(scope.row.dbType)).tone === 'missing'"
+                        type="button"
+                        class="driver-mini-alert"
+                        title="服务端尚未加载该引擎驱动，点击前往驱动热更新中心上传"
+                        @click.stop="goToDriverManager(scope.row.dbType)"
+                      >
+                        待上传驱动
+                      </button>
+                      <span
+                        v-else-if="getDriverStatusMeta(getDriverEngineFor(scope.row.dbType)).tone === 'hot'"
+                        class="driver-mini-meta is-hot"
+                        :title="`热加载外置驱动：${getDriverEngineFor(scope.row.dbType)?.jarFileName || ''}`"
+                      >
+                        热加载{{ getDriverEngineFor(scope.row.dbType)?.driverVersion ? ` v${getDriverEngineFor(scope.row.dbType)?.driverVersion}` : '' }}
+                      </span>
+                      <span
+                        v-else-if="getDriverEngineFor(scope.row.dbType)?.driverVersion"
+                        class="driver-mini-meta"
+                        :title="`内置驱动：${getDriverEngineFor(scope.row.dbType)?.driverClassName || ''}`"
+                      >
+                        v{{ getDriverEngineFor(scope.row.dbType)?.driverVersion }}
+                      </span>
+                    </template>
+                  </div>
                 </template>
               </el-table-column>
 
@@ -593,15 +623,17 @@
                   </el-col>
                   <el-col :span="6">
                     <el-form-item label="数据库引擎" required>
-                      <el-select v-model="tab.form.dbType" style="width: 100%;">
-                        <el-option label="MySQL" value="mysql" />
-                        <el-option label="达梦数据库 (DM8)" value="dameng" />
-                        <el-option label="PostgreSQL" value="postgresql" />
-                        <el-option label="Oracle" value="oracle" />
-                        <el-option label="TiDB" value="tidb" />
-                        <el-option label="OceanBase" value="oceanbase" />
-                        <el-option label="人大金仓 (Kingbase)" value="kingbase" />
-                        <el-option label="openGauss" value="opengauss" />
+                      <el-select
+                        v-model="tab.form.dbType"
+                        style="width: 100%;"
+                        @change="handleInlineTabDbTypeChange(tab)"
+                      >
+                        <el-option
+                          v-for="opt in DB_ENGINE_OPTIONS"
+                          :key="opt.value"
+                          :label="opt.label"
+                          :value="opt.value"
+                        />
                       </el-select>
                     </el-form-item>
                   </el-col>
@@ -615,6 +647,41 @@
                     </el-form-item>
                   </el-col>
                 </el-row>
+
+                <div
+                  v-if="getDriverEngineFor(tab.form.dbType)"
+                  class="inline-driver-bar"
+                  :class="`is-${getDriverStatusMeta(getDriverEngineFor(tab.form.dbType)).tone}`"
+                >
+                  <div class="inline-driver-left">
+                    <span class="inline-driver-dot"></span>
+                    <span class="inline-driver-pill">
+                      {{ getDriverStatusMeta(getDriverEngineFor(tab.form.dbType)).label }}
+                    </span>
+                    <span class="inline-driver-msg">
+                      <template v-if="getDriverStatusMeta(getDriverEngineFor(tab.form.dbType)).tone === 'missing'">
+                        服务端暂未加载【{{ formatDbType(tab.form.dbType) }}】驱动，请先前往驱动热更新中心上传 .jar 驱动包。
+                      </template>
+                      <template v-else>
+                        服务端驱动已就绪
+                        <template v-if="getDriverEngineFor(tab.form.dbType)?.driverVersion">
+                          · v{{ getDriverEngineFor(tab.form.dbType)?.driverVersion }}
+                        </template>
+                        <template v-if="getDriverEngineFor(tab.form.dbType)?.jarFileName">
+                          · {{ getDriverEngineFor(tab.form.dbType)?.jarFileName }}
+                        </template>
+                      </template>
+                    </span>
+                  </div>
+                  <el-button
+                    link
+                    :type="getDriverStatusMeta(getDriverEngineFor(tab.form.dbType)).tone === 'missing' ? 'warning' : 'primary'"
+                    size="small"
+                    @click="goToDriverManager(tab.form.dbType)"
+                  >
+                    {{ getDriverStatusMeta(getDriverEngineFor(tab.form.dbType)).tone === 'missing' ? '前往上传驱动 →' : '热换 / 管理驱动 →' }}
+                  </el-button>
+                </div>
 
                 <el-row :gutter="20">
                   <el-col :span="14">
@@ -668,6 +735,13 @@ import {
   Setting, Tools, Tickets, Document, Check, ArrowLeft, CloseBold, Coin
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
+import {
+  DB_ENGINE_OPTIONS,
+  formatDbEngineName,
+  getDriverStatusMeta,
+  getDriversOverview
+} from '../api/driver'
+import type { DriverEngineItem } from '../api/driver'
 
 const router = useRouter()
 const route = useRoute()
@@ -763,6 +837,47 @@ const goToWorkflowDesigner = () => {
   router.push('/workflow-designer')
 }
 
+const driverEnginesMap = ref<Record<string, DriverEngineItem>>({})
+
+const fetchDriverOverviewSilently = async () => {
+  try {
+    const overview = await getDriversOverview({ silentError: true })
+    const map: Record<string, DriverEngineItem> = {}
+    for (const item of overview?.engines || []) {
+      const key = (item.dbType || '').trim().toLowerCase()
+      if (key) map[key] = item
+    }
+    driverEnginesMap.value = map
+  } catch {
+    // 兼容旧版服务端，静默降级
+  }
+}
+
+const getDriverEngineFor = (dbType?: string | null): DriverEngineItem | null => {
+  const key = (dbType || '').trim().toLowerCase()
+  if (!key) return null
+  return driverEnginesMap.value[key] || null
+}
+
+const goToDriverManager = (dbType?: string) => {
+  router.push({
+    path: '/settings',
+    query: {
+      tab: 'drivers',
+      ...(dbType ? { dbType } : {})
+    }
+  })
+}
+
+const handleInlineTabDbTypeChange = (tab: DynamicTabItem) => {
+  const matched = DB_ENGINE_OPTIONS.find((item) => item.value === tab.form.dbType)
+  if (!matched) return
+  const knownPorts = DB_ENGINE_OPTIONS.map((item) => item.defaultPort)
+  if (!tab.form.port || knownPorts.includes(tab.form.port)) {
+    tab.form.port = matched.defaultPort
+  }
+}
+
 const filteredInstances = computed(() => {
   if (!searchQuery.value) return instances.value
   const q = searchQuery.value.toLowerCase()
@@ -834,23 +949,13 @@ const parseSupportedOps = (opStr?: string): string[] => {
 }
 
 const formatDbType = (type: string) => {
-  const map: Record<string, string> = {
-    mysql: 'MySQL',
-    dameng: '达梦 DM8',
-    postgresql: 'PostgreSQL',
-    oracle: 'Oracle',
-    tidb: 'TiDB',
-    oceanbase: 'OceanBase',
-    kingbase: '人大金仓',
-    opengauss: 'openGauss'
-  }
-  return map[type?.toLowerCase()] || type || 'MySQL'
+  return formatDbEngineName(type)
 }
 
 const getDbTypeTagType = (type: string) => {
   const t = type?.toLowerCase()
-  if (t === 'mysql' || t === 'tidb' || t === 'oceanbase') return 'primary'
-  if (t === 'dameng' || t === 'kingbase') return 'warning'
+  if (t === 'mysql' || t === 'mariadb' || t === 'tidb' || t === 'oceanbase') return 'primary'
+  if (t === 'dameng' || t === 'kingbase' || t === 'sqlserver') return 'warning'
   if (t === 'postgresql' || t === 'opengauss') return 'success'
   if (t === 'oracle') return 'danger'
   return 'info'
@@ -1183,6 +1288,7 @@ watch(() => [route.path, route.query], () => {
 onMounted(() => {
   fetchInstances()
   fetchWorkflowTemplates()
+  void fetchDriverOverviewSilently()
 })
 </script>
 
@@ -1268,6 +1374,115 @@ onMounted(() => {
 .action-btns {
   display: flex;
   align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.engine-col-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.driver-mini-meta {
+  font-size: 11px;
+  color: var(--c-text-4);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.driver-mini-meta.is-hot {
+  color: var(--c-accent);
+  font-weight: 500;
+}
+
+.driver-mini-alert {
+  border: 1px solid var(--c-warning-border);
+  background: var(--c-warning-soft);
+  color: var(--c-warning-strong);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.driver-mini-alert:hover {
+  border-color: var(--c-warning);
+}
+
+.inline-driver-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-muted-bg);
+  flex-wrap: wrap;
+}
+
+.inline-driver-bar.is-hot {
+  background: var(--c-accent-soft);
+  border-color: var(--c-accent-border);
+}
+
+.inline-driver-bar.is-builtin {
+  background: var(--c-success-soft);
+  border-color: var(--c-success-border);
+}
+
+.inline-driver-bar.is-missing {
+  background: var(--c-warning-soft);
+  border-color: var(--c-warning-border);
+}
+
+.inline-driver-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inline-driver-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.inline-driver-bar.is-hot .inline-driver-dot {
+  background: var(--c-accent);
+}
+
+.inline-driver-bar.is-builtin .inline-driver-dot {
+  background: var(--c-success);
+}
+
+.inline-driver-bar.is-missing .inline-driver-dot {
+  background: var(--c-warning);
+}
+
+.inline-driver-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  color: var(--c-text-2);
+}
+
+.inline-driver-msg {
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+
+.inline-driver-bar.is-missing .inline-driver-msg {
+  color: var(--c-warning-strong);
 }
 
 .table-wrapper {

@@ -647,6 +647,26 @@ async fn dispatch_command(
             let a: SaveConnectionArgs = parse_args(payload_json)?;
             to_value(commands::save_connection(state, a.draft, a.password).await?)
         }
+        "set_profile_proxy_mode" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                use_server_proxy: bool,
+                #[serde(default)]
+                pacer_instance_id: Option<i64>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                commands::set_profile_proxy_mode_cmd(
+                    state,
+                    a.profile_id,
+                    a.use_server_proxy,
+                    a.pacer_instance_id,
+                )
+                .await?,
+            )
+        }
         "delete_connection" => {
             let a: ProfileIdArgs = parse_args(payload_json)?;
             commands::delete_connection(state, a.profile_id).await?;
@@ -1302,6 +1322,93 @@ async fn dispatch_command(
             }
             let a: A = parse_args(payload_json)?;
             to_value(crate::pacer_server::pacer_custom_plugin_invoke_cmd(state, a.req).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_list_server_drivers" => {
+            to_value(crate::pacer_server::pacer_list_server_drivers_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_reload_server_drivers" => {
+            to_value(crate::pacer_server::pacer_reload_server_drivers_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_upload_server_driver" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                file_path: String,
+                #[serde(default)]
+                db_type: Option<String>,
+                #[serde(default)]
+                driver_class_name: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_upload_server_driver_cmd(
+                    state,
+                    a.file_path,
+                    a.db_type,
+                    a.driver_class_name,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_bind_server_driver" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                db_type: String,
+                #[serde(default)]
+                jar_file_name: Option<String>,
+                #[serde(default)]
+                driver_class_name: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_bind_server_driver_cmd(
+                    state,
+                    a.db_type,
+                    a.jar_file_name,
+                    a.driver_class_name,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_delete_server_driver" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                file_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_delete_server_driver_cmd(state, a.file_name).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_test_server_driver" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                db_type: String,
+                #[serde(default)]
+                jdbc_url: Option<String>,
+                #[serde(default)]
+                username: Option<String>,
+                #[serde(default)]
+                password: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_test_server_driver_cmd(
+                    state,
+                    a.db_type,
+                    a.jdbc_url,
+                    a.username,
+                    a.password,
+                )
+                .await?,
+            )
         }
         other => Err(format!("未知原生命令: {other}")),
     }

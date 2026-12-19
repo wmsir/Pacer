@@ -65,6 +65,16 @@ pub async fn save_connection(
 }
 
 #[tauri::command]
+pub async fn set_profile_proxy_mode(
+    state: State<'_, AppState>,
+    profile_id: String,
+    use_server_proxy: bool,
+    pacer_instance_id: Option<i64>,
+) -> Result<ConnectionProfile, String> {
+    rt::set_profile_proxy_mode_cmd(&state, profile_id, use_server_proxy, pacer_instance_id).await
+}
+
+#[tauri::command]
 pub async fn test_connection_draft_cmd(
     state: State<'_, AppState>,
     draft: ConnectionDraft,
@@ -895,6 +905,110 @@ pub async fn pacer_custom_plugin_invoke_cmd(
     req: pacer_runtime::pacer_server::CustomPluginInvokeInput,
 ) -> Result<serde_json::Value, String> {
     pacer_runtime::pacer_server::pacer_custom_plugin_invoke_cmd(&state, req).await
+}
+
+#[tauri::command]
+pub async fn pacer_list_server_drivers(
+    state: State<'_, AppState>,
+) -> Result<pacer_client::ServerDriverOverviewDto, String> {
+    pacer_runtime::pacer_server::pacer_list_server_drivers_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_reload_server_drivers(
+    state: State<'_, AppState>,
+) -> Result<pacer_client::ServerDriverReloadResultDto, String> {
+    pacer_runtime::pacer_server::pacer_reload_server_drivers_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_upload_server_driver(
+    state: State<'_, AppState>,
+    file_path: String,
+    db_type: Option<String>,
+    driver_class_name: Option<String>,
+) -> Result<pacer_client::ServerDriverUploadResultDto, String> {
+    pacer_runtime::pacer_server::pacer_upload_server_driver_cmd(
+        &state,
+        file_path,
+        db_type,
+        driver_class_name,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_bind_server_driver(
+    state: State<'_, AppState>,
+    db_type: String,
+    jar_file_name: Option<String>,
+    driver_class_name: Option<String>,
+) -> Result<pacer_client::ServerDriverOverviewDto, String> {
+    pacer_runtime::pacer_server::pacer_bind_server_driver_cmd(
+        &state,
+        db_type,
+        jar_file_name,
+        driver_class_name,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_delete_server_driver(
+    state: State<'_, AppState>,
+    file_name: String,
+) -> Result<pacer_client::ServerDriverOverviewDto, String> {
+    pacer_runtime::pacer_server::pacer_delete_server_driver_cmd(&state, file_name).await
+}
+
+#[tauri::command]
+pub async fn pacer_test_server_driver(
+    state: State<'_, AppState>,
+    db_type: String,
+    jdbc_url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<pacer_client::ServerDriverTestResultDto, String> {
+    pacer_runtime::pacer_server::pacer_test_server_driver_cmd(
+        &state,
+        db_type,
+        jdbc_url,
+        username,
+        password,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_jdbc_driver_jar(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let builder = app
+        .dialog()
+        .file()
+        .add_filter("数据库驱动包 (.jar)", &["jar"]);
+    let (tx, rx) = oneshot::channel();
+    builder.pick_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(file_path) = rx
+        .await
+        .map_err(|e| format!("等待系统文件对话框失败: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let pb = file_path
+        .into_path()
+        .map_err(|e| format!("所选路径不是有效本地文件系统路径: {e}"))?;
+    let is_jar = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
+    if !is_jar {
+        return Err("请选择扩展名为 .jar 的数据库驱动包文件".to_string());
+    }
+    state.approve_dialog_path("openFile", &pb).map(Some)
 }
 
 #[cfg(target_os = "windows")]

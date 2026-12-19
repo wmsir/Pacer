@@ -3722,7 +3722,10 @@ export function buildChartDataFromRows(
 
 export function isConnectionProfileReadOnly(prof: ConnectionProfile | undefined | null): boolean {
   if (!prof) return false;
-  const cfg = (prof.mode?.config ?? {}) as Partial<DirectConfig>;
+  const raw = (prof.mode?.config ?? {}) as Record<string, unknown>;
+  const cfg = (
+    prof.mode?.kind === 'hybrid' && raw.direct ? raw.direct : raw
+  ) as Partial<DirectConfig>;
   return Boolean(cfg.readOnly) || !prof.capabilities.canDml;
 }
 

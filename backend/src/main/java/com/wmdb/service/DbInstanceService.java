@@ -543,18 +543,28 @@ public class DbInstanceService {
         String password = resolvePassword(instance);
         String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
 
+        if (shouldRouteViaNoSql(dbType, instance.getJdbcUrl())) {
+            for (String d : listDatabases(instanceId)) {
+                list.add(DbSchemaDetailDTO.builder()
+                        .dbName(d).charset("UTF-8").collation("default")
+                        .tableCount(0).dataSizeMB(0).isSystem(isSystemDatabase(d))
+                        .comment("标准数据库 Schema").build());
+            }
+            return list;
+        }
+
         try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
              Statement stmt = conn.createStatement()) {
             stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
 
-            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+            if ("mysql".equals(dbType) || "mariadb".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
                 String sql = "SELECT s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME, " +
                         "COUNT(t.TABLE_NAME) AS table_count, " +
                         "COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH) / 1048576, 0) AS total_size_mb " +
                         "FROM information_schema.SCHEMATA s " +
                         "LEFT JOIN information_schema.TABLES t ON s.SCHEMA_NAME = t.TABLE_SCHEMA " +
                         "GROUP BY s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME " +
-                        "ORDER BY s.SCHEMA_NAME;";
+                        "ORDER BY s.SCHEMA_NAME";
                 try (ResultSet rs = stmt.executeQuery(sql)) {
                     while (rs.next()) {
                         String name = rs.getString("SCHEMA_NAME");
@@ -930,42 +940,64 @@ public class DbInstanceService {
         return doTestConnection(safeType, url, request.getUsername(), password);
     }
 
+    private boolean shouldRouteViaNoSql(String dbType, String jdbcUrl) {
+        if (!NoSqlReadOnlyQueryService.isCustomQueryEngine(dbType)) {
+            return false;
+        }
+        if ("clickhouse".equals(dbType)
+                && jdbcUrl != null
+                && jdbcUrl.trim().toLowerCase(Locale.ROOT).startsWith("jdbc:")
+                && targetDataSourceManager != null
+                && targetDataSourceManager.hasHotExternalDriver("clickhouse")) {
+            return false;
+        }
+        return true;
+    }
+
     private DbInstanceTestResultDTO doTestConnection(String dbType, String jdbcUrl, String username, String password) {
         long startTime = System.currentTimeMillis();
         String safeType = JdbcUrlSecurityValidator.validateDbType(dbType);
-        if (NoSqlReadOnlyQueryService.isCustomQueryEngine(safeType) && noSqlReadOnlyQueryService != null) {
-            return noSqlReadOnlyQueryService.testConnection(safeType, jdbcUrl, username, password);
-        }
         String safeUrl = JdbcUrlSecurityValidator.sanitizeJdbcUrl(safeType, jdbcUrl);
-        if (!safeUrl.contains("connectTimeout") && ("mysql".equals(safeType) || "tidb".equals(safeType) || "oceanbase".equals(safeType))) {
-            safeUrl += (safeUrl.contains("?") ? "&" : "?") + "connectTimeout=3000&socketTimeout=5000";
-        }
-        String driverClass = TargetDataSourceManager.resolveDriverClassName(safeType, safeUrl);
-
-        try {
-            Class.forName(driverClass);
-            DriverManager.setLoginTimeout(4);
-            try (Connection conn = DriverManager.getConnection(safeUrl, username, password != null ? password : "")) {
-                DatabaseMetaData metaData = conn.getMetaData();
-                long cost = System.currentTimeMillis() - startTime;
-                return DbInstanceTestResultDTO.builder()
-                        .success(true)
-                        .latencyMs(cost)
-                        .databaseProductName(metaData.getDatabaseProductName())
-                        .databaseProductVersion(metaData.getDatabaseProductVersion())
-                        .driverName(metaData.getDriverName())
-                        .message("数据库连接正常！响应耗时: " + cost + "ms")
-                        .build();
+        if (shouldRouteViaNoSql(safeType, safeUrl) && noSqlReadOnlyQueryService != null) {
+            DbInstanceTestResultDTO res = noSqlReadOnlyQueryService.testConnection(safeType, safeUrl, username, password);
+            if (res != null && res.getDriverSource() == null) {
+                res.setDriverSource(DynamicJdbcDriverManager.SOURCE_BUILTIN);
             }
-        } catch (ClassNotFoundException cnfe) {
+            return res;
+        }
+
+        try (TargetDataSourceManager.DirectTestConnection handle =
+                     targetDataSourceManager.openDirectTestConnection(safeType, safeUrl, username, password != null ? password : "", 5)) {
+            DatabaseMetaData metaData = handle.getConnection().getMetaData();
+            DynamicJdbcDriverManager.ResolvedDriver resolved = handle.getResolvedDriver();
             long cost = System.currentTimeMillis() - startTime;
-            String guidance = TargetDataSourceManager.missingDriverGuidance(safeType, driverClass);
-            log.warn("Missing JDBC driver [{}] for [{}]: {}", driverClass, safeType, cnfe.getMessage());
+            String sourceLabel = DynamicJdbcDriverManager.SOURCE_EXTERNAL_HOT.equals(resolved.source())
+                    ? "热加载外置驱动 v" + resolved.version()
+                    : "内置驱动 v" + resolved.version();
+            return DbInstanceTestResultDTO.builder()
+                    .success(true)
+                    .latencyMs(cost)
+                    .databaseProductName(metaData.getDatabaseProductName())
+                    .databaseProductVersion(metaData.getDatabaseProductVersion())
+                    .driverName(metaData.getDriverName())
+                    .driverVersion(resolved.version())
+                    .driverSource(resolved.source())
+                    .driverClassName(resolved.className())
+                    .driverJarFileName(resolved.jarFileName())
+                    .message("数据库连接正常！响应耗时: " + cost + "ms（" + sourceLabel + "）")
+                    .build();
+        } catch (BusinessException be) {
+            long cost = System.currentTimeMillis() - startTime;
+            log.warn("Driver unavailable or invalid for [{}]: {}", safeType, be.getMessage());
             return DbInstanceTestResultDTO.builder()
                     .success(false)
                     .latencyMs(cost)
-                    .errorMessage(guidance)
-                    .message("缺少数据库驱动：" + driverClass)
+                    .driverSource(DynamicJdbcDriverManager.SOURCE_NONE)
+                    .driverClassName(targetDataSourceManager != null
+                            ? targetDataSourceManager.resolveActiveDriverClassName(safeType)
+                            : TargetDataSourceManager.resolveDriverClassName(safeType, safeUrl))
+                    .errorMessage(be.getMessage())
+                    .message(be.getMessage())
                     .build();
         } catch (Exception e) {
             long cost = System.currentTimeMillis() - startTime;
@@ -973,6 +1005,9 @@ public class DbInstanceService {
             return DbInstanceTestResultDTO.builder()
                     .success(false)
                     .latencyMs(cost)
+                    .driverClassName(targetDataSourceManager != null
+                            ? targetDataSourceManager.resolveActiveDriverClassName(safeType)
+                            : TargetDataSourceManager.resolveDriverClassName(safeType, safeUrl))
                     .errorMessage("数据库连接失败，请核对主机、端口、账号密码与网络可达性")
                     .message("连接失败，请核对连接参数与网络策略")
                     .build();
@@ -1002,33 +1037,59 @@ public class DbInstanceService {
         String defaultDb = extractDbNameFromUrl(instance.getJdbcUrl());
         String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
 
-        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
-             Statement stmt = conn.createStatement()) {
-            stmt.setQueryTimeout(5);
-            if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType)) {
-                try (ResultSet rs = stmt.executeQuery("SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');")) {
-                    while (rs.next()) {
-                        String name = rs.getString(1);
-                        if (!isSystemDatabase(name)) databases.add(name);
+        if (shouldRouteViaNoSql(dbType, instance.getJdbcUrl())) {
+            if ("clickhouse".equals(dbType) && noSqlReadOnlyQueryService != null) {
+                try {
+                    SqlQueryResult res = noSqlReadOnlyQueryService.executeReadOnly(instance, defaultDb, "SHOW DATABASES", password, 5, 200);
+                    if (res != null && res.getRows() != null) {
+                        for (Map<String, Object> row : res.getRows()) {
+                            Object firstVal = row.values().stream().findFirst().orElse(null);
+                            String name = firstVal != null ? String.valueOf(firstVal) : null;
+                            if (name != null && !isSystemDatabase(name) && !databases.contains(name)) {
+                                databases.add(name);
+                            }
+                        }
                     }
-                }
-            } else if ("dameng".equals(dbType) || "oracle".equals(dbType)) {
-                try (ResultSet rs = stmt.executeQuery("SELECT DISTINCT OWNER FROM ALL_TABLES ORDER BY OWNER;")) {
-                    while (rs.next()) {
-                        String owner = rs.getString(1);
-                        if (!isSystemOwner(owner)) databases.add(owner);
-                    }
-                }
-            } else {
-                try (ResultSet rs = stmt.executeQuery("SHOW DATABASES;")) {
-                    while (rs.next()) {
-                        String dbName = rs.getString(1);
-                        if (!isSystemDatabase(dbName)) databases.add(dbName);
-                    }
+                } catch (Exception e) {
+                    log.warn("探测 ClickHouse 实例 {} 数据库列表失败: {}", instance.getName(), e.getMessage());
                 }
             }
-        } catch (Exception e) {
-            log.warn("探测实例 {} 下的数据库列表失败: {}", instance.getName(), e.getMessage());
+        } else {
+            try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), password);
+                 Statement stmt = conn.createStatement()) {
+                stmt.setQueryTimeout(5);
+                if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
+                    try (ResultSet rs = stmt.executeQuery("SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres') ORDER BY datname")) {
+                        while (rs.next()) {
+                            String name = rs.getString(1);
+                            if (!isSystemDatabase(name)) databases.add(name);
+                        }
+                    }
+                } else if ("dameng".equals(dbType) || "oracle".equals(dbType)) {
+                    try (ResultSet rs = stmt.executeQuery("SELECT DISTINCT OWNER FROM ALL_TABLES ORDER BY OWNER")) {
+                        while (rs.next()) {
+                            String owner = rs.getString(1);
+                            if (!isSystemOwner(owner)) databases.add(owner);
+                        }
+                    }
+                } else if ("sqlserver".equals(dbType)) {
+                    try (ResultSet rs = stmt.executeQuery("SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name")) {
+                        while (rs.next()) {
+                            String name = rs.getString(1);
+                            if (!isSystemDatabase(name)) databases.add(name);
+                        }
+                    }
+                } else {
+                    try (ResultSet rs = stmt.executeQuery("SHOW DATABASES")) {
+                        while (rs.next()) {
+                            String dbName = rs.getString(1);
+                            if (!isSystemDatabase(dbName)) databases.add(dbName);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("探测实例 {} 下的数据库列表失败: {}", instance.getName(), e.getMessage());
+            }
         }
 
         if (databases.isEmpty()) {
@@ -1055,10 +1116,52 @@ public class DbInstanceService {
         String password = resolvePassword(instance);
 
         List<Map<String, Object>> tables = new ArrayList<>();
+        if (shouldRouteViaNoSql(dbType, instance.getJdbcUrl())) {
+            if (noSqlReadOnlyQueryService != null) {
+                try {
+                    if ("clickhouse".equals(dbType)) {
+                        SqlQueryResult res = noSqlReadOnlyQueryService.executeReadOnly(instance, targetDb, "SHOW TABLES", password, DEFAULT_QUERY_TIMEOUT_SEC, 500);
+                        if (res != null && res.getRows() != null) {
+                            for (Map<String, Object> row : res.getRows()) {
+                                Object val = row.values().stream().findFirst().orElse(null);
+                                if (val != null) {
+                                    Map<String, Object> map = new HashMap<>();
+                                    map.put("tableName", String.valueOf(val));
+                                    map.put("tableComment", "");
+                                    map.put("tableRows", 0);
+                                    map.put("dataLength", 0);
+                                    tables.add(map);
+                                }
+                            }
+                        }
+                    } else if ("mongodb".equals(dbType)) {
+                        SqlQueryResult res = noSqlReadOnlyQueryService.executeReadOnly(instance, targetDb, "{\"operation\":\"listCollections\"}", password, DEFAULT_QUERY_TIMEOUT_SEC, 500);
+                        if (res != null && res.getRows() != null) {
+                            for (Map<String, Object> row : res.getRows()) {
+                                Object val = row.get("collection");
+                                if (val != null) {
+                                    Map<String, Object> map = new HashMap<>();
+                                    map.put("tableName", String.valueOf(val));
+                                    map.put("tableComment", "MongoDB Collection");
+                                    map.put("tableRows", 0);
+                                    map.put("dataLength", 0);
+                                    tables.add(map);
+                                }
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    log.warn("探测实例 {} 数据库 {} 表/集合列表失败: {}", instance.getName(), targetDb, e.getMessage());
+                    throw metadataUnavailable(instance.getName(), "表列表", e);
+                }
+            }
+            return tables;
+        }
+
         try (Connection conn = targetDataSourceManager.getConnection(instance, url, instance.getUsername(), password)) {
-            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+            if ("mysql".equals(dbType) || "mariadb".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
                 String sql = "SELECT TABLE_NAME, TABLE_COMMENT, TABLE_ROWS, DATA_LENGTH, CREATE_TIME " +
-                        "FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME;";
+                        "FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME";
                 try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
                     pstmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
                     pstmt.setString(1, targetDb);
@@ -1073,10 +1176,36 @@ public class DbInstanceService {
                         }
                     }
                 }
-            } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType)) {
+            } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
                 try (Statement stmt = conn.createStatement()) {
                     stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
-                    try (ResultSet rs = stmt.executeQuery("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;")) {
+                    try (ResultSet rs = stmt.executeQuery("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename")) {
+                        while (rs.next()) {
+                            Map<String, Object> map = new HashMap<>();
+                            map.put("tableName", rs.getString(1));
+                            map.put("tableComment", "");
+                            map.put("tableRows", 0);
+                            map.put("dataLength", 0);
+                            tables.add(map);
+                        }
+                    }
+                }
+            } else if ("oracle".equals(dbType) || "dameng".equals(dbType)) {
+                String schemaOwner = !targetDb.isEmpty() ? targetDb.toUpperCase(Locale.ROOT) : null;
+                try (ResultSet rs = conn.getMetaData().getTables(null, schemaOwner, "%", new String[]{"TABLE"})) {
+                    while (rs.next()) {
+                        Map<String, Object> map = new HashMap<>();
+                        map.put("tableName", rs.getString("TABLE_NAME"));
+                        map.put("tableComment", rs.getString("REMARKS") != null ? rs.getString("REMARKS") : "");
+                        map.put("tableRows", 0);
+                        map.put("dataLength", 0);
+                        tables.add(map);
+                    }
+                }
+            } else if ("sqlserver".equals(dbType)) {
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+                    try (ResultSet rs = stmt.executeQuery("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME")) {
                         while (rs.next()) {
                             Map<String, Object> map = new HashMap<>();
                             map.put("tableName", rs.getString(1));
@@ -1119,10 +1248,34 @@ public class DbInstanceService {
         String password = resolvePassword(instance);
 
         List<Map<String, Object>> columns = new ArrayList<>();
+        if (shouldRouteViaNoSql(dbType, instance.getJdbcUrl())) {
+            if ("clickhouse".equals(dbType) && noSqlReadOnlyQueryService != null) {
+                try {
+                    SqlQueryResult res = noSqlReadOnlyQueryService.executeReadOnly(instance, targetDb, "DESCRIBE TABLE " + safeTable, password, DEFAULT_QUERY_TIMEOUT_SEC, 500);
+                    if (res != null && res.getRows() != null) {
+                        for (Map<String, Object> row : res.getRows()) {
+                            columns.add(createColMap(
+                                    String.valueOf(row.getOrDefault("name", "")),
+                                    String.valueOf(row.getOrDefault("type", "")),
+                                    "YES",
+                                    "",
+                                    row.get("default_expression") != null ? String.valueOf(row.get("default_expression")) : null,
+                                    row.get("comment") != null ? String.valueOf(row.get("comment")) : ""
+                            ));
+                        }
+                    }
+                } catch (Exception e) {
+                    log.warn("查询 ClickHouse 表 {} 字段结构失败: {}", safeTable, e.getMessage());
+                    throw metadataUnavailable(safeTable, "表结构", e);
+                }
+            }
+            return columns;
+        }
+
         try (Connection conn = targetDataSourceManager.getConnection(instance, url, instance.getUsername(), password)) {
-            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+            if ("mysql".equals(dbType) || "mariadb".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
                 String sql = "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT " +
-                        "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION;";
+                        "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION";
                 try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
                     pstmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
                     pstmt.setString(1, targetDb);
@@ -1140,19 +1293,19 @@ public class DbInstanceService {
                         }
                     }
                 }
-            } else {
-                try (ResultSet rs = conn.getMetaData().getColumns(targetDb, null, safeTable, "%")) {
-                    while (rs.next()) {
-                        Map<String, Object> map = new HashMap<>();
-                        map.put("columnName", rs.getString("COLUMN_NAME"));
-                        map.put("columnType", rs.getString("TYPE_NAME"));
-                        map.put("isNullable", rs.getString("IS_NULLABLE"));
-                        map.put("columnKey", "");
-                        map.put("columnDefault", rs.getString("COLUMN_DEF"));
-                        map.put("columnComment", rs.getString("REMARKS"));
-                        columns.add(map);
-                    }
+            } else if ("oracle".equals(dbType) || "dameng".equals(dbType)) {
+                String schemaOwner = !targetDb.isEmpty() ? targetDb.toUpperCase(Locale.ROOT) : null;
+                readJdbcMetaColumns(conn, null, schemaOwner, safeTable.toUpperCase(Locale.ROOT), columns);
+                if (columns.isEmpty()) {
+                    readJdbcMetaColumns(conn, null, !targetDb.isEmpty() ? targetDb : null, safeTable, columns);
                 }
+            } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
+                readJdbcMetaColumns(conn, null, "public", safeTable, columns);
+                if (columns.isEmpty()) {
+                    readJdbcMetaColumns(conn, null, null, safeTable, columns);
+                }
+            } else {
+                readJdbcMetaColumns(conn, !targetDb.isEmpty() ? targetDb : null, null, safeTable, columns);
             }
         } catch (Exception e) {
             log.warn("查询表 {} 字段结构失败 (采用兜底): {}", safeTable, e.getMessage());
@@ -1224,6 +1377,21 @@ public class DbInstanceService {
         }
     }
 
+    private void readJdbcMetaColumns(Connection conn, String catalog, String schemaPattern, String tableNamePattern, List<Map<String, Object>> out) throws SQLException {
+        try (ResultSet rs = conn.getMetaData().getColumns(catalog, schemaPattern, tableNamePattern, "%")) {
+            while (rs.next()) {
+                Map<String, Object> map = new HashMap<>();
+                map.put("columnName", rs.getString("COLUMN_NAME"));
+                map.put("columnType", rs.getString("TYPE_NAME"));
+                map.put("isNullable", rs.getString("IS_NULLABLE"));
+                map.put("columnKey", "");
+                map.put("columnDefault", rs.getString("COLUMN_DEF"));
+                map.put("columnComment", rs.getString("REMARKS"));
+                out.add(map);
+            }
+        }
+    }
+
     private Map<String, Object> createColMap(String name, String type, String isNullable, String key, String def, String comment) {
         Map<String, Object> map = new HashMap<>();
         map.put("columnName", name);
@@ -1270,6 +1438,8 @@ public class DbInstanceService {
     }
 
     public String getDriverClassName(String dbType) {
-        return TargetDataSourceManager.resolveDriverClassName(dbType);
+        return targetDataSourceManager != null
+                ? targetDataSourceManager.resolveActiveDriverClassName(dbType)
+                : TargetDataSourceManager.resolveDriverClassName(dbType);
     }
 }

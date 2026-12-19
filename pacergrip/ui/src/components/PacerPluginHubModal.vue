@@ -2,6 +2,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import {
   deleteLocalPlugin,
+  getDirectConfig,
   getPacerManagedInfo,
   isPacerManagedProfile,
   isThirdPartyGovernancePlugin,
@@ -12,7 +13,6 @@ import {
   saveGovernancePlugin,
   toggleLocalPlugin,
   type ConnectionProfile,
-  type DirectConfig,
   type GovernanceAuthType,
   type GovernanceResponseMapping,
   type LocalPluginManifest,
@@ -1053,7 +1053,7 @@ function removeSavedServer(id: string) {
 }
 
 function directSummary(profile: ConnectionProfile): string {
-  const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
+  const cfg = getDirectConfig(profile);
   if (cfg.host) return `${cfg.host}${cfg.port ? `:${cfg.port}` : ''}${cfg.database ? `/${cfg.database}` : ''}`;
   return cfg.jdbcUrl || '-';
 }

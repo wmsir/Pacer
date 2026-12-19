@@ -1272,6 +1272,9 @@ fn resolve_dbeaver_engine(
     if d_low.contains("clickhouse") || p_low.contains("clickhouse") {
         return DbEngineType::ClickHouse;
     }
+    if d_low.contains("mongo") || p_low.contains("mongo") {
+        return DbEngineType::MongoDb;
+    }
     if d_low.contains("redis") || p_low.contains("redis") {
         return DbEngineType::Redis;
     }
@@ -1305,6 +1308,7 @@ fn engine_to_dbeaver_driver(engine: &DbEngineType) -> (&'static str, &'static st
         DbEngineType::Dameng => ("generic", "dameng"),
         DbEngineType::SqlServer => ("sqlserver", "mssql_jdbc_ms_new"),
         DbEngineType::ClickHouse => ("clickhouse", "clickhouse"),
+        DbEngineType::MongoDb => ("mongodb", "mongodb"),
         DbEngineType::Redis => ("redis", "redis"),
         DbEngineType::Unknown(_) => ("generic", "generic"),
     }

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   executeSql,
+  getDirectConfig,
   type ConnectionProfile,
   type DatabaseMeta,
   type QueryChunk,
@@ -293,14 +294,14 @@ async function runRedisSequence(commands: string[]): Promise<void> {
 
 // ==================== Computed Helpers ====================
 const isReadOnly = computed(() => {
-  const cfg = props.profile.mode?.config as { readOnly?: boolean } | undefined;
-  return Boolean(cfg?.readOnly);
+  const cfg = getDirectConfig(props.profile);
+  return Boolean(cfg.readOnly);
 });
 
 const profileHostLabel = computed(() => {
-  const cfg = props.profile.mode?.config as { host?: string | null; port?: number | null } | undefined;
-  const h = cfg?.host || props.profile.fingerprint?.host || '127.0.0.1';
-  const p = cfg?.port || props.profile.fingerprint?.port || 6379;
+  const cfg = getDirectConfig(props.profile);
+  const h = cfg.host || props.profile.fingerprint?.host || '127.0.0.1';
+  const p = cfg.port || props.profile.fingerprint?.port || 6379;
   return `${h}:${p}`;
 });
 

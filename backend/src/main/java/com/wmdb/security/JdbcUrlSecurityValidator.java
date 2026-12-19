@@ -15,7 +15,7 @@ import java.util.regex.Pattern;
 public final class JdbcUrlSecurityValidator {
 
     private static final Set<String> ALLOWED_DB_TYPES = Set.of(
-            "mysql", "tidb", "oceanbase", "postgresql", "postgres", "opengauss", "oracle", "dameng", "kingbase",
+            "mysql", "mariadb", "tidb", "oceanbase", "postgresql", "postgres", "opengauss", "oracle", "dameng", "kingbase",
             "sqlserver", "clickhouse", "mongodb", "redis"
     );
 
@@ -43,7 +43,8 @@ public final class JdbcUrlSecurityValidator {
             "rewritebatchedstatements",
             "tinyint1isbit",
             "useaffectedrows",
-            "tcpkeepalive"
+            "tcpkeepalive",
+            "permitmysqlscheme"
     );
 
     private static final Set<String> ALLOWED_PG_PARAMS = Set.of(
@@ -93,6 +94,25 @@ public final class JdbcUrlSecurityValidator {
             "sendstringparametersasunicode"
     );
 
+    private static final Set<String> ALLOWED_CLICKHOUSE_PARAMS = Set.of(
+            "ssl",
+            "sslmode",
+            "tls",
+            "compress",
+            "decompress",
+            "database",
+            "timeout",
+            "connect_timeout",
+            "socket_timeout",
+            "connecttimeout",
+            "sockettimeout",
+            "max_execution_time",
+            "client_name",
+            "applicationname",
+            "use_server_time_zone",
+            "server_time_zone"
+    );
+
     private static final Set<String> ALLOWED_NOSQL_PARAMS = Set.of(
             "authsource",
             "connecttimeoutms",
@@ -106,6 +126,7 @@ public final class JdbcUrlSecurityValidator {
 
     private static final Set<String> FORCED_MYSQL_OVERRIDE_KEYS = Set.of(
             "allowloadlocalinfile",
+            "allowlocalinfile",
             "autodeserialize",
             "allowmultiqueries",
             "allowurlinlocalinfile"
@@ -281,7 +302,7 @@ public final class JdbcUrlSecurityValidator {
             }
         }
 
-        boolean isMysqlFamily = "mysql".equals(type) || "tidb".equals(type) || "oceanbase".equals(type);
+        boolean isMysqlFamily = "mysql".equals(type) || "mariadb".equals(type) || "tidb".equals(type) || "oceanbase".equals(type);
         boolean isPgFamily = "postgresql".equals(type) || "postgres".equals(type) || "opengauss".equals(type);
         Set<String> allowedParams = getAllowedParamsForDialect(type);
 
@@ -319,12 +340,17 @@ public final class JdbcUrlSecurityValidator {
             }
         }
 
-        // MySQL 系强制覆写安全属性
+        // MySQL / MariaDB 系强制覆写安全属性
         if (isMysqlFamily) {
-            safeParams.put("allowLoadLocalInfile", "false");
-            safeParams.put("autoDeserialize", "false");
-            safeParams.put("allowMultiQueries", "false");
-            safeParams.put("allowUrlInLocalInfile", "false");
+            if (lowerUrl.startsWith("jdbc:mariadb://")) {
+                safeParams.put("allowLocalInfile", "false");
+                safeParams.put("allowMultiQueries", "false");
+            } else {
+                safeParams.put("allowLoadLocalInfile", "false");
+                safeParams.put("autoDeserialize", "false");
+                safeParams.put("allowMultiQueries", "false");
+                safeParams.put("allowUrlInLocalInfile", "false");
+            }
         }
         // PostgreSQL 系强制启用 extended 协议模式，阻断 simple 协议多语句拼接
         if (isPgFamily) {
@@ -413,12 +439,13 @@ public final class JdbcUrlSecurityValidator {
 
     private static Set<String> getAllowedParamsForDialect(String type) {
         return switch (type) {
-            case "mysql", "tidb", "oceanbase" -> ALLOWED_MYSQL_PARAMS;
+            case "mysql", "mariadb", "tidb", "oceanbase" -> ALLOWED_MYSQL_PARAMS;
             case "postgresql", "postgres", "opengauss", "kingbase" -> ALLOWED_PG_PARAMS;
             case "dameng" -> ALLOWED_DAMENG_PARAMS;
             case "oracle" -> ALLOWED_ORACLE_PARAMS;
             case "sqlserver" -> ALLOWED_SQLSERVER_PARAMS;
-            case "clickhouse", "mongodb", "redis" -> ALLOWED_NOSQL_PARAMS;
+            case "clickhouse" -> ALLOWED_CLICKHOUSE_PARAMS;
+            case "mongodb", "redis" -> ALLOWED_NOSQL_PARAMS;
             default -> Collections.emptySet();
         };
     }
@@ -426,12 +453,18 @@ public final class JdbcUrlSecurityValidator {
     private static void validateSchemePrefix(String type, String lowerUrl) {
         boolean valid = switch (type) {
             case "mysql", "tidb", "oceanbase" -> lowerUrl.startsWith("jdbc:mysql://") || lowerUrl.startsWith("jdbc:oceanbase://");
+            case "mariadb" -> lowerUrl.startsWith("jdbc:mariadb://") || lowerUrl.startsWith("jdbc:mysql://");
             case "postgresql", "postgres", "opengauss" -> lowerUrl.startsWith("jdbc:postgresql://") || lowerUrl.startsWith("jdbc:opengauss://");
             case "oracle" -> lowerUrl.startsWith("jdbc:oracle:thin:@");
             case "dameng" -> lowerUrl.startsWith("jdbc:dm://");
             case "kingbase" -> lowerUrl.startsWith("jdbc:kingbase8://");
             case "sqlserver" -> lowerUrl.startsWith("jdbc:sqlserver://");
-            case "clickhouse" -> lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://") || lowerUrl.startsWith("jdbc:clickhouse://");
+            case "clickhouse" -> lowerUrl.startsWith("http://")
+                    || lowerUrl.startsWith("https://")
+                    || lowerUrl.startsWith("jdbc:clickhouse://")
+                    || lowerUrl.startsWith("jdbc:clickhouse:http://")
+                    || lowerUrl.startsWith("jdbc:clickhouse:https://")
+                    || lowerUrl.startsWith("jdbc:ch://");
             case "mongodb" -> lowerUrl.startsWith("mongodb://") || lowerUrl.startsWith("mongodb+srv://");
             case "redis" -> lowerUrl.startsWith("redis://") || lowerUrl.startsWith("rediss://");
             default -> false;

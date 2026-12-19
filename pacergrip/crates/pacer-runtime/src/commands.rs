@@ -366,7 +366,7 @@ impl AppState {
             .collect()
     }
 
-    fn validate_read_path(&self, raw: &str) -> Result<PathBuf, String> {
+    pub(crate) fn validate_read_path(&self, raw: &str) -> Result<PathBuf, String> {
         let canon = canonicalize_existing_path(Path::new(raw)).map_err(map_err)?;
         if self.is_protected_storage_target(&canon) {
             return Err("安全限制：禁止直接读取内部状态或凭据库文件".to_string());
@@ -832,6 +832,119 @@ impl AppState {
     }
 
     #[cfg(feature = "pacer-extension")]
+    pub(crate) async fn evict_pacer_proxy_backends(&self, db_type_filter: Option<&str>) -> usize {
+        let filter_engine = db_type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(DbEngineType::from_str_loose);
+        let target_ids: Vec<String> = self
+            .connections
+            .read()
+            .map(|list| {
+                list.iter()
+                    .filter(|p| {
+                        let is_proxy = matches!(
+                            p.mode,
+                            ConnectionMode::PacerManaged { .. }
+                                | ConnectionMode::Hybrid {
+                                    prefer_server_proxy: true,
+                                    ..
+                                }
+                        );
+                        if !is_proxy {
+                            return false;
+                        }
+                        match &filter_engine {
+                            Some(target) => {
+                                p.db_type == *target
+                                    || p.db_type
+                                        .canonical_family()
+                                        .eq_ignore_ascii_case(target.canonical_family())
+                            }
+                            None => true,
+                        }
+                    })
+                    .map(|p| p.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let count = target_ids.len();
+        if count > 0 {
+            self.remove_active_backends(&target_ids).await;
+        }
+        count
+    }
+
+    #[cfg(feature = "pacer-extension")]
+    fn format_unsupported_direct_error(
+        &self,
+        profile_id: Option<&str>,
+        existing_instance_id: Option<i64>,
+        fp: &ConnectionFingerprint,
+        raw_reason: &str,
+    ) -> String {
+        let engine_label = fp.db_type.as_pacer_db_type().to_ascii_uppercase();
+        if self.pacer_server.is_connected() {
+            let matched = existing_instance_id
+                .filter(|&id| id > 0)
+                .map(|id| {
+                    let name = self
+                        .pacer_server
+                        .instances
+                        .read()
+                        .ok()
+                        .and_then(|m| m.get(&id).map(|i| i.name.clone()))
+                        .unwrap_or_else(|| format!("实例 #{id}"));
+                    (id, name)
+                })
+                .or_else(|| {
+                    let pid = profile_id?;
+                    let bound_id = self
+                        .pacer_server
+                        .config
+                        .read()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|c| c.prefs.local_instance_bindings.get(pid).copied()))?;
+                    let name = self
+                        .pacer_server
+                        .instances
+                        .read()
+                        .ok()
+                        .and_then(|m| m.get(&bound_id).map(|i| i.name.clone()))
+                        .unwrap_or_else(|| format!("实例 #{bound_id}"));
+                    Some((bound_id, name))
+                })
+                .or_else(|| self.pacer_server.find_matching_instance(fp));
+
+            if let Some((inst_id, inst_name)) = matched {
+                return format!(
+                    "PACER_PROXY_RECOMMENDED[instanceId={inst_id}]: 本地客户端暂未内置 {engine_label} 直连驱动，已匹配到 Pacer 服务端纳管实例「{inst_name}」，可一键切换为「Pacer 服务端纳管代理」通道免驱动直连（服务端热换驱动免重装客户端）。"
+                );
+            }
+            return format!(
+                "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {engine_label} 直连驱动。可在连接设置中切换为「Pacer 服务端纳管代理」并绑定服务端实例，或直接使用左侧「Pacer 托管数据源」中的对应实例（支持服务端热换驱动）。"
+            );
+        }
+        format!(
+            "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {engine_label} 直连驱动（{raw_reason}）。请登录 Pacer 服务端并通过「服务端纳管代理」通道连接（免客户端驱动，数据库升级时服务端热换驱动免重装客户端）。"
+        )
+    }
+
+    #[cfg(not(feature = "pacer-extension"))]
+    fn format_unsupported_direct_error(
+        &self,
+        _profile_id: Option<&str>,
+        _existing_instance_id: Option<i64>,
+        fp: &ConnectionFingerprint,
+        raw_reason: &str,
+    ) -> String {
+        format!(
+            "PACER_PROXY_RECOMMENDED: 本地客户端暂未内置 {} 直连驱动（{raw_reason}）。",
+            fp.db_type.as_pacer_db_type().to_ascii_uppercase()
+        )
+    }
+
+    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_projects_pub(&self) -> Result<(), String> {
         self.persist_projects()
     }
@@ -1086,12 +1199,45 @@ impl AppState {
             tmp.zeroize();
         }
 
-        let mut direct = match &profile.mode {
-            ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => d.clone(),
+        let (mut direct, hybrid_instance_id) = match &profile.mode {
+            ConnectionMode::Hybrid {
+                pacer_instance_id,
+                prefer_server_proxy: true,
+                ..
+            } => {
+                #[cfg(feature = "pacer-extension")]
+                {
+                    let backend = self
+                        .pacer_server
+                        .resolve_proxy_backend_with_hint(*pacer_instance_id, Some(&profile.db_type))?;
+                    self.insert_active_backend(
+                        profile_id.to_string(),
+                        CachedBackend::new(Arc::clone(&backend), 1800),
+                    )
+                    .await;
+                    return Ok((profile, backend));
+                }
+                #[cfg(not(feature = "pacer-extension"))]
+                {
+                    let _ = pacer_instance_id;
+                    return Err(
+                        "Connection is configured to use Pacer server proxy; enable pacer-extension to execute."
+                            .to_string(),
+                    );
+                }
+            }
+            ConnectionMode::Direct(d) => (d.clone(), None),
+            ConnectionMode::Hybrid {
+                direct: d,
+                pacer_instance_id,
+                ..
+            } => (d.clone(), Some(*pacer_instance_id)),
             ConnectionMode::PacerManaged { instance_id, .. } => {
                 #[cfg(feature = "pacer-extension")]
                 {
-                    let backend = self.pacer_server.resolve_proxy_backend(*instance_id)?;
+                    let backend = self
+                        .pacer_server
+                        .resolve_proxy_backend_with_hint(*instance_id, Some(&profile.db_type))?;
                     self.insert_active_backend(
                         profile_id.to_string(),
                         CachedBackend::new(Arc::clone(&backend), 1800),
@@ -1136,9 +1282,18 @@ impl AppState {
             .map(|o| u64::from(o.auto_disconnect_sec.unwrap_or(300).clamp(30, 86_400)))
             .unwrap_or(1800);
 
-        let backend = connect_direct(&direct, effective_pwd)
-            .await
-            .map_err(map_err)?;
+        let backend = match connect_direct(&direct, effective_pwd).await {
+            Ok(b) => b,
+            Err(CoreError::Unsupported(reason)) => {
+                return Err(self.format_unsupported_direct_error(
+                    Some(profile_id),
+                    hybrid_instance_id,
+                    &profile.fingerprint,
+                    &reason,
+                ));
+            }
+            Err(err) => return Err(map_err(err)),
+        };
         self.insert_active_backend(
             profile_id.to_string(),
             CachedBackend::new(Arc::clone(&backend), idle_evict_secs),
@@ -2048,6 +2203,10 @@ pub struct ConnectionDraft {
     pub schema_pattern: Option<String>,
     pub object_filter: Option<String>,
     pub options: Option<ConnectionOptionsConfig>,
+    #[serde(default)]
+    pub prefer_server_proxy: Option<bool>,
+    #[serde(default)]
+    pub pacer_instance_id: Option<i64>,
 }
 
 /// Resolves a `DirectConfig` + optional URL-embedded password from a `ConnectionDraft`.
@@ -2349,8 +2508,40 @@ pub async fn save_connection(
         .as_ref()
         .is_some_and(|saved| ssh_endpoint_matches(saved.ssh.as_ref(), direct.ssh.as_ref()));
 
-    // R3: Refuse silent Vault secret reuse when DB or SSH endpoints changed.
-    if saved_direct.is_some()
+    let existing_hybrid = state.connections.read().ok().and_then(|conns| {
+        conns.iter().find(|p| p.id == id).and_then(|p| match &p.mode {
+            ConnectionMode::Hybrid {
+                pacer_instance_id,
+                prefer_server_proxy,
+                ..
+            } => Some((*pacer_instance_id, *prefer_server_proxy)),
+            _ => None,
+        })
+    });
+
+    let requested_use_proxy = draft.prefer_server_proxy;
+    let requested_instance_id = draft.pacer_instance_id.filter(|&iid| iid > 0);
+    let resolved_use_proxy = requested_use_proxy.unwrap_or_else(|| {
+        existing_hybrid
+            .map(|(_, pref)| pref)
+            .unwrap_or(false)
+    });
+    let resolved_instance_id = if requested_instance_id.is_some() {
+        requested_instance_id
+    } else if requested_use_proxy == Some(false) && draft.pacer_instance_id.is_none() {
+        existing_hybrid.map(|(iid, _)| iid)
+    } else {
+        existing_hybrid.map(|(iid, _)| iid)
+    };
+    if resolved_use_proxy && resolved_instance_id.is_none() {
+        return Err(
+            "启用「Pacer 服务端纳管代理」通道前，请先选择要绑定的服务端纳管实例".to_string(),
+        );
+    }
+
+    // R3: Refuse silent Vault secret reuse when DB or SSH endpoints changed (for direct local auth).
+    if !resolved_use_proxy
+        && saved_direct.is_some()
         && !db_ep_unchanged
         && direct.auth_type.as_deref() != Some("noAuth")
         && save_mode != "never"
@@ -2518,6 +2709,15 @@ pub async fn save_connection(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| state.default_project_id());
 
+    let connection_mode = match resolved_instance_id {
+        Some(inst_id) => ConnectionMode::Hybrid {
+            direct,
+            pacer_instance_id: inst_id,
+            prefer_server_proxy: resolved_use_proxy,
+        },
+        None => ConnectionMode::Direct(direct),
+    };
+
     let profile = ConnectionProfile {
         id: id.clone(),
         name: draft.name.trim().to_string(),
@@ -2534,7 +2734,7 @@ pub async fn save_connection(
         },
         resource_groups: Vec::new(),
         capabilities: CapabilityFlags::direct_full(read_only),
-        mode: ConnectionMode::Direct(direct),
+        mode: connection_mode,
         fingerprint,
     };
 
@@ -2550,9 +2750,100 @@ pub async fn save_connection(
     }
 
     state.remove_active_backend(&id).await;
+    #[cfg(feature = "pacer-extension")]
+    if let Some(inst_id) = resolved_instance_id {
+        let _ = crate::pacer_server::sync_local_instance_binding(state, &id, Some(inst_id));
+    }
     state.persist_connections()?;
     state.persist_vault()?;
     Ok(profile)
+}
+
+pub async fn set_profile_proxy_mode_cmd(
+    state: &AppState,
+    profile_id: String,
+    use_server_proxy: bool,
+    pacer_instance_id: Option<i64>,
+) -> Result<ConnectionProfile, String> {
+    let existing = state.get_profile(&profile_id)?;
+    let (direct, current_instance_id) = match existing.mode.clone() {
+        ConnectionMode::PacerManaged { .. } => {
+            if use_server_proxy {
+                state.remove_active_backend(&profile_id).await;
+                return Ok(existing);
+            }
+            return Err(
+                "该数据源由 Pacer 企业平台统一托管（数据库凭据仅存服务端），不支持切回本地直连"
+                    .to_string(),
+            );
+        }
+        ConnectionMode::Direct(d) => (d, None),
+        ConnectionMode::Hybrid {
+            direct: d,
+            pacer_instance_id: iid,
+            ..
+        } => (d, Some(iid)),
+    };
+
+    let explicit_id = pacer_instance_id.filter(|&id| id > 0);
+    let target_instance_id = if use_server_proxy {
+        #[cfg(feature = "pacer-extension")]
+        let resolved = explicit_id
+            .or(current_instance_id)
+            .or_else(|| {
+                state
+                    .pacer_server
+                    .config
+                    .read()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .and_then(|c| c.prefs.local_instance_bindings.get(&profile_id).copied())
+                    })
+            })
+            .or_else(|| {
+                state
+                    .pacer_server
+                    .find_matching_instance(&existing.fingerprint)
+                    .map(|(id, _)| id)
+            });
+        #[cfg(not(feature = "pacer-extension"))]
+        let resolved = explicit_id.or(current_instance_id);
+
+        let inst_id = resolved.ok_or_else(|| {
+            "请先选择一个要绑定的 Pacer 服务端纳管实例后再启用服务端代理模式".to_string()
+        })?;
+        Some(inst_id)
+    } else {
+        explicit_id.or(current_instance_id)
+    };
+
+    let next_mode = match target_instance_id {
+        Some(inst_id) => ConnectionMode::Hybrid {
+            direct,
+            pacer_instance_id: inst_id,
+            prefer_server_proxy: use_server_proxy,
+        },
+        None => ConnectionMode::Direct(direct),
+    };
+
+    let updated = {
+        let mut guard = state.connections.write().map_err(|e| e.to_string())?;
+        let conn = guard
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("未找到数据源: {profile_id}"))?;
+        conn.mode = next_mode;
+        conn.clone()
+    };
+
+    state.remove_active_backend(&profile_id).await;
+    #[cfg(feature = "pacer-extension")]
+    if let Some(inst_id) = target_instance_id {
+        let _ = crate::pacer_server::sync_local_instance_binding(state, &profile_id, Some(inst_id));
+    }
+    state.persist_connections()?;
+    Ok(updated)
 }
 
 fn resolve_draft_password(
@@ -2643,7 +2934,25 @@ pub async fn test_connection_draft_cmd(
     draft: ConnectionDraft,
     password: Option<String>,
 ) -> Result<PingMetrics, String> {
-    let (_, mut direct, url_password) = resolve_direct_from_draft(&draft);
+    if draft.prefer_server_proxy == Some(true) {
+        let inst_id = draft.pacer_instance_id.filter(|&id| id > 0).ok_or_else(|| {
+            "启用「Pacer 服务端纳管代理」通道前，请先选择要绑定的服务端纳管实例".to_string()
+        })?;
+        #[cfg(feature = "pacer-extension")]
+        {
+            let backend = state
+                .pacer_server
+                .resolve_proxy_backend_with_hint(inst_id, Some(&draft.db_type))?;
+            return backend.test_connection().await.map_err(map_err);
+        }
+        #[cfg(not(feature = "pacer-extension"))]
+        {
+            let _ = inst_id;
+            return Err("当前版本未启用 Pacer 服务端代理模块".to_string());
+        }
+    }
+
+    let (db_type, mut direct, url_password) = resolve_direct_from_draft(&draft);
     state.validate_direct_config_paths(&direct, draft.id.as_deref())?;
     // R6: Never execute arbitrary startup scripts during an unsaved connection test.
     if let Some(ref mut opts) = direct.options {
@@ -2657,9 +2966,24 @@ pub async fn test_connection_draft_cmd(
     )?;
     resolve_draft_ssh_secrets(state, draft.id.as_deref(), &mut direct)?;
 
-    let backend = connect_direct(&direct, effective_pwd.as_deref())
-        .await
-        .map_err(map_err)?;
+    let fp = ConnectionFingerprint {
+        db_type,
+        host: direct.host.clone(),
+        port: direct.port,
+        database: direct.database.clone(),
+    };
+    let backend = match connect_direct(&direct, effective_pwd.as_deref()).await {
+        Ok(b) => b,
+        Err(CoreError::Unsupported(reason)) => {
+            return Err(state.format_unsupported_direct_error(
+                draft.id.as_deref(),
+                draft.pacer_instance_id,
+                &fp,
+                &reason,
+            ));
+        }
+        Err(err) => return Err(map_err(err)),
+    };
     let res = backend.test_connection().await.map_err(map_err);
     let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
     res
@@ -2670,7 +2994,25 @@ pub async fn list_databases_draft_cmd(
     draft: ConnectionDraft,
     password: Option<String>,
 ) -> Result<Vec<DatabaseMeta>, String> {
-    let (_, mut direct, url_password) = resolve_direct_from_draft(&draft);
+    if draft.prefer_server_proxy == Some(true) {
+        let inst_id = draft.pacer_instance_id.filter(|&id| id > 0).ok_or_else(|| {
+            "启用「Pacer 服务端纳管代理」通道前，请先选择要绑定的服务端纳管实例".to_string()
+        })?;
+        #[cfg(feature = "pacer-extension")]
+        {
+            let backend = state
+                .pacer_server
+                .resolve_proxy_backend_with_hint(inst_id, Some(&draft.db_type))?;
+            return backend.list_databases().await.map_err(map_err);
+        }
+        #[cfg(not(feature = "pacer-extension"))]
+        {
+            let _ = inst_id;
+            return Err("当前版本未启用 Pacer 服务端代理模块".to_string());
+        }
+    }
+
+    let (db_type, mut direct, url_password) = resolve_direct_from_draft(&draft);
     state.validate_direct_config_paths(&direct, draft.id.as_deref())?;
     // R6: Never execute arbitrary startup scripts during an unsaved draft probe.
     if let Some(ref mut opts) = direct.options {
@@ -2684,9 +3026,24 @@ pub async fn list_databases_draft_cmd(
     )?;
     resolve_draft_ssh_secrets(state, draft.id.as_deref(), &mut direct)?;
 
-    let backend = connect_direct(&direct, effective_pwd.as_deref())
-        .await
-        .map_err(map_err)?;
+    let fp = ConnectionFingerprint {
+        db_type,
+        host: direct.host.clone(),
+        port: direct.port,
+        database: direct.database.clone(),
+    };
+    let backend = match connect_direct(&direct, effective_pwd.as_deref()).await {
+        Ok(b) => b,
+        Err(CoreError::Unsupported(reason)) => {
+            return Err(state.format_unsupported_direct_error(
+                draft.id.as_deref(),
+                draft.pacer_instance_id,
+                &fp,
+                &reason,
+            ));
+        }
+        Err(err) => return Err(map_err(err)),
+    };
     let res = backend.list_databases().await.map_err(map_err);
     let _ = tokio::task::spawn_blocking(move || drop(backend)).await;
     res
@@ -5176,6 +5533,8 @@ mod tests {
             schema_pattern: None,
             object_filter: None,
             options: None,
+            prefer_server_proxy: None,
+            pacer_instance_id: None,
         };
 
         let (_, direct, extracted_pwd) = resolve_direct_from_draft(&draft);

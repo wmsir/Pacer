@@ -287,6 +287,7 @@ pub fn run() {
             commands::assign_connection_project_cmd,
             commands::list_connections,
             commands::save_connection,
+            commands::set_profile_proxy_mode,
             commands::delete_connection,
             commands::test_connection_cmd,
             commands::disconnect_connection_cmd,
@@ -365,6 +366,13 @@ pub fn run() {
             commands::pacer_update_non_prod_policy_cmd,
             commands::pacer_record_change_cmd,
             commands::pacer_custom_plugin_invoke_cmd,
+            commands::pacer_list_server_drivers,
+            commands::pacer_reload_server_drivers,
+            commands::pacer_upload_server_driver,
+            commands::pacer_bind_server_driver,
+            commands::pacer_delete_server_driver,
+            commands::pacer_test_server_driver,
+            commands::pick_jdbc_driver_jar,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

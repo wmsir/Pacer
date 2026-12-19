@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use reqwest::multipart::Form;
+use reqwest::multipart::{Form, Part};
 use reqwest::{redirect::Policy, Client, Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -11,6 +12,7 @@ use url::{Host, Url};
 use pacer_core::{CoreError, CoreResult};
 
 const MAX_PACER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DRIVER_JAR_BYTES: u64 = 64 * 1024 * 1024;
 
 use crate::types::{
     AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, ClientChangeRecordRequest,
@@ -18,8 +20,10 @@ use crate::types::{
     EnterpriseProvidersDto, LoginRequest, LoginResponse, MaskingRuleDto,
     NonProdGovernancePolicyDto, PacerInstance, PageResultDto, PendingApprovalDto, PublicConfigDto,
     QrLoginDto, RescheduleTicketRequest, ResubmitTicketRequest, RoutingPreviewRequest,
-    SaveInstancePayload, SqlAuditCheckRequest, SqlQueryRequest, SqlQueryResultDto, SqlTicketDto,
-    SubmitTicketRequest, TestConnectionParamsRequest, TestConnectionResultDto,
+    SaveInstancePayload, ServerDriverBindRequest, ServerDriverOverviewDto,
+    ServerDriverReloadResultDto, ServerDriverTestRequest, ServerDriverTestResultDto,
+    ServerDriverUploadResultDto, SqlAuditCheckRequest, SqlQueryRequest, SqlQueryResultDto,
+    SqlTicketDto, SubmitTicketRequest, TestConnectionParamsRequest, TestConnectionResultDto,
     TicketOperationLogDto, TicketStatusCountsDto, TicketWorkbenchItemDto,
     TicketWorkbenchResponseDto, UserInfoDto,
 };
@@ -476,6 +480,7 @@ impl PacerClient {
     ) -> CoreResult<String> {
         #[derive(serde::Deserialize)]
         struct DdlResp {
+            #[serde(alias = "DDL", alias = "createSql", default)]
             ddl: String,
         }
         let encoded_db = validate_path_segment(db_name, "database name")?;
@@ -1058,6 +1063,195 @@ impl PacerClient {
         )
         .await
     }
+
+    // =========================================================
+    // Server Dynamic Driver Hot-Swap Management
+    // =========================================================
+
+    pub async fn list_server_drivers(&self) -> CoreResult<ServerDriverOverviewDto> {
+        self.send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/drivers"))
+            .await
+    }
+
+    pub async fn reload_server_drivers(&self) -> CoreResult<ServerDriverReloadResultDto> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/drivers/reload")
+                .timeout(Duration::from_secs(60))
+        })
+        .await
+    }
+
+    pub async fn upload_server_driver(
+        &self,
+        file_path: &Path,
+        db_type: Option<&str>,
+        driver_class_name: Option<&str>,
+    ) -> CoreResult<ServerDriverUploadResultDto> {
+        let raw_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| CoreError::InvalidConfig("无效的驱动文件路径".to_string()))?;
+        let file_name = validate_driver_jar_filename(raw_name)?;
+
+        let path_owned = file_path.to_path_buf();
+        let bytes = tokio::task::spawn_blocking(move || -> CoreResult<Vec<u8>> {
+            let meta = std::fs::metadata(&path_owned).map_err(|e| {
+                CoreError::InvalidConfig(format!("无法读取驱动文件元数据: {e}"))
+            })?;
+            if !meta.is_file() {
+                return Err(CoreError::InvalidConfig("所选路径不是普通文件".to_string()));
+            }
+            if meta.len() == 0 {
+                return Err(CoreError::InvalidConfig("驱动包文件不能为空".to_string()));
+            }
+            if meta.len() > MAX_DRIVER_JAR_BYTES {
+                return Err(CoreError::InvalidConfig(format!(
+                    "驱动包大小超过 64MB 安全上限（当前 {:.1} MB）",
+                    (meta.len() as f64) / (1024.0 * 1024.0)
+                )));
+            }
+            let buf = std::fs::read(&path_owned)
+                .map_err(|e| CoreError::Transport(format!("读取本地驱动文件失败: {e}")))?;
+            if buf.len() < 4 || &buf[..4] != b"PK\x03\x04" {
+                return Err(CoreError::InvalidConfig(
+                    "文件内容不是有效的 .jar 压缩归档（缺少标准归档文件头）".to_string(),
+                ));
+            }
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| CoreError::Transport(format!("读取本地驱动文件任务失败: {e}")))??;
+
+        let db_type_owned = db_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let driver_class_owned = driver_class_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        self.send_json_with_refresh(|| {
+            let part = Part::bytes(bytes.clone())
+                .file_name(file_name.clone())
+                .mime_str("application/java-archive")
+                .unwrap_or_else(|_| Part::bytes(bytes.clone()).file_name(file_name.clone()));
+            let mut form = Form::new().part("file", part);
+            if let Some(ref dt) = db_type_owned {
+                form = form.text("dbType", dt.clone());
+            }
+            if let Some(ref cls) = driver_class_owned {
+                form = form.text("driverClassName", cls.clone());
+            }
+            self.prepare(Method::POST, "/api/v1/drivers/upload")
+                .timeout(Duration::from_secs(120))
+                .multipart(form)
+        })
+        .await
+    }
+
+    pub async fn bind_server_driver(
+        &self,
+        db_type: &str,
+        jar_file_name: Option<&str>,
+        driver_class_name: Option<&str>,
+    ) -> CoreResult<ServerDriverOverviewDto> {
+        let dt = db_type.trim();
+        if dt.is_empty() {
+            return Err(CoreError::InvalidConfig("目标数据库类型不能为空".to_string()));
+        }
+        let clean_jar = match jar_file_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => validate_driver_jar_filename(name)?,
+            None => String::new(),
+        };
+        let payload = ServerDriverBindRequest {
+            db_type: dt.to_string(),
+            jar_file_name: clean_jar,
+            driver_class_name: driver_class_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/drivers/bind")
+                .json(&payload)
+        })
+        .await
+    }
+
+    pub async fn delete_server_driver(
+        &self,
+        file_name: &str,
+    ) -> CoreResult<ServerDriverOverviewDto> {
+        let safe_name = validate_driver_jar_filename(file_name)?;
+        let encoded = encode_path_segment(&safe_name);
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::DELETE, &format!("/api/v1/drivers/{encoded}"))
+        })
+        .await
+    }
+
+    pub async fn test_server_driver(
+        &self,
+        db_type: &str,
+        jdbc_url: Option<&str>,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> CoreResult<ServerDriverTestResultDto> {
+        let dt = db_type.trim();
+        if dt.is_empty() {
+            return Err(CoreError::InvalidConfig("目标数据库类型不能为空".to_string()));
+        }
+        let payload = ServerDriverTestRequest {
+            db_type: dt.to_string(),
+            jdbc_url: jdbc_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            username: username
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            password: password.filter(|s| !s.is_empty()).map(str::to_string),
+        };
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/drivers/test")
+                .timeout(Duration::from_secs(30))
+                .json(&payload)
+        })
+        .await
+    }
+}
+
+pub fn validate_driver_jar_filename(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "非法的驱动包文件名: '{raw}'"
+        )));
+    }
+    if !trimmed.to_ascii_lowercase().ends_with(".jar") {
+        return Err(CoreError::InvalidConfig(format!(
+            "仅支持上传或操作 .jar 格式的数据库驱动包: '{trimmed}'"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "安全限制：驱动包文件名仅允许英文字母、数字、连字符、下划线与点号: '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn is_loopback_url(parsed: &Url) -> bool {

@@ -43,19 +43,74 @@ impl DbBackend for PacerProxyBackend {
         let started = std::time::Instant::now();
         match self.client.test_connection(self.instance.id).await {
             Ok(res) => {
-                let version = match (&res.database_product_name, &res.database_product_version) {
-                    (Some(name), Some(ver)) => Some(format!("{name} {ver}")),
-                    (Some(name), None) => Some(name.clone()),
-                    _ => res.database_product_version,
+                let product_ver = match (&res.database_product_name, &res.database_product_version) {
+                    (Some(name), Some(ver)) if !name.trim().is_empty() && !ver.trim().is_empty() => {
+                        Some(format!("{} {}", name.trim(), ver.trim()))
+                    }
+                    (Some(name), _) if !name.trim().is_empty() => Some(name.trim().to_string()),
+                    (_, Some(ver)) if !ver.trim().is_empty() => Some(ver.trim().to_string()),
+                    _ => self.instance.db_type.clone(),
+                };
+                let source_label = match res.driver_source.as_deref().map(str::trim) {
+                    Some(s) if s.eq_ignore_ascii_case("EXTERNAL_HOT") => Some("热加载外置驱动"),
+                    Some(s) if s.eq_ignore_ascii_case("BUILTIN") => Some("服务端内置驱动"),
+                    Some(s) if !s.is_empty() => Some(s),
+                    _ => None,
+                };
+                let driver_detail = {
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(src) = source_label {
+                        parts.push(src.to_string());
+                    }
+                    if let Some(ref dn) = res.driver_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        parts.push((*dn).to_string());
+                    }
+                    if let Some(ref dv) = res.driver_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !parts.iter().any(|p| p.contains(dv)) {
+                            parts.push(format!("v{dv}"));
+                        }
+                    }
+                    if let Some(ref jf) = res.jar_file_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        parts.push(jf.to_string());
+                    }
+                    if parts.is_empty() {
+                        None
+                    } else {
+                        Some(parts.join(" · "))
+                    }
+                };
+                let server_version = match (product_ver, &driver_detail) {
+                    (Some(pv), Some(dd)) => Some(format!("{pv} [{dd}]")),
+                    (Some(pv), None) => Some(pv),
+                    (None, Some(dd)) => Some(dd.clone()),
+                    (None, None) => None,
+                };
+                let base_msg = res
+                    .message
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| res.error_message.filter(|s| !s.trim().is_empty()))
+                    .unwrap_or_else(|| {
+                        if res.success {
+                            "连接探测成功".to_string()
+                        } else {
+                            "连接探测失败".to_string()
+                        }
+                    });
+                let message = if res.success {
+                    match driver_detail {
+                        Some(dd) => format!(
+                            "Pacer 服务端纳管代理（支持服务端热换驱动）· {base_msg} · 驱动: {dd}"
+                        ),
+                        None => format!("Pacer 服务端纳管代理（支持服务端热换驱动）· {base_msg}"),
+                    }
+                } else {
+                    format!("Pacer 服务端纳管代理 · {base_msg}")
                 };
                 Ok(PingMetrics {
                     success: res.success,
                     latency_ms: res.latency_ms,
-                    server_version: version,
-                    message: res
-                        .message
-                        .or(res.error_message)
-                        .unwrap_or_else(|| "Pacer 托管连接正常".to_string()),
+                    server_version,
+                    message,
                 })
             }
             Err(CoreError::PermissionDenied(_)) => {
@@ -65,7 +120,10 @@ impl DbBackend for PacerProxyBackend {
                     success: true,
                     latency_ms: started.elapsed().as_millis() as u64,
                     server_version: self.instance.db_type.clone(),
-                    message: format!("Pacer 代理只读探测成功（可访问 {} 个库）", dbs.len()),
+                    message: format!(
+                        "Pacer 服务端纳管代理（支持服务端热换驱动）· 只读探测成功（可访问 {} 个库）",
+                        dbs.len()
+                    ),
                 })
             }
             Err(err) => Err(err),
@@ -74,10 +132,11 @@ impl DbBackend for PacerProxyBackend {
 
     async fn list_databases(&self) -> CoreResult<Vec<DatabaseMeta>> {
         match self.client.list_databases_detail(self.instance.id).await {
-            Ok(details) => Ok(details
+            Ok(details) if !details.is_empty() => Ok(details
                 .into_iter()
+                .filter(|d| !d.db_name.trim().is_empty())
                 .map(|d| DatabaseMeta {
-                    name: d.db_name,
+                    name: d.db_name.trim().to_string(),
                     charset: d.charset,
                     collation: d.collation,
                     table_count: Some(d.table_count),
@@ -86,18 +145,25 @@ impl DbBackend for PacerProxyBackend {
                     comment: d.comment,
                 })
                 .collect()),
-            Err(_) => {
+            _ => {
                 let names = self.client.list_databases(self.instance.id).await?;
                 Ok(names
                     .into_iter()
-                    .map(|name| DatabaseMeta {
-                        name,
-                        charset: None,
-                        collation: None,
-                        table_count: None,
-                        data_size_mb: None,
-                        is_system: false,
-                        comment: None,
+                    .filter_map(|name| {
+                        let trimmed = name.trim().to_string();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(DatabaseMeta {
+                                name: trimmed,
+                                charset: None,
+                                collation: None,
+                                table_count: None,
+                                data_size_mb: None,
+                                is_system: false,
+                                comment: None,
+                            })
+                        }
                     })
                     .collect())
             }
@@ -109,16 +175,82 @@ impl DbBackend for PacerProxyBackend {
         Ok(raw_tables
             .into_iter()
             .filter_map(|m| {
-                let name = json_str(&m, &["tableName", "TABLE_NAME", "name"])?;
+                let name = json_str_ci(
+                    &m,
+                    &[
+                        "tableName",
+                        "TABLE_NAME",
+                        "tablename",
+                        "table_name",
+                        "relname",
+                        "collectionName",
+                        "COLLECTION_NAME",
+                        "name",
+                        "NAME",
+                    ],
+                )?
+                .trim()
+                .to_string();
+                if name.is_empty() {
+                    return None;
+                }
                 Some(TableMeta {
                     name,
-                    table_type: json_str(&m, &["tableType", "TABLE_TYPE"]),
-                    engine: json_str(&m, &["engine", "ENGINE"]),
-                    estimated_rows: json_u64(&m, &["tableRows", "TABLE_ROWS"]),
-                    data_size_kb: json_u64(&m, &["dataLength", "DATA_LENGTH"])
-                        .map(|bytes| (bytes as f64) / 1024.0),
-                    comment: json_str(&m, &["tableComment", "TABLE_COMMENT", "comment"])
-                        .filter(|s| !s.is_empty()),
+                    table_type: json_str_ci(
+                        &m,
+                        &["tableType", "TABLE_TYPE", "table_type", "kind", "type", "TYPE"],
+                    )
+                    .filter(|s| !s.trim().is_empty()),
+                    engine: json_str_ci(
+                        &m,
+                        &["engine", "ENGINE", "tableEngine", "TABLE_ENGINE"],
+                    )
+                    .filter(|s| !s.trim().is_empty()),
+                    estimated_rows: json_u64_ci(
+                        &m,
+                        &[
+                            "tableRows",
+                            "TABLE_ROWS",
+                            "table_rows",
+                            "numRows",
+                            "NUM_ROWS",
+                            "rowCount",
+                            "ROW_COUNT",
+                            "rows",
+                            "ROWS",
+                        ],
+                    ),
+                    data_size_kb: json_u64_ci(
+                        &m,
+                        &[
+                            "dataLength",
+                            "DATA_LENGTH",
+                            "data_length",
+                            "totalBytes",
+                            "TOTAL_BYTES",
+                            "sizeBytes",
+                            "SIZE_BYTES",
+                        ],
+                    )
+                    .map(|bytes| (bytes as f64) / 1024.0),
+                    comment: json_str_ci(
+                        &m,
+                        &[
+                            "tableComment",
+                            "TABLE_COMMENT",
+                            "table_comment",
+                            "remarks",
+                            "REMARKS",
+                            "comments",
+                            "COMMENTS",
+                            "comment",
+                            "COMMENT",
+                            "description",
+                            "DESCRIPTION",
+                        ],
+                    )
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 })
             })
             .collect())
@@ -147,17 +279,114 @@ impl DbBackend for PacerProxyBackend {
         Ok(raw_cols
             .into_iter()
             .filter_map(|m| {
-                let name = json_str(&m, &["columnName", "COLUMN_NAME", "name"])?;
-                let data_type = json_str(&m, &["columnType", "COLUMN_TYPE", "dataType"])
-                    .unwrap_or_else(|| "unknown".to_string());
-                let nullable = json_str(&m, &["isNullable", "IS_NULLABLE"])
-                    .map(|v| !v.eq_ignore_ascii_case("NO") && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(true);
-                let is_primary_key = json_str(&m, &["columnKey", "COLUMN_KEY"])
-                    .is_some_and(|k| k.eq_ignore_ascii_case("PRI"));
-                let default_value = json_str(&m, &["columnDefault", "COLUMN_DEFAULT"]);
-                let comment = json_str(&m, &["columnComment", "COLUMN_COMMENT"])
-                    .filter(|s| !s.is_empty());
+                let name = json_str_ci(
+                    &m,
+                    &[
+                        "columnName",
+                        "COLUMN_NAME",
+                        "column_name",
+                        "attname",
+                        "field",
+                        "FIELD",
+                        "name",
+                        "NAME",
+                    ],
+                )?
+                .trim()
+                .to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let data_type = json_str_ci(
+                    &m,
+                    &[
+                        "columnType",
+                        "COLUMN_TYPE",
+                        "column_type",
+                        "typeName",
+                        "TYPE_NAME",
+                        "type_name",
+                        "dataType",
+                        "DATA_TYPE",
+                        "data_type",
+                        "type",
+                        "TYPE",
+                    ],
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+                let nullable = json_str_ci(
+                    &m,
+                    &[
+                        "isNullable",
+                        "IS_NULLABLE",
+                        "is_nullable",
+                        "nullable",
+                        "NULLABLE",
+                    ],
+                )
+                .map(|v| {
+                    let norm = v.trim().to_ascii_uppercase();
+                    !matches!(norm.as_str(), "NO" | "N" | "FALSE" | "0" | "NOT NULL")
+                })
+                .unwrap_or(true);
+                let is_primary_key = json_str_ci(
+                    &m,
+                    &[
+                        "columnKey",
+                        "COLUMN_KEY",
+                        "column_key",
+                        "isPrimaryKey",
+                        "IS_PRIMARY_KEY",
+                        "is_primary_key",
+                        "primaryKey",
+                        "PRIMARY_KEY",
+                        "pk",
+                        "PK",
+                        "constraintType",
+                        "CONSTRAINT_TYPE",
+                    ],
+                )
+                .is_some_and(|k| {
+                    let norm = k.trim().to_ascii_uppercase();
+                    matches!(
+                        norm.as_str(),
+                        "PRI" | "PK" | "P" | "PRIMARY" | "PRIMARY KEY" | "TRUE" | "YES" | "Y" | "1"
+                    )
+                });
+                let default_value = json_str_ci(
+                    &m,
+                    &[
+                        "columnDefault",
+                        "COLUMN_DEFAULT",
+                        "column_default",
+                        "columnDef",
+                        "COLUMN_DEF",
+                        "dataDefault",
+                        "DATA_DEFAULT",
+                        "defaultValue",
+                        "DEFAULT_VALUE",
+                        "default",
+                        "DEFAULT",
+                    ],
+                );
+                let comment = json_str_ci(
+                    &m,
+                    &[
+                        "columnComment",
+                        "COLUMN_COMMENT",
+                        "column_comment",
+                        "remarks",
+                        "REMARKS",
+                        "comments",
+                        "COMMENTS",
+                        "comment",
+                        "COMMENT",
+                    ],
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
                 let masking_rule = rule_by_col.get(&name.to_ascii_lowercase()).cloned();
 
                 Some(ColumnMeta {
@@ -193,7 +422,13 @@ impl DbBackend for PacerProxyBackend {
             .execute_query_with_timeout(&payload, req.timeout_sec.map(u64::from))
             .await?;
 
-        let columns = res.columns;
+        let columns = if !res.columns.is_empty() {
+            res.columns
+        } else if let Some(first_row) = res.rows.first() {
+            first_row.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
         let masked_columns = res.masked_columns;
         let total_rows = res.rows.len();
 
@@ -224,6 +459,11 @@ impl DbBackend for PacerProxyBackend {
             }
         }
 
+        let route_description = res
+            .route_description
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some("Pacer 服务端纳管代理（支持服务端热换驱动）".to_string()));
+
         Ok(QuerySummary {
             success: res.success,
             database: res
@@ -235,7 +475,7 @@ impl DbBackend for PacerProxyBackend {
             is_dml_or_ddl: false,
             duration_ms: res.duration_ms,
             route_node: res.route_node,
-            route_description: res.route_description,
+            route_description,
             masked_columns,
             error_message: res.error_message,
         })
@@ -249,9 +489,16 @@ impl DbBackend for PacerProxyBackend {
             limit: Some(100),
         };
         let res = self.client.execute_explain(&payload).await?;
+        let columns = if !res.columns.is_empty() {
+            res.columns
+        } else if let Some(first_row) = res.rows.first() {
+            first_row.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
         Ok(ExplainResult {
             success: res.success,
-            columns: res.columns,
+            columns,
             rows: res.rows,
             duration_ms: res.duration_ms,
             error_message: res.error_message,
@@ -263,31 +510,54 @@ impl DbBackend for PacerProxyBackend {
     }
 }
 
-fn json_str(map: &BTreeMap<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+fn find_json_val_ci<'a>(
+    map: &'a BTreeMap<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a serde_json::Value> {
     for key in keys {
         if let Some(val) = map.get(*key) {
-            if let Some(s) = val.as_str() {
-                return Some(s.to_string());
-            }
             if !val.is_null() {
-                return Some(val.to_string());
+                return Some(val);
             }
+        }
+    }
+    for key in keys {
+        let target = key.to_ascii_lowercase();
+        if let Some((_, val)) = map
+            .iter()
+            .find(|(k, v)| !v.is_null() && k.to_ascii_lowercase() == target)
+        {
+            return Some(val);
         }
     }
     None
 }
 
-fn json_u64(map: &BTreeMap<String, serde_json::Value>, keys: &[&str]) -> Option<u64> {
-    for key in keys {
-        if let Some(val) = map.get(*key) {
-            if let Some(n) = val.as_u64() {
-                return Some(n);
-            }
-            if let Some(s) = val.as_str() {
-                if let Ok(n) = s.parse::<u64>() {
-                    return Some(n);
-                }
-            }
+fn json_str_ci(map: &BTreeMap<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    let val = find_json_val_ci(map, keys)?;
+    if let Some(s) = val.as_str() {
+        Some(s.to_string())
+    } else if !val.is_null() {
+        Some(val.to_string())
+    } else {
+        None
+    }
+}
+
+fn json_u64_ci(map: &BTreeMap<String, serde_json::Value>, keys: &[&str]) -> Option<u64> {
+    let val = find_json_val_ci(map, keys)?;
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    if let Some(n) = val.as_i64().filter(|&x| x >= 0) {
+        return Some(n as u64);
+    }
+    if let Some(f) = val.as_f64().filter(|&x| x.is_finite() && x >= 0.0) {
+        return Some(f as u64);
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(n) = s.trim().parse::<u64>() {
+            return Some(n);
         }
     }
     None

@@ -268,4 +268,68 @@ backend/src/main/resources/db/
 > - **Oracle**：`com.oracle.database.jdbc:ojdbc11`
 > - **达梦 DM8**：`com.dameng:DmJdbcDriver18`
 >
-> **人大金仓 (KingbaseES)** 驱动 `kingbase8-*.jar` 未托管在 Maven 中央仓库，需客户从金仓官方渠道获取后放入 `/app/drivers` 目录（Docker 挂载 `-v ./drivers:/app/drivers:ro`，或 JAR 启动加 `-Dloader.path=/app/drivers`），后端已启用 Spring Boot `PropertiesLauncher` 支持零改代码自动加载。
+> **人大金仓 (KingbaseES)** 驱动 `kingbase8-*.jar` 需客户从金仓官方渠道获取，可直接通过「系统设置 → 驱动热更新」在线上传（零重启立即生效），或放入 `/app/drivers` 持久卷目录后点击热重载。
+
+---
+
+## 七、 零重启在线热更新与驱动替换指南
+
+当企业目标数据库完成大版本升级（例如 MySQL 8.x 升级至 9.x、Oracle 19c 升级至 23ai、达梦 DM8 补丁升级、人大金仓 V8 升级至 V9），或首次纳管需要商业授权的国产数据库驱动时，稳骥 Pacer 支持**服务端零重启在线热替换 JDBC 驱动**，无需重启后端服务，亦无需升级或重装任何桌面客户端。
+
+### 1. 工作原理与核心特性
+
+1. **子优先隔离类加载（Child-First）**：服务端为外置驱动包构建独立的隔离类加载空间，除基础运行库与标准接口外，所有数据库驱动类均优先从外置 `.jar` 加载，从而无需重启即可覆盖内置旧版驱动。
+2. **自动发现与清单持久化**：
+   - 上传或扫描 `.jar` 时自动解析 `META-INF/services/java.sql.Driver`，读取驱动主次版本号并智能推断对应数据库引擎类型（同时支持管理员手动指定目标引擎与驱动类名）。
+   - 绑定关系自动持久化至外置驱动目录下的 `driver_manifest.json`；容器重启后自动按清单恢复热加载状态。
+3. **平滑连接池驱逐**：每次上传、热重载、切换绑定、恢复内置或删除驱动包后，服务端自动驱逐并安全关闭受影响引擎的旧连接池，随后立刻释放旧类加载器文件句柄，下一次查询与连接测试即刻切换至新版驱动。
+4. **严格安全门禁**：强制校验 `.jar` 后缀、单段安全文件名（拦截路径穿越）、ZIP 归档魔数（`PK\x03\x04`）、单文件 64MB 上限以及合法 JDBC 驱动实现类，采用临时文件原子落盘替换。
+5. **全端免重装联动**：桌面客户端通过「Pacer 服务端纳管代理」通道访问数据库时，所有元数据探测与 SQL 执行均透明经过服务端热换驱动引擎，服务端完成驱动升级后所有客户端立即受益。
+
+### 2. 持久化目录与编排配置
+
+| 配置项 | 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `wmdb.drivers.dir` | `WMDB_DRIVERS_DIR` | `/app/drivers` | 外置驱动存储与清单持久化目录；若不可写则自动回退至 `${wmdb.data.dir:./data}/drivers` |
+
+`docker-compose.yml` 与 `docker-compose.https.yml` 已默认声明并挂载持久化卷：
+
+```yaml
+services:
+  wmdb-backend:
+    environment:
+      - WMDB_DRIVERS_DIR=/app/drivers
+    volumes:
+      - wmdb-drivers:/app/drivers
+
+volumes:
+  wmdb-drivers:
+```
+
+### 3. 在线操作方式（Web 控制台 / 桌面端 / REST API）
+
+- **方式一：管理台一键上传（推荐）**
+  1. 以 `ADMIN` 或 `DBA` 账号登录 Web 管理台（或桌面端 Pacer 服务端面板），进入**「系统设置 → 驱动热更新」**。
+  2. 点击对应数据库引擎的**「上传/热换驱动」**，选择官方 `.jar` 驱动包（支持拖拽上传，上限 64MB）。
+  3. 上传校验通过后自动热加载并刷新受影响连接池；点击**「探测驱动」**即可实时验证版本号与目标库连通性。
+  4. 如需回退，可随时点击**「恢复内置」**一键切回内置驱动，或在驱动列表中删除旧包。
+
+- **方式二：宿主机放入文件 + 热重载目录**
+  1. 将官方 `.jar` 文件拷贝至后端挂载的 `/app/drivers` 持久卷目录。
+  2. 在管理台点击**「扫描目录热重载」**（或调用 `POST /api/v1/drivers/reload`），服务端将自动发现新包并激活生效。
+
+- **方式三：REST 管理接口（需 Bearer Token 鉴权）**
+
+| 接口 | 权限要求 | 说明 |
+| :--- | :--- | :--- |
+| `GET /api/v1/drivers` | 已登录用户 | 查询全量数据库引擎驱动状态矩阵与外置驱动包列表 |
+| `POST /api/v1/drivers/upload` | ADMIN / DBA | `multipart/form-data` 上传 `.jar`（参数：`file`、可选 `dbType`、可选 `driverClassName`）并热加载 |
+| `POST /api/v1/drivers/reload` | ADMIN / DBA | 重新扫描外置驱动目录并热重载，返回 `{ overview, evictedPools, reloadedJars }` |
+| `POST /api/v1/drivers/bind` | ADMIN / DBA | 手动绑定 `{ dbType, jarFileName, driverClassName }`；`jarFileName` 置空即恢复内置驱动 |
+| `DELETE /api/v1/drivers/{fileName}` | ADMIN / DBA | 安全卸载并删除外置驱动包，受影响引擎自动回退内置或待上传状态 |
+| `POST /api/v1/drivers/test` | ADMIN / DBA | 探测 `{ dbType, jdbcUrl?, username?, password? }` 驱动加载或真实连通性 |
+
+### 4. 支持的引擎范围（含热换与原生引擎）
+
+- **支持零重启热替换的 JDBC 引擎**：MySQL、MariaDB、TiDB、OceanBase、PostgreSQL、华为 openGauss、人大金仓 KingbaseES、Oracle、达梦 DM8、SQL Server、ClickHouse（支持默认 HTTP 只读通道及热上传 JDBC 驱动升级）。
+- **内置原生协议引擎**：MongoDB、Redis（内置只读安全客户端，无需额外上传 JDBC 驱动）。

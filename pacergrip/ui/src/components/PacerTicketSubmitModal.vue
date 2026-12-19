@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import {
+  getDirectConfig,
   getPacerManagedInfo,
   isPacerManagedProfile,
   isThirdPartyGovernancePlugin,
@@ -397,7 +398,7 @@ watch(
     selectedProfileId.value = targetProfileId;
     const directDbFallback =
       d?.sourceProfile && !isPacerManagedProfile(d.sourceProfile)
-        ? ((d.sourceProfile.mode?.config ?? {}) as Partial<DirectConfig>).database || ''
+        ? getDirectConfig(d.sourceProfile).database || ''
         : '';
     dbName.value = d?.dbName || directDbFallback || '';
     sqlText.value = d?.sqlText || '';

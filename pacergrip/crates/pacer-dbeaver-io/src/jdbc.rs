@@ -475,6 +475,7 @@ pub fn build_jdbc_url(
         DbEngineType::MariaDb => format!("jdbc:mariadb://{h}{port_part}{db_slash}"),
         DbEngineType::OceanBase => format!("jdbc:oceanbase://{h}{port_part}{db_slash}"),
         DbEngineType::ClickHouse => format!("jdbc:clickhouse://{h}{port_part}{db_slash}"),
+        DbEngineType::MongoDb => format!("mongodb://{h}{port_part}{db_slash}"),
         DbEngineType::Redis => {
             let scheme = if redis_ssl { "rediss" } else { "redis" };
             format!("{scheme}://{h}{port_part}{db_slash}")

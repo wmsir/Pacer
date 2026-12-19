@@ -2,20 +2,30 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   openExternalUrl,
+  pacerBindServerDriver,
+  pacerDeleteServerDriver,
+  pacerListServerDrivers,
   pacerLogin,
   pacerLogout,
   pacerProbeServer,
   pacerQrGenerate,
   pacerQrPoll,
+  pacerReloadServerDrivers,
   pacerSendSmsCode,
   pacerSyncInstances,
+  pacerTestServerDriver,
+  pacerUploadServerDriver,
   parsePacerError,
+  pickJdbcDriverJar,
   type PacerLoginOutput,
   type PacerQrLoginDto,
   type PacerServerProbeDto,
   type PacerSessionDto,
   type PacerSyncResultDto,
   type SavedGovernanceServer,
+  type ServerDriverEngineDto,
+  type ServerDriverOverviewDto,
+  type ServerDriverTestResultDto,
 } from '../api/ipc';
 
 const DEFAULT_PACER_URL = 'https://fwpt.cn/pacer';
@@ -25,6 +35,7 @@ const props = defineProps<{
   session: PacerSessionDto | null;
   pendingCount: number;
   initialNotice?: string | null;
+  initialSection?: 'overview' | 'drivers';
   presetServer?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean } | null;
   savedServers?: SavedGovernanceServer[];
 }>();
@@ -34,6 +45,7 @@ const emit = defineEmits<{
   (e: 'authenticated', payload: { session: PacerSessionDto; syncedCount: number; localMatchCount: number }): void;
   (e: 'synced', payload: PacerSyncResultDto): void;
   (e: 'logged-out', session: PacerSessionDto): void;
+  (e: 'drivers-updated'): void;
   (e: 'open-workflow'): void;
   (e: 'open-plugin-hub'): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
@@ -73,6 +85,197 @@ const syncing = ref(false);
 const loggingOut = ref(false);
 const errorMsg = ref('');
 const lastSyncResult = ref<PacerSyncResultDto | null>(null);
+
+// ==================== Connected View: Server Driver Hot-Swap State ====================
+const connectedTab = ref<'overview' | 'drivers'>('overview');
+const driverOverview = ref<ServerDriverOverviewDto | null>(null);
+const driversLoading = ref(false);
+const driversError = ref('');
+const driversNotice = ref('');
+const reloadingDrivers = ref(false);
+const uploadingDriver = ref(false);
+const pendingUploadPath = ref('');
+const pendingUploadDbType = ref('');
+const pendingUploadDriverClass = ref('');
+const bindingDbType = ref<string | null>(null);
+const deletingJarName = ref<string | null>(null);
+const confirmDeleteJar = ref<string | null>(null);
+const testingDbType = ref<string | null>(null);
+const driverTestByType = ref<Record<string, ServerDriverTestResultDto>>({});
+
+const activeDriverEngineCount = computed(
+  () => (driverOverview.value?.engines ?? []).filter((e) => e.status === 'ACTIVE').length,
+);
+const hotLoadedEngineCount = computed(
+  () => (driverOverview.value?.engines ?? []).filter((e) => e.source === 'EXTERNAL_HOT').length,
+);
+
+function formatJarSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function driverStatusText(eng: ServerDriverEngineDto): string {
+  if (eng.source === 'EXTERNAL_HOT') return '热加载外置';
+  if (eng.status === 'ACTIVE') return '内置就绪';
+  return '待上传';
+}
+
+function driverStatusClass(eng: ServerDriverEngineDto): string {
+  if (eng.source === 'EXTERNAL_HOT') return 'driver-pill-hot';
+  if (eng.status === 'ACTIVE') return 'driver-pill-builtin';
+  return 'driver-pill-missing';
+}
+
+function baseFileName(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
+async function loadServerDrivers(silent = false) {
+  if (!isConnected.value) return;
+  driversLoading.value = true;
+  if (!silent) {
+    driversError.value = '';
+  }
+  try {
+    driverOverview.value = await pacerListServerDrivers();
+  } catch (err) {
+    const parsed = parsePacerError(err);
+    if (!silent) {
+      if (parsed.raw.includes('404') || parsed.code === 'A0404') {
+        driversError.value = '当前连接的 Pacer 服务端版本暂未开启在线驱动热更新接口，升级服务端后即可支持免重启热换驱动。';
+      } else {
+        driversError.value = parsed.message;
+      }
+    }
+  } finally {
+    driversLoading.value = false;
+  }
+}
+
+async function handleReloadServerDrivers() {
+  reloadingDrivers.value = true;
+  driversError.value = '';
+  driversNotice.value = '';
+  try {
+    const res = await pacerReloadServerDrivers();
+    driverOverview.value = res.overview;
+    const msg = `服务端驱动已热更新，桌面端无需重装立即生效（重载 ${res.reloadedCount} 个外置包，刷新 ${res.evictedPools} 个连接池）`;
+    driversNotice.value = msg;
+    emit('drivers-updated');
+    emit('notify', msg, 'info');
+  } catch (err) {
+    driversError.value = parsePacerError(err).message;
+  } finally {
+    reloadingDrivers.value = false;
+  }
+}
+
+async function handlePickDriverJarForUpload(presetDbType = '') {
+  driversError.value = '';
+  try {
+    const picked = await pickJdbcDriverJar();
+    if (!picked) return;
+    pendingUploadPath.value = picked;
+    pendingUploadDbType.value = presetDbType;
+    pendingUploadDriverClass.value = '';
+  } catch (err) {
+    driversError.value = parsePacerError(err).message;
+  }
+}
+
+function cancelPendingUpload() {
+  pendingUploadPath.value = '';
+  pendingUploadDbType.value = '';
+  pendingUploadDriverClass.value = '';
+}
+
+async function handleConfirmUploadDriver() {
+  if (!pendingUploadPath.value) return;
+  uploadingDriver.value = true;
+  driversError.value = '';
+  driversNotice.value = '';
+  try {
+    const res = await pacerUploadServerDriver(pendingUploadPath.value, {
+      dbType: pendingUploadDbType.value.trim() || null,
+      driverClassName: pendingUploadDriverClass.value.trim() || null,
+    });
+    driverOverview.value = res.overview;
+    const jarName = res.uploadedJar?.fileName || baseFileName(pendingUploadPath.value);
+    cancelPendingUpload();
+    const poolTip = res.evictedPools > 0 ? `，已平滑刷新 ${res.evictedPools} 个连接池` : '';
+    const msg = `驱动「${jarName}」已热更新，桌面端无需重装立即生效${poolTip}`;
+    driversNotice.value = msg;
+    emit('drivers-updated');
+    emit('notify', msg, 'info');
+  } catch (err) {
+    driversError.value = parsePacerError(err).message;
+  } finally {
+    uploadingDriver.value = false;
+  }
+}
+
+async function handleBindEngineDriver(dbType: string, jarFileName: string) {
+  bindingDbType.value = dbType;
+  driversError.value = '';
+  driversNotice.value = '';
+  try {
+    driverOverview.value = await pacerBindServerDriver(dbType, jarFileName || null, null);
+    const msg = jarFileName
+      ? `已将 ${dbType.toUpperCase()} 切换为外置驱动「${jarFileName}」，服务端驱动已热更新，桌面端无需重装立即生效`
+      : `已将 ${dbType.toUpperCase()} 恢复为服务端内置驱动，桌面端无需重装立即生效`;
+    driversNotice.value = msg;
+    emit('drivers-updated');
+    emit('notify', msg, 'info');
+  } catch (err) {
+    driversError.value = parsePacerError(err).message;
+  } finally {
+    bindingDbType.value = null;
+  }
+}
+
+async function handleDeleteExternalJar(fileName: string) {
+  deletingJarName.value = fileName;
+  driversError.value = '';
+  driversNotice.value = '';
+  try {
+    driverOverview.value = await pacerDeleteServerDriver(fileName);
+    confirmDeleteJar.value = null;
+    const msg = `已移除外置驱动包「${fileName}」并同步刷新服务端连接池`;
+    driversNotice.value = msg;
+    emit('drivers-updated');
+    emit('notify', msg, 'info');
+  } catch (err) {
+    driversError.value = parsePacerError(err).message;
+  } finally {
+    deletingJarName.value = null;
+  }
+}
+
+async function handleTestServerDriver(dbType: string) {
+  testingDbType.value = dbType;
+  driversError.value = '';
+  try {
+    const res = await pacerTestServerDriver({ dbType });
+    driverTestByType.value = { ...driverTestByType.value, [dbType]: res };
+    if (res.success) {
+      emit(
+        'notify',
+        `${dbType.toUpperCase()} 驱动探测通过（${res.driverVersion ? `v${res.driverVersion} · ` : ''}${res.latencyMs}ms）`,
+        'info',
+      );
+    } else {
+      emit('notify', `${dbType.toUpperCase()} 驱动探测失败：${res.message || '请检查驱动包'}`, 'warn');
+    }
+  } catch (err) {
+    driversError.value = parsePacerError(err).message;
+  } finally {
+    testingDbType.value = null;
+  }
+}
 
 const isHttpUrl = computed(() => serverUrl.value.trim().toLowerCase().startsWith('http://'));
 const isLocalhostUrl = computed(() => {
@@ -123,9 +326,13 @@ watch(
   (vis) => {
     if (vis) {
       errorMsg.value = '';
+      driversError.value = '';
+      driversNotice.value = '';
+      confirmDeleteJar.value = null;
       requires2fa.value = false;
       totpCode.value = '';
       twoFaHint.value = '';
+      connectedTab.value = props.initialSection === 'drivers' ? 'drivers' : 'overview';
       if (props.presetServer?.serverUrl) {
         serverUrl.value = props.presetServer.serverUrl;
         tenantId.value = props.presetServer.tenantId || '1';
@@ -141,6 +348,8 @@ watch(
       }
       if (!isConnected.value && serverUrl.value.trim()) {
         void handleProbeServer(true);
+      } else if (isConnected.value) {
+        void loadServerDrivers(connectedTab.value !== 'drivers');
       }
     } else {
       stopQrPoll();
@@ -148,6 +357,12 @@ watch(
   },
   { immediate: true },
 );
+
+watch(connectedTab, (tab) => {
+  if (tab === 'drivers' && props.visible && isConnected.value) {
+    void loadServerDrivers(false);
+  }
+});
 
 watch(loginTab, (tab) => {
   errorMsg.value = '';
@@ -364,7 +579,7 @@ const isQrImageData = computed(() => {
 
 <template>
   <div v-if="visible" class="modal-backdrop" @click.self="emit('close')">
-    <div class="modal-card pacer-srv-modal">
+    <div class="modal-card pacer-srv-modal" :class="{ 'is-wide': isConnected && connectedTab === 'drivers' }">
       <div class="modal-header">
         <div class="pacer-srv-title">
           <span class="pacer-srv-dot" :class="isConnected ? 'online' : 'offline'" />
@@ -418,62 +633,333 @@ const isQrImageData = computed(() => {
             </div>
           </div>
 
-          <div class="pacer-kpi-strip">
-            <div class="pacer-kpi-box">
-              <div class="pacer-kpi-label">托管数据源</div>
-              <div class="pacer-kpi-val">{{ session.managedCount }}</div>
-              <div class="pacer-kpi-sub">零密码代理直连</div>
-            </div>
-            <div
-              class="pacer-kpi-box clickable"
-              :class="{ highlight: pendingCount > 0 }"
-              @click="emit('close'); emit('open-workflow')"
+          <div class="apple-segmented pacer-connected-tabs">
+            <button
+              class="apple-seg-btn"
+              :class="{ active: connectedTab === 'overview' }"
+              @click="connectedTab = 'overview'"
             >
-              <div class="pacer-kpi-label">待我审批</div>
-              <div class="pacer-kpi-val">{{ pendingCount }}</div>
-              <div class="pacer-kpi-sub">点击打开流程中心 →</div>
+              账号与托管同步
+            </button>
+            <button
+              class="apple-seg-btn"
+              :class="{ active: connectedTab === 'drivers' }"
+              @click="connectedTab = 'drivers'"
+            >
+              服务端驱动与热更新
+              <span v-if="driverOverview" class="pacer-tab-count">
+                {{ activeDriverEngineCount }}/{{ driverOverview.engines.length }}
+              </span>
+            </button>
+          </div>
+
+          <!-- Sub-tab 1: Account & Sync Overview -->
+          <template v-if="connectedTab === 'overview'">
+            <div class="pacer-kpi-strip">
+              <div class="pacer-kpi-box">
+                <div class="pacer-kpi-label">托管数据源</div>
+                <div class="pacer-kpi-val">{{ session.managedCount }}</div>
+                <div class="pacer-kpi-sub">零密码代理直连</div>
+              </div>
+              <div
+                class="pacer-kpi-box clickable"
+                :class="{ highlight: pendingCount > 0 }"
+                @click="emit('close'); emit('open-workflow')"
+              >
+                <div class="pacer-kpi-label">待我审批</div>
+                <div class="pacer-kpi-val">{{ pendingCount }}</div>
+                <div class="pacer-kpi-sub">点击打开流程中心 →</div>
+              </div>
+              <div
+                class="pacer-kpi-box clickable"
+                @click="connectedTab = 'drivers'"
+              >
+                <div class="pacer-kpi-label">服务端驱动就绪</div>
+                <div class="pacer-kpi-val">
+                  {{ driverOverview ? `${activeDriverEngineCount}/${driverOverview.engines.length}` : '查看' }}
+                </div>
+                <div class="pacer-kpi-sub">
+                  {{ hotLoadedEngineCount > 0 ? `${hotLoadedEngineCount} 个热加载外置驱动` : '支持热换驱动免重装 →' }}
+                </div>
+              </div>
             </div>
-            <div class="pacer-kpi-box">
-              <div class="pacer-kpi-label">资源组权限</div>
-              <div class="pacer-kpi-val">{{ session.user.resourceGroups.length || '全量' }}</div>
-              <div class="pacer-kpi-sub" :title="session.user.resourceGroups.join('、')">
-                {{ session.user.resourceGroups.slice(0, 2).join('、') || '默认授权范围' }}
+
+            <div v-if="session.lastSyncAt" class="pacer-sync-meta">
+              最近同步时间：{{ session.lastSyncAt }} · 资源组：{{ session.user.resourceGroups.slice(0, 3).join('、') || '默认授权范围' }}
+            </div>
+
+            <div
+              v-if="lastSyncResult && lastSyncResult.localMatches.length > 0"
+              class="pacer-notice-banner tone-info"
+            >
+              发现 {{ lastSyncResult.localMatches.length }} 个本地直连配置与 Pacer 托管实例指向同一数据库，建议切换为「Pacer 服务端纳管代理」或直接使用「Pacer 托管数据源」，免装本地驱动且服务端热换驱动即时生效。
+            </div>
+
+            <div class="pacer-connected-actions">
+              <button
+                class="btn btn-primary"
+                @click="emit('close'); emit('open-workflow')"
+              >
+                打开流程进度与审批中心
+                <span v-if="pendingCount > 0" class="pacer-badge-inline">{{ pendingCount }}</span>
+              </button>
+              <button class="btn" :disabled="syncing" @click="handleSyncNow">
+                {{ syncing ? '正在同步...' : '立即同步托管数据源' }}
+              </button>
+              <button class="btn" @click="connectedTab = 'drivers'">
+                服务端驱动状态
+              </button>
+              <button class="btn" @click="emit('close'); emit('open-plugin-hub')">
+                插件与免审策略
+              </button>
+              <button class="btn" @click="handleOpenWebConsole">
+                打开 Web 控制台
+              </button>
+            </div>
+          </template>
+
+          <!-- Sub-tab 2: Server Driver Matrix & Hot-Swap Management -->
+          <div v-else class="pacer-drivers-panel">
+            <div class="pacer-drivers-toolbar">
+              <div class="pacer-drivers-summary">
+                <div class="pacer-drivers-summary-top">
+                  <strong>服务端实时驱动状态矩阵</strong>
+                  <span
+                    v-if="driverOverview?.hotSwapSupported"
+                    class="driver-pill driver-pill-hot"
+                  >
+                    热换驱动就绪
+                  </span>
+                  <span v-if="driverOverview" class="pacer-drivers-meta-text">
+                    就绪 {{ activeDriverEngineCount }} / {{ driverOverview.engines.length }}
+                    <template v-if="hotLoadedEngineCount > 0">
+                      · 外置热加载 {{ hotLoadedEngineCount }}
+                    </template>
+                  </span>
+                </div>
+                <div v-if="driverOverview" class="pacer-drivers-dir-line">
+                  <span>驱动目录：<code>{{ driverOverview.driversDir || '默认目录' }}</code></span>
+                  <span v-if="driverOverview.lastReloadAt">· 上次重载：{{ driverOverview.lastReloadAt }}</span>
+                </div>
+              </div>
+              <div class="pacer-drivers-toolbar-btns">
+                <button
+                  class="btn btn-sm"
+                  :disabled="driversLoading"
+                  @click="loadServerDrivers(false)"
+                >
+                  {{ driversLoading ? '刷新中...' : '刷新状态' }}
+                </button>
+                <template v-if="driverOverview?.canManage">
+                  <button
+                    class="btn btn-sm"
+                    :disabled="reloadingDrivers || driversLoading"
+                    @click="handleReloadServerDrivers"
+                  >
+                    {{ reloadingDrivers ? '重载中...' : '热重载目录' }}
+                  </button>
+                  <button
+                    class="btn btn-sm btn-primary"
+                    :disabled="uploadingDriver"
+                    @click="handlePickDriverJarForUpload('')"
+                  >
+                    上传驱动 (.jar)
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <div v-if="driversError" class="pacer-notice-banner tone-error">
+              {{ driversError }}
+            </div>
+            <div v-if="driversNotice" class="pacer-notice-banner tone-info">
+              {{ driversNotice }}
+            </div>
+
+            <div
+              v-if="driverOverview && !driverOverview.canManage"
+              class="pacer-notice-banner tone-info"
+            >
+              通过 Pacer 服务端纳管连接即可使用以上全部数据库，数据库升级时由服务端热换驱动，桌面端免升级。
+            </div>
+
+            <!-- Inline Upload Confirmation Strip (Admin/DBA) -->
+            <div v-if="pendingUploadPath && driverOverview?.canManage" class="pacer-upload-strip">
+              <div class="pacer-upload-strip-head">
+                <div>
+                  <strong>待上传驱动包：</strong>
+                  <code class="pacer-jar-code">{{ baseFileName(pendingUploadPath) }}</code>
+                </div>
+                <button class="cell-inline-btn" @click="cancelPendingUpload">取消</button>
+              </div>
+              <div class="pacer-upload-strip-fields">
+                <select v-model="pendingUploadDbType" class="field" style="width: 170px">
+                  <option value="">自动识别目标数据库</option>
+                  <option
+                    v-for="eng in driverOverview.engines.filter((e) => e.hotSwappable)"
+                    :key="eng.dbType"
+                    :value="eng.dbType"
+                  >
+                    {{ eng.displayName }} ({{ eng.dbType }})
+                  </option>
+                </select>
+                <input
+                  v-model="pendingUploadDriverClass"
+                  class="field"
+                  style="flex: 1; font-family: var(--font-mono); font-size: 11.5px"
+                  placeholder="可选：手动指定驱动类名（留空自动扫描识别）"
+                />
+                <button
+                  class="btn btn-primary btn-sm"
+                  :disabled="uploadingDriver"
+                  @click="handleConfirmUploadDriver"
+                >
+                  {{ uploadingDriver ? '热加载上传中...' : '上传并热更新' }}
+                </button>
+              </div>
+            </div>
+
+            <!-- Engines Matrix -->
+            <div v-if="driversLoading && !driverOverview" class="pacer-drivers-empty">
+              正在读取服务端实时驱动状态...
+            </div>
+            <div v-else-if="driverOverview" class="pacer-driver-table-wrap">
+              <table class="pacer-driver-table">
+                <thead>
+                  <tr>
+                    <th>数据库引擎</th>
+                    <th>驱动状态</th>
+                    <th>版本与驱动包</th>
+                    <th v-if="driverOverview.canManage" style="text-align: right">热更新操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="eng in driverOverview.engines" :key="eng.dbType">
+                    <td>
+                      <div class="pacer-eng-name">{{ eng.displayName || eng.dbType }}</div>
+                      <div class="pacer-eng-sub">
+                        <span>{{ eng.dbType }}</span>
+                        <span v-if="eng.category">· {{ eng.category }}</span>
+                      </div>
+                    </td>
+                    <td>
+                      <span class="driver-pill" :class="driverStatusClass(eng)">
+                        {{ driverStatusText(eng) }}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="pacer-ver-line">
+                        <span>{{ eng.driverVersion ? `v${eng.driverVersion}` : (eng.status === 'ACTIVE' ? '已就绪' : '未加载') }}</span>
+                        <code v-if="eng.jarFileName" class="pacer-jar-code">{{ eng.jarFileName }}</code>
+                      </div>
+                      <div v-if="driverTestByType[eng.dbType]" class="pacer-test-inline" :class="driverTestByType[eng.dbType].success ? 'ok' : 'fail'">
+                        {{ driverTestByType[eng.dbType].success ? '探测正常' : '探测失败' }}
+                        ({{ driverTestByType[eng.dbType].latencyMs }}ms)
+                        <template v-if="driverTestByType[eng.dbType].message">
+                          · {{ driverTestByType[eng.dbType].message }}
+                        </template>
+                      </div>
+                      <div v-else-if="eng.notes" class="pacer-eng-sub" :title="eng.notes">
+                        {{ eng.notes }}
+                      </div>
+                    </td>
+                    <td v-if="driverOverview.canManage" class="pacer-driver-ops">
+                      <button
+                        v-if="eng.hotSwappable"
+                        class="btn btn-sm"
+                        :disabled="uploadingDriver"
+                        @click="handlePickDriverJarForUpload(eng.dbType)"
+                      >
+                        {{ eng.status === 'ACTIVE' ? '热换' : '上传' }}
+                      </button>
+                      <select
+                        v-if="eng.hotSwappable && (driverOverview.externalJars.length > 0 || eng.source === 'EXTERNAL_HOT')"
+                        class="field pacer-bind-select"
+                        :value="eng.source === 'EXTERNAL_HOT' ? (eng.jarFileName || '') : ''"
+                        :disabled="bindingDbType === eng.dbType"
+                        title="切换外置驱动包或恢复服务端内置驱动"
+                        @change="handleBindEngineDriver(eng.dbType, ($event.target as HTMLSelectElement).value)"
+                      >
+                        <option value="">内置驱动</option>
+                        <option
+                          v-for="jar in driverOverview.externalJars"
+                          :key="jar.fileName"
+                          :value="jar.fileName"
+                        >
+                          {{ jar.fileName }}
+                        </option>
+                      </select>
+                      <button
+                        class="btn btn-sm"
+                        :disabled="testingDbType === eng.dbType"
+                        @click="handleTestServerDriver(eng.dbType)"
+                      >
+                        {{ testingDbType === eng.dbType ? '测试中...' : '测试' }}
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Uploaded External JAR Packages -->
+            <div
+              v-if="driverOverview && driverOverview.externalJars.length > 0"
+              class="pacer-ext-jars-box"
+            >
+              <div class="pacer-ext-jars-title">
+                已上传外置驱动包 ({{ driverOverview.externalJars.length }})
+              </div>
+              <div class="pacer-ext-jars-list">
+                <div
+                  v-for="jar in driverOverview.externalJars"
+                  :key="jar.fileName"
+                  class="pacer-ext-jar-row"
+                >
+                  <div class="pacer-ext-jar-info">
+                    <div class="pacer-ext-jar-name-line">
+                      <code class="pacer-jar-code">{{ jar.fileName }}</code>
+                      <span class="pacer-eng-sub">{{ formatJarSize(jar.sizeBytes) }}</span>
+                      <span v-if="jar.sha256" class="pacer-eng-sub" :title="jar.sha256">
+                        SHA {{ jar.sha256.slice(0, 10) }}
+                      </span>
+                    </div>
+                    <div class="pacer-eng-sub">
+                      <span v-if="jar.boundDbTypes.length > 0">
+                        已绑定：{{ jar.boundDbTypes.join(', ') }}
+                      </span>
+                      <span v-else>未绑定引擎</span>
+                      <span v-if="jar.detectedDrivers.length > 0">
+                        · 识别驱动：{{ jar.detectedDrivers.map((d) => `${d.className}${d.version ? ` (${d.version})` : ''}`).join(' / ') }}
+                      </span>
+                    </div>
+                  </div>
+                  <div v-if="driverOverview.canManage" class="pacer-ext-jar-actions">
+                    <template v-if="confirmDeleteJar === jar.fileName">
+                      <button
+                        class="btn btn-sm pacer-logout-btn"
+                        :disabled="deletingJarName === jar.fileName"
+                        @click="handleDeleteExternalJar(jar.fileName)"
+                      >
+                        {{ deletingJarName === jar.fileName ? '删除中...' : '确认删除' }}
+                      </button>
+                      <button class="btn btn-sm" @click="confirmDeleteJar = null">取消</button>
+                    </template>
+                    <button
+                      v-else
+                      class="btn btn-sm"
+                      @click="confirmDeleteJar = jar.fileName"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
 
-          <div v-if="session.lastSyncAt" class="pacer-sync-meta">
-            最近同步时间：{{ session.lastSyncAt }}
-          </div>
-
-          <div
-            v-if="lastSyncResult && lastSyncResult.localMatches.length > 0"
-            class="pacer-notice-banner tone-info"
-          >
-            发现 {{ lastSyncResult.localMatches.length }} 个本地直连配置与 Pacer 托管实例指向同一数据库，建议优先使用「Pacer 托管数据源」分组以享受免密查询、字段脱敏和工单审批。
-          </div>
-
-          <div class="pacer-connected-actions">
-            <button
-              class="btn btn-primary"
-              @click="emit('close'); emit('open-workflow')"
-            >
-              打开流程进度与审批中心
-              <span v-if="pendingCount > 0" class="pacer-badge-inline">{{ pendingCount }}</span>
-            </button>
-            <button class="btn" :disabled="syncing" @click="handleSyncNow">
-              {{ syncing ? '正在同步...' : '立即同步托管数据源' }}
-            </button>
-            <button class="btn" @click="emit('close'); emit('open-plugin-hub')">
-              插件与免审策略
-            </button>
-            <button class="btn" @click="handleOpenWebConsole">
-              打开 Web 控制台
-            </button>
-          </div>
-
           <div class="pacer-security-footnote">
-            <span>安全说明：访问令牌仅加密存于系统钥匙串 / DPAPI 保险库，生产数据库账号密码永不下发客户端，所有写操作自动转交审批工单。</span>
+            <span>安全说明：访问令牌仅加密存于系统凭据保险库，生产数据库账号密码永不下发客户端，所有写操作自动转交审批工单。</span>
             <button class="btn btn-sm pacer-logout-btn" :disabled="loggingOut" @click="handleLogout">
               {{ loggingOut ? '退出中...' : '安全退出登录' }}
             </button>
@@ -747,6 +1233,247 @@ const isQrImageData = computed(() => {
   max-height: 88vh;
   display: flex;
   flex-direction: column;
+  transition: width 0.16s ease;
+}
+.pacer-srv-modal.is-wide {
+  width: min(780px, 95vw);
+}
+.pacer-connected-tabs {
+  width: 100%;
+}
+.pacer-tab-count {
+  margin-left: 5px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.pacer-drivers-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pacer-drivers-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-chrome);
+  border: 1px solid var(--border);
+}
+.pacer-drivers-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.pacer-drivers-summary-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.pacer-drivers-meta-text {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.pacer-drivers-dir-line {
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pacer-drivers-dir-line code,
+.pacer-jar-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+.pacer-drivers-toolbar-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pacer-upload-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(0, 122, 255, 0.24);
+}
+.pacer-upload-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.pacer-upload-strip-fields {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pacer-drivers-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+}
+.pacer-driver-table-wrap {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+.pacer-driver-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.pacer-driver-table th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-chrome);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.pacer-driver-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+.pacer-driver-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.pacer-eng-name {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.pacer-eng-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 1px;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pacer-ver-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.driver-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.driver-pill-hot {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.driver-pill-builtin {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+.driver-pill-missing {
+  background: var(--test-bg);
+  color: var(--test);
+}
+.pacer-driver-ops {
+  text-align: right;
+  white-space: nowrap;
+}
+.pacer-driver-ops > * + * {
+  margin-left: 5px;
+}
+.pacer-bind-select {
+  width: auto;
+  max-width: 136px;
+  height: 25px;
+  padding: 0 6px;
+  font-size: 11px;
+  display: inline-block;
+  vertical-align: middle;
+}
+.pacer-test-inline {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.pacer-test-inline.ok {
+  color: var(--dev);
+}
+.pacer-test-inline.fail {
+  color: var(--prod);
+}
+.pacer-ext-jars-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-chrome);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pacer-ext-jars-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pacer-ext-jars-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pacer-ext-jar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+.pacer-ext-jar-info {
+  min-width: 0;
+  flex: 1;
+}
+.pacer-ext-jar-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pacer-ext-jar-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
 .pacer-srv-title {
   display: inline-flex;

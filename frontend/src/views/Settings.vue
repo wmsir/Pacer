@@ -1,11 +1,13 @@
 <template>
   <div class="settings-container page-container">
     <div class="settings-header">
-      <h2 class="page-title">系统与个性化主题设置</h2>
-      <div class="page-subtitle">定制控制台主色系、暗黑模式、以及全站背景实名防泄密水印显隐程度与样式</div>
+      <h2 class="page-title">系统设置与驱动热更新</h2>
+      <div class="page-subtitle">定制控制台主题色、安全水印与企业配置，并在线热更新各数据库引擎驱动程序</div>
     </div>
 
-    <div class="settings-grid">
+    <el-tabs v-model="activeSettingsTab" class="settings-top-tabs" @tab-change="handleSettingsTabChange">
+      <el-tab-pane v-if="canAccessGeneralSettings" label="外观与系统配置" name="general">
+        <div class="settings-grid">
       <!-- 1. 基础主题与色彩配置 -->
       <el-card shadow="hover" class="settings-card">
         <template #header>
@@ -357,6 +359,15 @@
       </el-card>
     </div>
 
+        <!-- GitOps 仓库变更集成（F15，管理员可见） -->
+        <GitOpsConfigPanel v-if="userStore.isAdmin" />
+      </el-tab-pane>
+
+      <el-tab-pane label="驱动热更新" name="drivers">
+        <DriverManagerPanel v-if="activeSettingsTab === 'drivers'" :focus-db-type="focusDbType" />
+      </el-tab-pane>
+    </el-tabs>
+
     <!-- 创建 OpenAPI 密钥弹窗 -->
     <el-dialog v-model="createKeyDialogVisible" title="创建 OpenAPI 访问密钥" width="520px" destroy-on-close>
       <el-form :model="newKeyForm" label-width="110px">
@@ -395,14 +406,12 @@
         <el-button @click="secretResultVisible = false">我已保存</el-button>
       </template>
     </el-dialog>
-
-    <!-- GitOps 仓库变更集成（F15，管理员可见） -->
-    <GitOpsConfigPanel v-if="userStore.isAdmin" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useDark, useToggle } from '@vueuse/core'
 import { DEFAULT_PRIMARY, getSavedPrimaryColor, savePrimaryColor } from '../utils/theme'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -411,8 +420,46 @@ import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { brandingState, loadPublicConfig } from '../utils/branding'
 import GitOpsConfigPanel from '../components/GitOpsConfigPanel.vue'
+import DriverManagerPanel from '../components/DriverManagerPanel.vue'
 
 const userStore = useUserStore()
+const route = useRoute()
+const router = useRouter()
+
+const canAccessGeneralSettings = computed(() => userStore.hasPermission('/settings'))
+const focusDbType = computed(() =>
+  typeof route.query.dbType === 'string' ? route.query.dbType : ''
+)
+const activeSettingsTab = ref<'general' | 'drivers'>(
+  route.query.tab === 'drivers' || !userStore.hasPermission('/settings') ? 'drivers' : 'general'
+)
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    if (tab === 'drivers') {
+      activeSettingsTab.value = 'drivers'
+    } else if (canAccessGeneralSettings.value) {
+      activeSettingsTab.value = 'general'
+    } else {
+      activeSettingsTab.value = 'drivers'
+    }
+  }
+)
+
+const handleSettingsTabChange = (tabName: string | number) => {
+  const nextTab = String(tabName) === 'drivers' ? 'drivers' : 'general'
+  if (nextTab === 'drivers') {
+    if (route.query.tab !== 'drivers') {
+      void router.replace({ path: route.path, query: { ...route.query, tab: 'drivers' } })
+    }
+  } else if (route.query.tab || route.query.dbType) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.tab
+    delete nextQuery.dbType
+    void router.replace({ path: route.path, query: nextQuery })
+  }
+}
 
 const isDark = useDark({ initialValue: 'light' })
 const toggleDark = useToggle(isDark)
@@ -767,12 +814,21 @@ const saveEnterpriseSsoConfig = async () => {
 <style scoped>
 .settings-container {
   width: 100%;
-  max-width: 1080px;
+  max-width: 1200px;
   margin: 0 auto;
 }
 
 .settings-header {
+  margin-bottom: 14px;
+}
+
+.settings-top-tabs :deep(.el-tabs__header) {
   margin-bottom: 20px;
+}
+
+.settings-top-tabs :deep(.el-tabs__item) {
+  font-size: 14px;
+  font-weight: 500;
 }
 
 .page-title {

@@ -198,7 +198,8 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/schema-compare',
       '/workflow-designer',
       '/ai-config',
-      '/notification-config'
+      '/notification-config',
+      '/settings'
     ]
   },
   DEV_LEAD: {

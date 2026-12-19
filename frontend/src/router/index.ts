@@ -275,8 +275,13 @@ router.beforeEach(async (to, _from, next) => {
       return
     }
 
-    // 基础放行路径（如个人中心、工单详情页）
-    if (to.path === '/dashboard' || to.path === '/user-profile' || to.path.startsWith('/ticket/')) {
+    // 基础放行路径（如个人中心、工单详情页、驱动热更新视图）
+    if (
+      to.path === '/dashboard' ||
+      to.path === '/user-profile' ||
+      to.path.startsWith('/ticket/') ||
+      (to.path === '/settings' && to.query.tab === 'drivers')
+    ) {
       next()
       return
     }

@@ -2,7 +2,7 @@ pub mod client;
 pub mod proxy_backend;
 pub mod types;
 
-pub use client::{validate_base_url, PacerClient};
+pub use client::{validate_base_url, validate_driver_jar_filename, PacerClient};
 pub use proxy_backend::PacerProxyBackend;
 pub use types::*;
 
@@ -288,5 +288,267 @@ mod tests {
         .into_result()
         .unwrap_err();
         assert!(matches!(err403, pacer_core::CoreError::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn test_driver_jar_filename_validation() {
+        assert_eq!(
+            validate_driver_jar_filename("ojdbc11-23.4.0.jar").unwrap(),
+            "ojdbc11-23.4.0.jar"
+        );
+        assert_eq!(
+            validate_driver_jar_filename("DmJdbcDriver18.JAR").unwrap(),
+            "DmJdbcDriver18.JAR"
+        );
+        assert!(validate_driver_jar_filename("../evil.jar").is_err());
+        assert!(validate_driver_jar_filename("a/b.jar").is_err());
+        assert!(validate_driver_jar_filename("driver.zip").is_err());
+        assert!(validate_driver_jar_filename("bad name.jar").is_err());
+        assert!(validate_driver_jar_filename("").is_err());
+    }
+
+    #[test]
+    fn test_driver_reload_and_upload_dto_tolerant_deserialization() {
+        let reload_with_count = r#"{
+            "code": "00000",
+            "data": {
+                "overview": {
+                    "driversDir": "/app/drivers",
+                    "hotSwapSupported": true,
+                    "canManage": true,
+                    "engines": [{"dbType":"oracle","displayName":"Oracle","status":"ACTIVE","source":"EXTERNAL_HOT","driverVersion":"23.4","jarFileName":"ojdbc11.jar","hotSwappable":true}],
+                    "externalJars": [{"fileName":"ojdbc11.jar","sizeBytes":6500000,"sha256":"abc123","boundDbTypes":["oracle"],"detectedDrivers":[{"className":"oracle.jdbc.OracleDriver","version":"23.4"}]}]
+                },
+                "evictedPools": 3,
+                "reloadedJars": 1
+            }
+        }"#;
+        let r1: ServerDriverReloadResultDto = serde_json::from_str::<ApiResult<_>>(reload_with_count)
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(r1.evicted_pools, 3);
+        assert_eq!(r1.reloaded_count, 1);
+        assert_eq!(r1.overview.engines[0].source, "EXTERNAL_HOT");
+
+        let reload_with_names = r#"{
+            "code": "00000",
+            "data": {
+                "overview": {"driversDir": "/app/drivers", "hotSwapSupported": true, "canManage": true},
+                "evictedPools": 2,
+                "reloadedJars": ["DmJdbcDriver18.jar", "ojdbc11.jar"]
+            }
+        }"#;
+        let r2: ServerDriverReloadResultDto = serde_json::from_str::<ApiResult<_>>(reload_with_names)
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(r2.reloaded_count, 2);
+        assert_eq!(r2.reloaded_jars, vec!["DmJdbcDriver18.jar", "ojdbc11.jar"]);
+
+        let upload_with_string = r#"{
+            "code": "00000",
+            "data": {
+                "overview": {
+                    "driversDir": "/app/drivers",
+                    "hotSwapSupported": true,
+                    "canManage": true,
+                    "externalJars": [{"fileName":"DmJdbcDriver18.jar","sizeBytes":2048,"sha256":"deadbeef","boundDbTypes":["dameng"]}]
+                },
+                "uploadedJar": "DmJdbcDriver18.jar",
+                "evictedPools": 1
+            }
+        }"#;
+        let u1: ServerDriverUploadResultDto = serde_json::from_str::<ApiResult<_>>(upload_with_string)
+            .unwrap()
+            .into_result()
+            .unwrap();
+        assert_eq!(u1.evicted_pools, 1);
+        assert_eq!(
+            u1.uploaded_jar.as_ref().map(|j| j.file_name.as_str()),
+            Some("DmJdbcDriver18.jar")
+        );
+        assert_eq!(
+            u1.uploaded_jar.as_ref().map(|j| j.size_bytes),
+            Some(2048)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mock_driver_endpoints_and_oracle_dameng_proxy_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let mut total = 0;
+                    let mut expected_total = None;
+                    loop {
+                        let n = stream.read(&mut buf[total..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        let s = String::from_utf8_lossy(&buf[..total]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = s.find("\r\n\r\n") {
+                                let headers = &s[..hdr_end];
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(exp) = expected_total {
+                            if total >= exp {
+                                break;
+                            }
+                        }
+                    }
+
+                    let req_text = String::from_utf8_lossy(&buf[..total]).to_string();
+                    let first_line = req_text.lines().next().unwrap_or("");
+
+                    let body = if first_line.starts_with("GET /api/v1/drivers ") {
+                        r#"{"code":"00000","data":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[{"dbType":"dameng","displayName":"达梦 DM8","category":"国产信创","status":"ACTIVE","source":"EXTERNAL_HOT","driverClassName":"dm.jdbc.driver.DmDriver","driverVersion":"8.1","jarFileName":"DmJdbcDriver18.jar","hotSwappable":true}],"externalJars":[{"fileName":"DmJdbcDriver18.jar","sizeBytes":1024,"sha256":"abc","boundDbTypes":["dameng"],"detectedDrivers":[{"className":"dm.jdbc.driver.DmDriver","version":"8.1"}]}]}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/drivers/reload ") {
+                        r#"{"code":"00000","data":{"overview":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[]},"evictedPools":2,"reloadedJars":["DmJdbcDriver18.jar"]}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/drivers/upload ") {
+                        assert!(req_text.to_ascii_lowercase().contains("multipart/form-data"));
+                        assert!(req_text.contains("name=\"file\""));
+                        assert!(req_text.contains("name=\"dbType\""));
+                        r#"{"code":"00000","data":{"overview":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[{"fileName":"fake_dm.jar","sizeBytes":12,"sha256":"123","boundDbTypes":["dameng"]}]},"uploadedJar":{"fileName":"fake_dm.jar","sizeBytes":12,"sha256":"123","boundDbTypes":["dameng"]},"evictedPools":1}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/drivers/bind ") {
+                        r#"{"code":"00000","data":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[]}}"#.to_string()
+                    } else if first_line.starts_with("DELETE /api/v1/drivers/fake_dm.jar ") {
+                        r#"{"code":"00000","data":{"driversDir":"/app/drivers","hotSwapSupported":true,"canManage":true,"engines":[],"externalJars":[]}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/drivers/test ") {
+                        r#"{"code":"00000","data":{"success":true,"dbType":"dameng","driverClassName":"dm.jdbc.driver.DmDriver","driverVersion":"8.1","source":"EXTERNAL_HOT","latencyMs":9,"message":"驱动热加载正常"}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/instance/88/test-connection ") {
+                        r#"{"code":"00000","data":{"success":true,"latencyMs":14,"databaseProductName":"DM DBMS","databaseProductVersion":"8.1.3","driverName":"DM JDBC Driver","driverVersion":"8.1","driverSource":"EXTERNAL_HOT","jarFileName":"DmJdbcDriver18.jar","message":"连接正常"}}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/instance/88/databases/SYSDBA/tables ") {
+                        r#"{"code":"00000","data":[{"TABLE_NAME":"T_POLICY","TABLE_TYPE":"BASE TABLE","NUM_ROWS":"120","COMMENTS":"保单主表"}]}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/instance/88/databases/SYSDBA/tables/T_POLICY/columns ") {
+                        r#"{"code":"00000","data":[{"COLUMN_NAME":"POLICY_ID","DATA_TYPE":"NUMBER(18)","NULLABLE":"N","CONSTRAINT_TYPE":"P","COMMENTS":"主键"},{"COLUMN_NAME":"HOLDER_NAME","DATA_TYPE":"VARCHAR2(64)","NULLABLE":"Y"}]}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/masking-rule/list") {
+                        r#"{"code":"00000","data":[]}"#.to_string()
+                    } else {
+                        r#"{"code":"A0404","message":"not found"}"#.to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = PacerClient::new(format!("http://{addr}")).unwrap();
+        client.set_token(Some("tok".to_string()));
+
+        let overview = client.list_server_drivers().await.unwrap();
+        assert!(overview.hot_swap_supported);
+        assert_eq!(overview.engines[0].db_type, "dameng");
+
+        let reload = client.reload_server_drivers().await.unwrap();
+        assert_eq!(reload.evicted_pools, 2);
+        assert_eq!(reload.reloaded_count, 1);
+
+        // Upload valid fake .jar with ZIP header PK\x03\x04
+        let tmp_jar = std::env::temp_dir().join("fake_dm.jar");
+        std::fs::write(&tmp_jar, b"PK\x03\x04dummyjar!").unwrap();
+        let up = client
+            .upload_server_driver(&tmp_jar, Some("dameng"), None)
+            .await
+            .unwrap();
+        assert_eq!(up.evicted_pools, 1);
+        assert_eq!(
+            up.uploaded_jar.as_ref().map(|j| j.file_name.as_str()),
+            Some("fake_dm.jar")
+        );
+        let _ = std::fs::remove_file(&tmp_jar);
+
+        // Reject invalid non-ZIP .jar locally before network send
+        let bad_jar = std::env::temp_dir().join("bad_dm.jar");
+        std::fs::write(&bad_jar, b"not-a-zip-file").unwrap();
+        assert!(client.upload_server_driver(&bad_jar, None, None).await.is_err());
+        let _ = std::fs::remove_file(&bad_jar);
+
+        let _ = client
+            .bind_server_driver("dameng", Some("DmJdbcDriver18.jar"), None)
+            .await
+            .unwrap();
+        let _ = client.delete_server_driver("fake_dm.jar").await.unwrap();
+        let test_res = client
+            .test_server_driver("dameng", None, None, None)
+            .await
+            .unwrap();
+        assert!(test_res.success);
+        assert_eq!(test_res.driver_version.as_deref(), Some("8.1"));
+
+        // Verify PacerProxyBackend handles Oracle/Dameng uppercase metadata and reports proxy banner
+        let inst = PacerInstance {
+            tenant_id: Some("1".to_string()),
+            id: 88,
+            name: "Dameng Core".to_string(),
+            db_type: Some("dameng".to_string()),
+            host: Some("10.0.0.88".to_string()),
+            port: Some(5236),
+            database_name: Some("SYSDBA".to_string()),
+            jdbc_url: None,
+            read_only_jdbc_url: None,
+            username: None,
+            env: Some("PROD".to_string()),
+            status: Some("APPROVED".to_string()),
+            resource_groups: None,
+            tags: None,
+            supported_ops: None,
+            connection_tunnel: None,
+            fixed_workflow_template_id: None,
+            fixed_workflow_template_name: None,
+            description: None,
+            instance_config: None,
+        };
+        let backend = PacerProxyBackend::new(client, inst);
+        let ping = backend.test_connection().await.unwrap();
+        assert!(ping.success);
+        assert!(ping.message.contains("Pacer 服务端纳管代理（支持服务端热换驱动）"));
+        assert!(ping.server_version.as_deref().unwrap().contains("DM DBMS 8.1.3"));
+        assert!(ping.server_version.as_deref().unwrap().contains("热加载外置驱动"));
+
+        let tables = backend.list_tables("SYSDBA").await.unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].name, "T_POLICY");
+        assert_eq!(tables[0].estimated_rows, Some(120));
+        assert_eq!(tables[0].comment.as_deref(), Some("保单主表"));
+
+        let cols = backend.list_columns("SYSDBA", "T_POLICY").await.unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "POLICY_ID");
+        assert_eq!(cols[0].data_type, "NUMBER(18)");
+        assert!(!cols[0].nullable);
+        assert!(cols[0].is_primary_key);
+        assert_eq!(cols[0].comment.as_deref(), Some("主键"));
+        assert!(cols[1].nullable);
+        assert!(!cols[1].is_primary_key);
+
+        server.abort();
     }
 }

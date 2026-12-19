@@ -205,28 +205,31 @@ public class AuthCenterJwtVerifier {
                     if (isBlank(name)) {
                         name = asTrimmedString(getColumn(row, "display_name"));
                     }
-                    if (isBlank(email)) {
-                        email = asTrimmedString(getColumn(row, "email"));
-                    }
-                    if (isBlank(phone)) {
-                        phone = asTrimmedString(getColumn(row, "phone"));
-                    }
                     if (isBlank(role)) {
                         role = asTrimmedString(getColumn(row, "role_code"));
                     }
                 }
-                if (isBlank(username)) {
-                    try {
-                        List<Map<String, Object>> credRows = jdbcTemplate.queryForList(
-                                "SELECT identifier FROM fwpt_auth.auth_credential WHERE user_id = ? AND cred_type = 'USERNAME' ORDER BY id ASC LIMIT 1",
-                                subject
-                        );
-                        if (!credRows.isEmpty()) {
-                            username = asTrimmedString(getColumn(credRows.get(0), "identifier"));
+                // 仅信任已在 auth_credential 中完成归属验证（verified = 1）的邮箱/手机号，杜绝未验证联系方式冒认本地账号
+                try {
+                    List<Map<String, Object>> credRows = jdbcTemplate.queryForList(
+                            "SELECT cred_type, identifier, verified FROM fwpt_auth.auth_credential WHERE user_id = ? AND cred_type IN ('USERNAME', 'EMAIL', 'PHONE') ORDER BY id ASC",
+                            subject
+                    );
+                    for (Map<String, Object> cr : credRows) {
+                        String ctype = asTrimmedString(getColumn(cr, "cred_type"));
+                        String ident = asTrimmedString(getColumn(cr, "identifier"));
+                        Object verObj = getColumn(cr, "verified");
+                        boolean isVerified = (verObj instanceof Number n && n.intValue() == 1) || Boolean.TRUE.equals(verObj);
+                        if ("USERNAME".equalsIgnoreCase(ctype) && isBlank(username)) {
+                            username = ident;
+                        } else if ("EMAIL".equalsIgnoreCase(ctype) && isVerified && isBlank(email)) {
+                            email = ident;
+                        } else if ("PHONE".equalsIgnoreCase(ctype) && isVerified && isBlank(phone)) {
+                            phone = ident;
                         }
-                    } catch (BadSqlGrammarException ignored) {
-                        // auth_credential table may be absent in minimal test schemas
                     }
+                } catch (BadSqlGrammarException ignored) {
+                    // auth_credential table may be absent in minimal test schemas
                 }
             } catch (BadSqlGrammarException ex) {
                 log.debug("[AuthCenterJwtVerifier] fwpt_auth lookup skipped (table unavailable): {}", ex.getMessage());

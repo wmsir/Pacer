@@ -112,6 +112,8 @@ services:
       - WMDB_DB_AES_KEY=${WMDB_DB_AES_KEY}
       # 授权码、安装 ID、首次安装口令都保存在这个目录，必须挂载持久卷
       - WMDB_DATA_DIR=/app/data
+      # 外置 JDBC 驱动热加载与持久化目录（在线上传的驱动与清单持久化于此卷，重启自动恢复）
+      - WMDB_DRIVERS_DIR=/app/drivers
       # 可选：直接用环境变量提供授权码（优先于控制台导入的授权）
       - WMDB_LICENSE_KEY=${WMDB_LICENSE_KEY:-}
       # 可选：预先指定首次安装口令；不填则启动时自动生成并打印在日志里
@@ -120,8 +122,8 @@ services:
       - WMDB_AUTH_CENTER_ENABLED=${WMDB_AUTH_CENTER_ENABLED:-false}
     volumes:
       - wmdb-data:/app/data
-      # 可选：放入客户自备 JDBC 驱动（如人大金仓 kingbase8-*.jar），容器启动时自动通过 loader.path 加载
-      # - ./drivers:/app/drivers:ro
+      # 持久化外置 JDBC 驱动卷：支持在管理台在线上传/热替换驱动 JAR，重启不丢失
+      - wmdb-drivers:/app/drivers
     ports:
       - "127.0.0.1:8088:8088"
     depends_on:
@@ -176,6 +178,7 @@ volumes:
   mysql-data:
   minio-data:
   wmdb-data:
+  wmdb-drivers:
 
 networks:
   wmdb-network:
