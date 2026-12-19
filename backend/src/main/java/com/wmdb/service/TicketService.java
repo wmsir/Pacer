@@ -811,10 +811,10 @@ public class TicketService {
         appendLog(ticketId, "SYSTEM", "系统免审留痕策略", "AUTO_APPROVE", "非生产环境默认审核通过",
                 String.format("环境【%s】已配置默认审核通过（仅留存修改记录），影响行数：%d，耗时：%d ms，状态：%s。",
                         effectiveEnv, detail.getAffectRowsEstimate(), durationMs != null ? durationMs : 0L, ticket.getStatus()));
-        if (ruleAuditReport != null && (ruleAuditReport.getErrorCount() > 0 || ruleAuditReport.getWarnCount() > 0)) {
+        if (ruleAuditReport != null && (ruleAuditReport.getBlockCount() > 0 || ruleAuditReport.getWarnCount() > 0)) {
             appendLog(ticketId, "SYSTEM", "SQL 审核规则引擎", "RULE_AUDIT_WARN", "留痕规则提示",
                     String.format("规则扫描发现 %d 项严重提示、%d 项规范告警（已随变更记录一并归档）。",
-                            ruleAuditReport.getErrorCount(), ruleAuditReport.getWarnCount()));
+                            ruleAuditReport.getBlockCount(), ruleAuditReport.getWarnCount()));
         }
         writeAuditRecordSafe(ticketId, principal, sqlText, durationMs != null ? durationMs : 0L,
                 failed ? "FAILED" : "SUCCESS", failed ? "客户端执行返回失败（已留痕）" : null);

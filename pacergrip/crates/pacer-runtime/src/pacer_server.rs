@@ -1685,3 +1685,36 @@ pub async fn pacer_custom_plugin_invoke_cmd(
 
     Ok(parsed_json)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_client_prefs_defaults_and_json_token_extractor() {
+        let prefs = PacerClientPrefsDto::default();
+        assert!(prefs.plugin_enabled);
+        assert_eq!(prefs.direct_audit_mode, "audit_and_record_non_prod");
+        assert!(prefs.one_click_skip_modal_non_prod);
+
+        let payload = serde_json::json!({
+            "code": "00000",
+            "data": {
+                "token": "abc-secret-token"
+            }
+        });
+        assert_eq!(
+            extract_json_path_string(&payload, "data.token").as_deref(),
+            Some("abc-secret-token")
+        );
+        assert!(extract_json_path_string(&payload, "data.missing").is_none());
+
+        assert!(EnvLevel::Sit.is_non_prod());
+        assert!(EnvLevel::Uat.is_non_prod());
+        assert!(EnvLevel::Dev.is_non_prod());
+        assert!(EnvLevel::Test.is_non_prod());
+        assert!(!EnvLevel::Prod.is_non_prod());
+        assert_eq!(EnvLevel::from_str_loose("sit"), EnvLevel::Sit);
+        assert_eq!(EnvLevel::from_str_loose("UAT"), EnvLevel::Uat);
+    }
+}
