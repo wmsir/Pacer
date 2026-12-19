@@ -730,9 +730,9 @@ const isQrImageData = computed(() => {
           </div>
 
           <div class="pacer-security-footnote">
-            <span>安全保障：登录令牌仅存于本机加密保险库（Windows DPAPI / macOS Keychain），退出即同步吊销服务端会话并清除托管缓存。</span>
+            <span>需要对接第三方审核系统（<strong>Archery</strong> / Yearning / SQLE / Bytebase / 自研 HTTP）？可直接在插件中心按配置一键接入。</span>
             <button class="btn btn-sm" style="flex-shrink: 0" @click="emit('close'); emit('open-plugin-hub')">
-              治理插件与免审设置
+              接入 Archery / 第三方平台 →
             </button>
           </div>
         </template>

@@ -158,18 +158,20 @@ impl AppState {
         let fallback_project_id = valid_project_ids[0].clone();
 
         let mut connections = load_connections_from_disk(&storage_dir);
-        let (persisted, vault_locked_error) =
-            match load_vault_passwords_checked(&storage_dir, is_portable) {
-                VaultLoadOutcome::Loaded(map) => (map, None),
-                VaultLoadOutcome::Missing => (HashMap::new(), None),
-                VaultLoadOutcome::UnlockFailed(reason) => {
-                    log::error!(
+        let (persisted, vault_locked_error) = match load_vault_passwords_checked(
+            &storage_dir,
+            is_portable,
+        ) {
+            VaultLoadOutcome::Loaded(map) => (map, None),
+            VaultLoadOutcome::Missing => (HashMap::new(), None),
+            VaultLoadOutcome::UnlockFailed(reason) => {
+                log::error!(
                         "Startup vault unlock failed for '{}': {reason}; vault writes locked to avoid data loss",
                         storage_dir.display()
                     );
-                    (HashMap::new(), Some(reason))
-                }
-            };
+                (HashMap::new(), Some(reason))
+            }
+        };
         for profile in &mut connections {
             let needs_project = match profile.project_id.as_deref() {
                 Some(pid) => !valid_project_ids.iter().any(|id| id == pid),
@@ -434,9 +436,7 @@ impl AppState {
         if is_path_within_any_root(&canon, &dirs) {
             return Ok(canon);
         }
-        Err(format!(
-            "安全限制：拒绝访问未授权工作区之外的目录 ({raw})"
-        ))
+        Err(format!("安全限制：拒绝访问未授权工作区之外的目录 ({raw})"))
     }
 
     fn validate_import_dbeaver_path(&self, raw: &str) -> Result<PathBuf, String> {
@@ -669,7 +669,12 @@ impl AppState {
 
         let mut stripped = Vec::new();
         if let Some(ref mut ssl) = direct.ssl {
-            if let Some(ca) = ssl.ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ca) = ssl
+                .ca_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !is_allowed("ssl.ca_cert", ca) {
                     stripped.push(format!("ssl.ca_cert={ca}"));
                     ssl.ca_cert = None;
@@ -780,11 +785,7 @@ impl AppState {
     }
 
     fn persist_projects(&self) -> Result<(), String> {
-        let snapshot = self
-            .projects
-            .read()
-            .map_err(|e| e.to_string())?
-            .clone();
+        let snapshot = self.projects.read().map_err(|e| e.to_string())?.clone();
         std::fs::create_dir_all(&self.storage_dir).map_err(|e| e.to_string())?;
         let path = self.storage_dir.join("projects.json");
         let json = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
@@ -801,11 +802,7 @@ impl AppState {
     }
 
     fn persist_connections(&self) -> Result<(), String> {
-        let snapshot = self
-            .connections
-            .read()
-            .map_err(|e| e.to_string())?
-            .clone();
+        let snapshot = self.connections.read().map_err(|e| e.to_string())?.clone();
         std::fs::create_dir_all(&self.storage_dir).map_err(|e| e.to_string())?;
         let path = self.storage_dir.join("connections.json");
         let json = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
@@ -872,9 +869,8 @@ impl AppState {
             }
         }
         // 严禁在 DBeaver 导出等场景泄露 Pacer 服务端会话令牌
-        merged.retain(|k, _| {
-            !k.starts_with("__pacer_server_") && !k.starts_with("__pacer_plugin_")
-        });
+        merged
+            .retain(|k, _| !k.starts_with("__pacer_server_") && !k.starts_with("__pacer_plugin_"));
         merged
     }
 
@@ -882,7 +878,11 @@ impl AppState {
         let proj_names: HashMap<String, String> = self
             .projects
             .read()
-            .map(|list| list.iter().map(|p| (p.id.clone(), p.name.clone())).collect())
+            .map(|list| {
+                list.iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let mut out = HashMap::new();
         if let Ok(conns) = self.connections.read() {
@@ -901,11 +901,7 @@ impl AppState {
         &self,
         profile_ids: Option<Vec<String>>,
     ) -> Result<Vec<ConnectionProfile>, String> {
-        let all = self
-            .connections
-            .read()
-            .map_err(|e| e.to_string())?
-            .clone();
+        let all = self.connections.read().map_err(|e| e.to_string())?.clone();
         Ok(match profile_ids {
             Some(ids) if !ids.is_empty() => all
                 .into_iter()
@@ -953,7 +949,9 @@ impl AppState {
                     stripped_warnings.join("、")
                 );
                 item.profile.comment = match item.profile.comment.take() {
-                    Some(existing) if !existing.trim().is_empty() => Some(format!("{existing}\n{note}")),
+                    Some(existing) if !existing.trim().is_empty() => {
+                        Some(format!("{existing}\n{note}"))
+                    }
                     _ => Some(note),
                 };
             }
@@ -971,8 +969,7 @@ impl AppState {
             for mut item in sanitized_incoming {
                 let target_id = if let Some(existing) = guard.iter().find(|p| {
                     p.id == item.profile.id
-                        || (p.source_uuid.is_some()
-                            && p.source_uuid == item.profile.source_uuid)
+                        || (p.source_uuid.is_some() && p.source_uuid == item.profile.source_uuid)
                 }) {
                     existing.id.clone()
                 } else {
@@ -1217,7 +1214,10 @@ impl AppState {
     }
 }
 
-fn write_history_snapshot_atomic(storage_dir: &Path, list: &[QueryHistoryEntry]) -> Result<(), String> {
+fn write_history_snapshot_atomic(
+    storage_dir: &Path,
+    list: &[QueryHistoryEntry],
+) -> Result<(), String> {
     std::fs::create_dir_all(storage_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string(list).map_err(|e| e.to_string())?;
     let target = storage_dir.join("history.json");
@@ -1286,7 +1286,12 @@ fn collect_direct_local_paths(direct: &DirectConfig) -> Vec<(&'static str, Strin
         }
     }
     if let Some(ref ssl) = direct.ssl {
-        if let Some(ca) = ssl.ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ca) = ssl
+            .ca_cert
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             out.push(("ssl.ca_cert", ca.to_string()));
         }
         if let Some(cert) = ssl
@@ -1555,10 +1560,7 @@ fn effective_tls_posture(config: &DirectConfig) -> EffectiveTlsPosture {
         .get("trustservercertificate")
         .and_then(|v| parse_bool_prop(v));
 
-    let prop_mode = tls_props
-        .get("sslmode")
-        .cloned()
-        .filter(|s| !s.is_empty());
+    let prop_mode = tls_props.get("sslmode").cloned().filter(|s| !s.is_empty());
     let prop_bool = tls_props
         .get("usessl")
         .or_else(|| tls_props.get("ssl"))
@@ -1566,7 +1568,8 @@ fn effective_tls_posture(config: &DirectConfig) -> EffectiveTlsPosture {
         .or_else(|| tls_props.get("encrypt"))
         .or_else(|| tls_props.get("requiressl"))
         .and_then(|v| parse_bool_prop(v));
-    let ch_port_tls = matches!(config.db_type, DbEngineType::ClickHouse) && config.port == Some(8443);
+    let ch_port_tls =
+        matches!(config.db_type, DbEngineType::ClickHouse) && config.port == Some(8443);
 
     let (enabled, mode) = if let Some(ref ssl) = config.ssl {
         if ssl.enabled {
@@ -1578,8 +1581,10 @@ fn effective_tls_posture(config: &DirectConfig) -> EffectiveTlsPosture {
                 .or(prop_mode)
                 .unwrap_or_else(|| "verify_identity".to_string());
             (resolved_mode != "disabled", resolved_mode)
-        } else if matches!(config.db_type, DbEngineType::ClickHouse | DbEngineType::Redis)
-            && (url_scheme_tls || ch_port_tls || prop_bool == Some(true))
+        } else if matches!(
+            config.db_type,
+            DbEngineType::ClickHouse | DbEngineType::Redis
+        ) && (url_scheme_tls || ch_port_tls || prop_bool == Some(true))
         {
             let resolved_mode = ssl
                 .mode
@@ -1688,10 +1693,13 @@ fn saved_direct_for_id(state: &AppState, profile_id: Option<&str>) -> Option<Dir
         return None;
     }
     let guard = state.connections.read().ok()?;
-    guard.iter().find(|p| p.id == id).and_then(|p| match &p.mode {
-        ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => Some(d.clone()),
-        ConnectionMode::PacerManaged { .. } => None,
-    })
+    guard
+        .iter()
+        .find(|p| p.id == id)
+        .and_then(|p| match &p.mode {
+            ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => Some(d.clone()),
+            ConnectionMode::PacerManaged { .. } => None,
+        })
 }
 
 fn redact_uri_passwords(input: &str) -> String {
@@ -1759,8 +1767,7 @@ fn redact_keyword_secret(sql: &str, keyword: &str, allow_unquoted_after_eq: bool
             && (sql.as_bytes()[kw_start - 1].is_ascii_alphanumeric()
                 || sql.as_bytes()[kw_start - 1] == b'_');
         let next_is_ident = kw_end < sql.len()
-            && (sql.as_bytes()[kw_end].is_ascii_alphanumeric()
-                || sql.as_bytes()[kw_end] == b'_');
+            && (sql.as_bytes()[kw_end].is_ascii_alphanumeric() || sql.as_bytes()[kw_end] == b'_');
         if prev_is_ident || next_is_ident {
             out.push_str(&sql[cursor..kw_end]);
             cursor = kw_end;
@@ -1850,7 +1857,11 @@ fn redact_redis_secret_line(line: &str) -> String {
             }
             out.join(" ")
         }
-        "ACL" if tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("SETUSER")) => {
+        "ACL"
+            if tokens
+                .get(1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("SETUSER")) =>
+        {
             let out: Vec<String> = tokens
                 .iter()
                 .enumerate()
@@ -1876,7 +1887,10 @@ fn redact_redis_secret_line(line: &str) -> String {
                 if i >= 2
                     && (i - 2) % 2 == 0
                     && matches!(
-                        tokens[i].trim_matches(|c| c == '\'' || c == '"').to_ascii_lowercase().as_str(),
+                        tokens[i]
+                            .trim_matches(|c| c == '\'' || c == '"')
+                            .to_ascii_lowercase()
+                            .as_str(),
                         "requirepass" | "masterauth" | "masteruser" | "tls-key-file-pass"
                     )
                     && i + 1 < tokens.len()
@@ -2105,7 +2119,12 @@ fn resolve_direct_from_draft(
     strip_sensitive_driver_properties(&mut driver_properties);
 
     let ssl = if let Some(mut s) = draft.ssl.clone() {
-        if s.mode.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_none() {
+        if s.mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
             s.mode = draft
                 .ssl_mode
                 .as_deref()
@@ -2141,7 +2160,10 @@ fn resolve_direct_from_draft(
         ssh: draft.ssh.clone(),
         ssl,
         read_only,
-        schema_pattern: draft.schema_pattern.clone().filter(|s| !s.trim().is_empty()),
+        schema_pattern: draft
+            .schema_pattern
+            .clone()
+            .filter(|s| !s.trim().is_empty()),
         object_filter: draft.object_filter.clone().filter(|s| !s.trim().is_empty()),
         options: draft.options.clone(),
         connection_type: draft
@@ -2171,10 +2193,7 @@ pub fn list_projects_cmd(state: &AppState) -> Result<Vec<WorkspaceProject>, Stri
         .map_err(|e| e.to_string())
 }
 
-pub fn save_project_cmd(
-    state: &AppState,
-    draft: ProjectDraft,
-) -> Result<WorkspaceProject, String> {
+pub fn save_project_cmd(state: &AppState, draft: ProjectDraft) -> Result<WorkspaceProject, String> {
     let name = draft.name.trim().to_string();
     if name.is_empty() {
         return Err("项目名称不能为空".to_string());
@@ -2673,10 +2692,7 @@ pub async fn list_databases_draft_cmd(
     res
 }
 
-pub async fn delete_connection(
-    state: &AppState,
-    profile_id: String,
-) -> Result<(), String> {
+pub async fn delete_connection(state: &AppState, profile_id: String) -> Result<(), String> {
     {
         let mut guard = state.connections.write().map_err(|e| e.to_string())?;
         guard.retain(|p| p.id != profile_id);
@@ -2883,9 +2899,10 @@ pub async fn import_dbeaver_text_cmd(
             MAX_DBEAVER_IMPORT_TEXT_BYTES / (1024 * 1024)
         ));
     }
-    let parsed = tokio::task::spawn_blocking(move || parse_dbeaver_text(&text, None).map_err(map_err))
-        .await
-        .map_err(|e| e.to_string())??;
+    let parsed =
+        tokio::task::spawn_blocking(move || parse_dbeaver_text(&text, None).map_err(map_err))
+            .await
+            .map_err(|e| e.to_string())??;
     state.merge_imported_dbeaver(parsed, project_id).await
 }
 
@@ -2967,14 +2984,9 @@ pub async fn export_dbeaver_folder_cmd(
         HashMap::new()
     };
     tokio::task::spawn_blocking(move || {
-        let files = export_to_dbeaver_folder(
-            &out_dir,
-            &selected,
-            &passwords,
-            &folders,
-            include_passwords,
-        )
-        .map_err(map_err)?;
+        let files =
+            export_to_dbeaver_folder(&out_dir, &selected, &passwords, &folders, include_passwords)
+                .map_err(map_err)?;
 
         Ok(ExportResultDto {
             path: normalize_display_path(&out_dir),
@@ -3040,9 +3052,7 @@ pub async fn export_connections_xlsx_cmd(
                 .and_then(|d| d.database.clone())
                 .or_else(|| p.fingerprint.database.clone())
                 .unwrap_or_default();
-            let username = direct
-                .and_then(|d| d.username.clone())
-                .unwrap_or_default();
+            let username = direct.and_then(|d| d.username.clone()).unwrap_or_default();
             let pwd = if include_passwords {
                 passwords.get(&p.id).cloned().unwrap_or_default()
             } else {
@@ -3067,19 +3077,28 @@ pub async fn export_connections_xlsx_cmd(
             };
 
             r.insert("项目".to_string(), serde_json::Value::String(proj));
-            r.insert("数据源名称".to_string(), serde_json::Value::String(p.name.clone()));
+            r.insert(
+                "数据源名称".to_string(),
+                serde_json::Value::String(p.name.clone()),
+            );
             r.insert(
                 "引擎类型".to_string(),
                 serde_json::Value::String(p.db_type.as_pacer_db_type().to_string()),
             );
-            r.insert("环境".to_string(), serde_json::Value::String(env_str.to_string()));
+            r.insert(
+                "环境".to_string(),
+                serde_json::Value::String(env_str.to_string()),
+            );
             r.insert("主机".to_string(), serde_json::Value::String(host));
             r.insert("端口".to_string(), port);
             r.insert("默认库".to_string(), serde_json::Value::String(db));
             r.insert("用户名".to_string(), serde_json::Value::String(username));
             r.insert("密码".to_string(), serde_json::Value::String(pwd));
             r.insert("连接 URL".to_string(), serde_json::Value::String(url));
-            r.insert("只读模式".to_string(), serde_json::Value::String(read_only.to_string()));
+            r.insert(
+                "只读模式".to_string(),
+                serde_json::Value::String(read_only.to_string()),
+            );
             r.insert(
                 "备注".to_string(),
                 serde_json::Value::String(p.comment.clone().unwrap_or_default()),
@@ -3087,8 +3106,8 @@ pub async fn export_connections_xlsx_cmd(
             rows.push(r);
         }
 
-        let count = write_xlsx_file(&out_path, "数据源账号清单", &columns, &rows)
-            .map_err(map_err)?;
+        let count =
+            write_xlsx_file(&out_path, "数据源账号清单", &columns, &rows).map_err(map_err)?;
 
         let display_path = normalize_display_path(&out_path);
         Ok(ExportResultDto {
@@ -3399,9 +3418,7 @@ pub async fn explain_sql_cmd(
     ) || !profile.capabilities.can_dml;
 
     if profile_read_only && !is_read_only_sql {
-        return Err(
-            "安全限制：只读连接禁止对写操作/DDL/DCL 或未知语句执行 EXPLAIN".to_string(),
-        );
+        return Err("安全限制：只读连接禁止对写操作/DDL/DCL 或未知语句执行 EXPLAIN".to_string());
     }
     if !is_read_only_sql
         && (stmt.statement_type.starts_with("EXPLAIN_ANALYZE_")
@@ -3465,10 +3482,7 @@ pub async fn list_indexes_cmd(
         .map_err(map_err)
 }
 
-pub async fn cancel_query_cmd(
-    state: &AppState,
-    query_id: String,
-) -> Result<bool, String> {
+pub async fn cancel_query_cmd(state: &AppState, query_id: String) -> Result<bool, String> {
     let entry = state.running_queries.write().await.remove(&query_id);
     if let Some(handle) = entry {
         let killed_remote = handle
@@ -3519,7 +3533,10 @@ pub async fn set_transaction_mode_cmd(
     manual: bool,
 ) -> Result<TransactionStatus, String> {
     let (_, backend) = state.resolve_backend(&profile_id, None).await?;
-    backend.set_manual_transaction(manual).await.map_err(map_err)
+    backend
+        .set_manual_transaction(manual)
+        .await
+        .map_err(map_err)
 }
 
 pub async fn commit_transaction_cmd(
@@ -3603,19 +3620,14 @@ pub async fn list_workspace_files_cmd(
         .map_err(|e| e.to_string())?
 }
 
-pub async fn create_demo_markdown_file_cmd(
-    state: &AppState,
-) -> Result<OpenedFileDto, String> {
+pub async fn create_demo_markdown_file_cmd(state: &AppState) -> Result<OpenedFileDto, String> {
     let storage_dir = state.storage_dir.clone();
     tokio::task::spawn_blocking(move || ensure_demo_markdown_file(&storage_dir).map_err(map_err))
         .await
         .map_err(|e| e.to_string())?
 }
 
-pub async fn reveal_in_explorer_cmd(
-    state: &AppState,
-    path: String,
-) -> Result<(), String> {
+pub async fn reveal_in_explorer_cmd(state: &AppState, path: String) -> Result<(), String> {
     let target = state.validate_reveal_path(&path)?;
     tokio::task::spawn_blocking(move || {
         if !target.exists() {
@@ -3709,6 +3721,10 @@ fn default_governance_kind() -> String {
     "pacer".to_string()
 }
 
+fn default_auth_type() -> String {
+    "login-token".to_string()
+}
+
 fn default_auth_header() -> String {
     "Authorization".to_string()
 }
@@ -3721,37 +3737,142 @@ fn default_token_json_path() -> String {
     "data.token".to_string()
 }
 
+fn default_submit_content_type() -> String {
+    "json".to_string()
+}
+
+/// Declarative response extraction rules so any third-party SQL review platform
+/// (Archery, Yearning, SQLE, Bytebase, custom enterprise ITSM/HTTP APIs) maps
+/// cleanly into PacerGrip's unified preflight, submit, and workflow progress views.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GovernanceResponseMapping {
+    #[serde(default)]
+    pub ticket_id_path: Option<String>,
+    #[serde(default)]
+    pub ticket_url_template: Option<String>,
+    #[serde(default)]
+    pub message_path: Option<String>,
+    #[serde(default)]
+    pub error_message_path: Option<String>,
+    #[serde(default)]
+    pub list_items_path: Option<String>,
+    #[serde(default)]
+    pub item_id_path: Option<String>,
+    #[serde(default)]
+    pub item_title_path: Option<String>,
+    #[serde(default)]
+    pub item_status_path: Option<String>,
+    #[serde(default)]
+    pub item_instance_path: Option<String>,
+    #[serde(default)]
+    pub item_db_path: Option<String>,
+    #[serde(default)]
+    pub item_env_path: Option<String>,
+    #[serde(default)]
+    pub item_sql_path: Option<String>,
+    #[serde(default)]
+    pub item_creator_path: Option<String>,
+    #[serde(default)]
+    pub item_time_path: Option<String>,
+    #[serde(default)]
+    pub audit_violations_path: Option<String>,
+    #[serde(default)]
+    pub violation_level_path: Option<String>,
+    #[serde(default)]
+    pub violation_rule_path: Option<String>,
+    #[serde(default)]
+    pub violation_message_path: Option<String>,
+    #[serde(default)]
+    pub instances_list_path: Option<String>,
+    #[serde(default)]
+    pub instance_id_path: Option<String>,
+    #[serde(default)]
+    pub instance_name_path: Option<String>,
+    #[serde(default)]
+    pub instance_db_type_path: Option<String>,
+    #[serde(default)]
+    pub groups_list_path: Option<String>,
+    #[serde(default)]
+    pub group_id_path: Option<String>,
+    #[serde(default)]
+    pub group_name_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GovernanceProviderConfig {
-    /// "pacer" (native Pacer server) | "http-webhook" (custom third-party approval/audit platform)
+    /// "pacer" (native Pacer server) | "http-webhook" (declarative third-party approval/audit platform)
     #[serde(default = "default_governance_kind")]
     pub kind: String,
+    /// Optional platform preset hint: "pacer" | "archery" | "yearning" | "sqle" | "bytebase" | "custom-http"
+    #[serde(default)]
+    pub preset: Option<String>,
     #[serde(default)]
     pub display_name: String,
     pub server_url: String,
     #[serde(default)]
+    pub web_console_url: Option<String>,
+    #[serde(default)]
     pub tenant_id: Option<String>,
     #[serde(default)]
     pub allow_insecure_lan_http: bool,
-    /// Endpoint paths used by custom `http-webhook` external systems
+    /// Authentication mode: "login-token" | "static-token" | "api-key" | "basic" | "none"
+    #[serde(default = "default_auth_type")]
+    pub auth_type: String,
+    /// Endpoint paths & optional HTTP methods used by external HTTP platforms
     #[serde(default)]
     pub login_path: Option<String>,
     #[serde(default)]
+    pub login_method: Option<String>,
+    #[serde(default)]
+    pub instances_path: Option<String>,
+    #[serde(default)]
+    pub groups_path: Option<String>,
+    #[serde(default)]
     pub audit_path: Option<String>,
+    #[serde(default)]
+    pub audit_method: Option<String>,
     #[serde(default)]
     pub submit_path: Option<String>,
     #[serde(default)]
+    pub submit_method: Option<String>,
+    /// Request body encoding for submit/record_change: "json" (default) | "form"
+    #[serde(default = "default_submit_content_type")]
+    pub submit_content_type: String,
+    #[serde(default)]
     pub list_tickets_path: Option<String>,
     #[serde(default)]
+    pub list_tickets_method: Option<String>,
+    #[serde(default)]
     pub record_change_path: Option<String>,
-    /// Auth header formatting for custom HTTP plugins
+    /// Auth header formatting for external HTTP plugins
     #[serde(default = "default_auth_header")]
     pub auth_header_name: String,
     #[serde(default = "default_auth_scheme")]
     pub auth_scheme: String,
     #[serde(default = "default_token_json_path")]
     pub token_json_path: String,
+    #[serde(default)]
+    pub refresh_token_json_path: Option<String>,
+    /// Optional extra HTTP headers sent on every request (supports {{var}} interpolation)
+    #[serde(default)]
+    pub extra_headers: HashMap<String, String>,
+    /// Declarative request payload templates (supports {{var}}, {{var|fallback}}, {{$int:var}}, {{$bool:var}}, {{$float:var}}, {{$raw:var}}, {{$csv:var}}, {{$opt:var}})
+    #[serde(default)]
+    pub login_body_template: Option<serde_json::Value>,
+    #[serde(default)]
+    pub audit_body_template: Option<serde_json::Value>,
+    #[serde(default)]
+    pub submit_body_template: Option<serde_json::Value>,
+    #[serde(default)]
+    pub record_body_template: Option<serde_json::Value>,
+    /// Configured default field values for one-click submission (e.g. Archery groupId, instanceId, isBackup, syntaxType, projectName, reviewers)
+    #[serde(default)]
+    pub default_fields: HashMap<String, serde_json::Value>,
+    /// Declarative response mapping for ticket IDs, ticket URLs, audit violations, instances, groups & ticket lists
+    #[serde(default)]
+    pub response_mapping: Option<GovernanceResponseMapping>,
     /// Optional default form templates & non-prod auto-approve overrides
     #[serde(default)]
     pub default_reason_template: Option<String>,
@@ -3787,11 +3908,7 @@ pub struct LocalPluginManifest {
 }
 
 fn sanitize_console_filename(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let mut cleaned: String = base
         .chars()
         .map(|c| match c {
@@ -3844,7 +3961,8 @@ pub async fn save_console_scratch_cmd(
         let canon_dir = canonicalize_existing_path(&consoles_dir).map_err(map_err)?;
         let safe_name = sanitize_console_filename(&file_name);
         reject_traversal_components(Path::new(&safe_name)).map_err(map_err)?;
-        let target = canonicalize_target_path(&canon_dir.join(safe_name), false).map_err(map_err)?;
+        let target =
+            canonicalize_target_path(&canon_dir.join(safe_name), false).map_err(map_err)?;
         if !is_path_within_any_root(&target, &[canon_dir]) {
             return Err("安全限制：控制台草稿路径越界".to_string());
         }
@@ -3892,9 +4010,7 @@ fn scan_plugins_dir(plugins_dir: &Path) -> Vec<LocalPluginManifest> {
     manifests
 }
 
-pub async fn list_local_plugins_cmd(
-    state: &AppState,
-) -> Result<Vec<LocalPluginManifest>, String> {
+pub async fn list_local_plugins_cmd(state: &AppState) -> Result<Vec<LocalPluginManifest>, String> {
     let plugins_dir = state.storage_dir.join("plugins");
     tokio::task::spawn_blocking(move || {
         let _ = std::fs::create_dir_all(&plugins_dir);
@@ -4078,7 +4194,9 @@ pub async fn export_sql_dump_cmd(
     let out_path = state.validate_write_path(&req.path)?;
     let (profile, backend) = state.resolve_backend(&req.profile_id, None).await?;
     if matches!(profile.db_type, DbEngineType::Redis) {
-        return Err("Redis 数据源不支持导出 SQL 转储文件，请使用结果集导出或 Redis 命令。".to_string());
+        return Err(
+            "Redis 数据源不支持导出 SQL 转储文件，请使用结果集导出或 Redis 命令。".to_string(),
+        );
     }
 
     let listed_tables = backend.list_tables(&req.db_name).await.map_err(map_err)?;
@@ -4119,8 +4237,8 @@ pub async fn export_sql_dump_cmd(
                     .map_err(|e| format!("创建 SQL 转储目录失败: {e}"))?;
             }
         }
-        let file = std::fs::File::create(&out_path)
-            .map_err(|e| format!("创建 SQL 转储文件失败: {e}"))?;
+        let file =
+            std::fs::File::create(&out_path).map_err(|e| format!("创建 SQL 转储文件失败: {e}"))?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
         writer
             .write_all(header_str.as_bytes())
@@ -4287,10 +4405,7 @@ pub async fn export_sql_dump_cmd(
     })
 }
 
-pub async fn toggle_history_pin_cmd(
-    state: &AppState,
-    history_id: String,
-) -> Result<bool, String> {
+pub async fn toggle_history_pin_cmd(state: &AppState, history_id: String) -> Result<bool, String> {
     let mut new_pinned = false;
     let snapshot = {
         let mut guard = state.history.write().map_err(|e| e.to_string())?;
@@ -4376,7 +4491,10 @@ pub async fn run_sql_file_cmd(
         loop {
             match reader.next_statement() {
                 Ok(Some(stmt)) => {
-                    if stmt_tx.blocking_send(Ok((stmt, reader.bytes_read()))).is_err() {
+                    if stmt_tx
+                        .blocking_send(Ok((stmt, reader.bytes_read())))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -4597,7 +4715,11 @@ pub async fn run_sql_file_cmd(
     let _ = on_progress.send(SqlScriptProgress {
         executed_statements: total_statements,
         failed_statements,
-        bytes_read: if cancelled { last_bytes_read } else { total_bytes },
+        bytes_read: if cancelled {
+            last_bytes_read
+        } else {
+            total_bytes
+        },
         total_bytes,
         current_statement_preview: String::new(),
         last_error,
@@ -4690,9 +4812,7 @@ pub async fn export_query_to_file_cmd(
                                 active_cols = columns;
                             }
                             if !active_cols.is_empty() || !rows.is_empty() {
-                                let _ = writer
-                                    .write_chunk(&active_cols, &rows)
-                                    .map_err(map_err)?;
+                                let _ = writer.write_chunk(&active_cols, &rows).map_err(map_err)?;
                             }
                         }
                         QueryExportWriteMsg::Finish => break,
@@ -4758,7 +4878,8 @@ pub async fn export_query_to_file_cmd(
                                     bw.write_all(b",\n").map_err(|e| e.to_string())?;
                                 }
                                 first_row = false;
-                                let line = serde_json::to_string(&row).map_err(|e| e.to_string())?;
+                                let line =
+                                    serde_json::to_string(&row).map_err(|e| e.to_string())?;
                                 bw.write_all(b"  ").map_err(|e| e.to_string())?;
                                 bw.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
                                 total_rows += 1;
@@ -5065,11 +5186,10 @@ mod tests {
             .write()
             .unwrap()
             .insert("prod-1".to_string(), "super_secret_db_pwd".to_string());
-        state
-            .passwords
-            .write()
-            .unwrap()
-            .insert("ssh_pwd:prod-1".to_string(), "super_secret_ssh_pwd".to_string());
+        state.passwords.write().unwrap().insert(
+            "ssh_pwd:prod-1".to_string(),
+            "super_secret_ssh_pwd".to_string(),
+        );
 
         // Same endpoint -> allowed to reuse Vault DB & SSH password.
         let mut same = saved_direct.clone();
@@ -5144,7 +5264,10 @@ mod tests {
 
         // Protected vault file as SQLite DB or SSL key MUST be rejected.
         assert!(state
-            .validate_direct_config_paths(&mk_sqlite(dir.join("vault_v3.key").to_string_lossy().to_string()), None)
+            .validate_direct_config_paths(
+                &mk_sqlite(dir.join("vault_v3.key").to_string_lossy().to_string()),
+                None
+            )
             .is_err());
 
         let mut ssl_vault = mk_sqlite(":memory:".to_string());
@@ -5154,16 +5277,28 @@ mod tests {
             ca_cert: Some(dir.join("vault_v3.key").to_string_lossy().to_string()),
             ..Default::default()
         });
-        assert!(state.validate_direct_config_paths(&ssl_vault, None).is_err());
+        assert!(state
+            .validate_direct_config_paths(&ssl_vault, None)
+            .is_err());
 
         // Traversal components MUST be rejected.
         assert!(state
-            .validate_direct_config_paths(&mk_sqlite(dir.join("docs/../vault_v3.key").to_string_lossy().to_string()), None)
+            .validate_direct_config_paths(
+                &mk_sqlite(
+                    dir.join("docs/../vault_v3.key")
+                        .to_string_lossy()
+                        .to_string()
+                ),
+                None
+            )
             .is_err());
 
         // Demo SQLite file MUST remain allowed.
         assert!(state
-            .validate_direct_config_paths(&mk_sqlite(dir.join("demo_store.sqlite").to_string_lossy().to_string()), None)
+            .validate_direct_config_paths(
+                &mk_sqlite(dir.join("demo_store.sqlite").to_string_lossy().to_string()),
+                None
+            )
             .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5189,11 +5324,15 @@ mod tests {
         assert!(!s4.contains("TopSecret!"));
         assert!(s4.contains("CONFIG SET requirepass ***"));
 
-        let s5 = sanitize_sql_for_history("ALTER USER 'u'@'%' IDENTIFIED BY 'SqlPass!9' PASSWORD = rawsecret");
+        let s5 = sanitize_sql_for_history(
+            "ALTER USER 'u'@'%' IDENTIFIED BY 'SqlPass!9' PASSWORD = rawsecret",
+        );
         assert!(!s5.contains("SqlPass!9"));
         assert!(!s5.contains("rawsecret"));
 
-        let s6 = sanitize_sql_for_history("SELECT 'mysql://root:hunter2@host/db?password=qpass&useSSL=true'");
+        let s6 = sanitize_sql_for_history(
+            "SELECT 'mysql://root:hunter2@host/db?password=qpass&useSSL=true'",
+        );
         assert!(!s6.contains("hunter2"));
         assert!(!s6.contains("qpass"));
     }
@@ -5213,8 +5352,9 @@ mod tests {
             host: Some("prod-db.internal".to_string()),
             port: Some(3306),
             database: Some("orders".to_string()),
-            jdbc_url: "jdbc:mysql://prod-db.internal:3306/orders?useSSL=true&sslMode=VERIFY_IDENTITY"
-                .to_string(),
+            jdbc_url:
+                "jdbc:mysql://prod-db.internal:3306/orders?useSSL=true&sslMode=VERIFY_IDENTITY"
+                    .to_string(),
             driver_ref: None,
             driver_class: None,
             username: Some("app_ro".to_string()),
@@ -5388,7 +5528,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let vault_path = dir.join("credentials.dat");
-        let original_bytes = b"PCRV3corrupted_or_keychain_locked_ciphertext_bytes_0123456789".to_vec();
+        let original_bytes =
+            b"PCRV3corrupted_or_keychain_locked_ciphertext_bytes_0123456789".to_vec();
         std::fs::write(&vault_path, &original_bytes).unwrap();
 
         let state = AppState::new(dir.clone(), true);
@@ -5420,9 +5561,16 @@ mod tests {
 
         let state = AppState::new(dir.clone(), true);
         let vault_target = dir.join("vault_v3.key").to_string_lossy().to_string();
-        let unapproved_key = outside.join("other_machine_id_rsa").to_string_lossy().to_string();
+        let unapproved_key = outside
+            .join("other_machine_id_rsa")
+            .to_string_lossy()
+            .to_string();
 
-        let mk_item = |id: &str, name: &str, ca: Option<String>, ssh_key: Option<String>, sock: Option<String>| {
+        let mk_item = |id: &str,
+                       name: &str,
+                       ca: Option<String>,
+                       ssh_key: Option<String>,
+                       sock: Option<String>| {
             let direct = DirectConfig {
                 db_type: DbEngineType::MySql,
                 host: Some("db.internal".to_string()),
@@ -5455,7 +5603,9 @@ mod tests {
                 schema_pattern: None,
                 object_filter: None,
                 options: None,
-                connection_type: Some(if sock.is_some() { "socket" } else { "default" }.to_string()),
+                connection_type: Some(
+                    if sock.is_some() { "socket" } else { "default" }.to_string(),
+                ),
                 auth_type: Some("userPassword".to_string()),
                 password_save_mode: Some("session".to_string()),
                 socket_path: sock,

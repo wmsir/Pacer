@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import {
   getPacerManagedInfo,
   isPacerManagedProfile,
+  isThirdPartyGovernancePlugin,
   pacerAuditCheck,
   pacerCustomPluginInvoke,
   pacerDryRun,
@@ -23,6 +24,10 @@ import {
   getEnvPillClass,
   isNonProdEnv,
 } from '../utils/pacerDefaults';
+import {
+  getExtraFieldSpecsForProvider,
+  getPresetBadgeLabel,
+} from '../utils/governancePresets';
 
 export interface PacerTicketDraftContext {
   profileId?: string;
@@ -53,7 +58,16 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'submitted', ticket: PacerSqlTicketDto): void;
-  (e: 'custom-submitted', result: { pluginName: string; message: string }): void;
+  (
+    e: 'custom-submitted',
+    result: {
+      pluginId: string;
+      pluginName: string;
+      ticketId?: string | null;
+      ticketUrl?: string | null;
+      message: string;
+    },
+  ): void;
   (e: 'open-plugin-hub'): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
 }>();
@@ -83,10 +97,28 @@ const auditChecked = ref(false);
 const dryRunResult = ref<PacerDryRunResultDto | null>(null);
 const workflowPreview = ref<Record<string, unknown> | null>(null);
 
-const isCustomWebhookActive = computed(
-  () =>
-    Boolean(props.activeCustomPlugin?.enabled) &&
-    props.activeCustomPlugin?.governanceProvider?.kind === 'http-webhook',
+// Third-party platform dynamic extra fields & remote discovery
+const customExtraFields = reactive<Record<string, unknown>>({});
+const remoteInstances = ref<Array<{ id: string; name: string; dbType?: string }>>([]);
+const remoteGroups = ref<Array<{ id: string; name: string }>>([]);
+const loadingRemoteMeta = ref(false);
+
+const isCustomWebhookActive = computed(() =>
+  isThirdPartyGovernancePlugin(props.activeCustomPlugin),
+);
+
+const customExtraSpecs = computed(() =>
+  isCustomWebhookActive.value
+    ? getExtraFieldSpecsForProvider(props.activeCustomPlugin?.governanceProvider)
+    : [],
+);
+
+const customPlatformLabel = computed(() =>
+  getPresetBadgeLabel(props.activeCustomPlugin?.governanceProvider),
+);
+
+const hasCustomAuditEndpoint = computed(() =>
+  Boolean(props.activeCustomPlugin?.governanceProvider?.auditPath?.trim()),
 );
 
 const isLocalRecordTarget = computed(() => selectedProfileId.value === LOCAL_RECORD_SENTINEL);
@@ -122,9 +154,10 @@ const selectedInstanceId = computed(() => {
 });
 
 const availableDbs = computed(() => {
-  const pid = isLocalRecordTarget.value
-    ? props.draft?.sourceProfile?.id || ''
-    : selectedProfileId.value;
+  const pid =
+    isLocalRecordTarget.value || isCustomWebhookActive.value
+      ? props.draft?.sourceProfile?.id || ''
+      : selectedProfileId.value;
   if (!pid) return [];
   return props.databasesByProfile[pid] ?? [];
 });
@@ -177,6 +210,103 @@ function applyAutoFilledDefaults(forceReason = false) {
   }
 }
 
+function resetCustomExtraFields() {
+  for (const k of Object.keys(customExtraFields)) {
+    delete customExtraFields[k];
+  }
+  const gp = props.activeCustomPlugin?.governanceProvider;
+  if (!gp) return;
+  for (const [k, v] of Object.entries(gp.defaultFields ?? {})) {
+    customExtraFields[k] = v;
+  }
+  // Auto-align Archery syntaxType with detected ticketType (DDL=1, DML=2)
+  if (gp.preset === 'archery') {
+    customExtraFields.syntaxType = ticketType.value === 'DDL_CHANGE' ? 1 : 2;
+  }
+}
+
+async function loadThirdPartyRemoteMeta() {
+  if (!isCustomWebhookActive.value || !props.activeCustomPlugin) return;
+  const gp = props.activeCustomPlugin.governanceProvider;
+  if (!gp?.instancesPath && !gp?.groupsPath) return;
+
+  loadingRemoteMeta.value = true;
+  remoteInstances.value = [];
+  remoteGroups.value = [];
+  try {
+    const tasks: Array<Promise<void>> = [];
+    if (gp.instancesPath) {
+      tasks.push(
+        pacerCustomPluginInvoke({
+          pluginId: props.activeCustomPlugin.id,
+          action: 'list_instances',
+          payload: { ...customExtraFields },
+        })
+          .then((res) => {
+            const list = Array.isArray(res.instances)
+              ? (res.instances as Array<{ id: string; name: string; dbType?: string }>)
+              : [];
+            remoteInstances.value = list;
+            // Smart match active local connection name/host if no default instance selected yet
+            if (list.length > 0 && !customExtraFields.instanceId && !customExtraFields.instanceName) {
+              const srcName = (props.draft?.sourceProfile?.name || '').toLowerCase();
+              const matched = list.find((x) => x.name.toLowerCase() === srcName) ?? list[0];
+              const numId = Number(matched.id);
+              if (Number.isFinite(numId)) customExtraFields.instanceId = numId;
+              customExtraFields.instanceName = matched.name;
+            }
+          })
+          .catch(() => {
+            // Keep configured defaults usable if remote discovery fails
+          }),
+      );
+    }
+    if (gp.groupsPath) {
+      tasks.push(
+        pacerCustomPluginInvoke({
+          pluginId: props.activeCustomPlugin.id,
+          action: 'list_groups',
+          payload: { ...customExtraFields },
+        })
+          .then((res) => {
+            const list = Array.isArray(res.groups)
+              ? (res.groups as Array<{ id: string; name: string }>)
+              : [];
+            remoteGroups.value = list;
+            if (list.length > 0 && !customExtraFields.groupId) {
+              const first = list[0];
+              const numId = Number(first.id);
+              if (Number.isFinite(numId)) customExtraFields.groupId = numId;
+              customExtraFields.groupName = first.name;
+            }
+          })
+          .catch(() => {
+            // Keep configured defaults usable
+          }),
+      );
+    }
+    await Promise.all(tasks);
+  } finally {
+    loadingRemoteMeta.value = false;
+  }
+}
+
+function handlePickRemoteInstance(val: string) {
+  const found = remoteInstances.value.find((x) => x.id === val);
+  if (!found) return;
+  const numId = Number(found.id);
+  if (Number.isFinite(numId)) customExtraFields.instanceId = numId;
+  customExtraFields.instanceName = found.name;
+}
+
+function handlePickRemoteGroup(val: string) {
+  const found = remoteGroups.value.find((x) => x.id === val);
+  if (!found) return;
+  const numId = Number(found.id);
+  if (Number.isFinite(numId)) customExtraFields.groupId = numId;
+  customExtraFields.groupName = found.name;
+}
+
 watch(
   () => [props.visible, props.draft] as const,
   ([vis, d]) => {
@@ -223,20 +353,36 @@ watch(
     reason.value = d?.reason || '';
     expectedRows.value = undefined;
     recordOnly.value = Boolean(
-      d?.recordOnly ||
-        targetProfileId === LOCAL_RECORD_SENTINEL ||
-        (isNonProdEnv(selectedProfile.value?.env ?? d?.sourceProfile?.env) &&
-          props.nonProdPolicy?.recordOnlyMode),
+      !isCustomWebhookActive.value &&
+        (d?.recordOnly ||
+          targetProfileId === LOCAL_RECORD_SENTINEL ||
+          (isNonProdEnv(selectedProfile.value?.env ?? d?.sourceProfile?.env) &&
+            props.nonProdPolicy?.recordOnlyMode)),
     );
 
     applyAutoFilledDefaults(false);
+    resetCustomExtraFields();
+    if (isCustomWebhookActive.value) {
+      void loadThirdPartyRemoteMeta();
+    }
 
-    if (sqlText.value.trim() && (selectedInstanceId.value || isLocalRecordTarget.value || isCustomWebhookActive.value)) {
+    if (
+      sqlText.value.trim() &&
+      (isCustomWebhookActive.value
+        ? hasCustomAuditEndpoint.value
+        : Boolean(selectedInstanceId.value || isLocalRecordTarget.value))
+    ) {
       void runPreflightChecks();
     }
   },
   { immediate: true },
 );
+
+watch(ticketType, (next) => {
+  if (isCustomWebhookActive.value && props.activeCustomPlugin?.governanceProvider?.preset === 'archery') {
+    customExtraFields.syntaxType = next === 'DDL_CHANGE' ? 1 : 2;
+  }
+});
 
 async function runPreflightChecks() {
   const sql = sqlText.value.trim();
@@ -249,15 +395,22 @@ async function runPreflightChecks() {
   errorMsg.value = '';
   try {
     if (isCustomWebhookActive.value && props.activeCustomPlugin) {
+      if (!hasCustomAuditEndpoint.value) {
+        auditChecked.value = true;
+        auditViolations.value = [];
+        return;
+      }
       const auditData = await pacerCustomPluginInvoke({
         pluginId: props.activeCustomPlugin.id,
         action: 'audit',
         payload: {
+          ...customExtraFields,
           sql,
+          sqlText: sql,
           dbName: dbName.value.trim() || null,
-          dbType: engineString(selectedProfile.value) || 'mysql',
+          dbType: engineString(selectedProfile.value ?? props.draft?.sourceProfile ?? null) || 'mysql',
           env: effectiveEnv.value,
-          connectionName: selectedProfile.value?.name || '',
+          connectionName: selectedProfile.value?.name || props.draft?.sourceProfile?.name || '',
         },
       });
       auditChecked.value = true;
@@ -349,34 +502,46 @@ async function handleSubmit() {
   submitting.value = true;
   errorMsg.value = '';
   try {
-    // Path 1: Custom External HTTP Governance Plugin
+    // Path 1: Third-Party Declarative Governance Plugin (Archery / Yearning / SQLE / Bytebase / Custom HTTP)
     if (isCustomWebhookActive.value && props.activeCustomPlugin) {
-      const useRecord = isTargetNonProd.value && recordOnly.value;
+      const useRecord =
+        isTargetNonProd.value &&
+        recordOnly.value &&
+        Boolean(props.activeCustomPlugin.governanceProvider?.recordChangePath?.trim());
       const res = await pacerCustomPluginInvoke({
         pluginId: props.activeCustomPlugin.id,
         action: useRecord ? 'record_change' : 'submit',
         payload: {
-          instanceId: selectedInstanceId.value,
+          ...customExtraFields,
+          instanceId: customExtraFields.instanceId ?? selectedInstanceId.value,
           connectionName: selectedProfile.value?.name || props.draft?.sourceProfile?.name || '',
           dbName: dbName.value.trim() || null,
-          dbType: engineString(selectedProfile.value) || 'mysql',
+          dbType: engineString(selectedProfile.value ?? props.draft?.sourceProfile ?? null) || 'mysql',
           env: effectiveEnv.value,
           ticketType: ticketType.value,
           reason: rsn,
+          sql,
           sqlText: sql,
+          rollbackSql: rollbackSqlText.value.trim() || null,
           rollbackSqlText: rollbackSqlText.value.trim() || null,
           expectedRows: expectedRows.value ?? null,
           recordOnly: useRecord,
         },
       });
-      const msg = String(
-        res.message ??
-          (useRecord
-            ? `已向插件「${props.activeCustomPlugin.name}」上报非生产修改记录`
-            : `已通过插件「${props.activeCustomPlugin.name}」提交审核工单`),
-      );
+      const ticketId = res.ticketId ? String(res.ticketId) : null;
+      const ticketUrl = res.ticketUrl ? String(res.ticketUrl) : null;
+      const fallbackMsg = useRecord
+        ? `已向「${props.activeCustomPlugin.name}」上报非生产修改记录${ticketId ? ` (#${ticketId})` : ''}`
+        : `已按配置提交至「${props.activeCustomPlugin.name}」${ticketId ? ` (工单 #${ticketId})` : ''}`;
+      const msg = res.message ? `${String(res.message)}${ticketId ? ` (#${ticketId})` : ''}` : fallbackMsg;
       emit('notify', msg, 'info');
-      emit('custom-submitted', { pluginName: props.activeCustomPlugin.name, message: msg });
+      emit('custom-submitted', {
+        pluginId: props.activeCustomPlugin.id,
+        pluginName: props.activeCustomPlugin.name,
+        ticketId,
+        ticketUrl,
+        message: msg,
+      });
       return;
     }
 
@@ -472,8 +637,19 @@ async function handleSubmit() {
         </div>
 
         <!-- Target Selector Row -->
-        <div class="pacer-ticket-grid-3">
+        <div v-if="isCustomWebhookActive" class="pacer-banner tone-info" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
           <div>
+            <strong>当前第三方提交通道：{{ activeCustomPlugin?.name }}</strong>
+            <span class="pill pill-neutral" style="margin-left: 6px">{{ customPlatformLabel }}</span>
+            <span style="margin-left: 8px; font-family: var(--font-mono); font-size: 11px">
+              {{ activeCustomPlugin?.governanceProvider?.serverUrl }}{{ activeCustomPlugin?.governanceProvider?.submitPath }}
+            </span>
+          </div>
+          <button class="btn btn-sm" @click="emit('open-plugin-hub')">切换平台 / 修改默认配置</button>
+        </div>
+
+        <div class="pacer-ticket-grid-3">
+          <div v-if="!isCustomWebhookActive">
             <label class="form-label">目标审核实例 / 通道</label>
             <select v-model="selectedProfileId" class="field">
               <option v-if="draft?.sourceProfile && isNonProdEnv(draft.sourceProfile.env)" :value="LOCAL_RECORD_SENTINEL">
@@ -486,6 +662,39 @@ async function handleSubmit() {
                 暂无可用托管实例（请先同步或在插件中心绑定）
               </option>
             </select>
+          </div>
+          <div v-else>
+            <label class="form-label">
+              目标平台实例
+              <span v-if="loadingRemoteMeta" style="color: var(--text-muted)">(拉取中...)</span>
+            </label>
+            <select
+              v-if="remoteInstances.length > 0"
+              class="field"
+              :value="String(customExtraFields.instanceId ?? customExtraFields.instanceName ?? '')"
+              @change="handlePickRemoteInstance(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="inst in remoteInstances" :key="inst.id" :value="inst.id">
+                {{ inst.name }} (#{{ inst.id }} · {{ inst.dbType || 'db' }})
+              </option>
+            </select>
+            <input
+              v-else
+              class="field"
+              :value="String(customExtraFields.instanceName ?? customExtraFields.instanceId ?? draft?.sourceProfile?.name ?? '')"
+              placeholder="沿用插件默认实例配置"
+              @input="
+                (() => {
+                  const v = ($event.target as HTMLInputElement).value;
+                  const n = Number(v);
+                  if (v.trim() !== '' && Number.isFinite(n) && activeCustomPlugin?.governanceProvider?.preset === 'archery') {
+                    customExtraFields.instanceId = n;
+                  } else {
+                    customExtraFields.instanceName = v;
+                  }
+                })()
+              "
+            />
           </div>
           <div>
             <label class="form-label">目标数据库 / Schema</label>
@@ -506,6 +715,87 @@ async function handleSubmit() {
               <option value="DDL_CHANGE">DDL 结构变更</option>
               <option value="SQL_AUDIT">SQL 审核发布</option>
             </select>
+          </div>
+        </div>
+
+        <!-- Third-Party Platform Specific Parameters (Auto-Pre-Filled From Plugin Config) -->
+        <div v-if="isCustomWebhookActive && (customExtraSpecs.length > 0 || remoteGroups.length > 0)" class="pacer-preflight-card">
+          <div class="pacer-preflight-head">
+            <strong>{{ activeCustomPlugin?.name }} 提交参数（已按插件默认配置自动填充）</strong>
+            <span style="font-size: 11px; color: var(--text-muted)">可直接一键提交，或按本次需求微调</span>
+          </div>
+          <div class="pacer-ticket-grid-3">
+            <div v-if="remoteGroups.length > 0">
+              <label class="form-label">远端资源组 (group_id)</label>
+              <select
+                class="field"
+                :value="String(customExtraFields.groupId ?? '')"
+                @change="handlePickRemoteGroup(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="g in remoteGroups" :key="g.id" :value="g.id">
+                  {{ g.name }} (#{{ g.id }})
+                </option>
+              </select>
+            </div>
+            <template v-for="spec in customExtraSpecs" :key="spec.key">
+              <div
+                v-if="
+                  !(spec.key === 'instanceId' && remoteInstances.length > 0) &&
+                  !(spec.key === 'instanceName' && remoteInstances.length > 0) &&
+                  !(spec.key === 'groupId' && remoteGroups.length > 0) &&
+                  !(spec.key === 'groupName' && remoteGroups.length > 0)
+                "
+              >
+                <label class="form-label">{{ spec.label }}</label>
+                <label v-if="spec.type === 'boolean'" class="pacer-record-only-check" style="padding: 5px 9px">
+                  <input
+                    type="checkbox"
+                    :checked="Boolean(customExtraFields[spec.key])"
+                    @change="customExtraFields[spec.key] = ($event.target as HTMLInputElement).checked"
+                  />
+                  <span>{{ Boolean(customExtraFields[spec.key]) ? '开启' : '关闭' }}</span>
+                </label>
+                <select
+                  v-else-if="spec.type === 'select'"
+                  class="field"
+                  :value="customExtraFields[spec.key] ?? ''"
+                  @change="
+                    (() => {
+                      const raw = ($event.target as HTMLSelectElement).value;
+                      const num = Number(raw);
+                      customExtraFields[spec.key] =
+                        typeof spec.options?.[0]?.value === 'number' && Number.isFinite(num) ? num : raw;
+                    })()
+                  "
+                >
+                  <option v-for="opt in spec.options" :key="String(opt.value)" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+                <input
+                  v-else-if="spec.type === 'number'"
+                  type="number"
+                  class="field"
+                  :placeholder="spec.placeholder"
+                  :value="customExtraFields[spec.key] ?? ''"
+                  @input="
+                    (() => {
+                      const raw = ($event.target as HTMLInputElement).value;
+                      const num = Number(raw);
+                      customExtraFields[spec.key] = raw.trim() !== '' && Number.isFinite(num) ? num : raw;
+                    })()
+                  "
+                />
+                <input
+                  v-else
+                  type="text"
+                  class="field"
+                  :placeholder="spec.placeholder"
+                  :value="String(customExtraFields[spec.key] ?? '')"
+                  @input="customExtraFields[spec.key] = ($event.target as HTMLInputElement).value"
+                />
+              </div>
+            </template>
           </div>
         </div>
 
@@ -535,7 +825,13 @@ async function handleSubmit() {
         </div>
 
         <!-- Non-Prod Record-Only Toggle -->
-        <label v-if="isTargetNonProd" class="pacer-record-only-check">
+        <label
+          v-if="
+            isTargetNonProd &&
+            (!isCustomWebhookActive || Boolean(activeCustomPlugin?.governanceProvider?.recordChangePath?.trim()))
+          "
+          class="pacer-record-only-check"
+        >
           <input v-model="recordOnly" type="checkbox" :disabled="isLocalRecordTarget" />
           <span>
             <strong>仅留存修改记录（默认审核通过，不重复在服务端执行 SQL）</strong>
@@ -551,8 +847,19 @@ async function handleSubmit() {
               <button class="cell-inline-btn" @click="showRollback = !showRollback">
                 {{ showRollback ? '收起回滚 SQL' : '+ 附加回滚 SQL' }}
               </button>
-              <button class="btn btn-sm" :disabled="checking" @click="runPreflightChecks">
-                {{ checking ? '安全预检中...' : '合规审查 + 预执行 + 审批流预览' }}
+              <button
+                v-if="!isCustomWebhookActive || hasCustomAuditEndpoint"
+                class="btn btn-sm"
+                :disabled="checking"
+                @click="runPreflightChecks"
+              >
+                {{
+                  checking
+                    ? '安全预检中...'
+                    : isCustomWebhookActive
+                      ? `${activeCustomPlugin?.name} 预检`
+                      : '合规审查 + 预执行 + 审批流预览'
+                }}
               </button>
             </div>
           </div>
@@ -691,9 +998,11 @@ async function handleSubmit() {
           {{
             submitting
               ? '提交中...'
-              : isLocalRecordTarget || (isTargetNonProd && recordOnly)
-                ? '一键默认通过并留存记录'
-                : '⚡ 确认一键提交审核'
+              : isCustomWebhookActive
+                ? `⚡ 按配置提交至 ${activeCustomPlugin?.name}`
+                : isLocalRecordTarget || (isTargetNonProd && recordOnly)
+                  ? '一键默认通过并留存记录'
+                  : '⚡ 确认一键提交审核'
           }}
         </button>
       </div>

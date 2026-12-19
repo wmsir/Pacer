@@ -48,6 +48,7 @@ import {
   isOhosRuntime,
   isPacerManagedProfile,
   isTauriRuntime,
+  isThirdPartyGovernancePlugin,
   listActiveConnections,
   listColumns,
   listConnections,
@@ -837,7 +838,7 @@ const activeCustomGovernancePlugin = computed(() => {
   if (!aid) return null;
   return (
     localPlugins.value.find(
-      (p) => p.id === aid && p.enabled && p.governanceProvider?.kind === 'http-webhook',
+      (p) => p.id === aid && isThirdPartyGovernancePlugin(p),
     ) ?? null
   );
 });
@@ -1007,10 +1008,26 @@ async function handleQuickServerAuditSql() {
   try {
     let data: Record<string, unknown>;
     if (activeCustomGovernancePlugin.value) {
+      const gp = activeCustomGovernancePlugin.value.governanceProvider;
+      if (!gp?.auditPath?.trim()) {
+        showToast(
+          `当前第三方平台「${activeCustomGovernancePlugin.value.name}」未配置独立 SQL 校验接口，可直接点击「⚡ 一键提审」按配置提交`,
+          'info',
+        );
+        return;
+      }
       data = await pacerCustomPluginInvoke({
         pluginId: activeCustomGovernancePlugin.value.id,
         action: 'audit',
-        payload: { sql, dbType, env: envStr, dbName: tab?.dbName || null },
+        payload: {
+          ...(gp.defaultFields ?? {}),
+          sql,
+          sqlText: sql,
+          dbType,
+          env: envStr,
+          dbName: tab?.dbName || selectedDbName.value || null,
+          connectionName: prof?.name || '',
+        },
       });
     } else {
       data = await pacerAuditCheck(sql, dbType, envStr);
@@ -1048,7 +1065,12 @@ async function handleQuickServerAuditSql() {
   } catch (err) {
     const parsed = parsePacerError(err);
     if (parsed.kind === 'auth') {
-      openPacerServerModal(parsed.message);
+      if (activeCustomGovernancePlugin.value) {
+        showToast(parsed.message, 'warn');
+        openPacerPluginHub('plugins');
+      } else {
+        openPacerServerModal(parsed.message);
+      }
     } else {
       showToast(`服务端校验失败: ${parsed.message}`, 'error');
     }
@@ -1084,6 +1106,111 @@ async function handleOneClickSubmitAudit() {
     tabTitle: tab?.title,
     reasonTemplate: tpl,
   });
+
+  // Fast 1-click config-driven path for active third-party platform (e.g. Archery / Yearning / SQLE / Bytebase / Custom HTTP)
+  if (activeCustomGovernancePlugin.value) {
+    const plg = activeCustomGovernancePlugin.value;
+    const gp = plg.governanceProvider;
+    const plgEnvs = (gp?.autoApproveEnvs ?? ['DEV', 'SIT', 'UAT', 'TEST']).map((x) => x.toUpperCase());
+    const canFastCustomSubmit =
+      Boolean(gp?.submitPath?.trim()) &&
+      pacerClientPrefs.value.oneClickSkipModalNonProd &&
+      isNonProdEnv(envStr) &&
+      (plgEnvs.length === 0 || plgEnvs.includes(envStr));
+
+    if (canFastCustomSubmit && gp) {
+      pacerOneClickSubmitting.value = true;
+      try {
+        // Optional pre-check when third-party platform exposes an audit endpoint (e.g. Archery sqlcheck)
+        if (gp.auditPath?.trim()) {
+          const auditData = await pacerCustomPluginInvoke({
+            pluginId: plg.id,
+            action: 'audit',
+            payload: {
+              ...(gp.defaultFields ?? {}),
+              sql,
+              sqlText: sql,
+              dbName: dbName || null,
+              dbType: prof ? engineKeyOf(prof) : 'mysql',
+              env: envStr,
+              connectionName: prof?.name || '',
+            },
+          }).catch(() => null);
+          const rawViol = auditData
+            ? ((auditData.violations ?? auditData.results ?? auditData.items ?? []) as Array<Record<string, unknown>>)
+            : [];
+          const hasBlocking =
+            Array.isArray(rawViol) &&
+            rawViol.some((v) =>
+              ['ERROR', 'CRITICAL', 'BLOCK'].includes(String(v.level ?? v.severity ?? '').toUpperCase()),
+            );
+          if (hasBlocking) {
+            openPacerTicketSubmit({
+              sqlText: sql,
+              reason: smart.reason,
+              rollbackSqlText: smart.rollbackSqlText,
+              ticketType: smart.ticketType,
+              interceptNotice: `「${plg.name}」SQL 预检发现阻断级规范问题，已自动填好默认参数，请核对后提交。`,
+            });
+            return;
+          }
+        }
+
+        const useRecord = Boolean(gp.recordChangePath?.trim() && gp.autoRecordNonProdDirect);
+        const submitRes = await pacerCustomPluginInvoke({
+          pluginId: plg.id,
+          action: useRecord ? 'record_change' : 'submit',
+          payload: {
+            ...(gp.defaultFields ?? {}),
+            connectionName: prof?.name || '',
+            dbName: dbName || null,
+            dbType: prof ? engineKeyOf(prof) : 'mysql',
+            env: envStr,
+            ticketType: smart.ticketType,
+            reason: smart.reason,
+            sql,
+            sqlText: sql,
+            rollbackSql: smart.rollbackSqlText || null,
+            rollbackSqlText: smart.rollbackSqlText || null,
+            recordOnly: useRecord,
+          },
+        });
+        const tid = submitRes.ticketId ? String(submitRes.ticketId) : null;
+        const turl = submitRes.ticketUrl ? String(submitRes.ticketUrl) : null;
+        const okMsg = `⚡ 已按配置一键提交至「${plg.name}」${tid ? ` (#${tid})` : ''}`;
+        showToast(okMsg, 'info');
+        setStatus(turl ? `${okMsg} · ${turl}` : okMsg);
+        pushProjectLog({
+          projectId: prof?.projectId || activeProjectId.value,
+          profileId: prof?.id,
+          profileName: plg.name,
+          dbName: dbName || undefined,
+          level: 'success',
+          summary: okMsg,
+          detail: turl ? `外部工单链接：${turl}` : `目标地址：${gp.serverUrl}${gp.submitPath}`,
+        });
+        return;
+      } catch (err) {
+        const parsed = parsePacerError(err);
+        if (parsed.kind === 'auth') {
+          showToast(parsed.message, 'warn');
+          openPacerPluginHub('plugins');
+          return;
+        }
+        // Fall through to pre-filled modal so user can inspect/adjust parameters
+      } finally {
+        pacerOneClickSubmitting.value = false;
+      }
+    }
+
+    openPacerTicketSubmit({
+      sqlText: sql,
+      reason: smart.reason,
+      rollbackSqlText: smart.rollbackSqlText,
+      ticketType: smart.ticketType,
+    });
+    return;
+  }
 
   // Fast 1-click zero-dialog path for Non-Prod (DEV/SIT/UAT/TEST) when enabled!
   const managedInfo = getPacerManagedInfo(prof);
@@ -1193,15 +1320,76 @@ function recordNonProdDirectChangeInBackground(
 ) {
   if (
     !pacerClientPrefs.value.pluginEnabled ||
-    !pacerSession.value?.connected ||
     pacerClientPrefs.value.directAuditMode === 'off' ||
     isPacerManagedProfile(profile) ||
-    !isNonProdEnv(profile.env) ||
-    !pacerNonProdPolicy.value.recordClientChangesEnabled
+    !isNonProdEnv(profile.env)
   ) {
     return;
   }
   const envStr = String(profile.env).toUpperCase();
+
+  // Optional third-party non-prod direct change recording when plugin explicitly enables recordChangePath
+  const customPlg = activeCustomGovernancePlugin.value;
+  if (customPlg?.governanceProvider) {
+    const gp = customPlg.governanceProvider;
+    const allowedCustom = (gp.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
+    if (
+      gp.autoRecordNonProdDirect &&
+      gp.recordChangePath?.trim() &&
+      (allowedCustom.length === 0 || allowedCustom.includes(envStr))
+    ) {
+      const smartCustom = buildSmartTicketDefaults({
+        sql: sqlText,
+        profile,
+        env: envStr,
+        dbName,
+        reasonTemplate: gp.defaultReasonTemplate || pacerClientPrefs.value.defaultReasonTemplate,
+      });
+      void pacerCustomPluginInvoke({
+        pluginId: customPlg.id,
+        action: 'record_change',
+        payload: {
+          ...(gp.defaultFields ?? {}),
+          connectionName: profile.name,
+          dbType: engineKeyOf(profile),
+          env: envStr,
+          dbName: dbName || null,
+          ticketType: smartCustom.ticketType,
+          reason: smartCustom.reason,
+          sql: sqlText,
+          sqlText,
+          rollbackSql: smartCustom.rollbackSqlText || null,
+          rollbackSqlText: smartCustom.rollbackSqlText || null,
+          affectedRows,
+          durationMs,
+          executionStatus: failed ? 'FAILED' : 'EXECUTED',
+          recordOnly: true,
+        },
+      })
+        .then((res) => {
+          const tid = res.ticketId ? ` (#${String(res.ticketId)})` : '';
+          pushProjectLog({
+            projectId: profile.projectId || activeProjectId.value,
+            profileId: profile.id,
+            profileName: customPlg.name,
+            dbName: dbName || undefined,
+            level: 'info',
+            summary: `已自动上报非生产 [${envStr}] 修改记录至「${customPlg.name}」${tid}`,
+          });
+        })
+        .catch(() => {
+          // Never disturb local direct execution on transient archive failure
+        });
+    }
+    return;
+  }
+
+  if (
+    !pacerSession.value?.connected ||
+    !pacerNonProdPolicy.value.recordClientChangesEnabled
+  ) {
+    return;
+  }
   const allowedEnvs = (pacerNonProdPolicy.value.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
   if (allowedEnvs.length > 0 && !allowedEnvs.includes(envStr)) {
     return;
@@ -1322,6 +1510,29 @@ function handlePacerTicketSubmitted(ticket: PacerSqlTicketDto) {
   pacerTicketModalOpen.value = false;
   openPacerWorkflow('ALL', ticket.id);
   void pollPacerWorkflowCounts(false);
+}
+
+function handleCustomPluginTicketSubmitted(result: {
+  pluginId: string;
+  pluginName: string;
+  ticketId?: string | null;
+  ticketUrl?: string | null;
+  message: string;
+}) {
+  pacerTicketModalOpen.value = false;
+  setStatus(result.ticketUrl ? `${result.message} · ${result.ticketUrl}` : result.message);
+  pushProjectLog({
+    projectId: activeProfile.value?.projectId || activeProjectId.value,
+    profileId: activeProfile.value?.id,
+    profileName: result.pluginName,
+    dbName: activeTab.value?.dbName || undefined,
+    level: 'success',
+    summary: result.message,
+    detail: result.ticketUrl ? `外部工单链接：${result.ticketUrl}` : undefined,
+  });
+  if (activeCustomGovernancePlugin.value?.governanceProvider?.listTicketsPath?.trim()) {
+    openPacerWorkflow('ALL', result.ticketId ?? null);
+  }
 }
 
 function handleOpenTicketSqlInEditor(payload: {
@@ -8240,9 +8451,26 @@ onBeforeUnmount(() => {
 
       <!-- Right Global Actions (Pure Text, Calm Hierarchy) -->
       <div class="header-right">
-        <!-- Pacer Integrated Governance Pill & Workflow Progress Entry (Opt-in via Plugin Switch) -->
+        <!-- Pacer & Third-Party Governance Pill & Workflow Progress Entry (Opt-in via Plugin Switch) -->
         <template v-if="pacerClientPrefs.pluginEnabled">
-          <template v-if="pacerSession?.connected && pacerSession.user">
+          <template v-if="activeCustomGovernancePlugin">
+            <button
+              class="header-toggle-btn pacer-header-wf-btn"
+              :title="`查看「${activeCustomGovernancePlugin.name}」工单列表与流程进度`"
+              @click="openPacerWorkflow('ALL')"
+            >
+              <span>流程进度</span>
+            </button>
+            <button
+              class="header-toggle-btn pacer-header-acct-btn"
+              :title="`当前第三方审核通道：${activeCustomGovernancePlugin.name} (${activeCustomGovernancePlugin.governanceProvider?.serverUrl}) · 点击管理或切换`"
+              @click="openPacerPluginHub('plugins')"
+            >
+              <span class="pacer-online-dot" />
+              <span class="pacer-acct-label">{{ activeCustomGovernancePlugin.name }}</span>
+            </button>
+          </template>
+          <template v-else-if="pacerSession?.connected && pacerSession.user">
             <button
               class="header-toggle-btn pacer-header-wf-btn"
               :class="{ 'has-pending': pacerPendingCount > 0 }"
@@ -8878,7 +9106,11 @@ onBeforeUnmount(() => {
               <button
                 class="icon-btn compact"
                 :disabled="busy || pacerQuickAuditing || !activeTab"
-                title="使用已连接的治理平台规则引擎校验当前 SQL（支持任意本地直连与托管连接）"
+                :title="
+                  activeCustomGovernancePlugin
+                    ? `使用「${activeCustomGovernancePlugin.name}」校验当前 SQL`
+                    : '使用已连接的治理平台规则引擎校验当前 SQL（支持任意本地直连与托管连接）'
+                "
                 @click="handleQuickServerAuditSql"
               >
                 {{ pacerQuickAuditing ? '校验中...' : '校验 SQL' }}
@@ -8887,7 +9119,11 @@ onBeforeUnmount(() => {
                 class="btn btn-sm"
                 style="color: var(--accent); border-color: rgba(0, 122, 255, 0.34); background: var(--accent-soft)"
                 :disabled="busy || pacerOneClickSubmitting || !activeTab"
-                title="自动填充默认变更说明/类型/回滚建议并一键提交审核（SIT/UAT 等非生产环境支持免审直通留痕）"
+                :title="
+                  activeCustomGovernancePlugin
+                    ? `按插件配置自动填充默认参数并一键提交至「${activeCustomGovernancePlugin.name}」`
+                    : '自动填充默认变更说明/类型/回滚建议并一键提交审核（SIT/UAT 等非生产环境支持免审直通留痕）'
+                "
                 @click="handleOneClickSubmitAudit"
               >
                 {{ pacerOneClickSubmitting ? '提交中...' : '⚡ 一键提审' }}
@@ -10430,8 +10666,8 @@ onBeforeUnmount(() => {
       :active-custom-plugin="activeCustomGovernancePlugin"
       @close="pacerTicketModalOpen = false"
       @submitted="handlePacerTicketSubmitted"
-      @custom-submitted="pacerTicketModalOpen = false"
-      @open-plugin-hub="openPacerPluginHub('policy')"
+      @custom-submitted="handleCustomPluginTicketSubmitted"
+      @open-plugin-hub="openPacerPluginHub('plugins')"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 
@@ -10446,7 +10682,7 @@ onBeforeUnmount(() => {
       @open-new-ticket="(payload) => openPacerTicketSubmit(payload)"
       @open-sql-in-editor="handleOpenTicketSqlInEditor"
       @open-server-modal="openPacerServerModal()"
-      @open-plugin-hub="openPacerPluginHub('policy')"
+      @open-plugin-hub="openPacerPluginHub(activeCustomGovernancePlugin ? 'plugins' : 'policy')"
       @sync-instances="handlePacerSyncInstances"
       @pending-count-updated="(cnt) => (pacerPendingCount = cnt)"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"

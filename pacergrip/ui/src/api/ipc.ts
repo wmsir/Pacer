@@ -1339,24 +1339,79 @@ export interface PluginSqlRule {
   message: string;
 }
 
+export interface GovernanceResponseMapping {
+  ticketIdPath?: string | null;
+  ticketUrlTemplate?: string | null;
+  messagePath?: string | null;
+  errorMessagePath?: string | null;
+  listItemsPath?: string | null;
+  itemIdPath?: string | null;
+  itemTitlePath?: string | null;
+  itemStatusPath?: string | null;
+  itemInstancePath?: string | null;
+  itemDbPath?: string | null;
+  itemEnvPath?: string | null;
+  itemSqlPath?: string | null;
+  itemCreatorPath?: string | null;
+  itemTimePath?: string | null;
+  auditViolationsPath?: string | null;
+  violationLevelPath?: string | null;
+  violationRulePath?: string | null;
+  violationMessagePath?: string | null;
+  instancesListPath?: string | null;
+  instanceIdPath?: string | null;
+  instanceNamePath?: string | null;
+  instanceDbTypePath?: string | null;
+  groupsListPath?: string | null;
+  groupIdPath?: string | null;
+  groupNamePath?: string | null;
+}
+
+export type GovernanceAuthType = 'login-token' | 'static-token' | 'api-key' | 'basic' | 'none';
+
 export interface GovernanceProviderConfig {
   kind: 'pacer' | 'http-webhook' | string;
+  preset?: 'pacer' | 'archery' | 'yearning' | 'sqle' | 'bytebase' | 'custom-http' | string | null;
   displayName: string;
   serverUrl: string;
+  webConsoleUrl?: string | null;
   tenantId?: string | null;
   allowInsecureLanHttp?: boolean;
+  authType?: GovernanceAuthType | string;
   loginPath?: string | null;
+  loginMethod?: string | null;
+  instancesPath?: string | null;
+  groupsPath?: string | null;
   auditPath?: string | null;
+  auditMethod?: string | null;
   submitPath?: string | null;
+  submitMethod?: string | null;
+  submitContentType?: 'json' | 'form' | string;
   listTicketsPath?: string | null;
+  listTicketsMethod?: string | null;
   recordChangePath?: string | null;
   authHeaderName?: string;
   authScheme?: string;
   tokenJsonPath?: string;
+  refreshTokenJsonPath?: string | null;
+  extraHeaders?: Record<string, string>;
+  loginBodyTemplate?: Record<string, unknown> | null;
+  auditBodyTemplate?: Record<string, unknown> | null;
+  submitBodyTemplate?: Record<string, unknown> | null;
+  recordBodyTemplate?: Record<string, unknown> | null;
+  defaultFields?: Record<string, unknown>;
+  responseMapping?: GovernanceResponseMapping | null;
   defaultReasonTemplate?: string | null;
   defaultTicketType?: string | null;
   autoApproveEnvs?: string[];
   autoRecordNonProdDirect?: boolean;
+}
+
+export function isThirdPartyGovernancePlugin(
+  plg: LocalPluginManifest | null | undefined,
+): plg is LocalPluginManifest {
+  if (!plg?.enabled || !plg.governanceProvider) return false;
+  return plg.governanceProvider.kind !== 'pacer';
 }
 
 export interface LocalPluginManifest {
@@ -1870,7 +1925,18 @@ export interface ClientChangeRecordInput {
 
 export interface CustomPluginInvokeInput {
   pluginId: string;
-  action: 'session' | 'login' | 'logout' | 'audit' | 'submit' | 'record_change' | 'list_tickets';
+  action:
+    | 'session'
+    | 'login'
+    | 'save_credentials'
+    | 'logout'
+    | 'probe'
+    | 'list_instances'
+    | 'list_groups'
+    | 'audit'
+    | 'submit'
+    | 'record_change'
+    | 'list_tickets';
   payload?: Record<string, unknown>;
 }
 

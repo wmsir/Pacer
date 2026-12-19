@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   getPacerManagedInfo,
+  isThirdPartyGovernancePlugin,
   openExternalUrl,
   pacerCustomPluginInvoke,
   pacerTicketAction,
@@ -15,6 +16,7 @@ import {
   type PacerTicketStatusCountsDto,
   type PacerTicketWorkbenchItemDto,
 } from '../api/ipc';
+import { getPresetBadgeLabel } from '../utils/governancePresets';
 
 const props = defineProps<{
   visible: boolean;
@@ -342,11 +344,8 @@ const operationLogs = computed<Array<Record<string, unknown>>>(() => {
   return Array.isArray(logs) ? (logs as Array<Record<string, unknown>>) : [];
 });
 
-const isCustomPluginMode = computed(
-  () =>
-    Boolean(props.activeCustomPlugin?.enabled) &&
-    props.activeCustomPlugin?.governanceProvider?.kind === 'http-webhook' &&
-    !props.session?.connected,
+const isCustomPluginMode = computed(() =>
+  isThirdPartyGovernancePlugin(props.activeCustomPlugin),
 );
 
 const isAnyChannelConnected = computed(
@@ -354,6 +353,20 @@ const isAnyChannelConnected = computed(
 );
 
 const customRawById = ref<Record<string, Record<string, unknown>>>({});
+const customTicketUrlById = ref<Record<string, string>>({});
+
+const selectedTicketExternalUrl = computed(() => {
+  if (isCustomPluginMode.value) {
+    if (selectedTicketId.value && customTicketUrlById.value[selectedTicketId.value]) {
+      return customTicketUrlById.value[selectedTicketId.value];
+    }
+    const gp = props.activeCustomPlugin?.governanceProvider;
+    return (gp?.webConsoleUrl || gp?.serverUrl || '').replace(/\/+$/, '');
+  }
+  const base = (props.session?.serverUrl || '').replace(/\/+$/, '');
+  if (!base) return '';
+  return selectedTicketId.value ? `${base}/tickets/${selectedTicketId.value}` : `${base}/tickets`;
+});
 
 // ==================== Data Fetching ====================
 
@@ -363,25 +376,40 @@ async function loadWorkbench(keepSelection = true) {
   listError.value = '';
   try {
     if (isCustomPluginMode.value && props.activeCustomPlugin) {
+      if (!props.activeCustomPlugin.governanceProvider?.listTicketsPath?.trim()) {
+        records.value = [];
+        totalRecords.value = 0;
+        totalPages.value = 1;
+        selectedTicketId.value = '';
+        detailRaw.value = null;
+        listError.value = `第三方平台「${props.activeCustomPlugin.name}」未配置工单列表接口路径（listTicketsPath），仍可直接点击右上角「+ 一键提交工单」按配置提交。`;
+        return;
+      }
       const resp = await pacerCustomPluginInvoke({
         pluginId: props.activeCustomPlugin.id,
         action: 'list_tickets',
       });
       const dataNode = (resp.data as Record<string, unknown> | unknown[] | undefined) ?? resp;
-      const arr = Array.isArray(dataNode)
-        ? dataNode
-        : Array.isArray((dataNode as Record<string, unknown>).records)
-          ? ((dataNode as Record<string, unknown>).records as unknown[])
-          : Array.isArray((dataNode as Record<string, unknown>).items)
-            ? ((dataNode as Record<string, unknown>).items as unknown[])
-            : Array.isArray((dataNode as Record<string, unknown>).list)
-              ? ((dataNode as Record<string, unknown>).list as unknown[])
-              : [];
+      const arr = Array.isArray(resp.records)
+        ? (resp.records as unknown[])
+        : Array.isArray(dataNode)
+          ? dataNode
+          : Array.isArray((dataNode as Record<string, unknown>).records)
+            ? ((dataNode as Record<string, unknown>).records as unknown[])
+            : Array.isArray((dataNode as Record<string, unknown>).results)
+              ? ((dataNode as Record<string, unknown>).results as unknown[])
+              : Array.isArray((dataNode as Record<string, unknown>).items)
+                ? ((dataNode as Record<string, unknown>).items as unknown[])
+                : Array.isArray((dataNode as Record<string, unknown>).list)
+                  ? ((dataNode as Record<string, unknown>).list as unknown[])
+                  : [];
       const rawMap: Record<string, Record<string, unknown>> = {};
-      const mapped: PacerTicketWorkbenchItemDto[] = arr.map((entry, idx) => {
+      const urlMap: Record<string, string> = {};
+      const mappedAll: PacerTicketWorkbenchItemDto[] = arr.map((entry, idx) => {
         const o = (entry ?? {}) as Record<string, unknown>;
         const id = String(o.id ?? o.ticketId ?? `ext-${idx + 1}`);
         rawMap[id] = o;
+        if (o.ticketUrl) urlMap[id] = String(o.ticketUrl);
         return {
           id,
           businessKey: o.businessKey ? String(o.businessKey) : id,
@@ -396,7 +424,7 @@ async function loadWorkbench(keepSelection = true) {
           reason: String(o.reason ?? o.title ?? ''),
           applicantName: String(o.applicantName ?? o.creator ?? '-'),
           workflowTemplateName: props.activeCustomPlugin?.name ?? '外部平台插件',
-          executionWindow: o.executionWindow ? String(o.executionWindow) : null,
+          executionWindow: o.rawStatus ? `源状态: ${String(o.rawStatus)}` : o.executionWindow ? String(o.executionWindow) : null,
           createTime: o.createTime ? String(o.createTime) : null,
           affectRows: o.affectRows !== undefined ? Number(o.affectRows) : null,
           currentStageIndex: 1,
@@ -413,23 +441,41 @@ async function loadWorkbench(keepSelection = true) {
         };
       });
       customRawById.value = rawMap;
+      customTicketUrlById.value = urlMap;
+      statusCounts.value = {
+        all: mappedAll.length,
+        mySubmit: mappedAll.length,
+        pendingMe: 0,
+        auditing: mappedAll.filter((m) => m.status === 'AUDITING' || m.status === 'PENDING_APPROVAL').length,
+        waitingExecution: mappedAll.filter((m) => m.status === 'APPROVED').length,
+        executing: mappedAll.filter((m) => m.status === 'EXECUTING').length,
+        executed: mappedAll.filter((m) => m.status === 'EXECUTED').length,
+        failed: mappedAll.filter((m) => m.status === 'FAILED' || m.status === 'EXECUTION_FAILED').length,
+        rejected: mappedAll.filter((m) => m.status === 'REJECTED').length,
+        terminated: mappedAll.filter((m) => m.status === 'TERMINATED').length,
+      };
+      const kw = keyword.value.trim().toLowerCase();
+      const mapped = mappedAll.filter((m) => {
+        if (statusFilter.value && m.status !== statusFilter.value) return false;
+        if (!kw) return true;
+        return (
+          m.id.toLowerCase().includes(kw) ||
+          (m.reason || '').toLowerCase().includes(kw) ||
+          (m.dbName || '').toLowerCase().includes(kw) ||
+          (m.instanceName || '').toLowerCase().includes(kw)
+        );
+      });
       records.value = mapped;
       totalRecords.value = mapped.length;
       totalPages.value = 1;
-      statusCounts.value = {
-        all: mapped.length,
-        mySubmit: mapped.length,
-        pendingMe: 0,
-        auditing: mapped.filter((m) => m.status === 'AUDITING' || m.status === 'PENDING_APPROVAL').length,
-        waitingExecution: mapped.filter((m) => m.status === 'APPROVED').length,
-        executing: mapped.filter((m) => m.status === 'EXECUTING').length,
-        executed: mapped.filter((m) => m.status === 'EXECUTED').length,
-        failed: mapped.filter((m) => m.status === 'FAILED' || m.status === 'EXECUTION_FAILED').length,
-        rejected: mapped.filter((m) => m.status === 'REJECTED').length,
-        terminated: mapped.filter((m) => m.status === 'TERMINATED').length,
-      };
       if (mapped.length > 0) {
-        await selectTicket(keepSelection && selectedTicketId.value && rawMap[selectedTicketId.value] ? selectedTicketId.value : mapped[0].id);
+        const focusId =
+          props.initialTicketId && mapped.some((m) => m.id === props.initialTicketId)
+            ? props.initialTicketId
+            : keepSelection && selectedTicketId.value && mapped.some((m) => m.id === selectedTicketId.value)
+              ? selectedTicketId.value
+              : mapped[0].id;
+        await selectTicket(focusId);
       } else {
         selectedTicketId.value = '';
         detailRaw.value = null;
@@ -704,9 +750,8 @@ function handleSubmitRollbackAsNewTicket() {
 }
 
 function handleOpenWebTicket() {
-  const base = (props.session?.serverUrl || '').replace(/\/+$/, '');
-  if (!base) return;
-  const url = selectedTicketId.value ? `${base}/tickets/${selectedTicketId.value}` : `${base}/tickets`;
+  const url = selectedTicketExternalUrl.value;
+  if (!url) return;
   void openExternalUrl(url);
 }
 </script>
@@ -717,8 +762,13 @@ function handleOpenWebTicket() {
       <!-- ==================== Top Header ==================== -->
       <div class="modal-header pacer-wf-header">
         <div class="pacer-wf-header-left">
-          <span class="pacer-wf-title">Pacer 审批与执行流程中心</span>
-          <span v-if="session?.user" class="pill pill-neutral">
+          <span class="pacer-wf-title">
+            {{ isCustomPluginMode ? `${activeCustomPlugin?.name} · 工单进度` : 'Pacer 审批与执行流程中心' }}
+          </span>
+          <span v-if="isCustomPluginMode" class="pill pill-dev">
+            {{ getPresetBadgeLabel(activeCustomPlugin?.governanceProvider) }}
+          </span>
+          <span v-else-if="session?.user" class="pill pill-neutral">
             {{ session.user.realName || session.user.username }}
             <template v-if="session.user.isAdmin"> · 管理员</template>
             <template v-else-if="session.user.isDba"> · DBA</template>
@@ -739,14 +789,14 @@ function handleOpenWebTicket() {
           <button class="btn btn-sm" @click="emit('open-plugin-hub')">
             插件与免审策略
           </button>
-          <button class="btn btn-sm" @click="emit('sync-instances')">
+          <button v-if="!isCustomPluginMode" class="btn btn-sm" @click="emit('sync-instances')">
             同步托管库
           </button>
           <button class="btn btn-sm" :disabled="loadingList" @click="loadWorkbench(true)">
             {{ loadingList ? '刷新中...' : '刷新' }}
           </button>
-          <button v-if="session?.serverUrl" class="btn btn-sm" @click="handleOpenWebTicket">
-            Web 详情 ↗
+          <button v-if="selectedTicketExternalUrl" class="btn btn-sm" @click="handleOpenWebTicket">
+            {{ isCustomPluginMode ? '在第三方平台打开 ↗' : 'Web 详情 ↗' }}
           </button>
           <button class="icon-btn compact" title="关闭" @click="emit('close')">×</button>
         </div>
