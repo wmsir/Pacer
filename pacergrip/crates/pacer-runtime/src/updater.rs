@@ -4,7 +4,7 @@ use std::time::Duration;
 use pacer_core::update_check::{
     compare_semver, detect_local_ipv4, is_update_available, load_or_create_install_id,
     normalize_update_server_url, normalize_version_str, validate_external_download_url,
-    DEFAULT_UPDATE_SERVER_URL, GITHUB_RELEASES_API_URL, GITHUB_RELEASES_PAGE_URL,
+    DEFAULT_UPDATE_SERVER_URL, OFFICIAL_DOWNLOAD_PAGE_URL, OFFICIAL_MANIFEST_URL,
 };
 use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
@@ -69,13 +69,13 @@ struct ServerCheckData {
 }
 
 #[derive(Debug, Deserialize)]
-struct GitHubReleaseItem {
+struct OfficialManifestPayload {
+    version: Option<String>,
     tag_name: Option<String>,
-    html_url: Option<String>,
-    body: Option<String>,
+    download_url: Option<String>,
+    notes: Option<String>,
     published_at: Option<String>,
-    draft: Option<bool>,
-    prerelease: Option<bool>,
+    pub_date: Option<String>,
 }
 
 fn current_platform_os() -> &'static str {
@@ -166,36 +166,36 @@ async fn query_server_check_update(
         .ok_or_else(|| "服务器响应缺少 data 字段".to_string())
 }
 
-async fn query_github_fallback(current_version: &str) -> Result<GitHubReleaseItem, String> {
-    let client = build_http_client(GITHUB_RELEASES_API_URL)?;
+async fn query_official_manifest_fallback(
+    current_version: &str,
+) -> Result<OfficialManifestPayload, String> {
+    let client = build_http_client(OFFICIAL_MANIFEST_URL)?;
     let user_agent = format!("Pacer-Desktop/{current_version}");
     let resp = client
-        .get(GITHUB_RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
+        .get(OFFICIAL_MANIFEST_URL)
+        .header("Accept", "application/json")
         .header("User-Agent", user_agent)
         .send()
         .await
-        .map_err(|e| format!("请求 GitHub Releases 失败: {e}"))?;
+        .map_err(|e| format!("请求官方更新清单失败: {e}"))?;
 
     let status = resp.status();
     let bytes = read_bounded_body(resp, MAX_UPDATE_RESPONSE_BYTES).await?;
     if !status.is_success() {
-        return Err(format!("GitHub API 返回状态 {}", status.as_u16()));
+        return Err(format!("官方更新清单返回状态 {}", status.as_u16()));
     }
 
-    let items: Vec<GitHubReleaseItem> = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("解析 GitHub Releases JSON 失败: {e}"))?;
-    for item in items {
-        if item.draft.unwrap_or(false) || item.prerelease.unwrap_or(false) {
-            continue;
-        }
-        let tag = item.tag_name.as_deref().unwrap_or("");
-        if tag.to_ascii_lowercase().starts_with("pacer-v") && !normalize_version_str(tag).is_empty()
-        {
-            return Ok(item);
-        }
+    let payload: OfficialManifestPayload = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("解析官方更新清单 JSON 失败: {e}"))?;
+    let ver = payload
+        .version
+        .as_deref()
+        .or(payload.tag_name.as_deref())
+        .unwrap_or("");
+    if normalize_version_str(ver).is_empty() {
+        return Err("官方更新清单中未包含有效版本号".to_string());
     }
-    Err("未在 GitHub Releases 找到有效的 pacer-v* 正式发布".to_string())
+    Ok(payload)
 }
 
 pub async fn check_app_update(
@@ -229,7 +229,7 @@ pub async fn check_app_update(
                 min_version: "0.0.0".to_string(),
                 has_update: false,
                 force_update: false,
-                download_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+                download_url: OFFICIAL_DOWNLOAD_PAGE_URL.to_string(),
                 release_notes: String::new(),
                 published_at: String::new(),
                 source: "offline".to_string(),
@@ -282,8 +282,8 @@ pub async fn check_app_update(
             });
             let download_url = data
                 .download_url
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string());
+                .filter(|u| !u.trim().is_empty() && validate_external_download_url(u).is_ok())
+                .unwrap_or_else(|| OFFICIAL_DOWNLOAD_PAGE_URL.to_string());
 
             UpdateCheckResultDto {
                 current_version,
@@ -304,17 +304,21 @@ pub async fn check_app_update(
                 error: None,
             }
         }
-        Err(server_err) => match query_github_fallback(&current_version).await {
-            Ok(gh) => {
-                let tag = gh.tag_name.as_deref().unwrap_or("");
-                let latest_version = normalize_version_str(tag);
+        Err(server_err) => match query_official_manifest_fallback(&current_version).await {
+            Ok(manifest) => {
+                let raw_ver = manifest
+                    .version
+                    .as_deref()
+                    .or(manifest.tag_name.as_deref())
+                    .unwrap_or("");
+                let latest_version = normalize_version_str(raw_ver);
                 let has_update = is_update_available(&current_version, &latest_version);
-                let download_url = gh
-                    .html_url
-                    .filter(|u| !u.trim().is_empty())
-                    .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string());
-                let notes = gh
-                    .body
+                let download_url = manifest
+                    .download_url
+                    .filter(|u| !u.trim().is_empty() && validate_external_download_url(u).is_ok())
+                    .unwrap_or_else(|| OFFICIAL_DOWNLOAD_PAGE_URL.to_string());
+                let notes = manifest
+                    .notes
                     .unwrap_or_default()
                     .chars()
                     .take(1200)
@@ -328,24 +332,24 @@ pub async fn check_app_update(
                     force_update: false,
                     download_url,
                     release_notes: notes,
-                    published_at: gh.published_at.unwrap_or_default(),
-                    source: "github-fallback".to_string(),
+                    published_at: manifest.published_at.or(manifest.pub_date).unwrap_or_default(),
+                    source: "official-mirror".to_string(),
                     server_reported: false,
                     server_url: normalized_server_url,
                     reported_ip: None,
                     local_ip,
                     install_id,
                     checked_at,
-                    error: Some(format!("服务端未就绪或不可达（已回退 GitHub 检测）: {server_err}")),
+                    error: Some(format!("主更新接口暂不可达，已切换官网高速清单检测: {server_err}")),
                 }
             }
-            Err(gh_err) => UpdateCheckResultDto {
+            Err(mirror_err) => UpdateCheckResultDto {
                 current_version: current_version.clone(),
                 latest_version: current_version,
                 min_version: "0.0.0".to_string(),
                 has_update: false,
                 force_update: false,
-                download_url: GITHUB_RELEASES_PAGE_URL.to_string(),
+                download_url: OFFICIAL_DOWNLOAD_PAGE_URL.to_string(),
                 release_notes: String::new(),
                 published_at: String::new(),
                 source: "offline".to_string(),
@@ -355,7 +359,7 @@ pub async fn check_app_update(
                 local_ip,
                 install_id,
                 checked_at,
-                error: Some(format!("{server_err}; {gh_err}")),
+                error: Some(format!("{server_err}; {mirror_err}")),
             },
         },
     }

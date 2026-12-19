@@ -50,7 +50,7 @@ public class ClientVersionServiceTest {
     @Test
     void testCheckAndRecordStartupOfflineMode() {
         ClientVersionService service = new ClientVersionService(null, new ObjectMapper());
-        service.configureForTest("0.10.6", "0.10.0", "https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.6", false);
+        service.configureForTest("0.10.6", "0.10.0", "https://fwpt.cn/pacer/guide#desktop-ide", false);
 
         ClientCheckRequest req = new ClientCheckRequest();
         req.setApp("pacer-desktop");

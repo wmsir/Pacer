@@ -115,7 +115,7 @@ impl BridgeRuntime {
         cache_dir: PathBuf,
     ) -> Result<Self, String> {
         pacer_drivers::ensure_tls_provider();
-        let rt = Runtime::new().map_err(|e| format!("初始化 Tokio 运行时失败: {e}"))?;
+        let rt = Runtime::new().map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
         let _ = std::fs::create_dir_all(&data_dir);
         for sub in ["consoles", "plugins", "docs", "exports"] {
             let _ = std::fs::create_dir_all(data_dir.join(sub));

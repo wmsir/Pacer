@@ -10261,7 +10261,7 @@ onBeforeUnmount(() => {
                 margin-bottom: 8px;
               "
             >
-              <div style="font-weight: 600; margin-bottom: 6px">Rust 内核 Trait 扩展接口（默认内置）</div>
+              <div style="font-weight: 600; margin-bottom: 6px">内置核心扩展能力（默认启用）</div>
               <div
                 style="
                   font-family: var(--font-mono);
@@ -10867,7 +10867,7 @@ onBeforeUnmount(() => {
             <template v-if="ohosLegalTab === 'summary'">
               <strong>Pacer 鸿蒙原生数据库 IDE（包名：cn.fwpt.pacer）</strong>
               {{ '\n' }}运营主体：fwpt.cn（陕ICP备2026025219号-1）
-              {{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 原生 Rust N-API 数据库引擎
+              {{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 原生本地数据库引擎
 
               {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在鸿蒙应用沙箱中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
               {{ '\n' }}2. 最小必要权限：仅声明基础网络访问权限（INTERNET / GET_NETWORK_INFO），不申请定位、通讯录、相机、麦克风、剪贴板后台监听或广告标识符（OAID）。
@@ -10880,7 +10880,7 @@ onBeforeUnmount(() => {
               本应用（包名：cn.fwpt.pacer）由 fwpt.cn（网站备案号：陕ICP备2026025219号-1）研发与运营。
 
               二、本地数据处理与最小必要联网
-              1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您设备的应用沙箱目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过 Rust 原生驱动直接与您指定的目标数据库通信。
+              1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您设备的应用沙箱目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过内置本地直连引擎直接与您指定的目标数据库通信。
               2. 文件选择与导出：仅在您主动触发打开或导出 .sql / .md / .dbp / .xlsx / .csv / .json 文件时调用鸿蒙系统 DocumentViewPicker，仅访问您单次明确授权的文件。
               3. 版本检查（可选）：若您开启自动检查更新或手动点击检查更新，应用仅发送当前版本号、操作系统与架构信息以检测新版本，不上传任何数据库凭据、SQL 或业务表数据。
 

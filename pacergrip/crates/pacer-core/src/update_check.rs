@@ -4,9 +4,8 @@ use std::path::Path;
 use url::{Host, Url};
 
 pub const DEFAULT_UPDATE_SERVER_URL: &str = "https://fwpt.cn/pacer/api";
-pub const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/wmsir/Pacer/releases?per_page=10";
-pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/wmsir/Pacer/releases";
+pub const OFFICIAL_MANIFEST_URL: &str = "https://fwpt.cn/downloads/pacer/latest.json";
+pub const OFFICIAL_DOWNLOAD_PAGE_URL: &str = "https://fwpt.cn/pacer/guide#desktop-ide";
 
 pub fn normalize_version_str(raw: &str) -> String {
     let mut s = raw.trim();
@@ -148,12 +147,7 @@ pub fn validate_external_download_url(raw: &str) -> Result<String, String> {
         .host_str()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let path = parsed.path();
-    let allowed = if host == "github.com" {
-        path == "/wmsir/Pacer" || path.starts_with("/wmsir/Pacer/")
-    } else {
-        host == "fwpt.cn" || host.ends_with(".fwpt.cn")
-    };
+    let allowed = host == "fwpt.cn" || host.ends_with(".fwpt.cn");
 
     if !allowed {
         return Err(format!("不在受信任官方发布域名白名单中: {host}"));
@@ -240,15 +234,12 @@ mod tests {
 
     #[test]
     fn test_validate_external_download_url_allowlist() {
-        assert!(validate_external_download_url(
-            "https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.6"
-        )
-        .is_ok());
-        assert!(validate_external_download_url("https://fwpt.cn/pacer/download").is_ok());
+        assert!(validate_external_download_url("https://fwpt.cn/pacer/guide#desktop-ide").is_ok());
+        assert!(validate_external_download_url("https://fwpt.cn/downloads/pacer/Pacer-latest-windows-x64-setup.exe").is_ok());
         assert!(validate_external_download_url("https://dl.fwpt.cn/pacer.exe").is_ok());
-        assert!(validate_external_download_url("http://github.com/wmsir/Pacer").is_err());
-        assert!(validate_external_download_url("https://github.com/evil/repo").is_err());
-        assert!(validate_external_download_url("https://github.com/wmsir/Pacer & calc").is_err());
+        assert!(validate_external_download_url("http://fwpt.cn/pacer/guide").is_err());
+        assert!(validate_external_download_url("https://example.com/evil").is_err());
+        assert!(validate_external_download_url("https://fwpt.cn/pacer & calc").is_err());
     }
 
     #[test]

@@ -1316,7 +1316,7 @@ export interface UpdateCheckResultDto {
   downloadUrl: string;
   releaseNotes: string;
   publishedAt: string;
-  source: 'server' | 'github-fallback' | 'offline' | string;
+  source: 'server' | 'official-mirror' | 'offline' | string;
   serverReported: boolean;
   serverUrl: string;
   reportedIp?: string | null;

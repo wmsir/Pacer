@@ -30,7 +30,7 @@ import java.util.regex.Pattern;
 /**
  * 桌面端启动版本检测与使用者 IP 终端上报服务
  * <p>
- * 1. 对外提供最新版本信息，支持本地配置与 GitHub Releases 元数据缓存同步；
+ * 1. 对外提供最新版本信息，支持本地配置与官方站内分发清单缓存同步；
  * 2. 在客户端启动或手动检查更新时，安全提取真实出口 IP（X-Real-IP / X-Forwarded-For / RemoteAddr），
  *    写入 client_startup_log 及 sys_audit_log（兼容现有全平台审计轨迹大屏）。
  * </p>
@@ -40,9 +40,9 @@ import java.util.regex.Pattern;
 public class ClientVersionService {
 
     private static final Pattern SAFE_IP_PATTERN = Pattern.compile("^[0-9a-fA-F.:%-]{1,64}$");
-    private static final Pattern SAFE_GITHUB_REPO_PATTERN = Pattern.compile("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$");
-    private static final int MAX_GITHUB_RESPONSE_BYTES = 512 * 1024;
-    private static final String DEFAULT_DOWNLOAD_URL = "https://github.com/wmsir/Pacer/releases/tag/pacer-v0.10.7";
+    private static final int MAX_MANIFEST_RESPONSE_BYTES = 512 * 1024;
+    private static final String DEFAULT_MANIFEST_URL = "https://fwpt.cn/downloads/pacer/latest.json";
+    private static final String DEFAULT_DOWNLOAD_URL = "https://fwpt.cn/pacer/guide#desktop-ide";
     private static final String DEFAULT_RELEASE_NOTES =
             "Pacer v0.10.7 更新：全新类苹果极简无小图标 UI 重构、整页批量修改列值与主键唯一性 SQL 预览、指定 SQL 归档至文档、全链路前端性能优化。";
 
@@ -69,17 +69,14 @@ public class ClientVersionService {
     @Value("${wmdb.client.release-notes:" + DEFAULT_RELEASE_NOTES + "}")
     private String configuredReleaseNotes = DEFAULT_RELEASE_NOTES;
 
-    @Value("${wmdb.client.github-repo:wmsir/Pacer}")
-    private String githubRepo = "wmsir/Pacer";
+    @Value("${wmdb.client.manifest-url:" + DEFAULT_MANIFEST_URL + "}")
+    private String officialManifestUrl = DEFAULT_MANIFEST_URL;
 
-    @Value("${wmdb.client.github-tag-prefix:pacer-v}")
-    private String githubTagPrefix = "pacer-v";
-
-    @Value("${wmdb.client.github-sync-enabled:true}")
-    private boolean githubSyncEnabled = true;
+    @Value("${wmdb.client.github-sync-enabled:false}")
+    private boolean remoteSyncEnabled = false;
 
     @Value("${wmdb.client.github-cache-seconds:600}")
-    private long githubCacheSeconds = 600L;
+    private long remoteCacheSeconds = 600L;
 
     @Autowired
     public ClientVersionService(@Autowired(required = false) JdbcTemplate jdbcTemplate,
@@ -91,11 +88,11 @@ public class ClientVersionService {
     /**
      * 用于离线单元测试或显式配置覆盖
      */
-    public void configureForTest(String latestVersion, String minVersion, String downloadUrl, boolean githubSyncEnabled) {
+    public void configureForTest(String latestVersion, String minVersion, String downloadUrl, boolean remoteSyncEnabled) {
         this.configuredLatestVersion = sanitizeVersionOrDefault(latestVersion, "0.10.7");
         this.configuredMinVersion = sanitizeVersionOrDefault(minVersion, "0.0.0");
         this.configuredDownloadUrl = sanitizeToken(downloadUrl, 512, DEFAULT_DOWNLOAD_URL);
-        this.githubSyncEnabled = githubSyncEnabled;
+        this.remoteSyncEnabled = remoteSyncEnabled;
         this.cachedRelease = null;
     }
 
@@ -452,39 +449,39 @@ public class ClientVersionService {
         String baseUrl = sanitizeToken(configuredDownloadUrl, 512, DEFAULT_DOWNLOAD_URL);
         String baseNotes = sanitizeToken(configuredReleaseNotes, 1200, DEFAULT_RELEASE_NOTES);
 
-        if (!githubSyncEnabled || !SAFE_GITHUB_REPO_PATTERN.matcher(githubRepo.trim()).matches()) {
+        if (!remoteSyncEnabled || officialManifestUrl == null || !officialManifestUrl.trim().startsWith("https://")) {
             return new LatestVersionInfo(baseLatest, baseMin, baseUrl, baseNotes, "");
         }
 
         long nowEpoch = Instant.now().getEpochSecond();
         CachedRelease snapshot = this.cachedRelease;
-        if (snapshot != null && (nowEpoch - snapshot.fetchedAtEpochSec) < Math.max(30L, githubCacheSeconds)) {
+        if (snapshot != null && (nowEpoch - snapshot.fetchedAtEpochSec) < Math.max(30L, remoteCacheSeconds)) {
             return snapshot.info;
         }
 
         synchronized (refreshLock) {
             snapshot = this.cachedRelease;
-            if (snapshot != null && (nowEpoch - snapshot.fetchedAtEpochSec) < Math.max(30L, githubCacheSeconds)) {
+            if (snapshot != null && (nowEpoch - snapshot.fetchedAtEpochSec) < Math.max(30L, remoteCacheSeconds)) {
                 return snapshot.info;
             }
-            LatestVersionInfo resolved = fetchGitHubReleaseOrFallback(baseLatest, baseMin, baseUrl, baseNotes);
+            LatestVersionInfo resolved = fetchOfficialManifestOrFallback(baseLatest, baseMin, baseUrl, baseNotes);
             this.cachedRelease = new CachedRelease(nowEpoch, resolved);
             return resolved;
         }
     }
 
-    private LatestVersionInfo fetchGitHubReleaseOrFallback(
+    private LatestVersionInfo fetchOfficialManifestOrFallback(
             String baseLatest,
             String baseMin,
             String baseUrl,
             String baseNotes
     ) {
         try {
-            String apiUrl = "https://api.github.com/repos/" + githubRepo.trim() + "/releases?per_page=10";
+            String apiUrl = officialManifestUrl.trim();
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(apiUrl))
                     .timeout(Duration.ofSeconds(4))
-                    .header("Accept", "application/vnd.github+json")
+                    .header("Accept", "application/json")
                     .header("User-Agent", "Pacer-Server-UpdateSync")
                     .GET()
                     .build();
@@ -494,38 +491,28 @@ public class ClientVersionService {
                 return new LatestVersionInfo(baseLatest, baseMin, baseUrl, baseNotes, "");
             }
             byte[] rawBytes = response.body();
-            if (rawBytes.length > MAX_GITHUB_RESPONSE_BYTES) {
+            if (rawBytes.length > MAX_MANIFEST_RESPONSE_BYTES) {
                 return new LatestVersionInfo(baseLatest, baseMin, baseUrl, baseNotes, "");
             }
             String json = new String(rawBytes, StandardCharsets.UTF_8);
             JsonNode root = objectMapper.readTree(json);
-            if (!root.isArray()) {
+            if (!root.isObject()) {
                 return new LatestVersionInfo(baseLatest, baseMin, baseUrl, baseNotes, "");
             }
-            String prefix = githubTagPrefix != null ? githubTagPrefix.trim().toLowerCase(Locale.ROOT) : "pacer-v";
-            for (JsonNode item : root) {
-                if (item.path("draft").asBoolean(false) || item.path("prerelease").asBoolean(false)) {
-                    continue;
-                }
-                String tag = item.path("tag_name").asText("");
-                if (tag.isEmpty() || (!prefix.isEmpty() && !tag.toLowerCase(Locale.ROOT).startsWith(prefix))) {
-                    continue;
-                }
-                String ghVersion = normalizeVersionString(tag);
-                if (ghVersion.isEmpty()) {
-                    continue;
-                }
-                // 仅当 GitHub 版本不低于本地配置版本时采用 GitHub 结果
-                if (compareSemver(ghVersion, baseLatest) >= 0) {
-                    String htmlUrl = sanitizeToken(item.path("html_url").asText(baseUrl), 512, baseUrl);
-                    String body = sanitizeReleaseBody(item.path("body").asText(baseNotes));
-                    String publishedAt = sanitizeToken(item.path("published_at").asText(""), 64, "");
-                    return new LatestVersionInfo(ghVersion, baseMin, htmlUrl, body.isEmpty() ? baseNotes : body, publishedAt);
-                }
-                break;
+            String rawVer = root.path("version").asText(root.path("tag_name").asText(""));
+            String remoteVersion = normalizeVersionString(rawVer);
+            if (remoteVersion.isEmpty()) {
+                return new LatestVersionInfo(baseLatest, baseMin, baseUrl, baseNotes, "");
+            }
+            // 仅当远端版本不低于本地配置版本时更新版本号与发布说明，下载地址始终保持官方站内页面
+            if (compareSemver(remoteVersion, baseLatest) >= 0) {
+                String body = sanitizeReleaseBody(root.path("notes").asText(root.path("body").asText(baseNotes)));
+                String publishedAt = sanitizeToken(
+                        root.path("published_at").asText(root.path("pub_date").asText("")), 64, "");
+                return new LatestVersionInfo(remoteVersion, baseMin, baseUrl, body.isEmpty() ? baseNotes : body, publishedAt);
             }
         } catch (Exception e) {
-            log.debug("[ClientVersionService] GitHub Release 同步回退到本地配置: {}", e.getMessage());
+            log.debug("[ClientVersionService] 官方更新清单同步回退到本地配置: {}", e.getMessage());
         }
         return new LatestVersionInfo(baseLatest, baseMin, baseUrl, baseNotes, "");
     }

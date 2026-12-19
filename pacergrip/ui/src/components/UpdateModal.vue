@@ -56,7 +56,7 @@ const statusLabel = computed(() => {
 const sourceLabel = computed(() => {
   const src = props.result?.source;
   if (src === 'server') return 'Pacer 服务器接口';
-  if (src === 'github-fallback') return 'GitHub Releases 回退源';
+  if (src === 'official-mirror') return '官网高速更新清单';
   if (src === 'offline') return '离线 / 连接失败';
   return '-';
 });
