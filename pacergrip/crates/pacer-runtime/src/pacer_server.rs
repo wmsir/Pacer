@@ -1494,11 +1494,10 @@ fn extract_json_value<'a>(val: &'a serde_json::Value, path: &str) -> Option<&'a 
     for seg in trimmed.split('.').map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(obj) = cur.as_object() {
             cur = obj.get(seg)?;
-        } else if let Some(arr) = cur.as_array() {
+        } else {
+            let arr = cur.as_array()?;
             let idx = seg.parse::<usize>().ok()?;
             cur = arr.get(idx)?;
-        } else {
-            return None;
         }
     }
     Some(cur)
