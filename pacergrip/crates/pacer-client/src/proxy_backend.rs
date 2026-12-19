@@ -190,7 +190,7 @@ impl DbBackend for PacerProxyBackend {
         };
         let res = self
             .client
-            .execute_query_with_timeout(&payload, req.timeout_sec)
+            .execute_query_with_timeout(&payload, req.timeout_sec.map(u64::from))
             .await?;
 
         let columns = res.columns;

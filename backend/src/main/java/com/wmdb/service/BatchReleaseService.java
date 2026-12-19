@@ -140,7 +140,7 @@ public class BatchReleaseService {
             return;
         }
         String uname = user.getUsername() != null ? user.getUsername().trim() : "";
-        if (job.getCreator() != null && job.getCreator().trim().equalsIgnoreCase(uname)) {
+        if (job.getCreatedBy() != null && job.getCreatedBy().trim().equalsIgnoreCase(uname)) {
             return;
         }
         throw new BusinessException("A0403", "无权" + action + "他人发起的批量发布任务");
@@ -152,7 +152,7 @@ public class BatchReleaseService {
                 .orderByDesc("created_at")
                 .last("LIMIT 50");
         if (!isBatchAdminOrDba(user) && user != null && user.getUsername() != null) {
-            qw.eq("creator", user.getUsername().trim());
+            qw.eq("created_by", user.getUsername().trim());
         }
         List<BatchReleaseJob> jobs = jobMapper.selectList(qw);
         List<Map<String, Object>> out = new ArrayList<>();
