@@ -3755,6 +3755,11 @@ pub struct GovernanceResponseMapping {
     pub message_path: Option<String>,
     #[serde(default)]
     pub error_message_path: Option<String>,
+    /// Optional business-level status code check for platforms returning HTTP 200 on failure (e.g. SQLE code=0, Yearning code=1200)
+    #[serde(default)]
+    pub success_code_path: Option<String>,
+    #[serde(default)]
+    pub success_code_values: Vec<String>,
     #[serde(default)]
     pub list_items_path: Option<String>,
     #[serde(default)]
@@ -3825,6 +3830,9 @@ pub struct GovernanceProviderConfig {
     pub login_path: Option<String>,
     #[serde(default)]
     pub login_method: Option<String>,
+    /// Optional token refresh endpoint (e.g. Archery "/api/auth/token/refresh/")
+    #[serde(default)]
+    pub refresh_path: Option<String>,
     #[serde(default)]
     pub instances_path: Option<String>,
     #[serde(default)]
@@ -3844,6 +3852,9 @@ pub struct GovernanceProviderConfig {
     pub list_tickets_path: Option<String>,
     #[serde(default)]
     pub list_tickets_method: Option<String>,
+    /// Optional single-ticket detail endpoint (e.g. Archery "/api/v1/workflow/{{ticketId}}/")
+    #[serde(default)]
+    pub ticket_detail_path: Option<String>,
     #[serde(default)]
     pub record_change_path: Option<String>,
     /// Auth header formatting for external HTTP plugins
@@ -3862,6 +3873,8 @@ pub struct GovernanceProviderConfig {
     #[serde(default)]
     pub login_body_template: Option<serde_json::Value>,
     #[serde(default)]
+    pub refresh_body_template: Option<serde_json::Value>,
+    #[serde(default)]
     pub audit_body_template: Option<serde_json::Value>,
     #[serde(default)]
     pub submit_body_template: Option<serde_json::Value>,
@@ -3870,6 +3883,9 @@ pub struct GovernanceProviderConfig {
     /// Configured default field values for one-click submission (e.g. Archery groupId, instanceId, isBackup, syntaxType, projectName, reviewers)
     #[serde(default)]
     pub default_fields: HashMap<String, serde_json::Value>,
+    /// Per-local-connection target overrides keyed by local profileId (e.g. { "prof-1": { "instanceId": 12, "groupId": 7 } })
+    #[serde(default)]
+    pub connection_bindings: HashMap<String, serde_json::Value>,
     /// Declarative response mapping for ticket IDs, ticket URLs, audit violations, instances, groups & ticket lists
     #[serde(default)]
     pub response_mapping: Option<GovernanceResponseMapping>,
@@ -4137,6 +4153,61 @@ pub async fn save_governance_plugin_cmd(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+pub async fn delete_local_plugin_cmd(
+    state: &AppState,
+    plugin_id: String,
+) -> Result<Vec<LocalPluginManifest>, String> {
+    let plugins_root = state.storage_dir.join("plugins");
+    let pid_for_fs = plugin_id.clone();
+    let next_list = tokio::task::spawn_blocking(move || {
+        let list = scan_plugins_dir(&plugins_root);
+        let target = list
+            .into_iter()
+            .find(|p| p.id == pid_for_fs)
+            .ok_or_else(|| format!("未找到插件: {pid_for_fs}"))?;
+        let canon_root = canonicalize_existing_path(&plugins_root).map_err(map_err)?;
+        let manifest_path =
+            canonicalize_existing_path(Path::new(&target.manifest_path)).map_err(map_err)?;
+        if !is_path_within_any_root(&manifest_path, &[canon_root.clone()]) {
+            return Err("安全限制：插件路径越界，拒绝删除".to_string());
+        }
+        if let Some(parent) = manifest_path.parent() {
+            if parent != canon_root && is_path_within_any_root(parent, &[canon_root]) {
+                std::fs::remove_dir_all(parent).map_err(|e| format!("删除插件目录失败: {e}"))?;
+            } else {
+                std::fs::remove_file(&manifest_path)
+                    .map_err(|e| format!("删除插件清单失败: {e}"))?;
+            }
+        }
+        Ok::<Vec<LocalPluginManifest>, String>(scan_plugins_dir(&plugins_root))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Scrub any encrypted vault credentials stored for this plugin
+    let keys_to_remove = [
+        format!("__pacer_plugin_token_{plugin_id}__"),
+        format!("__pacer_plugin_refresh_{plugin_id}__"),
+        format!("__pacer_plugin_user_{plugin_id}__"),
+    ];
+    let mut changed = false;
+    if let (Ok(mut mem), Ok(mut persisted)) =
+        (state.passwords.write(), state.persisted_passwords.write())
+    {
+        for key in &keys_to_remove {
+            if persisted.remove(key).is_some() {
+                changed = true;
+            }
+            mem.remove(key);
+        }
+    }
+    if changed {
+        let _ = state.persist_vault();
+    }
+
+    Ok(next_list)
 }
 
 #[derive(Debug, Clone, Serialize)]

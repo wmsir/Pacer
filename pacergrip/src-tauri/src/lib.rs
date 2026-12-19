@@ -174,7 +174,10 @@ fn build_macos_menu<R: tauri::Runtime>(
         ],
     )?;
 
-    Menu::with_items(app_handle, &[&app_menu, &edit_menu, &view_menu, &window_menu])
+    Menu::with_items(
+        app_handle,
+        &[&app_menu, &edit_menu, &view_menu, &window_menu],
+    )
 }
 
 fn has_portable_marker(exe_dir: Option<&Path>, workspace_dir: &Path) -> bool {
@@ -355,6 +358,7 @@ pub fn run() {
             commands::pacer_kill_session_cmd,
             commands::toggle_local_plugin_cmd,
             commands::save_governance_plugin_cmd,
+            commands::delete_local_plugin_cmd,
             commands::pacer_get_client_prefs_cmd,
             commands::pacer_save_client_prefs_cmd,
             commands::pacer_get_non_prod_policy_cmd,

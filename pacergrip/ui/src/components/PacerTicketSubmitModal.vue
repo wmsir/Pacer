@@ -11,8 +11,10 @@ import {
   pacerRecordChange,
   pacerSubmitTicket,
   parsePacerError,
+  saveGovernancePlugin,
   type ConnectionProfile,
   type DatabaseMeta,
+  type DirectConfig,
   type LocalPluginManifest,
   type NonProdGovernancePolicyDto,
   type PacerClientPrefsDto,
@@ -27,6 +29,7 @@ import {
 import {
   getExtraFieldSpecsForProvider,
   getPresetBadgeLabel,
+  resolvePluginFieldsForConnection,
 } from '../utils/governancePresets';
 
 export interface PacerTicketDraftContext {
@@ -69,6 +72,7 @@ const emit = defineEmits<{
     },
   ): void;
   (e: 'open-plugin-hub'): void;
+  (e: 'plugins-updated', plugins: LocalPluginManifest[]): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
 }>();
 
@@ -97,11 +101,14 @@ const auditChecked = ref(false);
 const dryRunResult = ref<PacerDryRunResultDto | null>(null);
 const workflowPreview = ref<Record<string, unknown> | null>(null);
 
-// Third-party platform dynamic extra fields & remote discovery
+// Third-party platform dynamic extra fields, remote discovery, binding memory & live payload preview
 const customExtraFields = reactive<Record<string, unknown>>({});
 const remoteInstances = ref<Array<{ id: string; name: string; dbType?: string }>>([]);
 const remoteGroups = ref<Array<{ id: string; name: string }>>([]);
 const loadingRemoteMeta = ref(false);
+const rememberConnectionBinding = ref(true);
+const customRequestPreview = ref<Record<string, unknown> | null>(null);
+const loadingRequestPreview = ref(false);
 
 const isCustomWebhookActive = computed(() =>
   isThirdPartyGovernancePlugin(props.activeCustomPlugin),
@@ -214,14 +221,56 @@ function resetCustomExtraFields() {
   for (const k of Object.keys(customExtraFields)) {
     delete customExtraFields[k];
   }
+  customRequestPreview.value = null;
   const gp = props.activeCustomPlugin?.governanceProvider;
   if (!gp) return;
-  for (const [k, v] of Object.entries(gp.defaultFields ?? {})) {
+  const merged = resolvePluginFieldsForConnection(gp, props.draft?.sourceProfile?.id ?? null);
+  for (const [k, v] of Object.entries(merged)) {
     customExtraFields[k] = v;
   }
   // Auto-align Archery syntaxType with detected ticketType (DDL=1, DML=2)
   if (gp.preset === 'archery') {
     customExtraFields.syntaxType = ticketType.value === 'DDL_CHANGE' ? 1 : 2;
+  }
+}
+
+async function handleToggleRequestPreview() {
+  if (!isCustomWebhookActive.value || !props.activeCustomPlugin) return;
+  if (customRequestPreview.value) {
+    customRequestPreview.value = null;
+    return;
+  }
+  loadingRequestPreview.value = true;
+  try {
+    const useRecord =
+      isTargetNonProd.value &&
+      recordOnly.value &&
+      Boolean(props.activeCustomPlugin.governanceProvider?.recordChangePath?.trim());
+    customRequestPreview.value = await pacerCustomPluginInvoke({
+      pluginId: props.activeCustomPlugin.id,
+      action: 'preview',
+      payload: {
+        ...customExtraFields,
+        previewAction: useRecord ? 'record_change' : 'submit',
+        instanceId: customExtraFields.instanceId ?? selectedInstanceId.value,
+        connectionName: selectedProfile.value?.name || props.draft?.sourceProfile?.name || '',
+        dbName: dbName.value.trim() || null,
+        dbType: engineString(selectedProfile.value ?? props.draft?.sourceProfile ?? null) || 'mysql',
+        env: effectiveEnv.value,
+        ticketType: ticketType.value,
+        reason: reason.value.trim(),
+        sql: sqlText.value.trim(),
+        sqlText: sqlText.value.trim(),
+        rollbackSql: rollbackSqlText.value.trim() || null,
+        rollbackSqlText: rollbackSqlText.value.trim() || null,
+        expectedRows: expectedRows.value ?? null,
+        recordOnly: useRecord,
+      },
+    });
+  } catch (err) {
+    errorMsg.value = parsePacerError(err).message;
+  } finally {
+    loadingRequestPreview.value = false;
   }
 }
 
@@ -346,7 +395,11 @@ watch(
     }
 
     selectedProfileId.value = targetProfileId;
-    dbName.value = d?.dbName || '';
+    const directDbFallback =
+      d?.sourceProfile && !isPacerManagedProfile(d.sourceProfile)
+        ? ((d.sourceProfile.mode?.config ?? {}) as Partial<DirectConfig>).database || ''
+        : '';
+    dbName.value = d?.dbName || directDbFallback || '';
     sqlText.value = d?.sqlText || '';
     rollbackSqlText.value = d?.rollbackSqlText || '';
     showRollback.value = Boolean(d?.rollbackSqlText?.trim());
@@ -534,6 +587,47 @@ async function handleSubmit() {
         ? `已向「${props.activeCustomPlugin.name}」上报非生产修改记录${ticketId ? ` (#${ticketId})` : ''}`
         : `已按配置提交至「${props.activeCustomPlugin.name}」${ticketId ? ` (工单 #${ticketId})` : ''}`;
       const msg = res.message ? `${String(res.message)}${ticketId ? ` (#${ticketId})` : ''}` : fallbackMsg;
+      // Persist per-local-connection target binding when checked so future 1-click submits route accurately!
+      const srcProf = props.draft?.sourceProfile;
+      if (
+        rememberConnectionBinding.value &&
+        srcProf &&
+        !isPacerManagedProfile(srcProf) &&
+        props.activeCustomPlugin.governanceProvider
+      ) {
+        const patch: Record<string, unknown> = {};
+        if (customExtraFields.instanceId !== undefined && customExtraFields.instanceId !== '') {
+          patch.instanceId = customExtraFields.instanceId;
+        }
+        if (customExtraFields.instanceName !== undefined && customExtraFields.instanceName !== '') {
+          patch.instanceName = customExtraFields.instanceName;
+        }
+        if (customExtraFields.groupId !== undefined && customExtraFields.groupId !== '') {
+          patch.groupId = customExtraFields.groupId;
+        }
+        if (customExtraFields.groupName !== undefined && customExtraFields.groupName !== '') {
+          patch.groupName = customExtraFields.groupName;
+        }
+        if (customExtraFields.projectName !== undefined && customExtraFields.projectName !== '') {
+          patch.projectName = customExtraFields.projectName;
+        }
+        if (Object.keys(patch).length > 0) {
+          void saveGovernancePlugin({
+            ...props.activeCustomPlugin,
+            governanceProvider: {
+              ...props.activeCustomPlugin.governanceProvider,
+              connectionBindings: {
+                ...(props.activeCustomPlugin.governanceProvider.connectionBindings ?? {}),
+                [srcProf.id]: patch,
+              },
+            },
+          })
+            .then((nextList) => emit('plugins-updated', nextList))
+            .catch(() => {
+              // Never block ticket submission result on binding persistence
+            });
+        }
+      }
       emit('notify', msg, 'info');
       emit('custom-submitted', {
         pluginId: props.activeCustomPlugin.id,
@@ -797,6 +891,27 @@ async function handleSubmit() {
               </div>
             </template>
           </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid var(--border-subtle)">
+            <label
+              v-if="draft?.sourceProfile && !isPacerManagedProfile(draft.sourceProfile)"
+              style="display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-secondary); cursor: pointer"
+            >
+              <input v-model="rememberConnectionBinding" type="checkbox" />
+              <span>记住本地连接「{{ draft.sourceProfile.name }}」与此平台目标实例的绑定（下次一键直达）</span>
+            </label>
+            <button
+              type="button"
+              class="cell-inline-btn"
+              :disabled="loadingRequestPreview"
+              @click="handleToggleRequestPreview"
+            >
+              {{ customRequestPreview ? '收起实际请求报文' : loadingRequestPreview ? '渲染预览中...' : '预览实际提交报文 (JSON/Form)' }}
+            </button>
+          </div>
+          <pre
+            v-if="customRequestPreview"
+            style="margin: 0; max-height: 150px; overflow: auto; padding: 8px 10px; border-radius: 6px; background: var(--bg-editor); border: 1px solid var(--border); font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap; word-break: break-all"
+          >{{ `${customRequestPreview.method} ${customRequestPreview.url}\n` + JSON.stringify({ headers: customRequestPreview.headers, body: customRequestPreview.body }, null, 2) }}</pre>
         </div>
 
         <!-- Reason + Expected Rows -->
@@ -984,9 +1099,13 @@ async function handleSubmit() {
       <div class="modal-footer">
         <span style="margin-right: auto; font-size: 11.5px; color: var(--text-muted)">
           {{
-            isLocalRecordTarget || (isTargetNonProd && recordOnly)
-              ? '提交后将立即自动审核通过并归档为修改留痕记录'
-              : '已自动填充默认内容，提交后可在「流程进度中心」实时追踪状态'
+            isCustomWebhookActive
+              ? activeCustomPlugin?.governanceProvider?.listTicketsPath?.trim()
+                ? `将按「${activeCustomPlugin?.name}」配置提交，提交后可在流程进度中心查看或跳转原平台`
+                : `将按「${activeCustomPlugin?.name}」配置一键提交并输出外部工单链接`
+              : isLocalRecordTarget || (isTargetNonProd && recordOnly)
+                ? '提交后将立即自动审核通过并归档为修改留痕记录'
+                : '已自动填充默认内容，提交后可在「流程进度中心」实时追踪状态'
           }}
         </span>
         <button class="btn" @click="emit('close')">取消</button>

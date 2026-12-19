@@ -1344,6 +1344,8 @@ export interface GovernanceResponseMapping {
   ticketUrlTemplate?: string | null;
   messagePath?: string | null;
   errorMessagePath?: string | null;
+  successCodePath?: string | null;
+  successCodeValues?: string[];
   listItemsPath?: string | null;
   itemIdPath?: string | null;
   itemTitlePath?: string | null;
@@ -1380,6 +1382,7 @@ export interface GovernanceProviderConfig {
   authType?: GovernanceAuthType | string;
   loginPath?: string | null;
   loginMethod?: string | null;
+  refreshPath?: string | null;
   instancesPath?: string | null;
   groupsPath?: string | null;
   auditPath?: string | null;
@@ -1389,6 +1392,7 @@ export interface GovernanceProviderConfig {
   submitContentType?: 'json' | 'form' | string;
   listTicketsPath?: string | null;
   listTicketsMethod?: string | null;
+  ticketDetailPath?: string | null;
   recordChangePath?: string | null;
   authHeaderName?: string;
   authScheme?: string;
@@ -1396,10 +1400,12 @@ export interface GovernanceProviderConfig {
   refreshTokenJsonPath?: string | null;
   extraHeaders?: Record<string, string>;
   loginBodyTemplate?: Record<string, unknown> | null;
+  refreshBodyTemplate?: Record<string, unknown> | null;
   auditBodyTemplate?: Record<string, unknown> | null;
   submitBodyTemplate?: Record<string, unknown> | null;
   recordBodyTemplate?: Record<string, unknown> | null;
   defaultFields?: Record<string, unknown>;
+  connectionBindings?: Record<string, Record<string, unknown>>;
   responseMapping?: GovernanceResponseMapping | null;
   defaultReasonTemplate?: string | null;
   defaultTicketType?: string | null;
@@ -1931,12 +1937,14 @@ export interface CustomPluginInvokeInput {
     | 'save_credentials'
     | 'logout'
     | 'probe'
+    | 'preview'
     | 'list_instances'
     | 'list_groups'
     | 'audit'
     | 'submit'
     | 'record_change'
-    | 'list_tickets';
+    | 'list_tickets'
+    | 'ticket_detail';
   payload?: Record<string, unknown>;
 }
 
@@ -2255,6 +2263,11 @@ export async function saveGovernancePlugin(
   return invoke('save_governance_plugin_cmd', {
     manifest: { ...manifest, manifestPath: manifest.manifestPath ?? '' },
   });
+}
+
+export async function deleteLocalPlugin(pluginId: string): Promise<LocalPluginManifest[]> {
+  assertTauri();
+  return invoke('delete_local_plugin_cmd', { pluginId });
 }
 
 export async function pacerGetClientPrefs(): Promise<PacerClientPrefsDto> {

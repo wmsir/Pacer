@@ -9,8 +9,8 @@ use pacer_core::{
     ColumnMeta, ConnectionProfile, DatabaseMeta, DbEngineType, DbeaverDiscoveryItem, ExplainResult,
     ExtensionMeta, FileStatsDto, ForeignKeyMeta, IndexMeta, MarkdownSqlBlock, ObjectSearchHit,
     OpenedFileDto, PingMetrics, QueryChunk, QueryExportProgress, QueryExportResult,
-    QueryHistoryEntry, QuerySummary, RoutineMeta, SqlScriptProgress, SqlScriptRunResult,
-    TableMeta, TransactionStatus, WorkspaceFileEntry, WorkspaceProject, XlsxSheetPreview,
+    QueryHistoryEntry, QuerySummary, RoutineMeta, SqlScriptProgress, SqlScriptRunResult, TableMeta,
+    TransactionStatus, WorkspaceFileEntry, WorkspaceProject, XlsxSheetPreview,
 };
 use pacer_runtime::commands as rt;
 use pacer_sql_ast::ScriptAnalysis;
@@ -333,10 +333,7 @@ pub async fn explain_sql_cmd(
 }
 
 #[tauri::command]
-pub async fn analyze_sql_cmd(
-    sql: String,
-    db_type: DbEngineType,
-) -> Result<ScriptAnalysis, String> {
+pub async fn analyze_sql_cmd(sql: String, db_type: DbEngineType) -> Result<ScriptAnalysis, String> {
     rt::analyze_sql_cmd(sql, db_type).await
 }
 
@@ -597,15 +594,7 @@ pub async fn export_query_to_file_cmd(
 ) -> Result<QueryExportResult, String> {
     let sink = EventSink::new(move |p| on_progress.send(p).map_err(|e| e.to_string()));
     rt::export_query_to_file_cmd(
-        &state,
-        profile_id,
-        db_name,
-        sql,
-        format,
-        path,
-        sheet_name,
-        query_id,
-        sink,
+        &state, profile_id, db_name, sql, format, path, sheet_name, query_id, sink,
     )
     .await
 }
@@ -855,6 +844,14 @@ pub async fn save_governance_plugin_cmd(
 }
 
 #[tauri::command]
+pub async fn delete_local_plugin_cmd(
+    state: State<'_, AppState>,
+    plugin_id: String,
+) -> Result<Vec<LocalPluginManifest>, String> {
+    rt::delete_local_plugin_cmd(&state, plugin_id).await
+}
+
+#[tauri::command]
 pub fn pacer_get_client_prefs_cmd(
     state: State<'_, AppState>,
 ) -> Result<pacer_runtime::pacer_server::PacerClientPrefsDto, String> {
@@ -949,8 +946,15 @@ fn read_windows_install_locale() -> Option<String> {
     let u16_len = (byte_len as usize / 2).min(buf.len());
     let slice = &buf[..u16_len];
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    let s = OsString::from_wide(&slice[..end]).to_string_lossy().trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    let s = OsString::from_wide(&slice[..end])
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1015,7 +1019,9 @@ fn detect_os_locale() -> Option<String> {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             for line in text.lines() {
-                let cleaned = line.trim().trim_matches(|c| c == '(' || c == ')' || c == ',' || c == '"');
+                let cleaned = line
+                    .trim()
+                    .trim_matches(|c| c == '(' || c == ')' || c == ',' || c == '"');
                 if !cleaned.is_empty() {
                     return Some(cleaned.to_string());
                 }

@@ -424,7 +424,7 @@ async function loadWorkbench(keepSelection = true) {
           reason: String(o.reason ?? o.title ?? ''),
           applicantName: String(o.applicantName ?? o.creator ?? '-'),
           workflowTemplateName: props.activeCustomPlugin?.name ?? '外部平台插件',
-          executionWindow: o.rawStatus ? `源状态: ${String(o.rawStatus)}` : o.executionWindow ? String(o.executionWindow) : null,
+          executionWindow: o.executionWindow ? String(o.executionWindow) : null,
           createTime: o.createTime ? String(o.createTime) : null,
           affectRows: o.affectRows !== undefined ? Number(o.affectRows) : null,
           currentStageIndex: 1,
@@ -532,20 +532,50 @@ async function selectTicket(ticketId: string) {
 async function loadTicketDetail(ticketId: string, silent = false) {
   if (!ticketId) return;
   if (isCustomPluginMode.value) {
-    const raw = customRawById.value[ticketId];
-    if (raw) {
-      detailRaw.value = {
-        ticket: raw,
-        detail: {
-          sqlText: raw.sqlText ?? raw.sql ?? '',
-          rollbackSqlText: raw.rollbackSqlText ?? '',
-          affectRowsEstimate: raw.affectRows ?? raw.expectedRows ?? null,
-        },
-        instanceName: raw.instanceName ?? raw.connectionName ?? props.activeCustomPlugin?.name ?? '外部平台',
-        env: raw.env ?? 'UNKNOWN',
-        operationLogs: Array.isArray(raw.operationLogs) ? raw.operationLogs : [],
-      };
+    const raw = customRawById.value[ticketId] ?? {};
+    let merged: Record<string, unknown> = { ...raw };
+    const detailPath = props.activeCustomPlugin?.governanceProvider?.ticketDetailPath?.trim();
+    if (detailPath && props.activeCustomPlugin) {
+      if (!silent) {
+        loadingDetail.value = true;
+        detailError.value = '';
+      }
+      try {
+        const fetched = await pacerCustomPluginInvoke({
+          pluginId: props.activeCustomPlugin.id,
+          action: 'ticket_detail',
+          payload: {
+            ...(props.activeCustomPlugin.governanceProvider?.defaultFields ?? {}),
+            ticketId,
+            id: ticketId,
+          },
+        });
+        for (const [k, v] of Object.entries(fetched)) {
+          if (v !== null && v !== undefined && v !== '') {
+            merged[k] = v;
+          }
+        }
+        if (fetched.ticketUrl) {
+          customTicketUrlById.value[ticketId] = String(fetched.ticketUrl);
+        }
+      } catch {
+        // Keep list summary intact if remote detail endpoint is unavailable
+      } finally {
+        loadingDetail.value = false;
+      }
     }
+    detailRaw.value = {
+      ticket: merged,
+      rawStatus: merged.rawStatus ?? null,
+      detail: {
+        sqlText: merged.sqlText ?? merged.sql ?? '',
+        rollbackSqlText: merged.rollbackSqlText ?? '',
+        affectRowsEstimate: merged.affectRows ?? merged.expectedRows ?? null,
+      },
+      instanceName: merged.instanceName ?? merged.connectionName ?? props.activeCustomPlugin?.name ?? '外部平台',
+      env: merged.env ?? 'UNKNOWN',
+      operationLogs: Array.isArray(merged.operationLogs) ? merged.operationLogs : [],
+    };
     return;
   }
   if (!silent) {
@@ -822,7 +852,7 @@ function handleOpenWebTicket() {
       <div v-else class="pacer-wf-body">
         <!-- Left Queue Column -->
         <aside class="pacer-wf-sidebar">
-          <div class="pacer-wf-scope-tabs">
+          <div v-if="!isCustomPluginMode" class="pacer-wf-scope-tabs">
             <button
               class="pacer-scope-tab"
               :class="{ active: scope === 'ALL' }"
@@ -869,7 +899,7 @@ function handleOpenWebTicket() {
                 <option value="REJECTED">已驳回 ({{ statusCounts.rejected }})</option>
                 <option value="TERMINATED">已终止 ({{ statusCounts.terminated }})</option>
               </select>
-              <select v-model="instanceFilter" class="field" style="height: 27px; font-size: 11.5px; flex: 1">
+              <select v-if="!isCustomPluginMode" v-model="instanceFilter" class="field" style="height: 27px; font-size: 11.5px; flex: 1">
                 <option value="">全部实例</option>
                 <option
                   v-for="conn in managedConnections"
@@ -1026,13 +1056,30 @@ function handleOpenWebTicket() {
                   <span v-if="detailTicket.riskLevel" class="pill pill-neutral">
                     风险: {{ detailTicket.riskLevel }}
                   </span>
+                  <span v-if="isCustomPluginMode && detailRaw?.rawStatus" class="pill pill-neutral">
+                    原状态: {{ detailRaw.rawStatus }}
+                  </span>
                   <span v-if="detailTicket.workflowTemplateName" class="pill pill-neutral">
                     流程: {{ detailTicket.workflowTemplateName }}
                   </span>
                 </div>
-                <button class="btn btn-sm" @click="handleOpenInEditor">
-                  在 SQL 编辑器中打开
-                </button>
+                <div style="display: flex; gap: 6px; align-items: center">
+                  <button
+                    v-if="isCustomPluginMode && selectedTicketExternalUrl"
+                    class="btn btn-sm btn-primary"
+                    @click="handleOpenWebTicket"
+                  >
+                    在外部平台查看/审批 ↗
+                  </button>
+                  <button
+                    class="btn btn-sm"
+                    :disabled="!detailSqlText.trim()"
+                    :title="detailSqlText.trim() ? '将此工单 SQL 加载到新编辑器标签页' : '该工单未返回 SQL 原文'"
+                    @click="handleOpenInEditor"
+                  >
+                    在 SQL 编辑器中打开
+                  </button>
+                </div>
               </div>
 
               <div class="pacer-detail-reason">

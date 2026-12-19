@@ -35,6 +35,7 @@ export interface GovernancePresetDefinition {
   refreshTokenJsonPath?: string | null;
   loginPath: string;
   loginMethod?: string;
+  refreshPath?: string;
   instancesPath?: string;
   groupsPath?: string;
   auditPath: string;
@@ -45,7 +46,9 @@ export interface GovernancePresetDefinition {
   recordChangePath?: string;
   listTicketsPath: string;
   listTicketsMethod?: string;
+  ticketDetailPath?: string;
   loginBodyTemplate?: Record<string, unknown> | null;
+  refreshBodyTemplate?: Record<string, unknown> | null;
   auditBodyTemplate?: Record<string, unknown> | null;
   submitBodyTemplate?: Record<string, unknown> | null;
   recordBodyTemplate?: Record<string, unknown> | null;
@@ -73,6 +76,7 @@ export const GOVERNANCE_PRESETS: GovernancePresetDefinition[] = [
     refreshTokenJsonPath: 'refresh',
     loginPath: '/api/auth/token/',
     loginMethod: 'POST',
+    refreshPath: '/api/auth/token/refresh/',
     instancesPath: '/api/v1/instance/?limit=200',
     groupsPath: '/api/v1/group/?limit=200',
     auditPath: '/api/v1/workflow/sqlcheck/',
@@ -83,9 +87,13 @@ export const GOVERNANCE_PRESETS: GovernancePresetDefinition[] = [
     recordChangePath: '',
     listTicketsPath: '/api/v1/workflow/?limit=50',
     listTicketsMethod: 'GET',
+    ticketDetailPath: '/api/v1/workflow/{{ticketId}}/',
     loginBodyTemplate: {
       username: '{{username}}',
       password: '{{password}}',
+    },
+    refreshBodyTemplate: {
+      refresh: '{{refreshToken}}',
     },
     auditBodyTemplate: {
       instance_id: '{{$int:instanceId}}',
@@ -241,6 +249,8 @@ export const GOVERNANCE_PRESETS: GovernancePresetDefinition[] = [
       ticketUrlTemplate: '{{serverUrl}}/#/order/list',
       messagePath: 'text',
       errorMessagePath: 'text',
+      successCodePath: 'code',
+      successCodeValues: ['1200', '200', '0'],
       auditViolationsPath: 'payload',
     },
     extraFieldSpecs: [
@@ -337,6 +347,8 @@ export const GOVERNANCE_PRESETS: GovernancePresetDefinition[] = [
       ticketUrlTemplate: '{{serverUrl}}/project/{{projectName}}/order/{{ticketId}}',
       messagePath: 'message',
       errorMessagePath: 'message',
+      successCodePath: 'code',
+      successCodeValues: ['0'],
       listItemsPath: 'data',
       itemIdPath: 'workflow_id',
       itemTitlePath: 'subject',
@@ -563,4 +575,26 @@ export function getAuthTypeLabel(authType?: string | null): string {
     default:
       return authType || 'Token 认证';
   }
+}
+
+/**
+ * Merges a third-party plugin's global `defaultFields` with any per-local-connection
+ * target overrides stored in `connectionBindings[profileId]`.
+ */
+export function resolvePluginFieldsForConnection(
+  provider?: GovernanceProviderConfig | null,
+  profileId?: string | null,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {
+    ...(provider?.defaultFields ?? {}),
+  };
+  if (profileId && provider?.connectionBindings?.[profileId]) {
+    const bound = provider.connectionBindings[profileId];
+    for (const [k, v] of Object.entries(bound)) {
+      if (v !== undefined && v !== null && v !== '') {
+        merged[k] = v;
+      }
+    }
+  }
+  return merged;
 }

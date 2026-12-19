@@ -28,6 +28,7 @@ use crate::commands::{AppState, GovernanceProviderConfig, GovernanceResponseMapp
 pub const PACER_ACCESS_TOKEN_KEY: &str = "__pacer_server_access_token__";
 pub const PACER_REFRESH_TOKEN_KEY: &str = "__pacer_server_refresh_token__";
 pub const PACER_PLUGIN_TOKEN_PREFIX: &str = "__pacer_plugin_token_";
+pub const PACER_PLUGIN_REFRESH_PREFIX: &str = "__pacer_plugin_refresh_";
 pub const PACER_PLUGIN_USER_PREFIX: &str = "__pacer_plugin_user_";
 pub const PACER_MANAGED_PROJECT_ID: &str = "pacer-managed-project";
 pub const PACER_SERVER_CONFIG_FILE: &str = "pacer_server.json";
@@ -1478,6 +1479,10 @@ fn plugin_token_vault_key(plugin_id: &str) -> String {
     format!("{PACER_PLUGIN_TOKEN_PREFIX}{plugin_id}__")
 }
 
+fn plugin_refresh_vault_key(plugin_id: &str) -> String {
+    format!("{PACER_PLUGIN_REFRESH_PREFIX}{plugin_id}__")
+}
+
 fn plugin_user_vault_key(plugin_id: &str) -> String {
     format!("{PACER_PLUGIN_USER_PREFIX}{plugin_id}__")
 }
@@ -2550,12 +2555,258 @@ fn write_plugin_token(state: &AppState, plugin_id: &str, token: Option<String>) 
     write_plugin_vault(state, plugin_token_vault_key(plugin_id), token);
 }
 
+fn read_plugin_refresh_token(state: &AppState, plugin_id: &str) -> Option<String> {
+    read_plugin_vault(state, &plugin_refresh_vault_key(plugin_id))
+}
+
+fn write_plugin_refresh_token(state: &AppState, plugin_id: &str, token: Option<String>) {
+    write_plugin_vault(state, plugin_refresh_vault_key(plugin_id), token);
+}
+
 fn read_plugin_username(state: &AppState, plugin_id: &str) -> Option<String> {
     read_plugin_vault(state, &plugin_user_vault_key(plugin_id))
 }
 
 fn write_plugin_username(state: &AppState, plugin_id: &str, user: Option<String>) {
     write_plugin_vault(state, plugin_user_vault_key(plugin_id), user);
+}
+
+fn check_business_success_code(
+    parsed: &serde_json::Value,
+    mapping: Option<&GovernanceResponseMapping>,
+) -> Result<(), String> {
+    let Some(m) = mapping else {
+        return Ok(());
+    };
+    let Some(code_path) = m
+        .success_code_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if m.success_code_values.is_empty() {
+        return Ok(());
+    }
+    let Some(actual) = extract_json_path_string(parsed, code_path) else {
+        return Ok(());
+    };
+    let ok = m
+        .success_code_values
+        .iter()
+        .any(|expected| expected.trim().eq_ignore_ascii_case(&actual));
+    if ok {
+        return Ok(());
+    }
+    let detail = extract_first_path_string(
+        parsed,
+        &[
+            m.error_message_path.as_deref(),
+            Some("message"),
+            Some("msg"),
+            Some("detail"),
+            Some("text"),
+            Some("error"),
+        ],
+    )
+    .unwrap_or_else(|| "平台返回非成功业务状态码".to_string());
+    Err(format!(
+        "外部平台业务校验失败 ({code_path}={actual})：{detail}"
+    ))
+}
+
+fn normalize_ticket_detail_response(
+    parsed: &serde_json::Value,
+    provider: &GovernanceProviderConfig,
+    base_url: &str,
+    ctx: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let mapping = provider.response_mapping.as_ref();
+    let node = parsed
+        .get("workflow")
+        .or_else(|| parsed.get("data"))
+        .unwrap_or(parsed);
+    let id = extract_first_path_string(
+        parsed,
+        &[
+            mapping.and_then(|m| m.item_id_path.as_deref()),
+            Some("id"),
+            Some("workflow_id"),
+            Some("workflow.id"),
+            Some("data.id"),
+            Some("name"),
+        ],
+    )
+    .or_else(|| lookup_ctx_string(ctx, "ticketId"))
+    .unwrap_or_default();
+    let title = extract_first_path_string(
+        node,
+        &[
+            mapping.and_then(|m| m.item_title_path.as_deref()),
+            Some("workflow_name"),
+            Some("subject"),
+            Some("reason"),
+            Some("title"),
+            Some("desc"),
+        ],
+    )
+    .unwrap_or_default();
+    let raw_status = extract_first_path_string(
+        node,
+        &[
+            mapping.and_then(|m| m.item_status_path.as_deref()),
+            Some("status"),
+            Some("state"),
+            Some("workflow_status"),
+        ],
+    )
+    .unwrap_or_default();
+    let status = if raw_status.is_empty() {
+        String::new()
+    } else {
+        normalize_external_status(&raw_status)
+    };
+    let sql_text = extract_first_path_string(
+        parsed,
+        &[
+            mapping.and_then(|m| m.item_sql_path.as_deref()),
+            Some("sql_content"),
+            Some("workflow_content.sql_content"),
+            Some("data.sql_content"),
+            Some("data.sql"),
+            Some("sqlText"),
+            Some("sql"),
+            Some("description"),
+        ],
+    )
+    .unwrap_or_default();
+    let rollback_sql = extract_first_path_string(
+        parsed,
+        &[
+            Some("rollback_sql"),
+            Some("rollbackSqlText"),
+            Some("data.rollbackSqlText"),
+        ],
+    )
+    .unwrap_or_default();
+    let instance_name = extract_first_path_string(
+        node,
+        &[
+            mapping.and_then(|m| m.item_instance_path.as_deref()),
+            Some("instance_name"),
+            Some("instanceName"),
+            Some("instance.instance_name"),
+            Some("source"),
+        ],
+    );
+    let db_name = extract_first_path_string(
+        node,
+        &[
+            mapping.and_then(|m| m.item_db_path.as_deref()),
+            Some("db_name"),
+            Some("dbName"),
+            Some("database"),
+        ],
+    );
+    let creator = extract_first_path_string(
+        node,
+        &[
+            mapping.and_then(|m| m.item_creator_path.as_deref()),
+            Some("engineer_display"),
+            Some("engineer"),
+            Some("create_user_name"),
+            Some("applicantName"),
+            Some("creator"),
+        ],
+    );
+    let create_time = extract_first_path_string(
+        node,
+        &[
+            mapping.and_then(|m| m.item_time_path.as_deref()),
+            Some("create_time"),
+            Some("createTime"),
+            Some("created_at"),
+        ],
+    );
+    let ticket_url = render_ticket_url(mapping, base_url, provider, &id, ctx);
+
+    serde_json::json!({
+        "id": id,
+        "businessKey": id,
+        "reason": title,
+        "status": status,
+        "rawStatus": raw_status,
+        "instanceName": instance_name,
+        "dbName": db_name,
+        "sqlText": sql_text,
+        "rollbackSqlText": rollback_sql,
+        "applicantName": creator,
+        "createTime": create_time,
+        "ticketUrl": ticket_url,
+        "raw": parsed,
+    })
+}
+
+async fn try_refresh_plugin_token(
+    state: &AppState,
+    http: &reqwest::Client,
+    plugin_id: &str,
+    provider: &GovernanceProviderConfig,
+    base_url: &str,
+    ctx: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let refresh_rel = provider
+        .refresh_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let refresh_tok = read_plugin_refresh_token(state, plugin_id)?;
+    let mut r_ctx = ctx.clone();
+    r_ctx.insert("refreshToken".to_string(), serde_json::json!(refresh_tok));
+    r_ctx.insert("refresh".to_string(), serde_json::json!(refresh_tok));
+    let full_url = render_endpoint_url(base_url, refresh_rel, &r_ctx);
+    let body = match provider.refresh_body_template.as_ref() {
+        Some(tpl) => render_template_value(tpl, &r_ctx).unwrap_or_else(|| serde_json::json!({})),
+        None => serde_json::json!({ "refresh": refresh_tok }),
+    };
+    let builder =
+        attach_plugin_auth_and_headers(http.post(&full_url), provider, None, &r_ctx, false)
+            .json(&body);
+    let resp = builder.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let token_path = if provider.token_json_path.trim().is_empty() {
+        "access"
+    } else {
+        provider.token_json_path.trim()
+    };
+    let new_access = extract_first_path_string(
+        &parsed,
+        &[
+            Some(token_path),
+            Some("access"),
+            Some("token"),
+            Some("data.token"),
+            Some("accessToken"),
+            Some("data.accessToken"),
+        ],
+    )?;
+    write_plugin_token(state, plugin_id, Some(new_access.clone()));
+    if let Some(ref_path) = provider
+        .refresh_token_json_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(new_ref) = extract_json_path_string(&parsed, ref_path) {
+            write_plugin_refresh_token(state, plugin_id, Some(new_ref));
+        }
+    }
+    Some(new_access)
 }
 
 fn attach_plugin_auth_and_headers(
@@ -2651,9 +2902,11 @@ pub async fn pacer_custom_plugin_invoke_cmd(
 
     if action == "session" {
         let has_token = auth_type == "none" || read_plugin_token(state, &req.plugin_id).is_some();
+        let has_refresh = read_plugin_refresh_token(state, &req.plugin_id).is_some();
         let username = read_plugin_username(state, &req.plugin_id);
         return Ok(serde_json::json!({
             "connected": has_token,
+            "hasRefreshToken": has_refresh,
             "authType": auth_type,
             "username": username,
             "pluginId": req.plugin_id,
@@ -2666,11 +2919,13 @@ pub async fn pacer_custom_plugin_invoke_cmd(
             "hasGroupsEndpoint": provider.groups_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
             "hasAuditEndpoint": provider.audit_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
             "hasListTicketsEndpoint": provider.list_tickets_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "hasTicketDetailEndpoint": provider.ticket_detail_path.as_deref().is_some_and(|s| !s.trim().is_empty()),
         }));
     }
 
     if action == "logout" {
         write_plugin_token(state, &req.plugin_id, None);
+        write_plugin_refresh_token(state, &req.plugin_id, None);
         write_plugin_username(state, &req.plugin_id, None);
         return Ok(serde_json::json!({ "connected": auth_type == "none" }));
     }
@@ -2738,6 +2993,121 @@ pub async fn pacer_custom_plugin_invoke_cmd(
     let saved_user = read_plugin_username(state, &req.plugin_id);
     let ctx =
         build_plugin_template_context(&provider, &base_url, saved_user.as_deref(), &req.payload);
+
+    // Zero-network dry-run request preview (redacts secrets cleanly!)
+    if action == "preview" {
+        let preview_action = req
+            .payload
+            .get("previewAction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("submit")
+            .trim()
+            .to_ascii_lowercase();
+        let (method, path_opt, body_tpl_opt, use_form) = match preview_action.as_str() {
+            "audit" => (
+                parse_http_method(provider.audit_method.as_deref(), reqwest::Method::POST),
+                provider.audit_path.clone(),
+                provider.audit_body_template.as_ref(),
+                false,
+            ),
+            "record_change" => (
+                parse_http_method(provider.submit_method.as_deref(), reqwest::Method::POST),
+                provider
+                    .record_change_path
+                    .clone()
+                    .or_else(|| provider.submit_path.clone()),
+                provider
+                    .record_body_template
+                    .as_ref()
+                    .or(provider.submit_body_template.as_ref()),
+                provider.submit_content_type.eq_ignore_ascii_case("form"),
+            ),
+            _ => (
+                parse_http_method(provider.submit_method.as_deref(), reqwest::Method::POST),
+                provider.submit_path.clone(),
+                provider.submit_body_template.as_ref(),
+                provider.submit_content_type.eq_ignore_ascii_case("form"),
+            ),
+        };
+        let rel = path_opt
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "插件「{}」未配置 {preview_action} 接口路径",
+                    provider.display_name
+                )
+            })?;
+        let full_url = render_endpoint_url(&base_url, &rel, &ctx);
+        let mut headers = serde_json::Map::new();
+        headers.insert(
+            "Content-Type".to_string(),
+            serde_json::json!(if use_form {
+                "application/x-www-form-urlencoded"
+            } else {
+                "application/json"
+            }),
+        );
+        if let Some(tid) = provider
+            .tenant_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            headers.insert("X-Tenant-Id".to_string(), serde_json::json!(tid));
+        }
+        for (k, v) in &provider.extra_headers {
+            if !k.trim().is_empty() {
+                headers.insert(
+                    k.trim().to_string(),
+                    serde_json::json!(interpolate_template_str(v, &ctx, false)),
+                );
+            }
+        }
+        if auth_type != "none" {
+            let has_tok = read_plugin_token(state, &req.plugin_id).is_some();
+            if auth_type == "basic" {
+                headers.insert(
+                    "Authorization".to_string(),
+                    serde_json::json!(if has_tok {
+                        "Basic ***"
+                    } else {
+                        "<未配置 Basic 凭据>"
+                    }),
+                );
+            } else {
+                let hdr_name = if provider.auth_header_name.trim().is_empty() {
+                    "Authorization"
+                } else {
+                    provider.auth_header_name.trim()
+                };
+                let redacted = if !has_tok {
+                    "<未登录/未配置令牌>".to_string()
+                } else if provider.auth_scheme.trim().is_empty() {
+                    "***".to_string()
+                } else {
+                    format!("{} ***", provider.auth_scheme.trim())
+                };
+                headers.insert(hdr_name.to_string(), serde_json::json!(redacted));
+            }
+        }
+        let rendered_body = match body_tpl_opt {
+            Some(tpl) => render_template_value(tpl, &ctx).unwrap_or_else(|| serde_json::json!({})),
+            None => serde_json::Value::Object(ctx.clone()),
+        };
+        let body_display: serde_json::Value = if use_form {
+            serde_json::json!(encode_json_as_form(&rendered_body))
+        } else {
+            rendered_body
+        };
+        return Ok(serde_json::json!({
+            "action": preview_action,
+            "method": method.as_str(),
+            "url": full_url,
+            "contentType": if use_form { "application/x-www-form-urlencoded" } else { "application/json" },
+            "headers": headers,
+            "body": body_display,
+        }));
+    }
 
     let http = reqwest::Client::builder()
         .redirect(Policy::none())
@@ -2877,6 +3247,12 @@ pub async fn pacer_custom_plugin_invoke_cmd(
             None,
             false,
         ),
+        "ticket_detail" => (
+            reqwest::Method::GET,
+            provider.ticket_detail_path.clone(),
+            None,
+            false,
+        ),
         other => return Err(format!("自定义治理插件不支持的操作类型: {other}")),
     };
 
@@ -2891,50 +3267,73 @@ pub async fn pacer_custom_plugin_invoke_cmd(
         })?;
     let full_url = render_endpoint_url(&base_url, &rel, &ctx);
 
-    let tok = read_plugin_token(state, &req.plugin_id);
-    let mut builder = attach_plugin_auth_and_headers(
-        http.request(method.clone(), &full_url),
-        &provider,
-        tok.as_deref(),
-        &ctx,
-        action != "login",
-    );
-
-    if method != reqwest::Method::GET {
-        let final_body = match body_tpl_opt {
+    let prepared_body: Option<serde_json::Value> = if method != reqwest::Method::GET {
+        Some(match body_tpl_opt {
             Some(tpl) => render_template_value(tpl, &ctx).unwrap_or_else(|| serde_json::json!({})),
             None => {
-                // Default body: enriched context when payload has fields, or raw payload
                 if req.payload.is_object() {
                     req.payload.clone()
                 } else {
                     serde_json::Value::Object(ctx.clone())
                 }
             }
-        };
-        if use_form {
-            let encoded = encode_json_as_form(&final_body);
-            builder = builder
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(encoded);
-        } else {
-            builder = builder.json(&final_body);
-        }
-    }
+        })
+    } else {
+        None
+    };
 
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("PACER_NETWORK_ERROR: 调用外部治理平台失败 ({full_url}): {e}"))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取外部治理平台响应失败: {e}"))?;
+    let mut current_tok = read_plugin_token(state, &req.plugin_id);
+    let mut attempted_refresh = false;
+    let (status, text) = loop {
+        let mut builder = attach_plugin_auth_and_headers(
+            http.request(method.clone(), &full_url),
+            &provider,
+            current_tok.as_deref(),
+            &ctx,
+            action != "login",
+        );
+        if let Some(body_val) = prepared_body.as_ref() {
+            if use_form {
+                let encoded = encode_json_as_form(body_val);
+                builder = builder
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(encoded);
+            } else {
+                builder = builder.json(body_val);
+            }
+        }
+
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| format!("PACER_NETWORK_ERROR: 调用外部治理平台失败 ({full_url}): {e}"))?;
+        let st = resp.status();
+        let body_text = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取外部治理平台响应失败: {e}"))?;
+
+        if st == reqwest::StatusCode::UNAUTHORIZED
+            && action != "login"
+            && auth_type == "login-token"
+            && !attempted_refresh
+        {
+            attempted_refresh = true;
+            if let Some(new_tok) =
+                try_refresh_plugin_token(state, &http, &req.plugin_id, &provider, &base_url, &ctx)
+                    .await
+            {
+                current_tok = Some(new_tok);
+                continue;
+            }
+        }
+        break (st, body_text);
+    };
 
     if status == reqwest::StatusCode::UNAUTHORIZED {
         if action != "login" {
             write_plugin_token(state, &req.plugin_id, None);
+            write_plugin_refresh_token(state, &req.plugin_id, None);
         }
         return Err(
             "PACER_AUTH_REQUIRED: 外部治理平台认证失效或账号密码错误（HTTP 401），请重新登录"
@@ -2952,6 +3351,8 @@ pub async fn pacer_custom_plugin_invoke_cmd(
 
     let parsed_json: serde_json::Value =
         serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text }));
+
+    check_business_success_code(&parsed_json, provider.response_mapping.as_ref())?;
 
     match action.as_str() {
         "login" => {
@@ -2976,6 +3377,16 @@ pub async fn pacer_custom_plugin_invoke_cmd(
             );
             if let Some(tok_val) = found_token {
                 write_plugin_token(state, &req.plugin_id, Some(tok_val));
+                if let Some(ref_path) = provider
+                    .refresh_token_json_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(ref_val) = extract_json_path_string(&parsed_json, ref_path) {
+                        write_plugin_refresh_token(state, &req.plugin_id, Some(ref_val));
+                    }
+                }
                 let login_user = extract_first_path_string(
                     &req.payload,
                     &[Some("username"), Some("account"), Some("email")],
@@ -3017,6 +3428,12 @@ pub async fn pacer_custom_plugin_invoke_cmd(
             &base_url,
             &ctx,
         )),
+        "ticket_detail" => Ok(normalize_ticket_detail_response(
+            &parsed_json,
+            &provider,
+            &base_url,
+            &ctx,
+        )),
         _ => Ok(parsed_json),
     }
 }
@@ -3046,6 +3463,7 @@ mod tests {
             auth_type: "login-token".to_string(),
             login_path: Some("/api/auth/token/".to_string()),
             login_method: Some("POST".to_string()),
+            refresh_path: Some("/api/auth/token/refresh/".to_string()),
             instances_path: Some("/api/v1/instance/?limit=200".to_string()),
             groups_path: Some("/api/v1/group/?limit=200".to_string()),
             audit_path: Some("/api/v1/workflow/sqlcheck/".to_string()),
@@ -3055,6 +3473,7 @@ mod tests {
             submit_content_type: "json".to_string(),
             list_tickets_path: Some("/api/v1/workflow/?limit=50".to_string()),
             list_tickets_method: Some("GET".to_string()),
+            ticket_detail_path: Some("/api/v1/workflow/{{ticketId}}/".to_string()),
             record_change_path: None,
             auth_header_name: "Authorization".to_string(),
             auth_scheme: "Bearer".to_string(),
@@ -3064,6 +3483,9 @@ mod tests {
             login_body_template: Some(serde_json::json!({
                 "username": "{{username}}",
                 "password": "{{password}}"
+            })),
+            refresh_body_template: Some(serde_json::json!({
+                "refresh": "{{refreshToken}}"
             })),
             audit_body_template: Some(serde_json::json!({
                 "instance_id": "{{$int:instanceId}}",
@@ -3086,6 +3508,7 @@ mod tests {
             })),
             record_body_template: None,
             default_fields: defaults,
+            connection_bindings: HashMap::new(),
             response_mapping: Some(GovernanceResponseMapping {
                 ticket_id_path: Some("workflow_id".to_string()),
                 ticket_url_template: Some("{{serverUrl}}/detail/{{ticketId}}/".to_string()),
@@ -3242,6 +3665,25 @@ mod tests {
         );
         assert_eq!(sub_norm["ticketId"], "456");
         assert_eq!(sub_norm["ticketUrl"], "http://127.0.0.1:9123/detail/456/");
+
+        // Business-level HTTP 200 error check (SQLE / Yearning style)
+        let sqle_map = GovernanceResponseMapping {
+            success_code_path: Some("code".to_string()),
+            success_code_values: vec!["0".to_string()],
+            error_message_path: Some("message".to_string()),
+            ..Default::default()
+        };
+        assert!(check_business_success_code(
+            &serde_json::json!({ "code": 0, "message": "ok" }),
+            Some(&sqle_map)
+        )
+        .is_ok());
+        let err = check_business_success_code(
+            &serde_json::json!({ "code": 5001, "message": "project not found" }),
+            Some(&sqle_map),
+        )
+        .expect_err("must reject business error");
+        assert!(err.contains("5001") && err.contains("project not found"));
     }
 
     #[tokio::test]
@@ -3251,7 +3693,7 @@ mod tests {
         let base_url = format!("http://127.0.0.1:{}", addr.port());
 
         let server_task = tokio::spawn(async move {
-            for _ in 0..6 {
+            for _ in 0..9 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -3286,29 +3728,61 @@ mod tests {
                 }
                 let req_text = String::from_utf8_lossy(&buf).to_string();
                 let first_line = req_text.lines().next().unwrap_or("");
-                let has_bearer = req_text
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer archery-jwt-xyz");
+                let lower_req = req_text.to_ascii_lowercase();
+                let has_initial_bearer =
+                    lower_req.contains("authorization: bearer archery-jwt-xyz");
+                let has_refreshed_bearer =
+                    lower_req.contains("authorization: bearer archery-jwt-refreshed");
+                let has_any_valid = has_initial_bearer || has_refreshed_bearer;
                 let body_str = req_text
                     .split_once("\r\n\r\n")
                     .map(|(_, b)| b)
                     .unwrap_or("");
 
-                let (status_line, resp_body) = if first_line.starts_with("POST /api/auth/token/") {
+                let (status_line, resp_body) = if first_line
+                    .starts_with("POST /api/auth/token/refresh/")
+                {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_str).unwrap_or_default();
+                    if parsed["refresh"] == "archery-ref-999" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"access":"archery-jwt-refreshed"}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 401 Unauthorized",
+                            r#"{"detail":"invalid refresh"}"#.to_string(),
+                        )
+                    }
+                } else if first_line.starts_with("POST /api/auth/token/") {
                     (
                         "HTTP/1.1 200 OK",
                         r#"{"access":"archery-jwt-xyz","refresh":"archery-ref-999"}"#.to_string(),
                     )
-                } else if !has_bearer {
+                } else if first_line.starts_with("GET /api/v1/workflow/888/") {
+                    // Force a 401 on the initial token to test automatic JWT refresh + retry!
+                    if has_refreshed_bearer {
+                        (
+                                "HTTP/1.1 200 OK",
+                                r#"{"id":888,"workflow_name":"[SIT] 更新订单状态","status":"workflow_manreviewing","instance_name":"sit-mysql-01","db_name":"order_db","engineer_display":"alice","sql_content":"UPDATE orders SET status=1 WHERE id=1;"}"#.to_string(),
+                            )
+                    } else {
+                        (
+                            "HTTP/1.1 401 Unauthorized",
+                            r#"{"detail":"Token is expired"}"#.to_string(),
+                        )
+                    }
+                } else if !has_any_valid {
                     (
                         "HTTP/1.1 401 Unauthorized",
                         r#"{"detail":"Authentication credentials were not provided."}"#.to_string(),
                     )
                 } else if first_line.starts_with("GET /api/v1/instance/") {
                     (
-                        "HTTP/1.1 200 OK",
-                        r#"{"count":1,"results":[{"id":12,"instance_name":"sit-mysql-01","db_type":"mysql","host":"10.0.0.5","port":3306}]}"#.to_string(),
-                    )
+                            "HTTP/1.1 200 OK",
+                            r#"{"count":1,"results":[{"id":12,"instance_name":"sit-mysql-01","db_type":"mysql","host":"10.0.0.5","port":3306}]}"#.to_string(),
+                        )
                 } else if first_line.starts_with("GET /api/v1/group/") {
                     (
                         "HTTP/1.1 200 OK",
@@ -3317,9 +3791,9 @@ mod tests {
                     )
                 } else if first_line.starts_with("POST /api/v1/workflow/sqlcheck/") {
                     (
-                        "HTTP/1.1 200 OK",
-                        r#"{"rows":[{"errlevel":0,"errormessage":"None","sql":"UPDATE orders SET status=1 WHERE id=1;"}]}"#.to_string(),
-                    )
+                            "HTTP/1.1 200 OK",
+                            r#"{"rows":[{"errlevel":0,"errormessage":"None","sql":"UPDATE orders SET status=1 WHERE id=1;"}]}"#.to_string(),
+                        )
                 } else if first_line.starts_with("POST /api/v1/workflow/") {
                     let parsed: serde_json::Value =
                         serde_json::from_str(body_str).unwrap_or_default();
@@ -3343,9 +3817,9 @@ mod tests {
                     }
                 } else if first_line.starts_with("GET /api/v1/workflow/") {
                     (
-                        "HTTP/1.1 200 OK",
-                        r#"{"count":1,"results":[{"id":888,"workflow_name":"[SIT] 更新订单状态","status":"workflow_manreviewing","instance_name":"sit-mysql-01","db_name":"order_db","engineer_display":"alice","create_time":"2026-12-19 10:00:00"}]}"#.to_string(),
-                    )
+                            "HTTP/1.1 200 OK",
+                            r#"{"count":1,"results":[{"id":888,"workflow_name":"[SIT] 更新订单状态","status":"workflow_manreviewing","instance_name":"sit-mysql-01","db_name":"order_db","engineer_display":"alice","create_time":"2026-12-19 10:00:00"}]}"#.to_string(),
+                        )
                 } else {
                     (
                         "HTTP/1.1 404 Not Found",
@@ -3385,7 +3859,7 @@ mod tests {
 
         let state = AppState::new(tmp_dir.clone(), false);
 
-        // 1. Login
+        // 1. Login (stores both access + refresh tokens)
         let login_res = pacer_custom_plugin_invoke_cmd(
             &state,
             CustomPluginInvokeInput {
@@ -3397,6 +3871,32 @@ mod tests {
         .await
         .expect("login");
         assert_eq!(login_res["connected"], serde_json::json!(true));
+        assert_eq!(
+            read_plugin_refresh_token(&state, "archery-sit").as_deref(),
+            Some("archery-ref-999")
+        );
+
+        // 1b. Zero-network preview action (verifies redaction + typed JSON rendering)
+        let preview_res = pacer_custom_plugin_invoke_cmd(
+            &state,
+            CustomPluginInvokeInput {
+                plugin_id: "archery-sit".to_string(),
+                action: "preview".to_string(),
+                payload: serde_json::json!({
+                    "previewAction": "submit",
+                    "dbName": "order_db",
+                    "reason": "[SIT] 预览工单",
+                    "sqlText": "UPDATE orders SET status=1 WHERE id=1;"
+                }),
+            },
+        )
+        .await
+        .expect("preview");
+        assert_eq!(preview_res["headers"]["Authorization"], "Bearer ***");
+        assert_eq!(
+            preview_res["body"]["workflow"]["instance"],
+            serde_json::json!(12)
+        );
 
         // 2. Discover remote instances & groups
         let inst_res = pacer_custom_plugin_invoke_cmd(
@@ -3475,6 +3975,35 @@ mod tests {
             list_res["records"][0]["ticketUrl"],
             format!("{base_url}/detail/888/")
         );
+
+        // 6. Ticket detail triggers simulated 401 -> automatic JWT refresh -> retry succeeds with full SQL!
+        let detail_res = pacer_custom_plugin_invoke_cmd(
+            &state,
+            CustomPluginInvokeInput {
+                plugin_id: "archery-sit".to_string(),
+                action: "ticket_detail".to_string(),
+                payload: serde_json::json!({ "ticketId": "888" }),
+            },
+        )
+        .await
+        .expect("ticket_detail after auto-refresh");
+        assert_eq!(
+            detail_res["sqlText"],
+            "UPDATE orders SET status=1 WHERE id=1;"
+        );
+        assert_eq!(
+            read_plugin_token(&state, "archery-sit").as_deref(),
+            Some("archery-jwt-refreshed")
+        );
+
+        // 7. Delete plugin cleans up manifest AND scrubs all encrypted vault credentials
+        let remaining = crate::commands::delete_local_plugin_cmd(&state, "archery-sit".to_string())
+            .await
+            .expect("delete plugin");
+        assert!(remaining.is_empty());
+        assert!(read_plugin_token(&state, "archery-sit").is_none());
+        assert!(read_plugin_refresh_token(&state, "archery-sit").is_none());
+        assert!(read_plugin_username(&state, "archery-sit").is_none());
 
         let _ = server_task.await;
         let _ = std::fs::remove_dir_all(&tmp_dir);

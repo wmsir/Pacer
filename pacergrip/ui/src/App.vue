@@ -219,6 +219,7 @@ import PacerTicketSubmitModal, {
 import PacerWorkflowCenter from './components/PacerWorkflowCenter.vue';
 import PacerPluginHubModal from './components/PacerPluginHubModal.vue';
 import { buildSmartTicketDefaults, isNonProdEnv } from './utils/pacerDefaults';
+import { resolvePluginFieldsForConnection } from './utils/governancePresets';
 import SqlToDocModal, {
   type SqlDocCandidate,
   type SqlToDocContext,
@@ -843,6 +844,42 @@ const activeCustomGovernancePlugin = computed(() => {
   );
 });
 
+const activeCustomPluginSession = ref<{
+  connected: boolean;
+  authType: string;
+  username?: string | null;
+} | null>(null);
+
+async function refreshActiveCustomPluginSession() {
+  const plg = activeCustomGovernancePlugin.value;
+  if (!plg || !isTauriRuntime()) {
+    activeCustomPluginSession.value = null;
+    return;
+  }
+  try {
+    const res = await pacerCustomPluginInvoke({ pluginId: plg.id, action: 'session' });
+    activeCustomPluginSession.value = {
+      connected: Boolean(res.connected),
+      authType: String(res.authType ?? plg.governanceProvider?.authType ?? 'login-token'),
+      username: res.username ? String(res.username) : null,
+    };
+  } catch {
+    activeCustomPluginSession.value = {
+      connected: (plg.governanceProvider?.authType || '').toLowerCase() === 'none',
+      authType: String(plg.governanceProvider?.authType ?? 'login-token'),
+      username: null,
+    };
+  }
+}
+
+watch(
+  () => activeCustomGovernancePlugin.value?.id,
+  () => {
+    void refreshActiveCustomPluginSession();
+  },
+  { immediate: true },
+);
+
 const canUseGovernanceActions = computed(
   () =>
     pacerClientPrefs.value.pluginEnabled &&
@@ -1009,6 +1046,11 @@ async function handleQuickServerAuditSql() {
     let data: Record<string, unknown>;
     if (activeCustomGovernancePlugin.value) {
       const gp = activeCustomGovernancePlugin.value.governanceProvider;
+      if (activeCustomPluginSession.value && !activeCustomPluginSession.value.connected) {
+        showToast(`请先在插件中心登录或配置「${activeCustomGovernancePlugin.value.name}」的访问凭据`, 'warn');
+        openPacerPluginHub('plugins');
+        return;
+      }
       if (!gp?.auditPath?.trim()) {
         showToast(
           `当前第三方平台「${activeCustomGovernancePlugin.value.name}」未配置独立 SQL 校验接口，可直接点击「⚡ 一键提审」按配置提交`,
@@ -1016,11 +1058,12 @@ async function handleQuickServerAuditSql() {
         );
         return;
       }
+      const resolvedFields = resolvePluginFieldsForConnection(gp, prof?.id ?? null);
       data = await pacerCustomPluginInvoke({
         pluginId: activeCustomGovernancePlugin.value.id,
         action: 'audit',
         payload: {
-          ...(gp.defaultFields ?? {}),
+          ...resolvedFields,
           sql,
           sqlText: sql,
           dbType,
@@ -1111,6 +1154,12 @@ async function handleOneClickSubmitAudit() {
   if (activeCustomGovernancePlugin.value) {
     const plg = activeCustomGovernancePlugin.value;
     const gp = plg.governanceProvider;
+    if (activeCustomPluginSession.value && !activeCustomPluginSession.value.connected) {
+      showToast(`请先登录或填入「${plg.name}」的访问凭据，然后再一键提交`, 'warn');
+      openPacerPluginHub('plugins');
+      return;
+    }
+    const resolvedFields = resolvePluginFieldsForConnection(gp, prof?.id ?? null);
     const plgEnvs = (gp?.autoApproveEnvs ?? ['DEV', 'SIT', 'UAT', 'TEST']).map((x) => x.toUpperCase());
     const canFastCustomSubmit =
       Boolean(gp?.submitPath?.trim()) &&
@@ -1127,7 +1176,7 @@ async function handleOneClickSubmitAudit() {
             pluginId: plg.id,
             action: 'audit',
             payload: {
-              ...(gp.defaultFields ?? {}),
+              ...resolvedFields,
               sql,
               sqlText: sql,
               dbName: dbName || null,
@@ -1161,7 +1210,7 @@ async function handleOneClickSubmitAudit() {
           pluginId: plg.id,
           action: useRecord ? 'record_change' : 'submit',
           payload: {
-            ...(gp.defaultFields ?? {}),
+            ...resolvedFields,
             connectionName: prof?.name || '',
             dbName: dbName || null,
             dbType: prof ? engineKeyOf(prof) : 'mysql',
@@ -1178,7 +1227,12 @@ async function handleOneClickSubmitAudit() {
         const tid = submitRes.ticketId ? String(submitRes.ticketId) : null;
         const turl = submitRes.ticketUrl ? String(submitRes.ticketUrl) : null;
         const okMsg = `⚡ 已按配置一键提交至「${plg.name}」${tid ? ` (#${tid})` : ''}`;
-        showToast(okMsg, 'info');
+        showToast(
+          okMsg,
+          'info',
+          turl ? 7000 : 4500,
+          turl ? { label: '打开外部工单 ↗', onClick: () => void openExternalUrl(turl) } : undefined,
+        );
         setStatus(turl ? `${okMsg} · ${turl}` : okMsg);
         pushProjectLog({
           projectId: prof?.projectId || activeProjectId.value,
@@ -1349,7 +1403,7 @@ function recordNonProdDirectChangeInBackground(
         pluginId: customPlg.id,
         action: 'record_change',
         payload: {
-          ...(gp.defaultFields ?? {}),
+          ...resolvePluginFieldsForConnection(gp, profile.id),
           connectionName: profile.name,
           dbType: engineKeyOf(profile),
           env: envStr,
@@ -1521,6 +1575,13 @@ function handleCustomPluginTicketSubmitted(result: {
 }) {
   pacerTicketModalOpen.value = false;
   setStatus(result.ticketUrl ? `${result.message} · ${result.ticketUrl}` : result.message);
+  if (result.ticketUrl) {
+    const urlToOpen = result.ticketUrl;
+    showToast(result.message, 'info', 7000, {
+      label: '打开外部工单 ↗',
+      onClick: () => void openExternalUrl(urlToOpen),
+    });
+  }
   pushProjectLog({
     projectId: activeProfile.value?.projectId || activeProjectId.value,
     profileId: activeProfile.value?.id,
@@ -1923,7 +1984,11 @@ const activeTxStatus = computed<TransactionStatus>(() => {
 });
 const statusMessage = ref('就绪 · 支持多项目多数据源管理、DBeaver 导入、结果集直接修改与 Markdown 选中执行 SQL');
 const statusIsError = ref(false);
-const toastNotice = ref<{ message: string; tone: 'info' | 'warn' | 'error' } | null>(null);
+const toastNotice = ref<{
+  message: string;
+  tone: 'info' | 'warn' | 'error';
+  action?: { label: string; onClick: () => void };
+} | null>(null);
 let toastTimer: number | null = null;
 
 // Modals State
@@ -2168,8 +2233,13 @@ function setStatus(msg: string, isError = false) {
   statusIsError.value = isError;
 }
 
-function showToast(message: string, tone: 'info' | 'warn' | 'error' = 'warn', durationMs = 4500) {
-  toastNotice.value = { message, tone };
+function showToast(
+  message: string,
+  tone: 'info' | 'warn' | 'error' = 'warn',
+  durationMs = 4500,
+  action?: { label: string; onClick: () => void },
+) {
+  toastNotice.value = { message, tone, action };
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
   }
@@ -7945,6 +8015,14 @@ onBeforeUnmount(() => {
       role="alert"
     >
       <span style="flex: 1">{{ toastNotice.message }}</span>
+      <button
+        v-if="toastNotice.action"
+        class="btn btn-sm"
+        style="flex-shrink: 0; padding: 2px 8px; font-size: 11px"
+        @click="toastNotice.action.onClick(); toastNotice = null"
+      >
+        {{ toastNotice.action.label }}
+      </button>
       <button class="pacer-toast-close" title="关闭提示" @click="toastNotice = null">×</button>
     </div>
     <!-- ==================== 1. Top Unified Apple Toolbar ==================== -->
@@ -8455,6 +8533,7 @@ onBeforeUnmount(() => {
         <template v-if="pacerClientPrefs.pluginEnabled">
           <template v-if="activeCustomGovernancePlugin">
             <button
+              v-if="activeCustomPluginSession?.connected !== false"
               class="header-toggle-btn pacer-header-wf-btn"
               :title="`查看「${activeCustomGovernancePlugin.name}」工单列表与流程进度`"
               @click="openPacerWorkflow('ALL')"
@@ -8463,11 +8542,26 @@ onBeforeUnmount(() => {
             </button>
             <button
               class="header-toggle-btn pacer-header-acct-btn"
-              :title="`当前第三方审核通道：${activeCustomGovernancePlugin.name} (${activeCustomGovernancePlugin.governanceProvider?.serverUrl}) · 点击管理或切换`"
+              :title="
+                activeCustomPluginSession?.connected === false
+                  ? `第三方审核通道「${activeCustomGovernancePlugin.name}」尚未认证，点击前往插件中心登录或填入令牌`
+                  : `当前第三方审核通道：${activeCustomGovernancePlugin.name} (${activeCustomGovernancePlugin.governanceProvider?.serverUrl}) · 点击管理或切换`
+              "
               @click="openPacerPluginHub('plugins')"
             >
-              <span class="pacer-online-dot" />
-              <span class="pacer-acct-label">{{ activeCustomGovernancePlugin.name }}</span>
+              <span
+                class="pacer-online-dot"
+                :style="activeCustomPluginSession?.connected === false ? 'background: #f59e0b; box-shadow: none' : undefined"
+              />
+              <span class="pacer-acct-label">
+                {{
+                  activeCustomPluginSession?.connected === false
+                    ? `${activeCustomGovernancePlugin.name} · 待认证`
+                    : activeCustomPluginSession?.username
+                      ? `${activeCustomGovernancePlugin.name} · ${activeCustomPluginSession.username}`
+                      : activeCustomGovernancePlugin.name
+                }}
+              </span>
             </button>
           </template>
           <template v-else-if="pacerSession?.connected && pacerSession.user">
@@ -10667,6 +10761,7 @@ onBeforeUnmount(() => {
       @close="pacerTicketModalOpen = false"
       @submitted="handlePacerTicketSubmitted"
       @custom-submitted="handleCustomPluginTicketSubmitted"
+      @plugins-updated="(list) => (localPlugins = list)"
       @open-plugin-hub="openPacerPluginHub('plugins')"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
@@ -10705,7 +10800,8 @@ onBeforeUnmount(() => {
         }
       "
       @policy-updated="(next) => (pacerNonProdPolicy = next)"
-      @plugins-updated="(list) => (localPlugins = list)"
+      @plugins-updated="(list) => { localPlugins = list; void refreshActiveCustomPluginSession(); }"
+      @custom-session-changed="refreshActiveCustomPluginSession"
       @open-server-login="(preset) => openPacerServerModal(null, preset)"
       @open-workflow="openPacerWorkflow('ALL')"
       @open-plugin-file="(path) => { pacerPluginHubOpen = false; openLocalFileByPath(path); }"

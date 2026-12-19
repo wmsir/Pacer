@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import {
+  deleteLocalPlugin,
   getPacerManagedInfo,
   isPacerManagedProfile,
   isThirdPartyGovernancePlugin,
@@ -45,6 +46,7 @@ const emit = defineEmits<{
   (e: 'prefs-updated', prefs: PacerClientPrefsDto): void;
   (e: 'policy-updated', policy: NonProdGovernancePolicyDto): void;
   (e: 'plugins-updated', plugins: LocalPluginManifest[]): void;
+  (e: 'custom-session-changed'): void;
   (e: 'open-server-login', preset?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean }): void;
   (e: 'open-workflow'): void;
   (e: 'open-plugin-file', path: string): void;
@@ -100,6 +102,7 @@ const pluginForm = reactive({
   refreshTokenJsonPath: 'refresh',
   loginPath: '/api/auth/token/',
   loginMethod: 'POST',
+  refreshPath: '/api/auth/token/refresh/',
   instancesPath: '/api/v1/instance/?limit=200',
   groupsPath: '/api/v1/group/?limit=200',
   auditPath: '/api/v1/workflow/sqlcheck/',
@@ -110,13 +113,16 @@ const pluginForm = reactive({
   recordChangePath: '',
   listTicketsPath: '/api/v1/workflow/?limit=50',
   listTicketsMethod: 'GET',
+  ticketDetailPath: '/api/v1/workflow/{{ticketId}}/',
   defaultReasonTemplate: '[{env}][{op}] 变更 {tables}（{count} 条语句）',
   autoApproveEnvsText: 'DEV,SIT,UAT,TEST',
   autoRecordNonProdDirect: false,
   // Dynamic default fields bound to preset extra controls
   defaultFields: {} as Record<string, unknown>,
+  preservedConnectionBindings: {} as Record<string, Record<string, unknown>>,
   // Advanced declarative JSON templates & mappings
   loginBodyTemplateText: '',
+  refreshBodyTemplateText: '',
   auditBodyTemplateText: '',
   submitBodyTemplateText: '',
   extraHeadersText: '{}',
@@ -124,8 +130,21 @@ const pluginForm = reactive({
   ticketUrlTemplate: '{{serverUrl}}/detail/{{ticketId}}/',
   listItemsPath: 'results',
   auditViolationsPath: 'rows',
+  successCodePath: '',
+  successCodeValuesText: '',
   responseMappingExtra: {} as GovernanceResponseMapping,
 });
+
+// Import JSON panel, delete confirmation, live request preview & Tab 3 third-party binding selector
+const showImportPanel = ref(false);
+const importJsonText = ref('');
+const importingPlugin = ref(false);
+const confirmDeletePluginId = ref<string | null>(null);
+const deletingPluginId = ref<string | null>(null);
+const previewByPlugin = reactive<Record<string, Record<string, unknown> | null>>({});
+const previewingPluginId = ref<string | null>(null);
+const bindingTargetPluginId = ref<string>('__PACER__');
+const loadingBindingMeta = ref(false);
 
 // Inline login / credential entry + probe state for third-party plugins
 interface CustomPluginSessionInfo {
@@ -143,9 +162,18 @@ const probingPluginId = ref<string | null>(null);
 const probeBannerByPlugin = reactive<Record<string, { ok: boolean; text: string }>>({});
 const customPluginSession = reactive<Record<string, CustomPluginSessionInfo>>({});
 const remoteInstancesByPlugin = reactive<
-  Record<string, Array<{ id: string; name: string; dbType?: string }>>
+  Record<string, Array<{ id: string; name: string; dbType?: string; host?: string | null; port?: string | null }>>
 >({});
 const remoteGroupsByPlugin = reactive<Record<string, Array<{ id: string; name: string }>>>({});
+
+const thirdPartyPlugins = computed(() =>
+  governancePlugins.value.filter((p) => isThirdPartyGovernancePlugin(p)),
+);
+
+const selectedBindingPlugin = computed(() => {
+  if (bindingTargetPluginId.value === '__PACER__') return null;
+  return thirdPartyPlugins.value.find((p) => p.id === bindingTargetPluginId.value) ?? null;
+});
 
 const selectedPresetDef = computed(
   () => findGovernancePreset(selectedPresetId.value) ?? GOVERNANCE_PRESETS[0],
@@ -217,6 +245,7 @@ function applyPresetToForm(presetId: GovernancePresetId, preserveIdentity = fals
   pluginForm.refreshTokenJsonPath = preset.refreshTokenJsonPath ?? '';
   pluginForm.loginPath = preset.loginPath;
   pluginForm.loginMethod = preset.loginMethod || 'POST';
+  pluginForm.refreshPath = preset.refreshPath || '';
   pluginForm.instancesPath = preset.instancesPath || '';
   pluginForm.groupsPath = preset.groupsPath || '';
   pluginForm.auditPath = preset.auditPath;
@@ -227,8 +256,13 @@ function applyPresetToForm(presetId: GovernancePresetId, preserveIdentity = fals
   pluginForm.recordChangePath = preset.recordChangePath || '';
   pluginForm.listTicketsPath = preset.listTicketsPath;
   pluginForm.listTicketsMethod = preset.listTicketsMethod || 'GET';
+  pluginForm.ticketDetailPath = preset.ticketDetailPath || '';
   pluginForm.defaultFields = { ...preset.defaultFields };
+  if (!preserveIdentity) {
+    pluginForm.preservedConnectionBindings = {};
+  }
   pluginForm.loginBodyTemplateText = prettyJson(preset.loginBodyTemplate);
+  pluginForm.refreshBodyTemplateText = prettyJson(preset.refreshBodyTemplate);
   pluginForm.auditBodyTemplateText = prettyJson(preset.auditBodyTemplate);
   pluginForm.submitBodyTemplateText = prettyJson(preset.submitBodyTemplate);
   pluginForm.extraHeadersText = '{}';
@@ -236,6 +270,8 @@ function applyPresetToForm(presetId: GovernancePresetId, preserveIdentity = fals
   pluginForm.ticketUrlTemplate = preset.responseMapping.ticketUrlTemplate || '';
   pluginForm.listItemsPath = preset.responseMapping.listItemsPath || '';
   pluginForm.auditViolationsPath = preset.responseMapping.auditViolationsPath || '';
+  pluginForm.successCodePath = preset.responseMapping.successCodePath || '';
+  pluginForm.successCodeValuesText = (preset.responseMapping.successCodeValues ?? []).join(',');
   pluginForm.responseMappingExtra = { ...preset.responseMapping };
 }
 
@@ -275,6 +311,7 @@ function openEditPluginWizard(plg: LocalPluginManifest) {
   pluginForm.refreshTokenJsonPath = gp.refreshTokenJsonPath || '';
   pluginForm.loginPath = gp.loginPath || '';
   pluginForm.loginMethod = gp.loginMethod || 'POST';
+  pluginForm.refreshPath = gp.refreshPath || '';
   pluginForm.instancesPath = gp.instancesPath || '';
   pluginForm.groupsPath = gp.groupsPath || '';
   pluginForm.auditPath = gp.auditPath || '';
@@ -285,12 +322,15 @@ function openEditPluginWizard(plg: LocalPluginManifest) {
   pluginForm.recordChangePath = gp.recordChangePath || '';
   pluginForm.listTicketsPath = gp.listTicketsPath || '';
   pluginForm.listTicketsMethod = gp.listTicketsMethod || 'GET';
+  pluginForm.ticketDetailPath = gp.ticketDetailPath || '';
   pluginForm.defaultReasonTemplate =
     gp.defaultReasonTemplate || '[{env}][{op}] 变更 {tables}（{count} 条语句）';
   pluginForm.autoApproveEnvsText = (gp.autoApproveEnvs ?? ['DEV', 'SIT', 'UAT', 'TEST']).join(',');
   pluginForm.autoRecordNonProdDirect = Boolean(gp.autoRecordNonProdDirect);
   pluginForm.defaultFields = { ...(gp.defaultFields ?? {}) };
+  pluginForm.preservedConnectionBindings = { ...(gp.connectionBindings ?? {}) };
   pluginForm.loginBodyTemplateText = prettyJson(gp.loginBodyTemplate);
+  pluginForm.refreshBodyTemplateText = prettyJson(gp.refreshBodyTemplate);
   pluginForm.auditBodyTemplateText = prettyJson(gp.auditBodyTemplate);
   pluginForm.submitBodyTemplateText = prettyJson(gp.submitBodyTemplate);
   pluginForm.extraHeadersText = prettyJson(gp.extraHeaders) || '{}';
@@ -299,6 +339,8 @@ function openEditPluginWizard(plg: LocalPluginManifest) {
   pluginForm.ticketUrlTemplate = rm.ticketUrlTemplate || '';
   pluginForm.listItemsPath = rm.listItemsPath || '';
   pluginForm.auditViolationsPath = rm.auditViolationsPath || '';
+  pluginForm.successCodePath = rm.successCodePath || '';
+  pluginForm.successCodeValuesText = (rm.successCodeValues ?? []).join(',');
   pluginForm.responseMappingExtra = { ...rm };
   showPluginForm.value = true;
 }
@@ -309,6 +351,16 @@ watch(
     if (!vis) return;
     if (props.initialTab) activeTab.value = props.initialTab;
     syncFromProps();
+    if (
+      props.clientPrefs.activePluginId &&
+      thirdPartyPlugins.value.some((p) => p.id === props.clientPrefs.activePluginId)
+    ) {
+      bindingTargetPluginId.value = props.clientPrefs.activePluginId;
+    } else if (!props.session?.connected && thirdPartyPlugins.value.length > 0) {
+      bindingTargetPluginId.value = thirdPartyPlugins.value[0].id;
+    } else {
+      bindingTargetPluginId.value = '__PACER__';
+    }
     void refreshCustomPluginSessions();
   },
   { immediate: true },
@@ -461,12 +513,14 @@ async function handleSaveGovernancePlugin() {
       .filter((s) => ['DEV', 'SIT', 'UAT', 'TEST', 'LOCAL'].includes(s));
 
     let loginBodyTemplate: Record<string, unknown> | null = null;
+    let refreshBodyTemplate: Record<string, unknown> | null = null;
     let auditBodyTemplate: Record<string, unknown> | null = null;
     let submitBodyTemplate: Record<string, unknown> | null = null;
     let extraHeaders: Record<string, string> = {};
 
     if (pluginForm.kind === 'http-webhook') {
       loginBodyTemplate = parseOptionalJsonObject(pluginForm.loginBodyTemplateText, '登录请求体模板');
+      refreshBodyTemplate = parseOptionalJsonObject(pluginForm.refreshBodyTemplateText, '刷新令牌请求体模板');
       auditBodyTemplate = parseOptionalJsonObject(pluginForm.auditBodyTemplateText, 'SQL 校验请求体模板');
       submitBodyTemplate = parseOptionalJsonObject(pluginForm.submitBodyTemplateText, '提单提交请求体模板');
       const rawHeaders = parseOptionalJsonObject(pluginForm.extraHeadersText, '附加 HTTP 请求头');
@@ -479,12 +533,19 @@ async function handleSaveGovernancePlugin() {
       }
     }
 
+    const successVals = pluginForm.successCodeValuesText
+      .split(/[\s,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     const responseMapping: GovernanceResponseMapping = {
       ...pluginForm.responseMappingExtra,
       ticketIdPath: pluginForm.ticketIdPath.trim() || null,
       ticketUrlTemplate: pluginForm.ticketUrlTemplate.trim() || null,
       listItemsPath: pluginForm.listItemsPath.trim() || null,
       auditViolationsPath: pluginForm.auditViolationsPath.trim() || null,
+      successCodePath: pluginForm.successCodePath.trim() || null,
+      successCodeValues: successVals,
     };
 
     // Normalize numeric defaultFields cleanly so Archery groupId/instanceId stay numbers
@@ -526,6 +587,7 @@ async function handleSaveGovernancePlugin() {
         authType: pluginForm.authType,
         loginPath: pluginForm.loginPath.trim() || null,
         loginMethod: pluginForm.loginMethod.trim() || 'POST',
+        refreshPath: pluginForm.refreshPath.trim() || null,
         instancesPath: pluginForm.instancesPath.trim() || null,
         groupsPath: pluginForm.groupsPath.trim() || null,
         auditPath: pluginForm.auditPath.trim() || null,
@@ -536,15 +598,18 @@ async function handleSaveGovernancePlugin() {
         recordChangePath: pluginForm.recordChangePath.trim() || null,
         listTicketsPath: pluginForm.listTicketsPath.trim() || null,
         listTicketsMethod: pluginForm.listTicketsMethod.trim() || 'GET',
+        ticketDetailPath: pluginForm.ticketDetailPath.trim() || null,
         authHeaderName: pluginForm.authHeaderName.trim() || 'Authorization',
         authScheme: pluginForm.authScheme.trim(),
         tokenJsonPath: pluginForm.tokenJsonPath.trim() || 'data.token',
         refreshTokenJsonPath: pluginForm.refreshTokenJsonPath.trim() || null,
         extraHeaders,
         loginBodyTemplate,
+        refreshBodyTemplate,
         auditBodyTemplate,
         submitBodyTemplate,
         defaultFields: cleanDefaultFields,
+        connectionBindings: pluginForm.preservedConnectionBindings,
         responseMapping: pluginForm.kind === 'http-webhook' ? responseMapping : null,
         defaultReasonTemplate: pluginForm.defaultReasonTemplate.trim() || null,
         autoApproveEnvs: envs.length > 0 ? envs : ['DEV', 'SIT', 'UAT', 'TEST'],
@@ -557,6 +622,7 @@ async function handleSaveGovernancePlugin() {
     showPluginForm.value = false;
     editingPluginId.value = null;
     await refreshCustomPluginSessions();
+    emit('custom-session-changed');
     if (savedItem && pluginForm.kind === 'http-webhook' && pluginForm.authType === 'none') {
       draftPrefs.activePluginId = savedItem.id;
       await persistClientPrefs(`已保存第三方审核插件「${savedItem.name}」并切换为当前审核通道（无需登录即可提交）`);
@@ -626,6 +692,7 @@ async function handleCustomPluginLogin(plg: LocalPluginManifest) {
     customLoginToken.value = '';
     draftPrefs.activePluginId = plg.id;
     await persistClientPrefs(`已连接第三方平台「${plg.name}」并设为当前默认提审通道`);
+    emit('custom-session-changed');
     // Proactively discover remote instances & groups (e.g. Archery / SQLE)
     void probeAndDiscoverPlugin(plg, true);
   } catch (err) {
@@ -722,6 +789,7 @@ async function handleCustomPluginLogout(plg: LocalPluginManifest) {
       draftPrefs.activePluginId = null;
       await persistClientPrefs();
     }
+    emit('custom-session-changed');
     emit('notify', `已清除第三方平台「${plg.name}」本地加密凭据`, 'info');
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -732,6 +800,242 @@ function isPluginReady(plg: LocalPluginManifest): boolean {
   if (!plg.enabled || !plg.governanceProvider) return false;
   if ((plg.governanceProvider.authType || '').toLowerCase() === 'none') return true;
   return Boolean(customPluginSession[plg.id]?.connected);
+}
+
+async function handleDeletePlugin(plg: LocalPluginManifest) {
+  deletingPluginId.value = plg.id;
+  try {
+    const nextList = await deleteLocalPlugin(plg.id);
+    emit('plugins-updated', nextList);
+    confirmDeletePluginId.value = null;
+    delete customPluginSession[plg.id];
+    delete probeBannerByPlugin[plg.id];
+    delete previewByPlugin[plg.id];
+    if (draftPrefs.activePluginId === plg.id) {
+      draftPrefs.activePluginId = null;
+      await persistClientPrefs();
+    }
+    emit('custom-session-changed');
+    emit('notify', `已删除插件「${plg.name}」并彻底清除本机加密凭据`, 'info');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    deletingPluginId.value = null;
+  }
+}
+
+async function handleExportPluginJson(plg: LocalPluginManifest) {
+  const sanitized = {
+    id: plg.id,
+    name: plg.name,
+    version: plg.version || '1.0.0',
+    author: plg.author || 'Team Config',
+    description: plg.description,
+    enabled: true,
+    snippets: plg.snippets ?? [],
+    sqlRules: plg.sqlRules ?? [],
+    governanceProvider: plg.governanceProvider
+      ? {
+          ...plg.governanceProvider,
+          connectionBindings: {},
+        }
+      : null,
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(sanitized, null, 2));
+    emit('notify', `已复制「${plg.name}」脱敏配置 JSON（不含任何账号密码与令牌），可直接分享给团队成员导入`, 'info');
+  } catch (err) {
+    emit('notify', `复制失败: ${String(err)}`, 'error');
+  }
+}
+
+async function handleImportPluginJson() {
+  const raw = importJsonText.value.trim();
+  if (!raw) {
+    emit('notify', '请粘贴团队分享的 pacer-plugin.json 配置内容', 'warn');
+    return;
+  }
+  importingPlugin.value = true;
+  try {
+    const parsed = JSON.parse(raw) as Partial<LocalPluginManifest>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.name || !parsed.governanceProvider?.serverUrl) {
+      throw new Error('JSON 缺少必须字段（name 与 governanceProvider.serverUrl）');
+    }
+    const nextList = await saveGovernancePlugin({
+      id: String(parsed.id || parsed.name),
+      name: String(parsed.name),
+      version: String(parsed.version || '1.0.0'),
+      author: parsed.author ? String(parsed.author) : 'Imported Config',
+      description: String(parsed.description || ''),
+      enabled: parsed.enabled !== false,
+      snippets: Array.isArray(parsed.snippets) ? parsed.snippets : [],
+      sqlRules: Array.isArray(parsed.sqlRules) ? parsed.sqlRules : [],
+      governanceProvider: parsed.governanceProvider,
+    });
+    emit('plugins-updated', nextList);
+    importJsonText.value = '';
+    showImportPanel.value = false;
+    await refreshCustomPluginSessions();
+    emit('custom-session-changed');
+    emit('notify', `已成功导入第三方平台配置「${parsed.name}」，登录或填入令牌后即可使用！`, 'info');
+  } catch (err) {
+    emit('notify', `导入配置失败：${String(err)}`, 'error');
+  } finally {
+    importingPlugin.value = false;
+  }
+}
+
+async function handleTogglePluginPreview(plg: LocalPluginManifest) {
+  if (previewByPlugin[plg.id]) {
+    previewByPlugin[plg.id] = null;
+    return;
+  }
+  previewingPluginId.value = plg.id;
+  try {
+    const res = await pacerCustomPluginInvoke({
+      pluginId: plg.id,
+      action: 'preview',
+      payload: {
+        previewAction: 'submit',
+        dbName: 'order_db',
+        dbType: 'mysql',
+        env: 'SIT',
+        ticketType: 'DML_CHANGE',
+        reason: '[SIT][UPDATE] 变更 orders（1 条语句）',
+        sql: 'UPDATE orders SET status = 2 WHERE id = 10086;',
+        sqlText: 'UPDATE orders SET status = 2 WHERE id = 10086;',
+        connectionName: 'sit-order-mysql',
+      },
+    });
+    previewByPlugin[plg.id] = res;
+  } catch (err) {
+    emit('notify', parsePacerError(err).message, 'error');
+  } finally {
+    previewingPluginId.value = null;
+  }
+}
+
+async function loadThirdPartyBindingOptions(plg: LocalPluginManifest, autoMatch = false) {
+  if (!plg.governanceProvider) return;
+  loadingBindingMeta.value = true;
+  try {
+    const tasks: Array<Promise<void>> = [];
+    if (plg.governanceProvider.instancesPath) {
+      tasks.push(
+        pacerCustomPluginInvoke({ pluginId: plg.id, action: 'list_instances' })
+          .then((res) => {
+            remoteInstancesByPlugin[plg.id] = Array.isArray(res.instances)
+              ? (res.instances as Array<{
+                  id: string;
+                  name: string;
+                  dbType?: string;
+                  host?: string | null;
+                  port?: string | null;
+                }>)
+              : [];
+          })
+          .catch((err) => {
+            emit('notify', `拉取远端实例失败：${parsePacerError(err).message}`, 'warn');
+          }),
+      );
+    }
+    if (plg.governanceProvider.groupsPath) {
+      tasks.push(
+        pacerCustomPluginInvoke({ pluginId: plg.id, action: 'list_groups' })
+          .then((res) => {
+            remoteGroupsByPlugin[plg.id] = Array.isArray(res.groups)
+              ? (res.groups as Array<{ id: string; name: string }>)
+              : [];
+          })
+          .catch(() => {
+            // Optional groups endpoint
+          }),
+      );
+    }
+    await Promise.all(tasks);
+
+    if (autoMatch) {
+      const remoteList = remoteInstancesByPlugin[plg.id] ?? [];
+      if (remoteList.length === 0) {
+        emit('notify', '未拉取到远端实例列表，请确认平台已登录且配置了 instancesPath', 'warn');
+        return;
+      }
+      const nextBindings: Record<string, Record<string, unknown>> = {
+        ...(plg.governanceProvider.connectionBindings ?? {}),
+      };
+      let matched = 0;
+      for (const loc of directConnections.value) {
+        if (nextBindings[loc.id]?.instanceId || nextBindings[loc.id]?.instanceName) continue;
+        const locHost = (loc.fingerprint?.host || '').toLowerCase();
+        const locPort = loc.fingerprint?.port ? String(loc.fingerprint.port) : '';
+        const locName = loc.name.trim().toLowerCase();
+        const found = remoteList.find((r) => {
+          const rHost = (r.host || '').toLowerCase();
+          const rPort = r.port ? String(r.port) : '';
+          if (locHost && rHost && locHost === rHost && (!locPort || !rPort || locPort === rPort)) {
+            return true;
+          }
+          return r.name.trim().toLowerCase() === locName;
+        });
+        if (found) {
+          const numId = Number(found.id);
+          nextBindings[loc.id] = {
+            ...(nextBindings[loc.id] ?? {}),
+            ...(Number.isFinite(numId) ? { instanceId: numId } : {}),
+            instanceName: found.name,
+          };
+          matched += 1;
+        }
+      }
+      if (matched > 0) {
+        const nextList = await saveGovernancePlugin({
+          ...plg,
+          governanceProvider: {
+            ...plg.governanceProvider,
+            connectionBindings: nextBindings,
+          },
+        });
+        emit('plugins-updated', nextList);
+        emit('notify', `已自动为 ${matched} 个本地连接匹配「${plg.name}」远端实例`, 'info');
+      } else {
+        emit('notify', `已拉取 ${remoteList.length} 个远端实例，可在下方逐个选择绑定`, 'info');
+      }
+    }
+  } finally {
+    loadingBindingMeta.value = false;
+  }
+}
+
+async function updateThirdPartyConnectionBinding(
+  plg: LocalPluginManifest,
+  profileId: string,
+  patch: Record<string, unknown> | null,
+) {
+  if (!plg.governanceProvider) return;
+  const nextBindings: Record<string, Record<string, unknown>> = {
+    ...(plg.governanceProvider.connectionBindings ?? {}),
+  };
+  if (patch === null) {
+    delete nextBindings[profileId];
+  } else {
+    nextBindings[profileId] = {
+      ...(nextBindings[profileId] ?? {}),
+      ...patch,
+    };
+  }
+  try {
+    const nextList = await saveGovernancePlugin({
+      ...plg,
+      governanceProvider: {
+        ...plg.governanceProvider,
+        connectionBindings: nextBindings,
+      },
+    });
+    emit('plugins-updated', nextList);
+    emit('notify', `已保存本地连接与「${plg.name}」的定向实例映射`, 'info');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
 }
 
 function selectSavedServer(srv: SavedGovernanceServer) {
@@ -905,7 +1209,13 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
           <!-- Third-Party SQL Review Systems Section Header -->
           <div class="hub-section-bar">
             <strong>第三方审核系统接入插件（Archery / Yearning / SQLE / Bytebase / 自定义 HTTP）</strong>
-            <div style="display: flex; gap: 6px">
+            <div style="display: flex; gap: 6px; flex-wrap: wrap">
+              <button
+                class="btn btn-sm"
+                @click="showImportPanel = !showImportPanel"
+              >
+                {{ showImportPanel ? '收起导入' : '导入配置 JSON' }}
+              </button>
               <button
                 v-if="!showPluginForm"
                 class="btn btn-sm"
@@ -918,6 +1228,25 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
                 @click="showPluginForm ? (showPluginForm = false, editingPluginId = null) : openCreatePluginWizard('archery')"
               >
                 {{ showPluginForm ? '收起配置表单' : '+ 新增第三方审核平台' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Team Shared JSON Config Import Box -->
+          <div v-if="showImportPanel" class="hub-card hub-wizard">
+            <div style="font-weight: 600; font-size: 12px">
+              导入团队分享的第三方审核平台配置（<code>pacer-plugin.json</code>）
+            </div>
+            <textarea
+              v-model="importJsonText"
+              class="field mono-sm"
+              rows="5"
+              placeholder='粘贴团队成员通过「导出」分享的脱敏插件 JSON 配置...'
+            />
+            <div style="display: flex; justify-content: flex-end; gap: 6px">
+              <button class="btn btn-sm" @click="showImportPanel = false">取消</button>
+              <button class="btn btn-sm btn-primary" :disabled="importingPlugin" @click="handleImportPluginJson">
+                {{ importingPlugin ? '导入中...' : '立即导入并热加载' }}
               </button>
             </div>
           </div>
@@ -1141,6 +1470,22 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
                     <label class="form-label">校验结果数组路径 (auditViolationsPath)</label>
                     <input v-model="pluginForm.auditViolationsPath" class="field mono-sm" placeholder="rows 或 data.violations" />
                   </div>
+                  <div>
+                    <label class="form-label">工单详情接口路径 (ticketDetailPath，可选)</label>
+                    <input v-model="pluginForm.ticketDetailPath" class="field mono-sm" placeholder="/api/v1/workflow/{{ticketId}}/" />
+                  </div>
+                  <div>
+                    <label class="form-label">Token 自动刷新路径 (refreshPath，可选)</label>
+                    <input v-model="pluginForm.refreshPath" class="field mono-sm" placeholder="/api/auth/token/refresh/" />
+                  </div>
+                  <div>
+                    <label class="form-label">HTTP 200 业务成功码字段 (successCodePath)</label>
+                    <input v-model="pluginForm.successCodePath" class="field mono-sm" placeholder="如 code（留空仅校验 HTTP 2xx）" />
+                  </div>
+                  <div>
+                    <label class="form-label">允许的成功码值（逗号分隔）</label>
+                    <input v-model="pluginForm.successCodeValuesText" class="field mono-sm" placeholder="如 0 或 200,1200" />
+                  </div>
                 </div>
               </div>
             </template>
@@ -1262,11 +1607,37 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
                   >
                     清除凭据
                   </button>
+                  <button
+                    class="btn btn-sm"
+                    :disabled="previewingPluginId === plg.id"
+                    title="不发送真实请求，预览按当前配置实际渲染的 HTTP URL、Header 与 JSON/Form 报文"
+                    @click="handleTogglePluginPreview(plg)"
+                  >
+                    {{ previewByPlugin[plg.id] ? '收起报文' : previewingPluginId === plg.id ? '生成中...' : '预览报文' }}
+                  </button>
                 </template>
                 <button class="btn btn-sm" @click="openEditPluginWizard(plg)">配置</button>
+                <button class="btn btn-sm" title="复制不含密码令牌的脱敏 JSON 分享给团队" @click="handleExportPluginJson(plg)">导出</button>
                 <button class="btn btn-sm" @click="emit('open-plugin-file', plg.manifestPath)">JSON</button>
                 <button class="btn btn-sm" :disabled="togglingPluginId === plg.id" @click="handleTogglePlugin(plg)">
                   {{ plg.enabled ? '停用' : '启用' }}
+                </button>
+                <button
+                  v-if="confirmDeletePluginId !== plg.id"
+                  class="btn btn-sm"
+                  style="color: var(--prod)"
+                  @click="confirmDeletePluginId = plg.id"
+                >
+                  删除
+                </button>
+                <button
+                  v-else
+                  class="btn btn-sm"
+                  style="background: var(--prod); color: #fff; border-color: var(--prod)"
+                  :disabled="deletingPluginId === plg.id"
+                  @click="handleDeletePlugin(plg)"
+                >
+                  {{ deletingPluginId === plg.id ? '删除中...' : '确认删除' }}
                 </button>
               </div>
             </div>
@@ -1288,6 +1659,17 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
               :class="probeBannerByPlugin[plg.id].ok ? 'ok' : 'err'"
             >
               <span>{{ probeBannerByPlugin[plg.id].text }}</span>
+            </div>
+
+            <!-- Live Rendered Request Payload Preview (Zero Network Call) -->
+            <div v-if="previewByPlugin[plg.id]" class="hub-preview-box">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+                <strong>
+                  模拟提单请求报文预览（{{ previewByPlugin[plg.id]?.method }} {{ previewByPlugin[plg.id]?.url }}）
+                </strong>
+                <span style="font-size: 10.5px; color: var(--text-muted)">敏感令牌已自动脱敏 · 未发起真实请求</span>
+              </div>
+              <pre class="hub-preview-pre">{{ JSON.stringify({ headers: previewByPlugin[plg.id]?.headers, body: previewByPlugin[plg.id]?.body }, null, 2) }}</pre>
             </div>
 
             <div
@@ -1524,29 +1906,52 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
           </div>
         </template>
 
-        <!-- ==================== TAB 3: Local Direct <-> Server Bindings ==================== -->
+        <!-- ==================== TAB 3: Local Direct <-> Server / Third-Party Bindings ==================== -->
         <template v-else>
           <div class="hub-section-bar">
             <div>
-              <strong>将本地直连数据源关联到服务端实例</strong>
+              <strong>将本地直连数据源关联到审核平台实例</strong>
               <div style="font-size: 11.5px; color: var(--text-secondary); margin-top: 2px">
-                关联后，即使你使用本地直连连接写 SQL，点击「⚡ 一键提审」也会自动选中对应服务端实例并执行 Dry-Run 影响行数预检与审批流预览。
+                绑定后，在不同本地库之间切换并点击「⚡ 一键提审」或「校验 SQL」时，自动精准路由至对应的 Pacer 托管实例或 Archery / SQLE 远端目标实例。
               </div>
             </div>
-            <button
-              class="btn btn-sm btn-primary"
-              :disabled="managedConnections.length === 0 || directConnections.length === 0"
-              @click="autoMatchBindings"
-            >
-              自动指纹匹配关联
-            </button>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <select
+                v-if="thirdPartyPlugins.length > 0"
+                v-model="bindingTargetPluginId"
+                class="field"
+                style="height: 28px; font-size: 11.5px; width: 190px"
+              >
+                <option value="__PACER__">稳骥 Pacer 托管实例</option>
+                <option v-for="tp in thirdPartyPlugins" :key="tp.id" :value="tp.id">
+                  第三方：{{ tp.name }}
+                </option>
+              </select>
+              <button
+                v-if="!selectedBindingPlugin"
+                class="btn btn-sm btn-primary"
+                :disabled="managedConnections.length === 0 || directConnections.length === 0"
+                @click="autoMatchBindings"
+              >
+                自动指纹匹配关联
+              </button>
+              <button
+                v-else
+                class="btn btn-sm btn-primary"
+                :disabled="loadingBindingMeta || directConnections.length === 0"
+                @click="loadThirdPartyBindingOptions(selectedBindingPlugin, true)"
+              >
+                {{ loadingBindingMeta ? '拉取匹配中...' : '拉取并自动匹配远端实例' }}
+              </button>
+            </div>
           </div>
 
           <div v-if="directConnections.length === 0" class="hub-empty-tip">
             当前工作区暂无本地直连数据源（全部为平台托管连接）。
           </div>
 
-          <div v-else class="hub-bind-table-wrap">
+          <!-- Pacer Native Bindings Table -->
+          <div v-else-if="!selectedBindingPlugin" class="hub-bind-table-wrap">
             <table class="designer-table">
               <thead>
                 <tr>
@@ -1579,6 +1984,132 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
                         :value="getPacerManagedInfo(m)?.instanceId ?? ''"
                       >
                         {{ m.name }} [{{ m.env }}]
+                      </option>
+                    </select>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Third-Party Per-Connection Target Bindings Table (Archery / SQLE / Yearning / Custom) -->
+          <div v-else class="hub-bind-table-wrap">
+            <table class="designer-table">
+              <thead>
+                <tr>
+                  <th>本地直连数据源</th>
+                  <th style="width: 72px">环境</th>
+                  <th style="width: 240px">目标平台实例（{{ selectedBindingPlugin.name }}）</th>
+                  <th v-if="(remoteGroupsByPlugin[selectedBindingPlugin.id]?.length ?? 0) > 0" style="width: 170px">
+                    资源组 (group)
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="loc in directConnections" :key="loc.id">
+                  <td>
+                    <strong>{{ loc.name }}</strong>
+                    <div style="font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted)">
+                      {{ directSummary(loc) }}
+                    </div>
+                  </td>
+                  <td>
+                    <span class="pill" :class="getEnvPillClass(loc.env)">{{ loc.env }}</span>
+                  </td>
+                  <td>
+                    <select
+                      v-if="(remoteInstancesByPlugin[selectedBindingPlugin.id]?.length ?? 0) > 0"
+                      class="field"
+                      style="height: 27px; font-size: 11.5px"
+                      :value="
+                        String(
+                          selectedBindingPlugin.governanceProvider?.connectionBindings?.[loc.id]?.instanceId ??
+                            selectedBindingPlugin.governanceProvider?.connectionBindings?.[loc.id]?.instanceName ??
+                            '',
+                        )
+                      "
+                      @change="
+                        (() => {
+                          const val = ($event.target as HTMLSelectElement).value;
+                          if (!val) {
+                            updateThirdPartyConnectionBinding(selectedBindingPlugin!, loc.id, null);
+                            return;
+                          }
+                          const found = remoteInstancesByPlugin[selectedBindingPlugin!.id].find((x) => x.id === val);
+                          if (!found) return;
+                          const n = Number(found.id);
+                          updateThirdPartyConnectionBinding(selectedBindingPlugin!, loc.id, {
+                            ...(Number.isFinite(n) ? { instanceId: n } : {}),
+                            instanceName: found.name,
+                          });
+                        })()
+                      "
+                    >
+                      <option value="">沿用插件全局默认值</option>
+                      <option
+                        v-for="inst in remoteInstancesByPlugin[selectedBindingPlugin.id]"
+                        :key="inst.id"
+                        :value="inst.id"
+                      >
+                        {{ inst.name }} (#{{ inst.id }} · {{ inst.dbType || 'db' }})
+                      </option>
+                    </select>
+                    <input
+                      v-else
+                      class="field mono-sm"
+                      style="height: 27px; font-size: 11.5px"
+                      placeholder="输入目标实例 ID 或名称（留空沿用默认）"
+                      :value="
+                        String(
+                          selectedBindingPlugin.governanceProvider?.connectionBindings?.[loc.id]?.instanceId ??
+                            selectedBindingPlugin.governanceProvider?.connectionBindings?.[loc.id]?.instanceName ??
+                            '',
+                        )
+                      "
+                      @change="
+                        (() => {
+                          const val = ($event.target as HTMLInputElement).value.trim();
+                          if (!val) {
+                            updateThirdPartyConnectionBinding(selectedBindingPlugin!, loc.id, null);
+                            return;
+                          }
+                          const n = Number(val);
+                          updateThirdPartyConnectionBinding(
+                            selectedBindingPlugin!,
+                            loc.id,
+                            Number.isFinite(n) && selectedBindingPlugin!.governanceProvider?.preset === 'archery'
+                              ? { instanceId: n }
+                              : { instanceName: val },
+                          );
+                        })()
+                      "
+                    />
+                  </td>
+                  <td v-if="(remoteGroupsByPlugin[selectedBindingPlugin.id]?.length ?? 0) > 0">
+                    <select
+                      class="field"
+                      style="height: 27px; font-size: 11.5px"
+                      :value="String(selectedBindingPlugin.governanceProvider?.connectionBindings?.[loc.id]?.groupId ?? '')"
+                      @change="
+                        (() => {
+                          const val = ($event.target as HTMLSelectElement).value;
+                          const found = remoteGroupsByPlugin[selectedBindingPlugin!.id].find((x) => x.id === val);
+                          if (!found) return;
+                          const n = Number(found.id);
+                          updateThirdPartyConnectionBinding(selectedBindingPlugin!, loc.id, {
+                            ...(Number.isFinite(n) ? { groupId: n } : {}),
+                            groupName: found.name,
+                          });
+                        })()
+                      "
+                    >
+                      <option value="">沿用默认组</option>
+                      <option
+                        v-for="g in remoteGroupsByPlugin[selectedBindingPlugin.id]"
+                        :key="g.id"
+                        :value="g.id"
+                      >
+                        {{ g.name }} (#{{ g.id }})
                       </option>
                     </select>
                   </td>
@@ -1789,6 +2320,24 @@ function formatDefaultSummary(plg: LocalPluginManifest): string {
   background: rgba(239, 68, 68, 0.08);
   color: var(--prod);
   border: 1px solid rgba(239, 68, 68, 0.25);
+}
+.hub-preview-box {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-editor);
+  border: 1px solid var(--border);
+  font-size: 11px;
+}
+.hub-preview-pre {
+  margin: 0;
+  max-height: 170px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .hub-discovered-strip {
   display: flex;
