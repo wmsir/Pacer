@@ -97,7 +97,11 @@ class AuthCenterJwtVerifierAndQrLoginTest {
                     ));
                 }
                 if (sql.contains("fwpt_auth.auth_credential")) {
-                    return List.of(Map.of("identifier", "alice_u"));
+                    return List.of(Map.of(
+                            "cred_type", "USERNAME",
+                            "identifier", "alice_u",
+                            "verified", 1
+                    ));
                 }
                 return List.of();
             }

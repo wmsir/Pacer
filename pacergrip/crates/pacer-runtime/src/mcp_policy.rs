@@ -2066,17 +2066,13 @@ pub fn is_tautology_expr(expr: &Expr) -> bool {
                         return res;
                     }
                 }
-                if matches!(
+                matches!(
                     op,
                     BinaryOperator::Eq
                         | BinaryOperator::LtEq
                         | BinaryOperator::GtEq
                         | BinaryOperator::Spaceship
                 ) && is_same_column_expr(left, right)
-                {
-                    return true;
-                }
-                false
             }
             _ => false,
         },
@@ -2168,12 +2164,8 @@ fn is_contradiction_expr(expr: &Expr) -> bool {
                         return !res;
                     }
                 }
-                if matches!(op, BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt)
+                matches!(op, BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt)
                     && is_same_column_expr(left, right)
-                {
-                    return true;
-                }
-                false
             }
             _ => false,
         },
