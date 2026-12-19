@@ -1661,6 +1661,13 @@ fn format_resp_table(
                         );
                         rows.push(m);
                     }
+                    if rows.is_empty() {
+                        let mut m = BTreeMap::new();
+                        m.insert("cursor".to_string(), JsonValue::String(next_cursor));
+                        m.insert("field".to_string(), JsonValue::Null);
+                        m.insert("value".to_string(), JsonValue::Null);
+                        rows.push(m);
+                    }
                     return (cols, rows);
                 }
                 "ZSCAN" => {
@@ -1681,6 +1688,13 @@ fn format_resp_table(
                             "score".to_string(),
                             pair.get(1).map(RespValue::to_json_value).unwrap_or(JsonValue::Null),
                         );
+                        rows.push(m);
+                    }
+                    if rows.is_empty() {
+                        let mut m = BTreeMap::new();
+                        m.insert("cursor".to_string(), JsonValue::String(next_cursor));
+                        m.insert("member".to_string(), JsonValue::Null);
+                        m.insert("score".to_string(), JsonValue::Null);
                         rows.push(m);
                     }
                     return (cols, rows);
@@ -1887,5 +1901,36 @@ mod tests {
             resolve_redis_tls_mode(Some("disable")),
             RedisTlsVerify::Insecure
         );
+    }
+
+    #[test]
+    fn test_hscan_and_zscan_empty_batch_preserves_cursor() {
+        let hscan_resp = RespValue::Array(vec![
+            RespValue::BulkBytes(b"42".to_vec()),
+            RespValue::Array(vec![]),
+        ]);
+        let (h_cols, h_rows) = format_resp_table(
+            &["HSCAN".to_string(), "h:big".to_string(), "0".to_string()],
+            &hscan_resp,
+            100,
+        );
+        assert_eq!(h_cols, vec!["cursor", "field", "value"]);
+        assert_eq!(h_rows.len(), 1);
+        assert_eq!(h_rows[0].get("cursor"), Some(&JsonValue::String("42".to_string())));
+        assert_eq!(h_rows[0].get("field"), Some(&JsonValue::Null));
+
+        let zscan_resp = RespValue::Array(vec![
+            RespValue::BulkBytes(b"99".to_vec()),
+            RespValue::Array(vec![]),
+        ]);
+        let (z_cols, z_rows) = format_resp_table(
+            &["ZSCAN".to_string(), "z:big".to_string(), "0".to_string()],
+            &zscan_resp,
+            100,
+        );
+        assert_eq!(z_cols, vec!["cursor", "member", "score"]);
+        assert_eq!(z_rows.len(), 1);
+        assert_eq!(z_rows[0].get("cursor"), Some(&JsonValue::String("99".to_string())));
+        assert_eq!(z_rows[0].get("member"), Some(&JsonValue::Null));
     }
 }

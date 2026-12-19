@@ -225,6 +225,7 @@ import SqlToDocModal, {
   type SqlToDocContext,
   type SqlToDocSubmitPayload,
 } from './components/SqlToDocModal.vue';
+import RedisWorkspace from './components/RedisWorkspace.vue';
 import {
   detectDocFormat,
   extractFileName,
@@ -2214,6 +2215,46 @@ function isRedisProfile(profile: ConnectionProfile | null | undefined): boolean 
   return Boolean(profile && isRedisEngineKey(engineKeyOf(profile)));
 }
 
+const redisWorkspaceMode = ref<'visual' | 'console'>('visual');
+const redisSelectedKey = ref<string | null>(null);
+const redisSelectedKeyTrigger = ref(0);
+const redisNewKeyTrigger = ref(0);
+const isRedisVisualActive = computed(() =>
+  Boolean(
+    activeProfile.value &&
+      isRedisProfile(activeProfile.value) &&
+      redisWorkspaceMode.value === 'visual' &&
+      !isMarkdownTab.value,
+  ),
+);
+
+function openRedisKeyInVisual(profile: ConnectionProfile, dbName: string, keyName: string) {
+  syncActiveProjectForProfile(profile);
+  selectedProfileId.value = profile.id;
+  selectedDbName.value = dbName || 'db0';
+  if (activeTab.value && !activeTab.value.path) {
+    activeTab.value.profileId = profile.id;
+    activeTab.value.dbName = dbName || 'db0';
+  }
+  redisWorkspaceMode.value = 'visual';
+  redisSelectedKey.value = keyName;
+  redisSelectedKeyTrigger.value += 1;
+}
+
+function handleRedisWorkspaceDbChange(dbName: string) {
+  selectedDbName.value = dbName;
+  if (activeTab.value && !activeTab.value.path) {
+    activeTab.value.dbName = dbName;
+  }
+}
+
+function handleRedisWorkspaceKeysChanged(profileId: string, dbName: string) {
+  const prof = connections.value.find((c) => c.id === profileId);
+  if (prof) {
+    void loadTablesForDb(prof, dbName);
+  }
+}
+
 const encodingModalContext = computed<EncodingModalContext | null>(() => {
   const tab = activeTab.value;
   if (!tab) return null;
@@ -3057,6 +3098,10 @@ async function toggleTableNode(profile: ConnectionProfile, dbName: string, table
 
 async function selectTableNode(profile: ConnectionProfile, dbName: string, tableName: string) {
   syncActiveProjectForProfile(profile);
+  if (isRedisProfile(profile)) {
+    openRedisKeyInVisual(profile, dbName, tableName);
+    return;
+  }
   inspectedTable.value = { profileId: profile.id, dbName, tableName };
   if (rightTool.value === null) {
     rightTool.value = 'structure';
@@ -3467,10 +3512,7 @@ async function handleQueryTop100(profile: ConnectionProfile, dbName: string, tab
     activeTab.value.dbName = dbName;
   }
   if (isRedisProfile(profile)) {
-    const tbl = (tablesByKey[`${profile.id}:${dbName}`] ?? []).find((t) => t.name === tableName);
-    const limit = maxRowsLimit.value ?? 100;
-    const cmd = buildRedisInspectCommand(tableName, tbl?.tableType, limit);
-    await executeStatementsBatch([cmd], `${tableName} (${tbl?.tableType || 'key'})`, profile, dbName);
+    openRedisKeyInVisual(profile, dbName, tableName);
     return;
   }
   const engineKey = engineKeyOf(profile);
@@ -3611,6 +3653,9 @@ function handleNewConsoleForDb(profile: ConnectionProfile, dbName: string) {
   syncActiveProjectForProfile(profile);
   selectedProfileId.value = profile.id;
   selectedDbName.value = dbName;
+  if (isRedisProfile(profile)) {
+    redisWorkspaceMode.value = 'console';
+  }
   const seed = isRedisProfile(profile)
     ? `-- Redis 命令控制台: ${profile.name} (${dbName})\n-- 常用命令: PING | INFO keyspace | SCAN 0 COUNT 50 | GET key | HGETALL key | LRANGE key 0 99 | ZRANGE key 0 99 WITHSCORES\nSCAN 0 COUNT 50\n`
     : '';
@@ -4062,21 +4107,14 @@ async function runSimpleCollect(
 
 function handleOpenRedisNewKey(profile: ConnectionProfile, dbName: string) {
   syncActiveProjectForProfile(profile);
-  advancedInitialProfileId.value = profile.id;
-  advancedInitialDbName.value = dbName || 'db0';
-  advancedInitialTableName.value = '';
-  redisEditorInit.value = {
-    key: 'app:new:key',
-    keyType: 'string',
-    ttlSeconds: -1,
-    stringValue: '{"createdBy":"Pacer"}',
-    hashEntries: [{ field: 'name', value: 'pacer' }],
-    listItems: ['item_1'],
-    setMembers: ['member_1'],
-    zsetMembers: [{ member: 'member_1', score: '100' }],
-    isNew: true,
-  };
-  advancedModalKind.value = 'redis-editor';
+  selectedProfileId.value = profile.id;
+  selectedDbName.value = dbName || 'db0';
+  if (activeTab.value && !activeTab.value.path) {
+    activeTab.value.profileId = profile.id;
+    activeTab.value.dbName = dbName || 'db0';
+  }
+  redisWorkspaceMode.value = 'visual';
+  redisNewKeyTrigger.value += 1;
 }
 
 async function handleOpenRedisEditKey(
@@ -4084,62 +4122,7 @@ async function handleOpenRedisEditKey(
   dbName: string,
   keyName: string,
 ) {
-  syncActiveProjectForProfile(profile);
-  busy.value = true;
-  try {
-    const qk = quoteRedisArg(keyName);
-    const [typeRows, ttlRows] = await Promise.all([
-      runSimpleCollect(profile.id, dbName, `TYPE ${qk}`),
-      runSimpleCollect(profile.id, dbName, `TTL ${qk}`),
-    ]);
-    const rawType = String(typeRows[0]?.result ?? 'string').toLowerCase();
-    const keyType: RedisEditableType =
-      rawType === 'hash' || rawType === 'list' || rawType === 'set' || rawType === 'zset'
-        ? rawType
-        : 'string';
-    const rawTtl = Number(ttlRows[0]?.result ?? -1);
-    const ttlSeconds = Number.isFinite(rawTtl) ? rawTtl : -1;
-
-    const init: RedisEditorInitialData = {
-      key: keyName,
-      keyType,
-      ttlSeconds,
-      isNew: false,
-    };
-
-    if (keyType === 'string') {
-      const valRows = await runSimpleCollect(profile.id, dbName, `GET ${qk}`);
-      init.stringValue = String(valRows[0]?.result ?? '');
-    } else if (keyType === 'hash') {
-      const hRows = await runSimpleCollect(profile.id, dbName, `HGETALL ${qk}`);
-      init.hashEntries = hRows.map((r) => ({
-        field: String(r.field ?? ''),
-        value: String(r.value ?? ''),
-      }));
-    } else if (keyType === 'list') {
-      const lRows = await runSimpleCollect(profile.id, dbName, `LRANGE ${qk} 0 499`);
-      init.listItems = lRows.map((r) => String(r.value ?? r.element ?? Object.values(r)[0] ?? ''));
-    } else if (keyType === 'set') {
-      const sRows = await runSimpleCollect(profile.id, dbName, `SMEMBERS ${qk}`);
-      init.setMembers = sRows.map((r) => String(r.value ?? r.member ?? Object.values(r)[0] ?? ''));
-    } else if (keyType === 'zset') {
-      const zRows = await runSimpleCollect(profile.id, dbName, `ZRANGE ${qk} 0 499 WITHSCORES`);
-      init.zsetMembers = zRows.map((r) => ({
-        member: String(r.member ?? ''),
-        score: String(r.score ?? '0'),
-      }));
-    }
-
-    advancedInitialProfileId.value = profile.id;
-    advancedInitialDbName.value = dbName || 'db0';
-    advancedInitialTableName.value = keyName;
-    redisEditorInit.value = init;
-    advancedModalKind.value = 'redis-editor';
-  } catch (err) {
-    setStatus(`读取 Redis Key (${keyName}) 内容失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
+  openRedisKeyInVisual(profile, dbName, keyName);
 }
 
 async function handleDumpSql(
@@ -6775,6 +6758,7 @@ async function openLocalFileByPath(path: string, encodingOverride?: string) {
   busy.value = true;
   try {
     const dto = await openTextFile(path, encodingOverride);
+    redisWorkspaceMode.value = 'console';
     openFileDtoInTab(dto);
   } catch (err) {
     setStatus(`读取文件失败: ${String(err)}`, true);
@@ -9029,6 +9013,21 @@ onBeforeUnmount(() => {
 
       <!-- ==================== Center Editor + Services Split ==================== -->
       <main class="center-col">
+        <RedisWorkspace
+          v-if="isRedisVisualActive && activeProfile"
+          :profile="activeProfile"
+          :db-name="activeTab?.dbName || selectedDbName || 'db0'"
+          :databases="databasesByProfile[activeProfile.id] ?? []"
+          :external-selected-key="redisSelectedKey"
+          :external-key-trigger="redisSelectedKeyTrigger"
+          :open-new-key-trigger="redisNewKeyTrigger"
+          @update:db-name="handleRedisWorkspaceDbChange"
+          @switch-to-console="redisWorkspaceMode = 'console'"
+          @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+          @keys-changed="handleRedisWorkspaceKeysChanged"
+          @copy-text="copyText"
+        />
+        <template v-else>
         <!-- Multi-tab Bar (Apple Safari-Style Capsule Tabs) -->
         <div class="editor-tabs-bar">
           <div
@@ -9090,6 +9089,14 @@ onBeforeUnmount(() => {
           </span>
 
           <div class="editor-tabs-win-controls">
+            <button
+              v-if="activeProfile && isRedisProfile(activeProfile)"
+              class="btn btn-sm btn-primary"
+              title="返回 Redis 可视化管理工作台（键值树、增量编辑、实例概览与终端）"
+              @click="redisWorkspaceMode = 'visual'"
+            >
+              Redis 可视化
+            </button>
             <button
               class="icon-btn compact"
               :class="{ active: editorCollapsed }"
@@ -9777,6 +9784,7 @@ onBeforeUnmount(() => {
             @notify="handleGridNotify"
           />
         </section>
+        </template>
       </main>
 
       <!-- Right Vertical Resizer -->
