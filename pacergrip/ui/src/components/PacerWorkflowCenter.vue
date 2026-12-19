@@ -3,12 +3,14 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   getPacerManagedInfo,
   openExternalUrl,
+  pacerCustomPluginInvoke,
   pacerTicketAction,
   pacerTicketDetail,
   pacerTicketProgress,
   pacerTicketWorkbench,
   parsePacerError,
   type ConnectionProfile,
+  type LocalPluginManifest,
   type PacerSessionDto,
   type PacerTicketStatusCountsDto,
   type PacerTicketWorkbenchItemDto,
@@ -18,6 +20,7 @@ const props = defineProps<{
   visible: boolean;
   session: PacerSessionDto | null;
   managedConnections: ConnectionProfile[];
+  activeCustomPlugin?: LocalPluginManifest | null;
   initialTicketId?: string | null;
   initialScope?: 'ALL' | 'MY_SUBMIT' | 'PENDING_ME';
 }>();
@@ -339,13 +342,101 @@ const operationLogs = computed<Array<Record<string, unknown>>>(() => {
   return Array.isArray(logs) ? (logs as Array<Record<string, unknown>>) : [];
 });
 
+const isCustomPluginMode = computed(
+  () =>
+    Boolean(props.activeCustomPlugin?.enabled) &&
+    props.activeCustomPlugin?.governanceProvider?.kind === 'http-webhook' &&
+    !props.session?.connected,
+);
+
+const isAnyChannelConnected = computed(
+  () => Boolean(props.session?.connected) || isCustomPluginMode.value,
+);
+
+const customRawById = ref<Record<string, Record<string, unknown>>>({});
+
 // ==================== Data Fetching ====================
 
 async function loadWorkbench(keepSelection = true) {
-  if (!props.session?.connected) return;
+  if (!isAnyChannelConnected.value) return;
   loadingList.value = true;
   listError.value = '';
   try {
+    if (isCustomPluginMode.value && props.activeCustomPlugin) {
+      const resp = await pacerCustomPluginInvoke({
+        pluginId: props.activeCustomPlugin.id,
+        action: 'list_tickets',
+      });
+      const dataNode = (resp.data as Record<string, unknown> | unknown[] | undefined) ?? resp;
+      const arr = Array.isArray(dataNode)
+        ? dataNode
+        : Array.isArray((dataNode as Record<string, unknown>).records)
+          ? ((dataNode as Record<string, unknown>).records as unknown[])
+          : Array.isArray((dataNode as Record<string, unknown>).items)
+            ? ((dataNode as Record<string, unknown>).items as unknown[])
+            : Array.isArray((dataNode as Record<string, unknown>).list)
+              ? ((dataNode as Record<string, unknown>).list as unknown[])
+              : [];
+      const rawMap: Record<string, Record<string, unknown>> = {};
+      const mapped: PacerTicketWorkbenchItemDto[] = arr.map((entry, idx) => {
+        const o = (entry ?? {}) as Record<string, unknown>;
+        const id = String(o.id ?? o.ticketId ?? `ext-${idx + 1}`);
+        rawMap[id] = o;
+        return {
+          id,
+          businessKey: o.businessKey ? String(o.businessKey) : id,
+          instanceId: o.instanceId ? Number(o.instanceId) : null,
+          instanceName: String(o.instanceName ?? o.connectionName ?? props.activeCustomPlugin?.name ?? '外部平台'),
+          env: String(o.env ?? 'UNKNOWN').toUpperCase(),
+          dbType: String(o.dbType ?? ''),
+          dbName: o.dbName ? String(o.dbName) : '',
+          type: String(o.type ?? o.ticketType ?? 'SQL_AUDIT'),
+          status: String(o.status ?? 'AUDITING').toUpperCase(),
+          riskLevel: o.riskLevel ? String(o.riskLevel) : null,
+          reason: String(o.reason ?? o.title ?? ''),
+          applicantName: String(o.applicantName ?? o.creator ?? '-'),
+          workflowTemplateName: props.activeCustomPlugin?.name ?? '外部平台插件',
+          executionWindow: o.executionWindow ? String(o.executionWindow) : null,
+          createTime: o.createTime ? String(o.createTime) : null,
+          affectRows: o.affectRows !== undefined ? Number(o.affectRows) : null,
+          currentStageIndex: 1,
+          approvedStages: String(o.status ?? '').toUpperCase() === 'EXECUTED' ? 1 : 0,
+          totalStages: 1,
+          currentStageName: o.currentStageName ? String(o.currentStageName) : statusLabel(String(o.status ?? '')),
+          canApprove: false,
+          canReject: false,
+          canExecuteNow: false,
+          canWithdraw: false,
+          canCancel: false,
+          canResubmit: false,
+          canUrge: false,
+        };
+      });
+      customRawById.value = rawMap;
+      records.value = mapped;
+      totalRecords.value = mapped.length;
+      totalPages.value = 1;
+      statusCounts.value = {
+        all: mapped.length,
+        mySubmit: mapped.length,
+        pendingMe: 0,
+        auditing: mapped.filter((m) => m.status === 'AUDITING' || m.status === 'PENDING_APPROVAL').length,
+        waitingExecution: mapped.filter((m) => m.status === 'APPROVED').length,
+        executing: mapped.filter((m) => m.status === 'EXECUTING').length,
+        executed: mapped.filter((m) => m.status === 'EXECUTED').length,
+        failed: mapped.filter((m) => m.status === 'FAILED' || m.status === 'EXECUTION_FAILED').length,
+        rejected: mapped.filter((m) => m.status === 'REJECTED').length,
+        terminated: mapped.filter((m) => m.status === 'TERMINATED').length,
+      };
+      if (mapped.length > 0) {
+        await selectTicket(keepSelection && selectedTicketId.value && rawMap[selectedTicketId.value] ? selectedTicketId.value : mapped[0].id);
+      } else {
+        selectedTicketId.value = '';
+        detailRaw.value = null;
+      }
+      return;
+    }
+
     const res = await pacerTicketWorkbench({
       page: page.value,
       size: pageSize,
@@ -394,6 +485,23 @@ async function selectTicket(ticketId: string) {
 
 async function loadTicketDetail(ticketId: string, silent = false) {
   if (!ticketId) return;
+  if (isCustomPluginMode.value) {
+    const raw = customRawById.value[ticketId];
+    if (raw) {
+      detailRaw.value = {
+        ticket: raw,
+        detail: {
+          sqlText: raw.sqlText ?? raw.sql ?? '',
+          rollbackSqlText: raw.rollbackSqlText ?? '',
+          affectRowsEstimate: raw.affectRows ?? raw.expectedRows ?? null,
+        },
+        instanceName: raw.instanceName ?? raw.connectionName ?? props.activeCustomPlugin?.name ?? '外部平台',
+        env: raw.env ?? 'UNKNOWN',
+        operationLogs: Array.isArray(raw.operationLogs) ? raw.operationLogs : [],
+      };
+    }
+    return;
+  }
   if (!silent) {
     loadingDetail.value = true;
     detailError.value = '';
@@ -645,14 +753,19 @@ function handleOpenWebTicket() {
       </div>
 
       <!-- Not Logged In State -->
-      <div v-if="!session?.connected" class="pacer-wf-empty-center">
-        <div style="font-size: 15px; font-weight: 600">请先登录 Pacer 企业治理平台</div>
-        <div style="font-size: 12.5px; color: var(--text-secondary); max-width: 420px; text-align: center">
-          登录后即可同步授权托管数据源，并在客户端内实时查看工单审批节点、逐句执行进度与发起一键审批或提交变更。
+      <div v-if="!isAnyChannelConnected" class="pacer-wf-empty-center">
+        <div style="font-size: 15px; font-weight: 600">请先登录 Pacer 服务端或启用外部治理平台插件</div>
+        <div style="font-size: 12.5px; color: var(--text-secondary); max-width: 440px; text-align: center">
+          登录后即可同步授权托管数据源，并在客户端内实时查看工单审批节点、非生产免审留痕记录与逐句执行进度。
         </div>
-        <button class="btn btn-primary" @click="emit('close'); emit('open-server-modal')">
-          立即登录 Pacer 服务端
-        </button>
+        <div style="display: flex; gap: 8px">
+          <button class="btn btn-primary" @click="emit('close'); emit('open-server-modal')">
+            登录 Pacer 服务端
+          </button>
+          <button class="btn" @click="emit('close'); emit('open-plugin-hub')">
+            打开治理插件中心
+          </button>
+        </div>
       </div>
 
       <!-- ==================== Main Master-Detail Workbench ==================== -->

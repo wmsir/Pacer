@@ -1616,8 +1616,8 @@ pub async fn pacer_custom_plugin_invoke_cmd(
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
     let mut builder = http.request(method.clone(), &full_url);
-    if let Some(ref tid) = provider.tenant_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        builder = builder.header("X-Tenant-Id", *tid);
+    if let Some(tid) = provider.tenant_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        builder = builder.header("X-Tenant-Id", tid);
     }
     if action != "login" {
         if let Some(tok) = read_plugin_token(state, &req.plugin_id) {

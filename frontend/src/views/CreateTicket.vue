@@ -286,12 +286,20 @@
               <el-row :gutter="16" style="align-items: stretch;">
                 <!-- 申请原因 / 变更说明 -->
                 <el-col :xs="24" :sm="12">
-                  <el-form-item label="申请原因 / 变更说明" style="margin-bottom: 8px;">
+                  <el-form-item style="margin-bottom: 8px;">
+                    <template #label>
+                      <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px;">
+                        <span>申请原因 / 变更说明</span>
+                        <el-button type="primary" link size="small" @click="autoFillDefaultReason">
+                          ⚡ 一键填充默认说明
+                        </el-button>
+                      </div>
+                    </template>
                     <el-input
                       v-model="form.reason"
                       type="textarea"
                       :rows="2"
-                      placeholder="请简要描述本次变更的业务诉求与发布背景..."
+                      placeholder="请简要描述本次变更的业务诉求与发布背景（留空提交或点击右上角可自动生成默认说明）..."
                     />
                   </el-form-item>
                 </el-col>
@@ -1453,6 +1461,24 @@ const form = ref({
   rollbackSqlText: '',
   rollbackFile: null as File | null
 })
+
+const autoFillDefaultReason = () => {
+  const envStr = String(currentSelectedInstance.value?.env || 'DEV').toUpperCase()
+  const dbStr = String(form.value.dbName || '').trim()
+  const sql = String(form.value.sqlText || '')
+  const stmts = sql.split(';').map((s) => s.trim()).filter(Boolean)
+  const tblSet = new Set<string>()
+  let hasDdl = false
+  for (const s of stmts) {
+    if (/^\s*(CREATE|ALTER|DROP|TRUNCATE|RENAME)\b/i.test(s)) hasDdl = true
+    const m = s.match(/\b(?:UPDATE\s+(?:IGNORE\s+)?|INSERT\s+(?:IGNORE\s+)?INTO\s+|DELETE\s+FROM\s+|ALTER\s+TABLE\s+|CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?|DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?|TRUNCATE\s+(?:TABLE\s+)?)([`"\w.]+)/i)
+    if (m?.[1]) tblSet.add(m[1].replace(/[`"]/g, '').split('.').pop() || m[1])
+  }
+  const tables = Array.from(tblSet)
+  const tblLabel = tables.length === 0 ? (dbStr || '目标库') : tables.slice(0, 2).join(', ') + (tables.length > 2 ? ` 等 ${tables.length} 张表` : '')
+  const op = hasDdl ? 'DDL 结构变更' : 'DML 数据变更'
+  form.value.reason = `[${envStr}][${op}] 变更 ${tblLabel}（${Math.max(1, stmts.length)} 条语句）`
+}
 
 // 生成改后规范化/安全加固 SQL (关键字大写、分号规范) —— 复用共享的词法感知实现
 const getStandardizedSql = (raw: string) => normalizeSql(raw)

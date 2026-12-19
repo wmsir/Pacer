@@ -950,8 +950,8 @@ function openPacerWorkflow(
   initialScope: 'ALL' | 'MY_SUBMIT' | 'PENDING_ME' = 'ALL',
   ticketId: string | null = null,
 ) {
-  if (!pacerSession.value?.connected) {
-    openPacerServerModal('请先登录 Pacer 企业治理平台，登录后即可查看全部流程审批与执行进度。');
+  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
+    openPacerServerModal('请先登录 Pacer 企业治理平台（或启用外部平台插件），登录后即可查看全部流程进度。');
     return;
   }
   pacerWorkflowInitialScope.value = initialScope;
@@ -10439,6 +10439,7 @@ onBeforeUnmount(() => {
       :visible="pacerWorkflowOpen"
       :session="pacerSession"
       :managed-connections="managedConnections"
+      :active-custom-plugin="activeCustomGovernancePlugin"
       :initial-ticket-id="pacerWorkflowFocusTicketId"
       :initial-scope="pacerWorkflowInitialScope"
       @close="pacerWorkflowOpen = false"

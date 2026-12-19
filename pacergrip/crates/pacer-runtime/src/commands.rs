@@ -208,6 +208,7 @@ impl AppState {
 
         #[cfg(feature = "pacer-extension")]
         let pacer_server = crate::pacer_server::PacerServerState::load(&storage_dir, &persisted);
+        #[allow(unused_mut)]
         let mut extensions = ExtensionRegistry::new();
         #[cfg(feature = "pacer-extension")]
         extensions.register_governance(Arc::new(
@@ -828,18 +829,22 @@ impl AppState {
         save_vault_passwords(&self.storage_dir, self.is_portable, &snapshot)
     }
 
+    #[cfg(feature = "pacer-extension")]
     pub(crate) async fn remove_active_backends_pub(&self, profile_ids: &[String]) {
         self.remove_active_backends(profile_ids).await;
     }
 
+    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_projects_pub(&self) -> Result<(), String> {
         self.persist_projects()
     }
 
+    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_connections_pub(&self) -> Result<(), String> {
         self.persist_connections()
     }
 
+    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_vault_pub(&self) -> Result<(), String> {
         self.persist_vault()
     }
