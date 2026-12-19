@@ -4170,11 +4170,13 @@ pub async fn delete_local_plugin_cmd(
         let canon_root = canonicalize_existing_path(&plugins_root).map_err(map_err)?;
         let manifest_path =
             canonicalize_existing_path(Path::new(&target.manifest_path)).map_err(map_err)?;
-        if !is_path_within_any_root(&manifest_path, &[canon_root.clone()]) {
+        if !is_path_within_any_root(&manifest_path, std::slice::from_ref(&canon_root)) {
             return Err("安全限制：插件路径越界，拒绝删除".to_string());
         }
         if let Some(parent) = manifest_path.parent() {
-            if parent != canon_root && is_path_within_any_root(parent, &[canon_root]) {
+            if parent != canon_root
+                && is_path_within_any_root(parent, std::slice::from_ref(&canon_root))
+            {
                 std::fs::remove_dir_all(parent).map_err(|e| format!("删除插件目录失败: {e}"))?;
             } else {
                 std::fs::remove_file(&manifest_path)
