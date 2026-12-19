@@ -414,7 +414,7 @@ import GitOpsConfigPanel from '../components/GitOpsConfigPanel.vue'
 
 const userStore = useUserStore()
 
-const isDark = useDark()
+const isDark = useDark({ initialValue: 'light' })
 const toggleDark = useToggle(isDark)
 
 const primaryColor = ref(getSavedPrimaryColor())

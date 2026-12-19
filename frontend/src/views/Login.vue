@@ -1497,13 +1497,24 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-/* 整个页面主容器：清爽明亮白底、柔和空气感护眼 */
+/* 整个页面主容器：统一纯净白底美学（明亮白底 + 柔和光晕 + 细微点阵） */
 .login-wrapper {
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  background: var(--c-bg);
+  background-color: #fbfcfe;
+  background-image:
+    radial-gradient(960px 540px at 8% -8%, rgba(79, 70, 229, 0.08), transparent 62%),
+    radial-gradient(780px 480px at 94% 2%, rgba(14, 165, 233, 0.075), transparent 58%),
+    radial-gradient(680px 460px at 50% 106%, rgba(37, 99, 235, 0.05), transparent 62%),
+    radial-gradient(rgba(15, 23, 42, 0.042) 1px, transparent 1px);
+  background-size: auto, auto, auto, 24px 24px;
+  background-attachment: fixed;
   color: var(--c-text);
+}
+:global(html.dark) .login-wrapper {
+  background-color: var(--c-bg);
+  background-image: none;
 }
 
 /* 顶栏 */

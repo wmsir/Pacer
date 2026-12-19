@@ -59,11 +59,10 @@ export function getSavedPrimaryColor() {
   return localStorage.getItem(COLOR_KEY) || DEFAULT_PRIMARY
 }
 
-/** 启动时调用：恢复深浅色与强调色 */
+/** 启动时调用：恢复深浅色与强调色（默认统一明亮白底，仅当用户手动选择暗色时启用暗黑） */
 export function initTheme() {
-  const scheme = localStorage.getItem(SCHEME_KEY) || 'auto'
-  const prefersDark = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
-  const dark = scheme === 'dark' || (scheme === 'auto' && prefersDark)
+  const scheme = localStorage.getItem(SCHEME_KEY) || 'light'
+  const dark = scheme === 'dark'
   document.documentElement.classList.toggle('dark', dark)
   applyPrimaryColor(localStorage.getItem(COLOR_KEY))
 

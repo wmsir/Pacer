@@ -495,10 +495,9 @@ const checkSystemDark = () => {
   if (isHtmlDark) return true
   try {
     const savedScheme = localStorage.getItem('vueuse-color-scheme')
-    if (savedScheme === 'light') return false
     if (savedScheme === 'dark') return true
   } catch {}
-  return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
+  return false
 }
 
 const applyTheme = () => {
