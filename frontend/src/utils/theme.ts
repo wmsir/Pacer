@@ -7,7 +7,7 @@
  * 现在在应用启动时调用 initTheme()，任何页面刷新都保持一致。
  */
 
-export const DEFAULT_PRIMARY = '#2f55d4'
+export const DEFAULT_PRIMARY = '#004ccd'
 const COLOR_KEY = 'primaryColor'
 const SCHEME_KEY = 'vueuse-color-scheme'
 
@@ -33,8 +33,8 @@ export function applyPrimaryColor(hex?: string | null) {
   const root = document.documentElement.style
   const base = hexToRgb(hex || '') || hexToRgb(DEFAULT_PRIMARY)!
   const dark = isDarkMode()
-  // 深色模式下浅梯度应混向深色底，否则悬停态会变成刺眼的浅色块
-  const toward: RGB = dark ? [24, 24, 27] : [255, 255, 255]
+  // 深色模式下浅梯度应混向 FWPT 深石板底色 (#191B24)，否则悬停态会变成刺眼的浅色块
+  const toward: RGB = dark ? [25, 27, 36] : [255, 255, 255]
   // 深色模式下把强调色本身提亮一些，保证在深底上的对比度
   const main = dark ? mix(base, [255, 255, 255], 0.35) : base
 

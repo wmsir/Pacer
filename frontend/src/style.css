@@ -13,53 +13,53 @@
 }
 
 :root {
-  /* ---- 中性色 ---- */
-  --c-bg: #f6f6f7;            /* 页面底色 */
+  /* ---- 中性色（FWPT Unified Studio Gallery Paper）---- */
+  --c-bg: #faf8ff;            /* 页面底色 */
   --c-surface: #ffffff;       /* 卡片、表格、弹窗 */
-  --c-muted-bg: #fafafa;      /* 表头、卡片头等次级面 */
-  --c-subtle: #f2f2f4;        /* 悬停、输入框禁用、标签底 */
-  --c-border: #e5e5e8;
-  --c-border-strong: #d4d4d8;
-  --c-text: #18181b;
-  --c-text-2: #3f3f46;
-  --c-text-3: #71717a;
-  --c-text-4: #a1a1aa;
+  --c-muted-bg: #f2f3ff;      /* 表头、卡片头等次级面 */
+  --c-subtle: #ecedfa;        /* 悬停、输入框禁用、标签底 */
+  --c-border: #d8d9e6;
+  --c-border-strong: #c3c6d8;
+  --c-text: #191b24;
+  --c-text-2: #424656;
+  --c-text-3: #737687;
+  --c-text-4: #8c90a2;
 
-  /* ---- 强调色（钴蓝）---- */
-  --c-accent: #2f55d4;
-  --c-accent-hover: #2445b4;
-  --c-accent-soft: #eef2fc;
-  --c-accent-border: #cdd8f6;
+  /* ---- 强调色（Precision Cobalt）---- */
+  --c-accent: #004ccd;
+  --c-accent-hover: #0f62fe;
+  --c-accent-soft: #f2f3ff;
+  --c-accent-border: #dbe1ff;
   --c-on-accent: #ffffff;
 
   /* ---- 状态色：只用于表达状态 ---- */
-  --c-success: #15803d;
-  --c-success-strong: #166534;
-  --c-success-soft: #f0fdf4;
-  --c-success-border: #bbf7d0;
+  --c-success: #059669;
+  --c-success-strong: #065f46;
+  --c-success-soft: #d1fae5;
+  --c-success-border: #a7f3d0;
   --c-warning: #b45309;
-  --c-warning-strong: #92400e;
-  --c-warning-soft: #fffbeb;
+  --c-warning-strong: #78350f;
+  --c-warning-soft: #fef3c7;
   --c-warning-border: #fde68a;
-  --c-danger: #dc2626;
-  --c-danger-strong: #b91c1c;
-  --c-danger-soft: #fef2f2;
-  --c-danger-border: #fecaca;
+  --c-danger: #ba1a1a;
+  --c-danger-strong: #93000a;
+  --c-danger-soft: #ffdad6;
+  --c-danger-border: #ffb4ab;
 
   /* 代码区等始终深色的面 */
-  --c-ink-bg: #18181b;
-  --c-ink-bg-2: #27272a;
-  --c-ink-text: #e4e4e7;
+  --c-ink-bg: #11131c;
+  --c-ink-bg-2: #191b24;
+  --c-ink-text: #e1e1ee;
 
   /* ---- 形状、阴影、字体 ---- */
   --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
-  --shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.05);
-  --shadow-md: 0 4px 16px -6px rgba(24, 24, 27, 0.12);
-  --shadow-lg: 0 16px 40px -12px rgba(24, 24, 27, 0.18);
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-  --fwpt-font-mono: "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px rgba(25, 27, 36, 0.05);
+  --shadow-md: 0 4px 16px -6px rgba(25, 27, 36, 0.12);
+  --shadow-lg: 0 18px 44px -12px rgba(25, 27, 36, 0.16);
+  --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --fwpt-font-mono: "Spline Sans Mono", "JetBrains Mono", "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 
   /* ---- 旧变量名：部分页面仍在使用，保留为别名 ---- */
   --primary-color: var(--c-accent);
@@ -79,22 +79,22 @@
   --border-light: var(--c-subtle);
 
   /* ---- Element Plus 映射 ---- */
-  --el-color-primary: #2f55d4;
-  --el-color-primary-light-3: #6d88e1;
-  --el-color-primary-light-5: #97aaea;
-  --el-color-primary-light-7: #c1ccf2;
-  --el-color-primary-light-8: #d5ddf6;
-  --el-color-primary-light-9: #eaeefb;
-  --el-color-primary-dark-2: #2644aa;
-  --el-color-success: #16a34a;
-  --el-color-success-light-9: #f0fdf4;
-  --el-color-warning: #d97706;
-  --el-color-warning-light-9: #fffbeb;
-  --el-color-danger: #dc2626;
-  --el-color-danger-light-9: #fef2f2;
-  --el-color-error: #dc2626;
-  --el-color-info: #71717a;
-  --el-color-info-light-9: #f4f4f5;
+  --el-color-primary: #004ccd;
+  --el-color-primary-light-3: #4d82dc;
+  --el-color-primary-light-5: #80a6e6;
+  --el-color-primary-light-7: #b3c9f0;
+  --el-color-primary-light-8: #ccdcf5;
+  --el-color-primary-light-9: #f2f3ff;
+  --el-color-primary-dark-2: #003da4;
+  --el-color-success: #059669;
+  --el-color-success-light-9: #d1fae5;
+  --el-color-warning: #b45309;
+  --el-color-warning-light-9: #fef3c7;
+  --el-color-danger: #ba1a1a;
+  --el-color-danger-light-9: #ffdad6;
+  --el-color-error: #ba1a1a;
+  --el-color-info: #737687;
+  --el-color-info-light-9: #ecedfa;
   --el-bg-color: var(--c-surface);
   --el-bg-color-page: var(--c-bg);
   --el-bg-color-overlay: var(--c-surface);
@@ -111,8 +111,8 @@
   --el-fill-color-light: var(--c-muted-bg);
   --el-fill-color-lighter: var(--c-muted-bg);
   --el-fill-color-blank: var(--c-surface);
-  --el-border-radius-base: var(--radius-sm);
-  --el-border-radius-small: 4px;
+  --el-border-radius-base: var(--radius-md);
+  --el-border-radius-small: var(--radius-sm);
   --el-font-family: var(--font-sans);
   --el-box-shadow-light: var(--shadow-md);
   --el-box-shadow: var(--shadow-lg);
@@ -123,52 +123,52 @@
 }
 
 html.dark {
-  --c-bg: #111113;
-  --c-surface: #18181b;
-  --c-muted-bg: #1c1c1f;
-  --c-subtle: #232327;
-  --c-border: #2c2c31;
-  --c-border-strong: #3f3f46;
-  --c-text: #f4f4f5;
-  --c-text-2: #d4d4d8;
-  --c-text-3: #a1a1aa;
-  --c-text-4: #71717a;
+  --c-bg: #11131c;
+  --c-surface: #191b24;
+  --c-muted-bg: #1d1f28;
+  --c-subtle: #272a33;
+  --c-border: #32343e;
+  --c-border-strong: #424656;
+  --c-text: #e1e1ee;
+  --c-text-2: #c3c6d8;
+  --c-text-3: #8c90a2;
+  --c-text-4: #737687;
 
-  --c-accent: #7b96f0;
-  --c-accent-hover: #9cb0f4;
-  --c-accent-soft: rgba(123, 150, 240, 0.14);
-  --c-accent-border: rgba(123, 150, 240, 0.35);
-  --c-on-accent: #0e1530;
+  --c-accent: #b4c5ff;
+  --c-accent-hover: #dbe1ff;
+  --c-accent-soft: rgba(15, 98, 254, 0.16);
+  --c-accent-border: rgba(180, 197, 255, 0.36);
+  --c-on-accent: #002979;
 
-  --c-success: #4ade80;
-  --c-success-strong: #86efac;
-  --c-success-soft: rgba(74, 222, 128, 0.12);
-  --c-success-border: rgba(74, 222, 128, 0.3);
+  --c-success: #34d399;
+  --c-success-strong: #6ee7b7;
+  --c-success-soft: rgba(5, 150, 105, 0.16);
+  --c-success-border: rgba(52, 211, 153, 0.34);
   --c-warning: #fbbf24;
-  --c-warning-strong: #fcd34d;
-  --c-warning-soft: rgba(251, 191, 36, 0.12);
-  --c-warning-border: rgba(251, 191, 36, 0.3);
-  --c-danger: #f87171;
-  --c-danger-strong: #fca5a5;
-  --c-danger-soft: rgba(248, 113, 113, 0.12);
-  --c-danger-border: rgba(248, 113, 113, 0.3);
+  --c-warning-strong: #fde68a;
+  --c-warning-soft: rgba(251, 191, 36, 0.14);
+  --c-warning-border: rgba(251, 191, 36, 0.32);
+  --c-danger: #ffb4ab;
+  --c-danger-strong: #ffdad6;
+  --c-danger-soft: rgba(147, 0, 10, 0.28);
+  --c-danger-border: rgba(255, 180, 171, 0.36);
 
-  --c-ink-bg: #0c0c0e;
-  --c-ink-bg-2: #1c1c1f;
+  --c-ink-bg: #0b0e16;
+  --c-ink-bg-2: #191b24;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-md: 0 6px 18px -8px rgba(0, 0, 0, 0.7);
-  --shadow-lg: 0 20px 48px -16px rgba(0, 0, 0, 0.8);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.42);
+  --shadow-md: 0 6px 20px -8px rgba(0, 0, 0, 0.72);
+  --shadow-lg: 0 22px 50px -16px rgba(0, 0, 0, 0.82);
 
-  --el-color-success: #4ade80;
-  --el-color-success-light-9: rgba(74, 222, 128, 0.12);
+  --el-color-success: #34d399;
+  --el-color-success-light-9: rgba(5, 150, 105, 0.16);
   --el-color-warning: #fbbf24;
-  --el-color-warning-light-9: rgba(251, 191, 36, 0.12);
-  --el-color-danger: #f87171;
-  --el-color-danger-light-9: rgba(248, 113, 113, 0.12);
-  --el-color-error: #f87171;
-  --el-color-info: #a1a1aa;
-  --el-color-info-light-9: #232327;
+  --el-color-warning-light-9: rgba(251, 191, 36, 0.14);
+  --el-color-danger: #ffb4ab;
+  --el-color-danger-light-9: rgba(147, 0, 10, 0.28);
+  --el-color-error: #ffb4ab;
+  --el-color-info: #8c90a2;
+  --el-color-info-light-9: #272a33;
   --el-mask-color: color-mix(in srgb, var(--c-surface) 65%, transparent);
   --el-mask-color-extra-light: color-mix(in srgb, var(--c-surface) 30%, transparent);
   color-scheme: dark;
