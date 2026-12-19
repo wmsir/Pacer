@@ -52,9 +52,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
                 SecurityContextHolder.getContext().setAuthentication(authToken);
                 filterChain.doFilter(request, response);
-            } else if ("/api/v1/auth/logout".equals(request.getRequestURI())
-                    || "/api/v1/auth/crypto-config".equals(request.getRequestURI())
-                    || "/api/v1/auth/health".equals(request.getRequestURI())) {
+            } else if (isPublicEndpointAllowingStaleBearer(request.getRequestURI())) {
                 SecurityContextHolder.clearContext();
                 filterChain.doFilter(request, response);
             } else {
@@ -65,9 +63,36 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             }
         } catch (Exception e) {
             SecurityContextHolder.clearContext();
+            if (isPublicEndpointAllowingStaleBearer(request.getRequestURI())) {
+                filterChain.doFilter(request, response);
+                return;
+            }
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             response.setContentType("application/json;charset=UTF-8");
             response.getWriter().write("{\"code\":\"A0220\", \"message\":\"登录身份验证未通过，请重新登录\"}");
         }
+    }
+
+    private static boolean isPublicEndpointAllowingStaleBearer(String uri) {
+        if (uri == null) {
+            return false;
+        }
+        return "/api/v1/auth/login".equals(uri)
+                || "/api/v1/auth/refresh".equals(uri)
+                || "/api/v1/auth/logout".equals(uri)
+                || "/api/v1/auth/register".equals(uri)
+                || "/api/v1/auth/reset-password".equals(uri)
+                || "/api/v1/auth/send-code".equals(uri)
+                || "/api/v1/auth/send-email-code".equals(uri)
+                || "/api/v1/auth/public-config".equals(uri)
+                || "/api/v1/auth/crypto-config".equals(uri)
+                || "/api/v1/auth/health".equals(uri)
+                || "/api/v1/auth/enterprise/providers".equals(uri)
+                || "/api/v1/auth/ldap/login".equals(uri)
+                || uri.startsWith("/api/v1/auth/oidc/")
+                || uri.startsWith("/api/v1/auth/qr/")
+                || uri.startsWith("/api/v1/client/")
+                || uri.startsWith("/api/v1/setup/")
+                || "/api/v1/config/branding".equals(uri);
     }
 }

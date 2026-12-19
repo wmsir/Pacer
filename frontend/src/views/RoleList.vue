@@ -1061,7 +1061,7 @@ const handleDelete = (row: RoleItem) => {
     }
   ).then(async () => {
     try {
-      await request.post(`/v1/role/delete/${row.id}`)
+      await request.delete(`/v1/role/${row.id}`)
       ElMessage.success('角色删除成功')
       fetchRoles()
     } catch (e: any) {

@@ -137,6 +137,8 @@ pub struct AppState {
     pub history: RwLock<Vec<QueryHistoryEntry>>,
     pub history_dirty: Arc<AtomicBool>,
     pub extensions: ExtensionRegistry,
+    #[cfg(feature = "pacer-extension")]
+    pub pacer_server: Arc<crate::pacer_server::PacerServerState>,
     pub storage_dir: PathBuf,
     pub is_portable: bool,
     pub approved_read_paths: RwLock<HashSet<PathBuf>>,
@@ -204,6 +206,14 @@ impl AppState {
             }
         }
 
+        #[cfg(feature = "pacer-extension")]
+        let pacer_server = crate::pacer_server::PacerServerState::load(&storage_dir, &persisted);
+        let mut extensions = ExtensionRegistry::new();
+        #[cfg(feature = "pacer-extension")]
+        extensions.register_governance(Arc::new(
+            crate::pacer_server::PacerGovernanceExtension::new(Arc::clone(&pacer_server)),
+        ));
+
         let state = Self {
             projects: RwLock::new(projects),
             connections: RwLock::new(connections),
@@ -215,7 +225,9 @@ impl AppState {
             running_queries: AsyncRwLock::new(HashMap::new()),
             history: RwLock::new(history),
             history_dirty: Arc::new(AtomicBool::new(false)),
-            extensions: ExtensionRegistry::new(),
+            extensions,
+            #[cfg(feature = "pacer-extension")]
+            pacer_server,
             storage_dir,
             is_portable,
             approved_read_paths: RwLock::new(HashSet::new()),
@@ -274,6 +286,7 @@ impl AppState {
             "connections.json",
             "projects.json",
             "history.json",
+            "pacer_server.json",
             "demo_store.sqlite",
             ".pacer-portable",
             "pacer.portable",
@@ -815,6 +828,22 @@ impl AppState {
         save_vault_passwords(&self.storage_dir, self.is_portable, &snapshot)
     }
 
+    pub(crate) async fn remove_active_backends_pub(&self, profile_ids: &[String]) {
+        self.remove_active_backends(profile_ids).await;
+    }
+
+    pub(crate) fn persist_projects_pub(&self) -> Result<(), String> {
+        self.persist_projects()
+    }
+
+    pub(crate) fn persist_connections_pub(&self) -> Result<(), String> {
+        self.persist_connections()
+    }
+
+    pub(crate) fn persist_vault_pub(&self) -> Result<(), String> {
+        self.persist_vault()
+    }
+
     fn get_profile(&self, profile_id: &str) -> Result<ConnectionProfile, String> {
         let guard = self.connections.read().map_err(|e| e.to_string())?;
         guard
@@ -837,6 +866,8 @@ impl AppState {
                 }
             }
         }
+        // 严禁在 DBeaver 导出等场景泄露 Pacer 服务端会话令牌
+        merged.retain(|k, _| !k.starts_with("__pacer_server_"));
         merged
     }
 
@@ -1053,11 +1084,25 @@ impl AppState {
 
         let mut direct = match &profile.mode {
             ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => d.clone(),
-            ConnectionMode::PacerManaged { .. } => {
-                return Err(
-                    "Connection is marked as an external managed profile; enable an extension plugin to execute."
-                        .to_string(),
-                )
+            ConnectionMode::PacerManaged { instance_id, .. } => {
+                #[cfg(feature = "pacer-extension")]
+                {
+                    let backend = self.pacer_server.resolve_proxy_backend(*instance_id)?;
+                    self.insert_active_backend(
+                        profile_id.to_string(),
+                        CachedBackend::new(Arc::clone(&backend), 1800),
+                    )
+                    .await;
+                    return Ok((profile, backend));
+                }
+                #[cfg(not(feature = "pacer-extension"))]
+                {
+                    let _ = instance_id;
+                    return Err(
+                        "Connection is marked as an external managed profile; enable pacer-extension to execute."
+                            .to_string(),
+                    );
+                }
             }
         };
 
@@ -2243,6 +2288,18 @@ pub async fn save_connection(
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    if let Ok(conns) = state.connections.read() {
+        if conns
+            .iter()
+            .any(|p| p.id == id && matches!(p.mode, ConnectionMode::PacerManaged { .. }))
+        {
+            return Err(
+                "该数据源由 Pacer 企业平台安全托管，凭据与连接参数由服务端统一管理，不能修改为本地直连"
+                    .to_string(),
+            );
+        }
+    }
 
     let read_only = draft.read_only.unwrap_or(false);
     let env = draft.env.unwrap_or(EnvLevel::Dev);

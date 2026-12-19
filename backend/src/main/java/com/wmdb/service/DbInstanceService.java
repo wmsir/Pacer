@@ -234,6 +234,45 @@ public class DbInstanceService {
         return dbInstanceMapper.selectList(new QueryWrapper<DbInstance>().orderByDesc("id"));
     }
 
+    public boolean isAdminOrDba(SysUser user) {
+        if (user == null) return false;
+        List<String> roles = userDisplayNameService.parseRoles(user.getRole());
+        return roles.contains("ADMIN") || roles.contains("SUPER_ADMIN") || roles.contains("DBA");
+    }
+
+    /**
+     * 对非管理员/非 DBA 角色隐藏内部 JDBC 连接串与账号名，防止连接凭据元数据外泄。
+     */
+    public DbInstance sanitizeInstanceForUser(DbInstance src, SysUser user) {
+        if (src == null || isAdminOrDba(user)) {
+            return src;
+        }
+        DbInstance copy = new DbInstance();
+        copy.setTenantId(src.getTenantId());
+        copy.setId(src.getId());
+        copy.setName(src.getName());
+        copy.setDbType(src.getDbType());
+        copy.setDatabaseName(src.getDatabaseName());
+        copy.setEnv(src.getEnv());
+        copy.setStatus(src.getStatus());
+        copy.setResourceGroups(src.getResourceGroups());
+        copy.setTags(src.getTags());
+        copy.setSupportedOps(src.getSupportedOps());
+        copy.setConnectionTunnel(src.getConnectionTunnel());
+        copy.setFixedWorkflowTemplateId(src.getFixedWorkflowTemplateId());
+        copy.setFixedWorkflowTemplateName(src.getFixedWorkflowTemplateName());
+        copy.setDescription(src.getDescription());
+        copy.setInstanceConfig(src.getInstanceConfig());
+        // 仅保留脱敏展示用信息，不向普通研发暴露数据库账号与内部连接串
+        copy.setHost(null);
+        copy.setPort(null);
+        copy.setUsername(null);
+        copy.setJdbcUrl(null);
+        copy.setReadOnlyJdbcUrl(null);
+        copy.setPasswordCipher(null);
+        return copy;
+    }
+
     public List<DbInstance> listInstancesForUser(SysUser user) {
         List<DbInstance> all = listInstances();
         if (user == null) {
@@ -242,7 +281,7 @@ public class DbInstanceService {
         List<DbInstance> visible = new ArrayList<>();
         for (DbInstance inst : all) {
             if (canUserAccessInstance(inst, user)) {
-                visible.add(inst);
+                visible.add(sanitizeInstanceForUser(inst, user));
             }
         }
         return visible;
@@ -303,7 +342,13 @@ public class DbInstanceService {
         com.baomidou.mybatisplus.extension.plugins.pagination.Page<DbInstance> mpPage =
                 new com.baomidou.mybatisplus.extension.plugins.pagination.Page<>(safePage, safeSize);
         dbInstanceMapper.selectPage(mpPage, qw);
-        return PageResultDTO.from(mpPage);
+        List<DbInstance> sanitized = new ArrayList<>();
+        if (mpPage.getRecords() != null) {
+            for (DbInstance inst : mpPage.getRecords()) {
+                sanitized.add(sanitizeInstanceForUser(inst, user));
+            }
+        }
+        return PageResultDTO.of(sanitized, mpPage.getTotal(), mpPage.getCurrent(), mpPage.getSize());
     }
 
     public DbInstance getInstanceById(Long id) {
@@ -1115,6 +1160,68 @@ public class DbInstanceService {
         }
 
         return columns;
+    }
+
+    /**
+     * 安全获取指定表的建表 DDL（严格校验库名与表名标识符，供托管桌面客户端与 Web 端统一复用）
+     */
+    public String getTableDdl(Long instanceId, String dbName, String tableName) {
+        DbInstance instance = dbInstanceMapper.selectById(instanceId);
+        if (instance == null) throw new BusinessException("A0404", "实例不存在");
+
+        String rawDb = (dbName != null && !dbName.trim().isEmpty()) ? dbName.trim() : extractDbNameFromUrl(instance.getJdbcUrl());
+        String targetDb = JdbcUrlSecurityValidator.validateDbName(rawDb);
+        String safeTable = JdbcUrlSecurityValidator.validateDbName(tableName);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        String url = JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), targetDb);
+        String password = resolvePassword(instance);
+
+        try (Connection conn = targetDataSourceManager.getConnection(instance, url, instance.getUsername(), password)) {
+            if ("mysql".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType) || "mariadb".equals(dbType)) {
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.setQueryTimeout(DEFAULT_QUERY_TIMEOUT_SEC);
+                    try (ResultSet rs = stmt.executeQuery("SHOW CREATE TABLE `" + targetDb + "`.`" + safeTable + "`")) {
+                        if (rs.next()) {
+                            String ddl = rs.getString(2);
+                            if (ddl != null && !ddl.isBlank()) {
+                                return ddl.endsWith(";") ? ddl : ddl + ";";
+                            }
+                        }
+                    }
+                }
+            } else if ("sqlite".equals(dbType)) {
+                try (PreparedStatement ps = conn.prepareStatement("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")) {
+                    ps.setString(1, safeTable);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (rs.next() && rs.getString(1) != null) {
+                            String ddl = rs.getString(1);
+                            return ddl.endsWith(";") ? ddl : ddl + ";";
+                        }
+                    }
+                }
+            }
+            // 通用兜底：基于字段元数据生成标准 CREATE TABLE 视图
+            List<Map<String, Object>> cols = getTableColumns(instanceId, targetDb, safeTable);
+            StringBuilder sb = new StringBuilder();
+            sb.append("-- Generated DDL preview for ").append(targetDb).append(".").append(safeTable).append("\n");
+            sb.append("CREATE TABLE ").append(safeTable).append(" (\n");
+            for (int i = 0; i < cols.size(); i++) {
+                Map<String, Object> c = cols.get(i);
+                sb.append("  ").append(c.get("columnName")).append(" ").append(c.get("columnType"));
+                if ("NO".equalsIgnoreCase(String.valueOf(c.get("isNullable")))) {
+                    sb.append(" NOT NULL");
+                }
+                if (c.get("columnDefault") != null) {
+                    sb.append(" DEFAULT ").append(c.get("columnDefault"));
+                }
+                sb.append(i + 1 < cols.size() ? ",\n" : "\n");
+            }
+            sb.append(");");
+            return sb.toString();
+        } catch (Exception e) {
+            log.warn("查询表 {} 建表 DDL 失败: {}", safeTable, e.getMessage());
+            throw metadataUnavailable(safeTable, "建表 DDL", e);
+        }
     }
 
     private Map<String, Object> createColMap(String name, String type, String isNullable, String key, String def, String comment) {

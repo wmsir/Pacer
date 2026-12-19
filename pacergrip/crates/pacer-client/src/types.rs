@@ -116,18 +116,45 @@ pub struct LoginRequest {
     pub phone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
     pub system_name: String,
 }
 
 impl LoginRequest {
     pub fn with_password(account: impl Into<String>, password: impl Into<String>) -> Self {
+        Self::with_password_and_totp(account, password, None)
+    }
+
+    pub fn with_password_and_totp(
+        account: impl Into<String>,
+        password: impl Into<String>,
+        totp_code: Option<String>,
+    ) -> Self {
         Self {
             login_type: Some("ACCOUNT_PASSWORD".to_string()),
             account: Some(account.into()),
             password: Some(password.into()),
             phone: None,
             code: None,
-            system_name: "PacerGrip Desktop".to_string(),
+            totp_code: totp_code.filter(|s| !s.trim().is_empty()),
+            system_name: "Pacer Desktop".to_string(),
+        }
+    }
+
+    pub fn with_phone_code(
+        phone: impl Into<String>,
+        code: impl Into<String>,
+        totp_code: Option<String>,
+    ) -> Self {
+        Self {
+            login_type: Some("PHONE_CODE".to_string()),
+            account: None,
+            password: None,
+            phone: Some(phone.into()),
+            code: Some(code.into()),
+            totp_code: totp_code.filter(|s| !s.trim().is_empty()),
+            system_name: "Pacer Desktop".to_string(),
         }
     }
 }
@@ -135,7 +162,16 @@ impl LoginRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginResponse {
+    #[serde(default)]
     pub token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub requires2fa: bool,
+    #[serde(default)]
+    pub message: Option<String>,
     #[serde(default)]
     pub user_id: Option<i64>,
     #[serde(default)]
@@ -148,6 +184,40 @@ pub struct LoginResponse {
     pub phone: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicConfigDto {
+    #[serde(default)]
+    pub product_name: Option<String>,
+    #[serde(default)]
+    pub desktop_app_name: Option<String>,
+    #[serde(default)]
+    pub company_name: Option<String>,
+    #[serde(default)]
+    pub website: Option<String>,
+    #[serde(default)]
+    pub support_email: Option<String>,
+    #[serde(default)]
+    pub allow_self_register: bool,
+    #[serde(default)]
+    pub sms_enabled: bool,
+    #[serde(default)]
+    pub email_enabled: bool,
+    #[serde(default)]
+    pub sm2_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EnterpriseProvidersDto {
+    #[serde(default)]
+    pub ldap_enabled: bool,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+    #[serde(default)]
+    pub oidc_provider_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +656,14 @@ pub struct PendingApprovalDto {
     #[serde(rename = "type", default)]
     pub ticket_type: Option<String>,
     #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub risk_level: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<i64>,
+    #[serde(default)]
     pub instance_name: Option<String>,
     #[serde(default)]
     pub db_name: Option<String>,
@@ -598,9 +676,162 @@ pub struct PendingApprovalDto {
     #[serde(default)]
     pub current_node_name: Option<String>,
     #[serde(default)]
+    pub current_approver_role: Option<String>,
+    #[serde(default)]
     pub affect_rows: Option<i64>,
     #[serde(default)]
     pub create_time: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketStatusCountsDto {
+    #[serde(default)]
+    pub all: u64,
+    #[serde(default)]
+    pub my_submit: u64,
+    #[serde(default)]
+    pub pending_me: u64,
+    #[serde(default)]
+    pub auditing: u64,
+    #[serde(default)]
+    pub waiting_execution: u64,
+    #[serde(default)]
+    pub executing: u64,
+    #[serde(default)]
+    pub executed: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub rejected: u64,
+    #[serde(default)]
+    pub terminated: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketWorkbenchItemDto {
+    #[serde(deserialize_with = "de_id_as_string")]
+    pub id: String,
+    #[serde(default)]
+    pub business_key: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<i64>,
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub db_type: Option<String>,
+    #[serde(default)]
+    pub db_name: Option<String>,
+    #[serde(rename = "type", default)]
+    pub ticket_type: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub risk_level: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub applicant_id_card: Option<String>,
+    #[serde(default)]
+    pub applicant_name: Option<String>,
+    #[serde(default)]
+    pub workflow_template_name: Option<String>,
+    #[serde(default)]
+    pub execution_window: Option<String>,
+    #[serde(default)]
+    pub create_time: Option<String>,
+    #[serde(default)]
+    pub affect_rows: Option<i64>,
+    #[serde(default)]
+    pub current_stage_index: u32,
+    #[serde(default)]
+    pub approved_stages: u32,
+    #[serde(default)]
+    pub total_stages: u32,
+    #[serde(default)]
+    pub current_stage_name: Option<String>,
+    #[serde(default)]
+    pub current_approver_role: Option<String>,
+    #[serde(default)]
+    pub can_approve: bool,
+    #[serde(default)]
+    pub can_reject: bool,
+    #[serde(default)]
+    pub can_execute_now: bool,
+    #[serde(default)]
+    pub can_withdraw: bool,
+    #[serde(default)]
+    pub can_cancel: bool,
+    #[serde(default)]
+    pub can_resubmit: bool,
+    #[serde(default)]
+    pub can_urge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketWorkbenchResponseDto {
+    #[serde(default)]
+    pub records: Vec<TicketWorkbenchItemDto>,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub current: u64,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub pages: u64,
+    #[serde(default)]
+    pub status_counts: TicketStatusCountsDto,
+    #[serde(default)]
+    pub data_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResubmitTicketRequest {
+    pub sql_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_sql_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_rows: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_field_values: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RescheduleTicketRequest {
+    pub scheduled_time: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingPreviewRequest {
+    pub instance_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_rows: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlAuditCheckRequest {
+    pub sql: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

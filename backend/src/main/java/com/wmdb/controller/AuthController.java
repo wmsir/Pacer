@@ -95,11 +95,8 @@ public class AuthController {
         // 判断登录类型：手机验证码登录
         if ("PHONE_CODE".equalsIgnoreCase(loginRequest.getLoginType()) ||
                 (loginRequest.getPhone() != null && !loginRequest.getPhone().isEmpty() && loginRequest.getCode() != null && !loginRequest.getCode().isEmpty())) {
-            String token = authService.loginByPhone(loginRequest.getPhone(), loginRequest.getCode(), request);
-            response = new HashMap<>();
-            response.put("token", token);
-            response.put("phone", loginRequest.getPhone());
-            loggedUsername = loginRequest.getPhone();
+            response = authService.loginByPhoneFull(loginRequest.getPhone(), loginRequest.getCode(), loginRequest.getTotpCode(), request);
+            loggedUsername = response.get("username") != null ? String.valueOf(response.get("username")) : loginRequest.getPhone();
         } else {
             // 账号密码登录（兼容 account, idCard, username, email, phone 传参）
             String account = loginRequest.getAccount();
@@ -246,13 +243,26 @@ public class AuthController {
     }
 
     /**
-     * 退出登录，将当前 Token 加入黑名单并吊销对应会话
+     * 刷新访问令牌（使用有效 Refresh Token 轮换签发新的 Access Token + Refresh Token）
+     */
+    @Operation(summary = "刷新访问令牌", description = "供桌面客户端与 Web 端无感续期登录态，每次刷新自动轮换并吊销旧刷新令牌")
+    @RateLimit(time = 60, count = 30)
+    @PostMapping("/refresh")
+    public Result<Map<String, Object>> refresh(@RequestBody(required = false) Map<String, String> body) {
+        String refreshToken = body != null ? body.get("refreshToken") : null;
+        return Result.success(authService.refreshSession(refreshToken));
+    }
+
+    /**
+     * 退出登录，将当前 Token 与可选 Refresh Token 加入黑名单并吊销对应会话
      */
     @Operation(summary = "退出登录", description = "吊销当前登录态令牌及统一认证会话")
     @RateLimit(time = 60, count = 20)
     @PostMapping("/logout")
-    public Result<Map<String, Object>> logout(@RequestHeader(value = "Authorization", required = false) String authHeader) {
-        authService.logout(authHeader);
+    public Result<Map<String, Object>> logout(@RequestHeader(value = "Authorization", required = false) String authHeader,
+                                              @RequestBody(required = false) Map<String, String> body) {
+        String refreshToken = body != null ? body.get("refreshToken") : null;
+        authService.logout(authHeader, refreshToken);
         return Result.success(Map.of("message", "已安全退出登录"));
     }
 

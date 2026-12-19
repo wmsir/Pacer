@@ -1,5 +1,7 @@
 package com.wmdb.model;
 
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -19,8 +21,9 @@ import java.util.Date;
 public class PendingApprovalDTO {
 
     /**
-     * 工单 ID
+     * 工单 ID（18位数字通过 ToStringSerializer 防止前端 JS 精度丢失）
      */
+    @JsonSerialize(using = ToStringSerializer.class)
     private Long id;
 
     /**
@@ -32,6 +35,26 @@ public class PendingApprovalDTO {
      * 变更类型 (SQL_AUDIT, DML_CHANGE, DDL_CHANGE, DATA_QUERY)
      */
     private String type;
+
+    /**
+     * 工单状态
+     */
+    private String status;
+
+    /**
+     * 环境标识 (PROD / TEST / DEV)
+     */
+    private String env;
+
+    /**
+     * 风险等级
+     */
+    private String riskLevel;
+
+    /**
+     * 目标实例 ID
+     */
+    private Long instanceId;
 
     /**
      * 数据库实例名称
@@ -64,12 +87,17 @@ public class PendingApprovalDTO {
     private String currentNodeName;
 
     /**
+     * 当前节点审批角色/候选人标识
+     */
+    private String currentApproverRole;
+
+    /**
      * 预估影响行数
      */
     private Integer affectRows;
 
     /**
-     * 申请提交时间
+     * 申请提交时间（兼容字符串或 Date）
      */
-    private Date createTime;
+    private Object createTime;
 }

@@ -3496,13 +3496,38 @@ function exportQuickChartSvg() {
                 取消固定 ({{ currentPinnedCols.length }})
               </button>
               <span v-if="executing" class="pill pill-test">正在执行新查询...</span>
-              <span v-else-if="currentResult.summary" style="font-size: 11.5px; color: var(--text-muted)">
-                {{ currentResult.profileName }} · {{ currentResult.summary.durationMs }} ms ·
-                {{ t('rowsCount', { count: displayedRows.length }) }}
-                <template v-if="visibleColumns.length > 0"> · {{ visibleColumns.length }} 列</template>
-                <template v-if="isTargetView"> · 视图只读</template>
-                <template v-else-if="!currentResult.readOnly"> · 双击可改</template>
-                <template v-else> · 只读</template>
+              <span v-else-if="currentResult.summary" style="display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted)">
+                <span>
+                  {{ currentResult.profileName }} · {{ currentResult.summary.durationMs }} ms ·
+                  {{ t('rowsCount', { count: displayedRows.length }) }}
+                  <template v-if="visibleColumns.length > 0"> · {{ visibleColumns.length }} 列</template>
+                  <template v-if="isTargetView"> · 视图只读</template>
+                  <template v-else-if="!currentResult.readOnly"> · 双击可改</template>
+                  <template v-else> · 只读</template>
+                </span>
+                <span
+                  v-if="currentResult.summary.routeNode"
+                  class="pill"
+                  :class="currentResult.summary.routeNode.toUpperCase().includes('SLAVE') ? 'pill-dev' : 'pill-test'"
+                  style="font-size: 10px; padding: 0 6px"
+                  :title="currentResult.summary.routeDescription || `执行路由节点: ${currentResult.summary.routeNode}`"
+                >
+                  {{
+                    currentResult.summary.routeNode.toUpperCase().includes('SLAVE')
+                      ? '只读从库'
+                      : currentResult.summary.routeNode.toUpperCase().includes('MASTER')
+                        ? '主库'
+                        : currentResult.summary.routeNode
+                  }}
+                </span>
+                <span
+                  v-if="Object.keys(currentResult.summary.maskedColumns ?? {}).length > 0"
+                  class="pill pill-test"
+                  style="font-size: 10px; padding: 0 6px"
+                  :title="`已按 Pacer 安全策略自动脱敏以下字段: ${Object.entries(currentResult.summary.maskedColumns).map(([k, v]) => `${k}(${v})`).join(', ')}`"
+                >
+                  已脱敏 {{ Object.keys(currentResult.summary.maskedColumns).length }} 列
+                </span>
               </span>
             </div>
 
@@ -4129,6 +4154,14 @@ function exportQuickChartSvg() {
                     >
                       <span v-if="currentResult.primaryKeys.includes(pc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ pc.col }}</span>
+                      <span
+                        v-if="currentResult.summary?.maskedColumns?.[pc.col]"
+                        class="pill pill-test"
+                        style="font-size: 9px; padding: 0 4px; margin-left: 4px"
+                        :title="`Pacer 安全脱敏策略: ${currentResult.summary.maskedColumns[pc.col]}`"
+                      >
+                        脱敏
+                      </span>
                       <span v-if="headerComment(pc.col)" class="col-header-comment">{{ headerComment(pc.col) }}</span>
                       <span
                         v-if="getFkForCol(pc.col)"
@@ -4165,6 +4198,14 @@ function exportQuickChartSvg() {
                     >
                       <span v-if="currentResult.primaryKeys.includes(rc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ rc.col }}</span>
+                      <span
+                        v-if="currentResult.summary?.maskedColumns?.[rc.col]"
+                        class="pill pill-test"
+                        style="font-size: 9px; padding: 0 4px; margin-left: 4px"
+                        :title="`Pacer 安全脱敏策略: ${currentResult.summary.maskedColumns[rc.col]}`"
+                      >
+                        脱敏
+                      </span>
                       <span v-if="headerComment(rc.col)" class="col-header-comment">{{ headerComment(rc.col) }}</span>
                       <span
                         v-if="getFkForCol(rc.col)"

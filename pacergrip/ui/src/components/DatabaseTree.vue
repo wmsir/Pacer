@@ -799,6 +799,14 @@ function closeContext() {
               />
               <span class="tree-label" style="font-weight: 500">{{ p.name }}</span>
               <span
+                v-if="p.mode?.kind === 'pacerManaged'"
+                class="pill"
+                style="font-size: 9px; padding: 0 5px; flex-shrink: 0; background: var(--accent-soft); color: var(--accent)"
+                title="Pacer 平台安全托管：零密码代理直连、字段自动脱敏、写操作自动转审批工单"
+              >
+                托管
+              </span>
+              <span
                 v-if="activeConnectedIds?.includes(p.id)"
                 class="pill pill-dev"
                 style="font-size: 9px; padding: 0 5px; flex-shrink: 0"
@@ -819,8 +827,12 @@ function closeContext() {
                 <button class="icon-btn compact" title="刷新数据库列表" @click="emit('refresh-profile', p)">
                   刷新
                 </button>
-                <button class="icon-btn compact" :title="t('btnEdit')" @click="emit('edit-profile', p)">
-                  编辑
+                <button
+                  class="icon-btn compact"
+                  :title="p.mode?.kind === 'pacerManaged' ? '查看 Pacer 平台托管连接状态' : t('btnEdit')"
+                  @click="emit('edit-profile', p)"
+                >
+                  {{ p.mode?.kind === 'pacerManaged' ? '平台' : '编辑' }}
                 </button>
               </span>
             </div>

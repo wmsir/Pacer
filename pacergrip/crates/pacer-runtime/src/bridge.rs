@@ -964,6 +964,276 @@ async fn dispatch_command(
             commands::open_external_url_cmd(a.url).await?;
             Ok(Value::Null)
         }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_probe_server_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                server_url: String,
+                #[serde(default)]
+                allow_insecure_lan_http: bool,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_probe_server_cmd(
+                    a.server_url,
+                    a.allow_insecure_lan_http,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_get_session_cmd" => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                verify_remote: bool,
+            }
+            let a: A = parse_args(payload_json).unwrap_or_default();
+            to_value(crate::pacer_server::pacer_get_session_cmd(state, a.verify_remote).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_send_sms_code_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                server_url: String,
+                #[serde(default)]
+                allow_insecure_lan_http: bool,
+                #[serde(default)]
+                tenant_id: Option<String>,
+                phone: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_send_sms_code_cmd(
+                    a.server_url,
+                    a.allow_insecure_lan_http,
+                    a.tenant_id,
+                    a.phone,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_login_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: crate::pacer_server::PacerLoginInput,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_login_cmd(state, a.req).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_qr_generate_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                server_url: String,
+                #[serde(default)]
+                allow_insecure_lan_http: bool,
+                #[serde(default)]
+                tenant_id: Option<String>,
+                channel: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_qr_generate_cmd(
+                    a.server_url,
+                    a.allow_insecure_lan_http,
+                    a.tenant_id,
+                    a.channel,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_qr_poll_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                server_url: String,
+                #[serde(default)]
+                allow_insecure_lan_http: bool,
+                #[serde(default)]
+                tenant_id: Option<String>,
+                qr_key: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_qr_poll_cmd(
+                    state,
+                    a.server_url,
+                    a.allow_insecure_lan_http,
+                    a.tenant_id,
+                    a.qr_key,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_logout_cmd" => to_value(crate::pacer_server::pacer_logout_cmd(state).await?),
+        #[cfg(feature = "pacer-extension")]
+        "pacer_sync_instances_cmd" => {
+            to_value(crate::pacer_server::pacer_sync_instances_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_audit_check_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                sql: String,
+                #[serde(default)]
+                db_type: Option<String>,
+                #[serde(default)]
+                env: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_audit_check_cmd(state, a.sql, a.db_type, a.env).await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_dry_run_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+                #[serde(default)]
+                db_name: Option<String>,
+                sql_text: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_dry_run_cmd(state, a.instance_id, a.db_name, a.sql_text)
+                    .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_preview_workflow_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+                #[serde(default)]
+                ticket_type: Option<String>,
+                #[serde(default)]
+                expected_rows: Option<i64>,
+                #[serde(default)]
+                sql_snippet: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_preview_workflow_cmd(
+                    state,
+                    a.instance_id,
+                    a.ticket_type,
+                    a.expected_rows,
+                    a.sql_snippet,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_submit_ticket_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: pacer_client::SubmitTicketRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_submit_ticket_cmd(state, a.req).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_ticket_workbench_cmd" => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                page: Option<u32>,
+                #[serde(default)]
+                size: Option<u32>,
+                #[serde(default)]
+                scope: Option<String>,
+                #[serde(default)]
+                status: Option<String>,
+                #[serde(default)]
+                instance_id: Option<i64>,
+                #[serde(default)]
+                keyword: Option<String>,
+            }
+            let a: A = parse_args(payload_json).unwrap_or_default();
+            to_value(
+                crate::pacer_server::pacer_ticket_workbench_cmd(
+                    state,
+                    a.page,
+                    a.size,
+                    a.scope,
+                    a.status,
+                    a.instance_id,
+                    a.keyword,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_pending_approvals_cmd" => {
+            to_value(crate::pacer_server::pacer_pending_approvals_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_ticket_detail_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                ticket_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_ticket_detail_cmd(state, a.ticket_id).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_ticket_progress_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                ticket_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_ticket_progress_cmd(state, a.ticket_id).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_ticket_action_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: crate::pacer_server::PacerTicketActionInput,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_ticket_action_cmd(state, a.req).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_list_sessions_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_list_sessions_cmd(state, a.instance_id).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_kill_session_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+                process_id: i64,
+            }
+            let a: A = parse_args(payload_json)?;
+            crate::pacer_server::pacer_kill_session_cmd(state, a.instance_id, a.process_id).await?;
+            Ok(Value::Null)
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

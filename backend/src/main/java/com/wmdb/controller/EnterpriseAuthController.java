@@ -1,6 +1,7 @@
 package com.wmdb.controller;
 
 import com.wmdb.common.Result;
+import com.wmdb.common.annotation.RateLimit;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.EnterpriseSsoService;
@@ -40,6 +41,7 @@ public class EnterpriseAuthController {
         return Result.success("企业单点登录与 LDAP 配置已保存");
     }
 
+    @RateLimit(time = 60, count = 10)
     @PostMapping("/ldap/login")
     public Result<Map<String, Object>> ldapLogin(@RequestBody Map<String, String> body) {
         return Result.success(enterpriseSsoService.authenticateLdap(
@@ -51,6 +53,7 @@ public class EnterpriseAuthController {
         return Result.success(enterpriseSsoService.buildOidcAuthorizeUrl());
     }
 
+    @RateLimit(time = 60, count = 10)
     @PostMapping("/oidc/callback")
     public Result<Map<String, Object>> oidcCallback(@RequestBody Map<String, String> body) {
         return Result.success(enterpriseSsoService.handleOidcCallback(
@@ -74,12 +77,14 @@ public class EnterpriseAuthController {
         return Result.success(totpService.beginSetup(user));
     }
 
+    @RateLimit(time = 60, count = 10)
     @PostMapping("/2fa/confirm")
     public Result<Map<String, Object>> confirmTwoFactor(@RequestBody Map<String, String> body) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         return Result.success(totpService.confirmEnable(user, body.get("code")));
     }
 
+    @RateLimit(time = 60, count = 10)
     @PostMapping("/2fa/disable")
     public Result<String> disableTwoFactor(@RequestBody Map<String, String> body) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();

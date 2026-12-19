@@ -625,6 +625,218 @@ pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
     rt::open_external_url_cmd(url).await
 }
 
+// ============================================================================
+// Pacer Enterprise Server Integrated Governance Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn pacer_probe_server_cmd(
+    server_url: String,
+    allow_insecure_lan_http: Option<bool>,
+) -> Result<pacer_runtime::pacer_server::PacerServerProbeDto, String> {
+    pacer_runtime::pacer_server::pacer_probe_server_cmd(
+        server_url,
+        allow_insecure_lan_http.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_get_session_cmd(
+    state: State<'_, AppState>,
+    verify_remote: Option<bool>,
+) -> Result<pacer_runtime::pacer_server::PacerSessionDto, String> {
+    pacer_runtime::pacer_server::pacer_get_session_cmd(&state, verify_remote.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn pacer_send_sms_code_cmd(
+    server_url: String,
+    allow_insecure_lan_http: Option<bool>,
+    tenant_id: Option<String>,
+    phone: String,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_send_sms_code_cmd(
+        server_url,
+        allow_insecure_lan_http.unwrap_or(false),
+        tenant_id,
+        phone,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_login_cmd(
+    state: State<'_, AppState>,
+    req: pacer_runtime::pacer_server::PacerLoginInput,
+) -> Result<pacer_runtime::pacer_server::PacerLoginOutput, String> {
+    pacer_runtime::pacer_server::pacer_login_cmd(&state, req).await
+}
+
+#[tauri::command]
+pub async fn pacer_qr_generate_cmd(
+    server_url: String,
+    allow_insecure_lan_http: Option<bool>,
+    tenant_id: Option<String>,
+    channel: String,
+) -> Result<pacer_client::QrLoginDto, String> {
+    pacer_runtime::pacer_server::pacer_qr_generate_cmd(
+        server_url,
+        allow_insecure_lan_http.unwrap_or(false),
+        tenant_id,
+        channel,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_qr_poll_cmd(
+    state: State<'_, AppState>,
+    server_url: String,
+    allow_insecure_lan_http: Option<bool>,
+    tenant_id: Option<String>,
+    qr_key: String,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_qr_poll_cmd(
+        &state,
+        server_url,
+        allow_insecure_lan_http.unwrap_or(false),
+        tenant_id,
+        qr_key,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_logout_cmd(
+    state: State<'_, AppState>,
+) -> Result<pacer_runtime::pacer_server::PacerSessionDto, String> {
+    pacer_runtime::pacer_server::pacer_logout_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_sync_instances_cmd(
+    state: State<'_, AppState>,
+) -> Result<pacer_runtime::pacer_server::PacerSyncResultDto, String> {
+    pacer_runtime::pacer_server::pacer_sync_instances_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_audit_check_cmd(
+    state: State<'_, AppState>,
+    sql: String,
+    db_type: Option<String>,
+    env: Option<String>,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_audit_check_cmd(&state, sql, db_type, env).await
+}
+
+#[tauri::command]
+pub async fn pacer_dry_run_cmd(
+    state: State<'_, AppState>,
+    instance_id: i64,
+    db_name: Option<String>,
+    sql_text: String,
+) -> Result<pacer_client::DryRunResultDto, String> {
+    pacer_runtime::pacer_server::pacer_dry_run_cmd(&state, instance_id, db_name, sql_text).await
+}
+
+#[tauri::command]
+pub async fn pacer_preview_workflow_cmd(
+    state: State<'_, AppState>,
+    instance_id: i64,
+    ticket_type: Option<String>,
+    expected_rows: Option<i64>,
+    sql_snippet: Option<String>,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_preview_workflow_cmd(
+        &state,
+        instance_id,
+        ticket_type,
+        expected_rows,
+        sql_snippet,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_submit_ticket_cmd(
+    state: State<'_, AppState>,
+    req: pacer_client::SubmitTicketRequest,
+) -> Result<pacer_client::SqlTicketDto, String> {
+    pacer_runtime::pacer_server::pacer_submit_ticket_cmd(&state, req).await
+}
+
+#[tauri::command]
+pub async fn pacer_ticket_workbench_cmd(
+    state: State<'_, AppState>,
+    page: Option<u32>,
+    size: Option<u32>,
+    scope: Option<String>,
+    status: Option<String>,
+    instance_id: Option<i64>,
+    keyword: Option<String>,
+) -> Result<pacer_client::TicketWorkbenchResponseDto, String> {
+    pacer_runtime::pacer_server::pacer_ticket_workbench_cmd(
+        &state,
+        page,
+        size,
+        scope,
+        status,
+        instance_id,
+        keyword,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pacer_pending_approvals_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<pacer_client::PendingApprovalDto>, String> {
+    pacer_runtime::pacer_server::pacer_pending_approvals_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_ticket_detail_cmd(
+    state: State<'_, AppState>,
+    ticket_id: String,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_ticket_detail_cmd(&state, ticket_id).await
+}
+
+#[tauri::command]
+pub async fn pacer_ticket_progress_cmd(
+    state: State<'_, AppState>,
+    ticket_id: String,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_ticket_progress_cmd(&state, ticket_id).await
+}
+
+#[tauri::command]
+pub async fn pacer_ticket_action_cmd(
+    state: State<'_, AppState>,
+    req: pacer_runtime::pacer_server::PacerTicketActionInput,
+) -> Result<serde_json::Value, String> {
+    pacer_runtime::pacer_server::pacer_ticket_action_cmd(&state, req).await
+}
+
+#[tauri::command]
+pub async fn pacer_list_sessions_cmd(
+    state: State<'_, AppState>,
+    instance_id: i64,
+) -> Result<Vec<pacer_client::DbSessionDto>, String> {
+    pacer_runtime::pacer_server::pacer_list_sessions_cmd(&state, instance_id).await
+}
+
+#[tauri::command]
+pub async fn pacer_kill_session_cmd(
+    state: State<'_, AppState>,
+    instance_id: i64,
+    process_id: i64,
+) -> Result<(), String> {
+    pacer_runtime::pacer_server::pacer_kill_session_cmd(&state, instance_id, process_id).await
+}
+
 #[cfg(target_os = "windows")]
 fn read_windows_install_locale() -> Option<String> {
     use std::ffi::OsString;

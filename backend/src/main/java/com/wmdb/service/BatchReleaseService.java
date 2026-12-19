@@ -126,11 +126,35 @@ public class BatchReleaseService {
         return buildJobView(job, items);
     }
 
+    private boolean isBatchAdminOrDba(SysUser user) {
+        if (user == null || user.getRole() == null) return false;
+        String r = user.getRole().toUpperCase(Locale.ROOT);
+        return r.contains("ADMIN") || r.contains("SUPER_ADMIN") || r.contains("DBA");
+    }
+
+    private void requireCanAccessJob(SysUser user, BatchReleaseJob job, String action) {
+        if (user == null) {
+            throw new BusinessException("A0220", "未登录或登录凭据已过期");
+        }
+        if (isBatchAdminOrDba(user)) {
+            return;
+        }
+        String uname = user.getUsername() != null ? user.getUsername().trim() : "";
+        if (job.getCreator() != null && job.getCreator().trim().equalsIgnoreCase(uname)) {
+            return;
+        }
+        throw new BusinessException("A0403", "无权" + action + "他人发起的批量发布任务");
+    }
+
     public List<Map<String, Object>> listJobs(SysUser user) {
-        List<BatchReleaseJob> jobs = jobMapper.selectList(new QueryWrapper<BatchReleaseJob>()
+        QueryWrapper<BatchReleaseJob> qw = new QueryWrapper<BatchReleaseJob>()
                 .eq("tenant_id", currentTenant())
                 .orderByDesc("created_at")
-                .last("LIMIT 50"));
+                .last("LIMIT 50");
+        if (!isBatchAdminOrDba(user) && user != null && user.getUsername() != null) {
+            qw.eq("creator", user.getUsername().trim());
+        }
+        List<BatchReleaseJob> jobs = jobMapper.selectList(qw);
         List<Map<String, Object>> out = new ArrayList<>();
         for (BatchReleaseJob j : jobs) {
             List<BatchReleaseItem> items = itemMapper.selectList(new QueryWrapper<BatchReleaseItem>()
@@ -148,6 +172,7 @@ public class BatchReleaseService {
         if (job == null) {
             throw new BusinessException("A0404", "批量发布任务不存在: #" + jobId);
         }
+        requireCanAccessJob(user, job, "查看");
         List<BatchReleaseItem> items = itemMapper.selectList(new QueryWrapper<BatchReleaseItem>()
                 .eq("job_id", job.getId())
                 .orderByAsc("stage_order", "id"));
@@ -165,6 +190,7 @@ public class BatchReleaseService {
         if (job == null) {
             throw new BusinessException("A0404", "批量发布任务不存在: #" + jobId);
         }
+        requireCanAccessJob(user, job, "推进");
         List<BatchReleaseItem> items = itemMapper.selectList(new QueryWrapper<BatchReleaseItem>()
                 .eq("job_id", job.getId())
                 .orderByAsc("stage_order", "id"));

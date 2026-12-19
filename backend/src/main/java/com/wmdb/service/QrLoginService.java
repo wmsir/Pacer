@@ -224,15 +224,23 @@ public class QrLoginService {
         }
 
         long remainSeconds = Math.max(0, (session.expireTime - now) / 1000);
+        String issuedToken = session.token;
+        if ("CONFIRMED".equalsIgnoreCase(session.status) && issuedToken != null && !issuedToken.isEmpty()) {
+            // 一次性消费：首次轮询取走 Token 后立即销毁会话中的令牌，防止 qrKey 泄漏导致 3 分钟内重放
+            session.token = null;
+            session.status = "EXPIRED";
+            session.statusMsg = "登录授权已完成，请刷新二维码重新登录";
+            saveSession(session);
+        }
 
         return QrLoginDTO.builder()
                 .qrKey(session.qrKey)
                 .channel(session.channel)
                 .channelName(session.channelName)
-                .status(session.status)
-                .statusMsg(session.statusMsg)
-                .expireSeconds(remainSeconds)
-                .token(session.token)
+                .status(issuedToken != null ? "CONFIRMED" : session.status)
+                .statusMsg(issuedToken != null ? "登录授权成功" : session.statusMsg)
+                .expireSeconds(issuedToken != null ? 0L : remainSeconds)
+                .token(issuedToken)
                 .user(session.user)
                 .build();
     }

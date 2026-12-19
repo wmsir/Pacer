@@ -12,7 +12,7 @@ name = "pacer_ohos"
 crate-type = ["cdylib"]
 
 [dependencies]
-pacer-runtime = { path = "../pacer-runtime", default-features = false, features = ["tls-rustls"] }
+pacer-runtime = { path = "../pacer-runtime", default-features = false, features = ["tls-rustls", "pacer-extension"] }
 napi-ohos = "1.2"
 napi-derive-ohos = "1.2"
 serde_json = "1"

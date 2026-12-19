@@ -40,21 +40,36 @@ impl PacerProxyBackend {
 #[async_trait]
 impl DbBackend for PacerProxyBackend {
     async fn test_connection(&self) -> CoreResult<PingMetrics> {
-        let res = self.client.test_connection(self.instance.id).await?;
-        let version = match (&res.database_product_name, &res.database_product_version) {
-            (Some(name), Some(ver)) => Some(format!("{name} {ver}")),
-            (Some(name), None) => Some(name.clone()),
-            _ => res.database_product_version,
-        };
-        Ok(PingMetrics {
-            success: res.success,
-            latency_ms: res.latency_ms,
-            server_version: version,
-            message: res
-                .message
-                .or(res.error_message)
-                .unwrap_or_else(|| "ok".to_string()),
-        })
+        let started = std::time::Instant::now();
+        match self.client.test_connection(self.instance.id).await {
+            Ok(res) => {
+                let version = match (&res.database_product_name, &res.database_product_version) {
+                    (Some(name), Some(ver)) => Some(format!("{name} {ver}")),
+                    (Some(name), None) => Some(name.clone()),
+                    _ => res.database_product_version,
+                };
+                Ok(PingMetrics {
+                    success: res.success,
+                    latency_ms: res.latency_ms,
+                    server_version: version,
+                    message: res
+                        .message
+                        .or(res.error_message)
+                        .unwrap_or_else(|| "Pacer 托管连接正常".to_string()),
+                })
+            }
+            Err(CoreError::PermissionDenied(_)) => {
+                // 兼容旧版服务端 test-connection 仅限 DBA：回退为只读 Schema 探测
+                let dbs = self.client.list_databases(self.instance.id).await?;
+                Ok(PingMetrics {
+                    success: true,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    server_version: self.instance.db_type.clone(),
+                    message: format!("Pacer 代理只读探测成功（可访问 {} 个库）", dbs.len()),
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn list_databases(&self) -> CoreResult<Vec<DatabaseMeta>> {
@@ -158,10 +173,8 @@ impl DbBackend for PacerProxyBackend {
             .collect())
     }
 
-    async fn get_table_ddl(&self, _db: &str, _table: &str) -> CoreResult<String> {
-        Err(CoreError::Unsupported(
-            "Pacer backend DDL endpoint not enabled yet".to_string(),
-        ))
+    async fn get_table_ddl(&self, db: &str, table: &str) -> CoreResult<String> {
+        self.client.get_table_ddl(self.instance.id, db, table).await
     }
 
     async fn execute_query(
@@ -175,7 +188,10 @@ impl DbBackend for PacerProxyBackend {
             sql: req.sql,
             limit: req.limit,
         };
-        let res = self.client.execute_query(&payload).await?;
+        let res = self
+            .client
+            .execute_query_with_timeout(&payload, req.timeout_sec)
+            .await?;
 
         let columns = res.columns;
         let masked_columns = res.masked_columns;

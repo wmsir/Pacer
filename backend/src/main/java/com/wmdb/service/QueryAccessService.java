@@ -194,31 +194,48 @@ public class QueryAccessService {
         }
 
         List<QueryAccessRequest> grants = listActiveGrantsForUser(user.getUsername(), instance.getId(), null);
-        Set<String> grantedLower = new HashSet<>();
-        boolean wildcardDbGranted = false;
+        // 按目标库维度构建授权表映射，严禁剥离 schema 前缀绕过跨库查询管控
+        Map<String, Set<String>> grantedTablesByDb = new HashMap<>();
+        Set<String> wildcardDbs = new HashSet<>();
+        boolean globalWildcard = false;
         String normDb = dbName != null ? dbName.trim().toLowerCase(Locale.ROOT) : "";
 
         for (QueryAccessRequest g : grants) {
             String gDb = g.getDbName() != null ? g.getDbName().trim().toLowerCase(Locale.ROOT) : "";
-            boolean dbMatches = "*".equals(gDb) || gDb.equals(normDb);
-            if (!dbMatches) continue;
             for (String t : readJson(g.getTableNames())) {
                 String lt = t.trim().toLowerCase(Locale.ROOT);
-                if ("*".equals(lt)) {
-                    wildcardDbGranted = true;
+                if (lt.isEmpty()) continue;
+                if ("*".equals(gDb) && "*".equals(lt)) {
+                    globalWildcard = true;
+                } else if ("*".equals(lt)) {
+                    wildcardDbs.add(gDb);
                 } else {
-                    grantedLower.add(lt);
+                    grantedTablesByDb.computeIfAbsent(gDb, k -> new HashSet<>()).add(lt);
                 }
             }
         }
-        if (wildcardDbGranted) {
+        if (globalWildcard) {
             return;
         }
 
         List<String> unauthorized = new ArrayList<>();
         for (String tbl : referencedTables) {
-            String bare = tbl.contains(".") ? tbl.substring(tbl.lastIndexOf('.') + 1) : tbl;
-            if (!grantedLower.contains(tbl.toLowerCase(Locale.ROOT)) && !grantedLower.contains(bare.toLowerCase(Locale.ROOT))) {
+            String clean = tbl.replace("`", "").replace("\"", "").trim().toLowerCase(Locale.ROOT);
+            String targetSchema;
+            String bareTable;
+            int dot = clean.lastIndexOf('.');
+            if (dot > 0) {
+                targetSchema = clean.substring(0, dot);
+                bareTable = clean.substring(dot + 1);
+            } else {
+                targetSchema = normDb;
+                bareTable = clean;
+            }
+            boolean allowed = wildcardDbs.contains(targetSchema)
+                    || grantedTablesByDb.getOrDefault(targetSchema, Collections.emptySet()).contains(bareTable)
+                    || grantedTablesByDb.getOrDefault(targetSchema, Collections.emptySet()).contains(clean)
+                    || grantedTablesByDb.getOrDefault("*", Collections.emptySet()).contains(bareTable);
+            if (!allowed) {
                 unauthorized.add(tbl);
             }
         }

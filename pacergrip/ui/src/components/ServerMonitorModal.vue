@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { executeSql, type ConnectionProfile } from '../api/ipc';
+import {
+  executeSql,
+  getPacerManagedInfo,
+  pacerKillSession,
+  pacerListSessions,
+  parsePacerError,
+  type ConnectionProfile,
+} from '../api/ipc';
 import { getEngineDisplayName, isConnectionProfileReadOnly } from '../utils/sqlTools';
 
 const props = defineProps<{
@@ -54,7 +61,10 @@ function engineKey(): string {
   return Object.values(p.dbType)[0] ?? 'mysql';
 }
 
+const managedInfo = computed(() => getPacerManagedInfo(props.profile));
+
 function isReadOnlyProfile(): boolean {
+  if (managedInfo.value) return false;
   return isConnectionProfileReadOnly(props.profile);
 }
 
@@ -104,6 +114,32 @@ async function refreshMonitor(silent = false) {
   if (!silent) loading.value = true;
   errorMsg.value = '';
   try {
+    const managed = getPacerManagedInfo(prof);
+    if (managed) {
+      const sessions = await pacerListSessions(managed.instanceId);
+      const runningCnt = sessions.filter((s) => (s.command || '').toLowerCase() !== 'sleep').length;
+      const sleepCnt = sessions.length - runningCnt;
+      kpis.value = [
+        { label: '连接模式', value: 'Pacer 代理托管' },
+        { label: '当前连接数', value: String(sessions.length) },
+        { label: '活跃执行会话', value: String(runningCnt) },
+        { label: 'Sleep 空闲会话', value: String(sleepCnt) },
+      ];
+      sessionCols.value = ['id', 'user', 'host', 'db', 'command', 'time', 'state', 'info'];
+      sessionRows.value = sessions.map((s) => ({
+        id: s.id,
+        user: s.user ?? '-',
+        host: s.host ?? '-',
+        db: s.db ?? '-',
+        command: s.command ?? '-',
+        time: s.time ?? 0,
+        state: s.state ?? '-',
+        info: s.info ?? '',
+      }));
+      lastRefreshedAt.value = new Date().toLocaleTimeString();
+      return;
+    }
+
     const kind = engineKind();
     if (kind === 'mysql') {
       const [statusRes, procRes] = await Promise.all([
@@ -233,9 +269,22 @@ const filteredSessionRows = computed(() => {
   );
 });
 
-function handleKillRow(row: Record<string, unknown>) {
+async function handleKillRow(row: Record<string, unknown>) {
   const prof = props.profile;
   if (!prof) return;
+  const managed = getPacerManagedInfo(prof);
+  if (managed) {
+    const pid = Number(row.id ?? row.Id ?? row.pid);
+    if (!Number.isFinite(pid)) return;
+    try {
+      await pacerKillSession(managed.instanceId, pid);
+      emit('notify', `已通过 Pacer 治理平台安全终止会话 #${pid}`);
+      await refreshMonitor(true);
+    } catch (err) {
+      errorMsg.value = parsePacerError(err).message;
+    }
+    return;
+  }
   const kind = engineKind();
   if (kind === 'mysql') {
     const id = row.Id ?? row.id;
@@ -360,7 +409,7 @@ watch(
               >
                 {{ col }}
               </th>
-              <th v-if="engineKind() === 'mysql' || engineKind() === 'postgres'" style="width: 82px; text-align: right">
+              <th v-if="managedInfo || engineKind() === 'mysql' || engineKind() === 'postgres'" style="width: 82px; text-align: right">
                 管理
               </th>
             </tr>
@@ -378,7 +427,7 @@ watch(
                 {{ row[col] ?? '-' }}
               </td>
               <td
-                v-if="engineKind() === 'mysql' || engineKind() === 'postgres'"
+                v-if="managedInfo || engineKind() === 'mysql' || engineKind() === 'postgres'"
                 style="text-align: right"
               >
                 <button

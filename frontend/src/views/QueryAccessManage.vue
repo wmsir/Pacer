@@ -214,7 +214,7 @@ const loadTablesForDb = async (dbName: string) => {
   tableOptions.value = []
   if (!applyForm.instanceId || !dbName) return
   try {
-    const res: any = await request.get(`/v1/instance/${applyForm.instanceId}/tables`, { params: { dbName } })
+    const res: any = await request.get(`/v1/instance/${applyForm.instanceId}/databases/${encodeURIComponent(dbName)}/tables`)
     const arr = Array.isArray(res.data) ? res.data : []
     tableOptions.value = arr.map((x: any) => typeof x === 'string' ? x : (x.tableName || x.name || '')).filter(Boolean)
   } catch {}

@@ -1590,3 +1590,511 @@ export async function getInitialLocale(): Promise<string | null> {
     return null;
   }
 }
+
+// ==================== Pacer Governance Server Integration IPC ====================
+
+export interface PacerManagedModeInfo {
+  workspaceUrl: string;
+  instanceId: number;
+  env: EnvLevel;
+}
+
+export function getPacerManagedInfo(
+  profile: ConnectionProfile | null | undefined,
+): PacerManagedModeInfo | null {
+  if (!profile || profile.mode?.kind !== 'pacerManaged') return null;
+  const cfg = (profile.mode.config ?? {}) as Record<string, unknown>;
+  const rawId = cfg.instance_id ?? cfg.instanceId;
+  const instanceId = typeof rawId === 'number' ? rawId : Number(rawId);
+  if (!Number.isFinite(instanceId) || instanceId <= 0) return null;
+  const workspaceUrl = String(cfg.workspace_url ?? cfg.workspaceUrl ?? '');
+  const env = (cfg.env as EnvLevel | undefined) ?? profile.env ?? 'UNKNOWN';
+  return { workspaceUrl, instanceId, env };
+}
+
+export function isPacerManagedProfile(
+  profile: ConnectionProfile | null | undefined,
+): boolean {
+  return getPacerManagedInfo(profile) !== null;
+}
+
+export interface ParsedPacerError {
+  kind: 'auth' | 'permission' | 'approval' | 'network' | 'api' | 'unknown';
+  code?: string;
+  message: string;
+  raw: string;
+}
+
+export function parsePacerError(err: unknown): ParsedPacerError {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const trimmed = raw.trim();
+  const extract = (prefix: string) => trimmed.slice(trimmed.indexOf(prefix) + prefix.length).trim();
+
+  if (trimmed.includes('EXTENSION_APPROVAL_REQUIRED:')) {
+    return { kind: 'approval', message: extract('EXTENSION_APPROVAL_REQUIRED:'), raw };
+  }
+  if (trimmed.includes('PACER_AUTH_REQUIRED:')) {
+    return { kind: 'auth', message: extract('PACER_AUTH_REQUIRED:'), raw };
+  }
+  if (trimmed.includes('PACER_PERMISSION_DENIED:')) {
+    return { kind: 'permission', message: extract('PACER_PERMISSION_DENIED:'), raw };
+  }
+  if (trimmed.includes('PACER_NETWORK_ERROR:')) {
+    return { kind: 'network', message: extract('PACER_NETWORK_ERROR:'), raw };
+  }
+  const apiMatch = trimmed.match(/PACER_API_ERROR\[([^\]]+)\]:\s*(.*)$/);
+  if (apiMatch) {
+    return { kind: 'api', code: apiMatch[1], message: apiMatch[2].trim(), raw };
+  }
+  return { kind: 'unknown', message: trimmed, raw };
+}
+
+export interface PacerUserInfoDto {
+  id?: number | null;
+  username: string;
+  realName?: string | null;
+  idCard?: string | null;
+  role?: string | null;
+  roles: string[];
+  resourceGroups: string[];
+  permissions: string[];
+  isAdmin: boolean;
+  isDba: boolean;
+  isDevLead: boolean;
+  isAuditor: boolean;
+}
+
+export interface PacerServerProbeDto {
+  reachable: boolean;
+  normalizedUrl: string;
+  isHttps: boolean;
+  allowInsecureLanHttp: boolean;
+  productName: string;
+  companyName?: string | null;
+  allowSelfRegister: boolean;
+  smsEnabled: boolean;
+  emailEnabled: boolean;
+  sm2Enabled: boolean;
+  ldapEnabled: boolean;
+  oidcEnabled: boolean;
+  oidcProviderName?: string | null;
+  message: string;
+}
+
+export interface PacerSessionDto {
+  connected: boolean;
+  expired: boolean;
+  serverUrl?: string | null;
+  tenantId: string;
+  allowInsecureLanHttp: boolean;
+  isHttps: boolean;
+  productName?: string | null;
+  lastSyncAt?: string | null;
+  managedCount: number;
+  user?: PacerUserInfoDto | null;
+}
+
+export interface PacerLoginInput {
+  serverUrl: string;
+  tenantId?: string | null;
+  allowInsecureLanHttp?: boolean;
+  loginMode?: 'password' | 'phone' | 'ldap';
+  account?: string | null;
+  password?: string | null;
+  phone?: string | null;
+  code?: string | null;
+  totpCode?: string | null;
+}
+
+export interface PacerLoginOutput {
+  requires2fa: boolean;
+  message?: string | null;
+  session?: PacerSessionDto | null;
+  syncedCount: number;
+  localMatchCount: number;
+}
+
+export interface PacerQrLoginDto {
+  qrKey: string;
+  channel?: string | null;
+  channelName?: string | null;
+  qrUrl?: string | null;
+  qrContent?: string | null;
+  status: string;
+  statusMsg?: string | null;
+  expireSeconds?: number | null;
+}
+
+export interface PacerQrPollResult {
+  status: string;
+  statusMsg?: string | null;
+  expireSeconds?: number | null;
+  login?: PacerLoginOutput | null;
+}
+
+export interface PacerInstanceDto {
+  id: number;
+  name: string;
+  dbType?: string | null;
+  host?: string | null;
+  port?: number | null;
+  databaseName?: string | null;
+  env?: string | null;
+  status?: string | null;
+  resourceGroups?: string | null;
+  tags?: string | null;
+  supportedOps?: string | null;
+  fixedWorkflowTemplateName?: string | null;
+  description?: string | null;
+}
+
+export interface PacerMatchResultDto {
+  localProfileId: string;
+  localName: string;
+  matchKind: 'EXACT_HOST_PORT_DB' | 'HOST_PORT_ONLY' | 'NAME_ONLY' | 'UNMATCHED';
+  matchedPacerInstanceId?: number | null;
+  matchedPacerName?: string | null;
+  matchedEnv?: EnvLevel | null;
+  upgradeRecommended: boolean;
+}
+
+export interface PacerSyncResultDto {
+  syncedCount: number;
+  removedCount: number;
+  instances: PacerInstanceDto[];
+  localMatches: PacerMatchResultDto[];
+  syncedAt: string;
+}
+
+export interface PacerDryRunItemDto {
+  index: number;
+  statementType?: string | null;
+  dml: boolean;
+  sqlSnippet?: string | null;
+  expectedRows?: number | null;
+  actualRows?: number | null;
+  status?: string | null;
+  message?: string | null;
+  durationMs: number;
+}
+
+export interface PacerDryRunResultDto {
+  passed: boolean;
+  totalStatements: number;
+  dmlCount: number;
+  totalExpectedRows: number;
+  totalActualRows: number;
+  summaryMessage?: string | null;
+  items: PacerDryRunItemDto[];
+}
+
+export interface PacerSubmitTicketInput {
+  instanceId: number;
+  dbName?: string | null;
+  ticketType?: string | null;
+  reason: string;
+  sqlText: string;
+  expectedRows?: number | null;
+  rollbackSqlText?: string | null;
+  customFieldValues?: string | null;
+}
+
+export interface PacerSqlTicketDto {
+  id: string;
+  businessKey?: string | null;
+  instanceId?: number | null;
+  status?: string | null;
+  riskLevel?: string | null;
+  type?: string | null;
+  reason?: string | null;
+  workflowTemplateName?: string | null;
+  applicantName?: string | null;
+  dbName?: string | null;
+  createTime?: string | null;
+}
+
+export interface PacerTicketStatusCountsDto {
+  all: number;
+  mySubmit: number;
+  pendingMe: number;
+  auditing: number;
+  waitingExecution: number;
+  executing: number;
+  executed: number;
+  failed: number;
+  rejected: number;
+  terminated: number;
+}
+
+export interface PacerTicketWorkbenchItemDto {
+  id: string;
+  businessKey?: string | null;
+  instanceId?: number | null;
+  instanceName?: string | null;
+  env?: string | null;
+  dbType?: string | null;
+  dbName?: string | null;
+  type?: string | null;
+  status?: string | null;
+  riskLevel?: string | null;
+  reason?: string | null;
+  applicantIdCard?: string | null;
+  applicantName?: string | null;
+  workflowTemplateName?: string | null;
+  executionWindow?: string | null;
+  createTime?: string | null;
+  affectRows?: number | null;
+  currentStageIndex: number;
+  approvedStages: number;
+  totalStages: number;
+  currentStageName?: string | null;
+  currentApproverRole?: string | null;
+  canApprove: boolean;
+  canReject: boolean;
+  canExecuteNow: boolean;
+  canWithdraw: boolean;
+  canCancel: boolean;
+  canResubmit: boolean;
+  canUrge: boolean;
+}
+
+export interface PacerTicketWorkbenchResponseDto {
+  records: PacerTicketWorkbenchItemDto[];
+  total: number;
+  current: number;
+  size: number;
+  pages: number;
+  statusCounts: PacerTicketStatusCountsDto;
+  dataScope?: string | null;
+}
+
+export interface PacerPendingApprovalDto {
+  id: string;
+  businessKey?: string | null;
+  type?: string | null;
+  status?: string | null;
+  env?: string | null;
+  riskLevel?: string | null;
+  instanceId?: number | null;
+  instanceName?: string | null;
+  dbName?: string | null;
+  applicantIdCard?: string | null;
+  applicantName?: string | null;
+  reason?: string | null;
+  currentNodeName?: string | null;
+  currentApproverRole?: string | null;
+  affectRows?: number | null;
+  createTime?: unknown;
+}
+
+export interface PacerTicketActionInput {
+  ticketId: string;
+  action:
+    | 'approve'
+    | 'reject'
+    | 'execute_now'
+    | 'withdraw'
+    | 'terminate'
+    | 'urge'
+    | 'resubmit'
+    | 'reschedule'
+    | 'cancel'
+    | 'resume'
+    | 'skip_and_resume'
+    | 'feedback';
+  comment?: string | null;
+  executionMode?: 'IMMEDIATE' | 'SCHEDULED' | 'CANARY_BATCH' | 'MANUAL_DBA' | string | null;
+  scheduledTime?: string | null;
+  batchSize?: number | null;
+  intervalMs?: number | null;
+  sqlText?: string | null;
+  rollbackSqlText?: string | null;
+  reason?: string | null;
+  expectedRows?: number | null;
+  customFieldValues?: string | null;
+  feedbackStatus?: string | null;
+  affectRows?: number | null;
+  durationMs?: number | null;
+}
+
+export interface PacerDbSessionDto {
+  id: number;
+  user?: string | null;
+  host?: string | null;
+  db?: string | null;
+  command?: string | null;
+  time?: number | null;
+  state?: string | null;
+  info?: string | null;
+}
+
+export async function pacerProbeServer(
+  serverUrl: string,
+  allowInsecureLanHttp = false,
+): Promise<PacerServerProbeDto> {
+  assertTauri();
+  return invoke('pacer_probe_server_cmd', { serverUrl, allowInsecureLanHttp });
+}
+
+export async function pacerGetSession(verifyRemote = false): Promise<PacerSessionDto> {
+  assertTauri();
+  return invoke('pacer_get_session_cmd', { verifyRemote });
+}
+
+export async function pacerSendSmsCode(
+  serverUrl: string,
+  phone: string,
+  opts?: { allowInsecureLanHttp?: boolean; tenantId?: string | null },
+): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_send_sms_code_cmd', {
+    serverUrl,
+    allowInsecureLanHttp: opts?.allowInsecureLanHttp ?? false,
+    tenantId: opts?.tenantId ?? null,
+    phone,
+  });
+}
+
+export async function pacerLogin(req: PacerLoginInput): Promise<PacerLoginOutput> {
+  assertTauri();
+  return invoke('pacer_login_cmd', { req });
+}
+
+export async function pacerQrGenerate(
+  serverUrl: string,
+  channel = 'wechat',
+  opts?: { allowInsecureLanHttp?: boolean; tenantId?: string | null },
+): Promise<PacerQrLoginDto> {
+  assertTauri();
+  return invoke('pacer_qr_generate_cmd', {
+    serverUrl,
+    allowInsecureLanHttp: opts?.allowInsecureLanHttp ?? false,
+    tenantId: opts?.tenantId ?? null,
+    channel,
+  });
+}
+
+export async function pacerQrPoll(
+  serverUrl: string,
+  qrKey: string,
+  opts?: { allowInsecureLanHttp?: boolean; tenantId?: string | null },
+): Promise<PacerQrPollResult> {
+  assertTauri();
+  return invoke('pacer_qr_poll_cmd', {
+    serverUrl,
+    allowInsecureLanHttp: opts?.allowInsecureLanHttp ?? false,
+    tenantId: opts?.tenantId ?? null,
+    qrKey,
+  });
+}
+
+export async function pacerLogout(): Promise<PacerSessionDto> {
+  assertTauri();
+  return invoke('pacer_logout_cmd');
+}
+
+export async function pacerSyncInstances(): Promise<PacerSyncResultDto> {
+  assertTauri();
+  return invoke('pacer_sync_instances_cmd');
+}
+
+export async function pacerAuditCheck(
+  sql: string,
+  dbType?: string | null,
+  env?: string | null,
+): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_audit_check_cmd', {
+    sql,
+    dbType: dbType ?? null,
+    env: env ?? null,
+  });
+}
+
+export async function pacerDryRun(
+  instanceId: number,
+  dbName: string | null,
+  sqlText: string,
+): Promise<PacerDryRunResultDto> {
+  assertTauri();
+  return invoke('pacer_dry_run_cmd', {
+    instanceId,
+    dbName: dbName || null,
+    sqlText,
+  });
+}
+
+export async function pacerPreviewWorkflow(
+  instanceId: number,
+  opts?: {
+    ticketType?: string | null;
+    expectedRows?: number | null;
+    sqlSnippet?: string | null;
+  },
+): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_preview_workflow_cmd', {
+    instanceId,
+    ticketType: opts?.ticketType ?? null,
+    expectedRows: opts?.expectedRows ?? null,
+    sqlSnippet: opts?.sqlSnippet ?? null,
+  });
+}
+
+export async function pacerSubmitTicket(
+  req: PacerSubmitTicketInput,
+): Promise<PacerSqlTicketDto> {
+  assertTauri();
+  return invoke('pacer_submit_ticket_cmd', { req });
+}
+
+export async function pacerTicketWorkbench(opts?: {
+  page?: number;
+  size?: number;
+  scope?: 'ALL' | 'MY_SUBMIT' | 'PENDING_ME' | string;
+  status?: string | null;
+  instanceId?: number | null;
+  keyword?: string | null;
+}): Promise<PacerTicketWorkbenchResponseDto> {
+  assertTauri();
+  return invoke('pacer_ticket_workbench_cmd', {
+    page: opts?.page ?? 1,
+    size: opts?.size ?? 20,
+    scope: opts?.scope ?? 'ALL',
+    status: opts?.status ?? null,
+    instanceId: opts?.instanceId ?? null,
+    keyword: opts?.keyword ?? null,
+  });
+}
+
+export async function pacerPendingApprovals(): Promise<PacerPendingApprovalDto[]> {
+  assertTauri();
+  return invoke('pacer_pending_approvals_cmd');
+}
+
+export async function pacerTicketDetail(ticketId: string): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_ticket_detail_cmd', { ticketId });
+}
+
+export async function pacerTicketProgress(ticketId: string): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_ticket_progress_cmd', { ticketId });
+}
+
+export async function pacerTicketAction(
+  req: PacerTicketActionInput,
+): Promise<Record<string, unknown>> {
+  assertTauri();
+  return invoke('pacer_ticket_action_cmd', { req });
+}
+
+export async function pacerListSessions(instanceId: number): Promise<PacerDbSessionDto[]> {
+  assertTauri();
+  return invoke('pacer_list_sessions_cmd', { instanceId });
+}
+
+export async function pacerKillSession(instanceId: number, processId: number): Promise<void> {
+  assertTauri();
+  return invoke('pacer_kill_session_cmd', { instanceId, processId });
+}

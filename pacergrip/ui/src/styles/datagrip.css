@@ -5212,6 +5212,75 @@ th:hover .col-pin-btn,
   contain: layout style;
 }
 
+/* ==================== Pacer Governance Top-Bar Pills ==================== */
+.pacer-header-login-btn {
+  color: var(--accent);
+  border: 1px solid rgba(0, 122, 255, 0.28);
+  background: var(--accent-soft);
+  font-weight: 500;
+}
+
+.pacer-header-login-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.pacer-header-wf-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+}
+
+.pacer-header-wf-btn.has-pending {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pacer-header-acct-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 132px;
+}
+
+.pacer-acct-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pacer-online-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dev);
+  flex-shrink: 0;
+}
+
+.pacer-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.pacer-nav-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--prod);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Responsive adjustment for 48px Apple Header */
 @media (max-width: 1079px) {
   .ide-shell {

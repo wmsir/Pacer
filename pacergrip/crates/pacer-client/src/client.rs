@@ -14,10 +14,13 @@ const MAX_PACER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::types::{
     AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, DbSchemaDetailDto,
-    DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto, LoginRequest, LoginResponse,
-    MaskingRuleDto, PacerInstance, PageResultDto, PendingApprovalDto, QrLoginDto,
-    SaveInstancePayload, SqlQueryRequest, SqlQueryResultDto, SqlTicketDto, SubmitTicketRequest,
-    TestConnectionParamsRequest, TestConnectionResultDto, TicketOperationLogDto, UserInfoDto,
+    DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto, EnterpriseProvidersDto,
+    LoginRequest, LoginResponse, MaskingRuleDto, PacerInstance, PageResultDto, PendingApprovalDto,
+    PublicConfigDto, QrLoginDto, RescheduleTicketRequest, ResubmitTicketRequest,
+    RoutingPreviewRequest, SaveInstancePayload, SqlAuditCheckRequest, SqlQueryRequest,
+    SqlQueryResultDto, SqlTicketDto, SubmitTicketRequest, TestConnectionParamsRequest,
+    TestConnectionResultDto, TicketOperationLogDto, TicketStatusCountsDto,
+    TicketWorkbenchItemDto, TicketWorkbenchResponseDto, UserInfoDto,
 };
 
 /// Async HTTP SDK for `wmsir/Pacer` (`wmDB`) governance platform.
@@ -27,6 +30,8 @@ pub struct PacerClient {
     base_url: String,
     allow_insecure_lan_http: bool,
     token: Arc<RwLock<Option<String>>>,
+    refresh_token: Arc<RwLock<Option<String>>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     tenant_id: Arc<RwLock<String>>,
 }
 
@@ -63,6 +68,8 @@ impl PacerClient {
             base_url: normalized_url,
             allow_insecure_lan_http,
             token: Arc::new(RwLock::new(None)),
+            refresh_token: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             tenant_id: Arc::new(RwLock::new("1".to_string())),
         })
     }
@@ -83,6 +90,16 @@ impl PacerClient {
 
     pub fn token(&self) -> Option<String> {
         self.token.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_refresh_token(&self, refresh_token: Option<String>) {
+        if let Ok(mut guard) = self.refresh_token.write() {
+            *guard = refresh_token;
+        }
+    }
+
+    pub fn refresh_token(&self) -> Option<String> {
+        self.refresh_token.read().ok().and_then(|g| g.clone())
     }
 
     pub fn set_tenant_id(&self, tenant_id: impl Into<String>) {
@@ -154,9 +171,45 @@ impl PacerClient {
         }
 
         let envelope: ApiResult<T> = serde_json::from_str(&body).map_err(|err| {
-            CoreError::ParseError(format!("invalid Pacer JSON response: {err}; body={body}"))
+            CoreError::ParseError(format!(
+                "invalid Pacer JSON response: {err}; body={}",
+                truncate_snippet(&body, 512)
+            ))
         })?;
         envelope.into_result()
+    }
+
+    async fn send_json_with_refresh<T, F>(&self, build_req: F) -> CoreResult<T>
+    where
+        T: DeserializeOwned,
+        F: Fn() -> RequestBuilder,
+    {
+        match self.send_json(build_req()).await {
+            Err(CoreError::AuthRequired(msg)) if self.refresh_token().is_some() => {
+                if self.try_refresh_tokens().await.is_ok() {
+                    self.send_json(build_req()).await
+                } else {
+                    Err(CoreError::AuthRequired(msg))
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn send_empty_with_refresh<F>(&self, build_req: F) -> CoreResult<()>
+    where
+        F: Fn() -> RequestBuilder,
+    {
+        match self.send_empty(build_req()).await {
+            Err(CoreError::AuthRequired(msg)) if self.refresh_token().is_some() => {
+                if self.try_refresh_tokens().await.is_ok() {
+                    self.send_empty(build_req()).await
+                } else {
+                    Err(CoreError::AuthRequired(msg))
+                }
+            }
+            other => other,
+        }
     }
 
     async fn send_empty(&self, req: RequestBuilder) -> CoreResult<()> {
@@ -181,21 +234,120 @@ impl PacerClient {
         }
 
         let envelope: ApiResult<serde_json::Value> = serde_json::from_str(&body).map_err(|err| {
-            CoreError::ParseError(format!("invalid Pacer JSON response: {err}; body={body}"))
+            CoreError::ParseError(format!(
+                "invalid Pacer JSON response: {err}; body={}",
+                truncate_snippet(&body, 512)
+            ))
         })?;
         envelope.into_empty()
     }
 
     // =========================================================
-    // Auth & QR Login
+    // Auth, Discovery, Refresh & QR Login
     // =========================================================
+
+    pub async fn health(&self) -> CoreResult<serde_json::Value> {
+        self.send_json(self.prepare(Method::GET, "/api/v1/auth/health"))
+            .await
+    }
+
+    pub async fn public_config(&self) -> CoreResult<PublicConfigDto> {
+        self.send_json(self.prepare(Method::GET, "/api/v1/auth/public-config"))
+            .await
+    }
+
+    pub async fn enterprise_providers(&self) -> CoreResult<EnterpriseProvidersDto> {
+        self.send_json(self.prepare(Method::GET, "/api/v1/auth/enterprise/providers"))
+            .await
+    }
+
+    pub async fn send_sms_code(&self, phone: &str) -> CoreResult<serde_json::Value> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            phone: &'a str,
+        }
+        self.send_json(
+            self.prepare(Method::POST, "/api/v1/auth/send-code")
+                .json(&Req { phone }),
+        )
+        .await
+    }
 
     pub async fn login(&self, req: &LoginRequest) -> CoreResult<LoginResponse> {
         let resp: LoginResponse = self
             .send_json(self.prepare(Method::POST, "/api/v1/auth/login").json(req))
             .await?;
-        self.set_token(Some(resp.token.clone()));
+        if !resp.requires2fa && !resp.token.trim().is_empty() {
+            self.set_token(Some(resp.token.clone()));
+            if let Some(ref rt) = resp.refresh_token {
+                if !rt.trim().is_empty() {
+                    self.set_refresh_token(Some(rt.clone()));
+                }
+            }
+        }
         Ok(resp)
+    }
+
+    pub async fn ldap_login(&self, username: &str, password: &str) -> CoreResult<LoginResponse> {
+        #[derive(Serialize)]
+        struct Req<'a> {
+            username: &'a str,
+            password: &'a str,
+        }
+        let resp: LoginResponse = self
+            .send_json(
+                self.prepare(Method::POST, "/api/v1/auth/ldap/login")
+                    .json(&Req { username, password }),
+            )
+            .await?;
+        if !resp.requires2fa && !resp.token.trim().is_empty() {
+            self.set_token(Some(resp.token.clone()));
+            if let Some(ref rt) = resp.refresh_token {
+                if !rt.trim().is_empty() {
+                    self.set_refresh_token(Some(rt.clone()));
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    pub async fn try_refresh_tokens(&self) -> CoreResult<LoginResponse> {
+        let _guard = self.refresh_lock.lock().await;
+        let Some(rt) = self.refresh_token() else {
+            return Err(CoreError::AuthRequired("缺少刷新令牌，请重新登录".to_string()));
+        };
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RefreshReq<'a> {
+            refresh_token: &'a str,
+        }
+        let mut req = self.http.request(Method::POST, self.endpoint("/api/v1/auth/refresh"));
+        req = req.header("X-Tenant-Id", self.tenant_id());
+        let resp: LoginResponse = self.send_json(req.json(&RefreshReq { refresh_token: &rt })).await?;
+        if resp.token.trim().is_empty() {
+            return Err(CoreError::AuthRequired("刷新会话失败，请重新登录".to_string()));
+        }
+        self.set_token(Some(resp.token.clone()));
+        self.set_refresh_token(resp.refresh_token.clone());
+        Ok(resp)
+    }
+
+    pub async fn logout(&self) -> CoreResult<()> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LogoutBody {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            refresh_token: Option<String>,
+        }
+        let body = LogoutBody {
+            refresh_token: self.refresh_token(),
+        };
+        let res = self
+            .send_empty(self.prepare(Method::POST, "/api/v1/auth/logout").json(&body))
+            .await;
+        self.set_token(None);
+        self.set_refresh_token(None);
+        res
     }
 
     pub async fn qr_generate(&self, channel: &str) -> CoreResult<QrLoginDto> {
@@ -222,7 +374,7 @@ impl PacerClient {
     }
 
     pub async fn user_info(&self) -> CoreResult<UserInfoDto> {
-        self.send_json(self.prepare(Method::GET, "/api/v1/auth/user-info"))
+        self.send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/auth/user-info"))
             .await
     }
 
@@ -231,12 +383,12 @@ impl PacerClient {
     // =========================================================
 
     pub async fn list_instances(&self) -> CoreResult<Vec<PacerInstance>> {
-        self.send_json(self.prepare(Method::GET, "/api/v1/instance/list"))
+        self.send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/instance/list"))
             .await
     }
 
     pub async fn get_instance(&self, id: i64) -> CoreResult<PacerInstance> {
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/instance/{id}")))
+        self.send_json_with_refresh(|| self.prepare(Method::GET, &format!("/api/v1/instance/{id}")))
             .await
     }
 
@@ -252,31 +404,34 @@ impl PacerClient {
     }
 
     pub async fn test_connection(&self, id: i64) -> CoreResult<TestConnectionResultDto> {
-        self.send_json(self.prepare(
-            Method::POST,
-            &format!("/api/v1/instance/{id}/test-connection"),
-        ))
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/instance/{id}/test-connection"))
+        })
         .await
     }
 
     pub async fn save_instance(&self, payload: &SaveInstancePayload) -> CoreResult<()> {
-        self.send_empty(
+        self.send_empty_with_refresh(|| {
             self.prepare(Method::POST, "/api/v1/instance/save")
-                .json(payload),
-        )
+                .json(payload)
+        })
         .await
     }
 
     pub async fn list_databases(&self, id: i64) -> CoreResult<Vec<String>> {
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/instance/{id}/databases")))
-            .await
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::GET, &format!("/api/v1/instance/{id}/databases"))
+        })
+        .await
     }
 
     pub async fn list_databases_detail(&self, id: i64) -> CoreResult<Vec<DbSchemaDetailDto>> {
-        self.send_json(self.prepare(
-            Method::GET,
-            &format!("/api/v1/instance/{id}/databases-detail"),
-        ))
+        self.send_json_with_refresh(|| {
+            self.prepare(
+                Method::GET,
+                &format!("/api/v1/instance/{id}/databases-detail"),
+            )
+        })
         .await
     }
 
@@ -286,10 +441,12 @@ impl PacerClient {
         db_name: &str,
     ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
         let encoded_db = validate_path_segment(db_name, "database name")?;
-        self.send_json(self.prepare(
-            Method::GET,
-            &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables"),
-        ))
+        self.send_json_with_refresh(|| {
+            self.prepare(
+                Method::GET,
+                &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables"),
+            )
+        })
         .await
     }
 
@@ -301,23 +458,52 @@ impl PacerClient {
     ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
         let encoded_db = validate_path_segment(db_name, "database name")?;
         let encoded_table = validate_path_segment(table_name, "table name")?;
-        self.send_json(self.prepare(
-            Method::GET,
-            &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables/{encoded_table}/columns"),
-        ))
+        self.send_json_with_refresh(|| {
+            self.prepare(
+                Method::GET,
+                &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables/{encoded_table}/columns"),
+            )
+        })
         .await
     }
 
+    pub async fn get_table_ddl(
+        &self,
+        id: i64,
+        db_name: &str,
+        table_name: &str,
+    ) -> CoreResult<String> {
+        #[derive(serde::Deserialize)]
+        struct DdlResp {
+            ddl: String,
+        }
+        let encoded_db = validate_path_segment(db_name, "database name")?;
+        let encoded_table = validate_path_segment(table_name, "table name")?;
+        let res: DdlResp = self
+            .send_json_with_refresh(|| {
+                self.prepare(
+                    Method::GET,
+                    &format!("/api/v1/instance/{id}/databases/{encoded_db}/tables/{encoded_table}/ddl"),
+                )
+            })
+            .await?;
+        Ok(res.ddl)
+    }
+
     pub async fn list_sessions(&self, id: i64) -> CoreResult<Vec<DbSessionDto>> {
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/instance/{id}/sessions")))
-            .await
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::GET, &format!("/api/v1/instance/{id}/sessions"))
+        })
+        .await
     }
 
     pub async fn kill_session(&self, id: i64, process_id: i64) -> CoreResult<()> {
-        self.send_empty(self.prepare(
-            Method::POST,
-            &format!("/api/v1/instance/{id}/sessions/{process_id}/kill"),
-        ))
+        self.send_empty_with_refresh(|| {
+            self.prepare(
+                Method::POST,
+                &format!("/api/v1/instance/{id}/sessions/{process_id}/kill"),
+            )
+        })
         .await
     }
 
@@ -342,15 +528,52 @@ impl PacerClient {
     // =========================================================
 
     pub async fn execute_query(&self, req: &SqlQueryRequest) -> CoreResult<SqlQueryResultDto> {
-        self.send_json(self.prepare(Method::POST, "/api/v1/ticket/query").json(req))
-            .await
+        self.execute_query_with_timeout(req, None).await
+    }
+
+    pub async fn execute_query_with_timeout(
+        &self,
+        req: &SqlQueryRequest,
+        timeout_sec: Option<u64>,
+    ) -> CoreResult<SqlQueryResultDto> {
+        let timeout = timeout_sec.map(|s| Duration::from_secs(s.clamp(5, 600)));
+        self.send_json_with_refresh(|| {
+            let mut b = self.prepare(Method::POST, "/api/v1/ticket/query").json(req);
+            if let Some(t) = timeout {
+                b = b.timeout(t);
+            }
+            b
+        })
+        .await
     }
 
     pub async fn execute_explain(&self, req: &SqlQueryRequest) -> CoreResult<SqlQueryResultDto> {
-        self.send_json(
+        self.send_json_with_refresh(|| {
             self.prepare(Method::POST, "/api/v1/ticket/explain")
-                .json(req),
-        )
+                .json(req)
+        })
+        .await
+    }
+
+    pub async fn audit_rules_check(
+        &self,
+        req: &SqlAuditCheckRequest,
+    ) -> CoreResult<serde_json::Value> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/audit-rules/check")
+                .json(req)
+        })
+        .await
+    }
+
+    pub async fn preview_workflow_routing(
+        &self,
+        req: &RoutingPreviewRequest,
+    ) -> CoreResult<serde_json::Value> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, "/api/v1/workflow/template/preview-routing")
+                .json(req)
+        })
         .await
     }
 
@@ -361,75 +584,174 @@ impl PacerClient {
         db_name: Option<&str>,
         sql_text: &str,
     ) -> CoreResult<DryRunResultDto> {
-        let mut form = Form::new()
-            .text("instanceId", instance_id.to_string())
-            .text("sqlText", sql_text.to_string());
-        if let Some(db) = db_name.filter(|s| !s.trim().is_empty()) {
-            form = form.text("dbName", db.to_string());
-        }
-
-        self.send_json(
+        self.send_json_with_refresh(|| {
+            let mut form = Form::new()
+                .text("instanceId", instance_id.to_string())
+                .text("sqlText", sql_text.to_string());
+            if let Some(db) = db_name.filter(|s| !s.trim().is_empty()) {
+                form = form.text("dbName", db.to_string());
+            }
             self.prepare(Method::POST, "/api/v1/ticket/dry-run")
-                .multipart(form),
-        )
+                .multipart(form)
+        })
         .await
     }
 
     /// Calls `POST /api/v1/ticket/submit` using `multipart/form-data` matching Spring `@RequestParam`.
     pub async fn submit_ticket(&self, req: &SubmitTicketRequest) -> CoreResult<SqlTicketDto> {
-        let mut form = Form::new()
-            .text("instanceId", req.instance_id.to_string())
-            .text(
-                "type",
-                req.ticket_type
-                    .clone()
-                    .unwrap_or_else(|| "SQL_AUDIT".to_string()),
-            )
-            .text("reason", req.reason.clone())
-            .text("sqlText", req.sql_text.clone());
+        self.send_json_with_refresh(|| {
+            let mut form = Form::new()
+                .text("instanceId", req.instance_id.to_string())
+                .text(
+                    "type",
+                    req.ticket_type
+                        .clone()
+                        .unwrap_or_else(|| "SQL_AUDIT".to_string()),
+                )
+                .text("reason", req.reason.clone())
+                .text("sqlText", req.sql_text.clone());
 
-        if let Some(db) = req.db_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            form = form.text("dbName", db.to_string());
-        }
-        if let Some(rows) = req.expected_rows {
-            form = form.text("expectedRows", rows.to_string());
-        }
-        if let Some(rb) = req
-            .rollback_sql_text
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            form = form.text("rollbackSqlText", rb.to_string());
-        }
-        if let Some(cf) = req
-            .custom_field_values
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            form = form.text("customFieldValues", cf.to_string());
-        }
+            if let Some(db) = req.db_name.as_deref().filter(|s| !s.trim().is_empty()) {
+                form = form.text("dbName", db.to_string());
+            }
+            if let Some(rows) = req.expected_rows {
+                form = form.text("expectedRows", rows.to_string());
+            }
+            if let Some(rb) = req
+                .rollback_sql_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                form = form.text("rollbackSqlText", rb.to_string());
+            }
+            if let Some(cf) = req
+                .custom_field_values
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                form = form.text("customFieldValues", cf.to_string());
+            }
 
-        self.send_json(
             self.prepare(Method::POST, "/api/v1/ticket/submit")
-                .multipart(form),
-        )
+                .multipart(form)
+        })
         .await
     }
 
     pub async fn pending_approvals(&self) -> CoreResult<Vec<PendingApprovalDto>> {
-        self.send_json(self.prepare(Method::GET, "/api/v1/ticket/pending-approvals"))
+        self.send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/ticket/pending-approvals"))
             .await
     }
 
     pub async fn list_tickets(&self) -> CoreResult<Vec<SqlTicketDto>> {
-        self.send_json(self.prepare(Method::GET, "/api/v1/ticket/list"))
+        self.send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/ticket/list"))
             .await
+    }
+
+    /// Calls `GET /api/v1/ticket/workbench` (with seamless fallback to `/list` on older servers).
+    pub async fn ticket_workbench(
+        &self,
+        page: u32,
+        size: u32,
+        scope: &str,
+        status: Option<&str>,
+        instance_id: Option<i64>,
+        keyword: Option<&str>,
+    ) -> CoreResult<TicketWorkbenchResponseDto> {
+        let mut params: Vec<(String, String)> = vec![
+            ("page".to_string(), page.max(1).to_string()),
+            ("size".to_string(), size.clamp(1, 100).to_string()),
+            ("scope".to_string(), scope.to_string()),
+        ];
+        if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
+            params.push(("status".to_string(), st.trim().to_string()));
+        }
+        if let Some(iid) = instance_id {
+            params.push(("instanceId".to_string(), iid.to_string()));
+        }
+        if let Some(kw) = keyword.filter(|s| !s.trim().is_empty()) {
+            params.push(("keyword".to_string(), kw.trim().to_string()));
+        }
+        match self
+            .send_json_with_refresh(|| {
+                self.prepare(Method::GET, "/api/v1/ticket/workbench")
+                    .query(&params)
+            })
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(CoreError::Transport(msg)) if msg.contains("404") => {
+                // Backward-compatible fallback for older Pacer servers without `/workbench`
+                let list = self.list_tickets().await?;
+                let total = list.len() as u64;
+                let records = list
+                    .into_iter()
+                    .map(|t| TicketWorkbenchItemDto {
+                        id: t.id,
+                        business_key: t.business_key,
+                        instance_id: t.instance_id,
+                        instance_name: t.instance_id.map(|id| format!("实例 #{id}")),
+                        env: None,
+                        db_type: None,
+                        db_name: t.db_name,
+                        ticket_type: t.ticket_type,
+                        status: t.status,
+                        risk_level: t.risk_level,
+                        reason: t.reason,
+                        applicant_id_card: t.applicant_id_card,
+                        applicant_name: t.applicant_name,
+                        workflow_template_name: t.workflow_template_name,
+                        execution_window: t.execution_window,
+                        create_time: t.create_time,
+                        affect_rows: None,
+                        current_stage_index: 1,
+                        approved_stages: 0,
+                        total_stages: 1,
+                        current_stage_name: None,
+                        current_approver_role: None,
+                        can_approve: false,
+                        can_reject: false,
+                        can_execute_now: false,
+                        can_withdraw: false,
+                        can_cancel: false,
+                        can_resubmit: false,
+                        can_urge: false,
+                    })
+                    .collect();
+                Ok(TicketWorkbenchResponseDto {
+                    records,
+                    total,
+                    current: 1,
+                    size: total.max(1),
+                    pages: 1,
+                    status_counts: TicketStatusCountsDto {
+                        all: total,
+                        ..Default::default()
+                    },
+                    data_scope: None,
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn ticket_detail(&self, id: &str) -> CoreResult<serde_json::Value> {
         let safe_id = validate_resource_id(id)?;
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/detail")))
-            .await
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/detail"))
+        })
+        .await
+    }
+
+    pub async fn execution_progress(&self, id: &str) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(
+                Method::GET,
+                &format!("/api/v1/ticket/{safe_id}/execution-progress"),
+            )
+        })
+        .await
     }
 
     pub async fn ticket_download_url(&self, id: &str) -> CoreResult<String> {
@@ -439,15 +761,22 @@ impl PacerClient {
         }
         let safe_id = validate_resource_id(id)?;
         let res: UrlWrap = self
-            .send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/download-url")))
+            .send_json_with_refresh(|| {
+                self.prepare(
+                    Method::GET,
+                    &format!("/api/v1/ticket/{safe_id}/download-url"),
+                )
+            })
             .await?;
         Ok(res.url)
     }
 
     pub async fn ticket_logs(&self, id: &str) -> CoreResult<Vec<TicketOperationLogDto>> {
         let safe_id = validate_resource_id(id)?;
-        self.send_json(self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/logs")))
-            .await
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::GET, &format!("/api/v1/ticket/{safe_id}/logs"))
+        })
+        .await
     }
 
     pub async fn approve_ticket(
@@ -456,18 +785,14 @@ impl PacerClient {
         req: &ApprovalActionRequest,
     ) -> CoreResult<serde_json::Value> {
         let safe_id = validate_resource_id(id)?;
-        self.send_json(
+        self.send_json_with_refresh(|| {
             self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/approve"))
-                .json(req),
-        )
+                .json(req)
+        })
         .await
     }
 
-    pub async fn reject_ticket(
-        &self,
-        id: &str,
-        comment: Option<&str>,
-    ) -> CoreResult<()> {
+    pub async fn reject_ticket(&self, id: &str, comment: Option<&str>) -> CoreResult<()> {
         let safe_id = validate_resource_id(id)?;
         let body = ApprovalActionRequest {
             execution_mode: None,
@@ -476,10 +801,10 @@ impl PacerClient {
             interval_ms: None,
             comment: comment.map(str::to_string),
         };
-        self.send_empty(
+        self.send_empty_with_refresh(|| {
             self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/reject"))
-                .json(&body),
-        )
+                .json(&body)
+        })
         .await
     }
 
@@ -489,17 +814,115 @@ impl PacerClient {
         req: &DbaFeedbackRequest,
     ) -> CoreResult<()> {
         let safe_id = validate_resource_id(id)?;
-        self.send_empty(
+        self.send_empty_with_refresh(|| {
             self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/feedback"))
-                .json(req),
-        )
+                .json(req)
+        })
         .await
     }
 
     pub async fn execute_now(&self, id: &str) -> CoreResult<serde_json::Value> {
         let safe_id = validate_resource_id(id)?;
-        self.send_json(self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/execute-now")))
-            .await
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/execute-now"))
+        })
+        .await
+    }
+
+    pub async fn withdraw_ticket(&self, id: &str) -> CoreResult<SqlTicketDto> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/withdraw"))
+        })
+        .await
+    }
+
+    pub async fn terminate_ticket(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<SqlTicketDto> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            reason: &'a str,
+        }
+        let safe_id = validate_resource_id(id)?;
+        let msg = reason.unwrap_or("业务需要终止工单");
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/terminate"))
+                .json(&Body { reason: msg })
+        })
+        .await
+    }
+
+    pub async fn urge_ticket(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
+        let mut body = BTreeMap::new();
+        if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
+            body.insert("reason", r);
+        }
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/urge"))
+                .json(&body)
+        })
+        .await
+    }
+
+    pub async fn resubmit_ticket(
+        &self,
+        id: &str,
+        req: &ResubmitTicketRequest,
+    ) -> CoreResult<SqlTicketDto> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/resubmit"))
+                .json(req)
+        })
+        .await
+    }
+
+    pub async fn reschedule_ticket(
+        &self,
+        id: &str,
+        req: &RescheduleTicketRequest,
+    ) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/reschedule"))
+                .json(req)
+        })
+        .await
+    }
+
+    pub async fn cancel_ticket(&self, id: &str) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/cancel"))
+        })
+        .await
+    }
+
+    pub async fn resume_ticket(&self, id: &str) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::POST, &format!("/api/v1/ticket/{safe_id}/resume"))
+        })
+        .await
+    }
+
+    pub async fn skip_and_resume_ticket(&self, id: &str) -> CoreResult<serde_json::Value> {
+        let safe_id = validate_resource_id(id)?;
+        self.send_json_with_refresh(|| {
+            self.prepare(
+                Method::POST,
+                &format!("/api/v1/ticket/{safe_id}/skip-and-resume"),
+            )
+        })
+        .await
     }
 
     // =========================================================
@@ -721,7 +1144,19 @@ fn extract_error_msg(body: &str) -> String {
     serde_json::from_str::<ApiResult<serde_json::Value>>(body)
         .ok()
         .and_then(|r| r.message)
-        .unwrap_or_else(|| body.to_string())
+        .unwrap_or_else(|| truncate_snippet(body, 280))
+}
+
+fn truncate_snippet(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

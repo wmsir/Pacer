@@ -207,6 +207,14 @@ public class AuthService {
     }
 
     public String loginByPhone(String phone, String code, HttpServletRequest request) {
+        Map<String, Object> full = loginByPhoneFull(phone, code, null, request);
+        if (Boolean.TRUE.equals(full.get("requires2fa"))) {
+            throw new BusinessException("A0400", String.valueOf(full.getOrDefault("message", "该账号已开启双因素认证 (2FA)")));
+        }
+        return String.valueOf(full.get("token"));
+    }
+
+    public Map<String, Object> loginByPhoneFull(String phone, String code, String totpCode, HttpServletRequest request) {
         if (phone == null || !PHONE_PATTERN.matcher(phone.trim()).matches()) {
             throw new BusinessException("A0400", "手机号码格式不正确");
         }
@@ -273,12 +281,22 @@ public class AuthService {
             throw new BusinessException("B0500", "用户账号初始化失败，请重试");
         }
 
-        String canonicalUsername = user.getUsername().trim();
-        String name = user.getRealName() != null ? user.getRealName() : canonicalUsername;
-        String token = jwtUtils.generateToken(canonicalUsername, name);
+        // 统一强制校验 2FA，防止短信登录绕过双因素认证
+        if (totpService != null && totpService.isTotpEnabled(user)) {
+            if (totpCode == null || totpCode.trim().isEmpty()) {
+                Map<String, Object> challenge = new HashMap<>();
+                challenge.put("requires2fa", true);
+                challenge.put("username", user.getUsername());
+                challenge.put("message", "该账号已开启双因素认证 (2FA)，请输入验证器 6 位动态码或应急恢复码");
+                return challenge;
+            }
+            if (!totpService.verifyUserCode(user, totpCode)) {
+                recordLoginFailure("uid:" + user.getId());
+                throw new BusinessException("A0400", "双因素动态验证码错误或已过期");
+            }
+        }
 
-        storeLoginTokenRedis(canonicalUsername, token);
-        return token;
+        return issueSessionResponse(user);
     }
 
     public static boolean isLikelySm2Cipher(String value) {
@@ -411,17 +429,25 @@ public class AuthService {
         clearLoginFailures(accountLockKey);
         clearLoginFailures(userLockKey);
 
+        return issueSessionResponse(user);
+    }
+
+    private Map<String, Object> issueSessionResponse(SysUser user) {
         String canonicalUsername = user.getUsername() != null ? user.getUsername().trim() : "";
         if (canonicalUsername.isEmpty()) {
             throw new BusinessException("B0500", "账号数据异常：缺少规范用户名");
         }
-        String realName = user.getRealName() != null ? user.getRealName() : canonicalUsername;
+        String realName = user.getRealName() != null && !user.getRealName().trim().isEmpty()
+                ? user.getRealName().trim() : canonicalUsername;
         String token = jwtUtils.generateToken(canonicalUsername, realName);
+        String refreshToken = jwtUtils.generateRefreshToken(canonicalUsername, realName);
 
         storeLoginTokenRedis(canonicalUsername, token);
 
         Map<String, Object> resp = new HashMap<>();
         resp.put("token", token);
+        resp.put("refreshToken", refreshToken);
+        resp.put("expiresIn", Math.max(60L, jwtUtils.getExpirationTime() / 1000L));
         resp.put("userId", user.getId());
         resp.put("username", canonicalUsername);
         resp.put("realName", realName);
@@ -429,6 +455,25 @@ public class AuthService {
         resp.put("phone", user.getPhone());
         resp.put("email", user.getEmail());
         return resp;
+    }
+
+    /**
+     * 使用有效 Refresh Token 轮换签发新的 Access Token 与 Refresh Token
+     */
+    public Map<String, Object> refreshSession(String refreshToken) {
+        if (refreshToken == null || refreshToken.trim().isEmpty()) {
+            throw new BusinessException("A0220", "刷新令牌不能为空，请重新登录");
+        }
+        ResolvedPrincipal resolved = jwtTokenResolver.resolveRefreshToken(refreshToken);
+        if (resolved == null || resolved.getSysUser() == null) {
+            throw new BusinessException("A0220", "登录会话已过期或已注销，请重新登录");
+        }
+        // 单次轮换：立即吊销旧 refresh token，防止重放
+        jwtBlacklistService.addToBlacklist(refreshToken.trim(), resolved.getExpiresAt());
+        if (resolved.getJti() != null) {
+            jwtBlacklistService.blacklistJti(resolved.getJti(), resolved.getExpiresAt());
+        }
+        return issueSessionResponse(resolved.getSysUser());
     }
 
     /**
@@ -689,6 +734,19 @@ public class AuthService {
                 redisTemplate.delete("login_token:" + resolved.getPrincipal());
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    public void logout(String authHeader, String refreshToken) {
+        logout(authHeader);
+        if (refreshToken != null && !refreshToken.trim().isEmpty()) {
+            ResolvedPrincipal ref = jwtTokenResolver.resolveRefreshToken(refreshToken);
+            if (ref != null) {
+                jwtBlacklistService.addToBlacklist(refreshToken.trim(), ref.getExpiresAt());
+                if (ref.getJti() != null) {
+                    jwtBlacklistService.blacklistJti(ref.getJti(), ref.getExpiresAt());
+                }
+            }
         }
     }
 

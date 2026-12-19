@@ -37,6 +37,9 @@ public class JwtUtils {
     @Value("${wmdb.jwt.expiration:7200000}")
     private long expirationTime;
 
+    @Value("${wmdb.jwt.refresh-expiration:604800000}")
+    private long refreshExpirationTime = 604800000L;
+
     @Value("${wmdb.security.allow-dev-defaults:false}")
     private boolean allowDevDefaults;
 
@@ -95,8 +98,10 @@ public class JwtUtils {
         }
         long nowMillis = System.currentTimeMillis();
         return Jwts.builder()
+                .id(java.util.UUID.randomUUID().toString())
                 .subject(username.trim())
                 .claim("realName", realName)
+                .claim("typ", "access")
                 .claim("iat_ms", nowMillis)
                 .issuedAt(new Date(nowMillis))
                 .expiration(new Date(nowMillis + expirationTime))
@@ -104,8 +109,33 @@ public class JwtUtils {
                 .compact();
     }
 
+    /**
+     * 生成刷新令牌（仅可用于 /api/v1/auth/refresh 换取新访问令牌，严禁直接访问业务接口）
+     */
+    public String generateRefreshToken(String username, String realName) {
+        if (username == null || username.trim().isEmpty()) {
+            throw new IllegalArgumentException("JWT subject (username) must not be empty");
+        }
+        long nowMillis = System.currentTimeMillis();
+        long ttl = refreshExpirationTime > 0 ? refreshExpirationTime : 604800000L;
+        return Jwts.builder()
+                .id(java.util.UUID.randomUUID().toString())
+                .subject(username.trim())
+                .claim("realName", realName)
+                .claim("typ", "refresh")
+                .claim("iat_ms", nowMillis)
+                .issuedAt(new Date(nowMillis))
+                .expiration(new Date(nowMillis + ttl))
+                .signWith(getSigningKey())
+                .compact();
+    }
+
     public long getExpirationTime() {
         return expirationTime;
+    }
+
+    public long getRefreshExpirationTime() {
+        return refreshExpirationTime > 0 ? refreshExpirationTime : 604800000L;
     }
 
     public Claims extractAllClaims(String token) {

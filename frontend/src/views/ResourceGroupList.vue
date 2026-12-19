@@ -996,7 +996,7 @@ const handleDelete = (row: ResourceGroupItem) => {
     }
   ).then(async () => {
     try {
-      await request.post(`/v1/resource-group/delete/${row.id}`)
+      await request.delete(`/v1/resource-group/${row.id}`)
       ElMessage.success('业务资源组删除成功')
       fetchResourceGroups()
     } catch (e: any) {

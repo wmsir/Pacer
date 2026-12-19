@@ -14,7 +14,7 @@ name = "Pacer"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["pacer-extension"]
 pacer-extension = ["pacer-runtime/pacer-extension"]
 
 [build-dependencies]
@@ -22,6 +22,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 pacer-core = { path = "../crates/pacer-core" }
+pacer-client = { path = "../crates/pacer-client", default-features = false }
 pacer-runtime = { path = "../crates/pacer-runtime" }
 pacer-sql-ast = { path = "../crates/pacer-sql-ast" }
 tauri = { version = "2", features = [] }

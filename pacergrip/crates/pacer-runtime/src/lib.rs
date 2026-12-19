@@ -1,6 +1,8 @@
 pub mod bridge;
 pub mod commands;
 pub mod files;
+#[cfg(feature = "pacer-extension")]
+pub mod pacer_server;
 pub mod updater;
 
 pub use commands::{AppState, EventSink};

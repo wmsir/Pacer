@@ -680,19 +680,14 @@ const confirmDeleteAccount = async () => {
   }
   deleteAccBusy.value = true
   try {
-    const resp = await fetch('/api/v1/user/delete-account', {
-      method: 'POST',
-      headers: getFeedbackAuthHeaders(),
-      body: JSON.stringify({ password: deleteAccPassword.value, confirm: 'DELETE' })
+    await request.post('/v1/user/delete-account', {
+      password: deleteAccPassword.value,
+      confirm: 'DELETE'
     })
-    const j = await resp.json().catch(() => ({}))
-    if (!resp.ok || (j.code !== '00000' && j.code !== 0)) {
-      throw new Error(j.message || j.msg || '注销失败，请核对当前密码')
-    }
     ElMessage.success('账号已永久注销')
     deleteAccVisible.value = false
     deleteAccPassword.value = ''
-    handleLogout()
+    await handleLogout()
   } catch (err: any) {
     ElMessage.error(err?.message || '注销账号失败')
   } finally {
@@ -958,7 +953,12 @@ const formatTime = (timeStr: any) => {
   return str
 }
 
-const handleLogout = () => {
+const handleLogout = async () => {
+  try {
+    await request.post('/v1/auth/logout', {})
+  } catch {
+    // 忽略网络异常，确保本地会话必定清除
+  }
   userStore.logout()
   router.push('/login')
 }

@@ -328,10 +328,25 @@ public class EnterpriseSsoService {
 
     private SysUser upsertExternalUser(String username, String realName, String email,
                                        String authSource, String externalId, String defaultRole) {
-        SysUser user = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("username", username).last("LIMIT 1"));
-        if (user == null && externalId != null && !externalId.isBlank()) {
+        SysUser user = null;
+        if (externalId != null && !externalId.isBlank()) {
             user = sysUserMapper.selectOne(new QueryWrapper<SysUser>()
                     .eq("auth_source", authSource).eq("external_id", externalId).last("LIMIT 1"));
+        }
+        if (user == null) {
+            SysUser byUsername = sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("username", username).last("LIMIT 1"));
+            if (byUsername != null) {
+                String existingSource = byUsername.getAuthSource();
+                boolean sameSource = existingSource != null && existingSource.equalsIgnoreCase(authSource);
+                boolean isLocal = existingSource == null || existingSource.isBlank() || "LOCAL".equalsIgnoreCase(existingSource);
+                String upperRole = byUsername.getRole() != null ? byUsername.getRole().toUpperCase(Locale.ROOT) : "";
+                boolean privileged = upperRole.contains("ADMIN") || upperRole.contains("DBA");
+                if (!sameSource && (privileged || !isLocal)) {
+                    throw new BusinessException("A0403",
+                            "外部身份标识 [" + username + "] 与本地受保护账号冲突，请联系系统管理员手动绑定");
+                }
+                user = byUsername;
+            }
         }
         if (user == null) {
             user = SysUser.builder()
@@ -368,11 +383,17 @@ public class EnterpriseSsoService {
 
     private Map<String, Object> buildLoginResponse(SysUser user) {
         String role = user.getRole() != null && !user.getRole().isBlank() ? user.getRole() : "DEV";
-        String token = jwtUtils.generateToken(user.getUsername(), role);
+        String realName = user.getRealName() != null && !user.getRealName().isBlank()
+                ? user.getRealName().trim() : user.getUsername();
+        String token = jwtUtils.generateToken(user.getUsername(), realName);
+        String refreshToken = jwtUtils.generateRefreshToken(user.getUsername(), realName);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("token", token);
+        out.put("refreshToken", refreshToken);
+        out.put("expiresIn", Math.max(60L, jwtUtils.getExpirationTime() / 1000L));
+        out.put("userId", user.getId());
         out.put("username", user.getUsername());
-        out.put("realName", user.getRealName());
+        out.put("realName", realName);
         out.put("role", role);
         out.put("authSource", user.getAuthSource());
         out.put("permissions", sysRoleService.getPermissionsByRole(role.split("[,\\[\\]\\s\"]+")[0]));

@@ -87,14 +87,15 @@ public class DbInstanceController {
     @GetMapping("/{id:\\d+}")
     public Result<DbInstance> getInstanceById(@PathVariable("id") Long id) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
-        dbInstanceService.requireInstanceAccess(id, user);
-        return Result.success(dbInstanceService.getInstanceById(id));
+        DbInstance inst = dbInstanceService.requireInstanceAccess(id, user);
+        return Result.success(dbInstanceService.sanitizeInstanceForUser(inst, user));
     }
 
     @Operation(summary = "测试已保存实例的连通性")
     @PostMapping("/{id:\\d+}/test-connection")
     public Result<DbInstanceTestResultDTO> testConnection(@PathVariable("id") Long id) {
-        privilegeGuard.requireAdminOrDba();
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.testConnection(id));
     }
 
@@ -238,6 +239,17 @@ public class DbInstanceController {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         dbInstanceService.requireInstanceAccess(id, user);
         return Result.success(dbInstanceService.getTableColumns(id, dbName, tableName));
+    }
+
+    @Operation(summary = "查询指定数据表的建表 DDL 语句")
+    @GetMapping("/{id:\\d+}/databases/{dbName}/tables/{tableName}/ddl")
+    public Result<Map<String, String>> getTableDdl(@PathVariable("id") Long id,
+                                                   @PathVariable("dbName") String dbName,
+                                                   @PathVariable("tableName") String tableName) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        dbInstanceService.requireInstanceAccess(id, user);
+        String ddl = dbInstanceService.getTableDdl(id, dbName, tableName);
+        return Result.success(Map.of("ddl", ddl, "tableName", tableName, "dbName", dbName));
     }
 
     @Operation(summary = "保存数据库实例")

@@ -252,6 +252,22 @@ public class TicketController {
     }
 
     /**
+     * 桌面端与 Web 端一体化流程进度工作台聚合接口（含阶段进度、状态统计与服务端权威操作权限标识）
+     */
+    @Operation(summary = "一体化流程进度工作台查询", description = "按 scope=ALL|MY_SUBMIT|PENDING_ME|ACTIVE|FINISHED 返回带审批阶段进度、状态计数与精准操作权限的工单列表")
+    @GetMapping("/workbench")
+    public Result<Map<String, Object>> getTicketWorkbench(
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "size", defaultValue = "20") int size,
+            @RequestParam(value = "scope", defaultValue = "ALL") String scope,
+            @RequestParam(value = "status", required = false) String status,
+            @RequestParam(value = "instanceId", required = false) Long instanceId,
+            @RequestParam(value = "keyword", required = false) String keyword) {
+        String currentPrincipal = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
+        return Result.success(ticketService.getTicketWorkbench(currentPrincipal, page, size, scope, status, instanceId, keyword));
+    }
+
+    /**
      * 获取当前用户生效的工单数据权限范围信息
      */
     @Operation(summary = "获取当前用户生效的工单数据权限范围信息")

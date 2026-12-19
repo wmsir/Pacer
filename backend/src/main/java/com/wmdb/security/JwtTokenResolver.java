@@ -121,6 +121,14 @@ public class JwtTokenResolver {
         if (claims == null) {
             return null;
         }
+        // 严禁使用 refresh token 直接访问业务接口
+        String typ = claims.get("typ", String.class);
+        if ("refresh".equalsIgnoreCase(typ)) {
+            return null;
+        }
+        if (claims.getId() != null && jwtBlacklistService.isJtiBlacklisted(claims.getId())) {
+            return null;
+        }
         String subject = claims.getSubject();
         if (subject == null || subject.trim().isEmpty()) {
             return null;
@@ -158,6 +166,58 @@ public class JwtTokenResolver {
                 sysUser.getUsername().trim(),
                 realName,
                 "HS256",
+                claims.getId(),
+                null,
+                null,
+                claims.getIssuedAt(),
+                claims.getExpiration(),
+                sysUser
+        );
+    }
+
+    /**
+     * 解析并校验刷新令牌（仅限 typ=refresh 且未被吊销的本地 HS256 令牌）
+     */
+    public ResolvedPrincipal resolveRefreshToken(String rawRefreshToken) {
+        if (rawRefreshToken == null || rawRefreshToken.trim().isEmpty()) {
+            return null;
+        }
+        String token = rawRefreshToken.trim();
+        if (jwtBlacklistService.isBlacklisted(token)) {
+            return null;
+        }
+        Claims claims = jwtUtils.parseClaimsIfValid(token);
+        if (claims == null) {
+            return null;
+        }
+        if (!"refresh".equalsIgnoreCase(claims.get("typ", String.class))) {
+            return null;
+        }
+        if (claims.getId() != null && jwtBlacklistService.isJtiBlacklisted(claims.getId())) {
+            return null;
+        }
+        String subject = claims.getSubject();
+        if (subject == null || subject.trim().isEmpty()) {
+            return null;
+        }
+        SysUser sysUser = findSysUserByUsernameStrict(subject.trim());
+        if (sysUser == null || (sysUser.getStatus() != null && sysUser.getStatus() == 0)) {
+            return null;
+        }
+        Set<String> revocableIds = new LinkedHashSet<>();
+        revocableIds.add(sysUser.getUsername());
+        revocableIds.addAll(JwtBlacklistService.collectUserIdentifiers(sysUser));
+        Long iatMs = (claims.get("iat_ms") instanceof Number n) ? n.longValue() : null;
+        if (jwtBlacklistService.isUserTokenRevoked(revocableIds, claims.getIssuedAt(), iatMs)) {
+            return null;
+        }
+        String realName = (sysUser.getRealName() != null && !sysUser.getRealName().trim().isEmpty())
+                ? sysUser.getRealName().trim()
+                : claims.get("realName", String.class);
+        return new ResolvedPrincipal(
+                sysUser.getUsername().trim(),
+                realName,
+                "HS256_REFRESH",
                 claims.getId(),
                 null,
                 null,
