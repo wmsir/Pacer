@@ -47,7 +47,7 @@ class ApiService {
     final headers = {
       'Content-Type': 'application/json; charset=UTF-8',
       'Accept': 'application/json',
-      'X-Client-Platform': 'Flutter-Android',
+      'X-Client-Platform': 'Pacer-Mobile',
       'X-Client-Version': AppConfig.appVersion,
     };
     if (_authToken != null && _authToken!.isNotEmpty) {

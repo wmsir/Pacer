@@ -211,22 +211,53 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         ],
                       ),
                       const SizedBox(height: 12),
-                      ...allTickets.take(5).map(
-                        (t) => InkWell(
-                          onTap: () {
-                            Navigator.of(context).push(
-                              MaterialPageRoute(builder: (_) => TicketDetailScreen(ticket: t)),
-                            );
-                          },
-                          borderRadius: BorderRadius.circular(6),
-                          child: _buildAuditEvent(
-                            time: t.submitTime.length > 10 ? t.submitTime.substring(t.submitTime.length - 8) : t.submitTime,
-                            action: '${t.submitter} · ${t.title} (${t.ticketNo})',
-                            status: t.statusText,
-                            statusColor: t.statusColor,
+                      if (allTickets.isEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: const Color(0xFFE2E8F0)),
+                          ),
+                          child: const Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.inbox_outlined, size: 36, color: Color(0xFF94A3B8)),
+                              SizedBox(height: 8),
+                              Text(
+                                '暂无待办工单',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF475569),
+                                ),
+                              ),
+                              SizedBox(height: 4),
+                              Text(
+                                '下拉刷新以同步最新审批任务',
+                                style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        ...allTickets.take(5).map(
+                          (t) => InkWell(
+                            onTap: () {
+                              Navigator.of(context).push(
+                                MaterialPageRoute(builder: (_) => TicketDetailScreen(ticket: t)),
+                              );
+                            },
+                            borderRadius: BorderRadius.circular(6),
+                            child: _buildAuditEvent(
+                              time: t.submitTime.length > 10 ? t.submitTime.substring(t.submitTime.length - 8) : t.submitTime,
+                              action: '${t.submitter} · ${t.title} (${t.ticketNo})',
+                              status: t.statusText,
+                              statusColor: t.statusColor,
+                            ),
                           ),
                         ),
-                      ),
                     ],
                   ),
                 ),

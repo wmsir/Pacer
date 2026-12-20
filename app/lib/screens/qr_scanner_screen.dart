@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/auth_service.dart';
@@ -57,9 +58,9 @@ class _QrScannerScreenState extends State<QrScannerScreen> with SingleTickerProv
     } else {
       setState(() => _isProcessing = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('二维码解析失败或凭证已失效，请重试'),
-          backgroundColor: Color(0xFFEF4444),
+        SnackBar(
+          content: Text(AuthService().lastError ?? '二维码解析失败或凭证已失效，请重试'),
+          backgroundColor: const Color(0xFFEF4444),
         ),
       );
     }
@@ -242,25 +243,28 @@ class _QrScannerScreenState extends State<QrScannerScreen> with SingleTickerProv
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    OutlinedButton.icon(
-                      onPressed: () => _processQrCode('PACER-WEB-SESSION-ADMIN-888999'),
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Color(0xFF0284C7)),
-                        foregroundColor: const Color(0xFF38BDF8),
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                    if (kDebugMode) ...[
+                      OutlinedButton.icon(
+                        onPressed: () => _processQrCode('PACER-WEB-SESSION-ADMIN-888999'),
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Color(0xFF0284C7)),
+                          foregroundColor: const Color(0xFF38BDF8),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        ),
+                        icon: const Icon(Icons.qr_code_scanner, size: 16),
+                        label: const Text('调试扫码授权', style: TextStyle(fontSize: 12)),
                       ),
-                      icon: const Icon(Icons.qr_code_scanner, size: 16),
-                      label: const Text('模拟扫描 Web 端二维码', style: TextStyle(fontSize: 12)),
-                    ),
-                    const SizedBox(width: 12),
-                    OutlinedButton(
+                      const SizedBox(width: 12),
+                    ],
+                    OutlinedButton.icon(
                       onPressed: _showManualInputDialog,
                       style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Color(0xFF334155)),
-                        foregroundColor: Colors.white70,
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        side: const BorderSide(color: Color(0xFF0284C7)),
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
                       ),
-                      child: const Text('输码授权', style: TextStyle(fontSize: 12)),
+                      icon: const Icon(Icons.keyboard_alt_outlined, size: 16),
+                      label: const Text('手动输码授权', style: TextStyle(fontSize: 12)),
                     ),
                   ],
                 ),

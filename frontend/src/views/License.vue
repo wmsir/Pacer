@@ -10,6 +10,9 @@
       </div>
       <div class="hero-actions">
         <el-button :icon="Refresh" :loading="loading" @click="fetchStatus">刷新</el-button>
+        <el-button type="warning" plain tag="a" href="https://fwpt.cn/pacer.html" target="_blank" rel="noopener noreferrer">
+          了解版本与获取授权
+        </el-button>
         <el-button v-if="isAdmin" type="success" plain @click="openOnlineActivate">在线激活 / 续费</el-button>
         <el-button v-if="isAdmin" type="primary" :icon="Upload" @click="openActivate">离线导入授权码</el-button>
       </div>
@@ -74,7 +77,7 @@
             <div class="code-row">
               <code>{{ status.hardwareFingerprint || '—' }}</code>
             </div>
-            <div class="muted small">系统自动校验宿主机硬件指纹与单调时钟防回拨水印（B20），防止授权文件被复制到其他机器或篡改时间续期。</div>
+            <div class="muted small">系统自动校验宿主机硬件指纹与防回拨保护，防止授权文件被复制到其他机器或篡改时间续期。</div>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -125,6 +128,48 @@
       </el-card>
     </div>
 
+    <el-card shadow="never" class="edition-compare-card">
+      <template #header>
+        <div class="card-hdr">
+          <span class="card-hdr-title">版本能力对比（社区版 vs 专业版 / 企业版）</span>
+          <el-button type="primary" link tag="a" href="https://fwpt.cn/pacer.html" target="_blank" rel="noopener noreferrer">
+            前往官网申请升级 →
+          </el-button>
+        </div>
+      </template>
+      <div class="edition-grid">
+        <div class="edition-col" :class="{ active: status.edition === 'COMMUNITY' }">
+          <div class="edition-head">
+            <span class="edition-name">社区版</span>
+            <el-tag size="small" type="info" effect="plain">个人非商业免费</el-tag>
+          </div>
+          <ul class="edition-list">
+            <li>核心 SQL 编辑器、静态安全审核与基础查询</li>
+            <li>限定数量数据库实例与协作席位</li>
+            <li>标准工单提交与基础操作日志</li>
+            <li>仅限个人学习与非商业场景使用</li>
+          </ul>
+        </div>
+        <div class="edition-col highlight" :class="{ active: status.edition !== 'COMMUNITY' }">
+          <div class="edition-head">
+            <span class="edition-name">专业版 / 企业版</span>
+            <el-tag size="small" type="success" effect="dark">企业生产推荐</el-tag>
+          </div>
+          <ul class="edition-list">
+            <li>支持多级审批流转、微批安全流控与变更自动回滚</li>
+            <li>扩展或无上限实例与团队席位配额</li>
+            <li>支持脱敏策略、高危阻断、合规审计报表与专属服务支持</li>
+            <li>完整企业内部生产与商业使用授权</li>
+          </ul>
+          <div class="edition-cta">
+            <el-button type="primary" size="small" tag="a" href="https://fwpt.cn/pacer.html" target="_blank" rel="noopener noreferrer">
+              获取正式授权 / 咨询升级
+            </el-button>
+          </div>
+        </div>
+      </div>
+    </el-card>
+
     <el-dialog v-model="activateVisible" title="导入授权码" width="560px" destroy-on-close>
       <el-input
         v-model="licenseKey"
@@ -149,8 +194,8 @@
         <el-form-item label="在线激活码 / 续费兑换码" required>
           <el-input v-model="onlineForm.activationCode" placeholder="输入厂商签发的在线激活码（自动绑定当前设备配额）" />
         </el-form-item>
-        <el-form-item label="在线授权服务器地址（留空则使用后端默认配置 wmdb.license.server-url）">
-          <el-input v-model="onlineForm.serverUrl" placeholder="https://license.your-vendor.com/api/v1/activate" />
+        <el-form-item label="在线授权服务器地址（选填，留空则使用系统默认官方授权服务）">
+          <el-input v-model="onlineForm.serverUrl" placeholder="留空将自动连接默认授权服务地址" />
         </el-form-item>
       </el-form>
       <div class="muted small">
@@ -292,7 +337,7 @@ const alertType = computed(() => {
 const sourceLabel = computed(() => {
   switch (status.value.source) {
     case 'env':
-      return '环境变量 WMDB_LICENSE_KEY'
+      return '系统环境配置'
     case 'file':
       return '控制台导入'
     default:
@@ -465,5 +510,52 @@ onMounted(fetchStatus)
 }
 .feat-name {
   flex: 1;
+}
+.edition-compare-card {
+  margin-top: 16px;
+}
+.edition-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+@media (max-width: 768px) {
+  .edition-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.edition-col {
+  border: 1px solid var(--el-border-color-light, #e2e8f0);
+  border-radius: 10px;
+  padding: 16px;
+  background: var(--el-fill-color-blank, #fff);
+}
+.edition-col.highlight {
+  border-color: var(--el-color-primary-light-5, #93c5fd);
+}
+.edition-col.active {
+  box-shadow: 0 0 0 1px var(--el-color-primary, #2563eb) inset;
+}
+.edition-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.edition-name {
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--c-text);
+}
+.edition-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--c-text-2, #475569);
+  font-size: 13px;
+  line-height: 1.8;
+}
+.edition-cta {
+  margin-top: 14px;
 }
 </style>

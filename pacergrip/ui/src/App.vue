@@ -69,7 +69,6 @@ import {
   listWorkspaceFiles,
   mcpGetStatus,
   normalizeLocalDbType,
-  onOhosEvent,
   openExternalUrl,
   openTextFile,
   pacerAuditCheck,
@@ -295,7 +294,6 @@ const isTabletViewport = computed(() => viewportWidth.value >= 768 && viewportWi
 const mobilePane = ref<'database' | 'editor' | 'results' | 'files'>('editor');
 const ohosPrivacyModalOpen = ref(false);
 const ohosLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
-let disposeOhosOpenFileSub: (() => void) | null = null;
 
 let windowResizeRafId: number | null = null;
 function handleWindowResize() {
@@ -955,10 +953,24 @@ async function pollPacerWorkflowCounts(silent = true) {
 function startPacerPoller() {
   stopPacerPoller();
   if (!pacerSession.value?.connected) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
   void pollPacerWorkflowCounts(false);
   pacerPollTimer = window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      stopPacerPoller();
+      return;
+    }
     void pollPacerWorkflowCounts(true);
   }, 30000);
+}
+
+function handlePacerVisibilityChange() {
+  if (typeof document === 'undefined') return;
+  if (document.hidden) {
+    stopPacerPoller();
+  } else if (pacerSession.value?.connected && pacerClientPrefs.value.pluginEnabled && pacerPollTimer === null) {
+    startPacerPoller();
+  }
 }
 
 async function hydratePacerSession(verifyRemote = true) {
@@ -8034,10 +8046,9 @@ onMounted(async () => {
     installOhosClipboardBridge();
     window.__PACER_HANDLE_BACK__ = handleOhosBackPress;
     window.addEventListener('pacer-ohos-open-file', onOhosWindowOpenFileEvent);
-    disposeOhosOpenFileSub = onOhosEvent('pacer-ohos-open-file', (payload) => {
-      const p = payload as { path?: string } | null;
-      void handleIncomingOhosFile(p?.path ?? null);
-    });
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handlePacerVisibilityChange);
   }
   window.addEventListener('resize', handleWindowResize);
   if (isPhoneViewport.value) {
@@ -8104,9 +8115,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
-  if (disposeOhosOpenFileSub) {
-    disposeOhosOpenFileSub();
-    disposeOhosOpenFileSub = null;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handlePacerVisibilityChange);
   }
   if (isOhosEnv) {
     window.removeEventListener('pacer-ohos-open-file', onOhosWindowOpenFileEvent);

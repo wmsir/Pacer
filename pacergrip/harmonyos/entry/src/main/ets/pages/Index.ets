@@ -18,7 +18,7 @@ const PRIVACY_FULL_TEXT = `Pacer 原生数据库 IDE（鸿蒙版）隐私政策�
 3. 可选版本检查：若您开启版本检测，应用仅发送当前版本号、平台与架构信息，绝不上传数据库连接信息、SQL 语句或任何业务数据。
 
 三、系统权限说明
-本应用仅申请基础网络访问权限（ohos.permission.INTERNET 与 ohos.permission.GET_NETWORK_INFO）。不申请通讯录、定位、相机、麦克风、短信、剪贴板后台监听或广告标识符（OAID）等敏感权限。
+本应用仅申请基础网络访问与网络状态查询权限。不申请通讯录、定位、相机、麦克风、短信、剪贴板后台监听或广告设备标识符等敏感权限。
 
 四、第三方 SDK 声明
 本应用未集成任何商业广告 SDK、用户行为追踪 SDK 或大数据画像 SDK，零广告打扰。
@@ -172,12 +172,12 @@ struct Index {
                 .lineHeight(21)
                 .fontColor('#DFE1E5')
 
-              Text('1. 原生 Rust 多库直连：支持 SQLite（内置离线演示库）、MySQL / TiDB / MariaDB / OceanBase、PostgreSQL / openGauss / KingbaseES、Redis、SQL Server 与 ClickHouse，所有连接凭据仅加密存储在本地沙箱。')
+              Text('1. 高性能多库直连：支持 SQLite（内置离线演示库）、MySQL / TiDB / MariaDB / OceanBase、PostgreSQL / openGauss / KingbaseES、Redis、SQL Server 与 ClickHouse，所有连接凭据仅加密存储在本地沙箱。')
                 .fontSize(12.5)
                 .lineHeight(20)
                 .fontColor('#AEB3BD')
 
-              Text('2. 最小必要权限：仅申请网络访问权限（INTERNET / GET_NETWORK_INFO），不申请定位、通讯录、相机、麦克风或广告标识符（OAID）。')
+              Text('2. 最小必要权限：仅申请基础网络访问权限，不申请定位、通讯录、相机、麦克风或广告设备标识符。')
                 .fontSize(12.5)
                 .lineHeight(20)
                 .fontColor('#AEB3BD')

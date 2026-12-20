@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../models/ticket_model.dart';
 import 'api_service.dart';
+import 'auth_service.dart';
 import 'mock_data_service.dart';
 
 class TicketService extends ChangeNotifier {
@@ -132,7 +133,13 @@ class TicketService extends ChangeNotifier {
         'comment': comment ?? '同意执行，已配置 Pacer 微批步态',
       });
     } catch (e) {
-      debugPrint('远程接口调用异常，已按本地容灾策略提交: $e');
+      debugPrint('远程审批接口调用异常: $e');
+      final allowLocalDebug = kDebugMode && (AuthService().currentUser?.isDemo ?? false);
+      if (!allowLocalDebug) {
+        _errorMessage = '审批提交失败，请检查网络连接后重试';
+        notifyListeners();
+        return false;
+      }
     }
 
     // 本地即时更新工单状态
@@ -182,7 +189,13 @@ class TicketService extends ChangeNotifier {
         'rejectReason': reason,
       });
     } catch (e) {
-      debugPrint('远程驳回调用异常，已按本地策略更新: $e');
+      debugPrint('远程驳回调用异常: $e');
+      final allowLocalDebug = kDebugMode && (AuthService().currentUser?.isDemo ?? false);
+      if (!allowLocalDebug) {
+        _errorMessage = '驳回工单失败，请检查网络连接后重试';
+        notifyListeners();
+        return false;
+      }
     }
 
     final idx = _tickets.indexWhere((t) => t.id == ticketId);
@@ -220,8 +233,10 @@ class TicketService extends ChangeNotifier {
         'message': msg,
       });
       return true;
-    } catch (_) {
-      return true; // 本地成功触发
+    } catch (e) {
+      debugPrint('催办工单调用异常: $e');
+      final allowLocalDebug = kDebugMode && (AuthService().currentUser?.isDemo ?? false);
+      return allowLocalDebug;
     }
   }
 }

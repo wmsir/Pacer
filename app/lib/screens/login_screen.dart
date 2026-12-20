@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import '../config/app_config.dart';
 import '../services/api_service.dart';
@@ -17,27 +18,45 @@ class LoginScreen extends StatefulWidget {
 
 class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStateMixin {
   late TabController _tabController;
-  final TextEditingController _accountController = TextEditingController(text: 'dba_admin');
-  final TextEditingController _passwordController = TextEditingController(text: 'Pacer@2026');
-  final TextEditingController _phoneController = TextEditingController(text: '13800138000');
-  final TextEditingController _smsController = TextEditingController(text: '8888');
+  int _activeTabIndex = 0;
+  final TextEditingController _accountController = TextEditingController(
+    text: kDebugMode ? 'dba_admin' : '',
+  );
+  final TextEditingController _passwordController = TextEditingController(
+    text: kDebugMode ? 'Pacer@2026' : '',
+  );
+  final TextEditingController _phoneController = TextEditingController(
+    text: kDebugMode ? '13800138000' : '',
+  );
+  final TextEditingController _smsController = TextEditingController(
+    text: kDebugMode ? '8888' : '',
+  );
 
   bool _obscurePassword = true;
   bool _isLoading = false;
+  bool _isSendingSms = false;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
-    if (widget.autoBiometric) {
+    _tabController.addListener(_onTabChanged);
+    if (widget.autoBiometric && kDebugMode) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _handleBiometricLogin(isAutomatic: true);
       });
     }
   }
 
+  void _onTabChanged() {
+    if (_tabController.index != _activeTabIndex && mounted) {
+      setState(() => _activeTabIndex = _tabController.index);
+    }
+  }
+
   @override
   void dispose() {
+    _tabController.removeListener(_onTabChanged);
     _tabController.dispose();
     _accountController.dispose();
     _passwordController.dispose();
@@ -98,37 +117,71 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
     }
   }
 
+  Future<void> _handleSendSmsCode() async {
+    final phone = _phoneController.text.trim();
+    if (phone.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先输入技术审批人手机号')),
+      );
+      return;
+    }
+    setState(() => _isSendingSms = true);
+    final sent = await AuthService().sendSmsCode(phone);
+    if (!mounted) return;
+    setState(() => _isSendingSms = false);
+    if (sent) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('短信验证码已发送，请注意查收')),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(AuthService().lastError ?? '短信验证码发送失败，请稍后重试'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    }
+  }
+
   Future<void> _handleDemoLogin() async {
+    if (!kDebugMode) return;
     setState(() => _isLoading = true);
-    await AuthService().loginAsDbaDemo();
+    final ok = await AuthService().loginAsDbaDemo();
+    if (!mounted) return;
     setState(() => _isLoading = false);
 
-    if (!mounted) return;
-    Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const HomeNavigation()),
-    );
+    if (ok) {
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const HomeNavigation()),
+      );
+    }
   }
 
   Future<void> _handleBiometricLogin({bool isAutomatic = false}) async {
+    if (!kDebugMode) {
+      if (!isAutomatic) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('正式环境需使用账号密码、短信验证码或控制台扫码完成身份登录'),
+          ),
+        );
+      }
+      return;
+    }
     setState(() => _isLoading = true);
     final success = await AuthService().loginWithBiometrics();
+    if (!mounted) return;
     setState(() => _isLoading = false);
 
-    if (!mounted) return;
     if (success) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('指纹/面容生物认证成功，已快速进入审批控制台'),
-          backgroundColor: Color(0xFF10B981),
-          duration: Duration(seconds: 2),
-        ),
-      );
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => const HomeNavigation()),
       );
     } else if (!isAutomatic) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('生物特征认证未通过，请使用账号密码或扫码登录')),
+        SnackBar(
+          content: Text(AuthService().lastError ?? '请先使用账号密码或扫码完成登录'),
+        ),
       );
     }
   }
@@ -138,13 +191,16 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
     final currentGateway = ApiService().currentGateway;
 
     return Scaffold(
-      backgroundColor: Colors.white,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [
           IconButton(
-            icon: const Icon(Icons.qr_code_scanner, color: Color(0xFF0F172A), size: 22),
+            icon: Icon(
+              Icons.qr_code_scanner,
+              color: Theme.of(context).colorScheme.onSurface,
+              size: 22,
+            ),
             tooltip: '扫码登录 / 授权',
             onPressed: () {
               Navigator.of(context).push(
@@ -188,87 +244,95 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                     ),
                   ),
                   const SizedBox(width: 14),
-                  const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '稳骥 PacerSQL',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF0F172A),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '稳骥 PacerSQL',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.bold,
+                            color: Theme.of(context).colorScheme.onSurface,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                      ),
-                      Text(
-                        '移动审批决策客户端 · 企业级数据库控制中心',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF64748B),
+                        Text(
+                          '移动审批决策客户端 · 企业级数据库控制中心',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ],
               ),
               const SizedBox(height: 28),
 
-              // 极速免密双通道：指纹面容 + 扫码登录 (打开即用)
+              // 快捷入口：扫码登录 + 网络网关诊断
               Row(
                 children: [
-                  Expanded(
-                    child: InkWell(
-                      onTap: _isLoading ? null : _handleBiometricLogin,
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-                        decoration: BoxDecoration(
-                          gradient: const LinearGradient(
-                            colors: [Color(0xFF0F172A), Color(0xFF1E3A8A)],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
+                  if (kDebugMode) ...[
+                    Expanded(
+                      child: InkWell(
+                        onTap: _isLoading ? null : _handleBiometricLogin,
+                        borderRadius: BorderRadius.circular(12),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [Color(0xFF0F172A), Color(0xFF1E3A8A)],
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                            ),
+                            borderRadius: BorderRadius.circular(12),
+                            boxShadow: [
+                              BoxShadow(
+                                color: const Color(0xFF1E3A8A).withValues(alpha: 0.25),
+                                blurRadius: 10,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
                           ),
-                          borderRadius: BorderRadius.circular(12),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF1E3A8A).withValues(alpha: 0.25),
-                              blurRadius: 10,
-                              offset: const Offset(0, 4),
-                            ),
-                          ],
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.all(7),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF0284C7).withValues(alpha: 0.25),
-                                    shape: BoxShape.circle,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Container(
+                                    padding: const EdgeInsets.all(7),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF0284C7).withValues(alpha: 0.25),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: const Icon(Icons.verified_user_outlined, color: Color(0xFF38BDF8), size: 22),
                                   ),
-                                  child: const Icon(Icons.fingerprint, color: Color(0xFF38BDF8), size: 22),
-                                ),
-                                const Icon(Icons.arrow_forward_ios, color: Colors.white38, size: 12),
-                              ],
-                            ),
-                            const SizedBox(height: 10),
-                            const Text(
-                              '指纹 / 面容',
-                              style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(height: 2),
-                            const Text(
-                              '生物轻触极速进台',
-                              style: TextStyle(color: Color(0xFF93C5FD), fontSize: 11),
-                            ),
-                          ],
+                                  const Icon(Icons.arrow_forward_ios, color: Colors.white38, size: 12),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              const Text(
+                                '安全会话复用',
+                                style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
+                              ),
+                              const SizedBox(height: 2),
+                              const Text(
+                                '调试模式快捷核验',
+                                style: TextStyle(color: Color(0xFF93C5FD), fontSize: 11),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
+                    const SizedBox(width: 12),
+                  ],
                   Expanded(
                     child: InkWell(
                       onTap: () {
@@ -313,12 +377,12 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                             ),
                             const SizedBox(height: 10),
                             const Text(
-                              '扫码极速登录',
+                              '扫码授权登录',
                               style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
                             ),
                             const SizedBox(height: 2),
                             const Text(
-                              '扫描 Web 控制台码',
+                              '扫描 Web 控制台二维码',
                               style: TextStyle(color: Color(0xFFBAE6FD), fontSize: 11),
                             ),
                           ],
@@ -376,92 +440,91 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
               ),
               const SizedBox(height: 24),
 
-              // 表单区域
-              SizedBox(
-                height: 200,
-                child: TabBarView(
-                  controller: _tabController,
-                  children: [
-                    // 账号密码表单
-                    Column(
-                      children: [
-                        TextField(
-                          controller: _accountController,
-                          decoration: const InputDecoration(
-                            labelText: 'DBA / 审批人账号',
-                            prefixIcon: Icon(Icons.person_outline, size: 20),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        TextField(
-                          controller: _passwordController,
-                          obscureText: _obscurePassword,
-                          decoration: InputDecoration(
-                            labelText: '安全密码 / 动态口令',
-                            prefixIcon: const Icon(Icons.lock_outline, size: 20),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                _obscurePassword ? Icons.visibility_off : Icons.visibility,
-                                size: 18,
-                              ),
-                              onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+              // 表单区域（动态高度，避免字体缩放或小屏裁剪）
+              AnimatedSize(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOut,
+                alignment: Alignment.topCenter,
+                child: _activeTabIndex == 0
+                    ? Column(
+                        key: const ValueKey('tab_account'),
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextField(
+                            controller: _accountController,
+                            decoration: const InputDecoration(
+                              labelText: 'DBA / 审批人账号',
+                              prefixIcon: Icon(Icons.person_outline, size: 20),
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-
-                    // 手机短信表单
-                    Column(
-                      children: [
-                        TextField(
-                          controller: _phoneController,
-                          keyboardType: TextInputType.phone,
-                          decoration: const InputDecoration(
-                            labelText: '技术审批人手机号',
-                            prefixIcon: Icon(Icons.phone_iphone, size: 20),
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _passwordController,
+                            obscureText: _obscurePassword,
+                            decoration: InputDecoration(
+                              labelText: '安全密码 / 动态口令',
+                              prefixIcon: const Icon(Icons.lock_outline, size: 20),
+                              suffixIcon: IconButton(
+                                icon: Icon(
+                                  _obscurePassword ? Icons.visibility_off : Icons.visibility,
+                                  size: 18,
+                                ),
+                                onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                              ),
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 14),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                controller: _smsController,
-                                keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(
-                                  labelText: '6位短信验证码',
-                                  prefixIcon: Icon(Icons.shield_outlined, size: 20),
+                        ],
+                      )
+                    : Column(
+                        key: const ValueKey('tab_sms'),
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextField(
+                            controller: _phoneController,
+                            keyboardType: TextInputType.phone,
+                            decoration: const InputDecoration(
+                              labelText: '技术审批人手机号',
+                              prefixIcon: Icon(Icons.phone_iphone, size: 20),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: _smsController,
+                                  keyboardType: TextInputType.number,
+                                  decoration: const InputDecoration(
+                                    labelText: '6位短信验证码',
+                                    prefixIcon: Icon(Icons.shield_outlined, size: 20),
+                                  ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 12),
-                            OutlinedButton(
-                              onPressed: () {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('验证码已发送至审批专线：8888')),
-                                );
-                              },
-                              style: OutlinedButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
-                                side: const BorderSide(color: PacerTheme.accentCyan),
+                              const SizedBox(width: 12),
+                              OutlinedButton(
+                                onPressed: _isSendingSms ? null : _handleSendSmsCode,
+                                style: OutlinedButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15),
+                                  side: const BorderSide(color: PacerTheme.accentCyan),
+                                ),
+                                child: Text(
+                                  _isSendingSms ? '发送中...' : '获取验证码',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
                               ),
-                              child: const Text('获取验证码', style: TextStyle(fontSize: 12)),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+                            ],
+                          ),
+                        ],
+                      ),
               ),
+              const SizedBox(height: 24),
 
               // 登录按钮
               ElevatedButton(
                 onPressed: _isLoading
                     ? null
                     : () {
-                        if (_tabController.index == 0) {
+                        if (_activeTabIndex == 0) {
                           _handleAccountLogin();
                         } else {
                           _handleSmsLogin();
@@ -475,21 +538,22 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                       )
                     : const Text('登 录 稳 骥 审 批 端', style: TextStyle(fontSize: 15)),
               ),
-              const SizedBox(height: 14),
-
-              // 快速免密体验
-              OutlinedButton.icon(
-                onPressed: _isLoading ? null : _handleDemoLogin,
-                style: OutlinedButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  side: const BorderSide(color: Color(0xFFCBD5E1)),
+              if (kDebugMode) ...[
+                const SizedBox(height: 14),
+                // 快速免密体验（仅限调试构建）
+                OutlinedButton.icon(
+                  onPressed: _isLoading ? null : _handleDemoLogin,
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    side: const BorderSide(color: Color(0xFFCBD5E1)),
+                  ),
+                  icon: const Icon(Icons.rocket_launch, size: 18, color: PacerTheme.accentCyan),
+                  label: const Text(
+                    '一键体验首席 DBA 审批角色 (调试环境)',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
                 ),
-                icon: const Icon(Icons.rocket_launch, size: 18, color: PacerTheme.accentCyan),
-                label: const Text(
-                  '一键体验首席 DBA 审批角色 (演示环境)',
-                  style: TextStyle(color: Color(0xFF1E293B), fontWeight: FontWeight.w600),
-                ),
-              ),
+              ],
 
               const SizedBox(height: 28),
               // 风控与安全提示

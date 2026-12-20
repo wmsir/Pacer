@@ -26,7 +26,7 @@ class PacerApp extends StatelessWidget {
           debugShowCheckedModeBanner: false,
           theme: PacerTheme.lightTheme,
           darkTheme: PacerTheme.darkTheme,
-          themeMode: ThemeMode.light,
+          themeMode: ThemeMode.system,
           builder: (context, child) {
             return Directionality(
               textDirection: ctrl.textDirection,

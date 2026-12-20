@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/ticket_model.dart';
@@ -45,7 +46,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
 
   void _showRejectDialog() {
     final reasonController = TextEditingController();
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('驳回变更工单', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
@@ -74,33 +75,63 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
             style: ElevatedButton.styleFrom(backgroundColor: PacerTheme.riskHigh),
             onPressed: () async {
               final reason = reasonController.text.trim();
-              if (reason.isEmpty) return;
-              Navigator.of(ctx).pop();
-              final success = await TicketService().rejectTicket(
-                ticketId: widget.ticket.id,
-                reason: reason,
-              );
-              if (mounted && success) {
+              if (reason.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已驳回工单，并触发告警通知申请人')),
+                  const SnackBar(
+                    content: Text('请先填写驳回原因后再提交'),
+                    backgroundColor: PacerTheme.riskMedium,
+                  ),
                 );
-                Navigator.of(context).pop();
+                return;
+              }
+              Navigator.of(ctx).pop();
+              try {
+                final success = await TicketService().rejectTicket(
+                  ticketId: widget.ticket.id,
+                  reason: reason,
+                );
+                if (!mounted) return;
+                if (success) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已驳回工单，并触发告警通知申请人')),
+                  );
+                  Navigator.of(context).pop();
+                } else {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(TicketService().errorMessage ?? '驳回工单失败，请检查网络连接后重试'),
+                      backgroundColor: PacerTheme.riskHigh,
+                    ),
+                  );
+                }
+              } catch (e) {
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('驳回工单异常：$e'),
+                    backgroundColor: PacerTheme.riskHigh,
+                  ),
+                );
               }
             },
             child: const Text('确认驳回'),
           ),
         ],
       ),
-    );
+    ).whenComplete(() {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        reasonController.dispose();
+      });
+    });
   }
 
   void _showUrgeDialog() {
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('生产工单催办', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
         content: const Text(
-          '将向当前审批席、生产 DBA 及架构专家发送多渠道加急短信与钉钉告警，确定催办？',
+          '将向当前审批席、生产 DBA 及架构专家发送多渠道加急短信与通知，确定催办？',
           style: TextStyle(fontSize: 13, color: Color(0xFF475569)),
         ),
         actions: [
@@ -111,10 +142,28 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
           ElevatedButton(
             onPressed: () async {
               Navigator.of(ctx).pop();
-              await TicketService().urgeTicket(widget.ticket.id);
-              if (mounted) {
+              try {
+                final success = await TicketService().urgeTicket(widget.ticket.id);
+                if (!mounted) return;
+                if (success) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('催办指令已发出，当前排队优先级已提升')),
+                  );
+                } else {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('催办指令发送失败，请检查网络连接后重试'),
+                      backgroundColor: PacerTheme.riskHigh,
+                    ),
+                  );
+                }
+              } catch (e) {
+                if (!mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('催办指令已通过高可用专线发出，当前排队优先级已提升')),
+                  SnackBar(
+                    content: Text('催办请求异常：$e'),
+                    backgroundColor: PacerTheme.riskHigh,
+                  ),
                 );
               }
             },
@@ -130,6 +179,8 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
     int batchSize = 1000;
     int intervalMs = 20;
     final commentController = TextEditingController(text: '同意执行，已配置 Pacer 微批步态安全控速');
+    final credentialController = TextEditingController();
+    bool obscureCredential = true;
     final now = DateTime.now();
     DateTime scheduledDate = DateTime(now.year, now.month, now.day, 23, 30);
     if (scheduledDate.isBefore(now)) {
@@ -141,325 +192,403 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
           '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:00';
     }
 
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => StatefulBuilder(
         builder: (sheetCtx, setSheetState) {
-          return Container(
-            height: MediaQuery.of(sheetCtx).size.height * 0.78,
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-            ),
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // 顶部把手与标题
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFFCBD5E1),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
+          final bottomInset = MediaQuery.of(sheetCtx).viewInsets.bottom;
+          final maxHeight = MediaQuery.of(sheetCtx).size.height * 0.85;
+          return Padding(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: maxHeight),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: Theme.of(sheetCtx).colorScheme.surface,
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
                 ),
-                const SizedBox(height: 16),
-                Row(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Icon(Icons.verified, color: PacerTheme.accentCyan, size: 22),
-                    const SizedBox(width: 8),
-                    const Text(
-                      'Pacer 生产审批与步态配置',
-                      style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      icon: const Icon(Icons.close, size: 20),
-                      onPressed: () => Navigator.of(ctx).pop(),
-                    ),
-                  ],
-                ),
-                const Divider(height: 20),
-
-                Expanded(
-                  child: ListView(
-                    children: [
-                      // 执行模式选择
-                      const Text(
-                        '1. 选择执行模式 (Execution Mode)',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                    // 顶部把手与标题
+                    Center(
+                      child: Container(
+                        width: 40,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFCBD5E1),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
                       ),
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          _buildModeOption(
-                            label: '定时低峰窗口',
-                            value: 'SCHEDULED',
-                            icon: Icons.alarm,
-                            selected: executionMode == 'SCHEDULED',
-                            onTap: () => setSheetState(() => executionMode = 'SCHEDULED'),
+                    ),
+                    const SizedBox(height: 16),
+                    Row(
+                      children: [
+                        const Icon(Icons.verified, color: PacerTheme.accentCyan, size: 22),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Pacer 生产审批与步态配置',
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.bold,
+                              color: Theme.of(sheetCtx).colorScheme.onSurface,
+                            ),
+                            overflow: TextOverflow.ellipsis,
                           ),
-                          const SizedBox(width: 8),
-                          _buildModeOption(
-                            label: '立即流式执行',
-                            value: 'IMMEDIATE',
-                            icon: Icons.flash_on,
-                            selected: executionMode == 'IMMEDIATE',
-                            onTap: () => setSheetState(() => executionMode = 'IMMEDIATE'),
-                          ),
-                          const SizedBox(width: 8),
-                          _buildModeOption(
-                            label: '线下 DBA 托管',
-                            value: 'MANUAL_DBA',
-                            icon: Icons.shield,
-                            selected: executionMode == 'MANUAL_DBA',
-                            onTap: () => setSheetState(() => executionMode = 'MANUAL_DBA'),
-                          ),
-                        ],
-                      ),
-
-                      if (executionMode == 'SCHEDULED') ...[
-                        const SizedBox(height: 14),
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFFAF5FF),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: const Color(0xFFE9D5FF)),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  const Icon(Icons.calendar_month, color: Color(0xFF8B5CF6), size: 18),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      '计划执行窗口: ${formatDateTime(scheduledDate)}',
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        color: Color(0xFF6D28D9),
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  ),
-                                  TextButton.icon(
-                                    style: TextButton.styleFrom(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                      minimumSize: Size.zero,
-                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                    ),
-                                    onPressed: () async {
-                                      final pickedDate = await showDatePicker(
-                                        context: sheetCtx,
-                                        initialDate: scheduledDate,
-                                        firstDate: DateTime.now(),
-                                        lastDate: DateTime.now().add(const Duration(days: 30)),
-                                      );
-                                      if (pickedDate == null || !sheetCtx.mounted) return;
-                                      final pickedTime = await showTimePicker(
-                                        context: sheetCtx,
-                                        initialTime: TimeOfDay.fromDateTime(scheduledDate),
-                                      );
-                                      if (pickedTime == null) return;
-                                      setSheetState(() {
-                                        scheduledDate = DateTime(
-                                          pickedDate.year,
-                                          pickedDate.month,
-                                          pickedDate.day,
-                                          pickedTime.hour,
-                                          pickedTime.minute,
-                                        );
-                                      });
-                                    },
-                                    icon: const Icon(Icons.edit_calendar, size: 15, color: Color(0xFF7C3AED)),
-                                    label: const Text('自定义时间', style: TextStyle(fontSize: 12, color: Color(0xFF7C3AED))),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              Wrap(
-                                spacing: 8,
-                                children: [
-                                  ActionChip(
-                                    label: const Text('🌙 今晚 23:30', style: TextStyle(fontSize: 11)),
-                                    visualDensity: VisualDensity.compact,
-                                    onPressed: () {
-                                      final n = DateTime.now();
-                                      setSheetState(() {
-                                        scheduledDate = DateTime(n.year, n.month, n.day, 23, 30);
-                                      });
-                                    },
-                                  ),
-                                  ActionChip(
-                                    label: const Text('⏰ 次日凌晨 02:00', style: TextStyle(fontSize: 11)),
-                                    visualDensity: VisualDensity.compact,
-                                    onPressed: () {
-                                      final n = DateTime.now().add(const Duration(days: 1));
-                                      setSheetState(() {
-                                        scheduledDate = DateTime(n.year, n.month, n.day, 2, 0);
-                                      });
-                                    },
-                                  ),
-                                  ActionChip(
-                                    label: const Text('🌅 次日清晨 05:00', style: TextStyle(fontSize: 11)),
-                                    visualDensity: VisualDensity.compact,
-                                    onPressed: () {
-                                      final n = DateTime.now().add(const Duration(days: 1));
-                                      setSheetState(() {
-                                        scheduledDate = DateTime(n.year, n.month, n.day, 5, 0);
-                                      });
-                                    },
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          onPressed: () => Navigator.of(ctx).pop(),
                         ),
                       ],
+                    ),
+                    const Divider(height: 20),
 
-                      const SizedBox(height: 20),
-                      // Pacer 微批步态控制调节
-                      Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF0FDF4),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: const Color(0xFFBBF7D0)),
-                        ),
+                    Flexible(
+                      child: SingleChildScrollView(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Row(
+                            // 执行模式选择
+                            const Text(
+                              '1. 选择执行模式 (Execution Mode)',
+                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
                               children: [
-                                Icon(Icons.tune, color: Color(0xFF10B981), size: 18),
-                                SizedBox(width: 6),
-                                Text(
-                                  '2. 稳骥 Pacer 微批步态安全控速 (零抖动引擎)',
-                                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                                _buildModeOption(
+                                  label: '定时低峰窗口',
+                                  value: 'SCHEDULED',
+                                  icon: Icons.alarm,
+                                  selected: executionMode == 'SCHEDULED',
+                                  onTap: () => setSheetState(() => executionMode = 'SCHEDULED'),
+                                ),
+                                const SizedBox(width: 8),
+                                _buildModeOption(
+                                  label: '立即流式执行',
+                                  value: 'IMMEDIATE',
+                                  icon: Icons.flash_on,
+                                  selected: executionMode == 'IMMEDIATE',
+                                  onTap: () => setSheetState(() => executionMode = 'IMMEDIATE'),
+                                ),
+                                const SizedBox(width: 8),
+                                _buildModeOption(
+                                  label: '线下 DBA 托管',
+                                  value: 'MANUAL_DBA',
+                                  icon: Icons.shield,
+                                  selected: executionMode == 'MANUAL_DBA',
+                                  onTap: () => setSheetState(() => executionMode = 'MANUAL_DBA'),
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 12),
-                            // 单批切片大小
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('单批数据量 (Rows/Batch):', style: TextStyle(fontSize: 12, color: Color(0xFF374151))),
-                                Text('$batchSize 行/批', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: PacerTheme.primaryBlue)),
-                              ],
-                            ),
-                            Slider(
-                              value: batchSize.toDouble(),
-                              min: 500,
-                              max: 5000,
-                              divisions: 9,
-                              activeColor: const Color(0xFF10B981),
-                              onChanged: (val) {
-                                setSheetState(() => batchSize = val.toInt());
-                              },
+
+                            if (executionMode == 'SCHEDULED') ...[
+                              const SizedBox(height: 14),
+                              Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFAF5FF),
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: const Color(0xFFE9D5FF)),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        const Icon(Icons.calendar_month, color: Color(0xFF8B5CF6), size: 18),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            '计划执行窗口: ${formatDateTime(scheduledDate)}',
+                                            style: const TextStyle(
+                                              fontSize: 12.5,
+                                              color: Color(0xFF6D28D9),
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                        ),
+                                        TextButton.icon(
+                                          style: TextButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                            minimumSize: Size.zero,
+                                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                          ),
+                                          onPressed: () async {
+                                            final pickedDate = await showDatePicker(
+                                              context: sheetCtx,
+                                              initialDate: scheduledDate,
+                                              firstDate: DateTime.now(),
+                                              lastDate: DateTime.now().add(const Duration(days: 30)),
+                                            );
+                                            if (pickedDate == null || !sheetCtx.mounted) return;
+                                            final pickedTime = await showTimePicker(
+                                              context: sheetCtx,
+                                              initialTime: TimeOfDay.fromDateTime(scheduledDate),
+                                            );
+                                            if (pickedTime == null) return;
+                                            setSheetState(() {
+                                              scheduledDate = DateTime(
+                                                pickedDate.year,
+                                                pickedDate.month,
+                                                pickedDate.day,
+                                                pickedTime.hour,
+                                                pickedTime.minute,
+                                              );
+                                            });
+                                          },
+                                          icon: const Icon(Icons.edit_calendar, size: 15, color: Color(0xFF7C3AED)),
+                                          label: const Text('自定义时间', style: TextStyle(fontSize: 12, color: Color(0xFF7C3AED))),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 8,
+                                      children: [
+                                        ActionChip(
+                                          label: const Text('🌙 今晚 23:30', style: TextStyle(fontSize: 11)),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () {
+                                            final n = DateTime.now();
+                                            setSheetState(() {
+                                              scheduledDate = DateTime(n.year, n.month, n.day, 23, 30);
+                                            });
+                                          },
+                                        ),
+                                        ActionChip(
+                                          label: const Text('⏰ 次日凌晨 02:00', style: TextStyle(fontSize: 11)),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () {
+                                            final n = DateTime.now().add(const Duration(days: 1));
+                                            setSheetState(() {
+                                              scheduledDate = DateTime(n.year, n.month, n.day, 2, 0);
+                                            });
+                                          },
+                                        ),
+                                        ActionChip(
+                                          label: const Text('🌅 次日清晨 05:00', style: TextStyle(fontSize: 11)),
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () {
+                                            final n = DateTime.now().add(const Duration(days: 1));
+                                            setSheetState(() {
+                                              scheduledDate = DateTime(n.year, n.month, n.day, 5, 0);
+                                            });
+                                          },
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+
+                            const SizedBox(height: 20),
+                            // Pacer 微批步态控制调节
+                            Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFF0FDF4),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: const Color(0xFFBBF7D0)),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Row(
+                                    children: [
+                                      Icon(Icons.tune, color: Color(0xFF10B981), size: 18),
+                                      SizedBox(width: 6),
+                                      Expanded(
+                                        child: Text(
+                                          '2. 稳骥 Pacer 微批步态安全控速 (零抖动引擎)',
+                                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  // 单批切片大小
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      const Text('单批数据量 (Rows/Batch):', style: TextStyle(fontSize: 12, color: Color(0xFF374151))),
+                                      Text('$batchSize 行/批', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: PacerTheme.primaryBlue)),
+                                    ],
+                                  ),
+                                  Slider(
+                                    value: batchSize.toDouble(),
+                                    min: 500,
+                                    max: 5000,
+                                    divisions: 9,
+                                    activeColor: const Color(0xFF10B981),
+                                    onChanged: (val) {
+                                      setSheetState(() => batchSize = val.toInt());
+                                    },
+                                  ),
+
+                                  // 微批休眠间隔
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      const Text('批次休眠间隔 (Interval):', style: TextStyle(fontSize: 12, color: Color(0xFF374151))),
+                                      Text('$intervalMs ms', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: PacerTheme.primaryBlue)),
+                                    ],
+                                  ),
+                                  Slider(
+                                    value: intervalMs.toDouble(),
+                                    min: 10,
+                                    max: 100,
+                                    divisions: 9,
+                                    activeColor: const Color(0xFF10B981),
+                                    onChanged: (val) {
+                                      setSheetState(() => intervalMs = val.toInt());
+                                    },
+                                  ),
+
+                                  const Divider(color: Color(0xFFBBF7D0), height: 16),
+                                  Text(
+                                    '💡 步态推演预估: 吞吐约 ${(batchSize / (intervalMs + 5) * 1000).toInt()} 行/秒，锁持有耗时 < 3ms，主从复制延迟增量 ~0ms。',
+                                    style: const TextStyle(fontSize: 11, color: Color(0xFF047857)),
+                                  ),
+                                ],
+                              ),
                             ),
 
-                            // 微批休眠间隔
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('批次休眠间隔 (Interval):', style: TextStyle(fontSize: 12, color: Color(0xFF374151))),
-                                Text('$intervalMs ms', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: PacerTheme.primaryBlue)),
-                              ],
+                            const SizedBox(height: 20),
+                            // DBA 审批意见
+                            const Text(
+                              '3. 审批决策批注',
+                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF334155)),
                             ),
-                            Slider(
-                              value: intervalMs.toDouble(),
-                              min: 10,
-                              max: 100,
-                              divisions: 9,
-                              activeColor: const Color(0xFF10B981),
-                              onChanged: (val) {
-                                setSheetState(() => intervalMs = val.toInt());
-                              },
+                            const SizedBox(height: 8),
+                            TextField(
+                              controller: commentController,
+                              maxLines: 2,
+                              decoration: const InputDecoration(
+                                hintText: '输入审批批注...',
+                                hintStyle: TextStyle(fontSize: 12),
+                              ),
                             ),
 
-                            const Divider(color: Color(0xFFBBF7D0), height: 16),
+                            const SizedBox(height: 16),
+                            // 安全核验口令（正式环境必填）
                             Text(
-                              '💡 步态推演预估: 吞吐约 ${(batchSize / (intervalMs + 5) * 1000).toInt()} 行/秒，锁持有耗时 < 3ms，主从复制延迟增量 ~0ms。',
-                              style: const TextStyle(fontSize: 11, color: Color(0xFF047857)),
+                              kDebugMode ? '4. 安全密码 / 口令二次核验（调试模式选填）' : '4. 安全密码 / 口令二次核验（必填）',
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                            ),
+                            const SizedBox(height: 8),
+                            TextField(
+                              controller: credentialController,
+                              obscureText: obscureCredential,
+                              decoration: InputDecoration(
+                                hintText: '请输入当前审批账号密码或访问令牌以确认放行',
+                                hintStyle: const TextStyle(fontSize: 12),
+                                prefixIcon: const Icon(Icons.lock_outline, size: 18),
+                                suffixIcon: IconButton(
+                                  icon: Icon(
+                                    obscureCredential ? Icons.visibility_off : Icons.visibility,
+                                    size: 18,
+                                  ),
+                                  onPressed: () => setSheetState(() => obscureCredential = !obscureCredential),
+                                ),
+                              ),
                             ),
                           ],
                         ),
                       ),
+                    ),
 
-                      const SizedBox(height: 20),
-                      // DBA 审批意见
-                      const Text(
-                        '3. 审批决策批注',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                    const SizedBox(height: 12),
+                    ElevatedButton.icon(
+                      onPressed: () async {
+                        final commentText = commentController.text.trim();
+                        final secret = credentialController.text.trim();
+                        if (!kDebugMode && secret.isEmpty) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('请先输入当前账号密码或安全口令完成审批核验'),
+                              backgroundColor: PacerTheme.riskMedium,
+                            ),
+                          );
+                          return;
+                        }
+                        Navigator.of(ctx).pop();
+
+                        final verified = await AuthService().loginWithBiometrics(passwordOrToken: secret);
+                        if (!mounted) return;
+                        if (!verified) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(AuthService().lastError ?? '身份核验未通过，已取消审批操作'),
+                              backgroundColor: PacerTheme.riskHigh,
+                            ),
+                          );
+                          return;
+                        }
+
+                        final formattedDate = formatDateTime(scheduledDate);
+                        try {
+                          final success = await TicketService().approveTicket(
+                            ticketId: widget.ticket.id,
+                            executionMode: executionMode,
+                            scheduledTime: executionMode == 'SCHEDULED' ? formattedDate : null,
+                            batchSize: batchSize,
+                            intervalMs: intervalMs,
+                            comment: commentText,
+                          );
+                          if (!mounted) return;
+                          if (success) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('✓ 身份核验通过！工单已批准，微批步态已同步集群'),
+                                backgroundColor: Color(0xFF10B981),
+                                duration: Duration(seconds: 3),
+                              ),
+                            );
+                            Navigator.of(context).pop();
+                          } else {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(TicketService().errorMessage ?? '工单审批提交失败，请检查网络连接后重试'),
+                                backgroundColor: PacerTheme.riskHigh,
+                              ),
+                            );
+                          }
+                        } catch (e) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('工单审批请求异常：$e'),
+                              backgroundColor: PacerTheme.riskHigh,
+                            ),
+                          );
+                        }
+                      },
+                      icon: const Icon(Icons.verified_user_outlined, size: 20),
+                      label: const Center(
+                        child: Text('安全核验并批准执行', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
                       ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: commentController,
-                        maxLines: 2,
-                        decoration: const InputDecoration(
-                          hintText: '输入审批批注...',
-                          hintStyle: TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-
-                const SizedBox(height: 12),
-                ElevatedButton.icon(
-                  onPressed: () async {
-                    Navigator.of(ctx).pop();
-                    // 1. 触发指纹/面容生物免密加签核验
-                    final bioPassed = await AuthService().loginWithBiometrics();
-                    if (!bioPassed) {
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('生物特征加签未通过，已取消审批操作')),
-                        );
-                      }
-                      return;
-                    }
-
-                    final formattedDate = formatDateTime(scheduledDate);
-                    final success = await TicketService().approveTicket(
-                      ticketId: widget.ticket.id,
-                      executionMode: executionMode,
-                      scheduledTime: executionMode == 'SCHEDULED' ? formattedDate : null,
-                      batchSize: batchSize,
-                      intervalMs: intervalMs,
-                      comment: commentController.text.trim(),
-                    );
-                    if (!mounted) return;
-                    if (success) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('✓ 指纹/面容加签成功！工单已批准，微批步态已同步集群'),
-                          backgroundColor: Color(0xFF10B981),
-                          duration: Duration(seconds: 3),
-                        ),
-                      );
-                      Navigator.of(context).pop();
-                    }
-                  },
-                  icon: const Icon(Icons.fingerprint, size: 20),
-                  label: const Center(
-                    child: Text('指纹 / 面容免密加签并批准', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-                  ),
-                ),
-              ],
+              ),
             ),
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        commentController.dispose();
+        credentialController.dispose();
+      });
+    });
   }
 
   Widget _buildModeOption({

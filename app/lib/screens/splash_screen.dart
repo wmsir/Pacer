@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../config/app_config.dart';
 import '../services/api_service.dart';
@@ -14,7 +15,7 @@ class SplashScreen extends StatefulWidget {
 }
 
 class _SplashScreenState extends State<SplashScreen> {
-  String _statusText = '正在建立端到端加密安全通道...';
+  final String _statusText = '正在初始化安全会话...';
 
   @override
   void initState() {
@@ -26,48 +27,17 @@ class _SplashScreenState extends State<SplashScreen> {
     // 1. 初始化用户会话
     await AuthService().initSession();
 
-    // 2. 探针与服务可用性探活
-    try {
-      await ApiService().probeAllGateways();
-      if (mounted) {
-        setState(() {
-          _statusText = '安全信道校验通过，正在进入审批中心...';
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _statusText = '已开启安全沙箱离线加签模式...';
-        });
-      }
-    }
-
-    await Future.delayed(const Duration(milliseconds: 600));
+    // 2. 异步后台探测所有网关节点，绝不阻塞冷启动首屏导航
+    unawaited(
+      ApiService().probeAllGateways().catchError((_) => <GatewayLatency>[]),
+    );
 
     if (!mounted) return;
 
     if (AuthService().isAuthenticated) {
-      if (mounted) {
-        setState(() {
-          _statusText = '正在唤醒指纹 / 面容生物安全解锁...';
-        });
-      }
-      final bioSuccess = await AuthService().loginWithBiometrics();
-      if (!mounted) return;
-      if (bioSuccess) {
-        setState(() {
-          _statusText = '指纹 / 面容安全核验通过，正在进入审批中心...';
-        });
-        await Future.delayed(const Duration(milliseconds: 350));
-        if (!mounted) return;
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (_) => const HomeNavigation()),
-        );
-      } else {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (_) => const LoginScreen(autoBiometric: false)),
-        );
-      }
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => const HomeNavigation()),
+      );
     } else {
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => const LoginScreen(autoBiometric: false)),
