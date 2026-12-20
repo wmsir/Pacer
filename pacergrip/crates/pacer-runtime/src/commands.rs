@@ -2143,7 +2143,7 @@ fn redact_redis_secret_line(line: &str) -> String {
             while i < tokens.len() {
                 out.push(tokens[i].to_string());
                 if i >= 2
-                    && (i - 2) % 2 == 0
+                    && (i - 2).is_multiple_of(2)
                     && matches!(
                         tokens[i]
                             .trim_matches(|c| c == '\'' || c == '"')
