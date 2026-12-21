@@ -1,5 +1,6 @@
 server:
   port: 8088
+  forward-headers-strategy: ${WMDB_FORWARD_HEADERS_STRATEGY:native}
   tomcat:
     threads:
       max: 200
