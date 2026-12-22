@@ -87,7 +87,7 @@ jobs:
 
   build-macos:
     name: Build Pacer (macOS ${{ matrix.arch_label }})
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -95,11 +95,11 @@ jobs:
           - target: aarch64-apple-darwin
             arch_label: arm64
             dmg_suffix: aarch64
-            run_tests: true
+            run_tests: false
           - target: x86_64-apple-darwin
             arch_label: x64
             dmg_suffix: x64
-            run_tests: false
+            run_tests: true
     defaults:
       run:
         shell: bash
@@ -139,7 +139,7 @@ jobs:
         working-directory: pacergrip/ui
         run: npm run build
 
-      - name: Run Rust tests & Clippy checks (native arm64)
+      - name: Run Rust tests & Clippy checks (native x64)
         if: matrix.run_tests
         run: |
           cargo test --workspace --exclude pacergrip-app
