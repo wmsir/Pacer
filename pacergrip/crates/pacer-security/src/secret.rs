@@ -8,6 +8,7 @@ use crate::redactor::OutputRedactor;
 /// Well-known credential kinds stored in the layered secret vault.
 pub mod secret_kinds {
     pub const DB_PASSWORD: &str = "db_password";
+    pub const SSH_PASSWORD: &str = "ssh_password";
     pub const SSH_PASSPHRASE: &str = "ssh_passphrase";
     pub const SSH_PRIVATE_KEY: &str = "ssh_private_key";
     pub const SSL_CLIENT_KEY_PASS: &str = "ssl_client_key_pass";
@@ -15,6 +16,7 @@ pub mod secret_kinds {
 
     pub const ALL: &[&str] = &[
         DB_PASSWORD,
+        SSH_PASSWORD,
         SSH_PASSPHRASE,
         SSH_PRIVATE_KEY,
         SSL_CLIENT_KEY_PASS,

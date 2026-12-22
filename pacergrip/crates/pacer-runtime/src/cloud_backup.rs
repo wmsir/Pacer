@@ -80,7 +80,7 @@ fn current_device_name() -> String {
 }
 
 fn is_portable_connection(profile: &ConnectionProfile) -> bool {
-    !matches!(profile.mode, ConnectionMode::PacerManaged(_))
+    !matches!(profile.mode, ConnectionMode::PacerManaged { .. })
 }
 
 fn is_allowed_credential_key_for_profiles(key: &str, allowed_ids: &HashSet<String>) -> bool {
