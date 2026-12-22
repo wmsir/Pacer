@@ -23,7 +23,10 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 pacer-core = { path = "../crates/pacer-core" }
 pacer-client = { path = "../crates/pacer-client", default-features = false }
+pacer-io = { path = "../crates/pacer-io" }
+pacer-mcp = { path = "../crates/pacer-mcp" }
 pacer-runtime = { path = "../crates/pacer-runtime" }
+pacer-security = { path = "../crates/pacer-security" }
 pacer-sql-ast = { path = "../crates/pacer-sql-ast" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"

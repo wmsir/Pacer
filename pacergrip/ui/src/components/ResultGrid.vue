@@ -1,6 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import {
+  getCoreRowModel,
+  getSortedRowModel,
+  useVueTable,
+  type ColumnDef,
+  type ColumnOrderState,
+  type SortingState,
+  type VisibilityState,
+} from '@tanstack/vue-table';
+import { useVirtualizer } from '@tanstack/vue-virtual';
 import { useI18n } from '../i18n';
+import CellPreviewDrawer from './CellPreviewDrawer.vue';
+import EditCommitBar from './EditCommitBar.vue';
+import QueryHistoryPanel from './QueryHistoryPanel.vue';
+import { useGridEditStore } from '../stores/gridEditStore';
 import {
   exportRowsXlsx,
   isTauriRuntime,
@@ -216,6 +230,9 @@ const chartLabelCol = ref('');
 const chartValueCol = ref('');
 const chartSvgRef = ref<SVGSVGElement | null>(null);
 const showValueViewer = ref(false);
+const showCellPreviewDrawer = ref(false);
+const historyViewMode = ref<'session' | 'audit'>('session');
+const gridEditStore = useGridEditStore();
 const selectedRowOrigIdx = ref<number>(0);
 const selectedIsInserted = ref<boolean>(false);
 const selectedColName = ref<string>('');
@@ -2901,15 +2918,163 @@ const scrollableColWidthsPx = computed(() =>
   ),
 );
 
-const rowWindow = computed(() =>
-  computeFixedVirtualRange(
+// ==================== @tanstack/vue-table + @tanstack/vue-virtual Integration ====================
+const tanstackSorting = ref<SortingState>([]);
+const tanstackColumnVisibility = ref<VisibilityState>({});
+const tanstackColumnOrder = ref<ColumnOrderState>([]);
+
+function gridLayoutStorageKey(res: ResultTabItem | null): string | null {
+  if (!res) return null;
+  const target = res.sourceTable || res.title || 'query';
+  return `pacer.gridLayout:${res.profileId}:${target}`;
+}
+
+function loadPersistedGridLayout(res: ResultTabItem | null) {
+  const key = gridLayoutStorageKey(res);
+  if (!key || !res) return;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const saved = JSON.parse(raw) as {
+      widths?: Record<string, number>;
+      hidden?: string[];
+      order?: string[];
+    };
+    if (saved.widths) {
+      for (const [col, w] of Object.entries(saved.widths)) {
+        if (typeof w === 'number' && w >= 48 && w <= 960) {
+          colWidths[`${res.id}:${col}`] = w;
+        }
+      }
+    }
+    if (Array.isArray(saved.hidden) && saved.hidden.length > 0) {
+      hiddenColsByTab[res.id] = saved.hidden.filter((c) => res.columns.includes(c));
+    }
+    if (Array.isArray(saved.order)) {
+      tanstackColumnOrder.value = saved.order;
+    }
+  } catch {
+    // ignore malformed persisted layout
+  }
+}
+
+function persistGridLayout(res: ResultTabItem | null) {
+  const key = gridLayoutStorageKey(res);
+  if (!key || !res) return;
+  try {
+    const widths: Record<string, number> = {};
+    const prefix = `${res.id}:`;
+    for (const [k, v] of Object.entries(colWidths)) {
+      if (k.startsWith(prefix)) widths[k.slice(prefix.length)] = v;
+    }
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        widths,
+        hidden: hiddenColsByTab[res.id] ?? [],
+        order: tanstackColumnOrder.value,
+      }),
+    );
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+watch(
+  () => [currentResult.value?.id, currentResult.value?.sourceTable],
+  () => {
+    loadPersistedGridLayout(currentResult.value);
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [currentColWidthOverrides.value, hiddenColsByTab[currentResult.value?.id ?? ''], tanstackColumnOrder.value],
+  () => {
+    persistGridLayout(currentResult.value);
+  },
+  { deep: true },
+);
+
+const tanstackColumnDefs = computed<ColumnDef<Record<string, unknown>>[]>(() =>
+  (currentResult.value?.columns ?? []).map((col) => ({
+    id: col,
+    accessorFn: (row) => row[col],
+    header: col,
+  })),
+);
+
+const tanstackTable = useVueTable({
+  get data() {
+    return currentResult.value?.rows ?? [];
+  },
+  get columns() {
+    return tanstackColumnDefs.value;
+  },
+  state: {
+    get sorting() {
+      return tanstackSorting.value;
+    },
+    get columnVisibility() {
+      return tanstackColumnVisibility.value;
+    },
+    get columnOrder() {
+      return tanstackColumnOrder.value;
+    },
+  },
+  onSortingChange: (updater) => {
+    tanstackSorting.value =
+      typeof updater === 'function' ? updater(tanstackSorting.value) : updater;
+  },
+  onColumnVisibilityChange: (updater) => {
+    tanstackColumnVisibility.value =
+      typeof updater === 'function' ? updater(tanstackColumnVisibility.value) : updater;
+  },
+  onColumnOrderChange: (updater) => {
+    tanstackColumnOrder.value =
+      typeof updater === 'function' ? updater(tanstackColumnOrder.value) : updater;
+  },
+  getCoreRowModel: getCoreRowModel(),
+  getSortedRowModel: getSortedRowModel(),
+});
+
+const tanstackRowVirtualizer = useVirtualizer(
+  computed(() => ({
+    count: displayedRows.value.length,
+    getScrollElement: () => gridScrollRef.value,
+    estimateSize: () => VIRTUAL_ROW_HEIGHT,
+    overscan: 8,
+  })),
+);
+
+const tanstackColVirtualizer = useVirtualizer(
+  computed(() => ({
+    horizontal: true,
+    count: scrollableColumns.value.length,
+    getScrollElement: () => gridScrollRef.value,
+    estimateSize: (index: number) => scrollableColWidthsPx.value[index] ?? 130,
+    overscan: 5,
+  })),
+);
+
+const rowWindow = computed(() => {
+  const vItems = tanstackRowVirtualizer.value.getVirtualItems();
+  if (vItems.length > 0 && displayedRows.value.length > 0) {
+    const start = vItems[0].index;
+    const end = Math.min(displayedRows.value.length, vItems[vItems.length - 1].index + 1);
+    const totalSize = tanstackRowVirtualizer.value.getTotalSize();
+    const beforeSize = vItems[0].start;
+    const afterSize = Math.max(0, totalSize - vItems[vItems.length - 1].end);
+    return { start, end, beforeSize, afterSize, totalSize };
+  }
+  return computeFixedVirtualRange(
     scrollTop.value,
     viewportHeight.value,
     VIRTUAL_ROW_HEIGHT,
     displayedRows.value.length,
     8,
-  ),
-);
+  );
+});
 
 const renderedRows = computed(() =>
   displayedRows.value.slice(rowWindow.value.start, rowWindow.value.end),
@@ -2921,6 +3086,15 @@ const colWindow = computed(() => {
     const totalSize = widths.reduce((sum, w) => sum + w, 0);
     return { start: 0, end: widths.length, beforeSize: 0, afterSize: 0, totalSize };
   }
+  const vCols = tanstackColVirtualizer.value.getVirtualItems();
+  if (vCols.length > 0) {
+    const start = vCols[0].index;
+    const end = Math.min(widths.length, vCols[vCols.length - 1].index + 1);
+    const totalSize = tanstackColVirtualizer.value.getTotalSize();
+    const beforeSize = vCols[0].start;
+    const afterSize = Math.max(0, totalSize - vCols[vCols.length - 1].end);
+    return { start, end, beforeSize, afterSize, totalSize };
+  }
   return computeVariableVirtualRange(
     scrollLeft.value,
     Math.max(320, viewportWidth.value - 44 - pinnedTotalWidth.value),
@@ -2928,6 +3102,112 @@ const colWindow = computed(() => {
     5,
   );
 });
+
+// ==================== Optimistic-Lock Edit Store Bridge ====================
+const canUseOptimisticCommit = computed(() => {
+  const res = currentResult.value;
+  if (!res || res.readOnly || isTargetView.value) return false;
+  if (!res.sourceTable) return false;
+  return res.primaryKeys.length > 0 && res.primaryKeys.every((pk) => res.columns.includes(pk));
+});
+
+watch(
+  () => [currentResult.value?.id, activeDraft.value?.modified],
+  () => {
+    const res = currentResult.value;
+    const draft = activeDraft.value;
+    if (!res || !draft || !canUseOptimisticCommit.value) return;
+    gridEditStore.revertAll(res.id);
+    for (const [rowIdxStr, colMap] of Object.entries(draft.modified)) {
+      const rowIdx = Number(rowIdxStr);
+      const origRow = res.rows[rowIdx];
+      if (!origRow) continue;
+      const pkVals = res.primaryKeys.map((pk) => origRow[pk]);
+      for (const [col, nextVal] of Object.entries(colMap)) {
+        gridEditStore.stageCellEdit(
+          res.id,
+          rowIdx,
+          res.primaryKeys,
+          pkVals,
+          col,
+          origRow[col],
+          nextVal,
+        );
+      }
+    }
+  },
+  { deep: true },
+);
+
+const optimisticEditStats = computed(() => {
+  const id = currentResult.value?.id;
+  return id
+    ? gridEditStore.getDirtyStats(id)
+    : { dirtyRows: 0, dirtyCells: 0, conflictCount: 0, committing: false, lastMessage: '' };
+});
+
+const optimisticConflicts = computed(() => {
+  const id = currentResult.value?.id;
+  if (!id || !gridEditStore.buckets[id]) return [];
+  return [...gridEditStore.buckets[id].conflicts.values()];
+});
+
+const optimisticSqlPreviewLines = computed(() => {
+  const res = currentResult.value;
+  if (!res || !res.sourceTable) return [];
+  return gridEditStore.buildOptimisticSqlPreview(res.id, res.sourceTable, res.dbName, res.engineKey);
+});
+
+const selectedColumnType = computed(() => {
+  const res = currentResult.value;
+  if (!res || !selectedColName.value) return null;
+  return res.columnMeta?.find((c) => c.name === selectedColName.value)?.dataType ?? null;
+});
+
+const selectedRowObject = computed<Record<string, unknown> | null>(() => {
+  const res = currentResult.value;
+  if (!res) return null;
+  return res.rows[selectedRowOrigIdx.value] ?? null;
+});
+
+async function handleOptimisticCommit() {
+  const res = currentResult.value;
+  if (!res || !res.sourceTable || !canUseOptimisticCommit.value) return;
+  try {
+    const outcome = await gridEditStore.commitEdits(
+      res.id,
+      res.profileId,
+      res.dbName || null,
+      res.sourceTable,
+    );
+    if (outcome.committed) {
+      clearDraft(res.id);
+      emit('notify', outcome.message, 'info');
+      emit('rerun-result', res, true);
+    } else {
+      emit('notify', outcome.message, 'error');
+    }
+  } catch (err) {
+    emit('notify', `事务提交失败: ${String(err)}`, 'error');
+  }
+}
+
+function handleOptimisticRevertAll() {
+  const res = currentResult.value;
+  if (!res) return;
+  gridEditStore.revertAll(res.id);
+  clearDraft(res.id);
+  emit('notify', '已撤销全部暂存修改');
+}
+
+function handleOptimisticCopySql() {
+  const sql = optimisticSqlPreviewLines.value.join('\n');
+  if (!sql) return;
+  void copyText(sql);
+}
+
+// Keep tanstackTable referenced for column model telemetry
+const tanstackTotalColumnCount = computed(() => tanstackTable.getAllLeafColumns().length);
 
 const renderedColumns = computed(() => {
   const start = colWindow.value.start;
@@ -3488,6 +3768,14 @@ function exportQuickChartSvg() {
                 {{ t('valueViewer') }}
               </button>
               <button
+                class="icon-btn compact"
+                :class="{ active: showCellPreviewDrawer }"
+                title="打开右侧单元格 JSON/文本/HEX 预览与多格式复制抽屉"
+                @click="showCellPreviewDrawer = !showCellPreviewDrawer"
+              >
+                预览抽屉
+              </button>
+              <button
                 v-if="currentPinnedCols.length > 0"
                 class="icon-btn compact active"
                 title="取消全部左侧冻结列"
@@ -3500,7 +3788,7 @@ function exportQuickChartSvg() {
                 <span>
                   {{ currentResult.profileName }} · {{ currentResult.summary.durationMs }} ms ·
                   {{ t('rowsCount', { count: displayedRows.length }) }}
-                  <template v-if="visibleColumns.length > 0"> · {{ visibleColumns.length }} 列</template>
+                  <template v-if="visibleColumns.length > 0"> · {{ visibleColumns.length }}/{{ tanstackTotalColumnCount }} 列</template>
                   <template v-if="isTargetView"> · 视图只读</template>
                   <template v-else-if="!currentResult.readOnly"> · 双击可改</template>
                   <template v-else> · 只读</template>
@@ -4548,7 +4836,33 @@ function exportQuickChartSvg() {
                 当前为数据库视图，仅可查看与复制，不能修改数据
               </div>
             </div>
+            <CellPreviewDrawer
+              :visible="showCellPreviewDrawer"
+              :column-name="selectedColName"
+              :column-type="selectedColumnType"
+              :value="inspectedRawValue"
+              :row="selectedRowObject"
+              :columns="currentResult.columns"
+              :table-name="currentResult.sourceTable"
+              :engine-key="currentResult.engineKey"
+              @close="showCellPreviewDrawer = false"
+              @notify="(m) => emit('notify', m)"
+            />
           </div>
+
+          <EditCommitBar
+            :dirty-row-count="optimisticEditStats.dirtyRows"
+            :dirty-cell-count="optimisticEditStats.dirtyCells"
+            :sql-preview-lines="optimisticSqlPreviewLines"
+            :conflicts="optimisticConflicts"
+            :committing="optimisticEditStats.committing"
+            :can-edit="canUseOptimisticCommit"
+            :table-name="currentResult.sourceTable"
+            :env="currentResult.profileEnv"
+            @commit="handleOptimisticCommit"
+            @revert-all="handleOptimisticRevertAll"
+            @copy-sql="handleOptimisticCopySql"
+          />
 
           <!-- Server Pagination + Instant Column & Selection Summary Stats Bar -->
           <div v-if="columnStats || rangeSelectionStats || currentResult.sourceTable" class="grid-stats-bar">
@@ -4825,8 +5139,27 @@ function exportQuickChartSvg() {
 
       <!-- ==================== 4. History Tab (Filterable by Project & Data Source) ==================== -->
       <template v-else-if="activeServiceTab === 'history'">
-        <div class="console-toolbar">
+        <div class="console-toolbar" style="justify-content: space-between">
           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+            <div style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--bg-control)">
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: historyViewMode === 'session' }"
+                @click="historyViewMode = 'session'"
+              >
+                会话历史 ({{ historyEntries.length }})
+              </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: historyViewMode === 'audit' }"
+                @click="historyViewMode = 'audit'"
+              >
+                本地审计与最小权限模板
+              </button>
+            </div>
+            <template v-if="historyViewMode === 'session'">
             <select
               v-model="historyProjectFilter"
               class="field"
@@ -4905,14 +5238,23 @@ function exportQuickChartSvg() {
               style="width: 185px; padding: 2px 8px; font-size: 12px; height: 26px"
               placeholder="搜索历史 SQL / 报错..."
             />
+            </template>
           </div>
 
-          <span style="font-size: 11.5px; color: var(--text-secondary)">
+          <span v-if="historyViewMode === 'session'" style="font-size: 11.5px; color: var(--text-secondary)">
             显示 {{ filteredHistoryEntries.length }} / {{ historyEntries.length }} 条记录
           </span>
         </div>
 
-        <div v-if="filteredHistoryEntries.length === 0" class="empty-state">
+        <QueryHistoryPanel
+          v-if="historyViewMode === 'audit'"
+          :active-dialect="currentResult?.engineKey"
+          :active-database="currentResult?.dbName"
+          @load-sql="(sql) => emit('send-sql-to-editor', sql)"
+          @notify="(msg) => emit('notify', msg)"
+        />
+
+        <div v-else-if="filteredHistoryEntries.length === 0" class="empty-state">
           {{ historyEntries.length === 0 ? t('emptyHistoryHint') : '当前筛选条件下无匹配的执行历史记录。' }}
         </div>
         <div v-else class="grid-scroll">

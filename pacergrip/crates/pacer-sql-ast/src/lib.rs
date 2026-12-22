@@ -1,3 +1,18 @@
+pub mod classifier;
+pub mod guard;
+pub mod policy;
+
+pub use classifier::{classify_sql, ClassificationResult};
+pub use guard::{
+    enforce_select_limit, is_tautology_expr, parse_single_statement, quote_safe_identifier,
+    quote_safe_table_ref, GuardError,
+};
+pub use policy::{
+    mask_sensitive_column_value, readonly_session_init_sql, session_timeout_sql, ActionCategory,
+    CallerType, ConnectionPolicy, Decision, DefaultSqlPolicyEngine, PolicyEvaluation,
+    SqlPolicyEngine,
+};
+
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{SelectItem, SetExpr, Statement};
 use sqlparser::dialect::{
@@ -2870,5 +2885,141 @@ GROUP BY customer_id;
             );
             assert!(!res.requires_ticket, "expected no ticket for {readonly}");
         }
+    }
+
+    #[test]
+    fn test_four_category_policy_engine_matrix_and_guards() {
+        let engine = DefaultSqlPolicyEngine;
+        let mut dev_policy = ConnectionPolicy::default_for_env("conn-dev", "DEV");
+        dev_policy.readonly_default = false;
+        let mut prod_policy = ConnectionPolicy::default_for_env("conn-prod", "PROD");
+        prod_policy.readonly_default = false;
+
+        // 1. ReadSchema allowed & agent gets LIMIT injected
+        let sel = engine.evaluate(
+            "mysql",
+            "SELECT id, name FROM users WHERE status = 1",
+            CallerType::McpAgent,
+            &dev_policy,
+        );
+        assert_eq!(sel.category, ActionCategory::ReadSchema);
+        assert_eq!(sel.decision, Decision::Allow);
+        assert_eq!(sel.rewritten_limit, Some(500));
+        assert!(sel
+            .normalized_sql
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_uppercase()
+            .contains("LIMIT 500"));
+
+        // Existing LIMIT > max_rows is clamped
+        let sel_big = engine.evaluate(
+            "postgres",
+            "SELECT * FROM orders LIMIT 5000",
+            CallerType::McpAgent,
+            &dev_policy,
+        );
+        assert_eq!(sel_big.rewritten_limit, Some(500));
+
+        // 2. WriteDml with valid WHERE -> Ask
+        let upd = engine.evaluate(
+            "mysql",
+            "UPDATE users SET name = 'bob' WHERE id = 42",
+            CallerType::User,
+            &dev_policy,
+        );
+        assert_eq!(upd.category, ActionCategory::WriteDml);
+        assert_eq!(upd.decision, Decision::Ask);
+
+        // 3. DdlAlter -> DEV Ask, PROD Deny
+        let ddl_dev = engine.evaluate(
+            "postgres",
+            "ALTER TABLE users ADD COLUMN nickname TEXT",
+            CallerType::User,
+            &dev_policy,
+        );
+        assert_eq!(ddl_dev.category, ActionCategory::DdlAlter);
+        assert_eq!(ddl_dev.decision, Decision::Ask);
+
+        let ddl_prod = engine.evaluate(
+            "postgres",
+            "ALTER TABLE users ADD COLUMN nickname TEXT",
+            CallerType::User,
+            &prod_policy,
+        );
+        assert_eq!(ddl_prod.category, ActionCategory::DdlAlter);
+        assert_eq!(ddl_prod.decision, Decision::Deny);
+
+        // 4. DangerousAdminBulk: no WHERE, WHERE 1=1, col=col, DROP, TRUNCATE, INTO OUTFILE, COPY TO PROGRAM, stacked query
+        for bad_sql in [
+            "DELETE FROM users",
+            "UPDATE users SET role = 'admin'",
+            "UPDATE users SET role = 'admin' WHERE 1=1",
+            "DELETE FROM users WHERE id = 5 OR TRUE",
+            "DELETE FROM users WHERE id = id",
+            "DROP TABLE users",
+            "TRUNCATE TABLE audit_logs",
+            "SELECT * FROM users INTO OUTFILE '/tmp/x.csv'",
+            "COPY users TO PROGRAM 'sh -c id'",
+            "SELECT 1; DELETE FROM users WHERE id = 1;",
+            "SELECT 1 /*!50000 ; DROP TABLE users */",
+            "EXEC xp_cmdshell 'whoami'",
+        ] {
+            let eval = engine.evaluate("mysql", bad_sql, CallerType::McpAgent, &dev_policy);
+            assert_eq!(
+                eval.category,
+                ActionCategory::DangerousAdminBulk,
+                "expected DangerousAdminBulk for: {bad_sql}"
+            );
+            assert_eq!(
+                eval.decision,
+                Decision::Deny,
+                "expected Deny for: {bad_sql}"
+            );
+        }
+
+        // 5. Hard invariant: even if someone sets agent_rules[3] = Allow on PROD, engine forces Deny
+        let mut tampered_prod = prod_policy.clone();
+        tampered_prod.agent_rules[ActionCategory::DangerousAdminBulk.as_index()] = Decision::Allow;
+        let forced = engine.evaluate("postgres", "DROP TABLE orders", CallerType::McpAgent, &tampered_prod);
+        assert_eq!(forced.decision, Decision::Deny);
+
+        // 6. Fail-closed on unparseable SQL: McpAgent -> Deny, User -> Ask
+        let unparseable = "SELECT ??? FROM %%% INVALID SYNTAX";
+        let agent_fail = engine.evaluate("mysql", unparseable, CallerType::McpAgent, &dev_policy);
+        assert_eq!(agent_fail.decision, Decision::Deny);
+        let user_fail = engine.evaluate("mysql", unparseable, CallerType::User, &dev_policy);
+        assert_eq!(user_fail.decision, Decision::Ask);
+
+        // 7. Default readonly connection blocks agent DML even if agent_rules allows WriteDml
+        let mut ro_policy = ConnectionPolicy::default_for_env("conn-ro", "DEV");
+        assert!(ro_policy.readonly_default);
+        ro_policy.agent_rules[ActionCategory::WriteDml.as_index()] = Decision::Allow;
+        let ro_eval = engine.evaluate(
+            "mysql",
+            "INSERT INTO logs (msg) VALUES ('hi')",
+            CallerType::McpAgent,
+            &ro_policy,
+        );
+        assert_eq!(ro_eval.decision, Decision::Deny);
+
+        // 8. Safe identifier quoting & whitelist enforcement
+        let wl = vec!["users".to_string(), "orders".to_string()];
+        assert_eq!(
+            quote_safe_identifier("mysql", "users", Some(&wl)).unwrap(),
+            "`users`"
+        );
+        assert!(quote_safe_identifier("mysql", "users; DROP TABLE users;--", Some(&wl)).is_err());
+        assert!(quote_safe_identifier("mysql", "secret_table", Some(&wl)).is_err());
+
+        // 9. Local column masking
+        assert_eq!(
+            mask_sensitive_column_value("mobile_phone", "13812345678").as_deref(),
+            Some("138****5678")
+        );
+        assert_eq!(
+            mask_sensitive_column_value("user_email", "alice@example.com").as_deref(),
+            Some("al***@example.com")
+        );
     }
 }

@@ -146,6 +146,12 @@ pub struct AppStateInner {
     pub pacer_server: Arc<crate::pacer_server::PacerServerState>,
     pub local_drivers: Arc<LocalDriverRegistry>,
     pub mcp_server: Arc<crate::mcp_server::McpServerState>,
+    pub redactor: Arc<pacer_security::Redactor>,
+    pub secret_vault: Arc<pacer_security::LayeredSecretVault>,
+    pub audit_store: Arc<crate::audit_store::AuditStore>,
+    pub approval: Arc<crate::approval::ApprovalCoordinator>,
+    pub io_jobs: Arc<pacer_io::IoJobManager>,
+    pub connection_policies: RwLock<HashMap<String, pacer_sql_ast::ConnectionPolicy>>,
     pub storage_dir: PathBuf,
     pub is_portable: bool,
     pub approved_read_paths: RwLock<HashSet<PathBuf>>,
@@ -244,6 +250,24 @@ impl AppState {
         ));
 
         let mcp_server = crate::mcp_server::McpServerState::load(&storage_dir);
+        let redactor = pacer_security::Redactor::global();
+        for secret_val in persisted.values() {
+            use pacer_security::OutputRedactor as _;
+            redactor.register_secret(secret_val);
+        }
+        let secret_vault = Arc::new(pacer_security::LayeredSecretVault::new(
+            &storage_dir,
+            !is_portable,
+            Arc::clone(&redactor),
+        ));
+        let audit_store = Arc::new(crate::audit_store::AuditStore::new(
+            storage_dir.join("audit.db"),
+            Arc::clone(&redactor),
+        ));
+        let approval = Arc::new(crate::approval::ApprovalCoordinator::new());
+        let io_jobs = Arc::new(pacer_io::IoJobManager::new());
+        let connection_policies =
+            crate::studio_features::load_connection_policies_from_disk(&storage_dir);
 
         let state = Self(Arc::new(AppStateInner {
             projects: RwLock::new(projects),
@@ -261,6 +285,12 @@ impl AppState {
             pacer_server,
             local_drivers,
             mcp_server,
+            redactor,
+            secret_vault,
+            audit_store,
+            approval,
+            io_jobs,
+            connection_policies: RwLock::new(connection_policies),
             storage_dir,
             is_portable,
             approved_read_paths: RwLock::new(HashSet::new()),
@@ -316,6 +346,12 @@ impl AppState {
             "vault_v3.key",
             "vault.dpapi",
             "vault_v3.dpapi",
+            "vault_v4_gcm.json",
+            ".vault_v4.seed",
+            "audit.db",
+            "audit.db-wal",
+            "audit.db-shm",
+            "connection_policies.json",
             "connections.json",
             "projects.json",
             "history.json",
@@ -428,6 +464,26 @@ impl AppState {
         Err(format!(
             "安全限制：拒绝读取未授权工作区或未通过系统对话框选择的文件 ({raw})"
         ))
+    }
+
+    pub(crate) fn validate_write_path_pub(&self, raw: &str) -> Result<PathBuf, String> {
+        self.validate_write_path(raw)
+    }
+
+    pub(crate) fn get_profile_pub(&self, profile_id: &str) -> Result<ConnectionProfile, String> {
+        self.get_profile(profile_id)
+    }
+
+    pub(crate) async fn resolve_backend_pub(
+        &self,
+        profile_id: &str,
+        password_override: Option<String>,
+    ) -> Result<(ConnectionProfile, Arc<dyn DbBackend>), String> {
+        self.resolve_backend(profile_id, password_override).await
+    }
+
+    pub fn set_host_event_emitter(&self, emitter: crate::approval::HostEventEmitter) {
+        self.approval.set_emitter(emitter);
     }
 
     fn validate_write_path(&self, raw: &str) -> Result<PathBuf, String> {
@@ -2202,6 +2258,10 @@ pub(crate) fn sanitize_sql_for_history(sql: &str) -> String {
         .map(redact_redis_secret_line)
         .collect::<Vec<_>>()
         .join("\n");
+    {
+        use pacer_security::OutputRedactor as _;
+        cleaned = pacer_security::Redactor::global().redact_text(&cleaned);
+    }
 
     const MAX_HISTORY_SQL_CHARS: usize = 16_384;
     if let Some((byte_idx, _)) = cleaned.char_indices().nth(MAX_HISTORY_SQL_CHARS) {

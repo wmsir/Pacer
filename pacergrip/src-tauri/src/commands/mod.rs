@@ -1,3 +1,10 @@
+pub mod approval;
+pub mod audit;
+pub mod grid_edit;
+pub mod io_jobs;
+pub mod query_stream;
+pub mod vault;
+
 use std::collections::BTreeMap;
 
 use tauri::ipc::Channel;

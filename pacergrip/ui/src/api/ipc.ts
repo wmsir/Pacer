@@ -1,4 +1,5 @@
 import { Channel, invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 
 export interface OhosPlatformInfo {
   platform: 'harmonyos';
@@ -2959,4 +2960,348 @@ export async function mcpClearAuditLogs(): Promise<number> {
 export async function mcpApplyPreset(preset: McpPolicyPreset | string): Promise<McpStatusDto> {
   assertTauri();
   return invoke('mcp_apply_preset', { preset });
+}
+
+// ============================================================================
+// Pacer Studio Enhanced IPC (Streaming Query, Optimistic Grid Edit, 4-Format I/O,
+// Zero-Leak Vault, Four-Category Permission Approval, SQLite Audit & Least Privilege)
+// ============================================================================
+
+export type ActionCategory = 'ReadSchema' | 'WriteDml' | 'DdlAlter' | 'DangerousAdminBulk';
+export type PolicyDecision = 'Allow' | 'Ask' | 'Deny';
+export type CallerType = 'User' | 'McpAgent';
+export type IoFormat = 'csv' | 'xlsx' | 'json' | 'parquet';
+export type ImportErrorStrategy = 'AbortOnError' | 'SkipAndCollect';
+
+export interface ResultBatch {
+  queryId: string;
+  batchIndex: number;
+  columns: string[];
+  rows: unknown[][];
+  totalRowsSoFar: number;
+  isLast: boolean;
+  durationMs: number;
+  error?: string | null;
+}
+
+export interface CellEditDelta {
+  rowIndex: number;
+  pkColumns: string[];
+  pkValues: unknown[];
+  column: string;
+  oldValue: unknown;
+  newValue: unknown;
+}
+
+export interface CommitConflict {
+  rowIndex: number;
+  column: string;
+  reason: string;
+}
+
+export interface CommitOutcome {
+  committed: boolean;
+  updatedRows: number;
+  conflicts: CommitConflict[];
+  executedSqlCount: number;
+  message: string;
+}
+
+export interface InferredColumn {
+  name: string;
+  logicalType: Record<string, unknown>;
+  logicalTypeLabel: string;
+  dialectSqlType: string;
+  nullable: boolean;
+  nullCount: number;
+  nullRatio: number;
+  sampleValues: string[];
+}
+
+export interface ImportWarning {
+  code: string;
+  column?: string | null;
+  rowIndex?: number | null;
+  message: string;
+}
+
+export interface ImportPreview {
+  filePath: string;
+  format: IoFormat;
+  detectedEncoding: string;
+  availableSheets: string[];
+  activeSheet?: string | null;
+  totalSampledRows: number;
+  fileBytes: number;
+  columns: InferredColumn[];
+  previewRows: unknown[][];
+  warnings: ImportWarning[];
+}
+
+export interface ImportColumnMapping {
+  sourceColumn: string;
+  targetColumn: string;
+  targetSqlType?: string | null;
+}
+
+export interface ImportStartRequest {
+  connectionId: string;
+  database?: string | null;
+  table: string;
+  filePath: string;
+  format: IoFormat;
+  sheetName?: string | null;
+  hasHeaders?: boolean;
+  delimiter?: string | null;
+  mappings: ImportColumnMapping[];
+  batchSize?: number;
+  errorStrategy?: ImportErrorStrategy;
+}
+
+export interface ExportStartRequest {
+  connectionId: string;
+  database?: string | null;
+  sql: string;
+  filePath: string;
+  format: IoFormat;
+  ndjson?: boolean;
+  sheetName?: string | null;
+  maxRows?: number | null;
+}
+
+export interface IoProgressEvent {
+  job_id: string;
+  direction: 'import' | 'export';
+  rows_processed: number;
+  bytes_processed: number;
+  rows_per_sec: number;
+  error_count: number;
+  state: 'running' | 'completed' | 'failed' | 'cancelled';
+  message?: string | null;
+}
+
+export interface ConnectionPolicy {
+  connection_id: string;
+  env: string;
+  readonly_default: boolean;
+  max_rows_agent: number;
+  timeout_ms_agent: number;
+  user_rules: [PolicyDecision, PolicyDecision, PolicyDecision, PolicyDecision];
+  agent_rules: [PolicyDecision, PolicyDecision, PolicyDecision, PolicyDecision];
+}
+
+export interface ApprovalRequestPayload {
+  approvalId: string;
+  callerType: CallerType;
+  callerId: string;
+  connectionId: string;
+  connectionName: string;
+  env: string;
+  dialect: string;
+  actionCategory: ActionCategory;
+  reason: string;
+  sqlRedacted: string;
+  estimatedRows?: number | null;
+  timeoutSec: number;
+}
+
+export interface AuditFilter {
+  connectionId?: string | null;
+  callerType?: string | null;
+  env?: string | null;
+  actionCategory?: string | null;
+  status?: string | null;
+  keyword?: string | null;
+  fromTsMs?: number | null;
+  toTsMs?: number | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  tsMs: number;
+  connectionId: string;
+  connectionName: string;
+  env: string;
+  dialect: string;
+  callerType: 'user' | 'mcp_agent' | string;
+  callerId?: string | null;
+  sqlRedacted: string;
+  actionCategory: ActionCategory | string;
+  policyDecision: PolicyDecision | string;
+  approvalResult?: string | null;
+  durationMs: number;
+  rowCount?: number | null;
+  status: 'ok' | 'error' | 'denied' | 'cancelled' | string;
+  errorRedacted?: string | null;
+}
+
+export interface LeastPrivilegeTemplate {
+  dialectLabel: string;
+  title: string;
+  description: string;
+  sql: string;
+  checklist: string[];
+}
+
+export async function subscribeHostEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriOnlyRuntime()) {
+    return () => {};
+  }
+  return listen<T>(eventName, (ev) => handler(ev.payload));
+}
+
+export async function queryStreamStart(
+  connectionId: string,
+  database: string | null,
+  sql: string,
+  pageSize: number,
+  onBatch: (batch: ResultBatch) => void,
+): Promise<string> {
+  assertTauri();
+  const channel = new Channel<ResultBatch>();
+  channel.onmessage = onBatch;
+  return invoke('query_stream_start', {
+    connectionId,
+    database,
+    sql,
+    pageSize,
+    onBatch: channel,
+  });
+}
+
+export async function queryStreamCancel(queryId: string): Promise<void> {
+  assertTauri();
+  return invoke('query_stream_cancel', { queryId });
+}
+
+export async function gridCommitEdits(
+  connectionId: string,
+  database: string | null,
+  table: string,
+  deltas: CellEditDelta[],
+): Promise<CommitOutcome> {
+  assertTauri();
+  return invoke('grid_commit_edits', {
+    connectionId,
+    database,
+    table,
+    deltas,
+  });
+}
+
+export async function pickWizardImportFile(): Promise<string | null> {
+  assertTauri();
+  return invoke('pick_dialog_path_cmd', {
+    kind: 'openFile',
+    defaultPath: null,
+    filters: [
+      {
+        name: 'Data Files (CSV / Excel / JSON / Parquet)',
+        extensions: ['csv', 'tsv', 'xlsx', 'xls', 'json', 'ndjson', 'jsonl', 'parquet'],
+      },
+    ],
+  });
+}
+
+export async function pickWizardExportFile(defaultName: string, format: IoFormat): Promise<string | null> {
+  assertTauri();
+  return invoke('pick_dialog_path_cmd', {
+    kind: 'saveFile',
+    defaultPath: defaultName,
+    filters: [
+      {
+        name: `${format.toUpperCase()} File`,
+        extensions: [format],
+      },
+    ],
+  });
+}
+
+export async function ioPreviewImport(req: {
+  connectionId: string;
+  filePath: string;
+  format: IoFormat;
+  sheetName?: string | null;
+  hasHeaders?: boolean;
+}): Promise<ImportPreview> {
+  assertTauri();
+  return invoke('io_preview_import', {
+    connectionId: req.connectionId,
+    filePath: req.filePath,
+    format: req.format,
+    sheetName: req.sheetName ?? null,
+    hasHeaders: req.hasHeaders ?? true,
+  });
+}
+
+export async function ioStartImport(request: ImportStartRequest): Promise<string> {
+  assertTauri();
+  return invoke('io_start_import', { request });
+}
+
+export async function ioStartExport(request: ExportStartRequest): Promise<string> {
+  assertTauri();
+  return invoke('io_start_export', { request });
+}
+
+export async function ioCancelJob(jobId: string): Promise<void> {
+  assertTauri();
+  return invoke('io_cancel_job', { jobId });
+}
+
+export async function vaultSetSecret(
+  connectionId: string,
+  kind: string,
+  value: string,
+): Promise<void> {
+  assertTauri();
+  return invoke('vault_set_secret', { connectionId, kind, value });
+}
+
+export async function vaultHasSecret(connectionId: string, kind: string): Promise<boolean> {
+  assertTauri();
+  return invoke('vault_has_secret', { connectionId, kind });
+}
+
+export async function permissionRespondApproval(
+  approvalId: string,
+  approved: boolean,
+): Promise<void> {
+  assertTauri();
+  return invoke('permission_respond_approval', { approvalId, approved });
+}
+
+export async function permissionGetConnectionPolicy(
+  connectionId: string,
+): Promise<ConnectionPolicy> {
+  assertTauri();
+  return invoke('permission_get_connection_policy', { connectionId });
+}
+
+export async function permissionSaveConnectionPolicy(
+  policy: ConnectionPolicy,
+): Promise<ConnectionPolicy> {
+  assertTauri();
+  return invoke('permission_save_connection_policy', { policy });
+}
+
+export async function auditSearchHistory(filter: AuditFilter = {}): Promise<AuditLogEntry[]> {
+  assertTauri();
+  return invoke('audit_search_history', { filter });
+}
+
+export async function auditGenerateLeastPrivilegeSql(
+  dialect?: string | null,
+  database?: string | null,
+): Promise<LeastPrivilegeTemplate[]> {
+  assertTauri();
+  return invoke('audit_generate_least_privilege_sql', {
+    dialect: dialect ?? null,
+    database: database ?? null,
+  });
 }

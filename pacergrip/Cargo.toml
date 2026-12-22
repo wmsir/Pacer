@@ -4,6 +4,9 @@ members = [
   "crates/pacer-core",
   "crates/pacer-dbeaver-io",
   "crates/pacer-sql-ast",
+  "crates/pacer-security",
+  "crates/pacer-io",
+  "crates/pacer-mcp",
   "crates/pacer-drivers",
   "crates/pacer-client",
   "crates/pacer-runtime",
@@ -27,7 +30,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net",
 futures-util = "0.3"
 async-trait = "0.1"
 url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 tracing = { version = "0.1", features = ["release_max_level_off"] }
 log = { version = "0.4", features = ["release_max_level_off"] }

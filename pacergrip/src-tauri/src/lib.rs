@@ -2,7 +2,7 @@ pub mod commands;
 pub use pacer_runtime::{files, updater};
 
 use std::path::Path;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use commands::AppState;
 
@@ -295,7 +295,12 @@ pub fn run_mcp_stdio_cli() -> Result<(), String> {
         .build()
         .map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
     let state = std::sync::Arc::new(AppState::new(workspace_dir, is_portable));
-    rt.block_on(pacer_runtime::mcp_server::run_mcp_stdio(state))
+    if std::env::args().any(|arg| arg == "--mcp-legacy") {
+        rt.block_on(pacer_runtime::mcp_server::run_mcp_stdio(state))
+    } else {
+        rt.block_on(pacer_mcp::run_stdio_transport(state))
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -320,6 +325,10 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(workspace_dir.join(sub));
             }
             let app_state = AppState::new(workspace_dir, is_portable);
+            let event_handle = app.handle().clone();
+            app_state.set_host_event_emitter(std::sync::Arc::new(move |event, payload| {
+                let _ = event_handle.emit(event, payload);
+            }));
             let auto_start_mcp = app_state.mcp_server.current_config().enabled;
             app.manage(app_state);
             if auto_start_mcp {
@@ -473,6 +482,20 @@ pub fn run() {
             commands::mcp_list_audit_logs,
             commands::mcp_clear_audit_logs,
             commands::mcp_apply_preset,
+            commands::query_stream::query_stream_start,
+            commands::query_stream::query_stream_cancel,
+            commands::grid_edit::grid_commit_edits,
+            commands::io_jobs::io_preview_import,
+            commands::io_jobs::io_start_import,
+            commands::io_jobs::io_start_export,
+            commands::io_jobs::io_cancel_job,
+            commands::vault::vault_set_secret,
+            commands::vault::vault_has_secret,
+            commands::approval::permission_respond_approval,
+            commands::approval::permission_get_connection_policy,
+            commands::approval::permission_save_connection_policy,
+            commands::audit::audit_search_history,
+            commands::audit::audit_generate_least_privilege_sql,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

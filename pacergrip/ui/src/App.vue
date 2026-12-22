@@ -223,6 +223,8 @@ import UpdateModal from './components/UpdateModal.vue';
 import PacerServerModal from './components/PacerServerModal.vue';
 import LocalDriversModal from './components/LocalDriversModal.vue';
 import McpServerModal from './components/McpServerModal.vue';
+import ImportWizard from './components/ImportWizard.vue';
+import PermissionApprovalModal from './components/PermissionApprovalModal.vue';
 import PacerTicketSubmitModal, {
   type PacerTicketDraftContext,
 } from './components/PacerTicketSubmitModal.vue';
@@ -820,6 +822,20 @@ const localDriversInitialDbType = ref<string | null>(null);
 const localDriversVersion = ref(0);
 const mcpServerModalOpen = ref(false);
 const mcpStatus = ref<McpStatusDto | null>(null);
+const streamingImportWizardOpen = ref(false);
+const streamingImportContext = ref<{
+  connectionId: string;
+  connectionName: string;
+  database: string;
+  tableName: string;
+  tableColumns: ColumnMeta[];
+}>({
+  connectionId: '',
+  connectionName: '',
+  database: '',
+  tableName: '',
+  tableColumns: [],
+});
 const pacerServerPreset = ref<{
   serverUrl?: string;
   tenantId?: string;
@@ -1129,6 +1145,35 @@ function openLocalDriversModal(dbType?: string | null) {
 
 function openMcpServerModal() {
   mcpServerModalOpen.value = true;
+}
+
+async function openStreamingImportWizard() {
+  const activeRes =
+    resultTabs.value.find((tab) => tab.id === activeResultTabId.value) ?? resultTabs.value[0] ?? null;
+  const connId = activeRes?.profileId || activeTab.value?.profileId || connections.value[0]?.id || '';
+  const conn = connections.value.find((c) => c.id === connId);
+  const dbName = activeRes?.dbName || activeTab.value?.dbName || 'main';
+  const tblName = activeRes?.sourceTable || activeRes?.availableTables?.[0] || '';
+  if (!connId || !conn) {
+    showToast('请先选择或新建一个数据库连接后再打开流式导入向导', 'warn');
+    return;
+  }
+  let cols: ColumnMeta[] = activeRes?.columnMeta ? [...activeRes.columnMeta] : [];
+  if (cols.length === 0 && tblName) {
+    try {
+      cols = await listColumns(connId, dbName, tblName);
+    } catch {
+      cols = [];
+    }
+  }
+  streamingImportContext.value = {
+    connectionId: connId,
+    connectionName: conn.name,
+    database: dbName,
+    tableName: tblName || 'imported_table',
+    tableColumns: cols,
+  };
+  streamingImportWizardOpen.value = true;
 }
 
 function handleMcpStatusChanged(next: McpStatusDto) {
@@ -8504,6 +8549,10 @@ onBeforeUnmount(() => {
                 <span>AI 大模型 MCP 模式与高危策略...</span>
                 <span class="shortcut-hint">{{ mcpStatus?.running ? '运行中' : '未启动' }}</span>
               </button>
+              <button class="dropdown-item" @click="openMenu = null; openStreamingImportWizard()">
+                <span>流式数据导入向导 (CSV / XLSX / JSON / Parquet)...</span>
+                <span class="shortcut-hint">4 格式</span>
+              </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; rightTool = 'extensions'">
                 <span>{{ t('toolExtensions') }}</span>
@@ -11055,6 +11104,19 @@ onBeforeUnmount(() => {
       @status-changed="handleMcpStatusChanged"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
+
+    <ImportWizard
+      :visible="streamingImportWizardOpen"
+      :connection-id="streamingImportContext.connectionId"
+      :connection-name="streamingImportContext.connectionName"
+      :database="streamingImportContext.database"
+      :table-name="streamingImportContext.tableName"
+      :table-columns="streamingImportContext.tableColumns"
+      @close="streamingImportWizardOpen = false"
+      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
+    />
+
+    <PermissionApprovalModal />
 
     <PacerTicketSubmitModal
       :visible="pacerTicketModalOpen"

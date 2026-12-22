@@ -1893,7 +1893,9 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
 // MCP Tool Execution & Policy Enforcement
 // ============================================================================
 
-fn tool_ok(payload: Value) -> Value {
+fn tool_ok(mut payload: Value) -> Value {
+    let redactor = pacer_security::Redactor::global();
+    redactor.redact_json_value(&mut payload);
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -1901,7 +1903,9 @@ fn tool_ok(payload: Value) -> Value {
     })
 }
 
-fn tool_err(payload: Value) -> Value {
+fn tool_err(mut payload: Value) -> Value {
+    let redactor = pacer_security::Redactor::global();
+    redactor.redact_json_value(&mut payload);
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
@@ -2936,6 +2940,9 @@ async fn handle_tools_call(state: &Arc<AppState>, transport: &str, params: &Valu
             );
 
             tool_ok(serde_json::to_value(&eval).unwrap_or_else(|_| json!({})))
+        }
+        "inspect_schema" | "sample_rows" | "explain_query" | "trigger_export" => {
+            pacer_mcp::dispatch_tool_call(state.as_ref(), transport, tool_name, args).await
         }
         other => tool_err(json!({ "error": format!("未知 MCP 工具: {other}") })),
     }
