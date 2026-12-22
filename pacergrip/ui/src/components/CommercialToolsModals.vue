@@ -542,9 +542,29 @@ function toggleXferTable(name: string) {
 }
 
 function selectAllXferTables(selectAll: boolean) {
-  xferSelectedTables.value = selectAll
-    ? filteredXferTables.value.map((t) => t.name)
-    : [];
+  const visible = filteredXferTables.value.map((t) => t.name);
+  const hasFilter = Boolean(xferTableFilter.value.trim());
+  if (!hasFilter) {
+    xferSelectedTables.value = selectAll ? visible : [];
+    return;
+  }
+  const next = new Set(xferSelectedTables.value);
+  for (const name of visible) {
+    if (selectAll) next.add(name);
+    else next.delete(name);
+  }
+  xferSelectedTables.value = Array.from(next);
+}
+
+function invertXferTables() {
+  const visible = filteredXferTables.value.map((t) => t.name);
+  if (visible.length === 0) return;
+  const next = new Set(xferSelectedTables.value);
+  for (const name of visible) {
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+  }
+  xferSelectedTables.value = Array.from(next);
 }
 
 function buildInsertBatches(opts: {
@@ -1203,8 +1223,16 @@ watch(
             style="max-width: 240px"
             placeholder="筛选待迁移数据表..."
           />
-          <button class="btn btn-sm" @click="selectAllXferTables(true)">全选</button>
-          <button class="btn btn-sm" @click="selectAllXferTables(false)">清空</button>
+          <button type="button" class="btn btn-sm" @click="selectAllXferTables(true)">全选</button>
+          <button type="button" class="btn btn-sm" @click="selectAllXferTables(false)">清空</button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="filteredXferTables.length === 0"
+            @click="invertXferTables"
+          >
+            反选
+          </button>
           <span class="commercial-muted-label">已选 {{ xferSelectedTables.length }} 张表</span>
         </div>
 

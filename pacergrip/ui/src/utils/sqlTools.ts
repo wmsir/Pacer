@@ -1640,6 +1640,7 @@ export function compileFilterMatcher(
   const includes: string[] = [];
   const excludes: string[] = [];
   let hasAll = false;
+  let hasPositiveRule = false;
 
   for (const rawToken of tokens) {
     const isExclude = rawToken.startsWith('-') && rawToken.length > 1;
@@ -1652,7 +1653,12 @@ export function compileFilterMatcher(
       hasAll = true;
       continue;
     }
+    if (isExclude && (lower === 'all' || lower === '*')) {
+      excludes.push('*');
+      continue;
+    }
     if (!isExclude && lower === 'default') {
+      hasPositiveRule = true;
       if (defClean) {
         includes.push(defClean.toLowerCase());
       }
@@ -1661,6 +1667,7 @@ export function compileFilterMatcher(
     if (isExclude) {
       excludes.push(lower);
     } else {
+      hasPositiveRule = true;
       includes.push(lower);
     }
   }
@@ -1670,7 +1677,8 @@ export function compileFilterMatcher(
     for (let i = 0; i < excludes.length; i += 1) {
       if (wildcardMatchLower(lowerName, excludes[i])) return false;
     }
-    if (hasAll || includes.length === 0) return true;
+    if (hasAll) return true;
+    if (!hasPositiveRule && includes.length === 0) return true;
     for (let i = 0; i < includes.length; i += 1) {
       if (wildcardMatchLower(lowerName, includes[i])) return true;
     }
@@ -1696,6 +1704,191 @@ export function matchesFilterPattern(
   defaultName?: string | null,
 ): boolean {
   return compileFilterMatcher(pattern, defaultName)(name);
+}
+
+export const EMPTY_SCHEMA_SELECTION_PATTERN = '-*';
+export const ALL_SCHEMAS_PATTERN = '*';
+
+export function parseSchemaPatternTokens(pattern?: string | null): string[] {
+  return (pattern ?? '')
+    .split(/[\s,;]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+export function isExplicitEmptySchemaPattern(pattern?: string | null): boolean {
+  const tokens = parseSchemaPatternTokens(pattern);
+  return tokens.some((t) => t === '-*' || t.toLowerCase() === '-all');
+}
+
+export function isSchemaSelected(
+  name: string,
+  pattern?: string | null,
+  defaultDb?: string | null,
+): boolean {
+  return matchesFilterPattern(name, pattern, defaultDb);
+}
+
+export function getSelectedSchemaNames(
+  allSchemas: string[],
+  pattern?: string | null,
+  defaultDb?: string | null,
+): string[] {
+  return allSchemas.filter((name) => isSchemaSelected(name, pattern, defaultDb));
+}
+
+export function isAllSchemasChecked(
+  allSchemas: string[],
+  pattern?: string | null,
+  defaultDb?: string | null,
+): boolean {
+  if (allSchemas.length > 0) {
+    return allSchemas.every((name) => isSchemaSelected(name, pattern, defaultDb));
+  }
+  const tokens = parseSchemaPatternTokens(pattern);
+  if (tokens.length === 0) return true;
+  if (tokens.some((t) => t.startsWith('-') && t.length > 1)) return false;
+  return tokens.some((t) => t.toLowerCase() === 'all' || t === '*');
+}
+
+export function isAllSchemasIndeterminate(
+  allSchemas: string[],
+  pattern?: string | null,
+  defaultDb?: string | null,
+): boolean {
+  if (allSchemas.length === 0) return false;
+  const selectedCount = getSelectedSchemaNames(allSchemas, pattern, defaultDb).length;
+  return selectedCount > 0 && selectedCount < allSchemas.length;
+}
+
+export function isDefaultSchemaChecked(pattern?: string | null): boolean {
+  return parseSchemaPatternTokens(pattern).some((t) => t.toLowerCase() === 'default');
+}
+
+function serializeSelectedSchemas(allSchemas: string[], selectedSet: Set<string>): string {
+  if (selectedSet.size === 0) {
+    return EMPTY_SCHEMA_SELECTION_PATTERN;
+  }
+  if (allSchemas.length > 0 && allSchemas.every((name) => selectedSet.has(name))) {
+    return ALL_SCHEMAS_PATTERN;
+  }
+  const ordered = allSchemas.filter((name) => selectedSet.has(name));
+  for (const name of selectedSet) {
+    if (!ordered.includes(name)) ordered.push(name);
+  }
+  return ordered.length > 0 ? ordered.join(', ') : EMPTY_SCHEMA_SELECTION_PATTERN;
+}
+
+export function toggleAllSchemasPattern(
+  allSchemas: string[],
+  pattern?: string | null,
+  defaultDb?: string | null,
+): string {
+  return isAllSchemasChecked(allSchemas, pattern, defaultDb)
+    ? EMPTY_SCHEMA_SELECTION_PATTERN
+    : ALL_SCHEMAS_PATTERN;
+}
+
+export function toggleDefaultSchemaPattern(pattern?: string | null): string {
+  const tokens = parseSchemaPatternTokens(pattern).filter((t) => {
+    const low = t.toLowerCase();
+    return low !== 'all' && t !== '*' && t !== '-*' && low !== '-all';
+  });
+  const idx = tokens.findIndex((t) => t.toLowerCase() === 'default');
+  if (idx >= 0) {
+    tokens.splice(idx, 1);
+  } else {
+    tokens.unshift('default');
+  }
+  return tokens.length > 0 ? tokens.join(', ') : EMPTY_SCHEMA_SELECTION_PATTERN;
+}
+
+export function toggleSingleSchemaPattern(
+  allSchemas: string[],
+  schemaName: string,
+  pattern?: string | null,
+  defaultDb?: string | null,
+): string {
+  if (allSchemas.length === 0) {
+    const tokens = parseSchemaPatternTokens(pattern).filter((t) => {
+      const low = t.toLowerCase();
+      return low !== 'all' && t !== '*' && t !== '-*' && low !== '-all';
+    });
+    const idx = tokens.findIndex((t) => t.toLowerCase() === schemaName.toLowerCase());
+    if (idx >= 0) tokens.splice(idx, 1);
+    else tokens.push(schemaName);
+    return tokens.length > 0 ? tokens.join(', ') : EMPTY_SCHEMA_SELECTION_PATTERN;
+  }
+
+  const selected = new Set(getSelectedSchemaNames(allSchemas, pattern, defaultDb));
+  if (selected.has(schemaName)) {
+    selected.delete(schemaName);
+  } else {
+    selected.add(schemaName);
+  }
+  return serializeSelectedSchemas(allSchemas, selected);
+}
+
+export function selectAllVisibleSchemasPattern(
+  allSchemas: string[],
+  visibleSchemas: string[],
+  hasSearchFilter: boolean,
+  pattern?: string | null,
+  defaultDb?: string | null,
+): string {
+  if (!hasSearchFilter || allSchemas.length === 0) {
+    return ALL_SCHEMAS_PATTERN;
+  }
+  if (visibleSchemas.length === 0) {
+    return pattern ?? '';
+  }
+  const selected = new Set(getSelectedSchemaNames(allSchemas, pattern, defaultDb));
+  for (const name of visibleSchemas) {
+    selected.add(name);
+  }
+  return serializeSelectedSchemas(allSchemas, selected);
+}
+
+export function clearVisibleSchemasPattern(
+  allSchemas: string[],
+  visibleSchemas: string[],
+  hasSearchFilter: boolean,
+  pattern?: string | null,
+  defaultDb?: string | null,
+): string {
+  if (!hasSearchFilter || allSchemas.length === 0) {
+    return EMPTY_SCHEMA_SELECTION_PATTERN;
+  }
+  if (visibleSchemas.length === 0) {
+    return pattern ?? '';
+  }
+  const selected = new Set(getSelectedSchemaNames(allSchemas, pattern, defaultDb));
+  for (const name of visibleSchemas) {
+    selected.delete(name);
+  }
+  return serializeSelectedSchemas(allSchemas, selected);
+}
+
+export function invertVisibleSchemasPattern(
+  allSchemas: string[],
+  visibleSchemas: string[],
+  hasSearchFilter: boolean,
+  pattern?: string | null,
+  defaultDb?: string | null,
+): string {
+  if (allSchemas.length === 0) return pattern ?? '';
+  const targets = hasSearchFilter ? visibleSchemas : allSchemas;
+  if (targets.length === 0) return pattern ?? '';
+
+  const selected = new Set(getSelectedSchemaNames(allSchemas, pattern, defaultDb));
+  for (const name of targets) {
+    if (selected.has(name)) {
+      selected.delete(name);
+    } else {
+      selected.add(name);
+    }
+  }
+  return serializeSelectedSchemas(allSchemas, selected);
 }
 
 /** Wraps a shell argument in POSIX single quotes with safe `'\''` escaping and strips NUL/CR/LF. */

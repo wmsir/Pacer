@@ -38,9 +38,19 @@ import {
 import type { GridMutationPreviewPayload } from './ResultGrid.vue';
 import {
   buildSshTunnelCommand,
+  clearVisibleSchemasPattern,
   formatBytes,
-  matchesFilterPattern,
+  getSelectedSchemaNames,
+  invertVisibleSchemasPattern,
+  isAllSchemasChecked,
+  isAllSchemasIndeterminate,
+  isDefaultSchemaChecked,
+  isSchemaSelected,
+  selectAllVisibleSchemasPattern,
   substituteSqlParameters,
+  toggleAllSchemasPattern,
+  toggleDefaultSchemaPattern,
+  toggleSingleSchemaPattern,
   type SqlParamToken,
   type SqlParamValueSpec,
 } from '../utils/sqlTools';
@@ -1100,21 +1110,7 @@ async function browseTlsOrKeyFile(target: 'sshKey' | 'ca' | 'cert' | 'key') {
   }
 }
 
-const schemaPatternTokens = computed(() =>
-  connForm.schemaPattern
-    .split(/[\s,;]+/)
-    .map((t) => t.trim())
-    .filter(Boolean),
-);
-
-const allSchemasChecked = computed(() => {
-  if (schemaPatternTokens.value.length === 0) return true;
-  return schemaPatternTokens.value.some((t) => t.toLowerCase() === 'all' || t === '*');
-});
-
-const defaultSchemaChecked = computed(() =>
-  schemaPatternTokens.value.some((t) => t.toLowerCase() === 'default'),
-);
+const allSchemaNames = computed(() => fetchedSchemas.value.map((d) => d.name));
 
 const filteredSchemaRows = computed(() => {
   const q = schemaSearchText.value.trim().toLowerCase();
@@ -1122,76 +1118,85 @@ const filteredSchemaRows = computed(() => {
   return fetchedSchemas.value.filter((d) => d.name.toLowerCase().includes(q));
 });
 
+const visibleSchemaNames = computed(() => filteredSchemaRows.value.map((d) => d.name));
+
+const allSchemasChecked = computed(() =>
+  isAllSchemasChecked(allSchemaNames.value, connForm.schemaPattern, connForm.database),
+);
+
+const allSchemasIndeterminate = computed(() =>
+  isAllSchemasIndeterminate(allSchemaNames.value, connForm.schemaPattern, connForm.database),
+);
+
+const defaultSchemaChecked = computed(() => isDefaultSchemaChecked(connForm.schemaPattern));
+
+const selectedSchemaCount = computed(
+  () => getSelectedSchemaNames(allSchemaNames.value, connForm.schemaPattern, connForm.database).length,
+);
+
 function isLiveSchemaSelected(name: string): boolean {
-  if (allSchemasChecked.value) return true;
-  return matchesFilterPattern(name, connForm.schemaPattern, connForm.database);
+  return isSchemaSelected(name, connForm.schemaPattern, connForm.database);
 }
 
-function toggleAllSchemasRule() {
-  if (allSchemasChecked.value) {
-    connForm.schemaPattern = connForm.database.trim() ? 'default' : '';
-  } else {
-    connForm.schemaPattern = '*';
+function toggleAllSchemasRule(ev?: Event) {
+  connForm.schemaPattern = toggleAllSchemasPattern(
+    allSchemaNames.value,
+    connForm.schemaPattern,
+    connForm.database,
+  );
+  if (ev?.target instanceof HTMLInputElement) {
+    ev.target.checked = allSchemasChecked.value;
   }
 }
 
-function toggleDefaultSchemaRule() {
-  const tokens = schemaPatternTokens.value.filter(
-    (t) => t.toLowerCase() !== 'all' && t !== '*',
-  );
-  const idx = tokens.findIndex((t) => t.toLowerCase() === 'default');
-  if (idx >= 0) tokens.splice(idx, 1);
-  else tokens.unshift('default');
-  connForm.schemaPattern = tokens.join(', ');
+function toggleDefaultSchemaRule(ev?: Event) {
+  connForm.schemaPattern = toggleDefaultSchemaPattern(connForm.schemaPattern);
+  if (ev?.target instanceof HTMLInputElement) {
+    ev.target.checked = defaultSchemaChecked.value;
+  }
 }
 
-function toggleLiveSchemaCheckbox(schemaName: string) {
-  let tokens = schemaPatternTokens.value.filter(
-    (t) => t.toLowerCase() !== 'all' && t !== '*',
+function toggleLiveSchemaCheckbox(schemaName: string, ev?: Event) {
+  connForm.schemaPattern = toggleSingleSchemaPattern(
+    allSchemaNames.value,
+    schemaName,
+    connForm.schemaPattern,
+    connForm.database,
   );
-  if (allSchemasChecked.value && fetchedSchemas.value.length > 0) {
-    tokens = fetchedSchemas.value.map((d) => d.name).filter((n) => n !== schemaName);
-  } else {
-    const idx = tokens.findIndex((t) => t.toLowerCase() === schemaName.toLowerCase());
-    if (idx >= 0) {
-      tokens.splice(idx, 1);
-    } else {
-      tokens.push(schemaName);
-    }
+  if (ev?.target instanceof HTMLInputElement) {
+    ev.target.checked = isLiveSchemaSelected(schemaName);
   }
-  connForm.schemaPattern = tokens.join(', ');
 }
 
 function selectAllVisibleSchemas() {
-  if (filteredSchemaRows.value.length === 0) {
-    connForm.schemaPattern = '*';
-    return;
-  }
-  if (!schemaSearchText.value.trim()) {
-    connForm.schemaPattern = '*';
-    return;
-  }
-  const existing = new Set(schemaPatternTokens.value.map((t) => t.toLowerCase()));
-  const next = [...schemaPatternTokens.value];
-  for (const row of filteredSchemaRows.value) {
-    if (!existing.has(row.name.toLowerCase())) next.push(row.name);
-  }
-  connForm.schemaPattern = next.join(', ');
+  connForm.schemaPattern = selectAllVisibleSchemasPattern(
+    allSchemaNames.value,
+    visibleSchemaNames.value,
+    Boolean(schemaSearchText.value.trim()),
+    connForm.schemaPattern,
+    connForm.database,
+  );
 }
 
 function clearSchemaSelections() {
-  connForm.schemaPattern = '';
+  connForm.schemaPattern = clearVisibleSchemasPattern(
+    allSchemaNames.value,
+    visibleSchemaNames.value,
+    Boolean(schemaSearchText.value.trim()),
+    connForm.schemaPattern,
+    connForm.database,
+  );
 }
 
 function invertSchemaSelections() {
-  if (fetchedSchemas.value.length === 0) return;
-  const currentSelected = new Set(
-    fetchedSchemas.value.filter((d) => isLiveSchemaSelected(d.name)).map((d) => d.name),
+  if (filteredSchemaRows.value.length === 0) return;
+  connForm.schemaPattern = invertVisibleSchemasPattern(
+    allSchemaNames.value,
+    visibleSchemaNames.value,
+    Boolean(schemaSearchText.value.trim()),
+    connForm.schemaPattern,
+    connForm.database,
   );
-  const inverted = fetchedSchemas.value
-    .map((d) => d.name)
-    .filter((name) => !currentSelected.has(name));
-  connForm.schemaPattern = inverted.join(', ');
 }
 
 async function refreshLiveSchemas() {
@@ -1312,8 +1317,14 @@ function sidebarEngineShort(dbType: string | Record<string, string>): string {
   return raw;
 }
 
-function applyEditingProfileToForm(prof: ConnectionProfile | null) {
-  connTab.value = 'general';
+function applyEditingProfileToForm(
+  prof: ConnectionProfile | null,
+  opts?: { preserveTab?: boolean },
+) {
+  if (!opts?.preserveTab) {
+    connTab.value = 'general';
+    schemaSearchText.value = '';
+  }
   testResult.value = null;
   bannerExpanded.value = false;
   commentExpanded.value = false;
@@ -1323,8 +1334,11 @@ function applyEditingProfileToForm(prof: ConnectionProfile | null) {
   showPasswordPlain.value = false;
   showSslKeyPasswordPlain.value = false;
   urlExpanded.value = false;
-  schemaSearchText.value = '';
-  fetchedSchemas.value = prof && props.editingProfileDatabases ? [...props.editingProfileDatabases] : [];
+  if (prof && props.editingProfileDatabases && props.editingProfileDatabases.length > 0) {
+    fetchedSchemas.value = [...props.editingProfileDatabases];
+  } else if (!opts?.preserveTab || !prof) {
+    fetchedSchemas.value = [];
+  }
 
   if (prof) {
       const cfg = getDirectConfig(prof);
@@ -1498,12 +1512,42 @@ function applyEditingProfileToForm(prof: ConnectionProfile | null) {
 
 watch(
   () => [props.activeModal, props.editingProfile] as const,
-  ([modal, prof]) => {
+  ([modal, prof], prev) => {
     if (modal !== 'connection') return;
-    applyEditingProfileToForm(prof);
+    const prevModal = prev?.[0];
+    const prevProf = prev?.[1];
+    const preserveTab =
+      prevModal === 'connection' &&
+      Boolean(prof?.id) &&
+      Boolean(prevProf?.id) &&
+      prof?.id === prevProf?.id;
+    applyEditingProfileToForm(prof, { preserveTab });
     void loadLocalDriverOverview();
   },
 );
+
+watch(
+  () => props.editingProfileDatabases,
+  (dbs) => {
+    if (props.activeModal !== 'connection' || !props.editingProfile) return;
+    if (dbs && dbs.length > 0) {
+      fetchedSchemas.value = [...dbs];
+    }
+  },
+);
+
+watch(connTab, (tab) => {
+  if (
+    tab === 'schemas' &&
+    props.activeModal === 'connection' &&
+    connForm.id &&
+    fetchedSchemas.value.length === 0 &&
+    !loadingSchemas.value &&
+    !props.busy
+  ) {
+    void refreshLiveSchemas();
+  }
+});
 
 watch(
   () => props.localDriversVersion,
@@ -3183,7 +3227,7 @@ function runImportLiveTemplates() {
               <button
                 class="icon-btn compact"
                 type="button"
-                title="全选可见架构"
+                title="勾选当前可见的全部架构"
                 @click="selectAllVisibleSchemas"
               >
                 全选
@@ -3191,7 +3235,7 @@ function runImportLiveTemplates() {
               <button
                 class="icon-btn compact"
                 type="button"
-                title="清空筛选规则（展示全部）"
+                title="取消勾选当前可见架构"
                 @click="clearSchemaSelections"
               >
                 清空
@@ -3199,12 +3243,18 @@ function runImportLiveTemplates() {
               <button
                 class="icon-btn compact"
                 type="button"
-                :disabled="fetchedSchemas.length === 0"
-                title="反选已勾选架构"
+                :disabled="filteredSchemaRows.length === 0"
+                title="反选当前可见架构的勾选状态"
                 @click="invertSchemaSelections"
               >
                 反选
               </button>
+              <span
+                v-if="fetchedSchemas.length > 0"
+                style="font-size: 11px; color: var(--text-muted); margin-left: 6px; white-space: nowrap"
+              >
+                已选 {{ selectedSchemaCount }} / {{ fetchedSchemas.length }}
+              </span>
             </div>
             <input
               v-model="schemaSearchText"
@@ -3219,7 +3269,8 @@ function runImportLiveTemplates() {
               <input
                 type="checkbox"
                 :checked="allSchemasChecked"
-                @change="toggleAllSchemasRule"
+                :indeterminate.prop="allSchemasIndeterminate"
+                @change="toggleAllSchemasRule($event)"
               />
               <span style="font-weight: 600">All schemas</span>
               <span style="font-size: 11px; color: var(--text-muted); margin-left: 6px">
@@ -3231,7 +3282,7 @@ function runImportLiveTemplates() {
               <input
                 type="checkbox"
                 :checked="defaultSchemaChecked"
-                @change="toggleDefaultSchemaRule"
+                @change="toggleDefaultSchemaRule($event)"
               />
               <span>Default schema</span>
               <span v-if="connForm.database.trim()" style="font-size: 11px; color: var(--text-muted); margin-left: 6px">
@@ -3249,7 +3300,7 @@ function runImportLiveTemplates() {
                 <input
                   type="checkbox"
                   :checked="isLiveSchemaSelected(db.name)"
-                  @change="toggleLiveSchemaCheckbox(db.name)"
+                  @change="toggleLiveSchemaCheckbox(db.name, $event)"
                 />
                 <span style="font-family: var(--font-mono)">{{ db.name }}</span>
                 <span v-if="db.isSystem" class="pill pill-neutral" style="margin-left: auto">系统</span>
@@ -3259,7 +3310,9 @@ function runImportLiveTemplates() {
               {{
                 loadingSchemas
                   ? '⏳ 正在连接实例读取架构清单...'
-                  : '尚未加载服务端数据库列表，可点击左上角「刷新架构」实时拉取，或直接在下方输入匹配规则。'
+                  : fetchedSchemas.length > 0 && schemaSearchText.trim()
+                    ? `未找到包含「${schemaSearchText.trim()}」的数据库 / Schema`
+                    : '尚未加载服务端数据库列表，可点击左上角「刷新架构」实时拉取，或直接在下方输入匹配规则。'
               }}
             </div>
           </div>

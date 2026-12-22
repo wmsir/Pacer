@@ -684,6 +684,7 @@ impl DbBackend for MySqlBackend {
         let started = Instant::now();
         let analysis = analyze_sql(&req.sql, &self.engine_type);
         let is_read_only = matches!(analysis.overall_kind, SqlAccessKind::ReadOnly);
+        let returns_rows = mysql_sql_likely_returns_rows(&req.sql, is_read_only);
 
         if self.read_only && !is_read_only {
             return Err(CoreError::PermissionDenied(
@@ -728,7 +729,7 @@ impl DbBackend for MySqlBackend {
                 &req.sql,
                 &db_label,
                 req.limit,
-                is_read_only,
+                returns_rows,
                 &self.engine_label,
                 &tx,
                 started,
@@ -889,7 +890,7 @@ impl DbBackend for MySqlBackend {
                         &req.sql,
                         &db_label,
                         req.limit,
-                        is_read_only,
+                        returns_rows,
                         &self.engine_label,
                         &tx,
                         started,
@@ -1232,18 +1233,82 @@ async fn send_mysql_empty_chunk(tx: &mpsc::Sender<QueryChunk>) {
         .await;
 }
 
+fn strip_leading_mysql_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(rest) = sql.strip_prefix("--") {
+            let next_char = rest.chars().next();
+            if next_char.is_none() || next_char.is_some_and(|c| c.is_whitespace() || c == '-') {
+                if let Some(nl) = rest.find('\n') {
+                    sql = &rest[nl + 1..];
+                    continue;
+                }
+                return "";
+            }
+        }
+        if let Some(rest) = sql.strip_prefix('#') {
+            if let Some(nl) = rest.find('\n') {
+                sql = &rest[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        if !sql.starts_with("/*!") {
+            if let Some(rest) = sql.strip_prefix("/*") {
+                if let Some(end) = rest.find("*/") {
+                    sql = &rest[end + 2..];
+                    continue;
+                }
+                return "";
+            }
+        }
+        return sql;
+    }
+}
+
+/// Determines whether a MySQL/TiDB statement should stream rows via `conn.fetch(sql)` instead of
+/// `conn.execute(sql)`. Read-only enforcement remains strictly fail-closed on `is_read_only`; this
+/// helper only prevents writable connections from discarding result rows on dialect-specific read
+/// statements (e.g. `SHOW PROCESSLIST`, `SHOW CREATE DATABASE`, `ADMIN SHOW DDL JOBS`) that the
+/// generic SQL parser classifies as `Unknown`.
+fn mysql_sql_likely_returns_rows(sql: &str, is_read_only: bool) -> bool {
+    if is_read_only {
+        return true;
+    }
+    let trimmed = strip_leading_mysql_comments(sql).trim_start_matches('(').trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut words = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty());
+    let first = match words.next() {
+        Some(w) => w.to_ascii_uppercase(),
+        None => return false,
+    };
+    match first.as_str() {
+        "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "DESC" | "DESCRIBE" | "TABLE" | "VALUES"
+        | "HELP" => true,
+        "ADMIN" => matches!(
+            words.next().map(|w| w.to_ascii_uppercase()).as_deref(),
+            Some("SHOW" | "CHECKSUM")
+        ),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn exec_mysql_on_conn(
     conn: &mut MySqlConnection,
     sql: &str,
     db_label: &str,
     limit: Option<u32>,
-    is_read_only: bool,
+    returns_rows: bool,
     engine_label: &str,
     tx: &mpsc::Sender<QueryChunk>,
     started: Instant,
 ) -> CoreResult<(QuerySummary, bool)> {
-    if !is_read_only {
+    if !returns_rows {
         let res = conn
             .execute(sql)
             .await
@@ -1607,5 +1672,26 @@ mod tests {
             resolve_mysql_ssl_mode(&ssh_cfg(Some("disabled"))),
             Some(MySqlSslMode::Disabled)
         ));
+    }
+
+    #[test]
+    fn mysql_row_returning_fallback_covers_dialect_reads_and_skips_writes() {
+        assert!(mysql_sql_likely_returns_rows("SHOW PROCESSLIST", false));
+        assert!(mysql_sql_likely_returns_rows("SHOW CREATE DATABASE demo", false));
+        assert!(mysql_sql_likely_returns_rows("ADMIN SHOW DDL JOBS", false));
+        assert!(mysql_sql_likely_returns_rows(
+            "/* inspect */ -- comment\n# hash\nSHOW INDEX FROM users",
+            false
+        ));
+        assert!(mysql_sql_likely_returns_rows("(SELECT 1)", false));
+        assert!(mysql_sql_likely_returns_rows("EXPLAIN ANALYZE SELECT 1", false));
+        assert!(!mysql_sql_likely_returns_rows(
+            "UPDATE users SET name = 'a' WHERE id = 1",
+            false
+        ));
+        assert!(!mysql_sql_likely_returns_rows("DELETE FROM users WHERE id = 1", false));
+        assert!(!mysql_sql_likely_returns_rows("INSERT INTO users VALUES (1)", false));
+        assert!(!mysql_sql_likely_returns_rows("CREATE TABLE t (id INT)", false));
+        assert!(!mysql_sql_likely_returns_rows("ADMIN CANCEL DDL JOBS 1", false));
     }
 }

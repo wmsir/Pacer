@@ -891,6 +891,21 @@ function closeContext() {
 
             <!-- Databases / Schemas -->
             <div v-if="expandedProfiles[p.id] && databasesByProfile[p.id]">
+              <div
+                v-if="databasesByProfile[p.id].length === 0"
+                class="tree-row"
+                style="padding-left: 34px; color: var(--text-muted); font-size: 11.5px; cursor: default"
+              >
+                <span class="tree-label">暂无可见架构（请检查架构筛选规则）</span>
+                <button
+                  type="button"
+                  class="icon-btn compact"
+                  title="打开连接配置编辑架构筛选规则"
+                  @click.stop="emit('edit-profile', p)"
+                >
+                  编辑架构
+                </button>
+              </div>
               <div v-for="db in databasesByProfile[p.id]" :key="db.name">
                 <div
                   class="tree-row"

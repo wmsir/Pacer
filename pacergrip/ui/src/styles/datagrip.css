@@ -186,7 +186,8 @@ code,
 /* ==================== IDE Shell Grid (Apple Unified Chrome) ==================== */
 .ide-shell {
   display: grid;
-  grid-template-rows: 48px 1fr 26px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr 26px;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
@@ -199,8 +200,9 @@ code,
   align-items: center;
   justify-content: space-between;
   flex-wrap: nowrap;
-  gap: 12px;
-  padding: 0 14px;
+  gap: 10px;
+  min-height: 48px;
+  padding: 0 12px;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border);
   min-width: 0;
@@ -495,6 +497,7 @@ code,
 .ide-body {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
   background: var(--bg-editor);
@@ -860,6 +863,7 @@ code,
   flex: 1;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-editor);
 }
 
@@ -895,7 +899,9 @@ code,
 
 .editor-workspace-wrap {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1145,7 +1151,9 @@ code,
 .editor-split-area {
   display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
   overflow: hidden;
   background: var(--bg-editor);
 }
@@ -1154,6 +1162,7 @@ code,
   flex: 1;
   min-width: 0;
   min-height: 0;
+  max-width: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -1162,12 +1171,16 @@ code,
 /* CodeMirror 6 Clean Apple Theme Integration */
 .cm-host {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
   overflow: hidden;
 }
 
 .cm-host .cm-editor {
   height: 100%;
+  width: 100%;
+  max-width: 100%;
   font-family: var(--font-mono);
   font-size: 13px;
   background: var(--bg-editor);
@@ -1340,6 +1353,16 @@ code,
   min-height: 120px;
   overflow: hidden;
   flex-shrink: 0;
+}
+
+.services-panel-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--bg-editor);
 }
 
 .services-panel.minimized {
@@ -4749,11 +4772,11 @@ table.dg-grid-fixed th.virtual-spacer-cell {
 }
 
 .ide-shell.is-tablet .tool-window.left {
-  left: 38px;
+  left: 0;
 }
 
 .ide-shell.is-tablet .tool-window.right {
-  right: 38px;
+  right: 0;
 }
 
 .ide-shell.is-tablet .resizer-v {
@@ -5281,15 +5304,48 @@ th:hover .col-pin-btn,
   font-variant-numeric: tabular-nums;
 }
 
-/* Responsive adjustment for 48px Apple Header */
+/* Prevent top run capsule from colliding with right global actions on standard 1024px-1360px laptops */
+@media (max-width: 1360px) {
+  .ide-header {
+    height: auto;
+    min-height: 44px;
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 5px 10px;
+  }
+
+  .ide-header .header-center {
+    order: 3;
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .ide-header .run-widget {
+    max-width: 100%;
+  }
+
+  .ide-header .run-widget select {
+    max-width: 210px;
+  }
+}
+
 @media (max-width: 1079px) {
   .ide-shell {
-    grid-template-rows: 46px 1fr 24px;
+    grid-template-rows: auto 1fr 24px;
+  }
+
+  .ide-header .header-left,
+  .ide-header .header-right {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
   }
 }
 
 @media (max-width: 767px) {
   .ide-shell {
-    grid-template-rows: 46px 1fr 52px;
+    grid-template-rows: auto 1fr 52px;
   }
 }

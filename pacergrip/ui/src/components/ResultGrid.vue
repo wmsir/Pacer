@@ -143,6 +143,8 @@ const props = defineProps<{
   projects: WorkspaceProject[];
   activeProjectId: string;
   activeProjectName: string;
+  activeProfileName?: string;
+  activeDbName?: string;
   connections: ConnectionProfile[];
   consoleLogs: ConsoleLogEntry[];
   ddlText: string;
@@ -2618,9 +2620,18 @@ function copyOnlyErrorLogs() {
   void copyText(text);
 }
 
-function submitQuickConsoleSql() {
+function submitQuickConsoleSql(ev?: Event) {
+  if (ev instanceof KeyboardEvent && ev.isComposing) return;
   const sql = quickConsoleSql.value.trim();
   if (!sql) return;
+  if (props.executing) {
+    emit('notify', '当前已有查询正在执行，请稍候或先点击停止', 'warn');
+    return;
+  }
+  if (!props.activeProfileName) {
+    emit('notify', '请先在顶部工具栏选择一个目标数据源', 'warn');
+    return;
+  }
   emit('run-console-sql', sql);
   quickConsoleSql.value = '';
 }
@@ -3401,8 +3412,7 @@ function exportQuickChartSvg() {
 
 <template>
   <div
-    class="services-panel"
-    style="height: 100%"
+    class="services-panel-inner"
     @click="
       cellCtxMenu.visible = false;
       showColPicker = false;
@@ -3969,7 +3979,7 @@ function exportQuickChartSvg() {
               class="field"
               style="width: 150px; padding: 2px 6px; font-size: 11px"
               placeholder="匹配值..."
-              @keydown.enter.prevent="addColumnFilterRule"
+              @keydown.enter.prevent="!$event.isComposing && addColumnFilterRule()"
             />
             <button class="btn btn-sm btn-primary" @click="addColumnFilterRule">+ 添加筛选</button>
             <button v-if="columnFilters.length > 0" class="btn btn-sm" @click="clearColumnFilterRules">清空</button>
@@ -3988,14 +3998,14 @@ function exportQuickChartSvg() {
               v-model="serverWhereInput"
               class="field server-clause-input"
               placeholder="输入服务端过滤条件，如 status = 'ACTIVE' AND amount > 100 (Enter 执行)"
-              @keydown.enter="submitServerQuery(0)"
+              @keydown.enter="!$event.isComposing && submitServerQuery(0)"
             />
             <span class="server-clause-tag">ORDER BY</span>
             <input
               v-model="serverOrderByInput"
               class="field server-order-input"
               placeholder="排序字段，如 id DESC"
-              @keydown.enter="submitServerQuery(0)"
+              @keydown.enter="!$event.isComposing && submitServerQuery(0)"
             />
             <button class="btn btn-sm btn-primary" :disabled="executing" @click="submitServerQuery(0)">
               筛选执行
@@ -5105,17 +5115,36 @@ function exportQuickChartSvg() {
           <span style="font-size: 11.5px; color: var(--text-secondary); white-space: nowrap">
             快捷执行
           </span>
+          <span
+            class="pill"
+            :class="activeProfileName ? 'pill-neutral' : 'pill-test'"
+            style="white-space: nowrap; flex-shrink: 0"
+            :title="
+              activeProfileName
+                ? `当前目标数据源: ${activeProfileName}${activeDbName ? ` / ${activeDbName}` : ''}`
+                : '请先在顶部工具栏选择一个目标数据源'
+            "
+          >
+            {{
+              activeProfileName
+                ? activeDbName
+                  ? `${activeProfileName} / ${activeDbName}`
+                  : activeProfileName
+                : '未选数据源'
+            }}
+          </span>
           <input
             v-model="quickConsoleSql"
             class="field"
             style="font-family: var(--font-mono); padding: 4px 10px; font-size: 12px"
             :placeholder="`可直接 ${IS_MAC ? '⌘+V' : 'Ctrl+V'} 粘贴单条 SQL 并按 Enter 在当前数据源执行...`"
-            @keydown.enter="submitQuickConsoleSql"
+            @keydown.enter="submitQuickConsoleSql($event)"
           />
           <button
+            type="button"
             class="btn btn-sm btn-primary"
-            :disabled="!quickConsoleSql.trim()"
-            @click="submitQuickConsoleSql"
+            :disabled="!quickConsoleSql.trim() || executing"
+            @click="submitQuickConsoleSql()"
           >
             执行
           </button>
@@ -5754,7 +5783,7 @@ function exportQuickChartSvg() {
           :disabled="editingCell.submitting"
           placeholder="输入新值（Enter 确认，Esc 取消）"
           @input="editingCell.setNullFlag = false; editingCell.errorMsg = null"
-          @keydown.enter.prevent="confirmEditingCell(false)"
+          @keydown.enter.prevent="!$event.isComposing && confirmEditingCell(false)"
           @keydown.esc.prevent="cancelInlineEdit"
         />
       </div>

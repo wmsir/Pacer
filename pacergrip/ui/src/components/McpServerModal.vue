@@ -583,7 +583,12 @@ function isConnectionAllowed(id: string): boolean {
 
 function toggleConnectionAllowed(id: string) {
   if (!draft.policy.restrictConnections) {
+    // Switching from implicit "allow all" by unchecking one connection should keep all others checked.
     draft.policy.restrictConnections = true;
+    draft.policy.allowedConnectionIds = props.connections
+      .map((c) => c.id)
+      .filter((cid) => cid !== id);
+    return;
   }
   const idx = draft.policy.allowedConnectionIds.indexOf(id);
   if (idx >= 0) {

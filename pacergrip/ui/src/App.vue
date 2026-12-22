@@ -292,8 +292,15 @@ const isOhosEnv = isOhosRuntime();
 const ohosPlatformInfo = getOhosPlatformInfo();
 const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1380);
 const isPhoneViewport = computed(() => viewportWidth.value < 768);
-const isTabletViewport = computed(() => viewportWidth.value >= 768 && viewportWidth.value < 1080);
+const isTabletViewport = computed(() => viewportWidth.value >= 768 && viewportWidth.value < 960);
 const mobilePane = ref<'database' | 'editor' | 'results' | 'files'>('editor');
+
+watch(isTabletViewport, (tablet) => {
+  if (tablet) {
+    leftTool.value = null;
+    rightTool.value = null;
+  }
+});
 const ohosPrivacyModalOpen = ref(false);
 const ohosLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
 
@@ -1821,11 +1828,12 @@ function handleOpenTicketSqlInEditor(payload: {
     selectedProfileId.value = matchedProfile.id;
     if (payload.dbName) selectedDbName.value = payload.dbName;
   }
-  createNewConsoleTab(payload.sqlText, payload.title);
-  if (activeTab.value && matchedProfile) {
-    activeTab.value.profileId = matchedProfile.id;
-    if (payload.dbName) activeTab.value.dbName = payload.dbName;
-  }
+  createNewConsoleTab(
+    payload.sqlText,
+    matchedProfile?.id,
+    payload.dbName ?? undefined,
+    payload.title,
+  );
 }
 
 // Right Panel: Inspected Table Structure
@@ -2019,13 +2027,28 @@ const activeTab = computed<EditorTab | null>(
   () => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0] ?? null,
 );
 
+function resolveValidProfileId(preferredId?: string | null): string {
+  if (preferredId && connections.value.some((c) => c.id === preferredId)) {
+    return preferredId;
+  }
+  if (selectedProfileId.value && connections.value.some((c) => c.id === selectedProfileId.value)) {
+    return selectedProfileId.value;
+  }
+  return projectConnections.value[0]?.id || connections.value[0]?.id || '';
+}
+
 const activeProfile = computed(() => {
-  const pid = activeTab.value?.profileId || selectedProfileId.value;
-  return connections.value.find((c) => c.id === pid) ?? null;
+  const candidates = [activeTab.value?.profileId, selectedProfileId.value];
+  for (const pid of candidates) {
+    if (!pid) continue;
+    const found = connections.value.find((c) => c.id === pid);
+    if (found) return found;
+  }
+  return null;
 });
 
 const activeDatabases = computed(() => {
-  const pid = activeTab.value?.profileId || selectedProfileId.value;
+  const pid = activeProfile.value?.id;
   return pid ? databasesByProfile[pid] ?? [] : [];
 });
 
@@ -2037,7 +2060,7 @@ const activeEngineKey = computed(() => {
 
 const activeSchemaMap = computed<Record<string, string[]>>(() => {
   const tab = activeTab.value;
-  const profileId = tab?.profileId || selectedProfileId.value;
+  const profileId = activeProfile.value?.id || '';
   const dbName = tab?.dbName || selectedDbName.value;
   if (!profileId || !dbName) return {};
   const tKey = `${profileId}:${dbName}`;
@@ -2053,7 +2076,7 @@ const activeSchemaMap = computed<Record<string, string[]>>(() => {
 
 const activeTableCommentMap = computed<Record<string, string>>(() => {
   const tab = activeTab.value;
-  const profileId = tab?.profileId || selectedProfileId.value;
+  const profileId = activeProfile.value?.id || '';
   const dbName = tab?.dbName || selectedDbName.value;
   if (!profileId || !dbName) return {};
   const map: Record<string, string> = {};
@@ -2065,7 +2088,7 @@ const activeTableCommentMap = computed<Record<string, string>>(() => {
 
 const activeColumnMetaMap = computed<Record<string, ColumnMeta[]>>(() => {
   const tab = activeTab.value;
-  const profileId = tab?.profileId || selectedProfileId.value;
+  const profileId = activeProfile.value?.id || '';
   const dbName = tab?.dbName || selectedDbName.value;
   if (!profileId || !dbName) return {};
   const tKey = `${profileId}:${dbName}`;
@@ -3104,6 +3127,19 @@ async function applyTabDatabaseBinding(
       tab.dbName = saved.dbName || '';
     }
   }
+  if (tab.profileId && !connections.value.some((c) => c.id === tab.profileId)) {
+    tab.profileId = '';
+    tab.dbName = '';
+  }
+  if (!tab.profileId) {
+    const fallbackId = resolveValidProfileId(selectedProfileId.value);
+    if (fallbackId) {
+      tab.profileId = fallbackId;
+      if (!tab.dbName && selectedDbName.value) {
+        tab.dbName = selectedDbName.value;
+      }
+    }
+  }
   const prof = connections.value.find((c) => c.id === tab.profileId);
   if (!prof) return;
   syncActiveProjectForProfile(prof);
@@ -3475,13 +3511,16 @@ async function handleDeleteProfile(profile: ConnectionProfile) {
   try {
     await deleteConnection(profile.id);
     connections.value = await listConnections();
+    const fallbackId = connections.value[0]?.id ?? '';
     if (selectedProfileId.value === profile.id) {
-      selectedProfileId.value = connections.value[0]?.id ?? '';
+      selectedProfileId.value = fallbackId;
       selectedDbName.value = '';
     }
-    if (activeTab.value?.profileId === profile.id) {
-      activeTab.value.profileId = connections.value[0]?.id ?? '';
-      activeTab.value.dbName = '';
+    for (const tab of tabs.value) {
+      if (tab.profileId === profile.id) {
+        tab.profileId = fallbackId;
+        tab.dbName = '';
+      }
     }
     setStatus(`已删除数据源: ${profile.name}`);
   } catch (err) {
@@ -6096,7 +6135,9 @@ async function handleRerunResultTab(tab: ResultTabItem, silent = false) {
 async function handleRunConsoleQuickSql(sql: string) {
   const prof = activeProfile.value;
   if (!prof) {
-    setStatus('请先在顶部工具栏选择一个目标数据源', true);
+    const msg = '请先在顶部工具栏选择一个目标数据源';
+    setStatus(msg, true);
+    showToast(msg, 'warn');
     return;
   }
   await runStatementsWithGuard(
@@ -6636,23 +6677,49 @@ async function handleConfirmArchiveSqlToDoc(payload: SqlToDocSubmitPayload) {
 
 // ==================== File & Markdown Operations ====================
 
-function createNewConsoleTab(initialSql = '', profileId?: string, dbName?: string) {
+function createNewConsoleTab(
+  initialSql = '',
+  profileId?: string,
+  dbName?: string,
+  customTitle?: string,
+) {
   if (editorCollapsed.value) {
     setEditorCollapsed(false);
+  }
+  if (isTabletViewport.value) {
+    leftTool.value = null;
+    rightTool.value = null;
+  } else if (isPhoneViewport.value) {
+    mobilePane.value = 'editor';
   }
   consoleCounter += 1;
   const id = `console-${Date.now()}-${consoleCounter}`;
   const current = activeTab.value;
-  const resolvedProfileId =
-    profileId ??
-    current?.profileId ??
-    (selectedProfileId.value || projectConnections.value[0]?.id || connections.value[0]?.id || '');
-  const resolvedDbName = dbName ?? current?.dbName ?? selectedDbName.value ?? '';
-  selectedProfileId.value = resolvedProfileId;
-  selectedDbName.value = resolvedDbName;
+  const preferredProfileId =
+    (profileId && profileId.trim() ? profileId.trim() : null) ??
+    (current?.profileId && current.profileId.trim() ? current.profileId.trim() : null);
+  const resolvedProfileId = resolveValidProfileId(preferredProfileId);
+  const sameProfileAsCurrent =
+    Boolean(resolvedProfileId) && current?.profileId === resolvedProfileId;
+  const resolvedDbName =
+    (dbName && dbName.trim() ? dbName.trim() : '') ||
+    (sameProfileAsCurrent && current?.dbName ? current.dbName : '') ||
+    (resolvedProfileId === selectedProfileId.value ? selectedDbName.value : '') ||
+    '';
+  if (resolvedProfileId) {
+    selectedProfileId.value = resolvedProfileId;
+  }
+  if (resolvedDbName || !selectedDbName.value) {
+    selectedDbName.value = resolvedDbName;
+  }
+  const resolvedProf = connections.value.find((c) => c.id === resolvedProfileId) ?? null;
+  if (resolvedProf && isRedisProfile(resolvedProf)) {
+    redisWorkspaceMode.value = 'console';
+  }
+  const safeCustomTitle = customTitle?.trim();
   const tab: EditorTab = {
     id,
-    title: `console_${consoleCounter}.sql`,
+    title: safeCustomTitle ? safeCustomTitle : `console_${consoleCounter}.sql`,
     path: null,
     fileKind: 'sql',
     content: initialSql,
@@ -6670,6 +6737,9 @@ function createNewConsoleTab(initialSql = '', profileId?: string, dbName?: strin
   tabs.value.push(tab);
   activeTabId.value = id;
   scheduleAstInspect();
+  void nextTick(() => {
+    editorRef.value?.focus();
+  });
   if (isTauriRuntime()) {
     void saveConsoleScratch(tab.title, tab.content)
       .then((p) => {
@@ -7986,8 +8056,11 @@ async function restoreEditorSession() {
             lineEnding: 'LF',
             byteSize: estimateUtf8Bytes(content),
             readOnly: Boolean(s.readOnly),
-            profileId: s.profileId || selectedProfileId.value || connections.value[0]?.id || '',
-            dbName: s.dbName || '',
+            profileId: resolveValidProfileId(s.profileId),
+            dbName:
+              s.profileId && connections.value.some((c) => c.id === s.profileId)
+                ? s.dbName || ''
+                : '',
             mdViewMode: 'source',
             cursor: createEmptyCursor(content),
           };
@@ -8096,10 +8169,8 @@ onMounted(async () => {
     document.addEventListener('visibilitychange', handlePacerVisibilityChange);
   }
   window.addEventListener('resize', handleWindowResize);
-  if (isPhoneViewport.value) {
+  if (isPhoneViewport.value || isTabletViewport.value) {
     leftTool.value = null;
-    rightTool.value = null;
-  } else if (isTabletViewport.value) {
     rightTool.value = null;
   }
   applyTheme(theme.value);
@@ -8669,7 +8740,7 @@ onBeforeUnmount(() => {
             :title="connHealthTooltip(activeProfile)"
           />
           <select
-            :value="activeTab?.profileId || selectedProfileId"
+            :value="activeProfile?.id ?? ''"
             title="执行数据源（按左侧项目树分组展示全部数据源）"
             @change="handleProfileSelectChange(($event.target as HTMLSelectElement).value)"
           >
@@ -9744,6 +9815,7 @@ onBeforeUnmount(() => {
             class="editor-pane"
           >
             <CodeEditor
+              :key="activeTab.id"
               ref="editorRef"
               :model-value="activeTab.content"
               :file-kind="activeTab.fileKind"
@@ -9921,6 +9993,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <CodeEditor
+              :key="splitTab.id"
               ref="splitEditorRef"
               :model-value="splitTab.content"
               :file-kind="splitTab.fileKind"
@@ -10013,6 +10086,8 @@ onBeforeUnmount(() => {
             :projects="projects"
             :active-project-id="activeProjectId"
             :active-project-name="activeProject?.name ?? '默认项目'"
+            :active-profile-name="activeProfile?.name ?? ''"
+            :active-db-name="activeTab?.dbName || selectedDbName || ''"
             :connections="connections"
             :result-tabs="resultTabs"
             :active-result-tab-id="activeResultTabId"
