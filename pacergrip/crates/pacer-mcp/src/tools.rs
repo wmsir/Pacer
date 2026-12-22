@@ -7,9 +7,7 @@ use serde_json::{json, Value};
 use pacer_core::DbEngineType;
 use pacer_io::IoFormat;
 use pacer_security::OutputRedactor;
-use pacer_sql_ast::{
-    classify_sql, quote_safe_table_ref, ActionCategory, Decision,
-};
+use pacer_sql_ast::{classify_sql, quote_safe_table_ref, ActionCategory, Decision};
 
 use crate::policy_bridge::{
     evaluate_and_gate_sql, McpAuditRecord, McpHost, MCP_DEFAULT_SAMPLE_ROWS, MCP_MAX_SAMPLE_ROWS,
@@ -110,6 +108,19 @@ fn default_true() -> bool {
     true
 }
 
+/// Builds dialect-compatible row sampling SQL after `safe_table` has passed whitelist + quoting.
+pub fn build_sample_rows_sql(dialect: &str, safe_table: &str, limit: usize) -> String {
+    let engine = DbEngineType::from_str_loose(dialect);
+    match &engine {
+        DbEngineType::SqlServer => format!("SELECT TOP ({limit}) * FROM {safe_table}"),
+        DbEngineType::Oracle => format!("SELECT * FROM {safe_table} WHERE ROWNUM <= {limit}"),
+        DbEngineType::Unknown(raw) if raw.to_ascii_lowercase().contains("db2") => {
+            format!("SELECT * FROM {safe_table} FETCH FIRST {limit} ROWS ONLY")
+        }
+        _ => format!("SELECT * FROM {safe_table} LIMIT {limit}"),
+    }
+}
+
 /// Returns all 6 MCP tool descriptors with strict `schemars`-generated JSON Schemas.
 pub fn mcp_tool_definitions() -> Vec<Value> {
     vec![
@@ -171,7 +182,8 @@ fn tool_err(payload: Value) -> Value {
 }
 
 /// Dispatches an MCP `tools/call` invocation with strict schema parsing, four-category policy checks,
-/// outbound secret redaction, and anti-prompt-injection isolation wrapping.
+/// complete audit logging across success/error/deny branches, outbound secret redaction,
+/// and anti-prompt-injection isolation wrapping.
 pub async fn dispatch_tool_call(
     host: &dyn McpHost,
     caller_id: &str,
@@ -192,13 +204,37 @@ pub async fn dispatch_tool_call(
             let list = host
                 .list_safe_connections(input.env_filter.as_deref())
                 .await;
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let env_label = input
+                .env_filter
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| "ALL".to_string());
+            host.record_audit(McpAuditRecord {
+                connection_id: "*".to_string(),
+                connection_name: "connections".to_string(),
+                env: env_label.clone(),
+                dialect: "mcp".to_string(),
+                caller_id: caller_id.to_string(),
+                sql_redacted: format!("list_connections(env_filter={env_label})"),
+                action_category: ActionCategory::ReadSchema,
+                policy_decision: Decision::Allow,
+                approval_result: None,
+                duration_ms,
+                row_count: Some(list.len() as i64),
+                status: "ok".to_string(),
+                error_redacted: None,
+            })
+            .await;
             let payload = wrap_isolated_payload(
                 "allow_read_only",
                 json!({
                     "total": list.len(),
                     "connections": list
                 }),
-                started.elapsed().as_millis() as u64,
+                duration_ms,
                 &redactor,
             );
             tool_ok(payload)
@@ -210,6 +246,13 @@ pub async fn dispatch_tool_call(
                     return tool_err(json!({ "error": format!("参数校验失败: {e}") }));
                 }
             };
+            let conn_meta = host.get_connection_info(&input.connection_id).await.ok();
+            let audit_label = format!(
+                "inspect_schema(database={}, table={}, include_indexes={})",
+                input.database.as_deref().unwrap_or("*"),
+                input.table.as_deref().unwrap_or("*"),
+                input.include_indexes
+            );
             match host
                 .inspect_schema(
                     &input.connection_id,
@@ -219,15 +262,75 @@ pub async fn dispatch_tool_call(
                 )
                 .await
             {
-                Ok(data) => tool_ok(wrap_isolated_payload(
-                    "allow_read_only",
-                    data,
-                    started.elapsed().as_millis() as u64,
-                    &redactor,
-                )),
-                Err(err) => tool_err(json!({
-                    "error": redact_error_message(&err, &redactor)
-                })),
+                Ok(data) => {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    host.record_audit(McpAuditRecord {
+                        connection_id: conn_meta
+                            .as_ref()
+                            .map(|c| c.connection_id.clone())
+                            .unwrap_or_else(|| input.connection_id.clone()),
+                        connection_name: conn_meta
+                            .as_ref()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| input.connection_id.clone()),
+                        env: conn_meta
+                            .as_ref()
+                            .map(|c| c.env.clone())
+                            .unwrap_or_else(|| "UNKNOWN".to_string()),
+                        dialect: conn_meta
+                            .as_ref()
+                            .map(|c| c.dialect.clone())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        caller_id: caller_id.to_string(),
+                        sql_redacted: redactor.redact_text(&audit_label),
+                        action_category: ActionCategory::ReadSchema,
+                        policy_decision: Decision::Allow,
+                        approval_result: None,
+                        duration_ms,
+                        row_count: None,
+                        status: "ok".to_string(),
+                        error_redacted: None,
+                    })
+                    .await;
+                    tool_ok(wrap_isolated_payload(
+                        "allow_read_only",
+                        data,
+                        duration_ms,
+                        &redactor,
+                    ))
+                }
+                Err(err) => {
+                    let safe_err = redact_error_message(&err, &redactor);
+                    host.record_audit(McpAuditRecord {
+                        connection_id: conn_meta
+                            .as_ref()
+                            .map(|c| c.connection_id.clone())
+                            .unwrap_or_else(|| input.connection_id.clone()),
+                        connection_name: conn_meta
+                            .as_ref()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| input.connection_id.clone()),
+                        env: conn_meta
+                            .as_ref()
+                            .map(|c| c.env.clone())
+                            .unwrap_or_else(|| "UNKNOWN".to_string()),
+                        dialect: conn_meta
+                            .as_ref()
+                            .map(|c| c.dialect.clone())
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        caller_id: caller_id.to_string(),
+                        sql_redacted: redactor.redact_text(&audit_label),
+                        action_category: ActionCategory::ReadSchema,
+                        policy_decision: Decision::Allow,
+                        approval_result: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        row_count: None,
+                        status: "error".to_string(),
+                        error_redacted: Some(safe_err.clone()),
+                    })
+                    .await;
+                    tool_err(json!({ "error": safe_err }))
+                }
             }
         }
         "sample_rows" => {
@@ -249,7 +352,25 @@ pub async fn dispatch_tool_call(
             {
                 Ok(wl) => wl,
                 Err(err) => {
-                    return tool_err(json!({ "error": redact_error_message(&err, &redactor) }));
+                    let safe_err = redact_error_message(&err, &redactor);
+                    host.record_audit(McpAuditRecord {
+                        connection_id: conn.connection_id,
+                        connection_name: conn.name,
+                        env: conn.env,
+                        dialect: conn.dialect,
+                        caller_id: caller_id.to_string(),
+                        sql_redacted: redactor
+                            .redact_text(&format!("sample_rows({})", input.table)),
+                        action_category: ActionCategory::ReadSchema,
+                        policy_decision: Decision::Allow,
+                        approval_result: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        row_count: None,
+                        status: "error".to_string(),
+                        error_redacted: Some(safe_err.clone()),
+                    })
+                    .await;
+                    return tool_err(json!({ "error": safe_err }));
                 }
             };
             let safe_table = match quote_safe_table_ref(
@@ -267,8 +388,9 @@ pub async fn dispatch_tool_call(
                         env: conn.env.clone(),
                         dialect: conn.dialect.clone(),
                         caller_id: caller_id.to_string(),
-                        sql_redacted: redactor.redact_text(&format!("sample_rows({})", input.table)),
-                        action_category: ActionCategory::DangerousAdminBulk,
+                        sql_redacted: redactor
+                            .redact_text(&format!("sample_rows({})", input.table)),
+                        action_category: ActionCategory::ReadSchema,
                         policy_decision: Decision::Deny,
                         approval_result: None,
                         duration_ms: started.elapsed().as_millis() as u64,
@@ -284,11 +406,7 @@ pub async fn dispatch_tool_call(
                 .limit
                 .unwrap_or(MCP_DEFAULT_SAMPLE_ROWS)
                 .clamp(1, MCP_MAX_SAMPLE_ROWS);
-            let engine = DbEngineType::from_str_loose(&conn.dialect);
-            let sql = match engine {
-                DbEngineType::SqlServer => format!("SELECT TOP ({limit}) * FROM {safe_table}"),
-                _ => format!("SELECT * FROM {safe_table} LIMIT {limit}"),
-            };
+            let sql = build_sample_rows_sql(&conn.dialect, &safe_table, limit);
 
             match host
                 .execute_sql_for_mcp(
@@ -389,11 +507,12 @@ pub async fn dispatch_tool_call(
                 .await;
                 return tool_err(json!({ "blocked": true, "error": msg }));
             }
+            let effective_explain_sql = cls.normalized_sql.as_deref().unwrap_or(&input.sql);
             match host
                 .explain_sql_for_mcp(
                     &input.connection_id,
                     input.database.as_deref(),
-                    &input.sql,
+                    effective_explain_sql,
                 )
                 .await
             {
@@ -414,7 +533,7 @@ pub async fn dispatch_tool_call(
                         env: conn.env,
                         dialect: conn.dialect,
                         caller_id: caller_id.to_string(),
-                        sql_redacted: redactor.redact_text(&input.sql),
+                        sql_redacted: redactor.redact_text(effective_explain_sql),
                         action_category: ActionCategory::ReadSchema,
                         policy_decision: Decision::Allow,
                         approval_result: None,
@@ -428,6 +547,22 @@ pub async fn dispatch_tool_call(
                 }
                 Err(err) => {
                     let safe_err = redact_error_message(&err, &redactor);
+                    host.record_audit(McpAuditRecord {
+                        connection_id: conn.connection_id,
+                        connection_name: conn.name,
+                        env: conn.env,
+                        dialect: conn.dialect,
+                        caller_id: caller_id.to_string(),
+                        sql_redacted: redactor.redact_text(effective_explain_sql),
+                        action_category: ActionCategory::ReadSchema,
+                        policy_decision: Decision::Allow,
+                        approval_result: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        row_count: None,
+                        status: "error".to_string(),
+                        error_redacted: Some(safe_err.clone()),
+                    })
+                    .await;
                     tool_err(json!({ "error": safe_err }))
                 }
             }
@@ -490,11 +625,18 @@ pub async fn dispatch_tool_call(
                         .affected_rows
                         .map(|n| n as i64)
                         .unwrap_or(raw.rows.len() as i64);
+                    // Only report truncation when the backend flagged truncation OR the returned row
+                    // count actually hit the rewritten limit (never false-positive when rows < limit).
+                    let rows_truncated = raw.rows_truncated
+                        || gate
+                            .evaluation
+                            .rewritten_limit
+                            .is_some_and(|lim| raw.rows.len() >= lim);
                     let isolated = build_isolated_query_response(
                         gate.caller_policy_label,
                         raw.columns,
                         raw.rows,
-                        raw.rows_truncated || gate.evaluation.rewritten_limit.is_some(),
+                        rows_truncated,
                         duration_ms,
                         &redactor,
                     );
@@ -571,9 +713,26 @@ pub async fn dispatch_tool_call(
 
             let cls = classify_sql(&conn.dialect, &input.sql);
             if cls.parse_failed || cls.category != ActionCategory::ReadSchema {
+                let msg = format!("trigger_export 仅支持单条只读查询: {}", cls.reason);
+                host.record_audit(McpAuditRecord {
+                    connection_id: conn.connection_id,
+                    connection_name: conn.name,
+                    env: conn.env,
+                    dialect: conn.dialect,
+                    caller_id: caller_id.to_string(),
+                    sql_redacted: redactor.redact_text(&input.sql),
+                    action_category: cls.category,
+                    policy_decision: Decision::Deny,
+                    approval_result: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    row_count: None,
+                    status: "denied".to_string(),
+                    error_redacted: Some(msg.clone()),
+                })
+                .await;
                 return tool_err(json!({
                     "blocked": true,
-                    "error": format!("trigger_export 仅支持单条只读查询: {}", cls.reason)
+                    "error": msg
                 }));
             }
 
@@ -598,11 +757,12 @@ pub async fn dispatch_tool_call(
                 }));
             }
 
+            // Always execute and audit the policy-normalized / limit-clamped effective SQL.
             match host
                 .trigger_sandboxed_export(
                     &input.connection_id,
                     input.database.as_deref(),
-                    &input.sql,
+                    &gate.effective_sql,
                     format,
                 )
                 .await
@@ -615,7 +775,7 @@ pub async fn dispatch_tool_call(
                         env: conn.env,
                         dialect: conn.dialect,
                         caller_id: caller_id.to_string(),
-                        sql_redacted: redactor.redact_text(&input.sql),
+                        sql_redacted: redactor.redact_text(&gate.effective_sql),
                         action_category: ActionCategory::ReadSchema,
                         policy_decision: gate.evaluation.decision,
                         approval_result: gate.approval_result,
@@ -632,9 +792,26 @@ pub async fn dispatch_tool_call(
                         &redactor,
                     ))
                 }
-                Err(err) => tool_err(json!({
-                    "error": redact_error_message(&err, &redactor)
-                })),
+                Err(err) => {
+                    let safe_err = redact_error_message(&err, &redactor);
+                    host.record_audit(McpAuditRecord {
+                        connection_id: conn.connection_id,
+                        connection_name: conn.name,
+                        env: conn.env,
+                        dialect: conn.dialect,
+                        caller_id: caller_id.to_string(),
+                        sql_redacted: redactor.redact_text(&gate.effective_sql),
+                        action_category: ActionCategory::ReadSchema,
+                        policy_decision: gate.evaluation.decision,
+                        approval_result: gate.approval_result,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        row_count: None,
+                        status: "error".to_string(),
+                        error_redacted: Some(safe_err.clone()),
+                    })
+                    .await;
+                    tool_err(json!({ "error": safe_err }))
+                }
             }
         }
         other => tool_err(json!({ "error": format!("未知 MCP 工具: {other}") })),

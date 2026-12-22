@@ -3254,6 +3254,22 @@ export async function ioCancelJob(jobId: string): Promise<void> {
   return invoke('io_cancel_job', { jobId });
 }
 
+export type VaultBackendKind =
+  | 'os_keychain'
+  | 'dpapi_fallback'
+  | 'master_password_fallback'
+  | 'locked';
+
+export interface VaultBackendStatus {
+  activeBackend: VaultBackendKind;
+  preferOsKeychain: boolean;
+  keychainAvailable: boolean;
+  masterPasswordConfigured: boolean;
+  dpapiAvailable: boolean;
+  fallbackFilePresent: boolean;
+  lastKeychainError?: string | null;
+}
+
 export async function vaultSetSecret(
   connectionId: string,
   kind: string,
@@ -3266,6 +3282,29 @@ export async function vaultSetSecret(
 export async function vaultHasSecret(connectionId: string, kind: string): Promise<boolean> {
   assertTauri();
   return invoke('vault_has_secret', { connectionId, kind });
+}
+
+export async function vaultDeleteSecret(connectionId: string, kind: string): Promise<void> {
+  assertTauri();
+  return invoke('vault_delete_secret', { connectionId, kind });
+}
+
+export async function vaultGetStatus(): Promise<VaultBackendStatus> {
+  assertTauri();
+  return invoke('vault_get_status');
+}
+
+export async function vaultSetMasterPassword(password: string): Promise<VaultBackendStatus> {
+  assertTauri();
+  return invoke('vault_set_master_password', { password });
+}
+
+export async function vaultChangeMasterPassword(
+  oldPassword: string,
+  newPassword: string,
+): Promise<number> {
+  assertTauri();
+  return invoke('vault_change_master_password', { oldPassword, newPassword });
 }
 
 export async function permissionRespondApproval(

@@ -350,6 +350,26 @@ pub fn enforce_select_limit(
         ));
     }
 
+    // For Oracle (works across Oracle 10g/11g/12c/19c/23ai) wrap with ROWNUM predicate.
+    if matches!(engine, DbEngineType::Oracle) {
+        let raw_sql = format!("{stmt}");
+        let trimmed = raw_sql.trim().trim_end_matches(';');
+        return Some((
+            format!("SELECT * FROM ({trimmed}) _pacer_sub WHERE ROWNUM <= {max_rows}"),
+            max_rows,
+        ));
+    }
+
+    // For DB2 use ANSI `FETCH FIRST N ROWS ONLY`.
+    if matches!(&engine, DbEngineType::Unknown(s) if s.to_ascii_lowercase().contains("db2")) {
+        let raw_sql = format!("{stmt}");
+        let trimmed = raw_sql.trim().trim_end_matches(';');
+        return Some((
+            format!("{trimmed} FETCH FIRST {max_rows} ROWS ONLY"),
+            max_rows,
+        ));
+    }
+
     let limit_expr = Expr::Value(Value::Number(max_rows.to_string(), false));
     cloned.limit = Some(limit_expr);
     cloned.fetch = None;

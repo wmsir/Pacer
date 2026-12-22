@@ -347,6 +347,7 @@ impl AppState {
             "vault.dpapi",
             "vault_v3.dpapi",
             "vault_v4_gcm.json",
+            "vault_v4.dpapi",
             ".vault_v4.seed",
             "audit.db",
             "audit.db-wal",

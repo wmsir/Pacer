@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -9,6 +11,9 @@ use uuid::Uuid;
 
 use pacer_core::DbEngineType;
 use pacer_security::{OutputRedactor, Redactor};
+
+pub const DEFAULT_AUDIT_MAX_ENTRIES: i64 = 50_000;
+const PRUNE_CHECK_INTERVAL: u64 = 100;
 
 /// A single row from the local SQLite `query_audit_log` table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,19 +64,32 @@ pub struct LeastPrivilegeTemplate {
     pub checklist: Vec<String>,
 }
 
-/// Local SQLite (WAL mode) query history and governance audit store (`audit.db`).
+/// Local SQLite (WAL mode) query history and governance audit store (`audit.db`)
+/// with bounded retention capacity and parameterized LIKE wildcard escaping.
 pub struct AuditStore {
     db_path: PathBuf,
     pool: OnceCell<SqlitePool>,
     redactor: Arc<Redactor>,
+    max_entries: i64,
+    insert_counter: AtomicU64,
 }
 
 impl AuditStore {
     pub fn new(db_path: impl Into<PathBuf>, redactor: Arc<Redactor>) -> Self {
+        Self::with_max_entries(db_path, redactor, DEFAULT_AUDIT_MAX_ENTRIES)
+    }
+
+    pub fn with_max_entries(
+        db_path: impl Into<PathBuf>,
+        redactor: Arc<Redactor>,
+        max_entries: i64,
+    ) -> Self {
         Self {
             db_path: db_path.into(),
             pool: OnceCell::new(),
             redactor,
+            max_entries: max_entries.max(10),
+            insert_counter: AtomicU64::new(0),
         }
     }
 
@@ -89,7 +107,8 @@ impl AuditStore {
                     .filename(&self.db_path)
                     .create_if_missing(true)
                     .journal_mode(SqliteJournalMode::Wal)
-                    .synchronous(SqliteSynchronous::Normal);
+                    .synchronous(SqliteSynchronous::Normal)
+                    .busy_timeout(Duration::from_secs(5));
                 let pool = SqlitePoolOptions::new()
                     .max_connections(4)
                     .connect_with(opts)
@@ -102,7 +121,8 @@ impl AuditStore {
             .await
     }
 
-    /// Inserts an audit entry after scrubbing SQL and error messages through `Redactor`.
+    /// Inserts an audit entry after scrubbing SQL and error messages through `Redactor`,
+    /// periodically pruning excess historical rows to enforce bounded disk usage.
     pub async fn insert(&self, mut entry: AuditLogEntry) -> Result<String, String> {
         let pool = self.get_pool().await?;
         if entry.id.trim().is_empty() {
@@ -146,7 +166,40 @@ impl AuditStore {
         .await
         .map_err(|e| format!("写入本地审计表失败: {e}"))?;
 
+        let count = self.insert_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let prune_cadence = if self.max_entries < PRUNE_CHECK_INTERVAL as i64 {
+            1
+        } else {
+            PRUNE_CHECK_INTERVAL
+        };
+        if count.is_multiple_of(prune_cadence) {
+            if let Err(err) = self.prune_to_limit(self.max_entries).await {
+                log::warn!("Audit store retention prune failed: {err}");
+            }
+        }
+
         Ok(entry.id)
+    }
+
+    /// Prunes the oldest rows beyond `max_entries` to prevent unbounded local SQLite growth.
+    pub async fn prune_to_limit(&self, max_entries: i64) -> Result<u64, String> {
+        let pool = self.get_pool().await?;
+        let keep = max_entries.max(1);
+        let res = sqlx::query(
+            r#"
+            DELETE FROM query_audit_log
+            WHERE rowid NOT IN (
+                SELECT rowid FROM query_audit_log
+                ORDER BY ts_ms DESC, rowid DESC
+                LIMIT ?
+            )
+            "#,
+        )
+        .bind(keep)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("清理超限审计日志失败: {e}"))?;
+        Ok(res.rows_affected())
     }
 
     /// Searches local audit history with multi-dimensional filtering (caller, connection, env, status, keyword).
@@ -165,17 +218,40 @@ impl AuditStore {
         if let Some(cid) = filter.connection_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             qb.push(" AND connection_id = ").push_bind(cid.to_string());
         }
-        if let Some(caller) = filter.caller_type.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
-            qb.push(" AND caller_type = ").push_bind(caller.to_ascii_lowercase());
+        if let Some(caller) = filter
+            .caller_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            qb.push(" AND caller_type = ")
+                .push_bind(caller.to_ascii_lowercase());
         }
-        if let Some(env) = filter.env.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
+        if let Some(env) = filter
+            .env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
             qb.push(" AND env = ").push_bind(env.to_ascii_uppercase());
         }
-        if let Some(cat) = filter.action_category.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
-            qb.push(" AND action_category = ").push_bind(cat.to_string());
+        if let Some(cat) = filter
+            .action_category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            qb.push(" AND action_category = ")
+                .push_bind(cat.to_string());
         }
-        if let Some(st) = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
-            qb.push(" AND status = ").push_bind(st.to_ascii_lowercase());
+        if let Some(st) = filter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            qb.push(" AND status = ")
+                .push_bind(st.to_ascii_lowercase());
         }
         if let Some(from_ts) = filter.from_ts_ms {
             qb.push(" AND ts_ms >= ").push_bind(from_ts);
@@ -184,17 +260,18 @@ impl AuditStore {
             qb.push(" AND ts_ms <= ").push_bind(to_ts);
         }
         if let Some(kw) = filter.keyword.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let pattern = format!("%{kw}%");
+            let escaped = escape_like_pattern(kw);
+            let pattern = format!("%{escaped}%");
             qb.push(" AND (sql_redacted LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR connection_name LIKE ")
+                .push(" ESCAPE '\\' OR connection_name LIKE ")
                 .push_bind(pattern.clone())
-                .push(" OR COALESCE(error_redacted, '') LIKE ")
+                .push(" ESCAPE '\\' OR COALESCE(error_redacted, '') LIKE ")
                 .push_bind(pattern)
-                .push(")");
+                .push(" ESCAPE '\\')");
         }
 
-        qb.push(" ORDER BY ts_ms DESC LIMIT ")
+        qb.push(" ORDER BY ts_ms DESC, rowid DESC LIMIT ")
             .push_bind(limit)
             .push(" OFFSET ")
             .push_bind(offset);
@@ -208,26 +285,73 @@ impl AuditStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(AuditLogEntry {
-                id: row.try_get("id").unwrap_or_default(),
-                ts_ms: row.try_get("ts_ms").unwrap_or(0),
-                connection_id: row.try_get("connection_id").unwrap_or_default(),
-                connection_name: row.try_get("connection_name").unwrap_or_default(),
-                env: row.try_get("env").unwrap_or_default(),
-                dialect: row.try_get("dialect").unwrap_or_default(),
-                caller_type: row.try_get("caller_type").unwrap_or_default(),
-                caller_id: row.try_get("caller_id").ok().flatten(),
-                sql_redacted: row.try_get("sql_redacted").unwrap_or_default(),
-                action_category: row.try_get("action_category").unwrap_or_default(),
-                policy_decision: row.try_get("policy_decision").unwrap_or_default(),
-                approval_result: row.try_get("approval_result").ok().flatten(),
-                duration_ms: row.try_get("duration_ms").unwrap_or(0),
-                row_count: row.try_get("row_count").ok().flatten(),
-                status: row.try_get("status").unwrap_or_default(),
-                error_redacted: row.try_get("error_redacted").ok().flatten(),
+                id: row
+                    .try_get("id")
+                    .map_err(|e| format!("解析审计字段 id 失败: {e}"))?,
+                ts_ms: row
+                    .try_get("ts_ms")
+                    .map_err(|e| format!("解析审计字段 ts_ms 失败: {e}"))?,
+                connection_id: row
+                    .try_get("connection_id")
+                    .map_err(|e| format!("解析审计字段 connection_id 失败: {e}"))?,
+                connection_name: row
+                    .try_get("connection_name")
+                    .map_err(|e| format!("解析审计字段 connection_name 失败: {e}"))?,
+                env: row
+                    .try_get("env")
+                    .map_err(|e| format!("解析审计字段 env 失败: {e}"))?,
+                dialect: row
+                    .try_get("dialect")
+                    .map_err(|e| format!("解析审计字段 dialect 失败: {e}"))?,
+                caller_type: row
+                    .try_get("caller_type")
+                    .map_err(|e| format!("解析审计字段 caller_type 失败: {e}"))?,
+                caller_id: row
+                    .try_get("caller_id")
+                    .map_err(|e| format!("解析审计字段 caller_id 失败: {e}"))?,
+                sql_redacted: row
+                    .try_get("sql_redacted")
+                    .map_err(|e| format!("解析审计字段 sql_redacted 失败: {e}"))?,
+                action_category: row
+                    .try_get("action_category")
+                    .map_err(|e| format!("解析审计字段 action_category 失败: {e}"))?,
+                policy_decision: row
+                    .try_get("policy_decision")
+                    .map_err(|e| format!("解析审计字段 policy_decision 失败: {e}"))?,
+                approval_result: row
+                    .try_get("approval_result")
+                    .map_err(|e| format!("解析审计字段 approval_result 失败: {e}"))?,
+                duration_ms: row
+                    .try_get("duration_ms")
+                    .map_err(|e| format!("解析审计字段 duration_ms 失败: {e}"))?,
+                row_count: row
+                    .try_get("row_count")
+                    .map_err(|e| format!("解析审计字段 row_count 失败: {e}"))?,
+                status: row
+                    .try_get("status")
+                    .map_err(|e| format!("解析审计字段 status 失败: {e}"))?,
+                error_redacted: row
+                    .try_get("error_redacted")
+                    .map_err(|e| format!("解析审计字段 error_redacted 失败: {e}"))?,
             });
         }
         Ok(out)
     }
+}
+
+/// Escapes SQLite `LIKE` wildcards (`\`, `%`, `_`) so user search terms match literally.
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 async fn init_schema(pool: &SqlitePool) -> Result<(), String> {
@@ -331,6 +455,27 @@ pub fn generate_least_privilege_sql_templates(
 mod tests {
     use super::*;
 
+    fn mk_entry(ts_ms: i64, caller_type: &str, sql: &str) -> AuditLogEntry {
+        AuditLogEntry {
+            id: String::new(),
+            ts_ms,
+            connection_id: "c1".to_string(),
+            connection_name: "Prod DB".to_string(),
+            env: "PROD".to_string(),
+            dialect: "postgres".to_string(),
+            caller_type: caller_type.to_string(),
+            caller_id: Some("caller-1".to_string()),
+            sql_redacted: sql.to_string(),
+            action_category: "ReadSchema".to_string(),
+            policy_decision: "Allow".to_string(),
+            approval_result: None,
+            duration_ms: 12,
+            row_count: Some(1),
+            status: "ok".to_string(),
+            error_redacted: None,
+        }
+    }
+
     #[tokio::test]
     async fn test_audit_store_wal_insert_redact_and_multi_filter_search() {
         let dir = std::env::temp_dir().join(format!("pacer_audit_test_{}", Uuid::new_v4()));
@@ -342,44 +487,21 @@ mod tests {
 
         store
             .insert(AuditLogEntry {
-                id: String::new(),
-                ts_ms: 1_700_000_001_000,
-                connection_id: "c1".to_string(),
-                connection_name: "Prod DB".to_string(),
-                env: "PROD".to_string(),
-                dialect: "postgres".to_string(),
-                caller_type: "mcp_agent".to_string(),
-                caller_id: Some("stdio:1".to_string()),
-                sql_redacted: "SELECT * FROM users WHERE token = 'SecretPwd!9876'".to_string(),
-                action_category: "ReadSchema".to_string(),
-                policy_decision: "Allow".to_string(),
-                approval_result: None,
-                duration_ms: 12,
-                row_count: Some(20),
-                status: "ok".to_string(),
-                error_redacted: None,
+                sql_redacted: "SELECT * FROM users WHERE token = 'SecretPwd!9876' AND rate = '100%'".to_string(),
+                ..mk_entry(1_700_000_001_000, "mcp_agent", "")
             })
             .await
             .unwrap();
 
         store
             .insert(AuditLogEntry {
-                id: String::new(),
-                ts_ms: 1_700_000_002_000,
-                connection_id: "c1".to_string(),
-                connection_name: "Prod DB".to_string(),
-                env: "PROD".to_string(),
-                dialect: "postgres".to_string(),
-                caller_type: "user".to_string(),
                 caller_id: Some("tab-1".to_string()),
                 sql_redacted: "UPDATE orders SET status = 'PAID' WHERE id = 9".to_string(),
                 action_category: "WriteDml".to_string(),
                 policy_decision: "Ask".to_string(),
                 approval_result: Some("approved_once".to_string()),
                 duration_ms: 35,
-                row_count: Some(1),
-                status: "ok".to_string(),
-                error_redacted: None,
+                ..mk_entry(1_700_000_002_000, "user", "")
             })
             .await
             .unwrap();
@@ -395,6 +517,26 @@ mod tests {
         assert!(!agent_rows[0].sql_redacted.contains("SecretPwd!9876"));
         assert!(agent_rows[0].sql_redacted.contains("[REDACTED_SECRET]"));
 
+        // Wildcard '%' in keyword MUST match literally, NOT match all rows!
+        let pct_rows = store
+            .search(AuditFilter {
+                keyword: Some("100%".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pct_rows.len(), 1);
+        assert!(pct_rows[0].sql_redacted.contains("100%"));
+
+        let no_pct_match = store
+            .search(AuditFilter {
+                keyword: Some("PAID%".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(no_pct_match.is_empty());
+
         let user_rows = store
             .search(AuditFilter {
                 caller_type: Some("user".to_string()),
@@ -404,6 +546,23 @@ mod tests {
             .unwrap();
         assert_eq!(user_rows.len(), 1);
         assert_eq!(user_rows[0].approval_result.as_deref(), Some("approved_once"));
+
+        // Verify bounded capacity pruning
+        let bounded = AuditStore::with_max_entries(dir.join("bounded.db"), Arc::clone(&redactor), 10);
+        for i in 0..15 {
+            bounded
+                .insert(mk_entry(
+                    1_700_000_000_000 + i,
+                    "user",
+                    &format!("SELECT {i}"),
+                ))
+                .await
+                .unwrap();
+        }
+        let remaining = bounded.search(AuditFilter::default()).await.unwrap();
+        assert_eq!(remaining.len(), 10);
+        assert_eq!(remaining[0].sql_redacted, "SELECT 14");
+        assert_eq!(remaining[9].sql_redacted, "SELECT 5");
 
         let tpls = generate_least_privilege_sql_templates(Some("mysql"), Some("shop"));
         assert_eq!(tpls.len(), 2);

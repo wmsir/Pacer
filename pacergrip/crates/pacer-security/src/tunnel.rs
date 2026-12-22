@@ -11,6 +11,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex};
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 /// Authentication method for in-process SSH port-forwarding tunnels.
@@ -41,7 +42,7 @@ pub struct SshForwardConfig {
 }
 
 /// Handle to a running in-process SSH local port forwarder bound exclusively to `127.0.0.1`.
-/// Dropping the handle cancels the listener and tears down the SSH session cleanly.
+/// Tracks all spawned forwarding child tasks and tears down both the listener and active streams cleanly.
 pub struct InProcessSshTunnel {
     local_addr: SocketAddr,
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -59,6 +60,24 @@ impl InProcessSshTunnel {
 
     pub fn loopback_host(&self) -> &'static str {
         "127.0.0.1"
+    }
+
+    /// Gracefully stops the listener, signals and cancels all active forwarding child tasks,
+    /// and awaits clean session teardown before returning.
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            let mut handle = task;
+            if tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
 
     /// Starts an in-process SSH session and binds `127.0.0.1:0` so database drivers only ever see
@@ -103,11 +122,8 @@ impl InProcessSshTunnel {
                     .await?
             }
             SshAuthMethod::PrivateKeyFile { path, passphrase } => {
-                let key_pair = load_secret_key(
-                    path,
-                    passphrase.as_ref().map(|p| p.as_str()),
-                )
-                .map_err(|e| anyhow::anyhow!("加载 SSH 私钥文件失败: {e}"))?;
+                let key_pair = load_secret_key(path, passphrase.as_deref().map(String::as_str))
+                    .map_err(|e| anyhow::anyhow!("加载 SSH 私钥文件失败: {e}"))?;
                 let hash_alg = session.best_supported_rsa_hash().await?.flatten();
                 session
                     .authenticate_publickey(
@@ -117,11 +133,9 @@ impl InProcessSshTunnel {
                     .await?
             }
             SshAuthMethod::PrivateKeyPem { pem, passphrase } => {
-                let key_pair = decode_secret_key(
-                    pem.as_str(),
-                    passphrase.as_ref().map(|p| p.as_str()),
-                )
-                .map_err(|e| anyhow::anyhow!("解析内存 SSH 私钥失败: {e}"))?;
+                let key_pair =
+                    decode_secret_key(pem.as_str(), passphrase.as_deref().map(String::as_str))
+                        .map_err(|e| anyhow::anyhow!("解析内存 SSH 私钥失败: {e}"))?;
                 let hash_alg = session.best_supported_rsa_hash().await?.flatten();
                 session
                     .authenticate_publickey(
@@ -143,7 +157,12 @@ impl InProcessSshTunnel {
         let remote_port = u32::from(cfg.remote_db_port);
 
         let task = tokio::spawn(async move {
+            let mut forward_tasks: JoinSet<()> = JoinSet::new();
+
             loop {
+                // Reap completed forwarding child tasks to avoid unbounded handle growth.
+                while forward_tasks.try_join_next().is_some() {}
+
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -156,26 +175,43 @@ impl InProcessSshTunnel {
                         };
                         let sess = Arc::clone(&shared_session);
                         let r_host = remote_host.clone();
-                        tokio::spawn(async move {
-                            let channel_res = {
-                                let guard = sess.lock().await;
-                                guard
-                                    .channel_open_direct_tcpip(
-                                        r_host,
-                                        remote_port,
-                                        peer_addr.ip().to_string(),
-                                        u32::from(peer_addr.port()),
-                                    )
-                                    .await
+                        let mut child_shutdown = shutdown_rx.clone();
+
+                        forward_tasks.spawn(async move {
+                            let channel_res = tokio::select! {
+                                _ = child_shutdown.changed() => return,
+                                res = async {
+                                    let guard = sess.lock().await;
+                                    guard
+                                        .channel_open_direct_tcpip(
+                                            r_host,
+                                            remote_port,
+                                            peer_addr.ip().to_string(),
+                                            u32::from(peer_addr.port()),
+                                        )
+                                        .await
+                                } => res,
                             };
                             if let Ok(channel) = channel_res {
                                 let mut ssh_stream = channel.into_stream();
-                                let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut ssh_stream).await;
+                                tokio::select! {
+                                    _ = child_shutdown.changed() => {}
+                                    _ = tokio::io::copy_bidirectional(&mut local_stream, &mut ssh_stream) => {}
+                                }
                             }
                         });
                     }
                 }
             }
+
+            // Abort and drain all active forwarding child tasks so none leak after shutdown.
+            forward_tasks.abort_all();
+            while forward_tasks.join_next().await.is_some() {}
+
+            let guard = shared_session.lock().await;
+            let _ = guard
+                .disconnect(russh::Disconnect::ByApplication, "pacer tunnel closed", "")
+                .await;
         });
 
         Ok(Self {
@@ -192,7 +228,21 @@ impl Drop for InProcessSshTunnel {
             let _ = tx.send(true);
         }
         if let Some(task) = self.task.take() {
-            task.abort();
+            // Allow graceful cleanup (draining child forwarders & SSH disconnect) up to 3 seconds
+            // when dropped inside a live Tokio runtime; otherwise abort immediately.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let mut t = task;
+                    if tokio::time::timeout(Duration::from_secs(3), &mut t)
+                        .await
+                        .is_err()
+                    {
+                        t.abort();
+                    }
+                });
+            } else {
+                task.abort();
+            }
         }
     }
 }
@@ -228,7 +278,8 @@ impl client::Handler for PacerSshHandler {
 }
 
 /// TLS certificate bundle & mutual-TLS options managed inside `pacer-security`.
-#[derive(Debug, Clone, Default)]
+/// Defaults to strict server certificate verification (`verify_server_cert = true`).
+#[derive(Debug, Clone)]
 pub struct TlsIsolationConfig {
     pub ca_bundle_path: Option<String>,
     pub client_cert_path: Option<String>,
@@ -236,8 +287,19 @@ pub struct TlsIsolationConfig {
     pub verify_server_cert: bool,
 }
 
+impl Default for TlsIsolationConfig {
+    fn default() -> Self {
+        Self {
+            ca_bundle_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+            verify_server_cert: true,
+        }
+    }
+}
+
 /// Builds a verified TLS `ClientConfig` with isolated CA roots and optional mTLS client identity.
-/// Refuses silent certificate-verification bypass unless explicitly disabled by caller.
+/// Refuses silent certificate-verification bypass.
 pub fn build_tls_client_config(cfg: &TlsIsolationConfig) -> anyhow::Result<ClientConfig> {
     if !cfg.verify_server_cert {
         anyhow::bail!("安全基线禁止默认静默忽略无效 TLS 服务端证书，请提供有效 CA 证书链");
@@ -246,7 +308,12 @@ pub fn build_tls_client_config(cfg: &TlsIsolationConfig) -> anyhow::Result<Clien
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    if let Some(ref ca_path) = cfg.ca_bundle_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref ca_path) = cfg
+        .ca_bundle_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let certs = load_pem_certs(Path::new(ca_path))?;
         if certs.is_empty() {
             anyhow::bail!("指定的 CA 证书文件未包含有效的 PEM 证书: {ca_path}");
@@ -260,8 +327,14 @@ pub fn build_tls_client_config(cfg: &TlsIsolationConfig) -> anyhow::Result<Clien
     let builder = ClientConfig::builder().with_root_certificates(root_store);
 
     match (
-        cfg.client_cert_path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        cfg.client_key_path.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        cfg.client_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        cfg.client_key_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         (Some(cert_path), Some(key_path)) => {
             let certs = load_pem_certs(Path::new(cert_path))?;
@@ -297,19 +370,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tls_builder_rejects_unverified_default_and_builds_verified_config() {
+    fn test_tls_default_is_strict_and_validates_ca_and_mtls_pairs() {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // Default config MUST be strict and immediately valid.
+        let def = TlsIsolationConfig::default();
+        assert!(def.verify_server_cert);
+        assert!(build_tls_client_config(&def).is_ok());
+
+        // Explicit unverified flag must be rejected.
         let bad = TlsIsolationConfig {
             verify_server_cert: false,
             ..Default::default()
         };
         assert!(build_tls_client_config(&bad).is_err());
 
-        let good = TlsIsolationConfig {
-            verify_server_cert: true,
+        // Missing CA bundle file fails cleanly.
+        let missing_ca = TlsIsolationConfig {
+            ca_bundle_path: Some("/nonexistent/path/ca.pem".to_string()),
             ..Default::default()
         };
-        assert!(build_tls_client_config(&good).is_ok());
+        assert!(build_tls_client_config(&missing_ca).is_err());
+
+        // Half-configured mTLS (cert without key) fails cleanly.
+        let partial_mtls = TlsIsolationConfig {
+            client_cert_path: Some("client.pem".to_string()),
+            client_key_path: None,
+            ..Default::default()
+        };
+        let err = build_tls_client_config(&partial_mtls).unwrap_err();
+        assert!(err.to_string().contains("双向 TLS"));
+    }
+
+    #[tokio::test]
+    async fn test_ssh_forward_config_validates_inputs() {
+        let missing_host = SshForwardConfig {
+            ssh_host: "   ".to_string(),
+            ssh_port: 22,
+            username: "ops".to_string(),
+            auth: SshAuthMethod::Password(Zeroizing::new("secret".to_string())),
+            remote_db_host: "127.0.0.1".to_string(),
+            remote_db_port: 3306,
+            expected_host_fingerprint: None,
+            strict_host_key_checking: true,
+        };
+        assert!(InProcessSshTunnel::start(missing_host).await.is_err());
+
+        let zero_remote_port = SshForwardConfig {
+            ssh_host: "127.0.0.1".to_string(),
+            ssh_port: 22,
+            username: "ops".to_string(),
+            auth: SshAuthMethod::Password(Zeroizing::new("secret".to_string())),
+            remote_db_host: "127.0.0.1".to_string(),
+            remote_db_port: 0,
+            expected_host_fingerprint: None,
+            strict_host_key_checking: true,
+        };
+        assert!(InProcessSshTunnel::start(zero_remote_port).await.is_err());
     }
 }

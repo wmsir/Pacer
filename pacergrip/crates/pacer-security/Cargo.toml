@@ -11,6 +11,7 @@ async-trait.workspace = true
 argon2 = "0.5"
 aes-gcm = "0.10"
 base64 = "0.22"
+log.workspace = true
 rand = "0.8"
 regex = "1"
 russh = { version = "0.50", default-features = false }
@@ -31,4 +32,4 @@ keyring = { version = "3", features = ["windows-native"] }
 keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }

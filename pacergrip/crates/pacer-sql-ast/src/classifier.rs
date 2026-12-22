@@ -41,18 +41,21 @@ const DANGEROUS_FUNCTIONS: &[&str] = &[
 /// Strictly fail-closed on parse errors, unclosed tokens, and multi-statement stacked queries.
 pub fn classify_sql(dialect_name: &str, sql: &str) -> ClassificationResult {
     let engine = DbEngineType::from_str_loose(dialect_name);
-    let upper_raw = sql.to_ascii_uppercase();
 
-    // Pre-scan for OS/file execution patterns that may not parse cleanly across dialects.
-    if let Some(reason) = scan_dangerous_lexical_patterns(&upper_raw) {
-        return ClassificationResult {
-            category: ActionCategory::DangerousAdminBulk,
-            reason,
-            statement_type: "DANGEROUS_PATTERN".to_string(),
-            parse_failed: false,
-            parsed_statement: None,
-            normalized_sql: None,
-        };
+    // Strip non-executable comments (preserving MySQL `/*!...*/` executable comments) and tokenize
+    // outside string literals so comments/literals never trigger false positives.
+    let (stripped, has_unclosed) = crate::strip_sql_comments_for_dialect(sql, &engine);
+    if !has_unclosed {
+        if let Some(reason) = scan_dangerous_lexical_patterns(&stripped, &engine) {
+            return ClassificationResult {
+                category: ActionCategory::DangerousAdminBulk,
+                reason,
+                statement_type: "DANGEROUS_PATTERN".to_string(),
+                parse_failed: false,
+                parsed_statement: None,
+                normalized_sql: None,
+            };
+        }
     }
 
     match parse_single_statement(dialect_name, sql) {
@@ -112,53 +115,222 @@ pub fn classify_sql(dialect_name: &str, sql: &str) -> ClassificationResult {
     }
 }
 
-fn scan_dangerous_lexical_patterns(upper_sql: &str) -> Option<String> {
-    if contains_word(upper_sql, "XP_CMDSHELL") {
-        return Some("检测到 xp_cmdshell 系统命令执行调用，已拦截".to_string());
+#[derive(Debug, PartialEq, Eq)]
+enum LexToken {
+    Word(String),
+    Punct(char),
+    StringLit,
+}
+
+/// Tokenizes comment-stripped SQL while treating single-quoted and PostgreSQL dollar-quoted
+/// literals as opaque `StringLit` tokens so string contents never match SQL keywords.
+fn tokenize_sql_without_literals(clean_sql: &str, engine: &DbEngineType) -> Vec<LexToken> {
+    let bytes = clean_sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    let supports_backslash_escape = matches!(
+        engine,
+        DbEngineType::MySql
+            | DbEngineType::MariaDb
+            | DbEngineType::TiDb
+            | DbEngineType::OceanBase
+            | DbEngineType::ClickHouse
+    );
+    let supports_dollar_quotes = matches!(
+        engine,
+        DbEngineType::PostgreSql | DbEngineType::OpenGauss | DbEngineType::Kingbase
+    );
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Single-quoted string literal: skip contents completely.
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if supports_backslash_escape && bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if i + 1 < len && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(LexToken::StringLit);
+            continue;
+        }
+        // PostgreSQL dollar-quoted string literal ($tag$...$tag$).
+        if supports_dollar_quotes && b == b'$' {
+            if let Some(tag_len) = match_dollar_tag(&bytes[i..]) {
+                let tag = &bytes[i..i + tag_len];
+                i += tag_len;
+                while i + tag_len <= len {
+                    if &bytes[i..i + tag_len] == tag {
+                        i += tag_len;
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens.push(LexToken::StringLit);
+                continue;
+            }
+        }
+        // Quoted identifiers (`ident`, "ident", [ident]) -> extract inner word as identifier token.
+        if b == b'`' || b == b'"' || b == b'[' {
+            let close = if b == b'[' { b']' } else { b };
+            i += 1;
+            let start = i;
+            while i < len {
+                if bytes[i] == close {
+                    if close != b']' && i + 1 < len && bytes[i + 1] == close {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            let ident = String::from_utf8_lossy(&bytes[start..i]).to_ascii_uppercase();
+            if i < len && bytes[i] == close {
+                i += 1;
+            }
+            if !ident.is_empty() {
+                tokens.push(LexToken::Word(ident));
+            }
+            continue;
+        }
+        // Bare word / keyword / identifier (ASCII letters, digits, `_`).
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = String::from_utf8_lossy(&bytes[start..i]).to_ascii_uppercase();
+            tokens.push(LexToken::Word(word));
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let word = String::from_utf8_lossy(&bytes[start..i]).to_ascii_uppercase();
+            tokens.push(LexToken::Word(word));
+            continue;
+        }
+        // Punctuation / operator byte
+        if b.is_ascii() {
+            tokens.push(LexToken::Punct(b as char));
+            i += 1;
+        } else {
+            // Advance over non-ASCII UTF-8 char
+            let ch_len = clean_sql[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
     }
-    if contains_word(upper_sql, "INTO")
-        && (contains_word(upper_sql, "OUTFILE") || contains_word(upper_sql, "DUMPFILE"))
-    {
-        return Some("检测到 SELECT ... INTO OUTFILE/DUMPFILE 服务端写文件操作，已拦截".to_string());
+    tokens
+}
+
+fn match_dollar_tag(slice: &[u8]) -> Option<usize> {
+    if slice.first() != Some(&b'$') {
+        return None;
     }
-    if contains_word(upper_sql, "COPY")
-        && contains_word(upper_sql, "PROGRAM")
-        && (contains_word(upper_sql, "TO") || contains_word(upper_sql, "FROM"))
-    {
-        return Some("检测到 COPY ... TO/FROM PROGRAM 服务端进程执行操作，已拦截".to_string());
-    }
-    if contains_word(upper_sql, "LOAD") && contains_word(upper_sql, "DATA") {
-        return Some("检测到 LOAD DATA 文件导入操作，归类为高危管理操作".to_string());
-    }
-    if contains_word(upper_sql, "SET") && contains_word(upper_sql, "GLOBAL") {
-        return Some("检测到 SET GLOBAL 全局参数修改操作，归类为高危管理操作".to_string());
-    }
-    if contains_word(upper_sql, "ALTER") && contains_word(upper_sql, "SYSTEM") {
-        return Some("检测到 ALTER SYSTEM 系统配置变更，归类为高危管理操作".to_string());
+    for (idx, &b) in slice.iter().enumerate().skip(1) {
+        if b == b'$' {
+            return Some(idx + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
     }
     None
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let needle = word.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
-        return false;
+fn is_word(tok: Option<&LexToken>, expected: &str) -> bool {
+    matches!(tok, Some(LexToken::Word(w)) if w == expected)
+}
+
+fn scan_dangerous_lexical_patterns(clean_sql: &str, engine: &DbEngineType) -> Option<String> {
+    let tokens = tokenize_sql_without_literals(clean_sql, engine);
+    if tokens.is_empty() {
+        return None;
     }
-    let mut i = 0;
-    while i + needle.len() <= bytes.len() {
-        if &bytes[i..i + needle.len()] == needle {
-            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let right_idx = i + needle.len();
-            let right_ok = right_idx == bytes.len()
-                || !(bytes[right_idx].is_ascii_alphanumeric() || bytes[right_idx] == b'_');
-            if left_ok && right_ok {
-                return true;
+
+    // Check every semicolon-delimited statement segment using contiguous grammatical token sequences.
+    for seg in tokens.split(|t| matches!(t, LexToken::Punct(';'))) {
+        if seg.is_empty() {
+            continue;
+        }
+
+        // 1. OS command stored procedure anywhere outside string literals & comments.
+        if seg.iter().any(|t| is_word(Some(t), "XP_CMDSHELL")) {
+            return Some("检测到 xp_cmdshell 系统命令执行调用，已拦截".to_string());
+        }
+
+        // 2. Contiguous `INTO OUTFILE` / `INTO DUMPFILE`.
+        for win in seg.windows(2) {
+            if is_word(Some(&win[0]), "INTO")
+                && (is_word(Some(&win[1]), "OUTFILE") || is_word(Some(&win[1]), "DUMPFILE"))
+            {
+                return Some(
+                    "检测到 SELECT ... INTO OUTFILE/DUMPFILE 服务端写文件操作，已拦截".to_string(),
+                );
             }
         }
-        i += 1;
+
+        // 3. `COPY ... TO PROGRAM` / `COPY ... FROM PROGRAM`.
+        if is_word(seg.first(), "COPY") {
+            for win in seg.windows(2) {
+                if (is_word(Some(&win[0]), "TO") || is_word(Some(&win[0]), "FROM"))
+                    && is_word(Some(&win[1]), "PROGRAM")
+                {
+                    return Some(
+                        "检测到 COPY ... TO/FROM PROGRAM 服务端进程执行操作，已拦截".to_string(),
+                    );
+                }
+            }
+        }
+
+        // 4. Statement-leading `LOAD DATA` (e.g., MySQL `LOAD DATA [LOCAL] INFILE`).
+        if is_word(seg.first(), "LOAD") && is_word(seg.get(1), "DATA") {
+            return Some("检测到 LOAD DATA 文件导入操作，归类为高危管理操作".to_string());
+        }
+
+        // 5. Statement-leading `SET GLOBAL` / `SET PERSIST` / `SET @@GLOBAL...`
+        //    (does NOT false-positive on `UPDATE settings SET val = 'global'` or `SET global = 1`).
+        if is_word(seg.first(), "SET") {
+            let is_global_kw = is_word(seg.get(1), "GLOBAL")
+                || is_word(seg.get(1), "PERSIST")
+                || is_word(seg.get(1), "PERSIST_ONLY");
+            let is_at_at_global = matches!(seg.get(1), Some(LexToken::Punct('@')))
+                && matches!(seg.get(2), Some(LexToken::Punct('@')))
+                && (is_word(seg.get(3), "GLOBAL")
+                    || is_word(seg.get(3), "PERSIST")
+                    || is_word(seg.get(3), "PERSIST_ONLY"));
+            if is_global_kw || is_at_at_global {
+                return Some("检测到 SET GLOBAL 全局参数修改操作，归类为高危管理操作".to_string());
+            }
+        }
+
+        // 6. Statement-leading `ALTER SYSTEM`.
+        if is_word(seg.first(), "ALTER") && is_word(seg.get(1), "SYSTEM") {
+            return Some("检测到 ALTER SYSTEM 系统配置变更，归类为高危管理操作".to_string());
+        }
     }
-    false
+
+    None
 }
 
 fn classify_statement(

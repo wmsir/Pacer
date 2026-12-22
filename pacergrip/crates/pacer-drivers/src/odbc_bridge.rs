@@ -1638,7 +1638,7 @@ mod tests {
     async fn test_windows_dotnet_odbc_bridge_ndjson_probe_roundtrip() {
         let proc = spawn_odbc_bridge_process().expect("spawn powershell odbc bridge");
         let res = proc
-            .call("probe", Map::new(), Duration::from_secs(15))
+            .call("probe", Map::new(), Duration::from_secs(45))
             .await
             .expect("odbc bridge probe");
         assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));

@@ -155,6 +155,10 @@ pub trait McpHost: Send + Sync {
 
     async fn record_audit(&self, record: McpAuditRecord);
 
+    /// Best-effort database-level cancellation invoked when a client sends `notifications/cancelled`
+    /// or terminates an active Streamable HTTP session via `DELETE /mcp`.
+    async fn cancel_request(&self, _caller_id: &str, _request_id: &str) {}
+
     fn redactor(&self) -> Arc<Redactor>;
 }
 

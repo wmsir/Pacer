@@ -24,7 +24,9 @@ use pacer_mcp::{
     McpApprovalOutcome, McpApprovalRequest, McpAuditRecord, McpColumnInfo, McpHost, RawQueryOutput,
     SafeConnectionInfo, SandboxedExportOutcome,
 };
-use pacer_security::{secret_kinds, OutputRedactor, Redactor, SecretVault};
+use pacer_security::{
+    secret_kinds, OutputRedactor, Redactor, SecretVault, VaultBackendStatus,
+};
 use pacer_sql_ast::{
     quote_safe_identifier, quote_safe_table_ref, ActionCategory, CallerType, ConnectionPolicy,
     Decision, DefaultSqlPolicyEngine, SqlPolicyEngine,
@@ -1255,6 +1257,65 @@ pub async fn vault_has_secret_cmd(
     Ok(false)
 }
 
+/// Deletes a secret from the layered vault and active session password map.
+pub async fn vault_delete_secret_cmd(
+    state: &AppState,
+    connection_id: String,
+    kind: String,
+) -> Result<(), String> {
+    state
+        .secret_vault
+        .delete_secret(&connection_id, &kind)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))?;
+
+    if let Ok(mut pwds) = state.passwords.write() {
+        match kind.trim() {
+            secret_kinds::DB_PASSWORD => {
+                pwds.remove(connection_id.trim());
+            }
+            secret_kinds::SSH_PASSPHRASE => {
+                pwds.remove(&format!("ssh_pass:{}", connection_id.trim()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Returns sanitized credential vault storage backend status (OS Keychain vs Fallback vs Locked).
+pub fn vault_get_status_cmd(state: &AppState) -> VaultBackendStatus {
+    state.secret_vault.status()
+}
+
+/// Sets or unlocks the user master password for the fallback Argon2id + AES-256-GCM vault.
+/// If already unlocked with existing entries, atomically re-encrypts all entries under the new password.
+pub async fn vault_set_master_password_cmd(
+    state: &AppState,
+    password: String,
+) -> Result<VaultBackendStatus, String> {
+    state
+        .secret_vault
+        .set_master_password_async(Zeroizing::new(password))
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))?;
+    Ok(state.secret_vault.status())
+}
+
+/// Explicitly rotates the fallback vault master password, verifying `old_password` and atomically
+/// re-encrypting all stored records with a fresh random salt and nonces.
+pub async fn vault_change_master_password_cmd(
+    state: &AppState,
+    old_password: String,
+    new_password: String,
+) -> Result<usize, String> {
+    state
+        .secret_vault
+        .change_master_password_async(Zeroizing::new(old_password), Zeroizing::new(new_password))
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+}
+
 /// Resolves an active interactive permission approval modal request.
 pub async fn permission_respond_approval_cmd(
     state: &AppState,
@@ -1651,6 +1712,12 @@ impl McpHost for AppState {
             .await;
     }
 
+    async fn cancel_request(&self, caller_id: &str, request_id: &str) {
+        let composite_id = format!("mcp:{caller_id}:{request_id}");
+        let _ = commands::cancel_query_cmd(self, composite_id).await;
+        let _ = commands::cancel_query_cmd(self, request_id.to_string()).await;
+    }
+
     fn redactor(&self) -> Arc<Redactor> {
         Arc::clone(&self.redactor)
     }
@@ -1800,7 +1867,22 @@ mod tests {
             .unwrap();
         assert_eq!(after.rows[0][0], json!("Updated_Optimistic_OK"));
 
-        // Verify vault IPC never leaks & records boolean existence
+        // Verify vault IPC fails closed without master password in portable mode, then unlocks,
+        // stores, verifies existence, and deletes cleanly without ever exposing plaintext.
+        assert!(vault_set_secret_cmd(
+            &state,
+            demo.id.clone(),
+            secret_kinds::API_KEY.to_string(),
+            "sk-live-secret-999999999999".to_string(),
+        )
+        .await
+        .is_err());
+
+        let status = vault_set_master_password_cmd(&state, "StudioMaster#2026".to_string())
+            .await
+            .unwrap();
+        assert!(status.master_password_configured);
+
         vault_set_secret_cmd(
             &state,
             demo.id.clone(),
@@ -1811,6 +1893,14 @@ mod tests {
         .unwrap();
         assert!(
             vault_has_secret_cmd(&state, demo.id.clone(), secret_kinds::API_KEY.to_string())
+                .await
+                .unwrap()
+        );
+        vault_delete_secret_cmd(&state, demo.id.clone(), secret_kinds::API_KEY.to_string())
+            .await
+            .unwrap();
+        assert!(
+            !vault_has_secret_cmd(&state, demo.id.clone(), secret_kinds::API_KEY.to_string())
                 .await
                 .unwrap()
         );

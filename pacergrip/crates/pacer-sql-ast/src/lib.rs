@@ -3021,5 +3021,66 @@ GROUP BY customer_id;
             mask_sensitive_column_value("user_email", "alice@example.com").as_deref(),
             Some("al***@example.com")
         );
+
+        // 10. Lexical scanner MUST NOT false-positive on string literals, comments, or non-adjacent words
+        let safe_dml_literal = engine.evaluate(
+            "mysql",
+            "UPDATE settings SET val = 'global' WHERE id = 1",
+            CallerType::User,
+            &dev_policy,
+        );
+        assert_eq!(safe_dml_literal.category, ActionCategory::WriteDml);
+
+        let safe_dml_col = engine.evaluate(
+            "mysql",
+            "UPDATE settings SET global = 1 WHERE id = 1",
+            CallerType::User,
+            &dev_policy,
+        );
+        assert_eq!(safe_dml_col.category, ActionCategory::WriteDml);
+
+        for benign_select in [
+            "SELECT 1 /* load data into outfile alter system */",
+            "SELECT 'into outfile' AS note, 'xp_cmdshell' AS tag FROM users -- set global",
+            "SELECT 'copy to program' AS msg FROM docs WHERE status = 'global'",
+        ] {
+            let res = engine.evaluate("mysql", benign_select, CallerType::McpAgent, &dev_policy);
+            assert_eq!(
+                res.category,
+                ActionCategory::ReadSchema,
+                "benign query must not false-positive: {benign_select}"
+            );
+            assert_eq!(res.decision, Decision::Allow);
+        }
+
+        // Real SET GLOBAL / ALTER SYSTEM / LOAD DATA still blocked as DangerousAdminBulk
+        for real_admin in [
+            "SET GLOBAL max_connections = 500",
+            "SET @@GLOBAL.read_only = 0",
+            "ALTER SYSTEM SET work_mem = '1GB'",
+            "LOAD DATA INFILE '/etc/passwd' INTO TABLE users",
+            "SELECT /*!50000 INTO OUTFILE '/tmp/pwn' */ 1",
+        ] {
+            let res = engine.evaluate("mysql", real_admin, CallerType::McpAgent, &dev_policy);
+            assert_eq!(
+                res.category,
+                ActionCategory::DangerousAdminBulk,
+                "real admin statement must be blocked: {real_admin}"
+            );
+            assert_eq!(res.decision, Decision::Deny);
+        }
+
+        // Oracle & DB2 limit rewrite support
+        let ora_eval = engine.evaluate(
+            "oracle",
+            "SELECT id, name FROM users",
+            CallerType::McpAgent,
+            &dev_policy,
+        );
+        assert!(ora_eval
+            .normalized_sql
+            .as_deref()
+            .unwrap()
+            .contains("ROWNUM <= 500"));
     }
 }

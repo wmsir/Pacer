@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
@@ -51,8 +52,23 @@ impl From<McpApprovalRequest> for ApprovalRequestPayload {
 
 pub type HostEventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+/// RAII guard guaranteeing `approval_id` is removed from `pending` even if the awaiting future
+/// is cancelled or dropped externally (e.g., HTTP disconnect or `notifications/cancelled`).
+struct PendingApprovalGuard<'a> {
+    pending: &'a StdMutex<HashMap<String, oneshot::Sender<bool>>>,
+    approval_id: String,
+}
+
+impl Drop for PendingApprovalGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&self.approval_id);
+        }
+    }
+}
+
 /// Suspends `Decision::Ask` requests on a `tokio::sync::oneshot` channel until the user responds
-/// in the UI modal or the 120-second timeout expires (auto-denying safely on timeout).
+/// in the UI modal or the 120-second timeout expires (auto-denying safely on timeout or headless mode).
 #[derive(Default)]
 pub struct ApprovalCoordinator {
     pending: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -71,6 +87,14 @@ impl ApprovalCoordinator {
         }
     }
 
+    /// Returns whether an interactive UI event emitter is connected.
+    pub fn has_emitter(&self) -> bool {
+        self.emitter
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
     /// Emits a named event through the registered host emitter, if connected.
     pub fn emit_host_event(&self, event: &str, payload: Value) {
         if let Ok(guard) = self.emitter.read() {
@@ -81,12 +105,33 @@ impl ApprovalCoordinator {
     }
 
     /// Suspends the caller until `respond(approval_id, approved)` is called or `timeout` elapses.
+    /// - Fast-fails immediately with `Rejected` when no interactive UI emitter is attached (e.g., headless `--mcp-stdio`).
+    /// - Rejects duplicate `approval_id` collisions instead of overwriting an existing pending request.
+    /// - Cleans up `pending` via an RAII Drop guard if the future is externally cancelled.
     pub async fn request_approval(
         &self,
         payload: ApprovalRequestPayload,
         timeout: Option<Duration>,
     ) -> McpApprovalOutcome {
-        let approval_id = payload.approval_id.clone();
+        let approval_id = payload.approval_id.trim().to_string();
+        if approval_id.is_empty() {
+            return McpApprovalOutcome::Rejected;
+        }
+
+        // In headless mode (no registered UI emitter), never hang 120s waiting for a nonexistent modal.
+        let emitter_fn = match self.emitter.read() {
+            Ok(guard) => match *guard {
+                Some(ref f) => Arc::clone(f),
+                None => {
+                    log::warn!(
+                        "Approval request {approval_id} rejected immediately: headless mode has no interactive UI emitter"
+                    );
+                    return McpApprovalOutcome::Rejected;
+                }
+            },
+            Err(_) => return McpApprovalOutcome::Rejected,
+        };
+
         let wait_duration = timeout.unwrap_or_else(|| {
             Duration::from_secs(if payload.timeout_sec > 0 {
                 payload.timeout_sec
@@ -96,23 +141,36 @@ impl ApprovalCoordinator {
         });
 
         let (tx, rx) = oneshot::channel::<bool>();
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.insert(approval_id.clone(), tx);
+        {
+            let Ok(mut guard) = self.pending.lock() else {
+                return McpApprovalOutcome::Rejected;
+            };
+            match guard.entry(approval_id.clone()) {
+                Entry::Occupied(_) => {
+                    log::warn!("Rejected duplicate approval_id collision: {approval_id}");
+                    return McpApprovalOutcome::Rejected;
+                }
+                Entry::Vacant(vacant) => {
+                    vacant.insert(tx);
+                }
+            }
         }
 
+        let _cleanup_guard = PendingApprovalGuard {
+            pending: &self.pending,
+            approval_id: approval_id.clone(),
+        };
+
         if let Ok(val) = serde_json::to_value(&payload) {
-            self.emit_host_event(PERMISSION_ASK_EVENT, val);
+            emitter_fn(PERMISSION_ASK_EVENT, val);
+        } else {
+            return McpApprovalOutcome::Rejected;
         }
 
         match tokio::time::timeout(wait_duration, rx).await {
             Ok(Ok(true)) => McpApprovalOutcome::ApprovedOnce,
             Ok(Ok(false)) | Ok(Err(_)) => McpApprovalOutcome::Rejected,
-            Err(_) => {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&approval_id);
-                }
-                McpApprovalOutcome::Timeout
-            }
+            Err(_) => McpApprovalOutcome::Timeout,
         }
     }
 
@@ -139,6 +197,7 @@ impl ApprovalCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn sample_req(id: &str) -> ApprovalRequestPayload {
         ApprovalRequestPayload {
@@ -158,8 +217,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_approval_coordinator_approve_reject_and_timeout() {
+    async fn test_headless_approval_fails_fast_without_waiting() {
+        let coord = ApprovalCoordinator::new();
+        let started = Instant::now();
+        let outcome = coord
+            .request_approval(sample_req("headless-1"), Some(Duration::from_secs(30)))
+            .await;
+        assert_eq!(outcome, McpApprovalOutcome::Rejected);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "headless approval should fail fast, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(coord.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_approval_coordinator_approve_reject_timeout_cancel_and_collision() {
         let coord = Arc::new(ApprovalCoordinator::new());
+        coord.set_emitter(Arc::new(|_ev, _payload| {}));
 
         // 1. Approve flow
         let c1 = Arc::clone(&coord);
@@ -168,8 +244,17 @@ mod tests {
                 .await
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 1b. Duplicate approval_id collision must fail fast without overwriting pending entry
+        let dup_outcome = coord
+            .request_approval(sample_req("appr-1"), Some(Duration::from_secs(5)))
+            .await;
+        assert_eq!(dup_outcome, McpApprovalOutcome::Rejected);
+        assert_eq!(coord.pending_count(), 1);
+
         coord.respond("appr-1", true).unwrap();
         assert_eq!(waiter.await.unwrap(), McpApprovalOutcome::ApprovedOnce);
+        assert_eq!(coord.pending_count(), 0);
 
         // 2. Reject flow
         let c2 = Arc::clone(&coord);
@@ -188,5 +273,17 @@ mod tests {
         assert_eq!(timed_out, McpApprovalOutcome::Timeout);
         assert_eq!(coord.pending_count(), 0);
         assert!(coord.respond("appr-3", true).is_err());
+
+        // 4. External cancellation / future drop MUST clean up pending map via Drop guard
+        let c4 = Arc::clone(&coord);
+        let cancelled = tokio::spawn(async move {
+            c4.request_approval(sample_req("appr-cancel"), Some(Duration::from_secs(30)))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(coord.pending_count(), 1);
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert_eq!(coord.pending_count(), 0);
     }
 }

@@ -13,4 +13,4 @@ pub use tunnel::{
     build_tls_client_config, InProcessSshTunnel, SshAuthMethod, SshForwardConfig,
     TlsIsolationConfig,
 };
-pub use vault::{LayeredSecretVault, SecretVault};
+pub use vault::{LayeredSecretVault, SecretVault, VaultBackendKind, VaultBackendStatus};

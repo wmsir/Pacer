@@ -198,6 +198,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
@@ -205,5 +207,7 @@ jobs:
           shared-key: pacergrip-ci-linux
       - name: Cargo check (workspace crates)
         run: cargo check --workspace --exclude pacergrip-app --all-targets
+      - name: Cargo clippy (workspace crates)
+        run: cargo clippy --workspace --exclude pacergrip-app --all-targets -- -D warnings
       - name: Cargo test (workspace crates)
         run: cargo test --workspace --exclude pacergrip-app
