@@ -512,7 +512,7 @@ pub async fn export_pacer_bundle_cmd(
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         write_atomic_restricted_file(&out_path, encoded.as_bytes()).map_err(|e| e.to_string())?;
-        let display = out_path.to_string_lossy().to_string();
+        let display = crate::commands::normalize_display_path(&out_path);
         Ok(ExportResultDto {
             path: display.clone(),
             count,

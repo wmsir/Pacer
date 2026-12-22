@@ -1,6 +1,6 @@
 [package]
 name = "pacer-ohos"
-version = "0.10.12"
+version = "0.10.13"
 edition = "2021"
 authors = ["fwpt.cn <admin@fwpt.cn>"]
 license = "PolyForm-Noncommercial-1.0.0"

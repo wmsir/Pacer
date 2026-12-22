@@ -3368,7 +3368,7 @@ pub async fn create_demo_sqlite_connection(
     let demo_path = state.storage_dir.join("demo_store.sqlite");
     create_demo_sqlite_db(&demo_path).await.map_err(map_err)?;
 
-    let path_str = demo_path.to_string_lossy().replace('\\', "/");
+    let path_str = normalize_display_path(&demo_path);
     let demo_id = "demo-sqlite-store".to_string();
     let target_project_id = project_id
         .filter(|s| !s.trim().is_empty())
@@ -4255,7 +4255,7 @@ pub async fn reveal_in_explorer_cmd(state: &AppState, path: String) -> Result<()
 
         #[cfg(target_os = "windows")]
         {
-            let win_path = target.to_string_lossy().replace('/', "\\");
+            let win_path = normalize_windows_shell_path(&target);
             let mut cmd = std::process::Command::new("explorer");
             if target.is_file() {
                 cmd.arg(format!("/select,{win_path}"));
@@ -4566,7 +4566,7 @@ fn sanitize_console_filename(raw: &str) -> String {
     }
 }
 
-fn normalize_display_path(p: &Path) -> String {
+pub(crate) fn normalize_display_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     if let Some(rest) = s.strip_prefix("//?/UNC/") {
         format!("//{rest}")
@@ -4575,6 +4575,11 @@ fn normalize_display_path(p: &Path) -> String {
     } else {
         s
     }
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_shell_path(p: &Path) -> String {
+    normalize_display_path(p).replace('/', "\\")
 }
 
 pub fn get_workspace_info_cmd(state: &AppState) -> WorkspaceInfoDto {
@@ -5928,7 +5933,7 @@ pub async fn local_drivers_open_dir_cmd(state: &AppState) -> Result<String, Stri
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            let win_path = dir_clone.to_string_lossy().replace('/', "\\");
+            let win_path = normalize_windows_shell_path(&dir_clone);
             std::process::Command::new("explorer")
                 .arg(&win_path)
                 .spawn()

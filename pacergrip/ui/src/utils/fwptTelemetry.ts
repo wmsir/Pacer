@@ -1,7 +1,7 @@
 import pkg from '../../package.json';
 
 const FWPT_DEVICE_PING_URL = 'https://fwpt.cn/api/v1/inquiry/device-ping';
-const APP_VERSION = pkg.version || '0.10.12';
+const APP_VERSION = pkg.version || '0.10.13';
 const DEVICE_ID_KEY = 'fwpt_device_id';
 const OPTOUT_KEY = 'fwpt_telemetry_optout';
 const HEARTBEAT_MS = 30 * 60 * 1000;

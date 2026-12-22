@@ -56,4 +56,14 @@ test('datagrip.css guarantees horizontal flex layout for CodeMirror gutters and 
   assert.match(css, /\.cm-host\s+\.cm-gutters\s*\{[^}]*display:\s*flex/s);
   assert.match(css, /\.cm-host\s+\.cm-gutter\s*\{[^}]*flex-direction:\s*column/s);
   assert.match(css, /\.cm-host\s+\.cm-content\.cm-lineWrapping\s*\{[^}]*white-space:\s*pre-wrap/s);
+  assert.match(css, /\.dropdown-menu\s*\{[^}]*max-height:\s*min\(/s, 'dropdown menus must clamp height to viewport');
+  assert.match(css, /@media\s*\(max-width:\s*1100px\)\s*\{\s*\.ide-header/s, 'header should stay single-row at 1280px+');
 });
+
+test('App.vue keeps header decluttered with workspace-tools popover and subbar overflow menu', () => {
+  const app = fs.readFileSync(path.join(uiRoot, 'src', 'App.vue'), 'utf8');
+  assert.match(app, /openMenu\s*===\s*'workspace-tools'/);
+  assert.match(app, /openMenu\s*===\s*'subbar-more'/);
+  assert.match(app, /role="toolbar"/);
+});
+

@@ -80,7 +80,7 @@ defineExpose({ scrollToActiveFile });
   <div style="display: flex; flex-direction: column; height: 100%; width: 100%">
     <div class="tw-header">
       <span class="tw-title" :title="t('toolFiles')">
-        <span class="tw-title-text">{{ t('toolFiles') }}</span>
+        <span class="tw-title-text">文件</span>
       </span>
       <div class="tw-actions">
         <button

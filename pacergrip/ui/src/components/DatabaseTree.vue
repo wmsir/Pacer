@@ -570,11 +570,11 @@ function closeContext() {
   <div style="display: flex; flex-direction: column; width: 100%; height: 100%" @click="closeContext">
     <div class="tw-header">
       <span class="tw-title" :title="t('toolDatabase')">
-        <span class="tw-title-text">{{ t('toolDatabase') }}</span>
+        <span class="tw-title-text">数据源</span>
       </span>
       <div class="tw-actions" @click.stop>
         <button class="icon-btn compact" :title="t('newConnection')" @click="emit('new-connection', activeProjectId)">
-          + 连接
+          + 新建
         </button>
         <button
           class="icon-btn compact"
@@ -587,10 +587,11 @@ function closeContext() {
           <button
             class="icon-btn compact"
             :class="{ active: moreMenuOpen }"
+            aria-label="更多数据库操作"
             title="更多数据库操作"
             @click="moreMenuOpen = !moreMenuOpen"
           >
-            更多 ▾
+            ···
           </button>
           <div v-if="moreMenuOpen" class="dropdown-menu align-right" style="min-width: 190px">
             <button class="dropdown-item" @click="moreMenuOpen = false; emit('new-project')">

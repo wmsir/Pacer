@@ -506,7 +506,17 @@ const leftWidth = ref<number>(Number(localStorage.getItem('pacergrip.leftWidth')
 const rightWidth = ref<number>(Number(localStorage.getItem('pacergrip.rightWidth')) || 286);
 const bottomHeight = ref<number>(Number(localStorage.getItem('pacergrip.bottomHeight')) || 270);
 const openMenu = ref<
-  'project' | 'file' | 'edit' | 'database' | 'tools' | 'help' | 'theme' | 'explain-plan' | null
+  | 'project'
+  | 'file'
+  | 'edit'
+  | 'database'
+  | 'tools'
+  | 'help'
+  | 'theme'
+  | 'workspace-tools'
+  | 'explain-plan'
+  | 'subbar-more'
+  | null
 >(null);
 const showDemoManual = ref<boolean>(localStorage.getItem('pacer.hideDemoManual') !== '1');
 const editorFontSize = ref<number>(
@@ -8953,7 +8963,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.12' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.13' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -9120,19 +9130,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Right Global Actions (Pure Text, Calm Hierarchy) -->
+      <!-- Right Global Actions (Decluttered, Calm Hierarchy) -->
       <div class="header-right">
-        <!-- Pacer & Third-Party Governance Pill & Workflow Progress Entry (Opt-in via Plugin Switch) -->
+        <!-- Official Account / Governance Platform Single Entry -->
         <template v-if="pacerClientPrefs.pluginEnabled">
           <template v-if="activeCustomGovernancePlugin">
-            <button
-              v-if="activeCustomPluginSession?.connected !== false"
-              class="header-toggle-btn pacer-header-wf-btn"
-              :title="`查看「${activeCustomGovernancePlugin.name}」工单列表与流程进度`"
-              @click="openPacerWorkflow('ALL')"
-            >
-              <span>流程进度</span>
-            </button>
             <button
               class="header-toggle-btn pacer-header-acct-btn"
               :title="
@@ -9159,76 +9161,126 @@ onBeforeUnmount(() => {
           </template>
           <template v-else-if="pacerSession?.connected && pacerSession.user">
             <button
-              class="header-toggle-btn pacer-header-wf-btn"
-              :class="{ 'has-pending': pacerPendingCount > 0 }"
-              title="打开 Pacer 审批与执行流程进度中心"
-              @click="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
-            >
-              <span v-if="pacerExecutingCount > 0" class="pacer-pulse-dot" title="有工单正在执行中" />
-              <span>流程进度</span>
-              <span v-if="pacerPendingCount > 0" class="pacer-nav-badge">
-                {{ pacerPendingCount > 99 ? '99+' : pacerPendingCount }}
-              </span>
-            </button>
-            <button
-              class="header-toggle-btn"
-              title="查看或热更新 Pacer 服务端数据库驱动状态（服务端热换驱动免重装客户端）"
-              @click="openPacerServerModal(null, null, 'drivers')"
-            >
-              <span>服务端驱动</span>
-            </button>
-            <button
               class="header-toggle-btn pacer-header-acct-btn"
-              :title="`已连接 Pacer 平台 (${pacerSession.serverUrl}) · 点击管理账号与托管同步`"
+              :class="{ 'has-pending': pacerPendingCount > 0 }"
+              :title="`已连接 Pacer 平台 (${pacerSession.serverUrl}) · 点击管理账号、云端配置备份与托管同步`"
               @click="openPacerServerModal(null, null, 'overview')"
             >
-              <span class="pacer-online-dot" />
+              <span v-if="pacerExecutingCount > 0" class="pacer-pulse-dot" title="有工单正在执行中" />
+              <span v-else class="pacer-online-dot" />
               <span class="pacer-acct-label">{{ pacerSession.user.realName || pacerSession.user.username }}</span>
+              <span v-if="pacerPendingCount > 0" class="pacer-nav-badge" title="待我审批工单">
+                {{ pacerPendingCount > 99 ? '99+' : pacerPendingCount }}
+              </span>
             </button>
           </template>
           <button
             v-else
             class="header-toggle-btn pacer-header-login-btn"
-            title="登录 Pacer 企业治理平台：本地连接校验审核、非生产免审留痕与流程进度追踪"
+            title="登录 FWPT 官方账号 / Pacer 平台：云端加密备份连接与密码、跨电脑一键同步及企业治理"
             @click="openPacerServerModal()"
           >
             <span>登录平台</span>
           </button>
         </template>
 
-        <button
-          class="header-toggle-btn"
-          :class="{ active: mcpStatus?.running }"
-          :title="
-            mcpStatus?.running
-              ? `AI MCP 服务运行中 (${mcpStatus.boundAddress || '127.0.0.1'}) · 点击管理高危策略与客户端接入`
-              : 'AI 大模型 MCP 模式与高危 SQL 安全策略中心'
-          "
-          @click="openMcpServerModal()"
-        >
-          <span v-if="mcpStatus?.running" class="pacer-online-dot" />
-          <span>AI MCP</span>
-        </button>
-
-        <button
-          class="header-toggle-btn"
-          title="管理本地驱动目录：导入官方 JDBC (.jar) 或选用系统 ODBC 驱动接管本地直连"
-          @click="openLocalDriversModal(null)"
-        >
-          本地驱动
-        </button>
-
-        <button
-          class="header-toggle-btn"
-          :title="
-            pacerClientPrefs.pluginEnabled
-              ? '治理平台插件中心：管理外部系统接入插件、非生产（SIT/UAT）免审留痕与一键提单默认值'
-              : '当前为纯独立客户端模式 · 点击打开治理平台插件中心'
-          "
-          @click="openPacerPluginHub('plugins')"
-        >
-          插件
-        </button>
+        <!-- Unified Workspace Tools Popover (AI MCP, Local Drivers, Plugins, Theme & Language) -->
+        <div class="menu-trigger" @click.stop>
+          <button
+            class="header-toggle-btn"
+            :class="{ active: openMenu === 'workspace-tools' || mcpStatus?.running }"
+            aria-haspopup="menu"
+            :aria-expanded="openMenu === 'workspace-tools'"
+            title="工作台扩展与外观设置（AI MCP、本地驱动、插件中心、主题与语言）"
+            @click="openMenu = openMenu === 'workspace-tools' ? null : 'workspace-tools'"
+          >
+            <span v-if="mcpStatus?.running" class="pacer-online-dot" title="AI MCP 服务运行中" />
+            <span>工作台</span>
+            <span style="opacity: 0.55; font-size: 10px">▾</span>
+          </button>
+          <div
+            v-if="openMenu === 'workspace-tools'"
+            class="dropdown-menu align-right workspace-tools-menu"
+          >
+            <button class="dropdown-item" @click="openMenu = null; openMcpServerModal()">
+              <span>AI MCP 服务与安全策略...</span>
+              <span class="shortcut-hint">{{ mcpStatus?.running ? '运行中' : '未启动' }}</span>
+            </button>
+            <button class="dropdown-item" @click="openMenu = null; openLocalDriversModal(null)">
+              <span>本地驱动目录 (JDBC / ODBC)...</span>
+              <span class="shortcut-hint">外置驱动</span>
+            </button>
+            <button class="dropdown-item" @click="openMenu = null; openPacerPluginHub('plugins')">
+              <span>治理平台插件与免审策略...</span>
+              <span class="shortcut-hint">{{ pacerClientPrefs.pluginEnabled ? '已启用' : '独立模式' }}</span>
+            </button>
+            <template v-if="pacerSession?.connected">
+              <button
+                class="dropdown-item"
+                @click="openMenu = null; openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
+              >
+                <span>审批与执行流程进度中心...</span>
+                <span v-if="pacerPendingCount > 0" class="shortcut-hint">待审 {{ pacerPendingCount }}</span>
+              </button>
+              <button
+                class="dropdown-item"
+                @click="openMenu = null; openPacerServerModal(null, null, 'drivers')"
+              >
+                <span>服务端驱动热更新状态...</span>
+              </button>
+            </template>
+            <div class="dropdown-sep" />
+            <div class="workspace-menu-section">
+              <span class="workspace-menu-label">外观</span>
+              <div class="workspace-theme-pills">
+                <button
+                  type="button"
+                  class="workspace-theme-pill"
+                  :class="{ active: theme === 'light' }"
+                  @click="applyTheme('light')"
+                >
+                  浅色
+                </button>
+                <button
+                  type="button"
+                  class="workspace-theme-pill"
+                  :class="{ active: theme === 'dark' }"
+                  @click="applyTheme('dark')"
+                >
+                  深色
+                </button>
+                <button
+                  type="button"
+                  class="workspace-theme-pill"
+                  :class="{ active: theme === 'eyecare' }"
+                  @click="applyTheme('eyecare')"
+                >
+                  护眼
+                </button>
+              </div>
+            </div>
+            <div class="workspace-menu-section">
+              <span class="workspace-menu-label">{{ t('langLabel') }}</span>
+              <select
+                class="lang-select-compact"
+                :title="t('langLabel')"
+                :aria-label="t('langLabel')"
+                :value="locale"
+                data-i18n-skip
+                @change="setLocale(($event.target as HTMLSelectElement).value)"
+              >
+                <option
+                  v-for="item in SUPPORTED_LOCALES"
+                  :key="item.code"
+                  :value="item.code"
+                  data-i18n-skip
+                >
+                  {{ item.nativeName }}
+                </option>
+              </select>
+            </div>
+          </div>
+        </div>
 
         <button
           class="header-toggle-btn"
@@ -9246,64 +9298,6 @@ onBeforeUnmount(() => {
         >
           右侧栏
         </button>
-
-        <div class="menu-trigger" @click.stop>
-          <button
-            class="header-toggle-btn"
-            :title="`切换界面外观（双击循环切换）`"
-            @click="openMenu = openMenu === 'theme' ? null : 'theme'"
-            @dblclick.stop="openMenu = null; cycleTheme()"
-          >
-            {{
-              theme === 'light'
-                ? '浅色'
-                : theme === 'dark'
-                  ? '深色'
-                  : '护眼'
-            }}
-          </button>
-          <div v-if="openMenu === 'theme'" class="dropdown-menu align-right" style="min-width: 175px">
-            <button class="dropdown-item" @click="openMenu = null; applyTheme('light')">
-              <span style="display: inline-flex; align-items: center; gap: 7px">
-                <span class="theme-swatch" style="background: #ffffff" />
-                <span>{{ t('themeLight') }}</span>
-              </span>
-              <span v-if="theme === 'light'" class="shortcut-hint">✓</span>
-            </button>
-            <button class="dropdown-item" @click="openMenu = null; applyTheme('dark')">
-              <span style="display: inline-flex; align-items: center; gap: 7px">
-                <span class="theme-swatch" style="background: #1c1c1e" />
-                <span>{{ t('themeDark') }}</span>
-              </span>
-              <span v-if="theme === 'dark'" class="shortcut-hint">✓</span>
-            </button>
-            <button class="dropdown-item" @click="openMenu = null; applyTheme('eyecare')">
-              <span style="display: inline-flex; align-items: center; gap: 7px">
-                <span class="theme-swatch" style="background: #dcece1" />
-                <span>{{ t('themeEyecare') }}</span>
-              </span>
-              <span v-if="theme === 'eyecare'" class="shortcut-hint">✓</span>
-            </button>
-          </div>
-        </div>
-
-        <select
-          class="lang-select-compact"
-          :title="t('langLabel')"
-          :aria-label="t('langLabel')"
-          :value="locale"
-          data-i18n-skip
-          @change="setLocale(($event.target as HTMLSelectElement).value)"
-        >
-          <option
-            v-for="item in SUPPORTED_LOCALES"
-            :key="item.code"
-            :value="item.code"
-            data-i18n-skip
-          >
-            {{ item.nativeName }}
-          </option>
-        </select>
 
         <button
           class="btn btn-primary btn-sm"
@@ -9846,42 +9840,21 @@ onBeforeUnmount(() => {
             </template>
           </div>
 
-          <div class="subbar-group subbar-right">
-            <template v-if="canUseGovernanceActions && !isMarkdownTab">
-              <button
-                class="icon-btn compact"
-                :disabled="busy || pacerQuickAuditing || !activeTab"
-                :title="
-                  activeCustomGovernancePlugin
-                    ? `使用「${activeCustomGovernancePlugin.name}」校验当前 SQL`
-                    : '使用已连接的治理平台规则引擎校验当前 SQL（支持任意本地直连与托管连接）'
-                "
-                @click="handleQuickServerAuditSql"
-              >
-                {{ pacerQuickAuditing ? '校验中...' : '校验 SQL' }}
-              </button>
-              <button
-                class="btn btn-sm"
-                style="color: var(--accent); border-color: rgba(0, 122, 255, 0.34); background: var(--accent-soft)"
-                :disabled="busy || pacerOneClickSubmitting || !activeTab"
-                :title="
-                  activeCustomGovernancePlugin
-                    ? `按插件配置自动填充默认参数并一键提交至「${activeCustomGovernancePlugin.name}」`
-                    : '自动填充默认变更说明/类型/回滚建议并一键提交审核（SIT/UAT 等非生产环境支持免审直通留痕）'
-                "
-                @click="handleOneClickSubmitAudit"
-              >
-                {{ pacerOneClickSubmitting ? '提交中...' : '⚡ 一键提审' }}
-              </button>
-              <button
-                class="icon-btn compact"
-                :disabled="busy || !activeTab"
-                title="打开带默认填充内容的 SQL 工单表单（可查看预检、Dry-Run 与审批路径后再提交）"
-                @click="openPacerTicketSubmit()"
-              >
-                工单表单
-              </button>
-            </template>
+          <div class="subbar-group subbar-right" role="toolbar" aria-label="编辑器快捷操作">
+            <button
+              v-if="canUseGovernanceActions && !isMarkdownTab"
+              class="btn btn-sm"
+              style="color: var(--accent); border-color: rgba(0, 122, 255, 0.34); background: var(--accent-soft)"
+              :disabled="busy || pacerOneClickSubmitting || !activeTab"
+              :title="
+                activeCustomGovernancePlugin
+                  ? `按插件配置自动填充默认参数并一键提交至「${activeCustomGovernancePlugin.name}」`
+                  : '自动填充默认变更说明/类型/回滚建议并一键提交审核（SIT/UAT 等非生产环境支持免审直通留痕）'
+              "
+              @click="handleOneClickSubmitAudit"
+            >
+              {{ pacerOneClickSubmitting ? '提交中...' : '⚡ 提审' }}
+            </button>
 
             <button
               v-if="!isMarkdownTab"
@@ -9900,7 +9873,7 @@ onBeforeUnmount(() => {
                 :title="`按当前数据源方言 (${activeExplainMeta.dialectLabel}) 在新控制台生成对应执行计划 SQL`"
                 @click="handleGenerateExplainPlan('standard', 'new-console')"
               >
-                <span>{{ t('genExplainPlanBtn') }}</span>
+                <span>执行计划</span>
                 <span class="explain-dialect-tag">{{ activeExplainMeta.dialectLabel }}</span>
               </button>
               <button
@@ -10041,61 +10014,96 @@ onBeforeUnmount(() => {
             </div>
 
             <button
-              class="icon-btn compact"
-              :disabled="!activeTab"
-              title="将当前选中或光标所在的 SQL 添加到指定文档（附用途描述）"
-              @click="handleArchiveEditorSql"
-            >
-              存入文档
-            </button>
-
-            <button
-              class="icon-btn compact"
-              :class="{ active: Boolean(splitTab) }"
-              title="开启 / 关闭右侧分屏对比编辑器"
-              @click="toggleSplitEditor"
-            >
-              分屏
-            </button>
-
-            <span
-              v-if="astAnalysis"
-              class="pill"
-              :class="
-                astAnalysis.overallKind === 'READ_ONLY'
-                  ? 'pill-dev'
-                  : astAnalysis.overallKind === 'WRITE_DML'
-                    ? 'pill-test'
-                    : 'pill-prod'
-              "
-              style="cursor: pointer"
-              title="点击查看 SQL 静态检查详情"
-              @click="openServiceTab('problems')"
-            >
-              {{ astAnalysis.overallKind }}
-              <template
-                v-if="astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
-              >
-                · {{ astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) }} 项提示
-              </template>
-            </span>
-
-            <button
-              v-if="activeTab.path || consoleScratchPaths[activeTab.id]"
-              class="icon-btn compact"
-              title="在文件树中定位当前文件"
-              @click="locateFileInTreeByPath(activeTab.path || consoleScratchPaths[activeTab.id])"
-            >
-              定位
-            </button>
-
-            <button
               class="btn btn-sm"
               :disabled="!isTabDirty(activeTab) && Boolean(activeTab.path)"
               @click="saveActiveTab(false)"
             >
               {{ t('btnSave') }}
             </button>
+
+            <div class="menu-trigger" @click.stop>
+              <button
+                type="button"
+                class="icon-btn compact subbar-more-btn"
+                :class="{ active: openMenu === 'subbar-more' || Boolean(splitTab) }"
+                aria-label="更多编辑器操作"
+                aria-haspopup="menu"
+                :aria-expanded="openMenu === 'subbar-more'"
+                title="更多编辑器操作（存入文档、分屏对比、定位文件、SQL 静态检查）"
+                @click="openMenu = openMenu === 'subbar-more' ? null : 'subbar-more'"
+              >
+                <span>···</span>
+                <span
+                  v-if="astAnalysis && astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
+                  class="subbar-warn-dot"
+                  title="存在 SQL 静态检查提示"
+                />
+              </button>
+              <div
+                v-if="openMenu === 'subbar-more'"
+                class="dropdown-menu align-right"
+                style="min-width: 220px"
+              >
+                <button
+                  class="dropdown-item"
+                  :disabled="!activeTab"
+                  @click="openMenu = null; handleArchiveEditorSql()"
+                >
+                  <span>存入 SQL / 文档...</span>
+                </button>
+                <button
+                  class="dropdown-item"
+                  @click="openMenu = null; toggleSplitEditor()"
+                >
+                  <span>{{ splitTab ? '关闭右侧分屏对比' : '开启右侧分屏对比' }}</span>
+                  <span v-if="splitTab" class="shortcut-hint">✓</span>
+                </button>
+                <button
+                  v-if="activeTab.path || consoleScratchPaths[activeTab.id]"
+                  class="dropdown-item"
+                  @click="
+                    openMenu = null;
+                    locateFileInTreeByPath(activeTab.path || consoleScratchPaths[activeTab.id]);
+                  "
+                >
+                  <span>在文件树中定位当前文件</span>
+                </button>
+                <template v-if="astAnalysis">
+                  <div class="dropdown-sep" />
+                  <button
+                    class="dropdown-item"
+                    @click="openMenu = null; openServiceTab('problems')"
+                  >
+                    <span>SQL 静态检查详情</span>
+                    <span class="shortcut-hint">
+                      {{ astAnalysis.overallKind }}
+                      <template
+                        v-if="astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
+                      >
+                        · {{ astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) }} 提示
+                      </template>
+                    </span>
+                  </button>
+                </template>
+                <template v-if="canUseGovernanceActions && !isMarkdownTab">
+                  <div class="dropdown-sep" />
+                  <button
+                    class="dropdown-item"
+                    :disabled="busy || pacerQuickAuditing || !activeTab"
+                    @click="openMenu = null; handleQuickServerAuditSql()"
+                  >
+                    <span>{{ pacerQuickAuditing ? '校验中...' : '服务端规则校验 SQL' }}</span>
+                  </button>
+                  <button
+                    class="dropdown-item"
+                    :disabled="busy || !activeTab"
+                    @click="openMenu = null; openPacerTicketSubmit()"
+                  >
+                    <span>打开完整 SQL 工单表单...</span>
+                  </button>
+                </template>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -11099,10 +11107,10 @@ onBeforeUnmount(() => {
           <span class="status-divider" />
         </template>
 
-        <!-- Cursor Position & Selection -->
+        <!-- Cursor Position, Total Lines & Selection -->
         <button
           class="status-widget"
-          title="光标位置与选区统计"
+          title="光标位置、总行数与选区统计"
           @click="editorRef?.focus()"
         >
           {{
@@ -11111,6 +11119,7 @@ onBeforeUnmount(() => {
               col: activeTab.cursor.col,
             })
           }}
+          · {{ t('statusTotalLines', { count: activeTab.cursor.lineCount }) }}
           <template v-if="activeTab.cursor.selectedChars > 0">
             ·
             {{
@@ -11122,25 +11131,18 @@ onBeforeUnmount(() => {
           </template>
         </button>
 
-        <span class="status-divider" />
-
-        <!-- Total Line Count -->
-        <span class="status-widget" style="cursor: default" title="文档总行数">
-          {{ t('statusTotalLines', { count: activeTab.cursor.lineCount }) }}
-        </span>
-
-        <span class="status-divider" />
+        <span class="status-divider status-secondary" />
 
         <!-- Byte Size -->
-        <span class="status-widget" style="cursor: default" title="文件字节大小">
+        <span class="status-widget status-secondary" style="cursor: default" title="文件字节大小">
           {{ formatBytes(activeTab.byteSize) }}
         </span>
 
-        <span class="status-divider" />
+        <span class="status-divider status-secondary" />
 
         <!-- Line Ending Toggle -->
         <button
-          class="status-widget"
+          class="status-widget status-secondary"
           title="点击切换行尾换行符 (CRLF / LF)"
           @click="toggleLineEndingQuick"
         >
@@ -11158,10 +11160,10 @@ onBeforeUnmount(() => {
           {{ activeTab.encoding }}
         </button>
 
-        <span class="status-divider" />
+        <span class="status-divider status-secondary" />
 
         <!-- Indentation -->
-        <span class="status-widget" style="cursor: default">
+        <span class="status-widget status-secondary" style="cursor: default">
           {{ t('statusSpaces') }}
         </span>
 
@@ -11177,11 +11179,11 @@ onBeforeUnmount(() => {
           {{ stopScriptOnError ? t('statusStopOnError') : t('statusContinueOnError') }}
         </button>
 
-        <span class="status-divider" />
+        <span class="status-divider status-compact-hide" />
 
         <!-- INSERT Column Inlay Hints Toggle -->
         <button
-          class="status-widget"
+          class="status-widget status-compact-hide"
           :style="editorInsertHints ? { color: 'var(--accent)', fontWeight: 600 } : undefined"
           title="点击开启/关闭 INSERT 语句值前的字段名内联提示"
           @click="toggleEditorInsertHints"
@@ -11201,11 +11203,11 @@ onBeforeUnmount(() => {
           {{ editorWordWrap ? t('statusWrapOn') : t('statusWrapOff') }}
         </button>
 
-        <span class="status-divider" />
+        <span class="status-divider status-compact-hide" />
 
         <!-- Font Size Widget -->
         <button
-          class="status-widget"
+          class="status-widget status-compact-hide"
           :title="`编辑器字号（${keymap.getDisplay('zoomIn')} / ${keymap.getDisplay('zoomOut')} 调整，点击重置 13px）`"
           @click="setEditorFontSize(13)"
         >
@@ -11219,11 +11221,11 @@ onBeforeUnmount(() => {
           {{ activeDialectLabel }}
         </span>
 
-        <span class="status-divider" />
+        <span class="status-divider status-secondary" />
 
         <!-- Read-Only Toggle -->
         <button
-          class="status-widget"
+          class="status-widget status-secondary"
           title="点击切换当前标签页只读/可写状态"
           @click="activeTab.readOnly = !activeTab.readOnly"
         >
@@ -11243,7 +11245,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.12'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.13'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -11251,7 +11253,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.12' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.13' }}</span>
         </button>
       </div>
     </footer>
@@ -11434,7 +11436,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.12'"
+      :current-version="workspaceInfo?.appVersion || '0.10.13'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"
