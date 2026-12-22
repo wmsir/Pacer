@@ -2089,6 +2089,39 @@ const activeTab = computed<EditorTab | null>(
   () => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0] ?? null,
 );
 
+function cleanDisplayPath(raw: string | null | undefined): string {
+  if (!raw) return '';
+  let s = raw.replace(/\\/g, '/');
+  if (s.startsWith('//?/UNC/')) {
+    s = `//${s.slice('//?/UNC/'.length)}`;
+  } else if (s.startsWith('//?/')) {
+    s = s.slice('//?/'.length);
+  }
+  return s;
+}
+
+function formatSubbarPathLabel(tab: EditorTab): string {
+  const opened = cleanDisplayPath(tab.path);
+  if (opened) {
+    const parts = opened.split('/').filter(Boolean);
+    return parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : opened;
+  }
+  const scratch = cleanDisplayPath(consoleScratchPaths[tab.id]);
+  if (scratch) {
+    const fileName = scratch.split('/').filter(Boolean).pop() || tab.title;
+    return `临时脚本 · ${fileName}`;
+  }
+  return `临时控制台（${keymap.getDisplay('saveFile')} 保存）`;
+}
+
+function formatSubbarPathTitle(tab: EditorTab): string {
+  return (
+    cleanDisplayPath(tab.path) ||
+    cleanDisplayPath(consoleScratchPaths[tab.id]) ||
+    `临时查询控制台（按 ${keymap.getDisplay('saveFile')} 可保存为 .sql / .md）`
+  );
+}
+
 function resolveValidProfileId(preferredId?: string | null): string {
   if (preferredId && connections.value.some((c) => c.id === preferredId)) {
     return preferredId;
@@ -8920,7 +8953,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.11' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.12' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -9795,20 +9828,20 @@ onBeforeUnmount(() => {
             </template>
 
             <template v-else-if="!activeTab.cursor.selectedText.trim()">
+              <button
+                class="subbar-run-btn"
+                :disabled="busy || !activeProfile"
+                :title="`${t('runCurrent')} (${keymap.getDisplay('runCurrent')})`"
+                @click="runActiveEditor(false)"
+              >
+                <span>▶</span>
+                <span>{{ t('runShort') }}</span>
+              </button>
               <span
                 class="subbar-path-hint"
-                :title="
-                  activeTab.path ||
-                  consoleScratchPaths[activeTab.id] ||
-                  `临时查询控制台（按 ${keymap.getDisplay('saveFile')} 可保存为 .sql / .md）`
-                "
+                :title="formatSubbarPathTitle(activeTab)"
               >
-                {{
-                  activeTab.path ||
-                  (consoleScratchPaths[activeTab.id]
-                    ? `临时脚本: ${consoleScratchPaths[activeTab.id]}`
-                    : `临时查询控制台（${keymap.getDisplay('saveFile')} 保存）`)
-                }}
+                {{ formatSubbarPathLabel(activeTab) }}
               </span>
             </template>
           </div>
@@ -11210,7 +11243,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.7'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.12'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -11218,7 +11251,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.7' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.12' }}</span>
         </button>
       </div>
     </footer>
@@ -11401,7 +11434,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.11'"
+      :current-version="workspaceInfo?.appVersion || '0.10.12'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"

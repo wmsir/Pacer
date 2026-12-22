@@ -4567,7 +4567,14 @@ fn sanitize_console_filename(raw: &str) -> String {
 }
 
 fn normalize_display_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
+    let s = p.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        s
+    }
 }
 
 pub fn get_workspace_info_cmd(state: &AppState) -> WorkspaceInfoDto {
