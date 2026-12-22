@@ -68,6 +68,8 @@ const emit = defineEmits<{
   (e: 'import-dbeaver', projectId?: string): void;
   (e: 'export-dbeaver-profile', profile: ConnectionProfile): void;
   (e: 'export-dbeaver-project', project: WorkspaceProject): void;
+  (e: 'export-pacer-project', project: WorkspaceProject): void;
+  (e: 'export-pacer-profile', profile: ConnectionProfile): void;
   (e: 'init-demo', projectId?: string): void;
   (e: 'toggle-profile', profile: ConnectionProfile): void;
   (e: 'toggle-database', profile: ConnectionProfile, dbName: string): void;
@@ -1301,6 +1303,9 @@ function closeContext() {
         <button class="dropdown-item" @click="emit('import-dbeaver', ctxMenu.project.id)">
           <span>导入 DBeaver 连接到此项目...</span>
         </button>
+        <button class="dropdown-item" @click="emit('export-pacer-project', ctxMenu.project)">
+          <span>导出此项目给其他电脑使用 (.pacer-conn)...</span>
+        </button>
         <button class="dropdown-item" @click="emit('export-dbeaver-project', ctxMenu.project)">
           <span>导出此项目数据源给 DBeaver (.dbp)...</span>
         </button>
@@ -1415,6 +1420,9 @@ function closeContext() {
         </button>
         <button class="dropdown-item" @click="emit('duplicate-profile', ctxMenu.profile)">
           <span>复制数据源配置...</span>
+        </button>
+        <button class="dropdown-item" @click="emit('export-pacer-profile', ctxMenu.profile)">
+          <span>导出此连接给其他电脑使用 (.pacer-conn)...</span>
         </button>
         <button class="dropdown-item" @click="emit('export-dbeaver-profile', ctxMenu.profile)">
           <span>导出此账号配置给 DBeaver (.dbp)...</span>

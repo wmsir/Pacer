@@ -33,6 +33,7 @@ import {
   exportDbeaverDbp,
   exportDbeaverFolder,
   exportDbeaverJson,
+  exportPacerBundle,
   exportQueryToFile,
   exportSqlDump,
   extractStatementAtCursor,
@@ -47,6 +48,7 @@ import {
   getWorkspaceInfo,
   importDbeaverPath,
   importDbeaverText,
+  importPacerBundle,
   installOhosClipboardBridge,
   isHybridServerProxyProfile,
   isOhosRuntime,
@@ -72,12 +74,15 @@ import {
   openExternalUrl,
   openTextFile,
   pacerAuditCheck,
+  pacerCloudBackupMeta,
+  pacerCloudBackupUpload,
   pacerCustomPluginInvoke,
   pacerGetClientPrefs,
   pacerGetNonProdPolicy,
   pacerGetSession,
   pacerPendingApprovals,
   pacerRecordChange,
+  pacerSaveClientPrefs,
   pacerSubmitTicket,
   pacerSyncInstances,
   pacerTicketWorkbench,
@@ -87,6 +92,7 @@ import {
   pickQueryExportPath,
   pickSaveDbeaverDbpPath,
   pickSaveFilePath,
+  pickSavePacerBundlePath,
   pickSaveSqlDumpPath,
   pickSaveXlsxPath,
   pickSqlScriptFile,
@@ -105,6 +111,8 @@ import {
   syncOhosWindowTheme,
   testConnection,
   toggleHistoryPin,
+  toggleWindowFullscreen,
+  type CloudBackupRestoreResultDto,
   type ColumnMeta,
   type ConnectionDraft,
   type ConnectionProfile,
@@ -1729,12 +1737,66 @@ async function handlePacerAuthenticated(payload: {
     payload.localMatchCount > 0
       ? `（检测到 ${payload.localMatchCount} 个本地直连可升级为托管连接）`
       : '';
+  const cloudMeta = await pacerCloudBackupMeta().catch(() => null);
+  const localDirectCount = connections.value.filter((c) => !isPacerManagedProfile(c)).length;
+
+  if (cloudMeta?.exists && cloudMeta.connectionCount > 0 && localDirectCount === 0) {
+    pacerServerModalNotice.value = `欢迎回来，${who}！检测到您的官方账号在云端备份了 ${cloudMeta.connectionCount} 个数据库连接（含 ${cloudMeta.credentialCount} 条凭据），点击下方「从云端同步到本机」即可立即使用。`;
+    pacerServerModalOpen.value = true;
+    showToast(
+      `欢迎回来，${who}！检测到云端有 ${cloudMeta.connectionCount} 个连接备份，可一键恢复到本机`,
+      'info',
+    );
+    setStatus(`已登录官方账号 · 检测到云端 ${cloudMeta.connectionCount} 个连接备份可一键恢复`);
+    return;
+  }
+
+  const cloudHint =
+    cloudMeta?.exists && cloudMeta.connectionCount > 0
+      ? `；云端已有 ${cloudMeta.connectionCount} 个连接备份`
+      : '';
   showToast(
-    `欢迎回来，${who}！已同步 ${payload.syncedCount} 个 Pacer 托管数据源${matchNote}`,
+    `欢迎回来，${who}！已同步 ${payload.syncedCount} 个托管数据源${matchNote}${cloudHint}`,
     'info',
   );
-  setStatus(`已连接 Pacer 企业治理平台 · 同步 ${payload.syncedCount} 个托管数据源`);
+  setStatus(`已连接平台账号 · 同步 ${payload.syncedCount} 个托管数据源${cloudHint}`);
   pacerServerModalOpen.value = false;
+}
+
+async function handleCloudBackupRestored(payload: CloudBackupRestoreResultDto) {
+  await refreshProjectsAndConnections();
+  const r = payload.result;
+  if (!selectedProfileId.value && connections.value.length > 0) {
+    selectedProfileId.value = connections.value[0].id;
+    if (activeTab.value && !activeTab.value.profileId) {
+      activeTab.value.profileId = connections.value[0].id;
+    }
+  }
+  const summary = `已从云端恢复 ${r.importedConnections + r.updatedConnections} 个数据库连接（新增 ${r.importedConnections}、更新 ${r.updatedConnections}，含 ${r.importedCredentials} 条凭据）`;
+  showToast(summary, 'info');
+  setStatus(summary);
+  for (const w of r.warnings) {
+    appendLog(w, 'warn');
+  }
+}
+
+async function handleToggleAutoCloudBackup(enabled: boolean) {
+  const nextPrefs: PacerClientPrefsDto = {
+    ...pacerClientPrefs.value,
+    autoCloudBackup: enabled,
+  };
+  pacerClientPrefs.value = nextPrefs;
+  try {
+    pacerClientPrefs.value = await pacerSaveClientPrefs(nextPrefs);
+    showToast(
+      enabled
+        ? '已开启自动云同步：后续保存/修改本地连接将自动加密备份到官方账号云端'
+        : '已关闭自动云同步（仍可随时手动点击备份或同步）',
+      'info',
+    );
+  } catch (err) {
+    showToast(`保存云同步设置失败: ${parsePacerError(err).message}`, 'error');
+  }
 }
 
 async function handlePacerSyncInstances() {
@@ -3448,6 +3510,15 @@ async function handleSaveConnection(
     if (closeAfter) {
       activeModal.value = 'none';
     }
+    if (pacerSession.value?.connected && pacerClientPrefs.value.autoCloudBackup) {
+      void pacerCloudBackupUpload(null, true)
+        .then((meta) => {
+          setStatus(`已保存数据源「${saved.name}」并自动同步至云端（v${meta.revision}）`);
+        })
+        .catch(() => {
+          // Non-fatal: manual cloud backup remains available in Account modal
+        });
+    }
   } catch (err) {
     const msg = String(err);
     setStatus(`保存数据源失败: ${msg}`, true);
@@ -3730,6 +3801,94 @@ async function handleExportProjectToDbeaver(project: WorkspaceProject) {
   }
   const safe = project.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
   await handleExportDbeaverDbp(true, ids, `${safe || 'project'}-dbeaver.dbp`);
+}
+
+async function handleExportPacerBundle(
+  includePasswords = true,
+  passphrase = '',
+  profileIds?: string[],
+  defaultName = 'pacer-connections.pacer-conn',
+) {
+  busy.value = true;
+  try {
+    const savePath = await pickSavePacerBundlePath(defaultName);
+    if (!savePath) return;
+    const res = await exportPacerBundle(savePath, includePasswords, passphrase, profileIds);
+    const encTip = passphrase.trim()
+      ? '已口令加密'
+      : res.includedPasswords
+        ? '含用户名与密码，跨机导入即可直接使用'
+        : '不含密码';
+    const msg = `已导出 ${res.count} 个连接到 Pacer 跨机连接包（${encTip}）-> ${res.path}`;
+    setStatus(msg);
+    showToast(`已导出 ${res.count} 个连接到跨机连接包（${encTip}）`, 'info');
+    pushProjectLog({
+      projectId: activeProjectId.value,
+      profileName: '跨机连接包导出',
+      level: 'success',
+      summary: `已导出 ${res.count} 个数据源 (${encTip})`,
+      detail: res.path,
+    });
+  } catch (err) {
+    const msg = `导出 Pacer 连接包失败: ${String(err)}`;
+    setStatus(msg, true);
+    showToast(msg, 'error');
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function handleImportPacerBundle(
+  path: string,
+  passphrase = '',
+  mergeMode: 'merge' | 'replace' = 'merge',
+) {
+  busy.value = true;
+  try {
+    const res = await importPacerBundle(path, passphrase, mergeMode);
+    await refreshProjectsAndConnections();
+    if (!selectedProfileId.value && connections.value.length > 0) {
+      selectedProfileId.value = connections.value[0].id;
+      if (activeTab.value && !activeTab.value.profileId) {
+        activeTab.value.profileId = connections.value[0].id;
+      }
+    }
+    const msg = `已导入 Pacer 连接包：新增 ${res.importedConnections} 个、更新 ${res.updatedConnections} 个连接，恢复 ${res.importedCredentials} 条账号密码，现可直接连接使用`;
+    setStatus(msg);
+    showToast(msg, 'info');
+    pushProjectLog({
+      projectId: activeProjectId.value,
+      profileName: '跨机连接包导入',
+      level: 'success',
+      summary: msg,
+      detail: res.warnings.length > 0 ? res.warnings.join('\n') : path,
+    });
+    activeModal.value = 'none';
+  } catch (err) {
+    const raw = String(err);
+    const msg = raw.includes('PASSPHRASE_REQUIRED')
+      ? '该连接包已加密，请输入导出时设置的传输加密口令后再导入'
+      : `导入 Pacer 连接包失败: ${raw}`;
+    setStatus(msg, true);
+    showToast(msg, 'error');
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function handleExportSingleProfileToPacerBundle(profile: ConnectionProfile) {
+  const safe = profile.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
+  await handleExportPacerBundle(true, '', [profile.id], `${safe || 'connection'}.pacer-conn`);
+}
+
+async function handleExportProjectToPacerBundle(project: WorkspaceProject) {
+  const ids = connectionsInProjectById(project.id).map((c) => c.id);
+  if (ids.length === 0) {
+    setStatus(`项目「${project.name}」暂无数据源可导出`, true);
+    return;
+  }
+  const safe = project.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
+  await handleExportPacerBundle(true, '', ids, `${safe || 'project'}.pacer-conn`);
 }
 
 // ==================== Table Actions ====================
@@ -7598,6 +7757,60 @@ function onGlobalKeyup(e: KeyboardEvent) {
   }
 }
 
+const isWindowFullscreen = ref(false);
+const savedPanelSnapshotBeforeMax = ref<{
+  left: 'database' | 'files' | 'snippets' | null;
+  right: 'files' | 'structure' | 'extensions' | null;
+  bottom: boolean;
+} | null>(null);
+
+async function handleToggleFullscreen() {
+  try {
+    const next = await toggleWindowFullscreen();
+    isWindowFullscreen.value = next;
+    setStatus(next ? '已进入全屏模式（再按 F11 退出）' : '已退出全屏模式');
+  } catch (err) {
+    setStatus(`切换全屏模式失败: ${String(err)}`, true);
+  }
+}
+
+function handleToggleMaximizeEditor() {
+  const anyPanelOpen = leftTool.value !== null || rightTool.value !== null || bottomVisible.value;
+  if (anyPanelOpen) {
+    savedPanelSnapshotBeforeMax.value = {
+      left: leftTool.value,
+      right: rightTool.value,
+      bottom: bottomVisible.value,
+    };
+    leftTool.value = null;
+    rightTool.value = null;
+    bottomVisible.value = false;
+    setEditorCollapsed(false);
+    setStatus(`已隐藏全部工具窗口，最大化编辑器（再按 ${keymap.getDisplay('maximizeEditor')} 恢复）`);
+  } else {
+    const prev = savedPanelSnapshotBeforeMax.value;
+    leftTool.value = prev?.left ?? 'database';
+    rightTool.value = prev?.right ?? null;
+    bottomVisible.value = prev?.bottom ?? true;
+    savedPanelSnapshotBeforeMax.value = null;
+    setStatus('已恢复工具窗口布局');
+  }
+}
+
+async function handleRefreshActiveSchema() {
+  const prof = activeProfile.value;
+  if (!prof) {
+    setStatus('请先选择目标数据源后再刷新架构', true);
+    return;
+  }
+  await loadDatabasesForProfile(prof, false);
+  const db = activeTab.value?.dbName || selectedDbName.value;
+  if (db) {
+    await loadTablesForDb(prof, db);
+  }
+  setStatus(`已刷新数据源「${prof.name}」${db ? ` / ${db}` : ''} 架构缓存`);
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== 'Shift') {
     otherKeyDuringShift = true;
@@ -7613,7 +7826,26 @@ function onGlobalKeydown(e: KeyboardEvent) {
   const mod = e.ctrlKey || e.metaKey;
   const keyLow = e.key.toLowerCase();
 
-  // Close current SQL / file editor tab (configurable + IDEA Ctrl+F4 fallback)
+  // DataGrip / IDEA Full Screen (F11 on Win/Linux; Ctrl+Cmd+F / Cmd+Option+F on macOS)
+  if (
+    matchesCombo(e, keymap.getCombo('toggleFullscreen')) ||
+    (IS_MAC && e.ctrlKey && e.metaKey && !e.altKey && !e.shiftKey && e.code === 'KeyF')
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    void handleToggleFullscreen();
+    return;
+  }
+
+  // DataGrip / IDEA Hide All Tool Windows / Maximize Editor (Ctrl+Shift+F12)
+  if (matchesCombo(e, keymap.getCombo('maximizeEditor'))) {
+    e.preventDefault();
+    e.stopPropagation();
+    handleToggleMaximizeEditor();
+    return;
+  }
+
+  // Close current SQL / file editor tab (DataGrip/IDEA default: Ctrl+F4 on Win/Linux, Cmd+W on macOS)
   if (matchesCombo(e, keymap.getCombo('closeTab')) || (mod && e.key === 'F4')) {
     e.preventDefault();
     e.stopPropagation();
@@ -7633,7 +7865,8 @@ function onGlobalKeydown(e: KeyboardEvent) {
 
   if (
     matchesCombo(e, keymap.getCombo('searchEverywhere')) ||
-    (mod && e.shiftKey && keyLow === 'a')
+    (mod && e.shiftKey && keyLow === 'a') ||
+    (mod && !e.altKey && !e.shiftKey && (keyLow === 'n' || keyLow === 'e') && keymap.activePreset.value === 'idea')
   ) {
     e.preventDefault();
     activeModal.value = activeModal.value === 'search' ? 'none' : 'search';
@@ -7648,6 +7881,12 @@ function onGlobalKeydown(e: KeyboardEvent) {
     e.preventDefault();
     e.stopPropagation();
     openDataSourcesDialog(true);
+    return;
+  }
+
+  if (matchesCombo(e, keymap.getCombo('refreshSchema'))) {
+    e.preventDefault();
+    void handleRefreshActiveSchema();
     return;
   }
 
@@ -7711,7 +7950,16 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return;
   }
 
-  if (matchesCombo(e, keymap.getCombo('toggleBottomPanel'))) {
+  if (matchesCombo(e, keymap.getCombo('toggleStructurePanel'))) {
+    e.preventDefault();
+    rightTool.value = rightTool.value === 'structure' ? null : 'structure';
+    return;
+  }
+
+  if (
+    matchesCombo(e, keymap.getCombo('toggleBottomPanel')) ||
+    (e.altKey && !mod && !e.shiftKey && e.code === 'Digit4' && keymap.activePreset.value === 'idea')
+  ) {
     e.preventDefault();
     toggleBottomMinimize();
     return;
@@ -7764,7 +8012,10 @@ function onGlobalKeydown(e: KeyboardEvent) {
       void runActiveEditor(true);
       return;
     }
-    if (matchesCombo(e, keymap.getCombo('explainSql'))) {
+    if (
+      matchesCombo(e, keymap.getCombo('explainSql')) ||
+      (mod && e.altKey && e.shiftKey && e.code === 'KeyE')
+    ) {
       e.preventDefault();
       void runExplainActive();
       return;
@@ -8477,7 +8728,10 @@ onBeforeUnmount(() => {
               </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; activeModal = 'import'">
-                <span>{{ t('importDbeaver') }}</span>
+                <span>跨电脑导出 / 导入连接包 (.pacer-conn / DBeaver)...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openPacerServerModal(null, null, 'overview')">
+                <span>{{ pacerSession?.connected ? '官方账号云端备份与跨机同步...' : '登录官方账号备份 / 同步连接...' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -8537,8 +8791,16 @@ onBeforeUnmount(() => {
                 <span class="shortcut-hint">{{ keymap.getDisplay('searchEverywhere') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('keymap')">
-                <span>快捷键配置...</span>
+                <span>快捷键配置 (DataGrip / IDEA)...</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('openKeymap') }}</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; handleToggleFullscreen()">
+                <span>{{ isWindowFullscreen ? '退出全屏模式' : '切换窗口全屏模式' }}</span>
+                <span class="shortcut-hint">{{ keymap.getDisplay('toggleFullscreen') }}</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; handleToggleMaximizeEditor()">
+                <span>隐藏全部工具窗口 / 最大化编辑器</span>
+                <span class="shortcut-hint">{{ keymap.getDisplay('maximizeEditor') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('templates')">
                 <span>SQL 缩写模板 (sel + Tab)...</span>
@@ -8642,7 +8904,7 @@ onBeforeUnmount(() => {
             </button>
             <div v-if="openMenu === 'help'" class="dropdown-menu">
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('keymap')">
-                <span>快捷键配置...</span>
+                <span>快捷键配置 (DataGrip / IDEA)...</span>
                 <span class="shortcut-hint">{{ keymap.getDisplay('openKeymap') }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; openShortcutsModal('templates')">
@@ -8658,7 +8920,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.7' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.11' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -9090,6 +9352,8 @@ onBeforeUnmount(() => {
           @move-profile-project="handleMoveProfileProject"
           @new-connection="openConnectionModal(null, $event)"
           @import-dbeaver="openImportModalForProject($event)"
+          @export-pacer-profile="handleExportSingleProfileToPacerBundle"
+          @export-pacer-project="handleExportProjectToPacerBundle"
           @export-dbeaver-profile="handleExportSingleProfileToDbeaver"
           @export-dbeaver-project="handleExportProjectToDbeaver"
           @init-demo="handleInitDemoSqlite($event)"
@@ -11005,6 +11269,8 @@ onBeforeUnmount(() => {
       @export-dbeaver-dbp="handleExportDbeaverDbp"
       @export-dbeaver-folder="handleExportDbeaverFolder"
       @export-connections-xlsx="handleExportConnectionsXlsx"
+      @export-pacer-bundle="handleExportPacerBundle"
+      @import-pacer-bundle="handleImportPacerBundle"
       @test-profile-result="handleModalTestResult"
       @reload-encoding="handleReloadEncoding"
       @convert-encoding="handleConvertEncoding"
@@ -11135,7 +11401,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.7'"
+      :current-version="workspaceInfo?.appVersion || '0.10.11'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"
@@ -11154,11 +11420,14 @@ onBeforeUnmount(() => {
       :initial-section="pacerServerModalSection"
       :preset-server="pacerServerPreset"
       :saved-servers="pacerClientPrefs.savedServers"
+      :auto-cloud-backup="Boolean(pacerClientPrefs.autoCloudBackup)"
       @close="pacerServerModalOpen = false"
       @authenticated="handlePacerAuthenticated"
       @synced="handlePacerSynced"
       @logged-out="handlePacerLoggedOut"
       @drivers-updated="handleServerDriversUpdated"
+      @cloud-restored="handleCloudBackupRestored"
+      @toggle-auto-cloud-backup="handleToggleAutoCloudBackup"
       @open-workflow="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
       @open-plugin-hub="openPacerPluginHub('plugins')"
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"

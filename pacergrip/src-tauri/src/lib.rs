@@ -504,6 +504,13 @@ pub fn run() {
             commands::approval::permission_save_connection_policy,
             commands::audit::audit_search_history,
             commands::audit::audit_generate_least_privilege_sql,
+            commands::export_pacer_bundle_cmd,
+            commands::inspect_pacer_bundle_cmd,
+            commands::import_pacer_bundle_cmd,
+            commands::pacer_cloud_backup_meta_cmd,
+            commands::pacer_cloud_backup_upload_cmd,
+            commands::pacer_cloud_backup_restore_cmd,
+            commands::pacer_cloud_backup_delete_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

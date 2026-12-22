@@ -1379,3 +1379,75 @@ pub async fn mcp_apply_preset(
 ) -> Result<rt::McpStatusDto, String> {
     rt::mcp_apply_preset_cmd(&state, preset).await
 }
+
+// ============================================================================
+// Portable Cross-PC Connection Bundle (.pacer-conn) & FWPT Cloud Backup Sync
+// ============================================================================
+
+#[tauri::command]
+pub async fn export_pacer_bundle_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    include_passwords: Option<bool>,
+    passphrase: Option<String>,
+    profile_ids: Option<Vec<String>>,
+) -> Result<ExportResultDto, String> {
+    pacer_runtime::cloud_backup::export_pacer_bundle_cmd(
+        &state,
+        path,
+        include_passwords,
+        passphrase,
+        profile_ids,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn inspect_pacer_bundle_cmd(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<pacer_runtime::cloud_backup::PortableBundleInspectDto, String> {
+    pacer_runtime::cloud_backup::inspect_pacer_bundle_cmd(&state, path).await
+}
+
+#[tauri::command]
+pub async fn import_pacer_bundle_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    passphrase: Option<String>,
+    merge_mode: Option<String>,
+) -> Result<pacer_runtime::cloud_backup::PortableBundleImportResultDto, String> {
+    pacer_runtime::cloud_backup::import_pacer_bundle_cmd(&state, path, passphrase, merge_mode).await
+}
+
+#[tauri::command]
+pub async fn pacer_cloud_backup_meta_cmd(
+    state: State<'_, AppState>,
+) -> Result<pacer_client::ClientBackupMetaDto, String> {
+    pacer_runtime::cloud_backup::pacer_cloud_backup_meta_cmd(&state).await
+}
+
+#[tauri::command]
+pub async fn pacer_cloud_backup_upload_cmd(
+    state: State<'_, AppState>,
+    passphrase: Option<String>,
+    include_passwords: Option<bool>,
+) -> Result<pacer_client::ClientBackupMetaDto, String> {
+    pacer_runtime::cloud_backup::pacer_cloud_backup_upload_cmd(&state, passphrase, include_passwords)
+        .await
+}
+
+#[tauri::command]
+pub async fn pacer_cloud_backup_restore_cmd(
+    state: State<'_, AppState>,
+    passphrase: Option<String>,
+    merge_mode: Option<String>,
+) -> Result<pacer_runtime::cloud_backup::CloudBackupRestoreResultDto, String> {
+    pacer_runtime::cloud_backup::pacer_cloud_backup_restore_cmd(&state, passphrase, merge_mode)
+        .await
+}
+
+#[tauri::command]
+pub async fn pacer_cloud_backup_delete_cmd(state: State<'_, AppState>) -> Result<bool, String> {
+    pacer_runtime::cloud_backup::pacer_cloud_backup_delete_cmd(&state).await
+}

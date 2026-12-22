@@ -36,6 +36,9 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  moveLineDown,
+  moveLineUp,
+  toggleBlockComment,
   toggleLineComment,
 } from '@codemirror/commands';
 import {
@@ -1633,6 +1636,28 @@ function emitCursorTelemetry(state: EditorState) {
   });
 }
 
+function toggleSelectionCase(v: EditorView): boolean {
+  const tr = v.state.changeByRange((range) => {
+    let from = range.from;
+    let to = range.to;
+    if (from === to) {
+      const word = v.state.wordAt(from);
+      if (!word) return { range };
+      from = word.from;
+      to = word.to;
+    }
+    const text = v.state.sliceDoc(from, to);
+    const hasLower = text !== text.toUpperCase();
+    const replaced = hasLower ? text.toUpperCase() : text.toLowerCase();
+    return {
+      changes: { from, to, insert: replaced },
+      range: EditorSelection.range(from, from + replaced.length),
+    };
+  });
+  v.dispatch(tr);
+  return true;
+}
+
 function buildCustomKeymapExtension() {
   const b = userKeymap.bindings;
   const entries: Array<{ key: string; run: (v: EditorView) => boolean }> = [];
@@ -1661,8 +1686,13 @@ function buildCustomKeymapExtension() {
     return true;
   });
   add(b.toggleComment, toggleLineComment);
+  add(b.toggleBlockComment, toggleBlockComment);
   add(b.duplicateLine, copyLineDown);
   add(b.deleteLine, deleteLine);
+  add(b.toggleCase, toggleSelectionCase);
+  add(b.moveLineUp, moveLineUp);
+  add(b.moveLineDown, moveLineDown);
+  add(b.findInFile, openSearchPanel);
   add(b.findReplace, openSearchPanel);
   return keymap.of(entries);
 }

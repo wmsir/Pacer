@@ -15,16 +15,16 @@ const MAX_PACER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DRIVER_JAR_BYTES: u64 = 64 * 1024 * 1024;
 
 use crate::types::{
-    AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, ClientChangeRecordRequest,
-    DbSchemaDetailDto, DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto,
-    EnterpriseProvidersDto, LoginRequest, LoginResponse, MaskingRuleDto,
-    NonProdGovernancePolicyDto, PacerInstance, PageResultDto, PendingApprovalDto, PublicConfigDto,
-    QrLoginDto, RescheduleTicketRequest, ResubmitTicketRequest, RoutingPreviewRequest,
-    SaveInstancePayload, ServerDriverBindRequest, ServerDriverOverviewDto,
-    ServerDriverReloadResultDto, ServerDriverTestRequest, ServerDriverTestResultDto,
-    ServerDriverUploadResultDto, SqlAuditCheckRequest, SqlQueryRequest, SqlQueryResultDto,
-    SqlTicketDto, SubmitTicketRequest, TestConnectionParamsRequest, TestConnectionResultDto,
-    TicketOperationLogDto, TicketStatusCountsDto, TicketWorkbenchItemDto,
+    AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, ClientBackupDownloadDto,
+    ClientBackupMetaDto, ClientBackupUploadRequest, ClientChangeRecordRequest, DbSchemaDetailDto,
+    DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto, EnterpriseProvidersDto,
+    LoginRequest, LoginResponse, MaskingRuleDto, NonProdGovernancePolicyDto, PacerInstance,
+    PageResultDto, PendingApprovalDto, PublicConfigDto, QrLoginDto, RescheduleTicketRequest,
+    ResubmitTicketRequest, RoutingPreviewRequest, SaveInstancePayload, ServerDriverBindRequest,
+    ServerDriverOverviewDto, ServerDriverReloadResultDto, ServerDriverTestRequest,
+    ServerDriverTestResultDto, ServerDriverUploadResultDto, SqlAuditCheckRequest, SqlQueryRequest,
+    SqlQueryResultDto, SqlTicketDto, SubmitTicketRequest, TestConnectionParamsRequest,
+    TestConnectionResultDto, TicketOperationLogDto, TicketStatusCountsDto, TicketWorkbenchItemDto,
     TicketWorkbenchResponseDto, UserInfoDto,
 };
 
@@ -1218,6 +1218,42 @@ impl PacerClient {
             self.prepare(Method::POST, "/api/v1/drivers/test")
                 .timeout(Duration::from_secs(30))
                 .json(&payload)
+        })
+        .await
+    }
+
+    pub async fn get_client_backup_meta(&self) -> CoreResult<ClientBackupMetaDto> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::GET, "/api/v1/user/client-backup/meta")
+                .timeout(Duration::from_secs(20))
+        })
+        .await
+    }
+
+    pub async fn upload_client_backup(
+        &self,
+        req: &ClientBackupUploadRequest,
+    ) -> CoreResult<ClientBackupMetaDto> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::PUT, "/api/v1/user/client-backup")
+                .timeout(Duration::from_secs(45))
+                .json(req)
+        })
+        .await
+    }
+
+    pub async fn download_client_backup(&self) -> CoreResult<ClientBackupDownloadDto> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::GET, "/api/v1/user/client-backup")
+                .timeout(Duration::from_secs(45))
+        })
+        .await
+    }
+
+    pub async fn delete_client_backup(&self) -> CoreResult<serde_json::Value> {
+        self.send_json_with_refresh(|| {
+            self.prepare(Method::DELETE, "/api/v1/user/client-backup")
+                .timeout(Duration::from_secs(20))
         })
         .await
     }

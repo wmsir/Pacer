@@ -7,6 +7,7 @@ import {
   getHybridProxyInfo,
   getLocalDriverBadgeInfo,
   getPacerManagedInfo,
+  inspectPacerBundle,
   isNativeRuntime,
   isServerProxiedProfile,
   listDatabasesDraft,
@@ -17,6 +18,7 @@ import {
   pickDbeaverFolder,
   pickDbeaverImportFile,
   pickDirectoryToMount,
+  pickPacerBundleFile,
   testConnectionDraft,
   type ConnectionDraft,
   type ConnectionOptionsConfig,
@@ -29,6 +31,7 @@ import {
   type LocalDriverOverviewDto,
   type LocalDriverOverrideMode,
   type PacerSessionDto,
+  type PortableBundleInspectDto,
   type ProjectDraft,
   type RiskLevel,
   type SshTunnelConfig,
@@ -183,6 +186,8 @@ const emit = defineEmits<{
   (e: 'export-dbeaver-dbp', includePasswords: boolean): void;
   (e: 'export-dbeaver-folder', includePasswords: boolean): void;
   (e: 'export-connections-xlsx', includePasswords: boolean): void;
+  (e: 'export-pacer-bundle', includePasswords: boolean, passphrase: string): void;
+  (e: 'import-pacer-bundle', path: string, passphrase: string, mergeMode: 'merge' | 'replace'): void;
   (e: 'test-profile-result', profileId: string, ok: boolean, message: string, latencyMs?: number): void;
   (e: 'reload-encoding', encoding: string): void;
   (e: 'convert-encoding', encoding: string, hasBom: boolean, lineEnding: 'CRLF' | 'LF'): void;
@@ -1695,7 +1700,42 @@ async function browseDbeaverFolder() {
   }
 }
 
-const exportIncludePasswords = ref(false);
+const exportIncludePasswords = ref(true);
+
+// Cross-PC Pacer Portable Bundle (.pacer-conn) State
+const pacerBundleIncludePasswords = ref(true);
+const pacerBundleExportPass = ref('');
+const pacerBundleImportPath = ref('');
+const pacerBundleImportPass = ref('');
+const pacerBundleMergeMode = ref<'merge' | 'replace'>('merge');
+const inspectedPacerBundle = ref<PortableBundleInspectDto | null>(null);
+const inspectingPacerBundle = ref(false);
+
+async function browsePacerBundleFile() {
+  try {
+    const picked = await pickPacerBundleFile();
+    if (!picked) return;
+    pacerBundleImportPath.value = picked;
+    pacerBundleImportPass.value = '';
+    inspectingPacerBundle.value = true;
+    try {
+      inspectedPacerBundle.value = await inspectPacerBundle(picked);
+    } catch (err) {
+      inspectedPacerBundle.value = null;
+      emit('notify', String(err));
+    } finally {
+      inspectingPacerBundle.value = false;
+    }
+  } catch (err) {
+    emit('notify', String(err));
+  }
+}
+
+function submitImportPacerBundle() {
+  const path = pacerBundleImportPath.value.trim();
+  if (!path) return;
+  emit('import-pacer-bundle', path, pacerBundleImportPass.value, pacerBundleMergeMode.value);
+}
 
 async function copyExportedJson() {
   if (!props.exportedJson) return;
@@ -3536,6 +3576,129 @@ function runImportLiveTemplates() {
       <div class="modal-header">
         <span>{{ t('importModalTitle') }}</span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
+      </div>
+
+      <!-- Cross-PC Pacer Connection Bundle (.pacer-conn): Direct Export & Import -->
+      <div
+        style="
+          margin-bottom: 14px;
+          padding: 12px 14px;
+          border-radius: 10px;
+          border: 1px solid var(--border);
+          background: var(--bg-chrome);
+        "
+      >
+        <div
+          style="
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 8px;
+          "
+        >
+          <span style="font-size: 12.5px; font-weight: 600">
+            跨电脑迁移：导出 / 导入 Pacer 连接包 (.pacer-conn)
+          </span>
+          <span class="pill pill-dev">换电脑导入即可直接连接使用</span>
+        </div>
+
+        <div style="font-size: 11.5px; color: var(--text-secondary); margin-bottom: 8px">
+          完整包含项目分组、主机端口、架构筛选、连接选项、用户名及密码（含跳板机密码），导出单个文件复制到另一台电脑即可一键导入直连。
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px">
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer">
+            <input v-model="pacerBundleIncludePasswords" type="checkbox" />
+            <span>包含用户名与密码凭据（默认开启）</span>
+          </label>
+          <input
+            v-model="pacerBundleExportPass"
+            type="password"
+            autocomplete="off"
+            class="field"
+            style="flex: 1; min-width: 190px; font-size: 11.5px; padding: 4px 8px"
+            placeholder="可选：设置文件传输加密口令（留空则新电脑免密一键导入）"
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="busy"
+            @click="emit('export-pacer-bundle', pacerBundleIncludePasswords, pacerBundleExportPass)"
+          >
+            导出 Pacer 连接包 (.pacer-conn)
+          </button>
+        </div>
+
+        <div
+          style="
+            border-top: 1px solid var(--border-subtle);
+            padding-top: 9px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+          "
+        >
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+            <input
+              v-model="pacerBundleImportPath"
+              class="field"
+              style="flex: 1; min-width: 220px; font-size: 11.5px; padding: 4px 8px"
+              placeholder="选择其他电脑导出的 .pacer-conn 连接包..."
+            />
+            <button type="button" class="btn btn-sm" :disabled="busy || inspectingPacerBundle" @click="browsePacerBundleFile">
+              {{ inspectingPacerBundle ? '读取中...' : '选择连接包' }}
+            </button>
+            <select v-model="pacerBundleMergeMode" class="field" style="width: auto; font-size: 11.5px; padding: 4px 8px">
+              <option value="merge">合并导入（保留本机已有）</option>
+              <option value="replace">覆盖全部本地连接</option>
+            </select>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="busy || !pacerBundleImportPath.trim()"
+              @click="submitImportPacerBundle"
+            >
+              立即导入并使用
+            </button>
+          </div>
+
+          <div
+            v-if="inspectedPacerBundle"
+            style="
+              display: flex;
+              flex-wrap: wrap;
+              align-items: center;
+              gap: 6px;
+              font-size: 11.5px;
+              color: var(--text-secondary);
+            "
+          >
+            <span class="pill" :class="inspectedPacerBundle.encrypted ? 'pill-test' : 'pill-dev'">
+              {{ inspectedPacerBundle.encrypted ? '已设置传输加密口令' : '免密直连包' }}
+            </span>
+            <template v-if="!inspectedPacerBundle.encrypted">
+              <span>
+                含 {{ inspectedPacerBundle.projectCount }} 个项目、{{ inspectedPacerBundle.connectionCount }} 个连接、{{ inspectedPacerBundle.credentialCount }} 条凭据
+              </span>
+              <span v-if="inspectedPacerBundle.deviceName">· 来自 {{ inspectedPacerBundle.deviceName }}</span>
+            </template>
+            <template v-else>
+              <span>请在下方输入导出时设置的传输加密口令以解密导入</span>
+            </template>
+          </div>
+
+          <input
+            v-if="inspectedPacerBundle?.encrypted || pacerBundleImportPass"
+            v-model="pacerBundleImportPass"
+            type="password"
+            autocomplete="off"
+            class="field"
+            style="max-width: 340px; font-size: 11.5px; padding: 4px 8px"
+            placeholder="输入导出连接包时设置的加密口令..."
+          />
+        </div>
       </div>
 
       <!-- Auto-Discovered Local DBeaver Workspaces -->

@@ -1588,6 +1588,108 @@ async fn dispatch_command(
             let a: A = parse_args(payload_json)?;
             to_value(commands::mcp_apply_preset_cmd(state, a.preset).await?)
         }
+        "export_pacer_bundle_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                path: String,
+                #[serde(default)]
+                include_passwords: Option<bool>,
+                #[serde(default)]
+                passphrase: Option<String>,
+                #[serde(default)]
+                profile_ids: Option<Vec<String>>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::cloud_backup::export_pacer_bundle_cmd(
+                    state,
+                    a.path,
+                    a.include_passwords,
+                    a.passphrase,
+                    a.profile_ids,
+                )
+                .await?,
+            )
+        }
+        "inspect_pacer_bundle_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                path: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::cloud_backup::inspect_pacer_bundle_cmd(state, a.path).await?)
+        }
+        "import_pacer_bundle_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                path: String,
+                #[serde(default)]
+                passphrase: Option<String>,
+                #[serde(default)]
+                merge_mode: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::cloud_backup::import_pacer_bundle_cmd(
+                    state,
+                    a.path,
+                    a.passphrase,
+                    a.merge_mode,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_cloud_backup_meta_cmd" => {
+            to_value(crate::cloud_backup::pacer_cloud_backup_meta_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_cloud_backup_upload_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                passphrase: Option<String>,
+                #[serde(default)]
+                include_passwords: Option<bool>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::cloud_backup::pacer_cloud_backup_upload_cmd(
+                    state,
+                    a.passphrase,
+                    a.include_passwords,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_cloud_backup_restore_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                passphrase: Option<String>,
+                #[serde(default)]
+                merge_mode: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::cloud_backup::pacer_cloud_backup_restore_cmd(
+                    state,
+                    a.passphrase,
+                    a.merge_mode,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_cloud_backup_delete_cmd" => {
+            to_value(crate::cloud_backup::pacer_cloud_backup_delete_cmd(state).await?)
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

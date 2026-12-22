@@ -79,6 +79,8 @@ pub struct PacerClientPrefsDto {
     pub local_instance_bindings: HashMap<String, i64>,
     #[serde(default)]
     pub saved_servers: Vec<SavedGovernanceServer>,
+    #[serde(default)]
+    pub auto_cloud_backup: bool,
 }
 
 impl Default for PacerClientPrefsDto {
@@ -91,6 +93,7 @@ impl Default for PacerClientPrefsDto {
             one_click_skip_modal_non_prod: true,
             local_instance_bindings: HashMap::new(),
             saved_servers: Vec::new(),
+            auto_cloud_backup: false,
         }
     }
 }

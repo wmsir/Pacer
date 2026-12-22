@@ -791,8 +791,23 @@ export async function pickSaveFilePath(defaultPath?: string): Promise<string | n
 
 export async function pickDbeaverImportFile(): Promise<string | null> {
   return pickViaBackendDialog('openFile', undefined, [
-    { name: 'DBeaver Connections (JSON / DBP / ZIP / XML)', extensions: ['json', 'dbp', 'zip', 'xml'] },
+    { name: 'Pacer / DBeaver Connections', extensions: ['pacer-conn', 'json', 'dbp', 'zip', 'xml'] },
     { name: '所有文件', extensions: ['*'] },
+  ]);
+}
+
+export async function pickPacerBundleFile(): Promise<string | null> {
+  return pickViaBackendDialog('openFile', undefined, [
+    { name: 'Pacer 连接迁移包 (.pacer-conn)', extensions: ['pacer-conn', 'json'] },
+    { name: '所有文件', extensions: ['*'] },
+  ]);
+}
+
+export async function pickSavePacerBundlePath(
+  defaultPath = 'pacer-connections.pacer-conn',
+): Promise<string | null> {
+  return pickViaBackendDialog('saveFile', defaultPath, [
+    { name: 'Pacer 连接迁移包 (.pacer-conn)', extensions: ['pacer-conn'] },
   ]);
 }
 
@@ -2060,6 +2075,7 @@ export interface PacerClientPrefsDto {
   oneClickSkipModalNonProd: boolean;
   localInstanceBindings: Record<string, number>;
   savedServers: SavedGovernanceServer[];
+  autoCloudBackup?: boolean;
 }
 
 export interface NonProdGovernancePolicyDto {
@@ -3343,4 +3359,139 @@ export async function auditGenerateLeastPrivilegeSql(
     dialect: dialect ?? null,
     database: database ?? null,
   });
+}
+
+// ============================================================================
+// Portable Cross-PC Connection Bundle (.pacer-conn) & FWPT Cloud Backup Sync
+// ============================================================================
+
+export interface PortableBundleInspectDto {
+  format: string;
+  encrypted: boolean;
+  includeCredentials: boolean;
+  exportedAt?: string | null;
+  deviceName?: string | null;
+  appVersion?: string | null;
+  projectCount: number;
+  connectionCount: number;
+  credentialCount: number;
+  connectionNames: string[];
+}
+
+export interface PortableBundleImportResultDto {
+  importedProjects: number;
+  importedConnections: number;
+  updatedConnections: number;
+  importedCredentials: number;
+  warnings: string[];
+  profiles: ConnectionProfile[];
+}
+
+export interface ClientBackupMetaDto {
+  exists: boolean;
+  formatVersion: number;
+  payloadSha256?: string | null;
+  deviceName?: string | null;
+  appVersion?: string | null;
+  projectCount: number;
+  connectionCount: number;
+  credentialCount: number;
+  hasSyncPassphrase: boolean;
+  revision: number;
+  updatedAt?: string | null;
+}
+
+export interface CloudBackupRestoreResultDto {
+  meta: ClientBackupMetaDto;
+  result: PortableBundleImportResultDto;
+}
+
+export async function exportPacerBundle(
+  path: string,
+  includePasswords = true,
+  passphrase?: string | null,
+  profileIds?: string[],
+): Promise<ExportResultDto> {
+  assertTauri();
+  const res = await invoke<ExportResultDto>('export_pacer_bundle_cmd', {
+    path,
+    includePasswords,
+    passphrase: passphrase?.trim() || null,
+    profileIds: profileIds && profileIds.length > 0 ? profileIds : null,
+  });
+  await commitOhosSavedFileIfNeeded(path);
+  return res;
+}
+
+export async function inspectPacerBundle(path: string): Promise<PortableBundleInspectDto> {
+  assertTauri();
+  return invoke('inspect_pacer_bundle_cmd', { path });
+}
+
+export async function importPacerBundle(
+  path: string,
+  passphrase?: string | null,
+  mergeMode: 'merge' | 'replace' = 'merge',
+): Promise<PortableBundleImportResultDto> {
+  assertTauri();
+  return invoke('import_pacer_bundle_cmd', {
+    path,
+    passphrase: passphrase?.trim() || null,
+    mergeMode,
+  });
+}
+
+export async function pacerCloudBackupMeta(): Promise<ClientBackupMetaDto> {
+  assertTauri();
+  return invoke('pacer_cloud_backup_meta_cmd');
+}
+
+export async function pacerCloudBackupUpload(
+  passphrase?: string | null,
+  includePasswords = true,
+): Promise<ClientBackupMetaDto> {
+  assertTauri();
+  return invoke('pacer_cloud_backup_upload_cmd', {
+    passphrase: passphrase?.trim() || null,
+    includePasswords,
+  });
+}
+
+export async function pacerCloudBackupRestore(
+  passphrase?: string | null,
+  mergeMode: 'merge' | 'replace' = 'merge',
+): Promise<CloudBackupRestoreResultDto> {
+  assertTauri();
+  return invoke('pacer_cloud_backup_restore_cmd', {
+    passphrase: passphrase?.trim() || null,
+    mergeMode,
+  });
+}
+
+export async function pacerCloudBackupDelete(): Promise<boolean> {
+  assertTauri();
+  return invoke('pacer_cloud_backup_delete_cmd');
+}
+
+export async function toggleWindowFullscreen(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      const current = await win.isFullscreen();
+      await win.setFullscreen(!current);
+      return !current;
+    } catch {
+      // Fall through to DOM Fullscreen API
+    }
+  }
+  if (typeof document !== 'undefined') {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+      return false;
+    }
+    await document.documentElement.requestFullscreen().catch(() => {});
+    return Boolean(document.fullscreenElement);
+  }
+  return false;
 }

@@ -18,6 +18,8 @@ export type ShortcutActionId =
   | 'reopenTab'
   | 'prevTab'
   | 'nextTab'
+  | 'toggleFullscreen'
+  | 'maximizeEditor'
   | 'openFile'
   | 'saveFile'
   | 'saveFileAs'
@@ -25,12 +27,19 @@ export type ShortcutActionId =
   | 'locateFile'
   | 'openDataSources'
   | 'openKeymap'
+  | 'refreshSchema'
   | 'toggleDbPanel'
   | 'toggleFilesPanel'
+  | 'toggleStructurePanel'
   | 'toggleBottomPanel'
   | 'toggleComment'
+  | 'toggleBlockComment'
   | 'duplicateLine'
   | 'deleteLine'
+  | 'toggleCase'
+  | 'moveLineUp'
+  | 'moveLineDown'
+  | 'findInFile'
   | 'findReplace'
   | 'zoomIn'
   | 'zoomOut'
@@ -96,14 +105,14 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
     category: 'tabs',
     labelZh: '新建 SQL 查询控制台',
     labelEn: 'New Query Console',
-    defaultCombo: 'Ctrl+N',
+    defaultCombo: 'Ctrl+Shift+L',
   },
   {
     id: 'closeTab',
     category: 'tabs',
     labelZh: '关闭当前 SQL / 文件标签页',
     labelEn: 'Close Active Editor Tab',
-    defaultCombo: 'Ctrl+W',
+    defaultCombo: IS_MAC ? 'Ctrl+W' : 'Ctrl+F4',
   },
   {
     id: 'reopenTab',
@@ -125,6 +134,20 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
     labelZh: '切换到右侧标签页',
     labelEn: 'Select Next Tab',
     defaultCombo: 'Alt+ArrowRight',
+  },
+  {
+    id: 'toggleFullscreen',
+    category: 'tabs',
+    labelZh: '切换窗口全屏模式 (Full Screen)',
+    labelEn: 'Toggle Full Screen',
+    defaultCombo: IS_MAC ? 'Ctrl+Alt+F' : 'F11',
+  },
+  {
+    id: 'maximizeEditor',
+    category: 'tabs',
+    labelZh: '隐藏全部工具窗口 / 编辑器最大化',
+    labelEn: 'Hide All Tool Windows / Maximize Editor',
+    defaultCombo: 'Ctrl+Shift+F12',
   },
   {
     id: 'openFile',
@@ -150,9 +173,9 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
   {
     id: 'searchEverywhere',
     category: 'files',
-    labelZh: '随处搜索 / 查找操作',
-    labelEn: 'Search Everywhere',
-    defaultCombo: 'Ctrl+K',
+    labelZh: '随处搜索 / 查找操作 (Find Action)',
+    labelEn: 'Search Everywhere / Find Action',
+    defaultCombo: 'Ctrl+Shift+A',
   },
   {
     id: 'locateFile',
@@ -171,30 +194,44 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
   {
     id: 'openKeymap',
     category: 'files',
-    labelZh: '打开快捷键配置 (Keymap)',
+    labelZh: '打开快捷键配置 (Settings / Keymap)',
     labelEn: 'Open Keymap Settings',
-    defaultCombo: 'Ctrl+,',
+    defaultCombo: IS_MAC ? 'Ctrl+,' : 'Ctrl+Alt+S',
+  },
+  {
+    id: 'refreshSchema',
+    category: 'files',
+    labelZh: '刷新当前数据源 / 同步架构 (Synchronize)',
+    labelEn: 'Refresh Data Source / Schema',
+    defaultCombo: 'Ctrl+Alt+Y',
   },
   {
     id: 'toggleDbPanel',
     category: 'panels',
-    labelZh: '显示/隐藏 数据库资源管理器',
+    labelZh: '显示/隐藏 数据库资源管理器 (Database)',
     labelEn: 'Toggle Database Tool Window',
     defaultCombo: 'Alt+1',
   },
   {
     id: 'toggleFilesPanel',
     category: 'panels',
-    labelZh: '显示/隐藏 本地文件与脚本',
+    labelZh: '显示/隐藏 本地文件与脚本 (Files)',
     labelEn: 'Toggle Files Tool Window',
     defaultCombo: 'Alt+2',
   },
   {
+    id: 'toggleStructurePanel',
+    category: 'panels',
+    labelZh: '显示/隐藏 表结构检查器 (Structure)',
+    labelEn: 'Toggle Structure Tool Window',
+    defaultCombo: 'Alt+7',
+  },
+  {
     id: 'toggleBottomPanel',
     category: 'panels',
-    labelZh: '显示/隐藏 结果集与控制台',
+    labelZh: '显示/隐藏 结果集与服务面板 (Services)',
     labelEn: 'Toggle Services & Results Panel',
-    defaultCombo: 'Alt+4',
+    defaultCombo: 'Alt+8',
   },
   {
     id: 'toggleComment',
@@ -202,6 +239,13 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
     labelZh: '注释 / 取消注释当前行',
     labelEn: 'Toggle Line Comment',
     defaultCombo: 'Ctrl+/',
+  },
+  {
+    id: 'toggleBlockComment',
+    category: 'editor',
+    labelZh: '块注释 / 取消块注释 (/* ... */)',
+    labelEn: 'Toggle Block Comment',
+    defaultCombo: 'Ctrl+Shift+/',
   },
   {
     id: 'duplicateLine',
@@ -218,9 +262,37 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
     defaultCombo: 'Ctrl+Y',
   },
   {
+    id: 'toggleCase',
+    category: 'editor',
+    labelZh: '切换选中文本大小写 (Toggle Case)',
+    labelEn: 'Toggle Case (UPPER / lower)',
+    defaultCombo: 'Ctrl+Shift+U',
+  },
+  {
+    id: 'moveLineUp',
+    category: 'editor',
+    labelZh: '向上移动当前行',
+    labelEn: 'Move Line Up',
+    defaultCombo: 'Alt+Shift+ArrowUp',
+  },
+  {
+    id: 'moveLineDown',
+    category: 'editor',
+    labelZh: '向下移动当前行',
+    labelEn: 'Move Line Down',
+    defaultCombo: 'Alt+Shift+ArrowDown',
+  },
+  {
+    id: 'findInFile',
+    category: 'editor',
+    labelZh: '文档内查找 (Find)',
+    labelEn: 'Find in Editor',
+    defaultCombo: 'Ctrl+F',
+  },
+  {
     id: 'findReplace',
     category: 'editor',
-    labelZh: '文档内查找与替换',
+    labelZh: '文档内查找与替换 (Replace)',
     labelEn: 'Find & Replace in Editor',
     defaultCombo: 'Ctrl+R',
   },
@@ -254,24 +326,33 @@ export const KEYMAP_PRESETS: Record<'idea' | 'vscode', Record<ShortcutActionId, 
     cancelQuery: 'Ctrl+F2',
     explainSql: 'Ctrl+Alt+E',
     formatSql: 'Ctrl+Alt+L',
-    newConsole: 'Ctrl+N',
-    closeTab: 'Ctrl+W',
+    newConsole: 'Ctrl+Shift+L',
+    closeTab: IS_MAC ? 'Ctrl+W' : 'Ctrl+F4',
     reopenTab: 'Ctrl+Shift+T',
     prevTab: 'Alt+ArrowLeft',
     nextTab: 'Alt+ArrowRight',
+    toggleFullscreen: IS_MAC ? 'Ctrl+Alt+F' : 'F11',
+    maximizeEditor: 'Ctrl+Shift+F12',
     openFile: 'Ctrl+O',
     saveFile: 'Ctrl+S',
     saveFileAs: 'Ctrl+Shift+S',
-    searchEverywhere: 'Ctrl+K',
+    searchEverywhere: 'Ctrl+Shift+A',
     locateFile: 'Alt+F1',
     openDataSources: IS_MAC ? 'Ctrl+;' : 'Ctrl+Alt+Shift+S',
-    openKeymap: 'Ctrl+,',
+    openKeymap: IS_MAC ? 'Ctrl+,' : 'Ctrl+Alt+S',
+    refreshSchema: 'Ctrl+Alt+Y',
     toggleDbPanel: 'Alt+1',
     toggleFilesPanel: 'Alt+2',
-    toggleBottomPanel: 'Alt+4',
+    toggleStructurePanel: 'Alt+7',
+    toggleBottomPanel: 'Alt+8',
     toggleComment: 'Ctrl+/',
+    toggleBlockComment: 'Ctrl+Shift+/',
     duplicateLine: 'Ctrl+D',
     deleteLine: 'Ctrl+Y',
+    toggleCase: 'Ctrl+Shift+U',
+    moveLineUp: 'Alt+Shift+ArrowUp',
+    moveLineDown: 'Alt+Shift+ArrowDown',
+    findInFile: 'Ctrl+F',
     findReplace: 'Ctrl+R',
     zoomIn: 'Ctrl+=',
     zoomOut: 'Ctrl+-',
@@ -288,6 +369,8 @@ export const KEYMAP_PRESETS: Record<'idea' | 'vscode', Record<ShortcutActionId, 
     reopenTab: 'Ctrl+Shift+T',
     prevTab: 'Ctrl+PageUp',
     nextTab: 'Ctrl+PageDown',
+    toggleFullscreen: 'F11',
+    maximizeEditor: 'Ctrl+Shift+F12',
     openFile: 'Ctrl+O',
     saveFile: 'Ctrl+S',
     saveFileAs: 'Ctrl+Shift+S',
@@ -295,12 +378,19 @@ export const KEYMAP_PRESETS: Record<'idea' | 'vscode', Record<ShortcutActionId, 
     locateFile: 'Alt+F1',
     openDataSources: IS_MAC ? 'Ctrl+;' : 'Ctrl+Alt+Shift+S',
     openKeymap: 'Ctrl+,',
+    refreshSchema: 'Ctrl+Alt+Y',
     toggleDbPanel: 'Ctrl+B',
     toggleFilesPanel: 'Ctrl+Shift+E',
+    toggleStructurePanel: 'Alt+7',
     toggleBottomPanel: 'Ctrl+J',
     toggleComment: 'Ctrl+/',
+    toggleBlockComment: 'Alt+Shift+A',
     duplicateLine: 'Shift+Alt+ArrowDown',
     deleteLine: 'Ctrl+Shift+K',
+    toggleCase: 'Ctrl+Shift+U',
+    moveLineUp: 'Alt+ArrowUp',
+    moveLineDown: 'Alt+ArrowDown',
+    findInFile: 'Ctrl+F',
     findReplace: 'Ctrl+H',
     zoomIn: 'Ctrl+=',
     zoomOut: 'Ctrl+-',
@@ -455,8 +545,10 @@ export function formatComboDisplay(combo: string): string {
 }
 
 const STORAGE_KEY = 'pacer.keymap.v1';
+const KEYMAP_SCHEMA_VERSION = 2;
 
 interface StoredKeymap {
+  schemaVersion?: number;
   preset?: 'idea' | 'vscode' | 'custom';
   doubleShiftSearch?: boolean;
   bindings?: Partial<Record<ShortcutActionId, string>>;
@@ -474,7 +566,18 @@ function loadInitialKeymap(): {
       return { preset: 'idea', doubleShiftSearch: true, bindings: defaults };
     }
     const parsed = JSON.parse(raw) as StoredKeymap;
-    const merged = { ...defaults };
+    const preset: 'idea' | 'vscode' | 'custom' =
+      parsed.preset === 'vscode' || parsed.preset === 'custom' ? parsed.preset : 'idea';
+    // Automatically upgrade default IDEA/DataGrip preset users to v2 DataGrip-aligned bindings.
+    if (preset === 'idea' && parsed.schemaVersion !== KEYMAP_SCHEMA_VERSION) {
+      return {
+        preset: 'idea',
+        doubleShiftSearch: parsed.doubleShiftSearch !== false,
+        bindings: defaults,
+      };
+    }
+    const base = preset === 'vscode' ? { ...KEYMAP_PRESETS.vscode } : { ...defaults };
+    const merged = { ...base };
     if (parsed.bindings) {
       for (const def of SHORTCUT_ACTIONS) {
         const val = parsed.bindings[def.id];
@@ -484,7 +587,7 @@ function loadInitialKeymap(): {
       }
     }
     return {
-      preset: parsed.preset === 'vscode' || parsed.preset === 'custom' ? parsed.preset : 'idea',
+      preset,
       doubleShiftSearch: parsed.doubleShiftSearch !== false,
       bindings: merged,
     };
@@ -503,6 +606,7 @@ function persistKeymap() {
     localStorage.setItem(
       STORAGE_KEY,
       JSON.stringify({
+        schemaVersion: KEYMAP_SCHEMA_VERSION,
         preset: activePreset.value,
         doubleShiftSearch: doubleShiftSearch.value,
         bindings: { ...bindings },

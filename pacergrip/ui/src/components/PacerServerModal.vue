@@ -3,6 +3,10 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   openExternalUrl,
   pacerBindServerDriver,
+  pacerCloudBackupDelete,
+  pacerCloudBackupMeta,
+  pacerCloudBackupRestore,
+  pacerCloudBackupUpload,
   pacerDeleteServerDriver,
   pacerListServerDrivers,
   pacerLogin,
@@ -17,6 +21,8 @@ import {
   pacerUploadServerDriver,
   parsePacerError,
   pickJdbcDriverJar,
+  type ClientBackupMetaDto,
+  type CloudBackupRestoreResultDto,
   type PacerLoginOutput,
   type PacerQrLoginDto,
   type PacerServerProbeDto,
@@ -38,6 +44,7 @@ const props = defineProps<{
   initialSection?: 'overview' | 'drivers';
   presetServer?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean } | null;
   savedServers?: SavedGovernanceServer[];
+  autoCloudBackup?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -46,6 +53,8 @@ const emit = defineEmits<{
   (e: 'synced', payload: PacerSyncResultDto): void;
   (e: 'logged-out', session: PacerSessionDto): void;
   (e: 'drivers-updated'): void;
+  (e: 'cloud-restored', payload: CloudBackupRestoreResultDto): void;
+  (e: 'toggle-auto-cloud-backup', enabled: boolean): void;
   (e: 'open-workflow'): void;
   (e: 'open-plugin-hub'): void;
   (e: 'notify', message: string, level?: 'info' | 'warn' | 'error'): void;
@@ -85,6 +94,115 @@ const syncing = ref(false);
 const loggingOut = ref(false);
 const errorMsg = ref('');
 const lastSyncResult = ref<PacerSyncResultDto | null>(null);
+
+// ==================== Connected View: Cloud Connection & Credential Backup State ====================
+const cloudMeta = ref<ClientBackupMetaDto | null>(null);
+const cloudLoading = ref(false);
+const cloudUploading = ref(false);
+const cloudRestoring = ref(false);
+const cloudDeleting = ref(false);
+const cloudPassphrase = ref('');
+const cloudIncludePasswords = ref(true);
+const cloudNotice = ref('');
+const cloudError = ref('');
+const confirmCloudReplace = ref(false);
+const confirmCloudDelete = ref(false);
+
+async function loadCloudBackupMeta(silent = true) {
+  if (!isConnected.value) return;
+  cloudLoading.value = true;
+  if (!silent) {
+    cloudError.value = '';
+  }
+  try {
+    cloudMeta.value = await pacerCloudBackupMeta();
+  } catch (err) {
+    if (!silent) {
+      cloudError.value = parsePacerError(err).message;
+    }
+  } finally {
+    cloudLoading.value = false;
+  }
+}
+
+async function handleCloudBackupUpload() {
+  cloudUploading.value = true;
+  cloudError.value = '';
+  cloudNotice.value = '';
+  confirmCloudReplace.value = false;
+  confirmCloudDelete.value = false;
+  try {
+    const meta = await pacerCloudBackupUpload(
+      cloudPassphrase.value.trim() || null,
+      cloudIncludePasswords.value,
+    );
+    cloudMeta.value = meta;
+    const encTip = meta.hasSyncPassphrase ? '端到端口令加密' : '官方账号云端加密';
+    const msg = `已备份 ${meta.connectionCount} 个连接与 ${meta.credentialCount} 条凭据到远程云端（${encTip}，版本 #${meta.revision}）`;
+    cloudNotice.value = msg;
+    emit('notify', msg, 'info');
+  } catch (err) {
+    cloudError.value = parsePacerError(err).message;
+  } finally {
+    cloudUploading.value = false;
+  }
+}
+
+async function handleCloudBackupRestore(mode: 'merge' | 'replace') {
+  if (mode === 'replace' && !confirmCloudReplace.value) {
+    confirmCloudReplace.value = true;
+    return;
+  }
+  confirmCloudReplace.value = false;
+  cloudRestoring.value = true;
+  cloudError.value = '';
+  cloudNotice.value = '';
+  try {
+    const res = await pacerCloudBackupRestore(cloudPassphrase.value.trim() || null, mode);
+    cloudMeta.value = res.meta;
+    const r = res.result;
+    const msg = `同步完成：新增 ${r.importedConnections} 个、更新 ${r.updatedConnections} 个连接，已恢复 ${r.importedCredentials} 条账号密码，现可直接连接使用`;
+    cloudNotice.value = r.warnings.length > 0 ? `${msg}（${r.warnings[0]}）` : msg;
+    emit('cloud-restored', res);
+  } catch (err) {
+    const raw = parsePacerError(err).message;
+    cloudError.value = raw.includes('PASSPHRASE_REQUIRED')
+      ? '该云端备份设置了端到端加密口令，请在上方输入口令后再点击同步。'
+      : raw;
+  } finally {
+    cloudRestoring.value = false;
+  }
+}
+
+async function handleCloudBackupDelete() {
+  if (!confirmCloudDelete.value) {
+    confirmCloudDelete.value = true;
+    return;
+  }
+  confirmCloudDelete.value = false;
+  cloudDeleting.value = true;
+  cloudError.value = '';
+  cloudNotice.value = '';
+  try {
+    await pacerCloudBackupDelete();
+    cloudMeta.value = {
+      exists: false,
+      formatVersion: 1,
+      projectCount: 0,
+      connectionCount: 0,
+      credentialCount: 0,
+      hasSyncPassphrase: false,
+      revision: 0,
+    };
+    const msg = '已清空当前账号在云端的连接配置备份';
+    cloudNotice.value = msg;
+    emit('notify', msg, 'info');
+  } catch (err) {
+    cloudError.value = parsePacerError(err).message;
+  } finally {
+    cloudDeleting.value = false;
+  }
+}
 
 // ==================== Connected View: Server Driver Hot-Swap State ====================
 const connectedTab = ref<'overview' | 'drivers'>('overview');
@@ -349,6 +467,11 @@ watch(
       if (!isConnected.value && serverUrl.value.trim()) {
         void handleProbeServer(true);
       } else if (isConnected.value) {
+        cloudError.value = '';
+        cloudNotice.value = '';
+        confirmCloudReplace.value = false;
+        confirmCloudDelete.value = false;
+        void loadCloudBackupMeta(true);
         void loadServerDrivers(connectedTab.value !== 'drivers');
       }
     } else {
@@ -583,7 +706,7 @@ const isQrImageData = computed(() => {
       <div class="modal-header">
         <div class="pacer-srv-title">
           <span class="pacer-srv-dot" :class="isConnected ? 'online' : 'offline'" />
-          <span>{{ isConnected ? 'Pacer 企业治理平台 · 已连接' : '登录 Pacer 企业治理平台' }}</span>
+          <span>{{ isConnected ? 'FWPT 官方账号 / Pacer 平台 · 已连接' : '登录 FWPT 官方账号 / Pacer 平台' }}</span>
           <span v-if="probeInfo?.productName || session?.productName" class="pill pill-neutral">
             {{ session?.productName || probeInfo?.productName }}
           </span>
@@ -715,6 +838,123 @@ const isQrImageData = computed(() => {
               <button class="btn" @click="handleOpenWebConsole">
                 打开 Web 控制台
               </button>
+            </div>
+
+            <!-- Cloud Connection & Credential Encrypted Backup (Cross-PC Direct Sync) -->
+            <div class="pacer-cloud-card">
+              <div class="pacer-cloud-head">
+                <div>
+                  <strong>云端连接配置与密码备份（换电脑直接同步使用）</strong>
+                  <div class="pacer-cloud-sub">
+                    将本机所有项目分组、数据库连接、用户名与密码安全加密同步到官方账号云端；更换电脑登录同一账号后一键还原即可直接连接。
+                  </div>
+                </div>
+                <span
+                  class="pill"
+                  :class="cloudMeta?.exists ? 'pill-dev' : 'pill-neutral'"
+                  style="flex-shrink: 0"
+                >
+                  {{
+                    cloudLoading
+                      ? '查询中...'
+                      : cloudMeta?.exists
+                        ? `已备份 · v${cloudMeta.revision}`
+                        : '尚未备份'
+                  }}
+                </span>
+              </div>
+
+              <div v-if="cloudMeta?.exists" class="pacer-cloud-meta">
+                <span>项目 {{ cloudMeta.projectCount }} · 连接 {{ cloudMeta.connectionCount }} · 凭据 {{ cloudMeta.credentialCount }}</span>
+                <span v-if="cloudMeta.deviceName">来源设备：{{ cloudMeta.deviceName }}</span>
+                <span v-if="cloudMeta.updatedAt">更新时间：{{ cloudMeta.updatedAt }}</span>
+                <span class="pill" :class="cloudMeta.hasSyncPassphrase ? 'pill-test' : 'pill-neutral'">
+                  {{ cloudMeta.hasSyncPassphrase ? '端到端口令加密' : '官方账号云端加密' }}
+                </span>
+              </div>
+
+              <div v-if="cloudError" class="pacer-notice-banner tone-error" style="margin: 0">
+                {{ cloudError }}
+              </div>
+              <div v-if="cloudNotice" class="pacer-notice-banner tone-info" style="margin: 0">
+                {{ cloudNotice }}
+              </div>
+
+              <div class="pacer-cloud-options">
+                <label class="pacer-cloud-check">
+                  <input v-model="cloudIncludePasswords" type="checkbox" />
+                  <span>同步用户名与密码凭据（含跳板机/证书口令）</span>
+                </label>
+                <label class="pacer-cloud-check">
+                  <input
+                    type="checkbox"
+                    :checked="Boolean(autoCloudBackup)"
+                    @change="emit('toggle-auto-cloud-backup', ($event.target as HTMLInputElement).checked)"
+                  />
+                  <span>保存连接时自动备份到云端</span>
+                </label>
+              </div>
+
+              <div class="pacer-cloud-pass-row">
+                <input
+                  v-model="cloudPassphrase"
+                  type="password"
+                  autocomplete="off"
+                  class="field"
+                  style="flex: 1; font-size: 12px"
+                  :placeholder="
+                    cloudMeta?.hasSyncPassphrase
+                      ? '云端备份已启用端到端加密口令，请输入口令用于同步或更新备份...'
+                      : '可选：自定义端到端加密口令（留空则换机登录官方账号即可一键直连恢复）'
+                  "
+                />
+              </div>
+
+              <div class="pacer-cloud-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="cloudUploading || cloudRestoring"
+                  @click="handleCloudBackupUpload"
+                >
+                  {{ cloudUploading ? '正在加密上传...' : '立即备份到云端' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="cloudRestoring || cloudUploading || !cloudMeta?.exists"
+                  @click="handleCloudBackupRestore('merge')"
+                >
+                  {{ cloudRestoring ? '正在同步...' : '从云端同步到本机' }}
+                </button>
+                <button
+                  v-if="cloudMeta?.exists"
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="cloudRestoring || cloudUploading"
+                  @click="handleCloudBackupRestore('replace')"
+                >
+                  {{ confirmCloudReplace ? '再次点击确认覆盖本机连接' : '覆盖还原' }}
+                </button>
+                <button
+                  v-if="cloudMeta?.exists"
+                  type="button"
+                  class="btn btn-sm"
+                  style="color: var(--prod)"
+                  :disabled="cloudDeleting || cloudUploading || cloudRestoring"
+                  @click="handleCloudBackupDelete"
+                >
+                  {{ confirmCloudDelete ? '再次点击确认清空云端' : '清空云端备份' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="cloudLoading"
+                  @click="loadCloudBackupMeta(false)"
+                >
+                  刷新状态
+                </button>
+              </div>
             </div>
           </template>
 
@@ -1757,5 +1997,64 @@ const isQrImageData = computed(() => {
 .pacer-logout-btn {
   flex-shrink: 0;
   color: var(--prod);
+}
+.pacer-cloud-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-chrome);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.pacer-cloud-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.pacer-cloud-sub {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.pacer-cloud-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--bg-editor);
+  border: 1px solid var(--border-subtle);
+}
+.pacer-cloud-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.pacer-cloud-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.pacer-cloud-pass-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pacer-cloud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 </style>

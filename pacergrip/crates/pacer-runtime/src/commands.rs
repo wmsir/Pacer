@@ -1093,19 +1093,47 @@ impl AppState {
         )
     }
 
-    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_projects_pub(&self) -> Result<(), String> {
         self.persist_projects()
     }
 
-    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_connections_pub(&self) -> Result<(), String> {
         self.persist_connections()
     }
 
-    #[cfg(feature = "pacer-extension")]
     pub(crate) fn persist_vault_pub(&self) -> Result<(), String> {
         self.persist_vault()
+    }
+
+    pub(crate) fn collect_passwords_pub(&self) -> HashMap<String, String> {
+        self.collect_passwords()
+    }
+
+    pub(crate) fn filter_profiles_pub(
+        &self,
+        profile_ids: Option<Vec<String>>,
+    ) -> Result<Vec<ConnectionProfile>, String> {
+        self.filter_profiles(profile_ids)
+    }
+
+    pub(crate) fn default_project_id_pub(&self) -> String {
+        self.default_project_id()
+    }
+
+    pub(crate) fn validate_import_dbeaver_path_pub(&self, raw: &str) -> Result<PathBuf, String> {
+        self.validate_import_dbeaver_path(raw)
+    }
+
+    pub(crate) fn sanitize_direct_config_pub(&self, direct: &mut DirectConfig) {
+        sanitize_direct_config_in_place(direct);
+    }
+
+    pub(crate) fn strip_disallowed_imported_auxiliary_paths_pub(
+        &self,
+        direct: &mut DirectConfig,
+        existing_profile_id: Option<&str>,
+    ) -> Vec<String> {
+        self.strip_disallowed_imported_auxiliary_paths(direct, existing_profile_id)
     }
 
     fn get_profile(&self, profile_id: &str) -> Result<ConnectionProfile, String> {

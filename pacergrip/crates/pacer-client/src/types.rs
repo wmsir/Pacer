@@ -1224,3 +1224,74 @@ pub struct ServerDriverTestResultDto {
     #[serde(default)]
     pub message: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientBackupMetaDto {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub project_count: usize,
+    #[serde(default)]
+    pub connection_count: usize,
+    #[serde(default)]
+    pub credential_count: usize,
+    #[serde(default)]
+    pub has_sync_passphrase: bool,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientBackupDownloadDto {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub project_count: usize,
+    #[serde(default)]
+    pub connection_count: usize,
+    #[serde(default)]
+    pub credential_count: usize,
+    #[serde(default)]
+    pub has_sync_passphrase: bool,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub payload: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientBackupUploadRequest {
+    pub format_version: u32,
+    pub payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    pub project_count: usize,
+    pub connection_count: usize,
+    pub credential_count: usize,
+    pub has_sync_passphrase: bool,
+}
