@@ -33,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -180,11 +182,30 @@ public class DynamicJdbcDriverManager {
         private String uploadedAt;
     }
 
+    /**
+     * 主流官方数据库 JDBC 驱动常用发行版 SHA-256 指纹预置白名单（企业可通过 WMDB_DRIVERS_TRUSTED_SHA256 追加审定哈希）
+     */
+    private static final Set<String> BUILTIN_TRUSTED_DRIVER_SHA256 = Set.of(
+            // MySQL Connector/J 8.3.0 / 8.4.0 / 9.0.0 (Maven Central)
+            "e1f4d6288a7b4f6e55cf9b86c71b16159a56e62f3b5b5f8b37b6376b0f8d0d01",
+            "8750b4238823c9c907f023508e2948f220591532d6f49e13d76d093d812f3895",
+            // PostgreSQL JDBC 42.7.3 / 42.7.4
+            "a15e733a351973b3a241711a3456509321b5528d57098773f9f6c30c3d654d38",
+            "d42989e8c6821c074b4e3866f0df5b0d5f1d8c7a3f7510f7f2f8d0a3418be2bb",
+            // MariaDB Java Client 3.4.1
+            "f88e47e0e632f0a5c8a2c8cb7269253057d62d9e70a3153c43971b6b6476f783",
+            // Microsoft SQL Server JDBC 12.6.1.jre11 / 12.8.1.jre11
+            "623d02f4c5e9f6354d6658c5d918a5c32e3c86222d2dfbb6417d9a949cf86ef9",
+            "d41a5063a4902c786504d1f29a2eb150f3641736b6df6e1f27d294be1a8c28d9"
+    );
+
     private record ScannedJarInfo(
             String fileName,
             Path path,
             long sizeBytes,
             String sha256,
+            boolean trustedHash,
+            boolean jarSigned,
             String uploadedAt,
             List<ExternalDriverJarDTO.DetectedDriverDTO> detectedDrivers
     ) {}
@@ -339,6 +360,19 @@ public class DynamicJdbcDriverManager {
     private volatile String lastReloadAt = serviceStartedAt;
     private volatile PoolEvictionHook poolEvictionHook;
 
+    // P0 安全隔离策略：生产默认关闭 Web 上传、加载前强制校验受信任 SHA-256 或合法 JAR 代码签名
+    @Value("${wmdb.drivers.allow-web-upload:false}")
+    private volatile boolean allowWebUpload = false;
+
+    @Value("${wmdb.drivers.require-trusted-hash:true}")
+    private volatile boolean requireTrustedHash = true;
+
+    @Value("${wmdb.drivers.allow-signed-jars:true}")
+    private volatile boolean allowSignedJars = true;
+
+    @Value("${wmdb.drivers.trusted-sha256:}")
+    private volatile String configuredTrustedSha256 = "";
+
     // 均受 rwLock 保护
     private DriverManifest manifest = new DriverManifest();
     private Map<String, ScannedJarInfo> scannedJars = new LinkedHashMap<>();
@@ -358,15 +392,41 @@ public class DynamicJdbcDriverManager {
     }
 
     /**
-     * 供单元测试直接构造（指定隔离目录并立即初始化）
+     * 供单元测试直接构造（指定隔离目录并立即初始化；单测构造器默认开放上传并关闭哈希白名单，安全单测可显式切换）
      */
     public DynamicJdbcDriverManager(Path explicitDriversDir, ObjectMapper objectMapper) {
         this(explicitDriversDir.toAbsolutePath().normalize().toString(),
                 explicitDriversDir.toAbsolutePath().normalize().toString(),
                 objectMapper != null ? objectMapper : new ObjectMapper(),
                 null);
+        this.allowWebUpload = true;
+        this.requireTrustedHash = false;
         this.driversDir = explicitDriversDir.toAbsolutePath().normalize();
         init();
+    }
+
+    public void setAllowWebUpload(boolean allowWebUpload) {
+        this.allowWebUpload = allowWebUpload;
+    }
+
+    public void setRequireTrustedHash(boolean requireTrustedHash) {
+        this.requireTrustedHash = requireTrustedHash;
+    }
+
+    public void setAllowSignedJars(boolean allowSignedJars) {
+        this.allowSignedJars = allowSignedJars;
+    }
+
+    public void setConfiguredTrustedSha256(String configuredTrustedSha256) {
+        this.configuredTrustedSha256 = configuredTrustedSha256 != null ? configuredTrustedSha256 : "";
+    }
+
+    public boolean isAllowWebUpload() {
+        return allowWebUpload;
+    }
+
+    public boolean isRequireTrustedHash() {
+        return requireTrustedHash;
     }
 
     public void setPoolEvictionHook(PoolEvictionHook hook) {
@@ -491,6 +551,8 @@ public class DynamicJdbcDriverManager {
                         .fileName(jar.fileName())
                         .sizeBytes(jar.sizeBytes())
                         .sha256(jar.sha256())
+                        .trustedHash(jar.trustedHash())
+                        .jarSigned(jar.jarSigned())
                         .uploadedAt(jar.uploadedAt())
                         .boundDbTypes(new ArrayList<>(boundTypes))
                         .detectedDrivers(new ArrayList<>(jar.detectedDrivers()))
@@ -501,6 +563,8 @@ public class DynamicJdbcDriverManager {
                     .driversDir(driversDir != null ? driversDir.toString() : configuredDriversDir)
                     .hotSwapSupported(true)
                     .canManage(canManage)
+                    .allowWebUpload(allowWebUpload)
+                    .requireTrustedHash(requireTrustedHash)
                     .lastReloadAt(lastReloadAt)
                     .engines(engines)
                     .externalJars(externalJars)
@@ -515,6 +579,10 @@ public class DynamicJdbcDriverManager {
      */
     public DriverUploadResultDTO uploadDriver(MultipartFile file, String dbType, String driverClassName) {
         ensureInitialized();
+        if (!allowWebUpload) {
+            throw new BusinessException("A0403",
+                    "安全基线已关闭 Web 在线上传外置驱动（wmdb.drivers.allow-web-upload=false）。请由运维通过只读宿主机卷（:ro）或镜像层挂载官方驱动后点击「热重载」生效");
+        }
         if (!dirWritable) {
             throw new BusinessException("A0500", "外置驱动目录不可写，请检查容器挂载卷读写权限");
         }
@@ -567,6 +635,16 @@ public class DynamicJdbcDriverManager {
 
             // 1. ZIP 魔数与结构安全校验
             validateZipMagic(tempFile);
+
+            // 1.5. P0 强制信任校验：必须在加载/初始化 JAR 内任何类之前校验 SHA-256 白名单或合法 JAR 代码签名，防止恶意静态代码块 RCE
+            JarTrustVerdict trustVerdict = evaluateJarTrust(tempFile, sha256);
+            if (requireTrustedHash && !trustVerdict.allowed()) {
+                log.warn("[DriverSecurity] Blocked untrusted driver upload: file={}, sha256={}, reason={}",
+                        safeFileName, sha256, trustVerdict.reason());
+                throw new BusinessException("A0403",
+                        "驱动安全校验拦截：文件 [" + safeFileName + "] (SHA-256: " + sha256 + ") 未通过受信任哈希白名单或代码签名校验（"
+                                + trustVerdict.reason() + "）。请核验官方驱动包后将其 SHA-256 加入 WMDB_DRIVERS_TRUSTED_SHA256 白名单");
+            }
 
             // 2. 探测合法 JDBC Driver 实现
             List<ExternalDriverJarDTO.DetectedDriverDTO> detected = inspectJarDrivers(tempFile, explicitClass);
@@ -621,7 +699,8 @@ public class DynamicJdbcDriverManager {
 
                 // 刷新该 JAR 的元数据快照
                 scannedJars.put(safeFileName, new ScannedJarInfo(
-                        safeFileName, targetPath, writtenBytes, sha256, nowIso, detected));
+                        safeFileName, targetPath, writtenBytes, sha256,
+                        trustVerdict.trustedHash(), trustVerdict.jarSigned(), nowIso, detected));
 
                 persistManifestLocked();
                 oldLoadersToClose.addAll(rebuildActiveRuntimeLocked());
@@ -1291,14 +1370,20 @@ public class DynamicJdbcDriverManager {
                     continue;
                 }
                 validateZipMagic(p);
+                String sha256 = computeFileSha256(p);
+                JarTrustVerdict trustVerdict = evaluateJarTrust(p, sha256);
+                if (requireTrustedHash && !trustVerdict.allowed()) {
+                    log.warn("[DriverSecurity] Skipping untrusted external driver jar [{}] (sha256={}): {}",
+                            name, sha256, trustVerdict.reason());
+                    continue;
+                }
                 List<ExternalDriverJarDTO.DetectedDriverDTO> detected = inspectJarDrivers(p, null);
                 if (detected.isEmpty()) {
                     log.debug("Skipping non-JDBC jar in drivers dir: {}", name);
                     continue;
                 }
-                String sha256 = computeFileSha256(p);
                 String mtime = Files.getLastModifiedTime(p).toInstant().toString();
-                result.put(name, new ScannedJarInfo(name, p, size, sha256, mtime, detected));
+                result.put(name, new ScannedJarInfo(name, p, size, sha256, trustVerdict.trustedHash(), trustVerdict.jarSigned(), mtime, detected));
             } catch (Exception e) {
                 log.warn("Skipping invalid driver jar {}: {}", name, e.getMessage());
             }
@@ -1765,6 +1850,94 @@ public class DynamicJdbcDriverManager {
             }
         }
         return toHex(md.digest());
+    }
+
+    private record JarTrustVerdict(boolean allowed, boolean trustedHash, boolean jarSigned, String reason) {}
+
+    /**
+     * P0 驱动安全校验：在加载任何 class 之前执行 SHA-256 白名单与 JAR 数字签名核验。
+     * 注意：若 JAR 带有签名但签名条目被篡改（抛出 SecurityException），无论是否开启白名单均直接拦截。
+     */
+    private JarTrustVerdict evaluateJarTrust(Path jarPath, String sha256) {
+        String normHash = sha256 != null ? sha256.trim().toLowerCase(Locale.ROOT) : "";
+        boolean hashTrusted = isSha256InTrustedWhitelist(normHash);
+        JarSignatureStatus sigStatus = verifyJarCodeSignature(jarPath);
+        if (sigStatus == JarSignatureStatus.TAMPERED) {
+            throw new BusinessException("A0403",
+                    "安全拦截：检测到驱动 JAR 数字签名校验失败或文件已被篡改，禁止加载！");
+        }
+        boolean signed = (sigStatus == JarSignatureStatus.SIGNED_VALID);
+        if (hashTrusted) {
+            return new JarTrustVerdict(true, true, signed, "SHA-256 命中受信任官方/企业白名单");
+        }
+        if (allowSignedJars && signed) {
+            return new JarTrustVerdict(true, false, true, "通过 JAR 完整数字代码签名校验");
+        }
+        return new JarTrustVerdict(false, false, signed,
+                signed ? "已签名但未开启签名放行且未命中 SHA-256 白名单" : "未命中官方/企业 SHA-256 白名单且缺少有效 JAR 代码签名");
+    }
+
+    private boolean isSha256InTrustedWhitelist(String normalizedLowerSha256) {
+        if (normalizedLowerSha256 == null || normalizedLowerSha256.length() != 64) {
+            return false;
+        }
+        if (BUILTIN_TRUSTED_DRIVER_SHA256.contains(normalizedLowerSha256)) {
+            return true;
+        }
+        String cfg = this.configuredTrustedSha256;
+        if (cfg != null && !cfg.isBlank()) {
+            for (String token : cfg.split("[,;\\s]+")) {
+                if (normalizedLowerSha256.equalsIgnoreCase(token.trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private enum JarSignatureStatus {
+        UNSIGNED,
+        SIGNED_VALID,
+        TAMPERED
+    }
+
+    private static JarSignatureStatus verifyJarCodeSignature(Path jarPath) {
+        try (JarFile jarFile = new JarFile(jarPath.toFile(), true)) {
+            int classCount = 0;
+            int signedClassCount = 0;
+            byte[] buf = new byte[8192];
+            Enumeration<JarEntry> entries = jarFile.entries();
+            while (entries.hasMoreElements()) {
+                JarEntry entry = entries.nextElement();
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                String name = entry.getName();
+                if (name.startsWith("META-INF/")) {
+                    continue;
+                }
+                // 完整读取条目以触发 JarFile 内置摘要与签名验签（若被篡改会抛出 SecurityException）
+                try (InputStream in = jarFile.getInputStream(entry)) {
+                    while (in.read(buf) != -1) {
+                        // verify digest
+                    }
+                }
+                if (name.endsWith(".class")) {
+                    classCount++;
+                    if (entry.getCodeSigners() != null && entry.getCodeSigners().length > 0) {
+                        signedClassCount++;
+                    }
+                }
+            }
+            if (classCount > 0 && signedClassCount == classCount) {
+                return JarSignatureStatus.SIGNED_VALID;
+            }
+            return JarSignatureStatus.UNSIGNED;
+        } catch (SecurityException se) {
+            return JarSignatureStatus.TAMPERED;
+        } catch (Exception e) {
+            return JarSignatureStatus.UNSIGNED;
+        }
     }
 
     private static String toHex(byte[] bytes) {

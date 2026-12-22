@@ -34,6 +34,16 @@ public class DriverOverviewDTO {
     private boolean canManage;
 
     /**
+     * 是否允许通过 Web 接口上传外置驱动 JAR（生产默认关闭，推荐只读卷挂载）
+     */
+    private Boolean allowWebUpload;
+
+    /**
+     * 加载外置驱动前是否强制校验受信任 SHA-256 白名单或合法数字签名
+     */
+    private Boolean requireTrustedHash;
+
+    /**
      * 上次扫描或热重载时间（ISO-8601）
      */
     private String lastReloadAt;

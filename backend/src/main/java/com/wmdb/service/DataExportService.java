@@ -65,6 +65,9 @@ public class DataExportService {
     @Value("${wmdb.data-dir:./data}")
     private String dataDir = "./data";
 
+    @Value("${wmdb.query.block-masking-side-channel:true}")
+    private boolean blockMaskingSideChannel = true;
+
     public DataExportTask submitExportRequest(SysUser applicant, Long instanceId, String dbName,
                                               String sqlText, Integer maxRows, String reason) {
         if (applicant == null) throw new BusinessException("A0220", "未登录");
@@ -80,7 +83,19 @@ public class DataExportService {
             throw new BusinessException("A0400", "请输入导出用的只读 SELECT SQL 语句");
         }
         String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
-        sqlQueryService.validateReadOnlySql(SqlQueryService.stripLeadingComments(sqlText.trim()), false, dbType);
+        String trimmedExportSql = SqlQueryService.stripLeadingComments(sqlText.trim());
+        sqlQueryService.validateReadOnlySql(trimmedExportSql, false, dbType);
+        if (blockMaskingSideChannel) {
+            List<DataMaskingRule> rules = maskingRuleService.listActiveRulesForInstance(instance.getId());
+            List<SqlMaskingResolver.SideChannelViolation> violations =
+                    SqlMaskingResolver.detectSensitiveSideChannelViolations(trimmedExportSql, dbType, dbName, rules);
+            if (!violations.isEmpty()) {
+                SqlMaskingResolver.SideChannelViolation first = violations.get(0);
+                throw new BusinessException("A0403",
+                        "导出申请被拦截：检测到针对脱敏敏感列 [" + first.column() + "] 的侧信道猜解风险（"
+                                + first.clause() + " - " + first.reason() + "）");
+            }
+        }
 
         int limit = (maxRows == null || maxRows <= 0) ? 50_000 : Math.min(maxRows, HARD_MAX_EXPORT_ROWS);
         String applicantName = (applicant.getRealName() != null && !applicant.getRealName().isBlank())
@@ -215,6 +230,15 @@ public class DataExportService {
             String jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dbType, rawUrl, JdbcUrlSecurityValidator.validateDbName(task.getDbName()));
             String password = dbInstanceService.resolvePassword(instance);
             List<DataMaskingRule> rules = maskingRuleService.listActiveRulesForInstance(instance.getId());
+            if (blockMaskingSideChannel && !rules.isEmpty()) {
+                List<SqlMaskingResolver.SideChannelViolation> violations =
+                        SqlMaskingResolver.detectSensitiveSideChannelViolations(trimmedSql, dbType, task.getDbName(), rules);
+                if (!violations.isEmpty()) {
+                    SqlMaskingResolver.SideChannelViolation first = violations.get(0);
+                    markFailed(task, "安全拦截：导出 SQL 触发敏感列 [" + first.column() + "] 侧信道保护（" + first.clause() + " - " + first.reason() + "）");
+                    return;
+                }
+            }
 
             Path exportDir = Paths.get(dataDir, "exports");
             Files.createDirectories(exportDir);

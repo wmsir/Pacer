@@ -30,9 +30,14 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -55,6 +60,12 @@ public class AsyncTicketExecutor {
 
     @Value("${wmdb.execution.ddl-timeout-sec:0}")
     private int defaultDdlTimeoutSec = 0;
+
+    @Value("${wmdb.execution.ddl-lock-wait-timeout-sec:10}")
+    private int ddlLockWaitTimeoutSec = 10;
+
+    @Value("${wmdb.execution.ddl-max-waiting-sessions:20}")
+    private int ddlMaxWaitingSessions = 20;
 
     private final SqlTicketMapper sqlTicketMapper;
     private final SqlTicketDetailMapper sqlTicketDetailMapper;
@@ -368,6 +379,10 @@ public class AsyncTicketExecutor {
                                 }
                                 affectedRows = 0L;
                                 modeLabel = "ONLINE_DDL_" + onlineDdlTool;
+                            } else if (isDdlStatement(singleSql)) {
+                                affectedRows = executeDdlWithLockCircuitBreaker(
+                                        conn, instance, finalJdbcUrl, pwd, singleSql, stmtTimeoutSec, activeHandle);
+                                modeLabel = "NATIVE_DDL_LOCK_GUARDED";
                             } else if (isBatch) {
                                 CanaryBatchExecutor.BatchExecOutcome batchRes = CanaryBatchExecutor.tryExecuteChunked(
                                         conn,
@@ -527,6 +542,136 @@ public class AsyncTicketExecutor {
                 return isResultSet ? -1L : stmt.getUpdateCount();
             } finally {
                 if (activeHandle != null) activeHandle.setActiveStatement(null);
+            }
+        }
+    }
+
+    /**
+     * P1: 判断单条语句是否为原生 DDL（需要施加会话级锁等待超时与旁路锁等待水位熔断保护）。
+     */
+    public static boolean isDdlStatement(String sql) {
+        if (sql == null || sql.isBlank()) return false;
+        String clean = SqlQueryService.stripLeadingComments(sql.trim()).toUpperCase(Locale.ROOT);
+        return clean.startsWith("ALTER ") || clean.startsWith("CREATE ") || clean.startsWith("DROP ")
+                || clean.startsWith("TRUNCATE ") || clean.startsWith("RENAME ")
+                || clean.startsWith("OPTIMIZE ") || clean.startsWith("REPAIR ")
+                || clean.startsWith("COMMENT ");
+    }
+
+    /**
+     * P1: 按目标数据库方言生成会话级 DDL 锁等待超时指令，防止无超时 MDL 队列雪崩。
+     */
+    public static String buildDdlLockWaitTimeoutSql(String dbType, int timeoutSec) {
+        if (timeoutSec <= 0 || dbType == null) return null;
+        int safeSec = Math.min(Math.max(timeoutSec, 1), 600);
+        String dt = dbType.trim().toLowerCase(Locale.ROOT);
+        return switch (dt) {
+            case "mysql", "mariadb", "tidb", "oceanbase", "polardb" ->
+                    "SET SESSION lock_wait_timeout = " + safeSec;
+            case "postgresql", "postgres", "opengauss", "kingbase", "greenplum" ->
+                    "SET lock_timeout = '" + (safeSec * 1000L) + "ms'";
+            case "oracle", "dm", "dameng" ->
+                    "ALTER SESSION SET DDL_LOCK_TIMEOUT = " + safeSec;
+            case "sqlserver", "mssql" ->
+                    "SET LOCK_TIMEOUT " + (safeSec * 1000L);
+            default -> null;
+        };
+    }
+
+    /**
+     * P1: 按方言生成旁路锁等待会话水位探测 SQL。
+     */
+    public static String buildWaitingSessionsProbeSql(String dbType) {
+        if (dbType == null) return null;
+        String dt = dbType.trim().toLowerCase(Locale.ROOT);
+        return switch (dt) {
+            case "mysql", "mariadb", "tidb", "polardb" ->
+                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE LOWER(STATE) LIKE '%metadata lock%' OR LOWER(STATE) LIKE '%waiting for%lock%'";
+            case "postgresql", "postgres", "opengauss", "kingbase" ->
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND state = 'active'";
+            default -> null;
+        };
+    }
+
+    /**
+     * P1: 带会话级 lock_wait_timeout 注入与独立旁路锁等待水位熔断的原生 DDL 执行器。
+     */
+    private long executeDdlWithLockCircuitBreaker(Connection conn,
+                                                  DbInstance instance,
+                                                  String finalJdbcUrl,
+                                                  String password,
+                                                  String singleSql,
+                                                  int stmtTimeoutSec,
+                                                  TicketExecutionRegistry.ExecutionHandle activeHandle) throws Exception {
+        String dbType = instance != null ? instance.getDbType() : null;
+        String lockWaitSql = buildDdlLockWaitTimeoutSql(dbType, ddlLockWaitTimeoutSec);
+        if (lockWaitSql != null) {
+            try (Statement lockStmt = conn.createStatement()) {
+                lockStmt.execute(lockWaitSql);
+            } catch (Exception e) {
+                log.debug("Apply DDL lock_wait_timeout [{}] skipped: {}", lockWaitSql, e.getMessage());
+            }
+        }
+
+        final AtomicReference<String> circuitBrokenReason = new AtomicReference<>(null);
+        ScheduledExecutorService sidecarMonitor = null;
+        try (Statement stmt = conn.createStatement()) {
+            if (activeHandle != null) activeHandle.setActiveStatement(stmt);
+            stmt.setQueryTimeout(stmtTimeoutSec);
+
+            String probeSql = (ddlMaxWaitingSessions > 0) ? buildWaitingSessionsProbeSql(dbType) : null;
+            if (probeSql != null && instance != null && finalJdbcUrl != null && targetDataSourceManager != null) {
+                sidecarMonitor = Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread t = new Thread(r, "ddl-lock-monitor-" + instance.getId());
+                    t.setDaemon(true);
+                    return t;
+                });
+                sidecarMonitor.scheduleWithFixedDelay(() -> {
+                    if (circuitBrokenReason.get() != null) return;
+                    try (Connection probeConn = targetDataSourceManager.getConnection(instance, finalJdbcUrl, instance.getUsername(), password, 3);
+                         Statement probeStmt = probeConn.createStatement()) {
+                        probeStmt.setQueryTimeout(3);
+                        try (ResultSet rs = probeStmt.executeQuery(probeSql)) {
+                            if (rs.next()) {
+                                int waiting = rs.getInt(1);
+                                if (waiting >= ddlMaxWaitingSessions) {
+                                    String msg = "DDL 锁等待水位熔断：检测到目标实例活跃锁等待会话达到 " + waiting
+                                            + " 个（阈值 " + ddlMaxWaitingSessions + "），已自动中止 DDL 以防止 MDL 雪崩";
+                                    if (circuitBrokenReason.compareAndSet(null, msg)) {
+                                        log.warn(msg);
+                                        try {
+                                            stmt.cancel();
+                                        } catch (Exception cancelEx) {
+                                            log.warn("DDL circuit breaker Statement.cancel() warning: {}", cancelEx.getMessage());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception probeEx) {
+                        log.debug("DDL sidecar lock probe skipped: {}", probeEx.getMessage());
+                    }
+                }, 1500, 1500, TimeUnit.MILLISECONDS);
+            }
+
+            try {
+                boolean isResultSet = stmt.execute(singleSql);
+                if (circuitBrokenReason.get() != null) {
+                    throw new IllegalStateException(circuitBrokenReason.get());
+                }
+                return isResultSet ? -1L : stmt.getUpdateCount();
+            } catch (Exception ex) {
+                String broken = circuitBrokenReason.get();
+                if (broken != null) {
+                    throw new IllegalStateException(broken, ex);
+                }
+                throw ex;
+            } finally {
+                if (activeHandle != null) activeHandle.setActiveStatement(null);
+            }
+        } finally {
+            if (sidecarMonitor != null) {
+                sidecarMonitor.shutdownNow();
             }
         }
     }

@@ -9,14 +9,20 @@ import com.wmdb.service.EmailService;
 import com.wmdb.service.SmsDeliveryService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.Data;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseCookie;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import java.security.SecureRandom;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -40,8 +46,28 @@ public class AuthController {
     @Autowired(required = false)
     private EmailService emailService;
 
+    public static final String REFRESH_COOKIE_NAME = "PACER_REFRESH_TOKEN";
+    public static final String CSRF_COOKIE_NAME = "PACER_CSRF_TOKEN";
+    public static final String CSRF_HEADER_NAME = "X-Pacer-CSRF";
+    private static final SecureRandom CSRF_RANDOM = new SecureRandom();
+
     @Value("${wmdb.security.trust-proxy-headers:false}")
     private boolean trustProxyHeaders = false;
+
+    @Value("${wmdb.jwt.refresh-expiration:604800000}")
+    private long refreshExpirationMs = 604800000L;
+
+    @Value("${wmdb.jwt.cookie-secure:auto}")
+    private String cookieSecureMode = "auto";
+
+    @Value("${wmdb.auth.allow-self-delete-account:false}")
+    private boolean allowSelfDeleteAccount = false;
+
+    @Value("${wmdb.security.air-gapped-mode:false}")
+    private boolean airGappedMode = false;
+
+    @Value("${wmdb.security.local-workbench-require-auth:false}")
+    private boolean localWorkbenchRequireAuth = false;
 
     public AuthController(AuthService authService, JdbcTemplate jdbcTemplate) {
         this.authService = authService;
@@ -88,7 +114,9 @@ public class AuthController {
     @Operation(summary = "用户登录认证", description = "支持账号密码登录（用户名/身份证号/手机号/企业邮箱）与手机验证码快速登录")
     @RateLimit(time = 60, count = 10)
     @PostMapping("/login")
-    public Result<Map<String, Object>> login(@RequestBody LoginRequest loginRequest, HttpServletRequest request) {
+    public Result<Map<String, Object>> login(@RequestBody LoginRequest loginRequest,
+                                             HttpServletRequest request,
+                                             HttpServletResponse httpResponse) {
         Map<String, Object> response;
         String loggedUsername;
 
@@ -114,6 +142,12 @@ public class AuthController {
             }
             response = authService.loginFull(account, loginRequest.getPassword(), loginRequest.getTotpCode());
             loggedUsername = response.get("username") != null ? String.valueOf(response.get("username")) : account;
+        }
+
+        // P1 渐进双模：Web 端下发 HttpOnly Refresh Token Cookie + 双重 CSRF 校验 Cookie；同时保留 JSON 字段兼容移动端与桌面端
+        Object issuedRefresh = response.get("refreshToken");
+        if (issuedRefresh instanceof String rt && !rt.isBlank()) {
+            writeSessionCookies(request, httpResponse, rt);
         }
 
         // 自动记录全平台跨系统登录审计轨迹，供超级管理员大屏实时检视
@@ -216,6 +250,9 @@ public class AuthController {
         resp.put("supportEmail", brand.getSupportEmail());
         resp.put("icpRecord", brand.getIcpRecord());
         resp.put("allowSelfRegister", authService.isSelfRegisterAllowed());
+        resp.put("allowSelfDeleteAccount", brandingService != null ? brandingService.isAllowSelfDeleteAccount() : allowSelfDeleteAccount);
+        resp.put("airGappedMode", brandingService != null ? brandingService.isAirGappedMode() : airGappedMode);
+        resp.put("localWorkbenchRequireAuth", brandingService != null ? brandingService.isLocalWorkbenchRequireAuth() : localWorkbenchRequireAuth);
         resp.put("smsEnabled", authService.isSmsAvailable(request));
         resp.put("smsProvider", smsDeliveryService != null ? smsDeliveryService.getConfiguredProvider() : "NONE");
         resp.put("emailEnabled", emailService != null && emailService.isEmailConfigured());
@@ -243,27 +280,159 @@ public class AuthController {
     }
 
     /**
-     * 刷新访问令牌（使用有效 Refresh Token 轮换签发新的 Access Token + Refresh Token）
+     * 刷新访问令牌（支持 Web HttpOnly Cookie + CSRF 双重校验，同时兼容移动端/桌面端 JSON Body 传参）
      */
     @Operation(summary = "刷新访问令牌", description = "供桌面客户端与 Web 端无感续期登录态，每次刷新自动轮换并吊销旧刷新令牌")
     @RateLimit(time = 60, count = 30)
     @PostMapping("/refresh")
-    public Result<Map<String, Object>> refresh(@RequestBody(required = false) Map<String, String> body) {
-        String refreshToken = body != null ? body.get("refreshToken") : null;
-        return Result.success(authService.refreshSession(refreshToken));
+    public Result<Map<String, Object>> refresh(@RequestBody(required = false) Map<String, String> body,
+                                               HttpServletRequest request,
+                                               HttpServletResponse httpResponse) {
+        String bodyRefreshToken = body != null ? body.get("refreshToken") : null;
+        boolean usedCookie = false;
+        String effectiveRefreshToken = (bodyRefreshToken != null && !bodyRefreshToken.trim().isEmpty())
+                ? bodyRefreshToken.trim() : null;
+
+        if (effectiveRefreshToken == null) {
+            effectiveRefreshToken = extractCookieValue(request, REFRESH_COOKIE_NAME);
+            if (effectiveRefreshToken != null && !effectiveRefreshToken.isBlank()) {
+                usedCookie = true;
+                // 使用 HttpOnly Cookie 刷新时校验双重提交 CSRF Token（防跨站静默续期）
+                String csrfCookie = extractCookieValue(request, CSRF_COOKIE_NAME);
+                String csrfHeader = request != null ? request.getHeader(CSRF_HEADER_NAME) : null;
+                if (csrfCookie != null && !csrfCookie.isBlank()) {
+                    if (csrfHeader == null || !csrfCookie.equals(csrfHeader.trim())) {
+                        throw new com.wmdb.exception.BusinessException("A0403", "CSRF 校验未通过，拒绝刷新会话令牌");
+                    }
+                }
+            }
+        }
+
+        try {
+            Map<String, Object> refreshed = authService.refreshSession(effectiveRefreshToken);
+            Object nextRefresh = refreshed.get("refreshToken");
+            if (nextRefresh instanceof String rt && !rt.isBlank()) {
+                writeSessionCookies(request, httpResponse, rt);
+            }
+            // 通过 Web HttpOnly Cookie 刷新时不在 JSON 明文重复暴露 refreshToken，避免前端落盘
+            if (usedCookie) {
+                Map<String, Object> sanitized = new HashMap<>(refreshed);
+                sanitized.remove("refreshToken");
+                return Result.success(sanitized);
+            }
+            return Result.success(refreshed);
+        } catch (com.wmdb.exception.BusinessException be) {
+            if (usedCookie) {
+                clearSessionCookies(request, httpResponse);
+            }
+            throw be;
+        }
     }
 
     /**
-     * 退出登录，将当前 Token 与可选 Refresh Token 加入黑名单并吊销对应会话
+     * 退出登录，将当前 Token 与 Refresh Token（Body 或 HttpOnly Cookie）加入黑名单并清理会话 Cookie
      */
     @Operation(summary = "退出登录", description = "吊销当前登录态令牌及统一认证会话")
     @RateLimit(time = 60, count = 20)
     @PostMapping("/logout")
     public Result<Map<String, Object>> logout(@RequestHeader(value = "Authorization", required = false) String authHeader,
-                                              @RequestBody(required = false) Map<String, String> body) {
+                                              @RequestBody(required = false) Map<String, String> body,
+                                              HttpServletRequest request,
+                                              HttpServletResponse httpResponse) {
         String refreshToken = body != null ? body.get("refreshToken") : null;
+        if (refreshToken == null || refreshToken.trim().isEmpty()) {
+            refreshToken = extractCookieValue(request, REFRESH_COOKIE_NAME);
+        }
         authService.logout(authHeader, refreshToken);
+        clearSessionCookies(request, httpResponse);
         return Result.success(Map.of("message", "已安全退出登录"));
+    }
+
+    private void writeSessionCookies(HttpServletRequest request, HttpServletResponse response, String refreshToken) {
+        if (response == null || refreshToken == null || refreshToken.isBlank()) {
+            return;
+        }
+        boolean secure = resolveCookieSecure(request);
+        long maxAgeSec = Math.max(60L, refreshExpirationMs / 1000L);
+        ResponseCookie refreshCookie = ResponseCookie.from(REFRESH_COOKIE_NAME, refreshToken)
+                .httpOnly(true)
+                .secure(secure)
+                .sameSite("Lax")
+                .path("/")
+                .maxAge(Duration.ofSeconds(maxAgeSec))
+                .build();
+        ResponseCookie csrfCookie = ResponseCookie.from(CSRF_COOKIE_NAME, generateCsrfToken())
+                .httpOnly(false)
+                .secure(secure)
+                .sameSite("Lax")
+                .path("/")
+                .maxAge(Duration.ofSeconds(maxAgeSec))
+                .build();
+        response.addHeader(HttpHeaders.SET_COOKIE, refreshCookie.toString());
+        response.addHeader(HttpHeaders.SET_COOKIE, csrfCookie.toString());
+    }
+
+    private void clearSessionCookies(HttpServletRequest request, HttpServletResponse response) {
+        if (response == null) {
+            return;
+        }
+        boolean secure = resolveCookieSecure(request);
+        ResponseCookie clearRefresh = ResponseCookie.from(REFRESH_COOKIE_NAME, "")
+                .httpOnly(true)
+                .secure(secure)
+                .sameSite("Lax")
+                .path("/")
+                .maxAge(Duration.ZERO)
+                .build();
+        ResponseCookie clearCsrf = ResponseCookie.from(CSRF_COOKIE_NAME, "")
+                .httpOnly(false)
+                .secure(secure)
+                .sameSite("Lax")
+                .path("/")
+                .maxAge(Duration.ZERO)
+                .build();
+        response.addHeader(HttpHeaders.SET_COOKIE, clearRefresh.toString());
+        response.addHeader(HttpHeaders.SET_COOKIE, clearCsrf.toString());
+    }
+
+    private boolean resolveCookieSecure(HttpServletRequest request) {
+        if ("true".equalsIgnoreCase(cookieSecureMode)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(cookieSecureMode)) {
+            return false;
+        }
+        if (request == null) {
+            return false;
+        }
+        if (request.isSecure()) {
+            return true;
+        }
+        String proto = request.getHeader("X-Forwarded-Proto");
+        return proto != null && "https".equalsIgnoreCase(proto.split(",")[0].trim());
+    }
+
+    private static String extractCookieValue(HttpServletRequest request, String cookieName) {
+        if (request == null || request.getCookies() == null || cookieName == null) {
+            return null;
+        }
+        for (Cookie c : request.getCookies()) {
+            if (cookieName.equals(c.getName())) {
+                return c.getValue();
+            }
+        }
+        return null;
+    }
+
+    private static String generateCsrfToken() {
+        byte[] bytes = new byte[16];
+        CSRF_RANDOM.nextBytes(bytes);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >>> 4) & 0x0F, 16));
+            sb.append(Character.forDigit(b & 0x0F, 16));
+        }
+        return sb.toString();
     }
 
     /**

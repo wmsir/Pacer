@@ -51,6 +51,15 @@ public class BrandingService {
     @Value("${wmdb.auth.allow-self-register:false}")
     private boolean defaultAllowSelfRegister = false;
 
+    @Value("${wmdb.auth.allow-self-delete-account:false}")
+    private boolean defaultAllowSelfDeleteAccount = false;
+
+    @Value("${wmdb.security.air-gapped-mode:false}")
+    private boolean defaultAirGappedMode = false;
+
+    @Value("${wmdb.security.local-workbench-require-auth:false}")
+    private boolean defaultLocalWorkbenchRequireAuth = false;
+
     private volatile BrandingConfig currentConfig;
 
     public BrandingService(ObjectMapper objectMapper) {
@@ -85,6 +94,9 @@ public class BrandingService {
                 .frontendBaseUrl(normalizeBaseUrl(incoming.getFrontendBaseUrl() != null ? incoming.getFrontendBaseUrl() : base.getFrontendBaseUrl()))
                 .icpRecord(incoming.getIcpRecord() != null ? incoming.getIcpRecord().trim() : safeStr(base.getIcpRecord()))
                 .allowSelfRegister(incoming.getAllowSelfRegister() != null ? incoming.getAllowSelfRegister() : Boolean.TRUE.equals(base.getAllowSelfRegister()))
+                .allowSelfDeleteAccount(defaultAllowSelfDeleteAccount)
+                .airGappedMode(defaultAirGappedMode)
+                .localWorkbenchRequireAuth(defaultLocalWorkbenchRequireAuth)
                 .build();
         this.currentConfig = updated;
         persist(updated);
@@ -105,6 +117,18 @@ public class BrandingService {
 
     public boolean isAllowSelfRegister() {
         return Boolean.TRUE.equals(getBranding().getAllowSelfRegister());
+    }
+
+    public boolean isAllowSelfDeleteAccount() {
+        return defaultAllowSelfDeleteAccount;
+    }
+
+    public boolean isAirGappedMode() {
+        return defaultAirGappedMode;
+    }
+
+    public boolean isLocalWorkbenchRequireAuth() {
+        return defaultLocalWorkbenchRequireAuth;
     }
 
     private BrandingConfig loadOrBuildDefault() {
@@ -128,6 +152,9 @@ public class BrandingService {
                     if (loaded.getAllowSelfRegister() == null) {
                         loaded.setAllowSelfRegister(defaultAllowSelfRegister);
                     }
+                    loaded.setAllowSelfDeleteAccount(defaultAllowSelfDeleteAccount);
+                    loaded.setAirGappedMode(defaultAirGappedMode);
+                    loaded.setLocalWorkbenchRequireAuth(defaultLocalWorkbenchRequireAuth);
                     return loaded;
                 }
             } catch (Exception e) {
@@ -143,6 +170,9 @@ public class BrandingService {
                 .frontendBaseUrl(normalizeBaseUrl(defaultFrontendBaseUrl))
                 .icpRecord(safeStr(defaultIcpRecord))
                 .allowSelfRegister(defaultAllowSelfRegister)
+                .allowSelfDeleteAccount(defaultAllowSelfDeleteAccount)
+                .airGappedMode(defaultAirGappedMode)
+                .localWorkbenchRequireAuth(defaultLocalWorkbenchRequireAuth)
                 .build();
     }
 
@@ -189,5 +219,8 @@ public class BrandingService {
         private String frontendBaseUrl;
         private String icpRecord;
         private Boolean allowSelfRegister;
+        private Boolean allowSelfDeleteAccount;
+        private Boolean airGappedMode;
+        private Boolean localWorkbenchRequireAuth;
     }
 }

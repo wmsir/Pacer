@@ -10,6 +10,7 @@ import Layout from '../views/Layout.vue'
 
 import { useUserStore } from '../store/user'
 import { isHarmonyBuildMode } from '../utils/harmony'
+import { brandingState, loadPublicConfig } from '../utils/branding'
 
 // 路由规则表
 const routes = [
@@ -32,6 +33,11 @@ const routes = [
     component: Layout,
     meta: { requiresAuth: true },
     children: [
+      {
+        path: 'workbench',
+        name: 'Workbench',
+        component: () => import('../views/Workbench.vue')
+      },
       {
         path: 'dashboard',
         name: 'Dashboard',
@@ -254,14 +260,36 @@ import { ElMessage } from 'element-plus'
 router.beforeEach(async (to, _from, next) => {
   const userStore = useUserStore()
 
+  // 企业策略：离线本地 SQL 工作台若开启强制登录管控，未登录先尝试无感续期
+  if (to.path === '/local-workbench') {
+    await loadPublicConfig()
+    if (brandingState.localWorkbenchRequireAuth && !userStore.isAuthenticated) {
+      const ok = await userStore.trySilentRefresh()
+      if (!ok) {
+        ElMessage.warning('企业合规策略要求登录后方可使用本地 SQL 工作台')
+        next({ name: 'Login' })
+        return
+      }
+    }
+    next()
+    return
+  }
+
+  // P1: 页面重载或 Access Token 过期时，先尝试 HttpOnly Cookie 单飞无感续期，避免误踢登录页
   if (to.meta.requiresAuth && !userStore.isAuthenticated) {
-    userStore.logout()
-    next({ name: 'Login' })
-  } else if (to.name === 'Login' && userStore.isAuthenticated) {
+    const refreshed = await userStore.trySilentRefresh()
+    if (!refreshed) {
+      userStore.logout()
+      next({ name: 'Login' })
+      return
+    }
+  }
+
+  if (to.name === 'Login' && userStore.isAuthenticated) {
     if (userStore.isAdmin || userStore.userRole?.toUpperCase() === 'ADMIN' || userStore.userRole?.toUpperCase() === 'ROLE_ADMIN') {
       next({ name: 'Dashboard' })
     } else {
-      next({ name: 'CreateTicket' })
+      next({ name: 'Workbench' })
     }
   } else if (to.meta.requiresAuth && userStore.isAuthenticated) {
     // 刷新页面或从 SSO 进入时，先取一次真实的角色与权限再判断，避免按本地缓存误放行或误拦截
@@ -269,14 +297,15 @@ router.beforeEach(async (to, _from, next) => {
       await userStore.fetchUserInfo()
     }
 
-    // 只有超级管理员才可访问平台总览 (/dashboard)，其他角色访问时重定向至新建工单
+    // 只有超级管理员才可访问平台总览 (/dashboard)，其他角色访问时重定向至个人工作台
     if (to.path === '/dashboard' && !userStore.isAdmin) {
-      next({ path: '/ticket-create' })
+      next({ path: '/workbench' })
       return
     }
 
-    // 基础放行路径（如个人中心、工单详情页、驱动热更新视图）
+    // 基础放行路径（如个人工作台、个人中心、工单详情页、驱动热更新视图）
     if (
+      to.path === '/workbench' ||
       to.path === '/dashboard' ||
       to.path === '/user-profile' ||
       to.path.startsWith('/ticket/') ||
@@ -296,8 +325,7 @@ router.beforeEach(async (to, _from, next) => {
         message: `您所属角色【${userStore.userRole}】无权访问【${String(to.name || to.path)}】页签功能`,
         grouping: true
       })
-      // 没有新建工单权限的账号以前会在这里无限重定向，改为落到个人中心
-      const fallback = userStore.isAdmin ? '/dashboard' : (userStore.hasPermission('/ticket-create') ? '/ticket-create' : '/user-profile')
+      const fallback = userStore.isAdmin ? '/dashboard' : '/workbench'
       next({ path: fallback })
       return
     }

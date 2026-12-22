@@ -3,7 +3,7 @@
     <!-- 左侧现代暗黑科技风导航栏 -->
     <el-aside :width="isCollapse ? '64px' : '240px'" class="layout-aside">
       <!-- 品牌 Logo 区域 -->
-      <div class="brand-header" @click="router.push('/dashboard')">
+      <div class="brand-header" @click="router.push(userStore.isAdmin ? '/dashboard' : '/workbench')">
         <div class="brand-logo-icon" aria-hidden="true">骥</div>
         <div class="brand-text-wrap" v-if="!isCollapse">
           <div class="brand-title">{{ brandingState.productName }}</div>
@@ -20,6 +20,23 @@
           router
           :collapse-transition="false"
         >
+          <!-- 0. 角色定制个人工作台（全角色首页） -->
+          <el-menu-item index="/workbench">
+            <el-icon class="menu-icon"><Grid /></el-icon>
+            <template #title>
+              <span class="menu-title">个人工作台</span>
+              <el-tag
+                v-if="!userStore.isAdmin && pendingApprovals.length > 0"
+                size="small"
+                effect="dark"
+                type="danger"
+                class="menu-badge"
+              >
+                {{ pendingApprovals.length }}
+              </el-tag>
+            </template>
+          </el-menu-item>
+
           <!-- 1. 平台总览 (仅超级管理员/管理角色可见) -->
           <el-menu-item index="/dashboard" v-if="userStore.isAdmin || userStore.hasPermission('/dashboard')">
             <el-icon class="menu-icon"><Odometer /></el-icon>
@@ -222,10 +239,10 @@
         </div>
 
         <div class="header-right">
-          <!-- 快捷全局功能导航搜索 -->
-          <div class="quick-search-trigger" @click="handleOpenSearchDialog">
+          <!-- 快捷全局功能与跨实体命令面板 (Ctrl + K) -->
+          <div class="quick-search-trigger" role="button" tabindex="0" aria-label="打开全局命令面板" @click="handleOpenSearchDialog" @keydown.enter.prevent="handleOpenSearchDialog">
             <el-icon><Search /></el-icon>
-            <span>搜索页面</span>
+            <span>全局搜索</span>
             <kbd class="shortcut-key">{{ shortcutLabel }}</kbd>
           </div>
 
@@ -247,8 +264,8 @@
             />
           </el-select>
 
-          <!-- 意见反馈与官方回复入口 -->
-          <el-badge :value="feedbackUnread" :hidden="feedbackUnread === 0" :max="99">
+          <!-- 意见反馈与官方回复入口（离线隔离模式下隐藏） -->
+          <el-badge v-if="!brandingState.airGappedMode" :value="feedbackUnread" :hidden="feedbackUnread === 0" :max="99">
             <el-button size="small" plain @click="openFeedbackDialog">
               <el-icon style="margin-right: 4px;"><ChatDotRound /></el-icon>意见反馈
             </el-button>
@@ -357,13 +374,13 @@
                 <el-dropdown-item command="local-workbench">
                   <el-icon><EditPen /></el-icon>本地 SQL 离线工作台
                 </el-dropdown-item>
-                <el-dropdown-item command="feedback">
+                <el-dropdown-item v-if="!brandingState.airGappedMode" command="feedback">
                   <el-icon><ChatDotRound /></el-icon>意见反馈与官方回复
                 </el-dropdown-item>
                 <el-dropdown-item command="privacy">
                   <el-icon><Lock /></el-icon>隐私政策与关于
                 </el-dropdown-item>
-                <el-dropdown-item command="delete-account">
+                <el-dropdown-item v-if="brandingState.allowSelfDeleteAccount" command="delete-account">
                   <el-icon><Warning /></el-icon>永久注销账号
                 </el-dropdown-item>
                 <el-dropdown-item command="logout" divided class="logout-item">
@@ -385,11 +402,11 @@
       </el-main>
     </el-container>
 
-    <!-- 全局快捷跳转搜索弹窗 (Ctrl + K) -->
+    <!-- 全局跨实体命令面板 (Ctrl + K) -->
     <el-dialog
       v-model="searchDialogVisible"
-      title="跳转到页面"
-      width="560px"
+      title="全局命令面板"
+      width="640px"
       :show-close="false"
       class="quick-search-dialog"
       align-center
@@ -397,7 +414,7 @@
     >
       <el-input
         v-model="searchKeyword"
-        placeholder="输入页面名称，如 工单、实例、脱敏；回车打开第一项"
+        placeholder="输入工单号、实例别名、库/表名、收藏 SQL 或功能页名称；回车直达首项"
         :prefix-icon="Search"
         clearable
         size="large"
@@ -405,20 +422,88 @@
         class="search-dialog-input"
         @keydown.enter.prevent="handleQuickNavigateFirst"
       />
-      <div class="search-results-list">
-        <div
-          v-for="item in filteredQuickNavItems"
-          :key="item.path"
-          class="search-result-item"
-          @click="handleQuickNavigate(item.path)"
-        >
-          <div class="s-meta">
-            <div class="s-title">{{ item.name }}</div>
-            <div class="s-desc">{{ item.desc }}</div>
+      <div class="search-results-list" v-loading="globalSearchLoading">
+        <template v-if="globalSearchResults.tickets.length > 0">
+          <div class="palette-group-title">变更工单 ({{ globalSearchResults.tickets.length }})</div>
+          <div
+            v-for="t in globalSearchResults.tickets"
+            :key="`t-${t.id}`"
+            class="search-result-item"
+            @click="handleQuickNavigate(`/ticket/${t.id}`)"
+          >
+            <div class="s-meta">
+              <div class="s-title">#{{ t.id }} {{ t.reason || t.businessKey || 'SQL 变更工单' }}</div>
+              <div class="s-desc">{{ t.dbName || '默认库' }} · 申请人 {{ t.applicantName || '-' }}</div>
+            </div>
+            <el-tag size="small" type="warning" effect="plain">{{ t.status }}</el-tag>
           </div>
-          <el-tag size="small" type="info" effect="plain">{{ item.category }}</el-tag>
-        </div>
-        <el-empty v-if="filteredQuickNavItems.length === 0" description="没有匹配的页面" :image-size="60" />
+        </template>
+
+        <template v-if="globalSearchResults.instances.length > 0">
+          <div class="palette-group-title">数据库实例 ({{ globalSearchResults.instances.length }})</div>
+          <div
+            v-for="inst in globalSearchResults.instances"
+            :key="`i-${inst.id}`"
+            class="search-result-item"
+            @click="handleQuickNavigateQuery('/data-query', { instanceId: String(inst.id), ...(inst.databaseName ? { db: inst.databaseName } : {}) })"
+          >
+            <div class="s-meta">
+              <div class="s-title">{{ inst.name }}</div>
+              <div class="s-desc">{{ inst.dbType || 'mysql' }} · {{ inst.databaseName || '默认库' }} {{ inst.resourceGroup ? `· ${inst.resourceGroup}` : '' }}</div>
+            </div>
+            <el-tag size="small" :type="inst.env === 'PROD' ? 'danger' : 'info'" effect="plain">{{ inst.env || 'PROD' }}</el-tag>
+          </div>
+        </template>
+
+        <template v-if="globalSearchResults.tables.length > 0">
+          <div class="palette-group-title">常用库表 ({{ globalSearchResults.tables.length }})</div>
+          <div
+            v-for="tbl in globalSearchResults.tables"
+            :key="`tbl-${tbl.instanceId}-${tbl.dbName}-${tbl.tableName}`"
+            class="search-result-item"
+            @click="handleQuickNavigateQuery('/data-query', { instanceId: String(tbl.instanceId), db: tbl.dbName || '', table: tbl.tableName })"
+          >
+            <div class="s-meta">
+              <div class="s-title">{{ tbl.tableName }}</div>
+              <div class="s-desc">{{ tbl.instanceName }} / {{ tbl.dbName || '-' }}</div>
+            </div>
+            <el-tag size="small" type="success" effect="plain">直达查询</el-tag>
+          </div>
+        </template>
+
+        <template v-if="globalSearchResults.savedQueries.length > 0">
+          <div class="palette-group-title">我的收藏 SQL ({{ globalSearchResults.savedQueries.length }})</div>
+          <div
+            v-for="sq in globalSearchResults.savedQueries"
+            :key="`sq-${sq.id}`"
+            class="search-result-item"
+            @click="handleQuickNavigateQuery('/data-query', { ...(sq.instanceId ? { instanceId: String(sq.instanceId) } : {}), ...(sq.dbName ? { db: sq.dbName } : {}), savedId: String(sq.id) })"
+          >
+            <div class="s-meta">
+              <div class="s-title">{{ sq.title }}</div>
+              <div class="s-desc">{{ sq.sqlPreview }}</div>
+            </div>
+            <el-tag size="small" type="primary" effect="plain">收藏脚本</el-tag>
+          </div>
+        </template>
+
+        <template v-if="filteredQuickNavItems.length > 0">
+          <div class="palette-group-title">功能页面 ({{ filteredQuickNavItems.length }})</div>
+          <div
+            v-for="item in filteredQuickNavItems"
+            :key="item.path"
+            class="search-result-item"
+            @click="handleQuickNavigate(item.path)"
+          >
+            <div class="s-meta">
+              <div class="s-title">{{ item.name }}</div>
+              <div class="s-desc">{{ item.desc }}</div>
+            </div>
+            <el-tag size="small" type="info" effect="plain">{{ item.category }}</el-tag>
+          </div>
+        </template>
+
+        <el-empty v-if="totalCommandPaletteHits === 0 && !globalSearchLoading" description="未找到匹配的工单、实例、库表或页面" :image-size="60" />
       </div>
     </el-dialog>
 
@@ -506,7 +591,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { setAppLocale, SUPPORTED_LOCALES, getLocaleNativeName } from '../i18n'
@@ -553,7 +638,8 @@ import {
   Download,
   CopyDocument,
   Timer,
-  Clock
+  Clock,
+  Grid
 } from '@element-plus/icons-vue'
 
 const router = useRouter()
@@ -697,6 +783,52 @@ const confirmDeleteAccount = async () => {
 const searchDialogVisible = ref(false)
 const searchKeyword = ref('')
 const searchInputRef = ref<{ focus: () => void } | null>(null)
+const globalSearchLoading = ref(false)
+const globalSearchResults = ref<{
+  tickets: any[]
+  instances: any[]
+  tables: any[]
+  savedQueries: any[]
+}>({ tickets: [], instances: [], tables: [], savedQueries: [] })
+let globalSearchTimer: ReturnType<typeof setTimeout> | null = null
+let globalSearchSeq = 0
+
+const fetchGlobalSearch = async (kw: string) => {
+  if (!userStore.token) return
+  const seq = ++globalSearchSeq
+  globalSearchLoading.value = true
+  try {
+    const res: any = await request.get('/v1/search/global', {
+      params: { q: kw },
+      // @ts-expect-error custom silent flag
+      silentError: true
+    })
+    if (seq !== globalSearchSeq) return
+    const d = res?.data || {}
+    globalSearchResults.value = {
+      tickets: Array.isArray(d.tickets) ? d.tickets : [],
+      instances: Array.isArray(d.instances) ? d.instances : [],
+      tables: Array.isArray(d.tables) ? d.tables : [],
+      savedQueries: Array.isArray(d.savedQueries) ? d.savedQueries : []
+    }
+  } catch {
+    if (seq === globalSearchSeq) {
+      globalSearchResults.value = { tickets: [], instances: [], tables: [], savedQueries: [] }
+    }
+  } finally {
+    if (seq === globalSearchSeq) {
+      globalSearchLoading.value = false
+    }
+  }
+}
+
+watch(searchKeyword, (val) => {
+  if (!searchDialogVisible.value) return
+  if (globalSearchTimer) clearTimeout(globalSearchTimer)
+  globalSearchTimer = setTimeout(() => {
+    void fetchGlobalSearch(val.trim())
+  }, 220)
+})
 
 const hasAnyPermission = (paths: string[]) => {
   if (userStore.isAdmin) return true
@@ -730,6 +862,7 @@ const userRealName = computed(() => userStore.realName || '管理员')
 
 // 面包屑标题映射
 const routeTitleMap: Record<string, { module: string; page: string }> = {
+  '/workbench': { module: '概览', page: '个人工作台' },
   '/dashboard': { module: '概览', page: '平台总览' },
   '/ticket-list': { module: '工单中心', page: '工单列表' },
   '/ticket-create': { module: '工单中心', page: '新建工单' },
@@ -772,6 +905,7 @@ const currentPageTitle = computed(() => {
 
 // 全局快捷搜索导航项
 const quickNavItems = [
+  { name: '个人工作台', desc: '在途工单、待审聚合、到期权限续期与常用库表', path: '/workbench', icon: '🏠', category: '概览' },
   { name: '平台总览 (Dashboard)', desc: '系统运行指标、工单趋势与拦截统计', path: '/dashboard', icon: '📊', category: '平台总览' },
   { name: '工单列表', desc: '检索历史变更、追踪审批进度', path: '/ticket-list', icon: '📋', category: '工单中心' },
   { name: '新建 SQL 工单', desc: '提交 DML/DDL 变更并执行 Dry-Run 预检', path: '/ticket-create', icon: '✍️', category: '工单中心' },
@@ -801,7 +935,7 @@ const quickNavItems = [
 ]
 
 const userAccessibleQuickNavItems = computed(() => {
-  return quickNavItems.filter(item => item.path === '/user-profile' || userStore.isAdmin || userStore.hasPermission(item.path))
+  return quickNavItems.filter(item => item.path === '/workbench' || item.path === '/user-profile' || userStore.isAdmin || userStore.hasPermission(item.path))
 })
 
 const filteredQuickNavItems = computed(() => {
@@ -815,12 +949,48 @@ const filteredQuickNavItems = computed(() => {
   )
 })
 
+const totalCommandPaletteHits = computed(() =>
+  globalSearchResults.value.tickets.length +
+  globalSearchResults.value.instances.length +
+  globalSearchResults.value.tables.length +
+  globalSearchResults.value.savedQueries.length +
+  filteredQuickNavItems.value.length
+)
+
 const handleOpenSearchDialog = () => {
   searchKeyword.value = ''
   searchDialogVisible.value = true
+  void fetchGlobalSearch('')
+}
+
+const handleQuickNavigateQuery = (path: string, query: Record<string, string>) => {
+  searchDialogVisible.value = false
+  router.push({ path, query })
 }
 
 const handleQuickNavigateFirst = () => {
+  const r = globalSearchResults.value
+  if (searchKeyword.value.trim()) {
+    if (r.tickets.length > 0) {
+      handleQuickNavigate(`/ticket/${r.tickets[0].id}`)
+      return
+    }
+    if (r.instances.length > 0) {
+      const inst = r.instances[0]
+      handleQuickNavigateQuery('/data-query', { instanceId: String(inst.id), ...(inst.databaseName ? { db: inst.databaseName } : {}) })
+      return
+    }
+    if (r.tables.length > 0) {
+      const tbl = r.tables[0]
+      handleQuickNavigateQuery('/data-query', { instanceId: String(tbl.instanceId), db: tbl.dbName || '', table: tbl.tableName })
+      return
+    }
+    if (r.savedQueries.length > 0) {
+      const sq = r.savedQueries[0]
+      handleQuickNavigateQuery('/data-query', { ...(sq.instanceId ? { instanceId: String(sq.instanceId) } : {}), ...(sq.dbName ? { db: sq.dbName } : {}), savedId: String(sq.id) })
+      return
+    }
+  }
   const first = filteredQuickNavItems.value[0]
   if (first) handleQuickNavigate(first.path)
 }
@@ -849,7 +1019,11 @@ const handleQuickNavigate = (path: string) => {
 const handleKeyDown = (e: KeyboardEvent) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault()
-    searchDialogVisible.value = !searchDialogVisible.value
+    if (!searchDialogVisible.value) {
+      handleOpenSearchDialog()
+    } else {
+      searchDialogVisible.value = false
+    }
   }
 }
 
@@ -979,6 +1153,10 @@ const handleUserCommand = (cmd: string) => {
   } else if (cmd === 'privacy') {
     complianceVisible.value = true
   } else if (cmd === 'delete-account') {
+    if (!brandingState.allowSelfDeleteAccount) {
+      ElMessage.warning('当前企业安全策略已禁用员工自助永久销户，请联系管理员处理')
+      return
+    }
     deleteAccPassword.value = ''
     deleteAccVisible.value = true
   } else if (cmd === 'logout') {
@@ -986,12 +1164,14 @@ const handleUserCommand = (cmd: string) => {
   }
 }
 
-onMounted(() => {
-  void loadPublicConfig()
+onMounted(async () => {
+  await loadPublicConfig()
   userStore.fetchUserInfo()
   handleResponsiveSidebar()
   fetchPendingApprovals()
-  void fetchMyFeedbacks()
+  if (!brandingState.airGappedMode) {
+    void fetchMyFeedbacks()
+  }
   if (typeof document === 'undefined' || !document.hidden) {
     startApprovalPolling()
   }
@@ -1002,6 +1182,10 @@ onMounted(() => {
 
 onUnmounted(() => {
   stopApprovalPolling()
+  if (globalSearchTimer) {
+    clearTimeout(globalSearchTimer)
+    globalSearchTimer = null
+  }
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   window.removeEventListener('keydown', handleKeyDown)
   window.removeEventListener('resize', handleResponsiveSidebar)
@@ -1343,9 +1527,17 @@ onUnmounted(() => {
 .quick-search-dialog :deep(.el-dialog__body) { padding-top: 4px; }
 .search-dialog-input { margin-bottom: 8px; }
 .search-results-list {
-  max-height: 380px;
+  max-height: 440px;
   overflow-y: auto;
   margin: 0 -8px;
+}
+.palette-group-title {
+  padding: 8px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--c-text-3);
+  text-transform: uppercase;
 }
 .search-result-item {
   display: flex;

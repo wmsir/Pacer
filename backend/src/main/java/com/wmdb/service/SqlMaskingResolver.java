@@ -5,16 +5,26 @@ import com.alibaba.druid.sql.SQLUtils;
 import com.alibaba.druid.sql.ast.SQLExpr;
 import com.alibaba.druid.sql.ast.SQLName;
 import com.alibaba.druid.sql.ast.SQLObject;
+import com.alibaba.druid.sql.ast.SQLOrderBy;
 import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.expr.SQLAllColumnExpr;
+import com.alibaba.druid.sql.ast.expr.SQLBetweenExpr;
+import com.alibaba.druid.sql.ast.expr.SQLBinaryOpExpr;
+import com.alibaba.druid.sql.ast.expr.SQLBinaryOperator;
+import com.alibaba.druid.sql.ast.expr.SQLCaseExpr;
+import com.alibaba.druid.sql.ast.expr.SQLCastExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIdentifierExpr;
+import com.alibaba.druid.sql.ast.expr.SQLInListExpr;
+import com.alibaba.druid.sql.ast.expr.SQLInSubQueryExpr;
 import com.alibaba.druid.sql.ast.expr.SQLMethodInvokeExpr;
 import com.alibaba.druid.sql.ast.expr.SQLPropertyExpr;
 import com.alibaba.druid.sql.ast.expr.SQLQueryExpr;
 import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLSelect;
+import com.alibaba.druid.sql.ast.statement.SQLSelectGroupByClause;
 import com.alibaba.druid.sql.ast.statement.SQLSelectItem;
+import com.alibaba.druid.sql.ast.statement.SQLSelectOrderByItem;
 import com.alibaba.druid.sql.ast.statement.SQLSelectQuery;
 import com.alibaba.druid.sql.ast.statement.SQLSelectQueryBlock;
 import com.alibaba.druid.sql.ast.statement.SQLSelectStatement;
@@ -71,6 +81,445 @@ public final class SqlMaskingResolver {
         public static ResolvedMask fullMask(DataMaskingRule sourceRule, String displayName) {
             return new ResolvedMask(sourceRule, true, displayName);
         }
+    }
+
+    /**
+     * P1: 敏感列侧信道猜解违规记录（WHERE/HAVING/JOIN ON/ORDER BY/CASE/除零盲注）
+     */
+    public record SideChannelViolation(String clause, String column, String reason) {
+    }
+
+    private static final Set<String> SAFE_HASH_INDEX_FUNCTIONS = Set.of(
+            "md5", "sha", "sha1", "sha2", "sha256", "sha512", "sm3", "unhex"
+    );
+
+    /**
+     * P1: 基于 Druid AST 检查敏感脱敏列是否被用于侧信道猜解谓词或排序。
+     * <p>
+     * 放行场景：对敏感列的精确等值查询（{@code =} / {@code <=>}）、精确哈希匹配（{@code MD5(phone) = '...'}）、
+     * 集合精确匹配（{@code IN (...)}）与空值判断（{@code IS NULL / IS NOT NULL}）。
+     * 拦截场景：{@code LIKE / RLIKE / REGEXP} 模糊前缀猜解、{@code > / >= / < / <= / BETWEEN} 二分范围猜解、
+     * {@code ORDER BY} 明文排序泄露、函数拆解（{@code SUBSTR/LEFT/ASCII/LENGTH/CAST} 等）以及算术/除零错误盲注。
+     * </p>
+     */
+    public static List<SideChannelViolation> detectSensitiveSideChannelViolations(
+            String sql,
+            String dbType,
+            String currentDb,
+            List<DataMaskingRule> activeRules) {
+        if (sql == null || sql.isBlank() || activeRules == null || activeRules.isEmpty()) {
+            return Collections.emptyList();
+        }
+        RuleIndex ruleIndex = new RuleIndex(currentDb, activeRules);
+        if (ruleIndex.isEmpty()) {
+            return Collections.emptyList();
+        }
+        String clean = SqlQueryService.stripLeadingComments(sql.trim());
+        DbType druidType = SqlQueryService.resolveDruidDbType(dbType);
+        List<SQLStatement> statements;
+        try {
+            statements = SQLUtils.parseStatements(clean, druidType);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+        if (statements == null || statements.size() != 1) {
+            return Collections.emptyList();
+        }
+        SQLStatement stmt = statements.get(0);
+        if (!(stmt instanceof SQLSelectStatement selectStmt) || selectStmt.getSelect() == null) {
+            return Collections.emptyList();
+        }
+        List<SideChannelViolation> violations = new ArrayList<>();
+        inspectSelectSideChannels(selectStmt.getSelect(), Collections.emptyMap(), null, ruleIndex, violations);
+        return violations;
+    }
+
+    private static void inspectSelectSideChannels(SQLSelect select,
+                                                  Map<String, DerivedSchema> outerCtes,
+                                                  FromContext outerFrom,
+                                                  RuleIndex ruleIndex,
+                                                  List<SideChannelViolation> violations) {
+        if (select == null || select.getQuery() == null) {
+            return;
+        }
+        Map<String, DerivedSchema> ctes = new HashMap<>(outerCtes);
+        SQLWithSubqueryClause withClause = select.getWithSubQuery();
+        if (withClause != null && withClause.getEntries() != null) {
+            for (SQLWithSubqueryClause.Entry entry : withClause.getEntries()) {
+                String cteName = normalizeId(entry.getAlias());
+                if (entry.getSubQuery() != null) {
+                    inspectSelectSideChannels(entry.getSubQuery(), ctes, outerFrom, ruleIndex, violations);
+                    DerivedSchema cteSchema = analyzeSelect(entry.getSubQuery(), ctes, outerFrom, ruleIndex);
+                    if (entry.getColumns() != null && !entry.getColumns().isEmpty()) {
+                        cteSchema = cteSchema.renameColumns(entry.getColumns());
+                    }
+                    if (!cteName.isEmpty()) {
+                        ctes.put(cteName, cteSchema);
+                    }
+                }
+            }
+        }
+        inspectQuerySideChannels(select.getQuery(), ctes, outerFrom, ruleIndex, violations);
+        if (select.getOrderBy() != null) {
+            DerivedSchema schema = analyzeQuery(select.getQuery(), ctes, outerFrom, ruleIndex);
+            FromContext orderCtx = new FromContext(outerFrom, ruleIndex);
+            orderCtx.addDerived("", schema);
+            inspectOrderBySideChannels(select.getOrderBy(), ctes, orderCtx, ruleIndex, violations);
+        }
+    }
+
+    private static void inspectQuerySideChannels(SQLSelectQuery query,
+                                                 Map<String, DerivedSchema> ctes,
+                                                 FromContext outerFrom,
+                                                 RuleIndex ruleIndex,
+                                                 List<SideChannelViolation> violations) {
+        if (query instanceof SQLUnionQuery union) {
+            inspectQuerySideChannels(union.getLeft(), ctes, outerFrom, ruleIndex, violations);
+            inspectQuerySideChannels(union.getRight(), ctes, outerFrom, ruleIndex, violations);
+            if (union.getOrderBy() != null) {
+                DerivedSchema schema = analyzeQuery(union, ctes, outerFrom, ruleIndex);
+                FromContext orderCtx = new FromContext(outerFrom, ruleIndex);
+                orderCtx.addDerived("", schema);
+                inspectOrderBySideChannels(union.getOrderBy(), ctes, orderCtx, ruleIndex, violations);
+            }
+            return;
+        }
+        if (!(query instanceof SQLSelectQueryBlock qb)) {
+            return;
+        }
+        FromContext from = new FromContext(outerFrom, ruleIndex);
+        collectTableSources(qb.getFrom(), ctes, from, ruleIndex);
+        inspectTableSourceSideChannels(qb.getFrom(), ctes, from, ruleIndex, violations);
+
+        if (qb.getWhere() != null) {
+            inspectPredicateExpr(qb.getWhere(), "WHERE", ctes, from, ruleIndex, violations);
+        }
+        SQLSelectGroupByClause groupBy = qb.getGroupBy();
+        if (groupBy != null && groupBy.getHaving() != null) {
+            inspectPredicateExpr(groupBy.getHaving(), "HAVING", ctes, from, ruleIndex, violations);
+        }
+        if (qb.getOrderBy() != null) {
+            inspectOrderBySideChannels(qb.getOrderBy(), ctes, from, ruleIndex, violations);
+        }
+        // SELECT 列表中的除零/条件分支盲注（例如 SELECT 1 / CASE WHEN phone LIKE '138%' THEN 0 ELSE 1 END）
+        for (SQLSelectItem item : qb.getSelectList()) {
+            if (item != null && item.getExpr() != null) {
+                inspectSelectErrorChannel(item.getExpr(), ctes, from, ruleIndex, violations);
+            }
+        }
+    }
+
+    private static void inspectTableSourceSideChannels(SQLTableSource source,
+                                                       Map<String, DerivedSchema> ctes,
+                                                       FromContext currentFrom,
+                                                       RuleIndex ruleIndex,
+                                                       List<SideChannelViolation> violations) {
+        if (source == null) {
+            return;
+        }
+        if (source instanceof SQLJoinTableSource join) {
+            inspectTableSourceSideChannels(join.getLeft(), ctes, currentFrom, ruleIndex, violations);
+            inspectTableSourceSideChannels(join.getRight(), ctes, currentFrom, ruleIndex, violations);
+            if (join.getCondition() != null) {
+                inspectPredicateExpr(join.getCondition(), "JOIN ON", ctes, currentFrom, ruleIndex, violations);
+            }
+        } else if (source instanceof SQLSubqueryTableSource sub && sub.getSelect() != null) {
+            inspectSelectSideChannels(sub.getSelect(), ctes, currentFrom.outerFrom, ruleIndex, violations);
+        } else if (source instanceof SQLUnionQueryTableSource unionTs && unionTs.getUnion() != null) {
+            inspectQuerySideChannels(unionTs.getUnion(), ctes, currentFrom.outerFrom, ruleIndex, violations);
+        }
+    }
+
+    private static void inspectOrderBySideChannels(SQLOrderBy orderBy,
+                                                   Map<String, DerivedSchema> ctes,
+                                                   FromContext from,
+                                                   RuleIndex ruleIndex,
+                                                   List<SideChannelViolation> violations) {
+        if (orderBy == null || orderBy.getItems() == null) {
+            return;
+        }
+        for (SQLSelectOrderByItem item : orderBy.getItems()) {
+            if (item == null || item.getExpr() == null) continue;
+            String sensitiveCol = findFirstSensitiveColumn(item.getExpr(), ctes, from, ruleIndex);
+            if (sensitiveCol != null) {
+                violations.add(new SideChannelViolation("ORDER BY", sensitiveCol, "禁止对脱敏敏感列排序以防明文顺序泄露"));
+            }
+        }
+    }
+
+    private static void inspectSelectErrorChannel(SQLExpr expr,
+                                                  Map<String, DerivedSchema> ctes,
+                                                  FromContext from,
+                                                  RuleIndex ruleIndex,
+                                                  List<SideChannelViolation> violations) {
+        expr.accept(new SQLASTVisitorAdapter() {
+            @Override
+            public boolean visit(SQLQueryExpr q) {
+                inspectSelectSideChannels(q.getSubQuery(), ctes, from, ruleIndex, violations);
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLCaseExpr caseExpr) {
+                if (caseExpr.getItems() != null) {
+                    for (SQLCaseExpr.Item it : caseExpr.getItems()) {
+                        if (it != null && it.getConditionExpr() != null) {
+                            inspectPredicateExpr(it.getConditionExpr(), "CASE WHEN", ctes, from, ruleIndex, violations);
+                        }
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public boolean visit(SQLBinaryOpExpr bin) {
+                SQLBinaryOperator op = bin.getOperator();
+                if (op == SQLBinaryOperator.Divide || op == SQLBinaryOperator.Modulus) {
+                    String col = findFirstSensitiveColumn(bin.getRight(), ctes, from, ruleIndex);
+                    if (col == null) {
+                        col = findFirstSensitiveColumn(bin.getLeft(), ctes, from, ruleIndex);
+                    }
+                    if (col != null) {
+                        violations.add(new SideChannelViolation("SELECT", col, "禁止将敏感列用于除/模运算以防除零报错盲注"));
+                    }
+                }
+                return true;
+            }
+        });
+    }
+
+    private static void inspectPredicateExpr(SQLExpr expr,
+                                             String clause,
+                                             Map<String, DerivedSchema> ctes,
+                                             FromContext from,
+                                             RuleIndex ruleIndex,
+                                             List<SideChannelViolation> violations) {
+        if (expr == null) {
+            return;
+        }
+        expr.accept(new SQLASTVisitorAdapter() {
+            @Override
+            public boolean visit(SQLQueryExpr q) {
+                inspectSelectSideChannels(q.getSubQuery(), ctes, from, ruleIndex, violations);
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLInSubQueryExpr inSub) {
+                if (inSub.getSubQuery() != null) {
+                    inspectSelectSideChannels(inSub.getSubQuery(), ctes, from, ruleIndex, violations);
+                }
+                if (inSub.getExpr() != null && !isDirectOrSafeHashColumnRef(inSub.getExpr())) {
+                    String col = findFirstSensitiveColumn(inSub.getExpr(), ctes, from, ruleIndex);
+                    if (col != null) {
+                        violations.add(new SideChannelViolation(clause, col, "禁止对敏感列做函数拆解后参与 IN 子查询"));
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLInListExpr inList) {
+                if (inList.getExpr() != null && !isDirectOrSafeHashColumnRef(inList.getExpr())) {
+                    String col = findFirstSensitiveColumn(inList.getExpr(), ctes, from, ruleIndex);
+                    if (col != null) {
+                        violations.add(new SideChannelViolation(clause, col, "禁止对敏感列做函数/表达式变换后参与 IN 检索"));
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public boolean visit(SQLBetweenExpr between) {
+                String col = findFirstSensitiveColumn(between.getTestExpr(), ctes, from, ruleIndex);
+                if (col == null) col = findFirstSensitiveColumn(between.getBeginExpr(), ctes, from, ruleIndex);
+                if (col == null) col = findFirstSensitiveColumn(between.getEndExpr(), ctes, from, ruleIndex);
+                if (col != null) {
+                    violations.add(new SideChannelViolation(clause, col, "禁止对脱敏敏感列执行 BETWEEN 区间范围猜解"));
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLCaseExpr caseExpr) {
+                String col = findFirstSensitiveColumn(caseExpr, ctes, from, ruleIndex);
+                if (col != null) {
+                    violations.add(new SideChannelViolation(clause, col, "禁止在谓词 CASE WHEN 中基于敏感列构造条件分支猜解"));
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLBinaryOpExpr bin) {
+                SQLBinaryOperator op = bin.getOperator();
+                if (op == null) return true;
+
+                // 逻辑连接符继续深入左右子树
+                if (op == SQLBinaryOperator.BooleanAnd
+                        || op == SQLBinaryOperator.BooleanOr
+                        || op == SQLBinaryOperator.BooleanXor) {
+                    return true;
+                }
+
+                // 1. 模糊匹配 / 正则匹配（兼容各版本 Druid 正则枚举）
+                String opName = op.name();
+                if (op == SQLBinaryOperator.Like
+                        || op == SQLBinaryOperator.NotLike
+                        || op == SQLBinaryOperator.RLike
+                        || op == SQLBinaryOperator.NotRLike
+                        || op == SQLBinaryOperator.ILike
+                        || op == SQLBinaryOperator.NotILike
+                        || op == SQLBinaryOperator.RegExp
+                        || op == SQLBinaryOperator.NotRegExp
+                        || opName.contains("POSIX_Regular")
+                        || opName.contains("SimilarTo")) {
+                    String col = findFirstSensitiveColumn(bin.getLeft(), ctes, from, ruleIndex);
+                    if (col == null) col = findFirstSensitiveColumn(bin.getRight(), ctes, from, ruleIndex);
+                    if (col != null) {
+                        violations.add(new SideChannelViolation(clause, col, "禁止对脱敏敏感列执行 LIKE/正则模糊猜解"));
+                    }
+                    return false;
+                }
+
+                // 2. 大小范围比较（二分盲注）
+                if (op == SQLBinaryOperator.LessThan
+                        || op == SQLBinaryOperator.LessThanOrEqual
+                        || op == SQLBinaryOperator.GreaterThan
+                        || op == SQLBinaryOperator.GreaterThanOrEqual
+                        || op == SQLBinaryOperator.LessThanOrGreater) {
+                    String col = findFirstSensitiveColumn(bin.getLeft(), ctes, from, ruleIndex);
+                    if (col == null) col = findFirstSensitiveColumn(bin.getRight(), ctes, from, ruleIndex);
+                    if (col != null) {
+                        violations.add(new SideChannelViolation(clause, col, "禁止对脱敏敏感列执行大小区间比较（防二分盲注）"));
+                    }
+                    return false;
+                }
+
+                // 3. 精确等值 / IS / IS NOT：仅放行直接列引用或安全哈希索引匹配，禁止 SUBSTR/LEFT/ASCII/CAST/算术变换
+                if (op == SQLBinaryOperator.Equality
+                        || op == SQLBinaryOperator.NotEqual
+                        || op == SQLBinaryOperator.Is
+                        || op == SQLBinaryOperator.IsNot) {
+                    checkTransformedSensitiveOperand(bin.getLeft(), clause, ctes, from, ruleIndex, violations);
+                    checkTransformedSensitiveOperand(bin.getRight(), clause, ctes, from, ruleIndex, violations);
+                    return false;
+                }
+
+                // 4. 算术/位运算侧信道
+                if (op.isArithmetic() || op == SQLBinaryOperator.BitwiseAnd || op == SQLBinaryOperator.BitwiseOr
+                        || op == SQLBinaryOperator.BitwiseXor || op == SQLBinaryOperator.LeftShift || op == SQLBinaryOperator.RightShift) {
+                    String col = findFirstSensitiveColumn(bin.getLeft(), ctes, from, ruleIndex);
+                    if (col == null) col = findFirstSensitiveColumn(bin.getRight(), ctes, from, ruleIndex);
+                    if (col != null) {
+                        violations.add(new SideChannelViolation(clause, col, "禁止对脱敏敏感列执行算术/位运算侧信道探测"));
+                    }
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public boolean visit(SQLMethodInvokeExpr method) {
+                String fn = normalizeId(method.getMethodName());
+                if (SAFE_HASH_INDEX_FUNCTIONS.contains(fn)) {
+                    return false;
+                }
+                String col = findFirstSensitiveColumn(method, ctes, from, ruleIndex);
+                if (col != null) {
+                    violations.add(new SideChannelViolation(clause, col, "禁止在谓词中对脱敏敏感列调用函数 [" + method.getMethodName() + "] 进行拆解猜解"));
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLCastExpr castExpr) {
+                String col = findFirstSensitiveColumn(castExpr, ctes, from, ruleIndex);
+                if (col != null) {
+                    violations.add(new SideChannelViolation(clause, col, "禁止在谓词中对脱敏敏感列执行 CAST 类型转换探测"));
+                }
+                return false;
+            }
+        });
+    }
+
+    private static void checkTransformedSensitiveOperand(SQLExpr operand,
+                                                         String clause,
+                                                         Map<String, DerivedSchema> ctes,
+                                                         FromContext from,
+                                                         RuleIndex ruleIndex,
+                                                         List<SideChannelViolation> violations) {
+        if (operand == null || isDirectOrSafeHashColumnRef(operand)) {
+            return;
+        }
+        String col = findFirstSensitiveColumn(operand, ctes, from, ruleIndex);
+        if (col != null) {
+            violations.add(new SideChannelViolation(clause, col, "禁止在等值条件中对脱敏敏感列使用函数、切片或表达式变形"));
+        }
+    }
+
+    private static boolean isDirectOrSafeHashColumnRef(SQLExpr expr) {
+        if (expr instanceof SQLIdentifierExpr || expr instanceof SQLPropertyExpr) {
+            return true;
+        }
+        if (expr instanceof SQLMethodInvokeExpr m) {
+            String fn = normalizeId(m.getMethodName());
+            if (SAFE_HASH_INDEX_FUNCTIONS.contains(fn) && m.getArguments() != null && m.getArguments().size() <= 2) {
+                SQLExpr arg0 = m.getArguments().isEmpty() ? null : m.getArguments().get(0);
+                return arg0 instanceof SQLIdentifierExpr || arg0 instanceof SQLPropertyExpr;
+            }
+        }
+        return false;
+    }
+
+    private static String findFirstSensitiveColumn(SQLExpr expr,
+                                                   Map<String, DerivedSchema> ctes,
+                                                   FromContext from,
+                                                   RuleIndex ruleIndex) {
+        if (expr == null) {
+            return null;
+        }
+        final String[] found = {null};
+        expr.accept(new SQLASTVisitorAdapter() {
+            @Override
+            public boolean visit(SQLQueryExpr queryExpr) {
+                if (found[0] != null) return false;
+                DerivedSchema subSchema = analyzeSelect(queryExpr.getSubQuery(), ctes, from, ruleIndex);
+                if (subSchema.hasAnyMaskedColumn()) {
+                    DataMaskingRule r = subSchema.firstMaskedRule();
+                    found[0] = r != null ? r.getColumnName() : "subquery_sensitive_col";
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLPropertyExpr prop) {
+                if (found[0] != null) return false;
+                String col = normalizeId(prop.getName());
+                if ("*".equals(col)) return false;
+                String owner = extractOwnerQualifier(prop.getOwner());
+                ColumnTaint t = from.resolveColumn(owner, col);
+                if (t.isMasked()) {
+                    found[0] = col;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLIdentifierExpr id) {
+                if (found[0] != null) return false;
+                SQLObject parent = id.getParent();
+                if (parent instanceof SQLPropertyExpr p && p.getOwner() == id) return false;
+                if (parent instanceof SQLMethodInvokeExpr m && m.getOwner() == id) return false;
+                String col = normalizeId(id.getName());
+                if (col.isEmpty() || isSqlKeywordLiteral(col)) return false;
+                ColumnTaint t = from.resolveColumn(null, col);
+                if (t.isMasked()) {
+                    found[0] = col;
+                }
+                return false;
+            }
+        });
+        return found[0];
     }
 
     /**

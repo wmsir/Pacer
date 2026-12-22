@@ -77,6 +77,12 @@ public class SqlQueryService {
     @Autowired(required = false)
     private NoSqlReadOnlyQueryService noSqlReadOnlyQueryService;
 
+    @Autowired(required = false)
+    private NoSqlMaskingSanitizer noSqlMaskingSanitizer;
+
+    @Value("${wmdb.query.block-masking-side-channel:true}")
+    private boolean blockMaskingSideChannel = true;
+
     @Value("${wmdb.query.default-timeout-sec:15}")
     private int defaultQueryTimeoutSec = 15;
 
@@ -252,6 +258,15 @@ public class SqlQueryService {
             int effTimeoutSec = resolveEffectiveQueryTimeout(instance, currentUser);
             String pwd = dbInstanceService.resolvePassword(instance);
             SqlQueryResult nosqlRes = noSqlReadOnlyQueryService.executeReadOnly(instance, dbName, sql.trim(), pwd, effTimeoutSec, effMaxRows);
+            // P1: ClickHouse / MongoDB / Redis 统一字段 + JSONPath + 高敏正则脱敏兜底
+            if (noSqlMaskingSanitizer != null) {
+                try {
+                    List<DataMaskingRule> nosqlRules = dataMaskingRuleService.listActiveRulesForInstance(instanceId);
+                    noSqlMaskingSanitizer.sanitizeResult(nosqlRes, nosqlRules);
+                } catch (Exception maskEx) {
+                    log.warn("NoSQL masking sanitizer warning on instance {}: {}", instanceId, maskEx.getMessage());
+                }
+            }
             try {
                 QueryAuditLog auditLog = new QueryAuditLog();
                 auditLog.setTenantId(com.wmdb.config.TenantContextHolder.getTenantId());
@@ -298,6 +313,19 @@ public class SqlQueryService {
         List<DataMaskingRule> activeRuleList = isExplain
                 ? Collections.emptyList()
                 : dataMaskingRuleService.listActiveRulesForInstance(instanceId);
+
+        // P1: 拦截针对脱敏敏感列的 WHERE/HAVING/JOIN ON/ORDER BY/CASE 侧信道猜解（如 LIKE 前缀、范围二分、函数拆解、排序泄露）
+        if (!isExplain && blockMaskingSideChannel && !activeRuleList.isEmpty()) {
+            List<SqlMaskingResolver.SideChannelViolation> violations =
+                    SqlMaskingResolver.detectSensitiveSideChannelViolations(trimmedSql, dbType, targetDb, activeRuleList);
+            if (!violations.isEmpty()) {
+                SqlMaskingResolver.SideChannelViolation first = violations.get(0);
+                throw new BusinessException("A0403",
+                        "安全拦截：检测到针对脱敏敏感列 [" + first.column() + "] 的侧信道猜解风险（"
+                                + first.clause() + " - " + first.reason()
+                                + "）。敏感列仅允许精确等值(=)、安全哈希匹配、IN 或空值判断检索。");
+            }
+        }
 
         List<String> columns = new ArrayList<>();
         List<Map<String, Object>> rows = new ArrayList<>();

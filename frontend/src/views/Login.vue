@@ -926,11 +926,11 @@ const handleLoginSuccess = async (token: string, welcomeMsg?: string) => {
   localStorage.setItem('wmdb_token', token)
   await userStore.fetchUserInfo()
 
-  // 只有超级管理员才跳转平台总览 (/dashboard)，其他角色默认跳转新建工单 (/ticket-create)
+  // 超级管理员进入全局总览 (/dashboard)，其他角色进入角色定制工作台 (/workbench)
   if (userStore.isAdmin || userStore.userRole?.toUpperCase() === 'ADMIN' || userStore.userRole?.toUpperCase() === 'ROLE_ADMIN') {
     router.push('/dashboard')
   } else {
-    router.push('/ticket-create')
+    router.push('/workbench')
   }
 }
 
@@ -1461,7 +1461,7 @@ onMounted(async () => {
               if (userStore.isAdmin || userStore.userRole?.toUpperCase() === 'ADMIN' || user.role === 'ADMIN') {
                 router.push('/dashboard')
               } else {
-                router.push('/ticket-create')
+                router.push('/workbench')
               }
             }, 600)
             return

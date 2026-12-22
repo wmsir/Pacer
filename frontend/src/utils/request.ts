@@ -213,11 +213,103 @@ const harmonyHttpAdapter: AxiosAdapter = async (config) => {
   return Promise.reject(err)
 }
 
-// 创建 axios 实例
+function readBrowserCookie(name: string): string {
+  if (typeof document === 'undefined' || !document.cookie) return ''
+  const prefix = `${name}=`
+  for (const part of document.cookie.split(';')) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(prefix)) {
+      try {
+        return decodeURIComponent(trimmed.substring(prefix.length))
+      } catch {
+        return trimmed.substring(prefix.length)
+      }
+    }
+  }
+  return ''
+}
+
+function isAuthLifecycleUrl(url?: string): boolean {
+  const norm = (url || '').toLowerCase()
+  return (
+    norm.includes('/v1/auth/login') ||
+    norm.includes('/v1/auth/refresh') ||
+    norm.includes('/v1/auth/logout') ||
+    norm.includes('/v1/auth/register') ||
+    norm.includes('/v1/auth/reset-password') ||
+    norm.includes('/v1/auth/send-code') ||
+    norm.includes('/v1/auth/send-email-code')
+  )
+}
+
+// 创建 axios 实例（开启 withCredentials 以携带 HttpOnly Refresh Token Cookie）
 const request = axios.create({
   baseURL: '/pacer/api',
-  timeout: 30000 // 请求超时时间增加至 30 秒（适应 SQL 执行、AI 分析与多库探测）
+  timeout: 30000, // 请求超时时间增加至 30 秒（适应 SQL 执行、AI 分析与多库探测）
+  withCredentials: true
 })
+
+// 单飞 Refresh Token 续期队列：并发 401/A0220 请求仅触发一次 /v1/auth/refresh，其余挂起复用新令牌自动重放
+let refreshInFlightPromise: Promise<string | null> | null = null
+
+export async function refreshAccessTokenSingleFlight(): Promise<string | null> {
+  if (refreshInFlightPromise) {
+    return refreshInFlightPromise
+  }
+  refreshInFlightPromise = (async () => {
+    try {
+      const csrf = readBrowserCookie('PACER_CSRF_TOKEN')
+      const headers: Record<string, string> = {}
+      if (csrf) {
+        headers['X-Pacer-CSRF'] = csrf
+      }
+      const userStore = useUserStore()
+      const payload = userStore.fallbackRefreshToken
+        ? { refreshToken: userStore.fallbackRefreshToken }
+        : {}
+      const res: any = await axios.post('/pacer/api/v1/auth/refresh', payload, {
+        withCredentials: true,
+        timeout: 15000,
+        headers,
+        adapter: isHarmonyRuntime() ? harmonyHttpAdapter : undefined
+      })
+      const body = res?.data
+      const newToken: string | undefined = body?.data?.token || body?.token
+      const nextFallbackRefresh: string | undefined = body?.data?.refreshToken || body?.refreshToken
+      if (newToken && typeof newToken === 'string' && newToken.trim().length > 0) {
+        userStore.applyRefreshedToken(newToken.trim(), nextFallbackRefresh)
+        return newToken.trim()
+      }
+      return null
+    } catch {
+      return null
+    } finally {
+      refreshInFlightPromise = null
+    }
+  })()
+  return refreshInFlightPromise
+}
+
+function redirectToLoginOnSessionExpired(message: string, silentError: boolean): Error {
+  const userStore = useUserStore()
+  userStore.logout('unauthorized')
+  const authError: any = new Error(message || '登录已过期')
+  if (!silentError) {
+    ElMessage.error({
+      message: message || '登录身份已过期，请重新登录',
+      grouping: true
+    })
+    authError.__toastShown = true
+  }
+  const currentPath = router.currentRoute.value?.fullPath || ''
+  if (router.currentRoute.value?.name !== 'Login') {
+    router.push({
+      path: '/login',
+      query: currentPath && currentPath !== '/' && currentPath !== '/login' ? { redirect: currentPath } : undefined
+    })
+  }
+  return authError
+}
 
 // request 拦截器
 request.interceptors.request.use(
@@ -246,10 +338,16 @@ request.interceptors.request.use(
       config.timeout = 120000
     }
 
-    // 注入多租户上下文，生产环境应从登录信息或域名解析中动态获取
-    const tenantId = localStorage.getItem('tenantId') || 'public'
-    config.headers['X-Tenant-Id'] = tenantId
+    // 附带双重提交 CSRF 校验头（与 HttpOnly Refresh Token Cookie 协同防跨站请求伪造）
+    const method = (config.method || 'GET').toUpperCase()
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      const csrf = readBrowserCookie('PACER_CSRF_TOKEN')
+      if (csrf && !config.headers['X-Pacer-CSRF']) {
+        config.headers['X-Pacer-CSRF'] = csrf
+      }
+    }
 
+    // P0 安全基线：不再从 localStorage 读取/透传客户端 X-Tenant-Id，租户隔离完全由后端从验签后 JWT 提取
     return config
   },
   error => {
@@ -260,22 +358,26 @@ request.interceptors.request.use(
 
 // response 拦截器
 request.interceptors.response.use(
-  response => {
+  async response => {
     const res = response.data
-    const silentError = Boolean((response.config as any)?.silentError)
+    const origConfig: any = response.config || {}
+    const silentError = Boolean(origConfig?.silentError)
 
     if (res && typeof res === 'object') {
-      // 如果返回的 code 是 A0220 或 A0200，说明登录失效
+      // 如果返回的 code 是 A0220 或 A0200，优先走单飞 HttpOnly Refresh Token 续期队列并重放原请求
       if (res.code === 'A0220' || res.code === 'A0200') {
-        const userStore = useUserStore()
-        userStore.logout('unauthorized')
-        const authError: any = new Error(res.message || '登录已过期')
-        if (!silentError) {
-          ElMessage.error(res.message || '登录身份已过期，请重新登录')
-          authError.__toastShown = true
+        if (!origConfig._retryAfterRefresh && !isAuthLifecycleUrl(origConfig.url)) {
+          const newToken = await refreshAccessTokenSingleFlight()
+          if (newToken) {
+            origConfig._retryAfterRefresh = true
+            origConfig.headers = origConfig.headers || {}
+            origConfig.headers['Authorization'] = `Bearer ${newToken}`
+            return request(origConfig)
+          }
         }
-        router.push('/login')
-        return Promise.reject(authError)
+        return Promise.reject(
+          redirectToLoginOnSessionExpired(res.message || '登录身份已过期，请重新登录', silentError)
+        )
       }
 
       // 如果返回的 code 不是 00000 或 200，说明业务接口有异常
@@ -298,9 +400,32 @@ request.interceptors.response.use(
 
     return response
   },
-  error => {
+  async error => {
+    const origConfig: any = error?.config || {}
+    const silentError = Boolean(origConfig?.silentError)
+
+    // HTTP 401：优先尝试单飞无感 Refresh Token 续期并自动重放，避免编写长 SQL / 填写工单中途掉线丢稿
+    if (
+      error?.response?.status === 401 &&
+      !origConfig._retryAfterRefresh &&
+      !isAuthLifecycleUrl(origConfig.url)
+    ) {
+      const newToken = await refreshAccessTokenSingleFlight()
+      if (newToken) {
+        origConfig._retryAfterRefresh = true
+        origConfig.headers = origConfig.headers || {}
+        origConfig.headers['Authorization'] = `Bearer ${newToken}`
+        return request(origConfig)
+      }
+      return Promise.reject(
+        redirectToLoginOnSessionExpired(
+          error.response?.data?.message || '登录身份已失效或未登录，请重新登录',
+          silentError
+        )
+      )
+    }
+
     console.error('Response interceptor error:', error)
-    const silentError = Boolean((error?.config as any)?.silentError)
 
     let message = error.message
     if (error.code === 'ECONNABORTED' || (error.message && error.message.includes('timeout'))) {
@@ -313,16 +438,15 @@ request.interceptors.response.use(
       }
 
       if (status === 401) {
-        message = '登录身份已失效或未登录，请重新登录'
-        const userStore = useUserStore()
-        userStore.logout('unauthorized')
-        router.push('/login')
+        return Promise.reject(
+          redirectToLoginOnSessionExpired('登录身份已失效或未登录，请重新登录', silentError)
+        )
       } else if (status === 403) {
         const userStore = useUserStore()
         if (!userStore.isAuthenticated) {
-          message = '未登录或登录已失效，请重新登录'
-          userStore.logout('unauthorized')
-          router.push('/login')
+          return Promise.reject(
+            redirectToLoginOnSessionExpired('未登录或登录已失效，请重新登录', silentError)
+          )
         } else {
           message = error.response.data?.message || '当前账号权限不足，拒绝访问'
         }

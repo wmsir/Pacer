@@ -10,6 +10,9 @@ export interface PublicBrandingConfig {
   frontendBaseUrl: string
   icpRecord: string
   allowSelfRegister: boolean
+  allowSelfDeleteAccount: boolean
+  airGappedMode: boolean
+  localWorkbenchRequireAuth: boolean
   smsEnabled: boolean
   smsProvider: string
   emailEnabled: boolean
@@ -25,6 +28,9 @@ export const brandingState = reactive<PublicBrandingConfig>({
   frontendBaseUrl: '',
   icpRecord: '',
   allowSelfRegister: false,
+  allowSelfDeleteAccount: false,
+  airGappedMode: false,
+  localWorkbenchRequireAuth: false,
   smsEnabled: false,
   smsProvider: 'NONE',
   emailEnabled: false,
@@ -65,6 +71,9 @@ export async function loadPublicConfig(force = false): Promise<PublicBrandingCon
         brandingState.supportEmail = typeof data.supportEmail === 'string' ? data.supportEmail.trim() : ''
         brandingState.icpRecord = typeof data.icpRecord === 'string' ? data.icpRecord.trim() : ''
         brandingState.allowSelfRegister = Boolean(data.allowSelfRegister)
+        brandingState.allowSelfDeleteAccount = Boolean(data.allowSelfDeleteAccount)
+        brandingState.airGappedMode = Boolean(data.airGappedMode)
+        brandingState.localWorkbenchRequireAuth = Boolean(data.localWorkbenchRequireAuth)
         brandingState.smsEnabled = Boolean(data.smsEnabled)
         brandingState.smsProvider = typeof data.smsProvider === 'string' ? data.smsProvider : 'NONE'
         brandingState.emailEnabled = Boolean(data.emailEnabled)

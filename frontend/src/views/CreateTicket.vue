@@ -50,6 +50,27 @@
       </div>
     </div>
 
+    <!-- 自动保存草稿恢复提示条（非阻塞，防止刷新/续期丢稿） -->
+    <el-alert
+      v-if="ticketAutoDraft.showRecoveryBanner.value"
+      type="warning"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 14px;"
+    >
+      <template #title>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; width: 100%;">
+          <span>
+            <b>检测到上次未提交的工单草稿</b>（保存于 {{ pendingDraftSavedAtLabel }}），可一键恢复已编写的 SQL 与变更配置。
+          </span>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <el-button size="small" type="primary" @click="applyPendingAutoDraft">恢复上次草稿</el-button>
+            <el-button size="small" link @click="ticketAutoDraft.dismissBanner(true, getDraftKey())">丢弃草稿</el-button>
+          </div>
+        </div>
+      </template>
+    </el-alert>
+
     <!-- 重新发起 / 复制工单提示条 -->
     <el-alert
       v-if="cloneSourceTicket"
@@ -1196,6 +1217,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { useAutoDraft } from '../composables/useAutoDraft'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
@@ -2891,19 +2913,32 @@ interface CreateTicketDraft {
   savedAt?: number
 }
 
+const draftHasContent = (d: CreateTicketDraft | null | undefined) =>
+  Boolean(d && ((d.sqlText || '').trim() || (d.rollbackSqlText || '').trim() || (d.reason || '').trim()))
+
+const ticketAutoDraft = useAutoDraft<CreateTicketDraft>({
+  name: 'createTicket',
+  getUserScope: () => userStore.userInfo?.id ?? userStore.userInfo?.username,
+  debounceMs: 700,
+  hasContent: draftHasContent
+})
+
+const pendingDraftSavedAtLabel = computed(() => {
+  const ts = ticketAutoDraft.pendingDraft.value?.savedAt
+  return ts ? new Date(ts).toLocaleString() : '最近一次编辑'
+})
+
 const clearDraft = () => {
   if (draftSaveTimer) {
     clearTimeout(draftSaveTimer)
     draftSaveTimer = null
   }
+  ticketAutoDraft.clearDraft(getDraftKey())
   try {
     localStorage.removeItem(getDraftKey())
     localStorage.removeItem('pacer.createTicket.draft')
   } catch {}
 }
-
-const draftHasContent = (d: CreateTicketDraft | null | undefined) =>
-  Boolean(d && ((d.sqlText || '').trim() || (d.rollbackSqlText || '').trim() || (d.reason || '').trim()))
 
 const saveDraftNow = () => {
   if (!userStore.token) return
@@ -2920,6 +2955,7 @@ const saveDraftNow = () => {
     rollbackInputMode: rollbackInputMode.value,
     savedAt: Date.now()
   }
+  ticketAutoDraft.saveNow(draft, getDraftKey())
   try {
     if (draftHasContent(draft)) {
       localStorage.setItem(getDraftKey(), JSON.stringify(draft))
@@ -2954,28 +2990,9 @@ watch(
 const isFormEmptyForDraft = () =>
   !(form.value.sqlText || '').trim() && !(form.value.rollbackSqlText || '').trim() && !(form.value.reason || '').trim()
 
-const tryRestoreDraft = async () => {
-  if (!userStore.token) return
-  let draft: CreateTicketDraft | null = null
-  try {
-    const raw = localStorage.getItem(getDraftKey())
-    draft = raw ? JSON.parse(raw) : null
-  } catch {
-    draft = null
-  }
-  if (!draftHasContent(draft) || !isFormEmptyForDraft()) return
-  const savedAtText = draft!.savedAt ? new Date(draft!.savedAt).toLocaleString() : '上次'
-  try {
-    await ElMessageBox.confirm(`检测到 ${savedAtText} 自动保存的未提交工单草稿，是否恢复？`, '恢复草稿', {
-      type: 'info',
-      confirmButtonText: '恢复草稿',
-      cancelButtonText: '丢弃'
-    })
-  } catch {
-    clearDraft()
-    return
-  }
-  const d = draft!
+const applyPendingAutoDraft = async () => {
+  const d = ticketAutoDraft.consumeDraft()
+  if (!d) return
   if (d.resourceGroup && availableResourceGroups.value.includes(d.resourceGroup)) {
     form.value.resourceGroup = d.resourceGroup
     currentUserResourceGroup.value = d.resourceGroup
@@ -2997,7 +3014,12 @@ const tryRestoreDraft = async () => {
   form.value.rollbackSqlText = d.rollbackSqlText || ''
   dryRunResult.value = null
   await fetchRoutingPreview()
-  ElMessage.success('已恢复本地草稿（上传的附件需重新选择）')
+  ElMessage.success('已恢复上次自动保存的工单草稿（上传附件需重新选择）')
+}
+
+const tryRestoreDraft = async () => {
+  if (!userStore.token || !isFormEmptyForDraft()) return
+  ticketAutoDraft.checkPendingDraft(getDraftKey())
 }
 
 const hasUnsavedSql = () => !ticketSubmitted.value && Boolean((form.value.sqlText || '').trim())

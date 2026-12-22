@@ -21,6 +21,8 @@ public class ExternalDriverJarDTO {
     private String fileName;
     private long sizeBytes;
     private String sha256;
+    private Boolean trustedHash;
+    private Boolean jarSigned;
     private String uploadedAt;
     private List<String> boundDbTypes;
     private List<DetectedDriverDTO> detectedDrivers;

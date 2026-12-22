@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { jwtDecode } from 'jwt-decode'
-import request from '../utils/request'
+import request, { refreshAccessTokenSingleFlight } from '../utils/request'
 import { clearScopedSqlStorage, clearSqlCompletionCache } from '../utils/sqlCompletionCache'
 
 export const EXPLICIT_LOGOUT_KEY = 'pacer_explicit_logout'
@@ -99,6 +99,8 @@ const readStoredPermissions = (): string[] => {
 export const useUserStore = defineStore('user', {
   state: () => ({
     token: getInitialToken(),
+    // 仅在无法使用浏览器 HttpOnly Cookie 的容器（如鸿蒙原生桥接）内保存内存态回退刷新令牌，不写入 localStorage
+    fallbackRefreshToken: '' as string,
     // 默认按最小权限处理：以前缺省值是 ADMIN + 全部权限，新登录 / SSO 进来、还没拿到 user-info 时界面会按超级管理员渲染
     userRole: localStorage.getItem('wmdb_role') || 'DEV',
     permissions: readStoredPermissions(),
@@ -139,15 +141,37 @@ export const useUserStore = defineStore('user', {
     }
   },
   actions: {
-    setToken(token: string) {
+    setToken(token: string, fallbackRefreshToken?: string) {
       try { sessionStorage.removeItem(EXPLICIT_LOGOUT_KEY) } catch {}
       this.token = token
+      if (fallbackRefreshToken && typeof fallbackRefreshToken === 'string') {
+        this.fallbackRefreshToken = fallbackRefreshToken
+      }
       this.userInfoAttempted = false
       localStorage.setItem('wmdb_token', token)
       this.fetchUserInfo()
     },
+    /** 无感刷新成功后仅原地替换 Access Token，不丢失页面表单/编辑器状态 */
+    applyRefreshedToken(token: string, fallbackRefreshToken?: string) {
+      try { sessionStorage.removeItem(EXPLICIT_LOGOUT_KEY) } catch {}
+      this.token = token
+      if (fallbackRefreshToken && typeof fallbackRefreshToken === 'string') {
+        this.fallbackRefreshToken = fallbackRefreshToken
+      }
+      localStorage.setItem('wmdb_token', token)
+    },
+    async trySilentRefresh(): Promise<boolean> {
+      try {
+        if (sessionStorage.getItem(EXPLICIT_LOGOUT_KEY)) {
+          return false
+        }
+      } catch {}
+      const refreshed = await refreshAccessTokenSingleFlight()
+      return Boolean(refreshed)
+    },
     logout(reason: 'explicit' | 'unauthorized' = 'explicit') {
       this.token = ''
+      this.fallbackRefreshToken = ''
       this.userRole = 'DEV'
       this.permissions = []
       this.userInfo = null

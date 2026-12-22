@@ -30,12 +30,26 @@ public class OutboundUrlValidator {
     @Value("${wmdb.ai.allow-local-ollama:false}")
     private boolean allowLocalOllama;
 
+    @Value("${wmdb.ai.private-endpoint-only:false}")
+    private boolean aiPrivateEndpointOnly;
+
+    @Value("${wmdb.ai.allowed-private-hosts:}")
+    private String aiAllowedPrivateHosts;
+
     public OutboundUrlValidator() {
     }
 
     public OutboundUrlValidator(boolean allowHttpOutbound, boolean allowLocalOllama) {
         this.allowHttpOutbound = allowHttpOutbound;
         this.allowLocalOllama = allowLocalOllama;
+    }
+
+    public OutboundUrlValidator(boolean allowHttpOutbound, boolean allowLocalOllama,
+                                boolean aiPrivateEndpointOnly, String aiAllowedPrivateHosts) {
+        this.allowHttpOutbound = allowHttpOutbound;
+        this.allowLocalOllama = allowLocalOllama;
+        this.aiPrivateEndpointOnly = aiPrivateEndpointOnly;
+        this.aiAllowedPrivateHosts = aiAllowedPrivateHosts;
     }
 
     /**
@@ -49,11 +63,143 @@ public class OutboundUrlValidator {
     }
 
     /**
-     * 校验 AI 大模型端点 URL（按配置支持本地 Ollama 显式白名单）
+     * 校验 AI 大模型端点 URL（支持本地 Ollama 显式白名单及 P1 企业“仅允许内网私有化模型端点”合规锁）
      */
     public String validateLlmEndpoint(String rawUrl, String providerId) {
         boolean ollamaAllowed = allowLocalOllama && "ollama".equalsIgnoreCase(providerId);
+        if (aiPrivateEndpointOnly) {
+            return validatePrivateLlmEndpointOnly(rawUrl, ollamaAllowed);
+        }
+        if (isExplicitlyAllowedPrivateHost(rawUrl)) {
+            return validateHostAllowlistedEndpoint(rawUrl);
+        }
         return validate(rawUrl, ollamaAllowed);
+    }
+
+    private String validatePrivateLlmEndpointOnly(String rawUrl, boolean ollamaAllowed) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) {
+            return "目标 AI 端点 URL 不能为空";
+        }
+        String trimmed = rawUrl.trim();
+        if (trimmed.length() > 2048 || trimmed.indexOf('\r') >= 0 || trimmed.indexOf('\n') >= 0) {
+            return "目标 URL 格式非法或长度超限";
+        }
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (Exception e) {
+            return "目标 URL 语法非法";
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))) {
+            return "仅允许 http/https 协议的内网私有化 AI 端点";
+        }
+        if ("http".equalsIgnoreCase(scheme) && !allowHttpOutbound && !ollamaAllowed && !isExplicitlyAllowedPrivateHost(trimmed)) {
+            return "私有化模型端点请使用 https:// 或将其主机显式加入 wmdb.ai.allowed-private-hosts 白名单";
+        }
+        if (uri.getUserInfo() != null && !uri.getUserInfo().isEmpty()) {
+            return "URL 禁止包含内嵌认证信息 (userinfo)";
+        }
+        String host = extractNormalizedHost(uri);
+        if (host == null) {
+            return "URL 缺少有效主机名";
+        }
+        if (isHostInAllowedPrivateList(host)) {
+            return null;
+        }
+        if (ollamaAllowed && ("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)) && uri.getPort() == 11434) {
+            return null;
+        }
+        try {
+            InetAddress[] addresses = InetAddress.getAllByName(host);
+            if (addresses == null || addresses.length == 0) {
+                return "无法解析私有模型主机地址";
+            }
+            for (InetAddress addr : addresses) {
+                if (!isEnterprisePrivateIp(addr)) {
+                    return "企业合规锁（wmdb.ai.private-endpoint-only=true）已阻断公网大模型出境访问 [" + host + "]，仅允许内网私有化模型端点或白名单主机";
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            return "无法解析目标私有模型主机域名";
+        }
+    }
+
+    private String validateHostAllowlistedEndpoint(String rawUrl) {
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme))) {
+                return "仅允许 http/https 协议";
+            }
+            if (uri.getUserInfo() != null && !uri.getUserInfo().isEmpty()) {
+                return "URL 禁止包含内嵌认证信息 (userinfo)";
+            }
+            return null;
+        } catch (Exception e) {
+            return "目标 URL 语法非法";
+        }
+    }
+
+    private boolean isExplicitlyAllowedPrivateHost(String rawUrl) {
+        if (rawUrl == null || aiAllowedPrivateHosts == null || aiAllowedPrivateHosts.isBlank()) {
+            return false;
+        }
+        try {
+            String host = extractNormalizedHost(URI.create(rawUrl.trim()));
+            return host != null && isHostInAllowedPrivateList(host);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isHostInAllowedPrivateList(String host) {
+        if (host == null || aiAllowedPrivateHosts == null || aiAllowedPrivateHosts.isBlank()) {
+            return false;
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        for (String item : aiAllowedPrivateHosts.split("[,;\\s]+")) {
+            String cand = item.trim().toLowerCase(Locale.ROOT);
+            if (cand.isEmpty()) continue;
+            if (cand.equals(lowerHost)) {
+                return true;
+            }
+            if (cand.startsWith("*.") && lowerHost.endsWith(cand.substring(1)) && lowerHost.length() > cand.length() - 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String extractNormalizedHost(URI uri) {
+        String host = uri.getHost();
+        if (host == null || host.trim().isEmpty()) return null;
+        host = host.trim();
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
+        return host;
+    }
+
+    private static boolean isEnterprisePrivateIp(InetAddress addr) {
+        if (addr == null || addr.isLinkLocalAddress() || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+            return false;
+        }
+        byte[] bytes = addr.getAddress();
+        if (addr instanceof Inet4Address && bytes.length == 4) {
+            int b0 = bytes[0] & 0xFF;
+            int b1 = bytes[1] & 0xFF;
+            // RFC1918 私有网段：10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16（排除 169.254 云元数据与 127 回环）
+            if (b0 == 10) return true;
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) return true;
+            if (b0 == 192 && b1 == 168) return true;
+        } else if (addr instanceof Inet6Address && bytes.length == 16) {
+            int b0 = bytes[0] & 0xFF;
+            // IPv6 ULA fc00::/7
+            if ((b0 & 0xFE) == 0xFC) return true;
+        }
+        return false;
     }
 
     public String validate(String rawUrl, boolean allowExplicitLocalOllama) {

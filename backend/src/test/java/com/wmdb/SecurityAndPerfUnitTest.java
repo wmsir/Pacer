@@ -431,7 +431,7 @@ public class SecurityAndPerfUnitTest {
         interceptor.afterCompletion(spoofReq, resp, new Object(), new RuntimeException("simulated controller error"));
         assertEquals("1", TenantContextHolder.getTenantId(), "afterCompletion must clear ThreadLocal even on exception");
 
-        // 2. ADMIN 可合法切换合法格式的 X-Tenant-Id
+        // 2. P0 安全基线：默认关闭跨租户请求头切换时，ADMIN 携带 X-Tenant-Id 亦必须被忽略
         SysUser adminUser = new SysUser();
         adminUser.setUsername("sys_admin");
         adminUser.setRole("ADMIN");
@@ -444,6 +444,13 @@ public class SecurityAndPerfUnitTest {
 
         MockHttpServletRequest adminReq = new MockHttpServletRequest("GET", "/api/v1/tickets");
         adminReq.addHeader("X-Tenant-Id", "tenant-other");
+        interceptor.preHandle(adminReq, resp, new Object());
+        assertEquals("1", TenantContextHolder.getTenantId(), "X-Tenant-Id must be ignored by default");
+        interceptor.afterCompletion(adminReq, resp, new Object(), null);
+
+        // 3. 仅显式开启 allowAdminTenantHeaderSwitch=true 且身份为 SUPER_ADMIN 时允许按合法格式切换租户
+        adminUser.setRole("SUPER_ADMIN");
+        interceptor.setAllowAdminTenantHeaderSwitch(true);
         interceptor.preHandle(adminReq, resp, new Object());
         assertEquals("tenant-other", TenantContextHolder.getTenantId());
         interceptor.afterCompletion(adminReq, resp, new Object(), null);

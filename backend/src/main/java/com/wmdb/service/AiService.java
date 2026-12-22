@@ -3,6 +3,7 @@ package com.wmdb.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wmdb.model.AiModelConfigDTO.ProviderDetail;
+import com.wmdb.security.AiSqlSanitizer;
 import com.wmdb.security.OutboundUrlValidator;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -34,6 +35,9 @@ public class AiService {
 
     @Value("${wmdb.ai.model:deepseek-chat}")
     private String defaultModelName;
+
+    @Value("${wmdb.ai.sanitize-sql-literals:true}")
+    private boolean sanitizeSqlLiterals = true;
 
     private final AiConfigService aiConfigService;
     private final ObjectMapper objectMapper;
@@ -157,11 +161,12 @@ public class AiService {
     }
 
     public String optimizeSql(String sql, String schemaContext) {
+        String safeSql = sanitizeSqlLiterals ? AiSqlSanitizer.sanitizeSqlForLlm(sql, null) : sql;
         String sys = "你是一位资深的 DBA 专家。请对以下 SQL 进行深度性能审查，指出全表扫描、隐式转换、索引失效等风险，并给出具体索引与改写优化建议。";
         if (schemaContext != null && !schemaContext.isBlank()) {
             sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
         }
-        return callLlm(sys, sql);
+        return callLlm(sys, safeSql);
     }
 
     public String explainSql(String sql) {
@@ -169,11 +174,12 @@ public class AiService {
     }
 
     public String explainSql(String sql, String schemaContext) {
+        String safeSql = sanitizeSqlLiterals ? AiSqlSanitizer.sanitizeSqlForLlm(sql, null) : sql;
         String sys = "你是一位数据库技术专家。请通俗易懂地解释以下 SQL 语句的业务意图、涉及的表和字段以及执行逻辑。";
         if (schemaContext != null && !schemaContext.isBlank()) {
             sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
         }
-        return callLlm(sys, sql);
+        return callLlm(sys, safeSql);
     }
 
     public String rewriteSql(String sql) {
@@ -181,11 +187,12 @@ public class AiService {
     }
 
     public String rewriteSql(String sql, String schemaContext) {
+        String safeSql = sanitizeSqlLiterals ? AiSqlSanitizer.sanitizeSqlForLlm(sql, null) : sql;
         String sys = "你是一位数据库开发与架构专家。请将以下 SQL 重写为更加规范、执行性能更好且语义等价的 SQL 语句，并附带重写理由。";
         if (schemaContext != null && !schemaContext.isBlank()) {
             sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
         }
-        return callLlm(sys, sql);
+        return callLlm(sys, safeSql);
     }
 
     public String riskAnalyzeSql(String sql) {
@@ -193,19 +200,22 @@ public class AiService {
     }
 
     public String riskAnalyzeSql(String sql, String schemaContext) {
+        String safeSql = sanitizeSqlLiterals ? AiSqlSanitizer.sanitizeSqlForLlm(sql, null) : sql;
         String sys = "你是一位数据库安全与合规专家。请对以下 SQL 进行严格的安全与风险审计，给出安全评级与防范建议。";
         if (schemaContext != null && !schemaContext.isBlank()) {
             sys += "\n\n参考目标库真实表结构：\n" + schemaContext;
         }
-        return callLlm(sys, sql);
+        return callLlm(sys, safeSql);
     }
 
     public String explainExecutionPlan(String planStr) {
-        return callLlm("你是一位数据库性能调优专家。请逐行解释这段数据库 EXPLAIN 执行计划并指出性能瓶颈与索引建议。", planStr);
+        String safePlan = sanitizeSqlLiterals ? AiSqlSanitizer.scrubFreeTextForLlm(planStr) : planStr;
+        return callLlm("你是一位数据库性能调优专家。请逐行解释这段数据库 EXPLAIN 执行计划并指出性能瓶颈与索引建议。", safePlan);
     }
 
     public String diagnoseError(String errorLog) {
-        return callLlm("你是一个数据库故障排查专家。请分析这段数据库错误日志并给出排查与解决建议。", errorLog);
+        String safeLog = sanitizeSqlLiterals ? AiSqlSanitizer.scrubFreeTextForLlm(errorLog) : errorLog;
+        return callLlm("你是一个数据库故障排查专家。请分析这段数据库错误日志并给出排查与解决建议。", safeLog);
     }
 
     public String inspectDatabase(String metricsJson) {

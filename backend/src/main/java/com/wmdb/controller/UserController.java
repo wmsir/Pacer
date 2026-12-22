@@ -1,6 +1,7 @@
 package com.wmdb.controller;
 
 import com.wmdb.common.Result;
+import com.wmdb.exception.BusinessException;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.UserService;
@@ -9,6 +10,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -28,6 +30,9 @@ public class UserController {
 
     private final UserService userService;
     private final PrivilegeGuard privilegeGuard;
+
+    @Value("${wmdb.auth.allow-self-delete-account:false}")
+    private boolean allowSelfDeleteAccount = false;
 
     @Operation(summary = "查询用户列表（全量兼容）")
     @GetMapping("/list")
@@ -104,11 +109,14 @@ public class UserController {
         return Result.success(null);
     }
 
-    @Operation(summary = "当前登录用户自主注销账号", description = "校验当前账号密码后停用并匿名化个人数据，立即吊销所有登录令牌与会话")
+    @Operation(summary = "当前登录用户自主注销账号", description = "仅在非企业受控模式（allow-self-delete-account=true）下可用；企业部署默认禁用以保护审批链与审计完整")
     @PostMapping("/delete-account")
     public Result<Map<String, Object>> deleteAccount(
             @RequestBody(required = false) DeleteAccountRequest req,
             @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        if (!allowSelfDeleteAccount) {
+            throw new BusinessException("A0403", "企业安全策略已禁用员工自助永久注销账号，如需停用账号请联系管理员执行冻结处理");
+        }
         String identifier = (String) org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication().getPrincipal();
         userService.deleteCurrentUserAccount(
                 identifier,

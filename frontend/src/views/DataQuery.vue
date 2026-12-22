@@ -12,9 +12,31 @@
         <el-tag effect="plain" type="danger" style="font-weight: 600; margin-right: 8px;">
           严格只读模式 (Read-Only)
         </el-tag>
+        <el-button size="small" plain :icon="QuestionFilled" style="margin-right: 8px;" @click="shortcutHelpVisible = true">
+          快捷键速查
+        </el-button>
         <el-button :icon="CopyDocument" @click="openInNewWindow">在新窗口打开</el-button>
       </div>
     </div>
+
+    <!-- 自动草稿恢复提示条 -->
+    <el-alert
+      v-if="showRestoredDraftBanner"
+      type="info"
+      show-icon
+      :closable="false"
+      style="margin-bottom: 10px;"
+    >
+      <template #title>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; width: 100%;">
+          <span>已自动为您恢复上次未关闭的查询草稿（共 {{ queryTabs.length }} 个查询窗口），可继续编辑或清空重写。</span>
+          <div style="display: flex; gap: 8px;">
+            <el-button size="small" link type="primary" @click="showRestoredDraftBanner = false">知道了</el-button>
+            <el-button size="small" link type="danger" @click="handleClearRestoredDrafts">清空草稿</el-button>
+          </div>
+        </div>
+      </template>
+    </el-alert>
 
     <!-- 顶部数据源选择与操作工具栏 -->
     <div class="query-top-toolbar">
@@ -189,6 +211,19 @@
             <div class="tbl-item-top">
               <el-icon class="tbl-icon"><Tickets /></el-icon>
               <span class="tbl-name" :title="tbl.tableName">{{ tbl.tableName }}</span>
+              <el-tooltip
+                :content="isTableGranted(tbl.tableName) ? '当前表已获查询授权，点击可续期' : '即用即申：快捷申请该表限时只读权限'"
+                placement="top"
+              >
+                <el-button
+                  size="small"
+                  link
+                  :type="isTableGranted(tbl.tableName) ? 'success' : 'warning'"
+                  :icon="isTableGranted(tbl.tableName) ? Key : Lock"
+                  style="margin-left: auto; padding: 0 2px;"
+                  @click.stop="openQuickAccessDrawer([tbl.tableName])"
+                />
+              </el-tooltip>
             </div>
             <div class="tbl-item-desc" v-if="tbl.tableComment">
               {{ tbl.tableComment }}
@@ -280,6 +315,15 @@
               </el-button>
               <el-button
                 size="small"
+                :icon="MagicStick"
+                :disabled="!currentTab.sql || !currentTab.sql.trim()"
+                title="格式化当前 SQL (Ctrl+Shift+F)"
+                @click="handleFormatCurrentSql"
+              >
+                格式化
+              </el-button>
+              <el-button
+                size="small"
                 :icon="Clock"
                 @click="openHistoryDrawer"
               >
@@ -293,7 +337,7 @@
               >
                 收藏
               </el-button>
-              <el-button size="small" type="warning" plain @click="router.push('/query-access')">
+              <el-button size="small" type="warning" plain :icon="Key" @click="openQuickAccessDrawer(currentActiveTable ? [currentActiveTable] : [])">
                 申请库表权限
               </el-button>
               <el-button size="small" type="success" plain @click="router.push('/data-export')">
@@ -404,14 +448,30 @@
                   </div>
                 </div>
 
-                <!-- 错误报错提示 -->
+                <!-- 错误报错提示（命中未授权库表时提供内嵌一键申请抽屉） -->
                 <div v-if="currentTab.result && !currentTab.result.success" style="padding: 14px;">
                   <el-alert
                     :title="currentTab.result.errorMessage || '查询报错'"
                     type="error"
                     :closable="false"
                     show-icon
-                  />
+                  >
+                    <template v-if="isUnauthorizedTableError(currentTab.result.errorMessage)" #default>
+                      <div style="margin-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                        <span style="font-size: 12px; color: var(--c-text-2);">
+                          无需跳转页面，可直接在此申请目标库表的临时只读权限：
+                        </span>
+                        <el-button
+                          size="small"
+                          type="warning"
+                          :icon="Key"
+                          @click="openQuickAccessForSql(currentTab.sql)"
+                        >
+                          立即申请库表查询权限
+                        </el-button>
+                      </div>
+                    </template>
+                  </el-alert>
                 </div>
 
                 <!-- 动态表格 -->
@@ -928,20 +988,94 @@
         <el-button type="primary" :loading="saveQuerySubmitting" @click="submitSaveQuery">收藏</el-button>
       </template>
     </el-dialog>
+
+    <!-- 即用即申：内嵌库表查询权限快捷申请抽屉（P1） -->
+    <el-drawer
+      v-model="quickAccessDrawerVisible"
+      title="快捷申请库表只读查询权限"
+      size="440px"
+      append-to-body
+    >
+      <el-form label-position="top" @submit.prevent>
+        <el-form-item label="目标实例与数据库">
+          <el-tag type="primary" effect="plain" style="font-weight: 600;">
+            {{ currentSelectedInstance?.name || `实例 #${selectedInstanceId}` }} / {{ selectedDbName || '-' }}
+          </el-tag>
+        </el-form-item>
+        <el-form-item label="申请目标表（多个表以逗号分隔，输入 * 申请整库）" required>
+          <el-input
+            v-model="quickAccessForm.tablesText"
+            placeholder="例如：orders, order_items"
+            clearable
+          />
+        </el-form-item>
+        <el-form-item label="快捷有效期">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <el-button
+              v-for="opt in [
+                { label: '2 小时', hours: 2 },
+                { label: '1 天 (24h)', hours: 24 },
+                { label: '7 天 (168h)', hours: 168 }
+              ]"
+              :key="opt.hours"
+              size="small"
+              :type="quickAccessForm.expireHours === opt.hours ? 'primary' : 'default'"
+              @click="quickAccessForm.expireHours = opt.hours"
+            >
+              {{ opt.label }}
+            </el-button>
+          </div>
+        </el-form-item>
+        <el-form-item label="业务排查原因" required>
+          <el-input
+            v-model="quickAccessForm.reason"
+            type="textarea"
+            :rows="3"
+            maxlength="300"
+            show-word-limit
+            placeholder="简述本次查询的业务背景或故障排查单号"
+          />
+        </el-form-item>
+      </el-form>
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 16px;">
+        <el-button link type="primary" @click="() => { quickAccessDrawerVisible = false; router.push('/query-access') }">
+          查看我的全部申请记录 →
+        </el-button>
+        <div style="display: flex; gap: 8px;">
+          <el-button @click="quickAccessDrawerVisible = false">取消</el-button>
+          <el-button type="primary" :loading="quickAccessSubmitting" @click="submitQuickAccessRequest">
+            提交权限申请
+          </el-button>
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- 快捷键速查浮层（P1） -->
+    <el-dialog v-model="shortcutHelpVisible" title="查询控制台快捷键速查" width="460px" append-to-body>
+      <el-table :data="ideShortcutList" size="small" border>
+        <el-table-column label="快捷键" prop="keys" width="170">
+          <template #default="{ row }">
+            <kbd class="kbd-chip">{{ row.keys }}</kbd>
+          </template>
+        </el-table-column>
+        <el-table-column label="功能说明" prop="desc" />
+      </el-table>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, markRaw, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   CopyDocument, DocumentCopy, VideoPlay, Download, Grid,
   Tickets, Refresh, Search, EditPen, Hide, Document, Fold, Expand,
-  Clock, Delete, CaretRight, Plus, Star
+  Clock, Delete, CaretRight, Plus, Star, Key, Lock, MagicStick, QuestionFilled
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
+import { normalizeSql } from '../utils/sqlNormalize'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import {
   seedWebTablesCache,
@@ -958,7 +1092,27 @@ import {
 import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
 
 const router = useRouter()
+const route = useRoute()
 const userStore = useUserStore()
+
+const showRestoredDraftBanner = ref(false)
+const shortcutHelpVisible = ref(false)
+const quickAccessDrawerVisible = ref(false)
+const quickAccessSubmitting = ref(false)
+const quickAccessForm = ref({
+  tablesText: '',
+  expireHours: 24,
+  reason: ''
+})
+const activeGrantedTables = ref<Set<string>>(new Set())
+
+const ideShortcutList = [
+  { keys: 'Ctrl / ⌘ + Enter', desc: '执行当前光标所在或选中的 SQL 语句' },
+  { keys: 'Ctrl / ⌘ + Shift + F', desc: '一键规范格式化当前窗口 SQL' },
+  { keys: 'Alt + 1 ~ 9', desc: '快速切换第 1 至第 9 个查询标签页' },
+  { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（跨工单、实例、库表检索）' },
+  { keys: 'Shift + ?', desc: '打开 / 关闭快捷键速查面板（非编辑态）' }
+]
 
 interface InstanceItem {
   id: number
@@ -1496,11 +1650,22 @@ const restoreQueryTabs = () => {
     }))
     const savedActive = readLs('dataQuery.activeTabId')
     activeTabId.value = savedActive && restored.some(t => t.id === savedActive) ? savedActive : restored[0].id
+    if (restored.some(t => t.sql && t.sql.trim().length > 0)) {
+      showRestoredDraftBanner.value = true
+    }
   } catch {
     // 本地数据损坏时忽略
   }
 }
 restoreQueryTabs()
+
+const handleClearRestoredDrafts = () => {
+  showRestoredDraftBanner.value = false
+  queryTabs.value = [makeQueryTab('tab_1', '查询窗口 1', '')]
+  activeTabId.value = 'tab_1'
+  persistNow()
+  ElMessage.info('已清空上次查询草稿')
+}
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null
 const tabsDirtyVersion = ref(0)
@@ -1757,7 +1922,7 @@ let tableLoadSeq = 0
 let columnLoadSeq = 0
 let explainReqSeq = 0
 
-// 加载实例列表
+// 加载实例列表（支持从工作台 / Ctrl+K 传入 instanceId / db / table / savedId 深度定位）
 const loadInstances = async () => {
   const seq = ++instancesLoadSeq
   instancesLoading.value = true
@@ -1766,13 +1931,31 @@ const loadInstances = async () => {
     if (seq !== instancesLoadSeq) return
     instances.value = Array.isArray(res.data) ? res.data : []
     if (instances.value.length > 0) {
-      // 优先恢复上次选择的实例（仍存在时），否则默认第一个
+      const qInstId = route.query.instanceId ? String(route.query.instanceId) : ''
+      const qDb = route.query.db ? String(route.query.db) : (route.query.dbName ? String(route.query.dbName) : '')
+      const qTable = route.query.table ? String(route.query.table) : ''
+      const qSavedId = route.query.savedId ? String(route.query.savedId) : ''
+
+      const routeInst = qInstId ? instances.value.find(i => String(i.id) === qInstId) : undefined
       const restoredInst = savedInstanceId
         ? instances.value.find(i => String(i.id) === String(savedInstanceId))
         : undefined
-      const target = restoredInst || instances.value[0]
+      const target = routeInst || restoredInst || instances.value[0]
       selectedInstanceId.value = target.id
-      await loadDatabases(target.id, restoredInst ? savedDbName : null)
+      const preferredDb = qDb || (restoredInst ? savedDbName : null)
+      await loadDatabases(target.id, preferredDb, qTable || null)
+
+      if (qSavedId) {
+        try {
+          const sqRes: any = await request.get('/v1/query/saved')
+          const list = Array.isArray(sqRes?.data) ? sqRes.data : []
+          const matched = list.find((s: any) => String(s.id) === qSavedId)
+          if (matched && currentTab.value) {
+            currentTab.value.sql = matched.sqlText || ''
+            ElMessage.success(`已载入收藏脚本【${matched.title}】`)
+          }
+        } catch {}
+      }
     }
   } catch (err) {
     if (seq !== instancesLoadSeq) return
@@ -1785,7 +1968,7 @@ const loadInstances = async () => {
 }
 
 // 加载数据库列表
-const loadDatabases = async (instanceId: number | string, preferredDb?: string | null) => {
+const loadDatabases = async (instanceId: number | string, preferredDb?: string | null, preferredTable?: string | null) => {
   if (!instanceId) return
   const seq = ++dbLoadSeq
   tableLoadSeq++
@@ -1798,12 +1981,13 @@ const loadDatabases = async (instanceId: number | string, preferredDb?: string |
     if (availableDatabases.value.length > 0) {
       const targetDb = preferredDb && availableDatabases.value.includes(preferredDb) ? preferredDb : availableDatabases.value[0]
       selectedDbName.value = targetDb
-      await loadTablesForDb(targetDb)
+      await loadTablesForDb(targetDb, preferredTable)
     } else {
       selectedDbName.value = ''
       tableList.value = []
       currentActiveTable.value = ''
       tableColumnsData.value = []
+      activeGrantedTables.value = new Set()
     }
   } catch (err) {
     if (seq !== dbLoadSeq) return
@@ -1815,13 +1999,53 @@ const loadDatabases = async (instanceId: number | string, preferredDb?: string |
   }
 }
 
+// 加载当前实例与库下用户已生效的临时查询授权表
+const loadActiveGrantsForContext = async (instId: number | string, dbName: string) => {
+  if (!instId || !dbName) {
+    activeGrantedTables.value = new Set()
+    return
+  }
+  try {
+    const res: any = await request.get('/v1/query-access/active', {
+      params: { instanceId: instId, dbName },
+      // @ts-expect-error custom flag
+      silentError: true
+    })
+    const set = new Set<string>()
+    const rows = Array.isArray(res?.data) ? res.data : []
+    for (const g of rows) {
+      try {
+        const parsed = JSON.parse(g.tableNames || '[]')
+        if (Array.isArray(parsed)) {
+          parsed.forEach((t: any) => set.add(String(t).toLowerCase()))
+        }
+      } catch {
+        String(g.tableNames || '').split(',').forEach(t => {
+          const clean = t.trim().toLowerCase()
+          if (clean) set.add(clean)
+        })
+      }
+    }
+    activeGrantedTables.value = set
+  } catch {
+    activeGrantedTables.value = new Set()
+  }
+}
+
+const isTableGranted = (tableName: string): boolean => {
+  if (userStore.isAdmin) return true
+  if (activeGrantedTables.value.has('*')) return true
+  return activeGrantedTables.value.has(String(tableName || '').toLowerCase())
+}
+
 // 加载指定库的数据表列表
-const loadTablesForDb = async (dbName: string) => {
+const loadTablesForDb = async (dbName: string, preferredTable?: string | null) => {
   if (!selectedInstanceId.value || !dbName) return
   const instId = selectedInstanceId.value
   const seq = ++tableLoadSeq
   columnLoadSeq++
   tablesLoading.value = true
+  void loadActiveGrantsForContext(instId, dbName)
   try {
     const res: any = await request.get(
       `/v1/instance/${encodeURIComponent(String(instId))}/databases/${encodeURIComponent(dbName)}/tables`
@@ -1830,11 +2054,15 @@ const loadTablesForDb = async (dbName: string) => {
     tableList.value = Array.isArray(res.data) ? res.data : []
     if (tableList.value.length > 0) {
       seedWebTablesCache(instId, dbName, tableList.value)
-      currentActiveTable.value = tableList.value[0].tableName
-      if (!currentTab.value.sql) {
-        currentTab.value.sql = buildSelectSql(tableList.value[0].tableName, queryLimit.value)
+      const matchedPreferred = preferredTable
+        ? tableList.value.find(t => t.tableName.toLowerCase() === preferredTable.toLowerCase())
+        : undefined
+      const initialTable = matchedPreferred ? matchedPreferred.tableName : tableList.value[0].tableName
+      currentActiveTable.value = initialTable
+      if (matchedPreferred || !currentTab.value.sql) {
+        currentTab.value.sql = buildSelectSql(initialTable, queryLimit.value)
       }
-      loadTableColumns(tableList.value[0].tableName)
+      loadTableColumns(initialTable)
     } else {
       currentActiveTable.value = ''
       tableColumnsData.value = []
@@ -2061,11 +2289,19 @@ const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
       totalRows: 0,
       durationMs: Date.now() - startedAt
     })
+    const errMsg = err?.response?.data?.message || err?.message || '查询执行失败'
+    tab.result = markRaw({
+      success: false,
+      errorMessage: errMsg,
+      databaseName: dbNameSnapshot,
+      totalRows: 0,
+      durationMs: Date.now() - startedAt,
+      columns: [],
+      rows: []
+    })
     if (!(err as any)?.__toastShown) {
-      // request 拦截器未弹窗时兜底提示
-      const fallbackMsg = err?.response?.data?.message || err?.message
-      if (fallbackMsg && !err?.isAxiosError) {
-        ElMessage.error(fallbackMsg)
+      if (errMsg && !err?.isAxiosError) {
+        ElMessage.error(errMsg)
       }
     }
   } finally {
@@ -2468,13 +2704,104 @@ const getMaskRuleForCol = (col: string): string => {
   return ''
 }
 
+const isUnauthorizedTableError = (msg?: string): boolean => {
+  if (!msg) return false
+  return /未授权|查询权限|临时权限|申请权限|query-access|无权查询/i.test(msg)
+}
+
+const openQuickAccessDrawer = (tables: string[] = []) => {
+  if (!selectedInstanceId.value || !selectedDbName.value) {
+    ElMessage.warning('请先选择目标数据库实例和数据库')
+    return
+  }
+  const clean = tables.map(t => t.trim()).filter(Boolean)
+  quickAccessForm.value = {
+    tablesText: clean.length > 0 ? clean.join(', ') : (currentActiveTable.value || '*'),
+    expireHours: 24,
+    reason: ''
+  }
+  quickAccessDrawerVisible.value = true
+}
+
+const openQuickAccessForSql = (sql?: string) => {
+  const { tables } = extractSqlTableReferences(sql || '')
+  openQuickAccessDrawer(tables.length > 0 ? tables : (currentActiveTable.value ? [currentActiveTable.value] : ['*']))
+}
+
+const submitQuickAccessRequest = async () => {
+  const tables = quickAccessForm.value.tablesText
+    .split(/[,，\s]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  if (tables.length === 0) {
+    ElMessage.warning('请至少填写一张目标表名（或 * 表示整库）')
+    return
+  }
+  if (!quickAccessForm.value.reason.trim()) {
+    ElMessage.warning('请填写业务排查原因')
+    return
+  }
+  quickAccessSubmitting.value = true
+  try {
+    await request.post('/v1/query-access', {
+      instanceId: selectedInstanceId.value,
+      dbName: selectedDbName.value,
+      tables,
+      expireHours: quickAccessForm.value.expireHours,
+      reason: quickAccessForm.value.reason.trim()
+    })
+    ElMessage.success('库表临时查询权限申请已提交，审批通过后将自动生效')
+    quickAccessDrawerVisible.value = false
+    void loadActiveGrantsForContext(selectedInstanceId.value, selectedDbName.value)
+  } catch (err: any) {
+    if (!err?.__toastShown) {
+      ElMessage.error(err?.message || '提交查询权限申请失败')
+    }
+  } finally {
+    quickAccessSubmitting.value = false
+  }
+}
+
+const handleFormatCurrentSql = () => {
+  if (!currentTab.value || !currentTab.value.sql || !currentTab.value.sql.trim()) return
+  currentTab.value.sql = normalizeSql(currentTab.value.sql)
+  ElMessage.success('已完成 SQL 规范格式化')
+}
+
+const handleDataQueryKeyDown = (e: KeyboardEvent) => {
+  // Ctrl/Cmd + Shift + F：格式化当前 SQL
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault()
+    handleFormatCurrentSql()
+    return
+  }
+  // Alt + 1..9：切换查询窗口标签页
+  if (e.altKey && !e.ctrlKey && !e.metaKey && e.key >= '1' && e.key <= '9') {
+    const idx = parseInt(e.key, 10) - 1
+    if (idx >= 0 && idx < queryTabs.value.length) {
+      e.preventDefault()
+      activeTabId.value = queryTabs.value[idx].id
+    }
+    return
+  }
+  // 非输入态下 Shift + ? 唤起快捷键速查
+  const target = e.target as HTMLElement | null
+  const inEditable = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  if (!inEditable && e.shiftKey && e.key === '?') {
+    e.preventDefault()
+    shortcutHelpVisible.value = !shortcutHelpVisible.value
+  }
+}
+
 onMounted(() => {
   window.addEventListener('beforeunload', persistNow)
+  window.addEventListener('keydown', handleDataQueryKeyDown)
   loadInstances()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', persistNow)
+  window.removeEventListener('keydown', handleDataQueryKeyDown)
   if (sidebarLayoutTimer) {
     clearTimeout(sidebarLayoutTimer)
     sidebarLayoutTimer = null
@@ -2647,6 +2974,17 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.kbd-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  border-radius: 5px;
+  border: 1px solid var(--c-border);
+  background: var(--c-muted-bg);
+  color: var(--c-text);
 }
 
 .tbl-icon {

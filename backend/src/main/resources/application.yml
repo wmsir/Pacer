@@ -58,14 +58,20 @@ wmdb:
   jwt:
     secret: ${WMDB_JWT_SECRET:}
     expiration: ${WMDB_JWT_EXPIRATION:7200000}
+    refresh-expiration: ${WMDB_JWT_REFRESH_EXPIRATION:604800000}
+    cookie-secure: ${WMDB_JWT_COOKIE_SECURE:auto}
   auth:
     allow-self-register: ${WMDB_ALLOW_SELF_REGISTER:false}
     allow-unverified-register: ${WMDB_ALLOW_UNVERIFIED_REGISTER:false}
+    allow-self-delete-account: ${WMDB_ALLOW_SELF_DELETE_ACCOUNT:false}
   security:
     allow-dev-defaults: ${WMDB_ALLOW_DEV_DEFAULTS:false}
     allow-http-outbound: ${WMDB_ALLOW_HTTP_OUTBOUND:false}
     allow-remote-dev: ${WMDB_ALLOW_REMOTE_DEV:false}
     trust-proxy-headers: ${WMDB_TRUST_PROXY_HEADERS:false}
+    allow-admin-tenant-header-switch: ${WMDB_ALLOW_ADMIN_TENANT_HEADER_SWITCH:false}
+    air-gapped-mode: ${WMDB_AIR_GAPPED_MODE:false}
+    local-workbench-require-auth: ${WMDB_LOCAL_WORKBENCH_REQUIRE_AUTH:false}
     cors-allowed-origins: ${WMDB_CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*,tauri://localhost,http://tauri.localhost,http://tauri.localhost:*,https://tauri.localhost,https://tauri.localhost:*,capacitor://localhost,https://localhost}
   branding:
     product-name: ${WMDB_BRAND_PRODUCT_NAME:稳骥 Pacer}
@@ -122,11 +128,25 @@ wmdb:
   drivers:
     # 外置 JDBC 驱动热加载与持久化目录（不可写时自动回退至 ${wmdb.data.dir:./data}/drivers）
     dir: ${WMDB_DRIVERS_DIR:/app/drivers}
+    # 生产默认关闭 Web 上传驱动 JAR，推荐通过只读宿主机卷（:ro）挂载官方驱动
+    allow-web-upload: ${WMDB_DRIVERS_ALLOW_WEB_UPLOAD:false}
+    # 加载外置驱动 JAR 前强制校验 SHA-256 白名单或合法 JAR 数字签名
+    require-trusted-hash: ${WMDB_DRIVERS_REQUIRE_TRUSTED_HASH:true}
+    allow-signed-jars: ${WMDB_DRIVERS_ALLOW_SIGNED_JARS:true}
+    trusted-sha256: ${WMDB_DRIVERS_TRUSTED_SHA256:}
+  ai:
+    sanitize-sql-literals: ${WMDB_AI_SANITIZE_SQL_LITERALS:true}
+    private-endpoint-only: ${WMDB_AI_PRIVATE_ENDPOINT_ONLY:false}
+    allowed-private-hosts: ${WMDB_AI_ALLOWED_PRIVATE_HOSTS:}
   execution:
     # DML 变更默认超时时间（秒，0 表示不限时；可在实例参数或工单中覆盖）
     dml-timeout-sec: ${WMDB_EXEC_DML_TIMEOUT_SEC:300}
     # DDL 结构变更默认超时时间（秒，默认 0 表示不限时，避免大表加索引/改字段被中断）
     ddl-timeout-sec: ${WMDB_EXEC_DDL_TIMEOUT_SEC:0}
+    # 原生 DDL 强制会话级锁等待超时（秒），防止遇长事务引发 MDL 队列雪崩
+    ddl-lock-wait-timeout-sec: ${WMDB_EXEC_DDL_LOCK_WAIT_TIMEOUT_SEC:10}
+    # DDL 执行期间旁路监测目标库活跃锁等待会话熔断阈值（0 表示关闭旁路监测）
+    ddl-max-waiting-sessions: ${WMDB_EXEC_DDL_MAX_WAITING_SESSIONS:20}
     # 滞留 EXECUTING 工单自动巡检恢复开关与超时阈值（分钟）
     recovery-enabled: ${WMDB_EXEC_RECOVERY_ENABLED:true}
     stuck-timeout-minutes: ${WMDB_EXEC_STUCK_TIMEOUT_MIN:60}
