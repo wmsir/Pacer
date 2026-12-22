@@ -932,7 +932,6 @@ impl AppState {
         save_vault_passwords(&self.storage_dir, self.is_portable, &snapshot)
     }
 
-    #[cfg(feature = "pacer-extension")]
     pub(crate) async fn remove_active_backends_pub(&self, profile_ids: &[String]) {
         self.remove_active_backends(profile_ids).await;
     }

@@ -144,50 +144,20 @@ pub async fn build_portable_bundle(
         }
         // Also pull any secrets stored exclusively in LayeredSecretVault (Keychain / v4 vault)
         for pid in &allowed_ids {
-            if !credentials.contains_key(pid) {
-                if let Ok(Some(val)) = state
-                    .secret_vault
-                    .get_secret(pid, secret_kinds::DB_PASSWORD)
-                    .await
+            let extra_keys: [(String, &str); 4] = [
+                (pid.clone(), secret_kinds::DB_PASSWORD),
+                (format!("ssh_pwd:{pid}"), secret_kinds::SSH_PASSWORD),
+                (format!("ssh_pass:{pid}"), secret_kinds::SSH_PASSPHRASE),
+                (format!("ssl_key_pwd:{pid}"), secret_kinds::SSL_CLIENT_KEY_PASS),
+            ];
+            for (cred_key, secret_kind) in extra_keys {
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    credentials.entry(cred_key)
                 {
-                    if !val.is_empty() {
-                        credentials.insert(pid.clone(), val.to_string());
-                    }
-                }
-            }
-            let ssh_pwd_key = format!("ssh_pwd:{pid}");
-            if !credentials.contains_key(&ssh_pwd_key) {
-                if let Ok(Some(val)) = state
-                    .secret_vault
-                    .get_secret(pid, secret_kinds::SSH_PASSWORD)
-                    .await
-                {
-                    if !val.is_empty() {
-                        credentials.insert(ssh_pwd_key, val.to_string());
-                    }
-                }
-            }
-            let ssh_pass_key = format!("ssh_pass:{pid}");
-            if !credentials.contains_key(&ssh_pass_key) {
-                if let Ok(Some(val)) = state
-                    .secret_vault
-                    .get_secret(pid, secret_kinds::SSH_PASSPHRASE)
-                    .await
-                {
-                    if !val.is_empty() {
-                        credentials.insert(ssh_pass_key, val.to_string());
-                    }
-                }
-            }
-            let ssl_key = format!("ssl_key_pwd:{pid}");
-            if !credentials.contains_key(&ssl_key) {
-                if let Ok(Some(val)) = state
-                    .secret_vault
-                    .get_secret(pid, secret_kinds::SSL_CLIENT_KEY_PASS)
-                    .await
-                {
-                    if !val.is_empty() {
-                        credentials.insert(ssl_key, val.to_string());
+                    if let Ok(Some(val)) = state.secret_vault.get_secret(pid, secret_kind).await {
+                        if !val.is_empty() {
+                            entry.insert(val.to_string());
+                        }
                     }
                 }
             }
