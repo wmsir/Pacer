@@ -117,7 +117,7 @@ impl BridgeRuntime {
         pacer_drivers::ensure_tls_provider();
         let rt = Runtime::new().map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
         let _ = std::fs::create_dir_all(&data_dir);
-        for sub in ["consoles", "plugins", "docs", "exports"] {
+        for sub in ["consoles", "plugins", "docs", "exports", "projects"] {
             let _ = std::fs::create_dir_all(data_dir.join(sub));
         }
         let _ = std::fs::create_dir_all(&exports_dir);
@@ -634,6 +634,25 @@ async fn dispatch_command(
             let a: ProjectIdArgs = parse_args(payload_json)?;
             to_value(commands::delete_project_cmd(state, a.project_id)?)
         }
+        "ensure_project_scripts_dir_cmd" => {
+            let a: ProjectIdArgs = parse_args(payload_json)?;
+            to_value(commands::ensure_project_scripts_dir_cmd(state, a.project_id)?)
+        }
+        "bind_project_root_dir_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                project_id: String,
+                #[serde(default)]
+                dir_path: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::bind_project_root_dir_cmd(
+                state,
+                a.project_id,
+                a.dir_path,
+            )?)
+        }
         "assign_connection_project_cmd" => {
             let a: AssignConnProjectArgs = parse_args(payload_json)?;
             to_value(commands::assign_connection_project_cmd(
@@ -938,6 +957,71 @@ async fn dispatch_command(
         "list_workspace_files_cmd" => {
             let a: DirPathArgs = parse_args(payload_json)?;
             to_value(commands::list_workspace_files_cmd(state, a.dir_path).await?)
+        }
+        "create_workspace_file_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                parent_dir: String,
+                file_name: String,
+                #[serde(default)]
+                initial_content: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                commands::create_workspace_file_cmd(
+                    state,
+                    a.parent_dir,
+                    a.file_name,
+                    a.initial_content,
+                )
+                .await?,
+            )
+        }
+        "create_workspace_dir_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                parent_dir: String,
+                dir_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::create_workspace_dir_cmd(state, a.parent_dir, a.dir_name).await?)
+        }
+        "rename_workspace_entry_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                old_path: String,
+                new_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(commands::rename_workspace_entry_cmd(state, a.old_path, a.new_name).await?)
+        }
+        "duplicate_workspace_file_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                source_path: String,
+                #[serde(default)]
+                new_name: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                commands::duplicate_workspace_file_cmd(state, a.source_path, a.new_name).await?,
+            )
+        }
+        "delete_workspace_entry_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                target_path: String,
+                #[serde(default)]
+                recursive: Option<bool>,
+            }
+            let a: A = parse_args(payload_json)?;
+            commands::delete_workspace_entry_cmd(state, a.target_path, a.recursive).await?;
+            Ok(Value::Null)
         }
         "create_demo_markdown_file_cmd" => {
             to_value(commands::create_demo_markdown_file_cmd(state).await?)

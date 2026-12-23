@@ -49,6 +49,23 @@ pub fn delete_project_cmd(
 }
 
 #[tauri::command]
+pub fn ensure_project_scripts_dir_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<WorkspaceProject, String> {
+    rt::ensure_project_scripts_dir_cmd(&state, project_id)
+}
+
+#[tauri::command]
+pub fn bind_project_root_dir_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    dir_path: Option<String>,
+) -> Result<WorkspaceProject, String> {
+    rt::bind_project_root_dir_cmd(&state, project_id, dir_path)
+}
+
+#[tauri::command]
 pub fn assign_connection_project_cmd(
     state: State<'_, AppState>,
     profile_id: String,
@@ -483,6 +500,52 @@ pub async fn list_workspace_files_cmd(
     dir_path: String,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
     rt::list_workspace_files_cmd(&state, dir_path).await
+}
+
+#[tauri::command]
+pub async fn create_workspace_file_cmd(
+    state: State<'_, AppState>,
+    parent_dir: String,
+    file_name: String,
+    initial_content: Option<String>,
+) -> Result<OpenedFileDto, String> {
+    rt::create_workspace_file_cmd(&state, parent_dir, file_name, initial_content).await
+}
+
+#[tauri::command]
+pub async fn create_workspace_dir_cmd(
+    state: State<'_, AppState>,
+    parent_dir: String,
+    dir_name: String,
+) -> Result<WorkspaceFileEntry, String> {
+    rt::create_workspace_dir_cmd(&state, parent_dir, dir_name).await
+}
+
+#[tauri::command]
+pub async fn rename_workspace_entry_cmd(
+    state: State<'_, AppState>,
+    old_path: String,
+    new_name: String,
+) -> Result<WorkspaceFileEntry, String> {
+    rt::rename_workspace_entry_cmd(&state, old_path, new_name).await
+}
+
+#[tauri::command]
+pub async fn duplicate_workspace_file_cmd(
+    state: State<'_, AppState>,
+    source_path: String,
+    new_name: Option<String>,
+) -> Result<OpenedFileDto, String> {
+    rt::duplicate_workspace_file_cmd(&state, source_path, new_name).await
+}
+
+#[tauri::command]
+pub async fn delete_workspace_entry_cmd(
+    state: State<'_, AppState>,
+    target_path: String,
+    recursive: Option<bool>,
+) -> Result<(), String> {
+    rt::delete_workspace_entry_cmd(&state, target_path, recursive).await
 }
 
 #[tauri::command]

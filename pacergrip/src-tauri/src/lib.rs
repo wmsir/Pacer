@@ -290,7 +290,7 @@ pub fn run_mcp_stdio_cli() -> Result<(), String> {
     let fallback_app_data = default_fallback_app_data_dir();
     let (workspace_dir, is_portable) = resolve_workspace_dir(&fallback_app_data);
     migrate_legacy_storage(&workspace_dir, &fallback_app_data);
-    for sub in ["consoles", "plugins", "docs"] {
+    for sub in ["consoles", "plugins", "docs", "projects"] {
         let _ = std::fs::create_dir_all(workspace_dir.join(sub));
     }
 
@@ -379,6 +379,8 @@ pub fn run() {
             commands::list_projects_cmd,
             commands::save_project_cmd,
             commands::delete_project_cmd,
+            commands::ensure_project_scripts_dir_cmd,
+            commands::bind_project_root_dir_cmd,
             commands::assign_connection_project_cmd,
             commands::list_connections,
             commands::save_connection,
@@ -422,6 +424,11 @@ pub fn run() {
             commands::open_text_file_cmd,
             commands::save_text_file_cmd,
             commands::list_workspace_files_cmd,
+            commands::create_workspace_file_cmd,
+            commands::create_workspace_dir_cmd,
+            commands::rename_workspace_entry_cmd,
+            commands::duplicate_workspace_file_cmd,
+            commands::delete_workspace_entry_cmd,
             commands::create_demo_markdown_file_cmd,
             commands::reveal_in_explorer_cmd,
             commands::list_query_history_cmd,

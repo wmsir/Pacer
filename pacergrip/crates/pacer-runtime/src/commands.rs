@@ -220,6 +220,7 @@ impl AppState {
         let _ = std::fs::create_dir_all(storage_dir.join("plugins"));
         let _ = std::fs::create_dir_all(storage_dir.join("docs"));
         let _ = std::fs::create_dir_all(storage_dir.join("exports"));
+        let _ = std::fs::create_dir_all(storage_dir.join("projects"));
 
         let local_drivers = Arc::new(LocalDriverRegistry::new(&storage_dir));
         let mut initial_dirs = HashSet::new();
@@ -391,7 +392,7 @@ impl AppState {
 
     fn canonical_writable_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        for sub in ["consoles", "docs", "exports"] {
+        for sub in ["consoles", "docs", "exports", "projects"] {
             if let Ok(c) = canonicalize_existing_path(&self.storage_dir.join(sub)) {
                 dirs.push(c);
             }
@@ -400,6 +401,62 @@ impl AppState {
             dirs.extend(guard.iter().cloned());
         }
         dirs
+    }
+
+    fn is_protected_root_dir(&self, canonical_target: &Path) -> bool {
+        if let Ok(base) = canonicalize_existing_path(&self.storage_dir) {
+            if canonical_target == base {
+                return true;
+            }
+            for sub in ["consoles", "docs", "exports", "plugins", "projects"] {
+                if let Ok(c) = canonicalize_existing_path(&self.storage_dir.join(sub)) {
+                    if canonical_target == c {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self
+            .approved_dirs
+            .read()
+            .is_ok_and(|g| g.contains(canonical_target))
+        {
+            return true;
+        }
+        if let Ok(projects) = self.projects.read() {
+            for proj in projects.iter() {
+                if let Some(ref rd) = proj.root_dir {
+                    if let Ok(c) = canonicalize_existing_path(Path::new(rd)) {
+                        if canonical_target == c {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn validate_managed_entry_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let canon = canonicalize_existing_path(Path::new(raw)).map_err(map_err)?;
+        if self.is_protected_storage_target(&canon) {
+            return Err("安全限制：禁止修改或删除内部状态或凭据文件".to_string());
+        }
+        if let Ok(plugins_dir) = canonicalize_existing_path(&self.storage_dir.join("plugins")) {
+            if is_path_within_any_root(&canon, &[plugins_dir]) {
+                return Err("安全限制：禁止通过脚本管理器修改本地插件目录".to_string());
+            }
+        }
+        if self.is_protected_root_dir(&canon) {
+            return Err("安全限制：禁止直接重命名或删除工作区/项目根目录本身".to_string());
+        }
+        let dirs = self.canonical_writable_dirs();
+        if is_path_within_any_root(&canon, &dirs) {
+            return Ok(canon);
+        }
+        Err(format!(
+            "安全限制：拒绝操作未授权目录之外的路径 ({raw})"
+        ))
     }
 
     fn canonical_readable_dirs(&self) -> Vec<PathBuf> {
@@ -2610,6 +2667,7 @@ pub fn save_project_cmd(state: &AppState, draft: ProjectDraft) -> Result<Workspa
     let validated_root_dir = match draft.root_dir.filter(|s| !s.trim().is_empty()) {
         Some(raw_dir) => {
             let canon = state.validate_dir_path(&raw_dir, false)?;
+            state.approve_dir(canon.clone());
             Some(normalize_display_path(&canon))
         }
         None => None,
@@ -2636,6 +2694,117 @@ pub fn save_project_cmd(state: &AppState, draft: ProjectDraft) -> Result<Workspa
     }
     state.persist_projects()?;
     Ok(project)
+}
+
+fn sanitize_project_dir_segment(project_id: &str) -> String {
+    let cleaned: String = project_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+pub fn ensure_project_scripts_dir_cmd(
+    state: &AppState,
+    project_id: String,
+) -> Result<WorkspaceProject, String> {
+    let (existing_root, project_name) = {
+        let guard = state.projects.read().map_err(|e| e.to_string())?;
+        let proj = guard
+            .iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| format!("未找到项目: {project_id}"))?;
+        (proj.root_dir.clone(), proj.name.clone())
+    };
+
+    if let Some(ref rd) = existing_root {
+        let trimmed = rd.trim();
+        if !trimmed.is_empty() {
+            if let Ok(canon) = canonicalize_existing_path(Path::new(trimmed)) {
+                if canon.is_dir() {
+                    state.approve_dir(canon.clone());
+                    let display = normalize_display_path(&canon);
+                    let mut guard = state.projects.write().map_err(|e| e.to_string())?;
+                    if let Some(proj) = guard.iter_mut().find(|p| p.id == project_id) {
+                        proj.root_dir = Some(display);
+                        let cloned = proj.clone();
+                        drop(guard);
+                        state.persist_projects()?;
+                        return Ok(cloned);
+                    }
+                }
+            }
+        }
+    }
+
+    let seg = sanitize_project_dir_segment(&project_id);
+    let scripts_dir = state.storage_dir.join("projects").join(seg).join("scripts");
+    let existed = scripts_dir.is_dir();
+    std::fs::create_dir_all(&scripts_dir)
+        .map_err(|e| format!("无法创建项目默认脚本目录: {e}"))?;
+    let canon = canonicalize_existing_path(&scripts_dir).map_err(map_err)?;
+    state.approve_dir(canon.clone());
+
+    if !existed {
+        let starter_path = canon.join("01_scratch.sql");
+        if !starter_path.exists() {
+            let starter_sql = format!(
+                "-- 项目「{project_name}」默认脚本\n-- 在右侧「项目脚本」面板中可随时新建 SQL / Markdown 脚本与子目录\n\nSELECT 1 AS status;\n"
+            );
+            let _ = save_text_file(&starter_path, &starter_sql, "UTF-8", "LF", false);
+        }
+    }
+
+    let display = normalize_display_path(&canon);
+    let updated = {
+        let mut guard = state.projects.write().map_err(|e| e.to_string())?;
+        let proj = guard
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| format!("未找到项目: {project_id}"))?;
+        proj.root_dir = Some(display);
+        proj.clone()
+    };
+    state.persist_projects()?;
+    Ok(updated)
+}
+
+pub fn bind_project_root_dir_cmd(
+    state: &AppState,
+    project_id: String,
+    dir_path: Option<String>,
+) -> Result<WorkspaceProject, String> {
+    let normalized = match dir_path.filter(|s| !s.trim().is_empty()) {
+        Some(raw_dir) => {
+            let canon = state.validate_dir_path(&raw_dir, false)?;
+            state.approve_dir(canon.clone());
+            Some(normalize_display_path(&canon))
+        }
+        None => None,
+    };
+
+    let updated = {
+        let mut guard = state.projects.write().map_err(|e| e.to_string())?;
+        let proj = guard
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| format!("未找到项目: {project_id}"))?;
+        proj.root_dir = normalized;
+        proj.clone()
+    };
+    state.persist_projects()?;
+    Ok(updated)
 }
 
 pub fn delete_project_cmd(
@@ -4237,6 +4406,254 @@ pub async fn list_workspace_files_cmd(
     tokio::task::spawn_blocking(move || list_workspace_files(&canon).map_err(map_err))
         .await
         .map_err(|e| e.to_string())?
+}
+
+fn sanitize_single_entry_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("名称不能为空".to_string());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("非法文件或文件夹名称".to_string());
+    }
+    if trimmed.chars().count() > 180 {
+        return Err("名称过长（上限 180 字符）".to_string());
+    }
+    if trimmed.ends_with('.') {
+        return Err("名称不能以英文句点结尾".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
+            )
+    }) {
+        return Err("名称不能包含路径分隔符或非法字符 (< > : \" / \\ | ? *)".to_string());
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(format!("名称使用了系统保留字: {trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_workspace_entry(path: &Path) -> Result<WorkspaceFileEntry, String> {
+    let canon = canonicalize_existing_path(path).map_err(map_err)?;
+    let meta = std::fs::metadata(&canon).map_err(map_err)?;
+    let is_dir = meta.is_dir();
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let extension = if is_dir {
+        None
+    } else {
+        canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+    };
+    Ok(WorkspaceFileEntry {
+        path: normalize_display_path(&canon),
+        name,
+        is_dir,
+        size: if is_dir { 0 } else { meta.len() },
+        extension,
+    })
+}
+
+pub async fn create_workspace_file_cmd(
+    state: &AppState,
+    parent_dir: String,
+    file_name: String,
+    initial_content: Option<String>,
+) -> Result<OpenedFileDto, String> {
+    let parent_canon = state.validate_dir_path(&parent_dir, true)?;
+    let safe_name = sanitize_single_entry_name(&file_name)?;
+    let target = parent_canon.join(&safe_name);
+    let canon_target = state.validate_write_path(&target.to_string_lossy())?;
+    let content = initial_content.unwrap_or_default();
+    let canon_for_approve = canon_target.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        if canon_target.exists() {
+            return Err(format!("文件已存在: {safe_name}"));
+        }
+        save_text_file(&canon_target, &content, "UTF-8", "LF", false).map_err(map_err)?;
+        open_text_file(&canon_target, None).map_err(map_err)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.approve_read_path(canon_for_approve, true);
+    Ok(opened)
+}
+
+pub async fn create_workspace_dir_cmd(
+    state: &AppState,
+    parent_dir: String,
+    dir_name: String,
+) -> Result<WorkspaceFileEntry, String> {
+    let parent_canon = state.validate_dir_path(&parent_dir, true)?;
+    let safe_name = sanitize_single_entry_name(&dir_name)?;
+    let target = parent_canon.join(&safe_name);
+    let canon_target = state.validate_write_path(&target.to_string_lossy())?;
+    tokio::task::spawn_blocking(move || {
+        if canon_target.exists() {
+            return Err(format!("目录或文件已存在: {safe_name}"));
+        }
+        std::fs::create_dir(&canon_target).map_err(|e| format!("创建文件夹失败: {e}"))?;
+        build_workspace_entry(&canon_target)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub async fn rename_workspace_entry_cmd(
+    state: &AppState,
+    old_path: String,
+    new_name: String,
+) -> Result<WorkspaceFileEntry, String> {
+    let old_canon = state.validate_managed_entry_path(&old_path)?;
+    let safe_name = sanitize_single_entry_name(&new_name)?;
+    let parent = old_canon
+        .parent()
+        .ok_or_else(|| "无法解析目标父目录".to_string())?;
+    let old_name = old_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    if old_name == safe_name {
+        return build_workspace_entry(&old_canon);
+    }
+    let target = parent.join(&safe_name);
+    let is_case_only = old_name.eq_ignore_ascii_case(&safe_name);
+    if !is_case_only && target.exists() {
+        return Err(format!("目标名称已存在: {safe_name}"));
+    }
+    let _target_validated = state.validate_write_path(&target.to_string_lossy())?;
+    let was_file = old_canon.is_file();
+    let renamed = tokio::task::spawn_blocking(move || {
+        std::fs::rename(&old_canon, &target).map_err(|e| format!("重命名失败: {e}"))?;
+        build_workspace_entry(&target)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if was_file {
+        if let Ok(new_canon) = canonicalize_existing_path(Path::new(&renamed.path)) {
+            state.approve_read_path(new_canon, true);
+        }
+    }
+    Ok(renamed)
+}
+
+pub async fn duplicate_workspace_file_cmd(
+    state: &AppState,
+    source_path: String,
+    new_name: Option<String>,
+) -> Result<OpenedFileDto, String> {
+    let src_canon = state.validate_managed_entry_path(&source_path)?;
+    if !src_canon.is_file() {
+        return Err("仅支持复制脚本或文本文件，不支持复制文件夹".to_string());
+    }
+    let parent = src_canon
+        .parent()
+        .ok_or_else(|| "无法解析文件父目录".to_string())?
+        .to_path_buf();
+    let target_name = match new_name.filter(|s| !s.trim().is_empty()) {
+        Some(custom) => sanitize_single_entry_name(&custom)?,
+        None => {
+            let stem = src_canon
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("script");
+            let ext = src_canon
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let mut chosen = None;
+            for idx in 1..=999usize {
+                let candidate = if idx == 1 {
+                    format!("{stem}_copy{ext}")
+                } else {
+                    format!("{stem}_copy{idx}{ext}")
+                };
+                if !parent.join(&candidate).exists() {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| "无法生成可用的副本文件名".to_string())?
+        }
+    };
+    let target = parent.join(&target_name);
+    let target_validated = state.validate_write_path(&target.to_string_lossy())?;
+    let approve_target = target_validated.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        if target_validated.exists() {
+            return Err(format!("目标文件已存在: {target_name}"));
+        }
+        std::fs::copy(&src_canon, &target_validated).map_err(|e| format!("复制文件失败: {e}"))?;
+        open_text_file(&target_validated, None).map_err(map_err)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.approve_read_path(approve_target, true);
+    Ok(opened)
+}
+
+pub async fn delete_workspace_entry_cmd(
+    state: &AppState,
+    target_path: String,
+    recursive: Option<bool>,
+) -> Result<(), String> {
+    let canon = state.validate_managed_entry_path(&target_path)?;
+    let allow_recursive = recursive.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        if canon.is_dir() {
+            if allow_recursive {
+                std::fs::remove_dir_all(&canon).map_err(|e| format!("删除文件夹失败: {e}"))?;
+            } else {
+                std::fs::remove_dir(&canon)
+                    .map_err(|e| format!("删除文件夹失败（目录非空或无权限）: {e}"))?;
+            }
+        } else {
+            std::fs::remove_file(&canon).map_err(|e| format!("删除文件失败: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub async fn create_demo_markdown_file_cmd(state: &AppState) -> Result<OpenedFileDto, String> {
@@ -6879,5 +7296,106 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    #[tokio::test]
+    async fn test_project_script_folder_crud_and_security_guards() {
+        let dir = std::env::temp_dir().join(format!("pacer_script_crud_{}", Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("pacer_script_outside_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let state = AppState::new(dir.clone(), false);
+        let projects = list_projects_cmd(&state).unwrap();
+        let proj_id = projects[0].id.clone();
+
+        // 1. Initialize default project scripts directory and verify starter file
+        let updated_proj = ensure_project_scripts_dir_cmd(&state, proj_id.clone()).unwrap();
+        let root_dir = updated_proj.root_dir.clone().expect("root_dir set");
+        assert!(
+            !root_dir.starts_with("\\\\?\\") && !root_dir.starts_with("//?/"),
+            "root_dir must not leak verbatim prefix: {root_dir}"
+        );
+        let entries = list_workspace_files_cmd(&state, root_dir.clone())
+            .await
+            .unwrap();
+        assert!(entries.iter().any(|e| e.name == "01_scratch.sql"));
+
+        // 2. Create subfolder & SQL file inside it
+        let sub = create_workspace_dir_cmd(&state, root_dir.clone(), "reports".to_string())
+            .await
+            .unwrap();
+        assert!(sub.is_dir);
+        let created = create_workspace_file_cmd(
+            &state,
+            sub.path.clone(),
+            "daily_orders.sql".to_string(),
+            Some("SELECT COUNT(*) FROM orders;\n".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.name, "daily_orders.sql");
+        assert!(created.content.contains("SELECT COUNT(*)"));
+
+        // 3. Duplicate & rename file
+        let dup = duplicate_workspace_file_cmd(&state, created.path.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(dup.name, "daily_orders_copy.sql");
+        let renamed = rename_workspace_entry_cmd(
+            &state,
+            dup.path.clone(),
+            "weekly_orders.sql".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(renamed.name, "weekly_orders.sql");
+
+        // 4. Reject path traversal, illegal names, outside paths, and deleting project root itself
+        assert!(create_workspace_file_cmd(
+            &state,
+            root_dir.clone(),
+            "../escape.sql".to_string(),
+            None
+        )
+        .await
+        .is_err());
+        assert!(create_workspace_dir_cmd(&state, root_dir.clone(), "CON".to_string())
+            .await
+            .is_err());
+        assert!(delete_workspace_entry_cmd(&state, root_dir.clone(), Some(true))
+            .await
+            .is_err());
+        assert!(rename_workspace_entry_cmd(&state, root_dir.clone(), "hacked".to_string())
+            .await
+            .is_err());
+        let outside_file = outside.join("external.sql");
+        std::fs::write(&outside_file, "SELECT 1;").unwrap();
+        assert!(delete_workspace_entry_cmd(
+            &state,
+            outside_file.to_string_lossy().to_string(),
+            Some(false)
+        )
+        .await
+        .is_err());
+
+        // 5. Delete file and recursive subfolder
+        delete_workspace_entry_cmd(&state, renamed.path.clone(), Some(false))
+            .await
+            .unwrap();
+        assert!(!Path::new(&renamed.path).exists());
+        delete_workspace_entry_cmd(&state, sub.path.clone(), Some(true))
+            .await
+            .unwrap();
+        assert!(!Path::new(&sub.path).exists());
+
+        // 6. Unbind project root dir cleanly
+        let unbound = bind_project_root_dir_cmd(&state, proj_id, None).unwrap();
+        assert!(unbound.root_dir.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

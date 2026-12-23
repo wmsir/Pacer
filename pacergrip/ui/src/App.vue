@@ -16,6 +16,7 @@ import { initLocaleFromHost, SUPPORTED_LOCALES, useI18n } from './i18n';
 import {
   analyzeSql,
   assignConnectionProject,
+  bindProjectRootDir,
   cancelQuery,
   checkAppUpdate,
   commitTransaction,
@@ -23,10 +24,15 @@ import {
   createDemoMarkdownFile,
   createDemoSqliteConnection,
   createSamplePlugin,
+  createWorkspaceDir,
+  createWorkspaceFile,
   deleteConnection,
   deleteHistoryEntry,
   deleteProject,
+  deleteWorkspaceEntry,
   disconnectConnection,
+  duplicateWorkspaceFile,
+  ensureProjectScriptsDir,
   executeSql,
   explainSql,
   exportConnectionsXlsx,
@@ -43,6 +49,7 @@ import {
   getLocalDriverBadgeInfo,
   getOhosPlatformInfo,
   getPacerManagedInfo,
+  getPreviewDefaultScriptsRoot,
   getTableDdl,
   getTransactionStatus,
   getWorkspaceInfo,
@@ -97,6 +104,7 @@ import {
   pickSaveXlsxPath,
   pickSqlScriptFile,
   pickTextFileToOpen,
+  renameWorkspaceEntry,
   revealInExplorer,
   revokeOhosPrivacyConsent,
   rollbackTransaction,
@@ -255,6 +263,15 @@ import {
   isUnauthorizedFileError,
   mergeDocContent,
 } from './utils/sqlDocArchive';
+import {
+  getPathBaseName,
+  getPathParentDir,
+  inferScriptFileKind,
+  isPathEqualOrDescendant,
+  normalizeFsPath,
+  pathsEqual,
+  remapPathAfterRename,
+} from './utils/projectScripts';
 
 interface EditorTab {
   id: string;
@@ -301,11 +318,18 @@ const ohosPlatformInfo = getOhosPlatformInfo();
 const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1380);
 const isPhoneViewport = computed(() => viewportWidth.value < 768);
 const isTabletViewport = computed(() => viewportWidth.value >= 768 && viewportWidth.value < 960);
+const isCompactDesktop = computed(() => viewportWidth.value < 1180);
 const mobilePane = ref<'database' | 'editor' | 'results' | 'files'>('editor');
 
 watch(isTabletViewport, (tablet) => {
   if (tablet) {
     leftTool.value = null;
+    rightTool.value = null;
+  }
+});
+
+watch(isCompactDesktop, (compact) => {
+  if (compact && leftTool.value !== null && rightTool.value !== null) {
     rightTool.value = null;
   }
 });
@@ -464,13 +488,15 @@ function cycleTheme() {
   applyTheme(next);
 }
 
-// Layout & Panels (Clean Apple 2-Column Workspace by Default; Right Inspector On-Demand)
+// Layout & Panels (DataGrip-Style 3-Column Workspace: Databases Left, Editor Center, Project Scripts Right)
 const filesDockSide = ref<'left' | 'right'>(
-  localStorage.getItem('pacer.filesDockSide') === 'right' ? 'right' : 'left',
+  localStorage.getItem('pacer.filesDockSide') === 'left' ? 'left' : 'right',
 );
 const leftTool = ref<'database' | 'files' | 'snippets' | null>('database');
 const rightTool = ref<'files' | 'structure' | 'extensions' | null>(
-  filesDockSide.value === 'right' ? 'files' : null,
+  filesDockSide.value === 'right' && (typeof window === 'undefined' || window.innerWidth >= 1180)
+    ? 'files'
+    : null,
 );
 const lastLeftTool = ref<'database' | 'files' | 'snippets'>('database');
 const lastRightTool = ref<'files' | 'structure' | 'extensions'>(
@@ -502,8 +528,8 @@ function toggleRightInspector() {
 }
 const bottomVisible = ref<boolean>(localStorage.getItem('pacer.bottomVisible') !== '0');
 const editorCollapsed = ref<boolean>(localStorage.getItem('pacer.editorCollapsed') === '1');
-const leftWidth = ref<number>(Number(localStorage.getItem('pacergrip.leftWidth')) || 276);
-const rightWidth = ref<number>(Number(localStorage.getItem('pacergrip.rightWidth')) || 286);
+const leftWidth = ref<number>(Number(localStorage.getItem('pacergrip.leftWidth')) || 252);
+const rightWidth = ref<number>(Number(localStorage.getItem('pacergrip.rightWidth')) || 268);
 const bottomHeight = ref<number>(Number(localStorage.getItem('pacergrip.bottomHeight')) || 270);
 const openMenu = ref<
   | 'project'
@@ -2892,6 +2918,14 @@ async function selectProject(projectId: string) {
   }
   if (proj.rootDir) {
     void loadDirectory(proj.rootDir);
+  } else {
+    const belongsToOtherProject = projects.value.some(
+      (other) => other.id !== proj.id && other.rootDir && pathsEqual(other.rootDir, mountedDir.value),
+    );
+    if (belongsToOtherProject) {
+      mountedDir.value = '';
+      workspaceEntries.value = [];
+    }
   }
   setStatus(`已切换至项目: ${proj.name}（${matchingConns.length} 个数据源）`);
 }
@@ -2905,6 +2939,15 @@ function toggleProjectNode(project: WorkspaceProject) {
     localStorage.setItem('pacer.activeProjectId', project.id);
     if (project.rootDir) {
       void loadDirectory(project.rootDir);
+    } else {
+      const belongsToOtherProject = projects.value.some(
+        (other) =>
+          other.id !== project.id && other.rootDir && pathsEqual(other.rootDir, mountedDir.value),
+      );
+      if (belongsToOtherProject) {
+        mountedDir.value = '';
+        workspaceEntries.value = [];
+      }
     }
     setStatus(`已切换至项目: ${project.name}`);
   }
@@ -7423,6 +7466,236 @@ async function toggleFileDir(dirPath: string) {
   }
 }
 
+async function refreshDirectoryInTree(dirPath: string) {
+  const norm = normalizeFsPath(dirPath);
+  if (!norm) return;
+  if (pathsEqual(norm, mountedDir.value)) {
+    await loadDirectory(norm);
+    return;
+  }
+  try {
+    fileTreeChildren[norm] = await listWorkspaceFiles(norm);
+    expandedFileDirs[norm] = true;
+    if (mountedDir.value && pathsEqual(getPathParentDir(norm), mountedDir.value)) {
+      workspaceEntries.value = await listWorkspaceFiles(mountedDir.value);
+      fileTreeChildren[mountedDir.value] = workspaceEntries.value;
+    }
+  } catch {
+    if (mountedDir.value) {
+      await loadDirectory(mountedDir.value);
+    }
+  }
+}
+
+function upsertProjectInList(updated: WorkspaceProject) {
+  const idx = projects.value.findIndex((p) => p.id === updated.id);
+  if (idx >= 0) {
+    projects.value.splice(idx, 1, updated);
+  } else {
+    projects.value.push(updated);
+  }
+}
+
+async function handleBindProjectFolder() {
+  const proj = activeProject.value;
+  if (!proj) {
+    await mountFolderDialog();
+    return;
+  }
+  try {
+    const dir = await pickDirectoryToMount();
+    if (!dir) return;
+    const updated = await bindProjectRootDir(proj.id, dir);
+    upsertProjectInList(updated);
+    if (updated.rootDir) {
+      await loadDirectory(updated.rootDir);
+    }
+    openFilesPanel();
+    setStatus(`已为项目「${updated.name}」绑定脚本文件夹: ${updated.rootDir ?? dir}`);
+  } catch (err) {
+    setStatus(`绑定项目脚本文件夹失败: ${String(err)}`, true);
+  }
+}
+
+async function handleInitProjectScriptsDir() {
+  const proj = activeProject.value;
+  if (!proj) return;
+  try {
+    const updated = await ensureProjectScriptsDir(proj.id);
+    upsertProjectInList(updated);
+    if (updated.rootDir) {
+      await loadDirectory(updated.rootDir);
+    }
+    openFilesPanel();
+    setStatus(`已就绪项目「${updated.name}」默认脚本目录: ${updated.rootDir ?? ''}`);
+  } catch (err) {
+    setStatus(`初始化项目脚本目录失败: ${String(err)}`, true);
+  }
+}
+
+async function handleUnbindProjectFolder() {
+  const proj = activeProject.value;
+  if (!proj) return;
+  const previousRoot = proj.rootDir;
+  try {
+    const updated = await bindProjectRootDir(proj.id, null);
+    upsertProjectInList(updated);
+    if (previousRoot && pathsEqual(mountedDir.value, previousRoot)) {
+      mountedDir.value = '';
+      workspaceEntries.value = [];
+      localStorage.removeItem('pacergrip.mountedDir');
+    }
+    setStatus(`已解除项目「${updated.name}」的脚本文件夹绑定（不会删除磁盘上的任何文件）`);
+  } catch (err) {
+    setStatus(`解除项目脚本目录绑定失败: ${String(err)}`, true);
+  }
+}
+
+async function handleSwitchToProjectFolder() {
+  const rootDir = activeProject.value?.rootDir;
+  if (!rootDir) return;
+  await loadDirectory(rootDir);
+  openFilesPanel();
+}
+
+async function handleCreateWorkspaceFile(payload: {
+  parentDir: string;
+  fileName: string;
+  initialContent: string;
+}) {
+  try {
+    const dto = await createWorkspaceFile(
+      payload.parentDir,
+      payload.fileName,
+      payload.initialContent,
+    );
+    await refreshDirectoryInTree(payload.parentDir);
+    redisWorkspaceMode.value = 'console';
+    openFileDtoInTab(dto);
+    setStatus(`已新建脚本文件: ${dto.name}`);
+  } catch (err) {
+    setStatus(`新建脚本文件失败: ${String(err)}`, true);
+  }
+}
+
+async function handleCreateWorkspaceDir(payload: { parentDir: string; dirName: string }) {
+  try {
+    const entry = await createWorkspaceDir(payload.parentDir, payload.dirName);
+    await refreshDirectoryInTree(payload.parentDir);
+    fileTreeChildren[entry.path] = [];
+    expandedFileDirs[entry.path] = true;
+    setStatus(`已新建子文件夹: ${entry.name}`);
+  } catch (err) {
+    setStatus(`新建子文件夹失败: ${String(err)}`, true);
+  }
+}
+
+async function handleRenameWorkspaceEntry(payload: { oldPath: string; newName: string }) {
+  try {
+    const renamed = await renameWorkspaceEntry(payload.oldPath, payload.newName);
+    const oldNorm = normalizeFsPath(payload.oldPath);
+    const newNorm = normalizeFsPath(renamed.path);
+
+    for (const tab of tabs.value) {
+      if (!tab.path) continue;
+      const mapped = remapPathAfterRename(tab.path, oldNorm, newNorm);
+      if (mapped) {
+        tab.path = mapped;
+        tab.title = getPathBaseName(mapped) || tab.title;
+        tab.fileKind = inferScriptFileKind(tab.title);
+      }
+    }
+
+    let recentChanged = false;
+    recentFiles.value = recentFiles.value.map((rf) => {
+      const mapped = remapPathAfterRename(rf, oldNorm, newNorm);
+      if (mapped) {
+        recentChanged = true;
+        return mapped;
+      }
+      return rf;
+    });
+    if (recentChanged) {
+      localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
+    }
+
+    for (const key of Object.keys(expandedFileDirs)) {
+      const mapped = remapPathAfterRename(key, oldNorm, newNorm);
+      if (mapped && mapped !== key) {
+        const wasOpen = expandedFileDirs[key];
+        delete expandedFileDirs[key];
+        expandedFileDirs[mapped] = wasOpen;
+      }
+    }
+
+    await refreshDirectoryInTree(getPathParentDir(newNorm));
+    setStatus(`已重命名为: ${renamed.name}`);
+  } catch (err) {
+    setStatus(`重命名失败: ${String(err)}`, true);
+  }
+}
+
+async function handleDuplicateWorkspaceFile(sourcePath: string) {
+  try {
+    const dto = await duplicateWorkspaceFile(sourcePath);
+    await refreshDirectoryInTree(getPathParentDir(dto.path));
+    redisWorkspaceMode.value = 'console';
+    openFileDtoInTab(dto);
+    setStatus(`已复制脚本为: ${dto.name}`);
+  } catch (err) {
+    setStatus(`复制脚本失败: ${String(err)}`, true);
+  }
+}
+
+async function handleDeleteWorkspaceEntry(payload: {
+  targetPath: string;
+  isDir: boolean;
+  recursive: boolean;
+}) {
+  try {
+    const parentDir = getPathParentDir(payload.targetPath);
+    await deleteWorkspaceEntry(payload.targetPath, payload.recursive);
+
+    const affectedTabs = tabs.value.filter(
+      (tab) => tab.path && isPathEqualOrDescendant(tab.path, payload.targetPath),
+    );
+    for (const tab of affectedTabs) {
+      if (tab.content === tab.savedContent && tabs.value.length > 1) {
+        const idx = tabs.value.findIndex((x) => x.id === tab.id);
+        if (idx >= 0) {
+          tabs.value.splice(idx, 1);
+          if (activeTabId.value === tab.id) {
+            activeTabId.value = tabs.value[Math.max(0, idx - 1)]?.id ?? '';
+          }
+        }
+      } else {
+        tab.path = null;
+      }
+    }
+
+    recentFiles.value = recentFiles.value.filter(
+      (rf) => !isPathEqualOrDescendant(rf, payload.targetPath),
+    );
+    localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
+
+    for (const key of Object.keys(expandedFileDirs)) {
+      if (isPathEqualOrDescendant(key, payload.targetPath)) {
+        delete expandedFileDirs[key];
+      }
+    }
+    for (const key of Object.keys(fileTreeChildren)) {
+      if (isPathEqualOrDescendant(key, payload.targetPath)) {
+        delete fileTreeChildren[key];
+      }
+    }
+
+    await refreshDirectoryInTree(parentDir);
+    setStatus(`已删除${payload.isDir ? '文件夹' : '脚本文件'}: ${getPathBaseName(payload.targetPath)}`);
+  } catch (err) {
+    setStatus(`删除失败: ${String(err)}`, true);
+  }
+}
+
 function collapseAllFileDirs() {
   for (const k of Object.keys(expandedFileDirs)) {
     expandedFileDirs[k] = false;
@@ -8507,10 +8780,31 @@ onMounted(async () => {
           .catch(() => {});
       }
     }
-    const dirToMount = mountedDir.value || workspaceInfo.value?.workspaceDir || '';
+    const curProj = activeProject.value;
+    let dirToMount = curProj?.rootDir || mountedDir.value || '';
+    if (!dirToMount && curProj && !localStorage.getItem('pacer.projectScriptsAutoInitDone')) {
+      try {
+        const initialized = await ensureProjectScriptsDir(curProj.id);
+        upsertProjectInList(initialized);
+        dirToMount = initialized.rootDir || '';
+        localStorage.setItem('pacer.projectScriptsAutoInitDone', '1');
+      } catch {
+        dirToMount = workspaceInfo.value?.workspaceDir || '';
+      }
+    }
+    if (!dirToMount) {
+      dirToMount = workspaceInfo.value?.workspaceDir || '';
+    }
     if (dirToMount) {
       void loadDirectory(dirToMount);
     }
+  } else {
+    // Browser preview: seed active project's virtual scripts folder so right-side DataGrip panel is live
+    const previewRoot = getPreviewDefaultScriptsRoot();
+    if (projects.value.length > 0 && !projects.value[0].rootDir) {
+      projects.value[0].rootDir = previewRoot;
+    }
+    void loadDirectory(previewRoot);
   }
   if (isOhosEnv) {
     await handleIncomingOhosFile();
@@ -8963,7 +9257,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.13' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.14' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -9293,7 +9587,7 @@ onBeforeUnmount(() => {
         <button
           class="header-toggle-btn"
           :class="{ active: rightTool !== null }"
-          :title="rightTool !== null ? '收起右侧检查器面板' : '展开右侧检查器面板（表结构 / 扩展）'"
+          :title="rightTool !== null ? '收起右侧项目脚本与检查器面板' : '展开右侧项目脚本与检查器面板'"
           @click="toggleRightInspector"
         >
           右侧栏
@@ -9441,6 +9735,7 @@ onBeforeUnmount(() => {
           v-else-if="leftTool === 'files' && filesDockSide === 'left'"
           ref="fileExplorerRef"
           style="flex: 1; min-height: 0"
+          :active-project="activeProject"
           :mounted-dir="mountedDir"
           :root-expanded="rootDirExpanded"
           :root-entries="workspaceEntries"
@@ -9453,6 +9748,10 @@ onBeforeUnmount(() => {
           :workspace-dir="workspaceInfo?.workspaceDir ?? ''"
           :show-demo-manual="showDemoManual"
           @mount-folder="mountFolderDialog"
+          @bind-project-folder="handleBindProjectFolder"
+          @init-project-scripts-dir="handleInitProjectScriptsDir"
+          @unbind-project-folder="handleUnbindProjectFolder"
+          @switch-to-project-folder="handleSwitchToProjectFolder"
           @open-workspace-dir="openWorkspaceDirInTree"
           @toggle-root-dir="toggleRootDirExpanded"
           @close-mounted-dir="closeMountedDir"
@@ -9469,6 +9768,12 @@ onBeforeUnmount(() => {
           @open-demo-md="openDemoMarkdownHandbook"
           @refresh-dir="loadDirectory(mountedDir)"
           @minimize-panel="minimizeFilesPanel"
+          @create-file="handleCreateWorkspaceFile"
+          @create-dir="handleCreateWorkspaceDir"
+          @rename-entry="handleRenameWorkspaceEntry"
+          @duplicate-file="handleDuplicateWorkspaceFile"
+          @delete-entry="handleDeleteWorkspaceEntry"
+          @copy-path="copyText"
         />
 
         <!-- SQL Snippets Tool Window -->
@@ -10463,10 +10768,10 @@ onBeforeUnmount(() => {
               v-if="filesDockSide === 'right'"
               class="apple-seg-btn"
               :class="{ active: rightTool === 'files' }"
-              :title="`${t('toolFiles')} (${keymap.getDisplay('toggleFilesPanel')})`"
+              :title="`项目脚本文件夹 (${keymap.getDisplay('toggleFilesPanel')})`"
               @click="rightTool = 'files'"
             >
-              文件
+              项目脚本
             </button>
             <button
               class="apple-seg-btn"
@@ -10491,6 +10796,7 @@ onBeforeUnmount(() => {
           v-if="rightTool === 'files' && filesDockSide === 'right'"
           ref="fileExplorerRef"
           style="flex: 1; min-height: 0"
+          :active-project="activeProject"
           :mounted-dir="mountedDir"
           :root-expanded="rootDirExpanded"
           :root-entries="workspaceEntries"
@@ -10503,6 +10809,10 @@ onBeforeUnmount(() => {
           :workspace-dir="workspaceInfo?.workspaceDir ?? ''"
           :show-demo-manual="showDemoManual"
           @mount-folder="mountFolderDialog"
+          @bind-project-folder="handleBindProjectFolder"
+          @init-project-scripts-dir="handleInitProjectScriptsDir"
+          @unbind-project-folder="handleUnbindProjectFolder"
+          @switch-to-project-folder="handleSwitchToProjectFolder"
           @open-workspace-dir="openWorkspaceDirInTree"
           @toggle-root-dir="toggleRootDirExpanded"
           @close-mounted-dir="closeMountedDir"
@@ -10519,6 +10829,12 @@ onBeforeUnmount(() => {
           @open-demo-md="openDemoMarkdownHandbook"
           @refresh-dir="loadDirectory(mountedDir)"
           @minimize-panel="minimizeFilesPanel"
+          @create-file="handleCreateWorkspaceFile"
+          @create-dir="handleCreateWorkspaceDir"
+          @rename-entry="handleRenameWorkspaceEntry"
+          @duplicate-file="handleDuplicateWorkspaceFile"
+          @delete-entry="handleDeleteWorkspaceEntry"
+          @copy-path="copyText"
         />
 
         <!-- Structure & Indexes Inspector -->
@@ -11245,7 +11561,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.13'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.14'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -11253,7 +11569,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.13' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.14' }}</span>
         </button>
       </div>
     </footer>
@@ -11436,7 +11752,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.13'"
+      :current-version="workspaceInfo?.appVersion || '0.10.14'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"

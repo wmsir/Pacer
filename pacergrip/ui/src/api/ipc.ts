@@ -911,6 +911,23 @@ export async function deleteProject(projectId: string): Promise<WorkspaceProject
   return invoke('delete_project_cmd', { projectId });
 }
 
+export async function ensureProjectScriptsDir(projectId: string): Promise<WorkspaceProject> {
+  if (!isNativeRuntime()) {
+    return previewEnsureProjectScriptsDir(projectId);
+  }
+  return invoke('ensure_project_scripts_dir_cmd', { projectId });
+}
+
+export async function bindProjectRootDir(
+  projectId: string,
+  dirPath: string | null,
+): Promise<WorkspaceProject> {
+  if (!isNativeRuntime()) {
+    return previewBindProjectRootDir(projectId, dirPath);
+  }
+  return invoke('bind_project_root_dir_cmd', { projectId, dirPath });
+}
+
 export async function assignConnectionProject(
   profileId: string,
   projectId: string,
@@ -1278,7 +1295,9 @@ export async function openTextFile(
   path: string,
   encodingOverride?: string | null,
 ): Promise<OpenedFileDto> {
-  assertTauri();
+  if (!isNativeRuntime()) {
+    return previewOpenTextFile(path);
+  }
   return invoke('open_text_file_cmd', {
     path,
     encodingOverride: encodingOverride ?? null,
@@ -1292,7 +1311,9 @@ export async function saveTextFile(
   lineEnding: string,
   withBom: boolean,
 ): Promise<FileStatsDto> {
-  assertTauri();
+  if (!isNativeRuntime()) {
+    return previewSaveTextFile(path, content, encoding, lineEnding, withBom);
+  }
   const stats = await invoke<FileStatsDto>('save_text_file_cmd', {
     path,
     content,
@@ -1305,8 +1326,339 @@ export async function saveTextFile(
 }
 
 export async function listWorkspaceFiles(dirPath: string): Promise<WorkspaceFileEntry[]> {
-  assertTauri();
+  if (!isNativeRuntime()) {
+    return previewListWorkspaceFiles(dirPath);
+  }
   return invoke('list_workspace_files_cmd', { dirPath });
+}
+
+export async function createWorkspaceFile(
+  parentDir: string,
+  fileName: string,
+  initialContent?: string | null,
+): Promise<OpenedFileDto> {
+  if (!isNativeRuntime()) {
+    return previewCreateWorkspaceFile(parentDir, fileName, initialContent ?? '');
+  }
+  return invoke('create_workspace_file_cmd', {
+    parentDir,
+    fileName,
+    initialContent: initialContent ?? null,
+  });
+}
+
+export async function createWorkspaceDir(
+  parentDir: string,
+  dirName: string,
+): Promise<WorkspaceFileEntry> {
+  if (!isNativeRuntime()) {
+    return previewCreateWorkspaceDir(parentDir, dirName);
+  }
+  return invoke('create_workspace_dir_cmd', { parentDir, dirName });
+}
+
+export async function renameWorkspaceEntry(
+  oldPath: string,
+  newName: string,
+): Promise<WorkspaceFileEntry> {
+  if (!isNativeRuntime()) {
+    return previewRenameWorkspaceEntry(oldPath, newName);
+  }
+  return invoke('rename_workspace_entry_cmd', { oldPath, newName });
+}
+
+export async function duplicateWorkspaceFile(
+  sourcePath: string,
+  newName?: string | null,
+): Promise<OpenedFileDto> {
+  if (!isNativeRuntime()) {
+    return previewDuplicateWorkspaceFile(sourcePath, newName ?? null);
+  }
+  return invoke('duplicate_workspace_file_cmd', {
+    sourcePath,
+    newName: newName ?? null,
+  });
+}
+
+export async function deleteWorkspaceEntry(
+  targetPath: string,
+  recursive = false,
+): Promise<void> {
+  if (!isNativeRuntime()) {
+    previewDeleteWorkspaceEntry(targetPath, recursive);
+    return;
+  }
+  return invoke('delete_workspace_entry_cmd', { targetPath, recursive });
+}
+
+// ==================== Browser Preview Virtual Project Scripts FS ====================
+// Used strictly when running outside native desktop/HarmonyOS hosts (e.g. Vite UI preview).
+
+const PREVIEW_DEFAULT_SCRIPTS_ROOT = '/pacer-workspace/projects/default/scripts';
+
+interface PreviewFsNode {
+  isDir: boolean;
+  content: string;
+}
+
+const previewFsStore = new Map<string, PreviewFsNode>([
+  [PREVIEW_DEFAULT_SCRIPTS_ROOT, { isDir: true, content: '' }],
+  [
+    `${PREVIEW_DEFAULT_SCRIPTS_ROOT}/01_daily_orders.sql`,
+    {
+      isDir: false,
+      content:
+        '-- 项目日常订单巡检脚本\nSELECT status, COUNT(*) AS order_cnt, SUM(amount) AS total_amount\nFROM orders\nGROUP BY status\nORDER BY order_cnt DESC;\n',
+    },
+  ],
+  [
+    `${PREVIEW_DEFAULT_SCRIPTS_ROOT}/02_user_growth.sql`,
+    {
+      isDir: false,
+      content:
+        '-- 近 7 日活跃用户统计\nSELECT DATE(created_at) AS biz_date, COUNT(*) AS active_users\nFROM users\nGROUP BY DATE(created_at)\nORDER BY biz_date DESC\nLIMIT 7;\n',
+    },
+  ],
+  [
+    `${PREVIEW_DEFAULT_SCRIPTS_ROOT}/README.md`,
+    {
+      isDir: false,
+      content:
+        '# 项目脚本说明\n\n在右侧「项目脚本」面板中，可直接新建、重命名、复制或删除 SQL 与 Markdown 脚本。\n\n```sql\nSELECT 1 AS health_check;\n```\n',
+    },
+  ],
+  [`${PREVIEW_DEFAULT_SCRIPTS_ROOT}/reports`, { isDir: true, content: '' }],
+  [
+    `${PREVIEW_DEFAULT_SCRIPTS_ROOT}/reports/weekly_kpi.sql`,
+    {
+      isDir: false,
+      content: '-- 周度经营指标汇总\nSELECT region, SUM(gmv) AS gmv_total\nFROM sales_summary\nGROUP BY region;\n',
+    },
+  ],
+]);
+
+function previewNorm(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+}
+
+function previewInferKind(path: string): string {
+  const low = path.toLowerCase();
+  if (low.endsWith('.md') || low.endsWith('.markdown')) return 'markdown';
+  if (low.endsWith('.sql') || low.endsWith('.ddl') || low.endsWith('.dml')) return 'sql';
+  if (low.endsWith('.json')) return 'json';
+  return 'text';
+}
+
+function previewBuildOpenedDto(path: string, content: string): OpenedFileDto {
+  const norm = previewNorm(path);
+  const name = norm.split('/').pop() || 'script.sql';
+  const lines = content ? content.split('\n').length : 1;
+  return {
+    path: norm,
+    name,
+    content,
+    encoding: 'UTF-8',
+    hasBom: false,
+    lineEnding: 'LF',
+    lineCount: lines,
+    charCount: content.length,
+    byteSize: new TextEncoder().encode(content).length,
+    fileKind: previewInferKind(norm),
+    sqlBlocks: [],
+  };
+}
+
+function previewEnsureProjectScriptsDir(projectId: string): WorkspaceProject {
+  const safeId = projectId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'default';
+  const root = `/pacer-workspace/projects/${safeId}/scripts`;
+  if (!previewFsStore.has(root)) {
+    previewFsStore.set(root, { isDir: true, content: '' });
+    previewFsStore.set(`${root}/01_scratch.sql`, {
+      isDir: false,
+      content: '-- 新建项目默认脚本\nSELECT 1 AS status;\n',
+    });
+  }
+  return {
+    id: projectId,
+    name: projectId === 'default' ? '默认项目' : projectId,
+    description: null,
+    color: '#1a73e8',
+    rootDir: root,
+    createdAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+  };
+}
+
+function previewBindProjectRootDir(
+  projectId: string,
+  dirPath: string | null,
+): WorkspaceProject {
+  const root = dirPath?.trim() ? previewNorm(dirPath.trim()) : null;
+  if (root && !previewFsStore.has(root)) {
+    previewFsStore.set(root, { isDir: true, content: '' });
+  }
+  return {
+    id: projectId,
+    name: projectId === 'default' ? '默认项目' : projectId,
+    description: null,
+    color: '#1a73e8',
+    rootDir: root,
+    createdAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+  };
+}
+
+function previewListWorkspaceFiles(dirPath: string): WorkspaceFileEntry[] {
+  const base = previewNorm(dirPath);
+  const prefix = `${base}/`;
+  const entries: WorkspaceFileEntry[] = [];
+  for (const [k, node] of previewFsStore.entries()) {
+    if (!k.startsWith(prefix)) continue;
+    const rest = k.slice(prefix.length);
+    if (!rest || rest.includes('/')) continue;
+    const dot = rest.lastIndexOf('.');
+    entries.push({
+      path: k,
+      name: rest,
+      isDir: node.isDir,
+      size: node.isDir ? 0 : new TextEncoder().encode(node.content).length,
+      extension: node.isDir || dot <= 0 ? null : rest.slice(dot + 1).toLowerCase(),
+    });
+  }
+  entries.sort((a, b) =>
+    a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1,
+  );
+  return entries;
+}
+
+function previewOpenTextFile(path: string): OpenedFileDto {
+  const norm = previewNorm(path);
+  const node = previewFsStore.get(norm);
+  if (!node || node.isDir) {
+    throw new Error(`文件不存在: ${norm}`);
+  }
+  return previewBuildOpenedDto(norm, node.content);
+}
+
+function previewSaveTextFile(
+  path: string,
+  content: string,
+  encoding: string,
+  lineEnding: string,
+  withBom: boolean,
+): FileStatsDto {
+  const norm = previewNorm(path);
+  previewFsStore.set(norm, { isDir: false, content });
+  return {
+    path: norm,
+    encoding: encoding || 'UTF-8',
+    hasBom: withBom,
+    lineEnding: lineEnding === 'CRLF' ? 'CRLF' : 'LF',
+    lineCount: content ? content.split('\n').length : 1,
+    charCount: content.length,
+    byteSize: new TextEncoder().encode(content).length,
+  };
+}
+
+function previewCreateWorkspaceFile(
+  parentDir: string,
+  fileName: string,
+  initialContent: string,
+): OpenedFileDto {
+  const target = `${previewNorm(parentDir)}/${fileName.trim()}`;
+  if (previewFsStore.has(target)) {
+    throw new Error(`文件已存在: ${fileName.trim()}`);
+  }
+  previewFsStore.set(target, { isDir: false, content: initialContent });
+  return previewBuildOpenedDto(target, initialContent);
+}
+
+function previewCreateWorkspaceDir(
+  parentDir: string,
+  dirName: string,
+): WorkspaceFileEntry {
+  const name = dirName.trim();
+  const target = `${previewNorm(parentDir)}/${name}`;
+  if (previewFsStore.has(target)) {
+    throw new Error(`目录或文件已存在: ${name}`);
+  }
+  previewFsStore.set(target, { isDir: true, content: '' });
+  return { path: target, name, isDir: true, size: 0, extension: null };
+}
+
+function previewRenameWorkspaceEntry(
+  oldPath: string,
+  newName: string,
+): WorkspaceFileEntry {
+  const oldNorm = previewNorm(oldPath);
+  const node = previewFsStore.get(oldNorm);
+  if (!node) throw new Error(`路径不存在: ${oldNorm}`);
+  const parent = oldNorm.slice(0, oldNorm.lastIndexOf('/'));
+  const target = `${parent}/${newName.trim()}`;
+  if (target !== oldNorm && previewFsStore.has(target)) {
+    throw new Error(`目标名称已存在: ${newName.trim()}`);
+  }
+  const updates: Array<[string, string, PreviewFsNode]> = [];
+  for (const [k, v] of previewFsStore.entries()) {
+    if (k === oldNorm) {
+      updates.push([k, target, v]);
+    } else if (k.startsWith(`${oldNorm}/`)) {
+      updates.push([k, `${target}${k.slice(oldNorm.length)}`, v]);
+    }
+  }
+  for (const [oldK] of updates) previewFsStore.delete(oldK);
+  for (const [, newK, v] of updates) previewFsStore.set(newK, v);
+  const dot = newName.trim().lastIndexOf('.');
+  return {
+    path: target,
+    name: newName.trim(),
+    isDir: node.isDir,
+    size: node.isDir ? 0 : new TextEncoder().encode(node.content).length,
+    extension: node.isDir || dot <= 0 ? null : newName.trim().slice(dot + 1).toLowerCase(),
+  };
+}
+
+function previewDuplicateWorkspaceFile(
+  sourcePath: string,
+  newName: string | null,
+): OpenedFileDto {
+  const srcNorm = previewNorm(sourcePath);
+  const node = previewFsStore.get(srcNorm);
+  if (!node || node.isDir) throw new Error('仅支持复制文件');
+  const parent = srcNorm.slice(0, srcNorm.lastIndexOf('/'));
+  const base = srcNorm.split('/').pop() || 'script.sql';
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
+  let candidate = newName?.trim() || `${stem}_copy${ext}`;
+  let idx = 2;
+  while (previewFsStore.has(`${parent}/${candidate}`)) {
+    candidate = `${stem}_copy${idx}${ext}`;
+    idx += 1;
+  }
+  const target = `${parent}/${candidate}`;
+  previewFsStore.set(target, { isDir: false, content: node.content });
+  return previewBuildOpenedDto(target, node.content);
+}
+
+function previewDeleteWorkspaceEntry(targetPath: string, recursive: boolean): void {
+  const norm = previewNorm(targetPath);
+  const node = previewFsStore.get(norm);
+  if (!node) throw new Error(`路径不存在: ${norm}`);
+  if (node.isDir && !recursive) {
+    for (const k of previewFsStore.keys()) {
+      if (k.startsWith(`${norm}/`)) {
+        throw new Error('目录非空，请确认递归删除');
+      }
+    }
+  }
+  for (const k of [...previewFsStore.keys()]) {
+    if (k === norm || k.startsWith(`${norm}/`)) {
+      previewFsStore.delete(k);
+    }
+  }
+}
+
+export function getPreviewDefaultScriptsRoot(): string {
+  return PREVIEW_DEFAULT_SCRIPTS_ROOT;
 }
 
 export async function createDemoMarkdownFile(): Promise<OpenedFileDto> {
