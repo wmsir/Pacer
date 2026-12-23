@@ -4468,7 +4468,7 @@ fn sanitize_single_entry_name(raw: &str) -> Result<String, String> {
 
 fn build_workspace_entry(path: &Path) -> Result<WorkspaceFileEntry, String> {
     let canon = canonicalize_existing_path(path).map_err(map_err)?;
-    let meta = std::fs::metadata(&canon).map_err(map_err)?;
+    let meta = std::fs::metadata(&canon).map_err(|e| format!("读取文件元数据失败: {e}"))?;
     let is_dir = meta.is_dir();
     let name = canon
         .file_name()
