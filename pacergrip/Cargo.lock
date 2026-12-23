@@ -3967,7 +3967,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-client"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "async-trait",
  "pacer-core",
@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-core"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "aes",
  "async-trait",
@@ -4001,7 +4001,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-dbeaver-io"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "aes",
  "cbc",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-drivers"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-io"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-mcp"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4085,7 +4085,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-runtime"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "aes",
  "async-trait",
@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-security"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4142,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-sql-ast"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "pacer-core",
  "serde",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "pacergrip-app"
-version = "0.10.14"
+version = "0.10.15"
 dependencies = [
  "pacer-client",
  "pacer-core",

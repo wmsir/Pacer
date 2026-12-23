@@ -1,138 +1,168 @@
-/* PacerSQL Desktop Database IDE — Google Material Design 3 Tonal Studio System */
+/* PacerSQL Desktop Database IDE — OpenIDEA Islands Quiet Workbench Design System */
 
 :root,
 :root[data-theme='light'] {
   color-scheme: light;
-  --bg-chrome: #f0f4f9;
-  --bg-stripe: #f8fafd;
-  --bg-tool: #f8fafd;
+  --bg-frame: #e9eaee;
+  --bg-island: #ffffff;
+  --bg-chrome: #e9eaee;
+  --bg-stripe: #e9eaee;
+  --bg-tool: #ffffff;
   --bg-editor: #ffffff;
   --bg-input: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-control: #e9eef6;
-  --bg-hover: rgba(31, 31, 31, 0.06);
+  --bg-popup: #ffffff;
+  --bg-raised: #f7f8f9;
+  --bg-control: rgba(0, 0, 0, 0.05);
+  --bg-hover: rgba(0, 0, 0, 0.065);
+  --bg-pressed: rgba(0, 0, 0, 0.11);
   --bg-tab-inactive: transparent;
-  --bg-tab-active: #ffffff;
-  --bg-selection: #d3e3fd;
-  --text-on-selection: #041e49;
-  --bg-row-alt: rgba(31, 31, 31, 0.02);
-  --border: rgba(60, 64, 67, 0.15);
-  --border-subtle: rgba(60, 64, 67, 0.085);
-  --border-strong: rgba(60, 64, 67, 0.28);
-  --text-primary: #1f1f1f;
-  --text-secondary: #444746;
-  --text-muted: #5f6368;
-  --accent: #1a73e8;
-  --accent-hover: #1557b0;
-  --accent-soft: rgba(26, 115, 232, 0.12);
-  --btn-primary-bg: #1a73e8;
-  --btn-primary-hover: #1557b0;
+  --bg-tab-active: #e3ebfe;
+  --bg-selection: #d0dffe;
+  --text-on-selection: #000000;
+  --bg-row-alt: #f7f8f9;
+  --border: #e9eaee;
+  --border-subtle: #ebecf0;
+  --border-control: #d1d3d9;
+  --border-strong: #c2c5cd;
+  --border-popup: #d9dbe0;
+  --text-primary: #000000;
+  --text-secondary: #5f6269;
+  --text-muted: #6c707e;
+  --text-faint: #9fa2a8;
+  --fg-icon: #6c707e;
+  --accent: #3871e1;
+  --accent-hover: #2f5eb9;
+  --accent-soft: rgba(56, 113, 225, 0.13);
+  --btn-primary-bg: #3871e1;
+  --btn-primary-hover: #2f5eb9;
   --btn-primary-text: #ffffff;
-  --run-green: #137333;
-  --run-green-bright: #0d652d;
-  --stop-red: #b3261e;
-  --prod: #b3261e;
-  --prod-bg: #f9dedc;
-  --test: #b06000;
-  --test-bg: #fef7e0;
-  --dev: #137333;
-  --dev-bg: #e6f4ea;
-  --codelens-bg: #f0f4f9;
-  --codelens-border: rgba(26, 115, 232, 0.24);
+  --run-green: #338555;
+  --run-green-bright: #267045;
+  --stop-red: #c54e58;
+  --prod: #c54e58;
+  --prod-bg: #fbe8ea;
+  --test: #a56906;
+  --test-bg: #fdf3dc;
+  --dev: #338555;
+  --dev-bg: #e6f4ec;
+  --codelens-bg: #f7f8f9;
+  --codelens-border: #d1d3d9;
   --glass-bg: #ffffff;
-  --shadow-card: 0 1px 2px rgba(60, 64, 67, 0.12), 0 1px 3px 1px rgba(60, 64, 67, 0.06);
-  --shadow-popup: 0 4px 14px rgba(60, 64, 67, 0.18), 0 1px 3px rgba(60, 64, 67, 0.12);
-  --shadow-sheet: 0 12px 36px rgba(60, 64, 67, 0.22), 0 2px 8px rgba(60, 64, 67, 0.12);
-  --font-ui: 'Google Sans', 'Roboto', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
-  --font-mono: 'JetBrains Mono', 'Roboto Mono', 'Cascadia Code', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
+  --shadow-card: none;
+  --shadow-popup: 0 6px 20px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  --shadow-sheet: 0 14px 40px rgba(0, 0, 0, 0.18), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --island-radius: 10px;
+  --island-gap: 6px;
+  --font-ui: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, sans-serif;
+  --font-keys: -apple-system, BlinkMacSystemFont, 'Segoe UI Symbol', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', ui-monospace, Menlo, Consolas, monospace;
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg-chrome: #1b1c1d;
-  --bg-stripe: #1e1f20;
-  --bg-tool: #1e1f20;
-  --bg-editor: #131314;
-  --bg-input: #282a2c;
-  --bg-elevated: #282a2c;
-  --bg-control: #333537;
-  --bg-hover: rgba(227, 227, 227, 0.08);
+  --bg-frame: #26282c;
+  --bg-island: #191a1c;
+  --bg-chrome: #26282c;
+  --bg-stripe: #26282c;
+  --bg-tool: #191a1c;
+  --bg-editor: #191a1c;
+  --bg-input: #191a1c;
+  --bg-elevated: #212326;
+  --bg-popup: #26282c;
+  --bg-raised: #212326;
+  --bg-control: rgba(223, 225, 229, 0.075);
+  --bg-hover: rgba(223, 225, 229, 0.09);
+  --bg-pressed: rgba(223, 225, 229, 0.14);
   --bg-tab-inactive: transparent;
-  --bg-tab-active: #282a2c;
-  --bg-selection: #004a77;
-  --text-on-selection: #c2e7ff;
-  --bg-row-alt: rgba(227, 227, 227, 0.025);
-  --border: rgba(142, 145, 143, 0.24);
-  --border-subtle: rgba(142, 145, 143, 0.14);
-  --border-strong: rgba(142, 145, 143, 0.38);
-  --text-primary: #e3e3e3;
-  --text-secondary: #c4c7c5;
-  --text-muted: #9aa0a6;
-  --accent: #8ab4f8;
-  --accent-hover: #aecbfa;
-  --accent-soft: rgba(138, 180, 248, 0.16);
-  --btn-primary-bg: #a8c7fa;
-  --btn-primary-hover: #d3e3fd;
-  --btn-primary-text: #062e6f;
-  --run-green: #81c995;
-  --run-green-bright: #5bb974;
-  --stop-red: #f2b8b5;
-  --prod: #f2b8b5;
-  --prod-bg: rgba(179, 38, 30, 0.34);
-  --test: #fdd663;
-  --test-bg: rgba(176, 96, 0, 0.26);
-  --dev: #81c995;
-  --dev-bg: rgba(19, 115, 51, 0.26);
-  --codelens-bg: #1e1f20;
-  --codelens-border: rgba(138, 180, 248, 0.28);
-  --glass-bg: #282a2c;
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.36), 0 0 0 1px rgba(142, 145, 143, 0.16);
-  --shadow-popup: 0 8px 24px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(142, 145, 143, 0.2);
-  --shadow-sheet: 0 18px 48px rgba(0, 0, 0, 0.64), 0 0 0 1px rgba(142, 145, 143, 0.22);
+  --bg-tab-active: #2a4371;
+  --bg-selection: #2a4371;
+  --text-on-selection: #dfe1e5;
+  --bg-row-alt: #1e1f22;
+  --border: #26282c;
+  --border-subtle: #2b2d30;
+  --border-control: #40434a;
+  --border-strong: #4e5157;
+  --border-popup: #33353b;
+  --text-primary: #dfe1e5;
+  --text-secondary: #9fa2a8;
+  --text-muted: #8c8f95;
+  --text-faint: #5f6269;
+  --fg-icon: #ced0d6;
+  --accent: #3871e1;
+  --accent-hover: #4c82eb;
+  --accent-soft: rgba(56, 113, 225, 0.24);
+  --btn-primary-bg: #3871e1;
+  --btn-primary-hover: #4c82eb;
+  --btn-primary-text: #ffffff;
+  --run-green: #57a675;
+  --run-green-bright: #469665;
+  --stop-red: #e66c75;
+  --prod: #e66c75;
+  --prod-bg: rgba(197, 78, 88, 0.24);
+  --test: #e5a93c;
+  --test-bg: rgba(165, 105, 6, 0.24);
+  --dev: #57a675;
+  --dev-bg: rgba(51, 133, 85, 0.22);
+  --codelens-bg: #212326;
+  --codelens-border: #33353b;
+  --glass-bg: #26282c;
+  --shadow-card: none;
+  --shadow-popup: 0 8px 26px rgba(0, 0, 0, 0.52), 0 0 0 1px #33353b;
+  --shadow-sheet: 0 20px 52px rgba(0, 0, 0, 0.65), 0 0 0 1px #40434a;
 }
 
 :root[data-theme='eyecare'] {
   color-scheme: light;
-  --bg-chrome: #e6f0e9;
-  --bg-stripe: #eef5f0;
-  --bg-tool: #eef5f0;
-  --bg-editor: #f8fcf9;
+  --bg-frame: #dce6df;
+  --bg-island: #f7fbf8;
+  --bg-chrome: #dce6df;
+  --bg-stripe: #dce6df;
+  --bg-tool: #f7fbf8;
+  --bg-editor: #f7fbf8;
   --bg-input: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-control: #dce9e0;
-  --bg-hover: rgba(20, 108, 46, 0.08);
+  --bg-popup: #ffffff;
+  --bg-raised: #eef5f0;
+  --bg-control: rgba(20, 72, 42, 0.06);
+  --bg-hover: rgba(20, 72, 42, 0.085);
+  --bg-pressed: rgba(20, 72, 42, 0.13);
   --bg-tab-inactive: transparent;
-  --bg-tab-active: #ffffff;
-  --bg-selection: #c4eed0;
-  --text-on-selection: #072711;
-  --bg-row-alt: rgba(20, 108, 46, 0.02);
-  --border: rgba(20, 108, 46, 0.15);
-  --border-subtle: rgba(20, 108, 46, 0.085);
-  --border-strong: rgba(20, 108, 46, 0.28);
-  --text-primary: #19291e;
-  --text-secondary: #3f5747;
-  --text-muted: #536b5b;
-  --accent: #146c2e;
-  --accent-hover: #0f5223;
-  --accent-soft: rgba(20, 108, 46, 0.12);
-  --btn-primary-bg: #146c2e;
-  --btn-primary-hover: #0f5223;
+  --bg-tab-active: #d4ecdc;
+  --bg-selection: #c9e8d5;
+  --text-on-selection: #0d2b1c;
+  --bg-row-alt: #f0f7f2;
+  --border: #dce6df;
+  --border-subtle: #e3ede6;
+  --border-control: #bfd2c5;
+  --border-strong: #a7c0af;
+  --border-popup: #c6d7cb;
+  --text-primary: #17261c;
+  --text-secondary: #496152;
+  --text-muted: #5d7666;
+  --text-faint: #89a091;
+  --fg-icon: #496152;
+  --accent: #26734d;
+  --accent-hover: #1d5c3d;
+  --accent-soft: rgba(38, 115, 77, 0.14);
+  --btn-primary-bg: #26734d;
+  --btn-primary-hover: #1d5c3d;
   --btn-primary-text: #ffffff;
-  --run-green: #146c2e;
-  --run-green-bright: #0f5223;
-  --stop-red: #b3261e;
-  --prod: #b3261e;
-  --prod-bg: #f9dedc;
-  --test: #9a5b00;
-  --test-bg: #fef7e0;
-  --dev: #146c2e;
-  --dev-bg: #d7f3df;
-  --codelens-bg: #e6f0e9;
-  --codelens-border: rgba(20, 108, 46, 0.24);
+  --run-green: #26734d;
+  --run-green-bright: #1d5c3d;
+  --stop-red: #c54e58;
+  --prod: #c54e58;
+  --prod-bg: #fbe8ea;
+  --test: #a56906;
+  --test-bg: #fdf3dc;
+  --dev: #26734d;
+  --dev-bg: #d9f0e1;
+  --codelens-bg: #eef5f0;
+  --codelens-border: #bfd2c5;
   --glass-bg: #ffffff;
-  --shadow-card: 0 1px 2px rgba(18, 48, 25, 0.09), 0 1px 3px 1px rgba(18, 48, 25, 0.05);
-  --shadow-popup: 0 6px 18px rgba(18, 48, 25, 0.16), 0 1px 3px rgba(18, 48, 25, 0.1);
-  --shadow-sheet: 0 14px 40px rgba(18, 48, 25, 0.2), 0 2px 8px rgba(18, 48, 25, 0.1);
+  --shadow-card: none;
+  --shadow-popup: 0 6px 20px rgba(18, 48, 25, 0.15), 0 0 0 1px rgba(20, 72, 42, 0.1);
+  --shadow-sheet: 0 14px 40px rgba(18, 48, 25, 0.2), 0 0 0 1px rgba(20, 72, 42, 0.12);
 }
 
 * {
@@ -192,7 +222,7 @@ code,
   background: rgba(142, 142, 147, 0.5);
 }
 
-/* ==================== IDE Shell Grid (Apple Unified Chrome) ==================== */
+/* ==================== IDE Shell Grid (OpenIDEA Islands Quiet Frame) ==================== */
 .ide-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -201,20 +231,25 @@ code,
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
-  background: var(--bg-chrome);
+  background-color: var(--bg-frame);
+  background-image: radial-gradient(
+    560px 260px at 0 0,
+    color-mix(in srgb, var(--project-color, var(--accent)) 14%, transparent),
+    transparent
+  );
 }
 
-/* ==================== Top Material 3 Unified App Bar ==================== */
+/* ==================== Top OpenIDEA Main Toolbar (40px Quiet Frame Bar) ==================== */
 .ide-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: nowrap;
   gap: 8px;
-  min-height: 48px;
-  padding: 0 14px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border);
+  min-height: 40px;
+  padding: 2px 10px 0;
+  background: transparent;
+  border-bottom: none;
   min-width: 0;
   overflow: visible;
   z-index: 20;
@@ -270,18 +305,18 @@ code,
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 500;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .header-toggle-btn:hover {
@@ -299,7 +334,7 @@ code,
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 2px;
+  gap: 1px;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -313,14 +348,15 @@ code,
   background: transparent;
   border: none;
   color: var(--text-primary);
-  padding: 6px 11px;
-  border-radius: 999px;
+  padding: 4px 8px;
+  height: 26px;
+  border-radius: 6px;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 400;
   white-space: nowrap;
   flex-shrink: 0;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  cursor: default;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .menu-btn:hover,
@@ -331,6 +367,9 @@ code,
 .header-toggle-btn:focus-visible,
 .menu-btn:focus-visible,
 .icon-btn:focus-visible,
+.oi-icon-btn:focus-visible,
+.oi-stripe-btn:focus-visible,
+.oi-chip-btn:focus-visible,
 .subbar-run-btn:focus-visible,
 .btn:focus-visible,
 .apple-seg-btn:focus-visible,
@@ -341,16 +380,16 @@ code,
 
 .dropdown-menu {
   position: absolute;
-  top: calc(100% + 6px);
+  top: calc(100% + 4px);
   left: 0;
-  min-width: 238px;
+  min-width: 224px;
   max-height: min(74dvh, 520px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 6px;
+  background: var(--bg-popup);
+  border: 1px solid var(--border-popup);
+  border-radius: 10px;
+  padding: 6px 0;
   box-shadow: var(--shadow-popup);
   z-index: 60;
 }
@@ -432,20 +471,22 @@ code,
 }
 
 .dropdown-item {
-  width: 100%;
+  width: calc(100% - 12px);
+  margin: 0 6px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
+  height: 26px;
   background: transparent;
   border: none;
   color: var(--text-primary);
-  padding: 7px 11px;
-  border-radius: 8px;
+  padding: 0 8px;
+  border-radius: 5px;
   font-size: 12.5px;
-  cursor: pointer;
+  cursor: default;
   text-align: left;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .dropdown-item:hover:not(:disabled) {
@@ -469,34 +510,35 @@ code,
 
 .dropdown-item:disabled {
   opacity: 0.42;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .dropdown-sep {
   height: 1px;
-  background: var(--border-subtle);
-  margin: 5px 8px;
+  background: var(--border-popup);
+  margin: 4px 12px;
 }
 
 .shortcut-hint {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
-  font-family: var(--font-mono);
+  font-family: var(--font-keys);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
-/* Material 3 Floating Pill Execution Capsule */
+/* OpenIDEA Main Toolbar Context & Run Widget (Flat 6px Corners on Frame) */
 .run-widget {
   display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 4px;
-  padding: 3px 5px 3px 8px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  box-shadow: var(--shadow-card);
+  gap: 3px;
+  height: 30px;
+  padding: 2px 4px;
+  background: var(--bg-island);
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  box-shadow: none;
   max-width: 100%;
   min-width: 0;
 }
@@ -507,17 +549,18 @@ code,
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 500;
-  padding: 4px 10px;
-  border-radius: 999px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 4px;
   outline: none;
-  cursor: pointer;
+  cursor: default;
   min-width: 112px;
   max-width: 196px;
   flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: background 0.14s ease;
+  transition: background 80ms ease;
 }
 
 .run-widget select:hover {
@@ -525,15 +568,15 @@ code,
 }
 
 .run-widget select option {
-  background: var(--bg-elevated);
+  background: var(--bg-popup);
   color: var(--text-primary);
 }
 
 .run-widget-sep {
   width: 1px;
-  height: 16px;
-  background: var(--border);
-  margin: 0 1px;
+  height: 15px;
+  background: var(--border-control);
+  margin: 0 2px;
   flex-shrink: 0;
 }
 
@@ -542,29 +585,30 @@ code,
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 28px;
-  min-width: 26px;
-  padding: 0 10px;
+  height: 26px;
+  min-width: 24px;
+  padding: 0 8px;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 999px;
-  color: var(--text-primary);
-  font-size: 12.5px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  cursor: default;
+  transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
 }
 
 .icon-btn:hover:not(:disabled) {
   background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .icon-btn:disabled {
   opacity: 0.38;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .icon-btn.active {
@@ -577,55 +621,64 @@ code,
   background: var(--btn-primary-bg);
   color: var(--btn-primary-text);
   font-weight: 600;
-  min-width: 60px;
-  height: 26px;
-  padding: 0 13px;
-  border-radius: 999px;
+  min-width: 54px;
+  height: 24px;
+  padding: 0 11px;
+  border-radius: 4px;
   justify-content: center;
 }
 
 .icon-btn.run-btn:hover:not(:disabled) {
   background: var(--btn-primary-hover);
+  color: var(--btn-primary-text);
 }
 
 .icon-btn.compact {
   height: 24px;
   min-width: 24px;
-  padding: 0 9px;
+  padding: 0 7px;
   font-size: 11.5px;
-  border-radius: 999px;
+  border-radius: 4px;
 }
 
-/* ==================== Body: Clean Apple Sidebar + Workspace ==================== */
+/* ==================== Body: OpenIDEA Islands Frame + Vertical Tool Stripes ==================== */
 .ide-body {
   display: flex;
   flex: 1;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg-editor);
+  padding: 3px 0;
+  background: transparent;
 }
 
 .tool-stripe {
   display: none;
 }
 
-/* Tool Windows (Apple Finder / Inspector Sidebar Style) */
+.oi-island {
+  position: relative;
+  background: var(--bg-island);
+  border-radius: var(--island-radius, 10px);
+  overflow: hidden;
+}
+
+/* Tool Windows (OpenIDEA Rounded Islands on Grey Frame) */
 .tool-window {
   display: flex;
   flex-direction: column;
-  background: var(--bg-tool);
+  background: var(--bg-island);
   min-height: 0;
   overflow: hidden;
   flex-shrink: 0;
 }
 
 .tool-window.left {
-  border-right: 1px solid var(--border);
+  border-right: none;
 }
 
 .tool-window.right {
-  border-left: 1px solid var(--border);
+  border-left: none;
 }
 
 /* Material 3 Segmented Pill Switcher for Sidebar & Inspector Panels */
@@ -688,16 +741,16 @@ code,
 }
 
 .tw-header {
-  height: 36px;
+  height: 38px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px 0 12px;
+  gap: 6px;
+  padding: 0 8px 0 12px;
   border-bottom: 1px solid var(--border-subtle);
   font-weight: 600;
-  font-size: 12px;
-  color: var(--text-secondary);
+  font-size: 13px;
+  color: var(--text-primary);
   flex-shrink: 0;
   overflow: visible;
 }
@@ -711,7 +764,7 @@ code,
   overflow: hidden;
   white-space: nowrap;
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.01em;
 }
@@ -734,7 +787,7 @@ code,
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 6px 8px;
+  padding: 5px 8px;
   border-bottom: 1px solid var(--border-subtle);
   background: transparent;
   flex-shrink: 0;
@@ -742,77 +795,94 @@ code,
 }
 
 .tw-search {
-  padding: 8px 10px 7px;
+  padding: 6px 8px 6px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
 .tw-search .field {
-  background: var(--bg-control);
-  border-color: transparent;
-  border-radius: 999px;
-  padding: 6px 13px;
+  background: var(--bg-input);
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--border-control);
+  border-radius: 4px;
+  height: 26px;
+  padding: 0 8px;
   font-size: 12px;
 }
 
 .tw-search .field:focus {
   background: var(--bg-input);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 1px var(--accent);
 }
 
 .tw-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 6px 8px 12px;
+  padding: 6px 6px 12px;
   contain: layout style;
 }
 
-/* Resizers */
+/* OpenIDEA Islands 6px Gaps / Resizers */
 .resizer-v {
-  width: 5px;
-  margin-left: -2px;
-  margin-right: -3px;
+  width: var(--island-gap, 6px);
+  margin: 0;
   cursor: col-resize;
   background: transparent;
+  position: relative;
   flex-shrink: 0;
   z-index: 5;
-  transition: background 0.15s;
 }
 
-.resizer-v:hover,
-.resizer-v.dragging {
-  background: var(--accent-soft);
+.resizer-v::after {
+  content: '';
+  position: absolute;
+  inset: 14px 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+
+.resizer-v:hover::after,
+.resizer-v.dragging::after {
+  background: var(--accent);
 }
 
 .resizer-h {
-  height: 5px;
+  height: var(--island-gap, 6px);
   cursor: row-resize;
   background: transparent;
-  border-top: 1px solid var(--border);
+  border-top: none;
+  position: relative;
   flex-shrink: 0;
-  transition: background 0.15s, border-color 0.15s;
 }
 
-.resizer-h:hover,
-.resizer-h.dragging {
-  background: var(--accent-soft);
-  border-top-color: var(--accent);
+.resizer-h::after {
+  content: '';
+  position: absolute;
+  inset: 2px 14px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 120ms ease;
 }
 
-/* ==================== Material 3 Navigation Drawer Tree Rows ==================== */
+.resizer-h:hover::after,
+.resizer-h.dragging::after {
+  background: var(--accent);
+}
+
+/* ==================== OpenIDEA Dense 25px Tree Rows (4px Inset Wash) ==================== */
 .tree-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  cursor: pointer;
+  gap: 5px;
+  height: 25px;
+  padding: 0 6px;
+  border-radius: 4px;
+  cursor: default;
   white-space: nowrap;
   font-size: 12.5px;
   color: var(--text-primary);
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .tree-row:hover {
@@ -959,7 +1029,7 @@ code,
   }
 }
 
-/* ==================== Center Workspace ==================== */
+/* ==================== Center Workspace (Editor Island + Services Island) ==================== */
 .center-col {
   display: flex;
   flex-direction: column;
@@ -967,18 +1037,31 @@ code,
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg-editor);
+  background: transparent;
 }
 
-/* Safari / Xcode-Style Floating Capsule Tab Strip */
+.editor-island {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-island);
+}
+
+.editor-island.collapsed {
+  flex: 0 0 auto;
+}
+
+/* OpenIDEA 38px Tab Bar with 28px 6px-Corner Tabs */
 .editor-tabs-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  height: 40px;
-  padding: 4px 10px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border);
+  gap: 3px;
+  height: 38px;
+  padding: 4px 8px;
+  background: var(--bg-island);
+  border-bottom: 1px solid var(--border-subtle);
   overflow-x: auto;
   scrollbar-width: none;
   flex-shrink: 0;
@@ -1001,7 +1084,7 @@ code,
   align-items: center;
   gap: 4px;
   padding-left: 10px;
-  background: linear-gradient(90deg, transparent 0%, var(--bg-chrome) 16%);
+  background: linear-gradient(90deg, transparent 0%, var(--bg-island) 18%);
   flex-shrink: 0;
 }
 
@@ -1036,19 +1119,19 @@ code,
 .editor-tab {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 30px;
-  padding: 0 11px 0 13px;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 400;
   color: var(--text-secondary);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 999px;
-  cursor: pointer;
+  border-radius: 6px;
+  cursor: default;
   white-space: nowrap;
   position: relative;
-  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .editor-tab:hover {
@@ -1058,20 +1141,21 @@ code,
 
 .editor-tab.active {
   background: var(--bg-tab-active);
-  color: var(--text-primary);
-  font-weight: 600;
-  box-shadow: var(--shadow-card);
+  color: var(--text-on-selection);
+  font-weight: 500;
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  box-shadow: none;
 }
 
-.editor-tab.active::after {
-  content: '';
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 0;
-  height: 2px;
-  border-radius: 2px;
-  background: var(--accent);
+.oi-tab-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.oi-tab-icon.is-md {
+  color: var(--dev);
 }
 
 .editor-tab.active.env-PROD::before,
@@ -1210,23 +1294,22 @@ code,
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 25px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid transparent;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 4px;
+  border: none;
   background: var(--dev-bg);
   color: var(--run-green);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .subbar-run-btn:hover:not(:disabled) {
   background: var(--run-green);
-  border-color: var(--run-green);
   color: #ffffff;
 }
 
@@ -1624,9 +1707,9 @@ code,
   justify-content: space-between;
   gap: 8px;
   height: 36px;
-  padding: 0 12px;
-  background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border);
+  padding: 0 10px;
+  background: var(--bg-island);
+  border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
 
@@ -1762,15 +1845,16 @@ code,
 .services-tab {
   background: transparent;
   border: none;
-  border-radius: 999px;
+  border-radius: 6px;
   color: var(--text-secondary);
-  padding: 4px 12px;
+  padding: 0 10px;
   height: 26px;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  flex-shrink: 0;
+  transition: background 80ms ease, color 80ms ease;
 }
 
 .services-tab:hover {
@@ -1779,7 +1863,7 @@ code,
 }
 
 .services-tab.active {
-  background: var(--bg-selection);
+  background: var(--bg-tab-active);
   color: var(--text-on-selection);
   font-weight: 600;
 }
@@ -1976,17 +2060,17 @@ table.dg-grid td.empty-data-cell {
   background: var(--bg-editor);
 }
 
-/* ==================== Bottom Status Bar (26px Calm Apple Footer) ==================== */
+/* ==================== Bottom Status Bar (OpenIDEA: Directly on Frame, No Divider) ==================== */
 .ide-statusbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 12px;
+  padding: 0 10px;
   min-width: 0;
   overflow: hidden;
-  background: var(--bg-chrome);
-  border-top: 1px solid var(--border);
+  background: transparent;
+  border-top: none;
   font-size: 11.5px;
   color: var(--text-secondary);
   z-index: 20;
@@ -2093,64 +2177,66 @@ table.dg-grid td.empty-data-cell {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 4px;
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--border-control);
+  background: var(--bg-island);
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 500;
-  line-height: 1.25;
+  line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
-  cursor: pointer;
-  box-shadow: none;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, transform 0.08s ease;
+  cursor: default;
+  transition: background 80ms ease, box-shadow 80ms ease, color 80ms ease;
 }
 
 .btn:hover:not(:disabled) {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 
 .btn:active:not(:disabled) {
-  transform: scale(0.985);
+  background: var(--bg-pressed);
 }
 
 .btn:disabled {
   opacity: 0.42;
-  cursor: not-allowed;
+  cursor: default;
 }
 
 .btn-primary {
   background: var(--btn-primary-bg);
-  border-color: transparent;
+  box-shadow: none;
   color: var(--btn-primary-text);
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(26, 115, 232, 0.24);
+  font-weight: 500;
 }
 
 .btn-primary:hover:not(:disabled) {
   background: var(--btn-primary-hover);
-  border-color: transparent;
-  box-shadow: 0 1px 4px rgba(26, 115, 232, 0.34);
+  box-shadow: none;
+  color: var(--btn-primary-text);
 }
 
 .btn-danger {
   background: var(--prod-bg);
-  border-color: transparent;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--prod) 30%, transparent);
   color: var(--prod);
   font-weight: 600;
 }
 
 .btn-danger:hover:not(:disabled) {
   background: var(--prod);
+  box-shadow: none;
   color: #ffffff;
 }
 
 .btn-sm {
-  padding: 4px 12px;
-  border-radius: 999px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 4px;
   font-size: 12px;
 }
 
@@ -2158,26 +2244,26 @@ table.dg-grid td.empty-data-cell {
   width: 100%;
   background: var(--bg-input);
   color: var(--text-primary);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 6px 11px;
+  border: none;
+  box-shadow: inset 0 0 0 1px var(--border-control);
+  border-radius: 4px;
+  padding: 5px 8px;
   font-size: 12.5px;
   outline: none;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+  transition: box-shadow 80ms ease, background 80ms ease;
 }
 
 .field:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 1px var(--accent);
 }
 
 .context-menu {
   position: fixed;
   min-width: 212px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 6px;
+  background: var(--bg-popup);
+  border: 1px solid var(--border-popup);
+  border-radius: 10px;
+  padding: 6px 0;
   box-shadow: var(--shadow-popup);
   z-index: 90;
 }
@@ -2185,7 +2271,7 @@ table.dg-grid td.empty-data-cell {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.34);
+  background: rgba(15, 23, 42, 0.24);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2198,10 +2284,10 @@ table.dg-grid td.empty-data-cell {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 20px;
-  padding: 22px 24px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-popup);
+  border-radius: 10px;
+  padding: 20px 22px;
   box-shadow: var(--shadow-sheet);
 }
 
@@ -5656,8 +5742,9 @@ th:hover .col-pin-btn,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 6px 10px;
-  background: var(--bg-chrome);
+  height: 28px;
+  padding: 0 8px 0 12px;
+  background: var(--bg-raised);
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
 }
@@ -5731,7 +5818,7 @@ th:hover .col-pin-btn,
 
 .script-inline-editor {
   padding: 8px 10px;
-  background: var(--bg-chrome);
+  background: var(--bg-raised);
   border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -5875,11 +5962,11 @@ th:hover .col-pin-btn,
 
 .script-empty-card {
   margin: 8px 4px;
-  padding: 14px 12px;
-  border-radius: 14px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-card);
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-raised);
+  border: 1px solid var(--border-control);
+  box-shadow: none;
 }
 
 .script-empty-title {
@@ -5905,10 +5992,13 @@ th:hover .col-pin-btn,
 @media (forced-colors: active) {
   .btn,
   .icon-btn,
+  .oi-icon-btn,
+  .oi-stripe-btn,
   .header-toggle-btn,
   .editor-tab,
   .tree-row,
   .dropdown-menu,
+  .oi-menu-popup,
   .context-menu,
   .modal-card {
     border: 1px solid ButtonBorder;
@@ -5916,9 +6006,529 @@ th:hover .col-pin-btn,
 
   .btn-primary,
   .icon-btn.run-btn,
+  .oi-stripe-btn.active,
   .tree-row.selected,
   .editor-tab.active {
     forced-color-adjust: auto;
     border: 2px solid Highlight;
+  }
+}
+
+/* ==================== OpenIDEA Primitives: Icons, Stripes, Search, ActionMenu ==================== */
+.ide-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+/* Quiet at rest 24x24 / 20x20 / 28x28 Icon Buttons (OpenIDEA BarButton) */
+.oi-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-icon);
+  flex-shrink: 0;
+  cursor: default;
+  transition: background 80ms ease, color 80ms ease;
+}
+
+.oi-icon-btn.xs {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+}
+
+.oi-icon-btn.md {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
+.oi-icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.oi-icon-btn:active:not(:disabled) {
+  background: var(--bg-pressed);
+}
+
+.oi-icon-btn.active,
+.oi-icon-btn[aria-expanded='true'] {
+  background: var(--bg-selection);
+  color: var(--text-on-selection);
+}
+
+.oi-icon-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.oi-header-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Flat OpenIDEA Chips (22px height, 6px corners) */
+.oi-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: default;
+  transition: background 80ms ease, color 80ms ease;
+}
+
+.oi-chip-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.oi-chip-btn.is-accent {
+  color: var(--accent);
+}
+
+.oi-chip-btn.is-accent:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* Signature OpenIDEA Vertical Tool Window Stripes (40px Rail on Grey Frame) */
+.oi-stripe {
+  width: 40px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 4px 5px;
+  gap: 4px;
+  background: transparent;
+}
+
+.oi-stripe-spacer {
+  flex: 1;
+}
+
+.oi-stripe-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-icon);
+  cursor: default;
+  transition: background 80ms ease, color 80ms ease;
+}
+
+.oi-stripe-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.oi-stripe-btn.active {
+  background: var(--bg-selection);
+  color: var(--accent);
+}
+
+.oi-stripe-btn.active:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+.oi-stripe-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--bg-control);
+  color: var(--text-primary);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 13px;
+  text-align: center;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.oi-stripe-btn.active .oi-stripe-badge {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.oi-dot-indicator {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dev);
+}
+
+/* OpenIDEA Top Main Toolbar Widgets (Flat on Grey Frame) */
+.oi-toolbar-widget {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 8px 0 5px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: default;
+  max-width: 210px;
+  transition: background 80ms ease;
+}
+
+.oi-toolbar-widget:hover,
+.oi-toolbar-widget.open {
+  background: var(--bg-hover);
+}
+
+.oi-toolbar-widget-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oi-toolbar-caret {
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.oi-project-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  flex-shrink: 0;
+}
+
+.oi-project-avatar.sm {
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  font-size: 9px;
+}
+
+.oi-toolbar-flat-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.oi-toolbar-select {
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: default;
+  min-width: 126px;
+  max-width: 204px;
+  transition: background 80ms ease;
+}
+
+.oi-toolbar-select.schema {
+  min-width: 96px;
+  max-width: 165px;
+  color: var(--text-secondary);
+}
+
+.oi-toolbar-select:hover,
+.oi-toolbar-select:focus {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.oi-toolbar-select option {
+  background: var(--bg-popup);
+  color: var(--text-primary);
+}
+
+.oi-toolbar-sep,
+.oi-subbar-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-control);
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+.oi-run-play-btn {
+  color: var(--run-green) !important;
+}
+
+.oi-run-play-btn:hover:not(:disabled) {
+  background: var(--dev-bg) !important;
+  color: var(--run-green-bright) !important;
+}
+
+.oi-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.oi-breadcrumb-sep {
+  color: var(--text-faint);
+}
+
+/* Leading-Icon Compact Search Bar */
+.oi-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.oi-search-icon {
+  position: absolute;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.oi-search-input {
+  padding-left: 26px !important;
+}
+
+/* OpenIDEA Hover-Revealed Row Actions (data-menu-submenu-more pattern) */
+.oi-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: auto;
+  flex-shrink: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 80ms ease;
+}
+
+.tree-row:hover .oi-row-actions,
+.tree-row:focus-within .oi-row-actions,
+.tree-row.menu-open .oi-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .oi-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* OpenIDEA Unified Teleported ActionMenu (Menu.module.css Craft) */
+.oi-menu-popup {
+  position: fixed;
+  z-index: 120;
+  min-width: 196px;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: min(76dvh, 520px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 6px 0;
+  background: var(--bg-popup);
+  border: 1px solid var(--border-popup);
+  border-radius: 10px;
+  box-shadow: var(--shadow-popup);
+  font-size: 13px;
+}
+
+.oi-menu-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 14px;
+  background: var(--bg-popup);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.oi-menu-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.oi-menu-section {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 14px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  user-select: none;
+}
+
+.oi-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  margin: 0 6px;
+  padding: 0 8px 0 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: default;
+  outline: none;
+  transition: background 80ms ease, color 80ms ease;
+}
+
+.oi-menu-item:hover:not(:disabled),
+.oi-menu-item.active:not(:disabled) {
+  background: var(--bg-selection);
+  color: var(--text-on-selection);
+}
+
+.oi-menu-item.danger {
+  color: var(--prod);
+}
+
+.oi-menu-item.danger:hover:not(:disabled),
+.oi-menu-item.danger.active:not(:disabled) {
+  background: var(--prod-bg);
+  color: var(--prod);
+}
+
+.oi-menu-item.disabled,
+.oi-menu-item:disabled {
+  color: var(--text-faint);
+  opacity: 0.65;
+  cursor: default;
+}
+
+.oi-menu-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-icon);
+}
+
+.oi-menu-item.danger .oi-menu-icon {
+  color: var(--prod);
+}
+
+.oi-menu-item:hover:not(:disabled) .oi-menu-icon,
+.oi-menu-item.active:not(:disabled) .oi-menu-icon {
+  color: currentColor;
+}
+
+.oi-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oi-menu-badge {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.oi-menu-shortcut {
+  margin-left: 10px;
+  font-family: var(--font-keys);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.oi-menu-sep {
+  height: 1px;
+  margin: 4px 14px;
+  background: var(--border-popup);
+}
+
+@media (max-width: 767px) {
+  .oi-stripe {
+    display: none;
+  }
+
+  .ide-body {
+    padding: 0;
+  }
+
+  .oi-island {
+    border-radius: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .icon-btn,
+  .oi-icon-btn,
+  .oi-stripe-btn,
+  .oi-menu-item,
+  .tree-row,
+  .editor-tab {
+    transition: none !important;
   }
 }

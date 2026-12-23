@@ -42,6 +42,7 @@ import {
   toggleLineComment,
 } from '@codemirror/commands';
 import {
+  HighlightStyle,
   LanguageDescription,
   bracketMatching,
   defaultHighlightStyle,
@@ -50,6 +51,7 @@ import {
   indentOnInput,
   syntaxHighlighting,
 } from '@codemirror/language';
+import { tags as lezerTags } from '@lezer/highlight';
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search';
 import {
   acceptCompletion,
@@ -1532,22 +1534,35 @@ function buildLanguageExtension() {
   return activeSqlSupport;
 }
 
+const ideaLightHighlightStyle = HighlightStyle.define([
+  { tag: [lezerTags.keyword, lezerTags.operatorKeyword], color: '#0033B3', fontWeight: '600' },
+  { tag: [lezerTags.string, lezerTags.special(lezerTags.string)], color: '#067D17' },
+  { tag: [lezerTags.number, lezerTags.integer, lezerTags.float], color: '#1750EB' },
+  { tag: [lezerTags.comment, lezerTags.lineComment, lezerTags.blockComment], color: '#8C8C8C', fontStyle: 'italic' },
+  { tag: [lezerTags.typeName, lezerTags.className], color: '#00627A' },
+  { tag: [lezerTags.function(lezerTags.variableName), lezerTags.propertyName], color: '#871094' },
+  { tag: [lezerTags.punctuation, lezerTags.operator], color: '#4A4D57' },
+]);
+
 function buildThemeExtension() {
   if (props.theme === 'dark') {
     return [
       oneDark,
       EditorView.theme(
         {
-          '&': { backgroundColor: '#131314', color: '#E3E3E3' },
+          '&': { backgroundColor: '#191A1C', color: '#D1D3D9' },
+          '.cm-content': { caretColor: '#3871E1', lineHeight: '22px' },
+          '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#71A1FE' },
           '.cm-gutters': {
-            backgroundColor: '#1B1C1D',
-            color: '#9AA0A6',
-            borderRight: '1px solid rgba(142, 145, 143, 0.14)',
+            backgroundColor: '#191A1C',
+            color: '#4B5059',
+            borderRight: 'none',
+            paddingRight: '6px',
           },
-          '.cm-activeLine': { backgroundColor: 'rgba(138, 180, 248, 0.06)' },
-          '.cm-activeLineGutter': { backgroundColor: '#282A2C', color: '#E3E3E3' },
+          '.cm-activeLine': { backgroundColor: '#1F2024' },
+          '.cm-activeLineGutter': { backgroundColor: '#1F2024', color: '#D1D3D9' },
           '&.cm-focused .cm-selectionBackground, ::selection': {
-            backgroundColor: 'rgba(138, 180, 248, 0.26)',
+            backgroundColor: '#2A4371',
           },
         },
         { dark: true },
@@ -1556,27 +1571,29 @@ function buildThemeExtension() {
   }
   if (props.theme === 'eyecare') {
     return [
+      syntaxHighlighting(ideaLightHighlightStyle, { fallback: true }),
       syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
       EditorView.theme(
         {
-          '&': { backgroundColor: '#F8FCF9', color: '#19291E' },
-          '.cm-content': { caretColor: '#146C2E' },
-          '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#146C2E' },
+          '&': { backgroundColor: '#F7FBF8', color: '#17261C' },
+          '.cm-content': { caretColor: '#26734D', lineHeight: '22px' },
+          '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#26734D' },
           '.cm-gutters': {
-            backgroundColor: '#EEF5F0',
-            color: '#536B5B',
-            borderRight: '1px solid rgba(20, 108, 46, 0.1)',
+            backgroundColor: '#F7FBF8',
+            color: '#637B6B',
+            borderRight: 'none',
+            paddingRight: '6px',
           },
-          '.cm-activeLine': { backgroundColor: 'rgba(20, 108, 46, 0.055)' },
-          '.cm-activeLineGutter': { backgroundColor: '#DCE9E0', color: '#19291E' },
+          '.cm-activeLine': { backgroundColor: 'rgba(38, 115, 77, 0.055)' },
+          '.cm-activeLineGutter': { backgroundColor: 'rgba(38, 115, 77, 0.09)', color: '#17261C' },
           '&.cm-focused .cm-selectionBackground, ::selection': {
-            backgroundColor: 'rgba(20, 108, 46, 0.18)',
+            backgroundColor: '#C9E8D5',
           },
-          '.cm-panels': { backgroundColor: '#E6F0E9', color: '#19291E' },
+          '.cm-panels': { backgroundColor: '#EEF5F0', color: '#17261C' },
           '.cm-tooltip': {
             backgroundColor: '#FFFFFF',
-            border: '1px solid rgba(20, 108, 46, 0.16)',
-            color: '#19291E',
+            border: '1px solid #C5D7CB',
+            color: '#17261C',
           },
         },
         { dark: false },
@@ -1584,21 +1601,23 @@ function buildThemeExtension() {
     ];
   }
   return [
+    syntaxHighlighting(ideaLightHighlightStyle, { fallback: true }),
     syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
     EditorView.theme(
       {
-        '&': { backgroundColor: '#FFFFFF', color: '#1F1F1F' },
-        '.cm-content': { caretColor: '#1A73E8' },
-        '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#1A73E8' },
+        '&': { backgroundColor: '#FFFFFF', color: '#080808' },
+        '.cm-content': { caretColor: '#3871E1', lineHeight: '22px' },
+        '.cm-cursor, .cm-dropCursor': { borderLeftColor: '#3871E1' },
         '.cm-gutters': {
-          backgroundColor: '#F8FAFD',
-          color: '#5F6368',
-          borderRight: '1px solid rgba(60, 64, 67, 0.1)',
+          backgroundColor: '#FFFFFF',
+          color: '#9FA2A8',
+          borderRight: 'none',
+          paddingRight: '6px',
         },
-        '.cm-activeLine': { backgroundColor: 'rgba(26, 115, 232, 0.05)' },
-        '.cm-activeLineGutter': { backgroundColor: '#E9EEF6', color: '#1F1F1F' },
+        '.cm-activeLine': { backgroundColor: '#F5F8FE' },
+        '.cm-activeLineGutter': { backgroundColor: '#F5F8FE', color: '#080808' },
         '&.cm-focused .cm-selectionBackground, ::selection': {
-          backgroundColor: 'rgba(26, 115, 232, 0.18)',
+          backgroundColor: '#D0DFFE',
         },
       },
       { dark: false },

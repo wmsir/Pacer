@@ -93,15 +93,35 @@ test('buildStarterFileContent, inferScriptFileKind, and clampPopupPosition behav
   assert.ok(clamped.x >= 8 && clamped.y >= 8);
 });
 
-test('Material Design 3 palette tokens and right-side default project scripts docking are wired', () => {
+test('OpenIDEA Islands palette tokens, vertical tool stripes, ActionMenu, and right-side project scripts docking are wired', () => {
   const uiRoot = path.resolve(import.meta.dirname, '..');
   const css = fs.readFileSync(path.join(uiRoot, 'src', 'styles', 'datagrip.css'), 'utf8');
   const appVue = fs.readFileSync(path.join(uiRoot, 'src', 'App.vue'), 'utf8');
+  const fileExplorer = fs.readFileSync(
+    path.join(uiRoot, 'src', 'components', 'FileExplorer.vue'),
+    'utf8',
+  );
+  const dbTree = fs.readFileSync(
+    path.join(uiRoot, 'src', 'components', 'DatabaseTree.vue'),
+    'utf8',
+  );
 
-  assert.match(css, /--bg-chrome:\s*#f0f4f9/i);
-  assert.match(css, /--accent:\s*#1a73e8/i);
-  assert.match(css, /--bg-editor:\s*#131314/i);
-  assert.match(css, /--btn-primary-bg:\s*#a8c7fa/i);
+  assert.equal(fs.existsSync(path.join(uiRoot, 'src', 'components', 'IdeIcon.vue')), true);
+  assert.equal(fs.existsSync(path.join(uiRoot, 'src', 'components', 'ActionMenu.vue')), true);
+  assert.match(css, /--bg-frame:\s*#e9eaee/i);
+  assert.match(css, /--bg-island:\s*#ffffff/i);
+  assert.match(css, /--accent:\s*#3871e1/i);
+  assert.match(css, /--bg-frame:\s*#26282c/i);
+  assert.match(css, /--bg-island:\s*#191a1c/i);
+  assert.match(css, /\.oi-stripe\s*\{/);
+  assert.match(css, /\.oi-menu-popup\s*\{/);
   assert.match(css, /@media\s*\(forced-colors:\s*active\)/i);
   assert.match(appVue, /localStorage\.getItem\('pacer\.filesDockSide'\)\s*===\s*'left'\s*\?\s*'left'\s*:\s*'right'/);
+  assert.match(appVue, /oi-stripe-left/);
+  assert.match(appVue, /oi-stripe-right/);
+  assert.match(appVue, /name="more-horizontal"/);
+  assert.match(fileExplorer, /name="more-vertical"/);
+  assert.match(dbTree, /name="more-vertical"/);
+  assert.doesNotMatch(fileExplorer, /···/);
+  assert.doesNotMatch(dbTree, /···/);
 });

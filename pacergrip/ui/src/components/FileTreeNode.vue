@@ -2,6 +2,7 @@
 import type { WorkspaceFileEntry } from '../api/ipc';
 import { formatBytes } from '../utils/sqlTools';
 import { pathsEqual } from '../utils/projectScripts';
+import IdeIcon from './IdeIcon.vue';
 
 defineOptions({ name: 'FileTreeNode' });
 
@@ -13,13 +14,14 @@ const props = defineProps<{
   activeFilePath: string | null;
   selectedDirPath: string;
   filterText: string;
+  activeMenuPath?: string | null;
 }>();
 
 const emit = defineEmits<{
   (e: 'toggle-dir', path: string): void;
   (e: 'select-dir', path: string): void;
   (e: 'open-file', path: string): void;
-  (e: 'context-menu', payload: { entry: WorkspaceFileEntry; x: number; y: number }): void;
+  (e: 'context-menu', payload: { entry: WorkspaceFileEntry; x: number; y: number; anchorEl?: HTMLElement | null }): void;
   (e: 'quick-create-in-dir', payload: { dirPath: string; kind: 'sql' | 'md' | 'dir' }): void;
 }>();
 
@@ -62,19 +64,21 @@ function openRowContextMenu(ev: MouseEvent) {
   if (props.entry.isDir) {
     emit('select-dir', props.entry.path);
   }
-  emit('context-menu', { entry: props.entry, x: ev.clientX, y: ev.clientY });
+  emit('context-menu', { entry: props.entry, x: ev.clientX, y: ev.clientY, anchorEl: null });
 }
 
 function openRowMoreMenu(ev: MouseEvent) {
   ev.stopPropagation();
-  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+  const btn = ev.currentTarget as HTMLElement;
   if (props.entry.isDir) {
     emit('select-dir', props.entry.path);
   }
+  const rect = btn.getBoundingClientRect();
   emit('context-menu', {
     entry: props.entry,
-    x: rect.right - 180,
+    x: rect.right,
     y: rect.bottom + 4,
+    anchorEl: btn,
   });
 }
 </script>
@@ -86,6 +90,7 @@ function openRowMoreMenu(ev: MouseEvent) {
       :class="{
         selected: !entry.isDir && pathsEqual(entry.path, activeFilePath),
         'dir-target': entry.isDir && pathsEqual(entry.path, selectedDirPath),
+        'menu-open': activeMenuPath && pathsEqual(entry.path, activeMenuPath),
       }"
       :style="{ paddingLeft: `${entry.isDir ? 6 + depth * 12 : 10 + depth * 12}px` }"
       :data-file-path="entry.path"
@@ -98,14 +103,7 @@ function openRowMoreMenu(ev: MouseEvent) {
       </span>
 
       <span v-if="entry.isDir" class="script-folder-glyph" aria-hidden="true">
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
-          <path
-            d="M2 4.25C2 3.56 2.56 3 3.25 3H6.2l1.25 1.4h5.3c.69 0 1.25.56 1.25 1.25v6.1c0 .69-.56 1.25-1.25 1.25H3.25C2.56 13 2 12.44 2 11.75V4.25Z"
-            stroke="currentColor"
-            stroke-width="1.35"
-            stroke-linejoin="round"
-          />
-        </svg>
+        <IdeIcon name="folder" :size="14" />
       </span>
       <span v-else class="script-ext-badge" :class="fileBadge(entry).cls">
         {{ fileBadge(entry).label }}
@@ -115,24 +113,27 @@ function openRowMoreMenu(ev: MouseEvent) {
         {{ entry.name }}
       </span>
 
-      <span class="tree-hover-actions" @click.stop>
+      <span class="oi-row-actions" @click.stop>
         <button
           v-if="entry.isDir"
           type="button"
-          class="icon-btn compact script-row-btn"
+          class="oi-icon-btn xs"
           title="在此目录新建 SQL 脚本"
+          aria-label="在此目录新建 SQL 脚本"
           @click="emit('quick-create-in-dir', { dirPath: entry.path, kind: 'sql' })"
         >
-          +
+          <IdeIcon name="plus" :size="13" />
         </button>
         <button
           type="button"
-          class="icon-btn compact script-row-btn"
+          class="oi-icon-btn xs"
+          :aria-expanded="Boolean(activeMenuPath && pathsEqual(entry.path, activeMenuPath))"
+          aria-haspopup="menu"
           :title="entry.isDir ? '目录更多操作' : '脚本更多操作'"
           :aria-label="entry.isDir ? '目录更多操作' : '脚本更多操作'"
           @click="openRowMoreMenu"
         >
-          ···
+          <IdeIcon name="more-horizontal" :size="14" />
         </button>
       </span>
     </div>
@@ -148,6 +149,7 @@ function openRowMoreMenu(ev: MouseEvent) {
         :active-file-path="activeFilePath"
         :selected-dir-path="selectedDirPath"
         :filter-text="filterText"
+        :active-menu-path="activeMenuPath"
         @toggle-dir="emit('toggle-dir', $event)"
         @select-dir="emit('select-dir', $event)"
         @open-file="emit('open-file', $event)"
@@ -157,9 +159,9 @@ function openRowMoreMenu(ev: MouseEvent) {
       <div
         v-if="(childrenByDir[entry.path] ?? []).length === 0"
         class="script-empty-dir-hint"
-        :style="{ paddingLeft: `${28 + depth * 14}px` }"
+        :style="{ paddingLeft: `${26 + depth * 12}px` }"
       >
-        （空目录，可右键或点 + 新建脚本）
+        （空目录，可右键或点 + 新建）
       </div>
     </div>
   </div>

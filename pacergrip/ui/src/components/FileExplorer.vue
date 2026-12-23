@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import type { WorkspaceFileEntry, WorkspaceProject } from '../api/ipc';
 import { FILE_MANAGER_LABEL } from '../utils/keymap';
 import {
   buildStarterFileContent,
-  clampPopupPosition,
   ensureExtensionIfMissing,
   getPathBaseName,
   pathsEqual,
@@ -13,6 +12,8 @@ import {
   validateScriptEntryName,
 } from '../utils/projectScripts';
 import FileTreeNode from './FileTreeNode.vue';
+import IdeIcon from './IdeIcon.vue';
+import ActionMenu, { type ActionMenuEntry } from './ActionMenu.vue';
 
 const props = defineProps<{
   activeProject?: WorkspaceProject | null;
@@ -64,7 +65,8 @@ const filterText = ref('');
 const recentCollapsed = ref<boolean>(localStorage.getItem('pacer.recentFilesCollapsed') === '1');
 const bodyEl = ref<HTMLDivElement | null>(null);
 const selectedDirPath = ref<string>('');
-const moreMenuOpen = ref(false);
+const optionsMenuOpen = ref(false);
+const optionsBtnRef = ref<HTMLButtonElement | null>(null);
 
 interface InlineEditorState {
   mode: 'create-sql' | 'create-md' | 'create-dir' | 'rename';
@@ -87,23 +89,25 @@ const pendingDelete = ref<DeleteConfirmState | null>(null);
 
 interface ContextMenuState {
   visible: boolean;
-  x: number;
-  y: number;
+  x: number | null;
+  y: number | null;
+  anchorEl: HTMLElement | null;
   isRoot: boolean;
   entry: WorkspaceFileEntry | null;
 }
 
 const ctxMenu = ref<ContextMenuState>({
   visible: false,
-  x: 0,
-  y: 0,
+  x: null,
+  y: null,
+  anchorEl: null,
   isRoot: false,
   entry: null,
 });
 
 const projectRootDir = computed(() => props.activeProject?.rootDir?.trim() || '');
-const isViewingProjectFolder = computed(
-  () => Boolean(projectRootDir.value && props.mountedDir && pathsEqual(props.mountedDir, projectRootDir.value)),
+const isViewingProjectFolder = computed(() =>
+  Boolean(projectRootDir.value && props.mountedDir && pathsEqual(props.mountedDir, projectRootDir.value)),
 );
 const activeTargetDir = computed(() => selectedDirPath.value || props.mountedDir || '');
 
@@ -143,7 +147,7 @@ function existingNamesInDir(dirPath: string): string[] {
 async function openInlineCreate(kind: 'sql' | 'md' | 'dir', explicitDir?: string) {
   closeContextMenu();
   pendingDelete.value = null;
-  moreMenuOpen.value = false;
+  optionsMenuOpen.value = false;
   const targetDir = explicitDir || activeTargetDir.value;
   if (!targetDir) {
     emit('init-project-scripts-dir');
@@ -246,21 +250,18 @@ function confirmDeleteEntry() {
   pendingDelete.value = null;
 }
 
-function openEntryContextMenu(payload: { entry: WorkspaceFileEntry; x: number; y: number }) {
-  moreMenuOpen.value = false;
-  const estHeight = payload.entry.isDir ? 270 : 210;
-  const pos = clampPopupPosition(
-    payload.x,
-    payload.y,
-    212,
-    estHeight,
-    window.innerWidth,
-    window.innerHeight,
-  );
+function openEntryContextMenu(payload: {
+  entry: WorkspaceFileEntry;
+  x: number;
+  y: number;
+  anchorEl?: HTMLElement | null;
+}) {
+  optionsMenuOpen.value = false;
   ctxMenu.value = {
     visible: true,
-    x: pos.x,
-    y: pos.y,
+    x: payload.anchorEl ? null : payload.x,
+    y: payload.anchorEl ? null : payload.y,
+    anchorEl: payload.anchorEl ?? null,
     isRoot: false,
     entry: payload.entry,
   };
@@ -271,19 +272,12 @@ function openRootContextMenu(ev: MouseEvent) {
   ev.stopPropagation();
   if (!props.mountedDir) return;
   selectedDirPath.value = props.mountedDir;
-  moreMenuOpen.value = false;
-  const pos = clampPopupPosition(
-    ev.clientX,
-    ev.clientY,
-    212,
-    240,
-    window.innerWidth,
-    window.innerHeight,
-  );
+  optionsMenuOpen.value = false;
   ctxMenu.value = {
     visible: true,
-    x: pos.x,
-    y: pos.y,
+    x: ev.clientX,
+    y: ev.clientY,
+    anchorEl: null,
     isRoot: true,
     entry: {
       path: props.mountedDir,
@@ -299,19 +293,12 @@ function openRootMoreButton(ev: MouseEvent) {
   ev.stopPropagation();
   if (!props.mountedDir) return;
   selectedDirPath.value = props.mountedDir;
-  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
-  const pos = clampPopupPosition(
-    rect.right - 200,
-    rect.bottom + 4,
-    212,
-    240,
-    window.innerWidth,
-    window.innerHeight,
-  );
+  optionsMenuOpen.value = false;
   ctxMenu.value = {
     visible: true,
-    x: pos.x,
-    y: pos.y,
+    x: null,
+    y: null,
+    anchorEl: ev.currentTarget as HTMLElement,
     isRoot: true,
     entry: {
       path: props.mountedDir,
@@ -326,53 +313,257 @@ function openRootMoreButton(ev: MouseEvent) {
 function closeContextMenu() {
   ctxMenu.value.visible = false;
   ctxMenu.value.entry = null;
+  ctxMenu.value.anchorEl = null;
 }
 
-function handleCtxOpenFile() {
-  const path = ctxMenu.value.entry?.path;
-  closeContextMenu();
-  if (path) emit('open-file', path);
-}
-
-function handleCtxDuplicateFile() {
-  const path = ctxMenu.value.entry?.path;
-  closeContextMenu();
-  if (path) emit('duplicate-file', path);
-}
-
-function handleCtxCopyPath() {
-  const path = ctxMenu.value.entry?.path;
-  closeContextMenu();
-  if (path) emit('copy-path', path);
-}
-
-function handleCtxRevealPath() {
-  const path = ctxMenu.value.entry?.path;
-  closeContextMenu();
-  if (path) emit('reveal-path', path);
-}
-
-function onGlobalDismiss() {
-  if (ctxMenu.value.visible) closeContextMenu();
-  if (moreMenuOpen.value) moreMenuOpen.value = false;
-}
-
-function onGlobalEscape(ev: KeyboardEvent) {
-  if (ev.key === 'Escape') {
-    if (ctxMenu.value.visible) closeContextMenu();
-    if (moreMenuOpen.value) moreMenuOpen.value = false;
-    if (pendingDelete.value) pendingDelete.value = null;
+// OpenIDEA-style Tool Window Options (⋮) Menu Items
+const optionsMenuItems = computed<ActionMenuEntry[]>(() => {
+  const items: ActionMenuEntry[] = [];
+  if (props.mountedDir) {
+    items.push(
+      { kind: 'header', label: '新建脚本与目录' },
+      {
+        id: 'new-sql',
+        label: '新建 SQL 脚本 (.sql)',
+        icon: 'file-plus',
+        run: () => void openInlineCreate('sql'),
+      },
+      {
+        id: 'new-md',
+        label: '新建 Markdown 文档 (.md)',
+        icon: 'file-md',
+        run: () => void openInlineCreate('md'),
+      },
+      {
+        id: 'new-dir',
+        label: '新建子文件夹',
+        icon: 'folder-plus',
+        run: () => void openInlineCreate('dir'),
+      },
+      { kind: 'separator' },
+    );
   }
-}
 
-onMounted(() => {
-  window.addEventListener('click', onGlobalDismiss);
-  window.addEventListener('keydown', onGlobalEscape);
+  items.push({ kind: 'header', label: '项目脚本目录' });
+  items.push({
+    id: 'bind-dir',
+    label: '绑定 / 更换项目脚本文件夹...',
+    icon: 'folder',
+    run: () => emit('bind-project-folder'),
+  });
+  if (props.activeProject && !projectRootDir.value) {
+    items.push({
+      id: 'init-dir',
+      label: '创建项目默认脚本目录',
+      icon: 'folder-plus',
+      run: () => emit('init-project-scripts-dir'),
+    });
+  }
+  if (props.activeProject && projectRootDir.value) {
+    items.push({
+      id: 'unbind-dir',
+      label: '解除项目脚本目录绑定',
+      run: () => emit('unbind-project-folder'),
+    });
+  }
+  items.push(
+    {
+      id: 'open-file',
+      label: '打开本地文件 (.sql / .md)...',
+      run: () => emit('open-file-dialog'),
+    },
+    {
+      id: 'mount-other',
+      label: '临时浏览其他本地文件夹...',
+      run: () => emit('mount-folder'),
+    },
+  );
+  if (props.workspaceDir) {
+    items.push({
+      id: 'open-ws',
+      label: '打开工作空间目录',
+      run: () => emit('open-workspace-dir'),
+    });
+  }
+  if (props.showDemoManual !== false) {
+    items.push({
+      id: 'open-demo',
+      label: '打开示例查询手册 (.md)',
+      icon: 'file-md',
+      run: () => emit('open-demo-md'),
+    });
+  }
+
+  items.push(
+    { kind: 'separator' },
+    { kind: 'header', label: '视图与停靠' },
+    {
+      id: 'reveal-dir',
+      label: `在${FILE_MANAGER_LABEL}中显示`,
+      icon: 'external',
+      disabled: !props.activeFilePath && !props.mountedDir,
+      run: () => emit('reveal-path', props.activeFilePath || props.mountedDir),
+    },
+    {
+      id: 'locate',
+      label: '定位当前打开的文件',
+      icon: 'locate',
+      disabled: !props.activeFilePath,
+      run: () => emit('locate-active-file'),
+    },
+    {
+      id: 'collapse-all',
+      label: '全部折叠目录树',
+      icon: 'collapse-all',
+      run: () => emit('collapse-all-dirs'),
+    },
+    {
+      id: 'toggle-recent',
+      label: '显示最近打开的文件',
+      checked: props.showRecentFiles,
+      run: () => emit('toggle-show-recent'),
+    },
+    { kind: 'separator' },
+    {
+      id: 'dock-side',
+      label: props.dockSide === 'right' ? '移至左侧停靠' : '移至右侧停靠',
+      icon: props.dockSide === 'right' ? 'dock-left' : 'dock-right',
+      run: () => emit('toggle-dock-side'),
+    },
+    {
+      id: 'hide-panel',
+      label: '隐藏面板',
+      icon: 'hide',
+      run: () => emit('minimize-panel'),
+    },
+  );
+  return items;
 });
 
-onBeforeUnmount(() => {
-  window.removeEventListener('click', onGlobalDismiss);
-  window.removeEventListener('keydown', onGlobalEscape);
+// OpenIDEA-style Row / Context Action Menu Items
+const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
+  const entry = ctxMenu.value.entry;
+  if (!entry) return [];
+  if (entry.isDir) {
+    const items: ActionMenuEntry[] = [
+      {
+        id: 'ctx-new-sql',
+        label: '新建 SQL 脚本 (.sql)',
+        icon: 'file-plus',
+        run: () => void openInlineCreate('sql', entry.path),
+      },
+      {
+        id: 'ctx-new-md',
+        label: '新建 Markdown 文档 (.md)',
+        icon: 'file-md',
+        run: () => void openInlineCreate('md', entry.path),
+      },
+      {
+        id: 'ctx-new-dir',
+        label: '新建子文件夹',
+        icon: 'folder-plus',
+        run: () => void openInlineCreate('dir', entry.path),
+      },
+      { kind: 'separator' },
+    ];
+    if (!ctxMenu.value.isRoot) {
+      items.push({
+        id: 'ctx-rename-dir',
+        label: '重命名文件夹',
+        icon: 'edit',
+        run: () => void openInlineRename(entry),
+      });
+    }
+    items.push(
+      {
+        id: 'ctx-refresh',
+        label: '刷新目录',
+        icon: 'refresh',
+        run: () => emit('refresh-dir'),
+      },
+      {
+        id: 'ctx-copy-path',
+        label: '复制路径',
+        icon: 'copy',
+        run: () => emit('copy-path', entry.path),
+      },
+      {
+        id: 'ctx-reveal',
+        label: `在${FILE_MANAGER_LABEL}中显示`,
+        icon: 'external',
+        run: () => emit('reveal-path', entry.path),
+      },
+    );
+    if (!ctxMenu.value.isRoot) {
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'ctx-del-dir',
+          label: '删除文件夹...',
+          icon: 'trash',
+          danger: true,
+          run: () => requestDeleteEntry(entry),
+        },
+      );
+    } else {
+      items.push(
+        { kind: 'separator' },
+        {
+          id: 'ctx-rebind',
+          label: '更换项目脚本文件夹...',
+          icon: 'folder',
+          run: () => emit('bind-project-folder'),
+        },
+        {
+          id: 'ctx-close-root',
+          label: '关闭当前目录视图',
+          run: () => emit('close-mounted-dir'),
+        },
+      );
+    }
+    return items;
+  }
+
+  return [
+    {
+      id: 'ctx-open-file',
+      label: '打开编辑',
+      icon: 'file-plus',
+      run: () => emit('open-file', entry.path),
+    },
+    {
+      id: 'ctx-rename-file',
+      label: '重命名',
+      icon: 'edit',
+      run: () => void openInlineRename(entry),
+    },
+    {
+      id: 'ctx-dup-file',
+      label: '复制一份',
+      icon: 'copy',
+      run: () => emit('duplicate-file', entry.path),
+    },
+    { kind: 'separator' },
+    {
+      id: 'ctx-copy-file-path',
+      label: '复制路径',
+      run: () => emit('copy-path', entry.path),
+    },
+    {
+      id: 'ctx-reveal-file',
+      label: `在${FILE_MANAGER_LABEL}中显示`,
+      icon: 'external',
+      run: () => emit('reveal-path', entry.path),
+    },
+    { kind: 'separator' },
+    {
+      id: 'ctx-del-file',
+      label: '删除文件...',
+      icon: 'trash',
+      danger: true,
+      run: () => requestDeleteEntry(entry),
+    },
+  ];
 });
 
 async function scrollToActiveFile(targetPath: string) {
@@ -392,6 +583,7 @@ defineExpose({ scrollToActiveFile });
 
 <template>
   <div class="file-explorer-root">
+    <!-- OpenIDEA Tool Window Header: Title + Quiet Icon Actions + ⋮ Options + — Hide -->
     <div class="tw-header">
       <span class="tw-title" :title="activeProject ? `${activeProject.name} · 项目脚本文件夹` : t('toolFiles')">
         <span
@@ -405,130 +597,70 @@ defineExpose({ scrollToActiveFile });
         <button
           v-if="mountedDir"
           type="button"
-          class="icon-btn compact"
+          class="oi-icon-btn"
+          :title="`在 ${baseName(activeTargetDir)} 中新建 SQL 脚本`"
+          aria-label="新建 SQL 脚本"
+          @click="openInlineCreate('sql')"
+        >
+          <IdeIcon name="file-plus" :size="15" />
+        </button>
+        <button
+          v-if="mountedDir"
+          type="button"
+          class="oi-icon-btn"
+          :title="`在 ${baseName(activeTargetDir)} 中新建子文件夹`"
+          aria-label="新建子文件夹"
+          @click="openInlineCreate('dir')"
+        >
+          <IdeIcon name="folder-plus" :size="15" />
+        </button>
+        <button
+          v-if="mountedDir"
+          type="button"
+          class="oi-icon-btn"
+          :disabled="!activeFilePath"
+          title="在脚本树中定位当前文件"
+          aria-label="定位当前文件"
+          @click="emit('locate-active-file')"
+        >
+          <IdeIcon name="locate" :size="15" />
+        </button>
+        <button
+          v-if="mountedDir"
+          type="button"
+          class="oi-icon-btn"
           :title="t('btnRefresh')"
+          aria-label="刷新目录"
           @click="emit('refresh-dir')"
         >
-          刷新
+          <IdeIcon name="refresh" :size="15" />
         </button>
-        <div class="menu-trigger" @click.stop>
-          <button
-            type="button"
-            class="icon-btn compact script-more-btn"
-            :class="{ active: moreMenuOpen }"
-            title="项目脚本与文件夹更多操作"
-            aria-label="项目脚本与文件夹更多操作"
-            @click="moreMenuOpen = !moreMenuOpen"
-          >
-            ···
-          </button>
-          <div v-if="moreMenuOpen" class="dropdown-menu align-right script-more-menu">
-            <button
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('bind-project-folder')"
-            >
-              <span>绑定 / 更换项目脚本文件夹...</span>
-            </button>
-            <button
-              v-if="activeProject && !projectRootDir"
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('init-project-scripts-dir')"
-            >
-              <span>创建项目默认脚本目录</span>
-            </button>
-            <button
-              v-if="activeProject && projectRootDir"
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('unbind-project-folder')"
-            >
-              <span>解除当前项目脚本目录绑定</span>
-            </button>
-            <div class="dropdown-sep" />
-            <button
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('open-file-dialog')"
-            >
-              <span>打开本地文件 (.sql / .md)...</span>
-            </button>
-            <button
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('mount-folder')"
-            >
-              <span>临时浏览其他本地文件夹...</span>
-            </button>
-            <button
-              v-if="workspaceDir"
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('open-workspace-dir')"
-            >
-              <span>打开工作空间目录</span>
-            </button>
-            <button
-              v-if="showDemoManual !== false"
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('open-demo-md')"
-            >
-              <span>打开示例查询手册 (.md)</span>
-            </button>
-            <div class="dropdown-sep" />
-            <button
-              type="button"
-              class="dropdown-item"
-              :disabled="!activeFilePath && !mountedDir"
-              @click="moreMenuOpen = false; emit('reveal-path', activeFilePath || mountedDir)"
-            >
-              <span>在{{ FILE_MANAGER_LABEL }}中打开目录</span>
-            </button>
-            <button
-              type="button"
-              class="dropdown-item"
-              :disabled="!activeFilePath"
-              @click="moreMenuOpen = false; emit('locate-active-file')"
-            >
-              <span>在脚本树中定位当前文件</span>
-            </button>
-            <button
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('collapse-all-dirs')"
-            >
-              <span>全部折叠目录树</span>
-            </button>
-            <button
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('toggle-show-recent')"
-            >
-              <span>{{ showRecentFiles ? '隐藏最近打开的文件' : '显示最近打开的文件' }}</span>
-            </button>
-            <button
-              type="button"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('toggle-dock-side')"
-            >
-              <span>{{ dockSide === 'right' ? '将脚本面板停靠至左侧' : '将脚本面板停靠至右侧' }}</span>
-            </button>
-          </div>
-        </div>
+        <button
+          ref="optionsBtnRef"
+          type="button"
+          class="oi-icon-btn"
+          :class="{ active: optionsMenuOpen }"
+          aria-haspopup="menu"
+          :aria-expanded="optionsMenuOpen"
+          title="项目脚本选项 (更多操作与布局)"
+          aria-label="项目脚本更多选项"
+          @click.stop="closeContextMenu(); optionsMenuOpen = !optionsMenuOpen"
+        >
+          <IdeIcon name="more-vertical" :size="15" />
+        </button>
         <button
           type="button"
-          class="icon-btn compact"
-          title="收起项目脚本面板"
+          class="oi-icon-btn"
+          title="隐藏项目脚本面板"
+          aria-label="隐藏项目脚本面板"
           @click="emit('minimize-panel')"
         >
-          收起
+          <IdeIcon name="hide" :size="15" />
         </button>
       </div>
     </div>
 
-    <!-- Project Script Folder Context Strip -->
+    <!-- Slim Project Context Row -->
     <div v-if="activeProject" class="project-scripts-bar">
       <div class="project-scripts-meta">
         <span class="project-scripts-name" :title="projectRootDir || '尚未绑定项目脚本文件夹'">
@@ -538,19 +670,19 @@ defineExpose({ scrollToActiveFile });
         <button
           v-else-if="projectRootDir"
           type="button"
-          class="script-switch-btn"
+          class="oi-chip-btn is-accent"
           :title="`切回项目脚本目录: ${projectRootDir}`"
           @click="emit('switch-to-project-folder')"
         >
-          返回项目目录
+          切回项目目录
         </button>
-        <span v-else class="script-unbound-hint">未绑定目录</span>
+        <span v-else class="script-unbound-hint">未绑定</span>
       </div>
       <div class="project-scripts-actions">
         <button
           v-if="!projectRootDir"
           type="button"
-          class="icon-btn compact"
+          class="oi-chip-btn is-accent"
           title="为当前项目一键创建默认脚本目录"
           @click="emit('init-project-scripts-dir')"
         >
@@ -558,53 +690,11 @@ defineExpose({ scrollToActiveFile });
         </button>
         <button
           type="button"
-          class="icon-btn compact"
+          class="oi-chip-btn"
           :title="projectRootDir ? `更换项目脚本文件夹 (${projectRootDir})` : '绑定本地文件夹作为当前项目的脚本目录'"
           @click="emit('bind-project-folder')"
         >
           {{ projectRootDir ? '换目录' : '绑定目录' }}
-        </button>
-      </div>
-    </div>
-
-    <!-- Clean Single-Row CRUD Action Strip when a directory is open -->
-    <div v-if="mountedDir" class="file-toolbar-strip">
-      <div class="script-crud-group">
-        <button
-          type="button"
-          class="icon-btn compact script-new-primary"
-          :title="`在 ${baseName(activeTargetDir)} 中新建 SQL 脚本`"
-          @click="openInlineCreate('sql')"
-        >
-          + SQL
-        </button>
-        <button
-          type="button"
-          class="icon-btn compact"
-          :title="`在 ${baseName(activeTargetDir)} 中新建 Markdown 查询手册`"
-          @click="openInlineCreate('md')"
-        >
-          + MD
-        </button>
-        <button
-          type="button"
-          class="icon-btn compact"
-          :title="`在 ${baseName(activeTargetDir)} 中新建子文件夹`"
-          @click="openInlineCreate('dir')"
-        >
-          + 目录
-        </button>
-      </div>
-
-      <div class="script-crud-group">
-        <button
-          type="button"
-          class="icon-btn compact"
-          :disabled="!activeFilePath"
-          title="在文件树中定位当前打开的文件"
-          @click="emit('locate-active-file')"
-        >
-          定位
         </button>
       </div>
     </div>
@@ -642,8 +732,12 @@ defineExpose({ scrollToActiveFile });
       </div>
     </div>
 
+    <!-- OpenIDEA Leading-Icon Search Field -->
     <div class="tw-search">
-      <input v-model="filterText" class="field" placeholder="筛选项目脚本 (.sql / .md)..." />
+      <div class="oi-search-wrap">
+        <span class="oi-search-icon"><IdeIcon name="search" :size="14" /></span>
+        <input v-model="filterText" class="field oi-search-input" placeholder="筛选项目脚本 (.sql / .md)..." />
+      </div>
     </div>
 
     <div ref="bodyEl" class="tw-body">
@@ -651,7 +745,10 @@ defineExpose({ scrollToActiveFile });
         <!-- Root Project / Mounted Folder Row -->
         <div
           class="tree-row script-root-row"
-          :class="{ 'dir-target': pathsEqual(mountedDir, selectedDirPath) }"
+          :class="{
+            'dir-target': pathsEqual(mountedDir, selectedDirPath),
+            'menu-open': ctxMenu.visible && ctxMenu.isRoot,
+          }"
           style="padding-left: 6px; font-weight: 600"
           :title="mountedDir"
           @click="selectedDirPath = mountedDir; emit('toggle-root-dir')"
@@ -659,33 +756,29 @@ defineExpose({ scrollToActiveFile });
         >
           <span class="tree-chevron">{{ rootExpanded ? '▾' : '›' }}</span>
           <span class="script-folder-glyph is-root" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
-              <path
-                d="M2 4.25C2 3.56 2.56 3 3.25 3H6.2l1.25 1.4h5.3c.69 0 1.25.56 1.25 1.25v6.1c0 .69-.56 1.25-1.25 1.25H3.25C2.56 13 2 12.44 2 11.75V4.25Z"
-                stroke="currentColor"
-                stroke-width="1.4"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <IdeIcon name="folder" :size="14" />
           </span>
           <span class="tree-label">{{ baseName(mountedDir) || mountedDir }}</span>
-          <span class="tree-hover-actions" @click.stop>
+          <span class="oi-row-actions" @click.stop>
             <button
               type="button"
-              class="icon-btn compact script-row-btn"
+              class="oi-icon-btn xs"
               title="在根目录新建 SQL 脚本"
+              aria-label="在根目录新建 SQL 脚本"
               @click="openInlineCreate('sql', mountedDir)"
             >
-              +
+              <IdeIcon name="plus" :size="13" />
             </button>
             <button
               type="button"
-              class="icon-btn compact script-row-btn"
+              class="oi-icon-btn xs"
+              :aria-expanded="ctxMenu.visible && ctxMenu.isRoot"
+              aria-haspopup="menu"
               title="根目录更多操作"
               aria-label="根目录更多操作"
               @click="openRootMoreButton"
             >
-              ···
+              <IdeIcon name="more-horizontal" :size="14" />
             </button>
           </span>
         </div>
@@ -701,13 +794,14 @@ defineExpose({ scrollToActiveFile });
             :active-file-path="activeFilePath"
             :selected-dir-path="selectedDirPath"
             :filter-text="filterText"
+            :active-menu-path="ctxMenu.visible && !ctxMenu.isRoot ? ctxMenu.entry?.path ?? null : null"
             @toggle-dir="emit('toggle-dir', $event)"
             @select-dir="selectedDirPath = $event"
             @open-file="emit('open-file', $event)"
             @context-menu="openEntryContextMenu"
             @quick-create-in-dir="openInlineCreate($event.kind, $event.dirPath)"
           />
-          <div v-if="filteredRootEntries.length === 0" class="script-empty-dir-hint" style="padding-left: 26px">
+          <div v-if="filteredRootEntries.length === 0" class="script-empty-dir-hint" style="padding-left: 24px">
             <span>当前目录暂无脚本</span>
             <button
               type="button"
@@ -725,7 +819,7 @@ defineExpose({ scrollToActiveFile });
           {{ activeProject ? `为「${activeProject.name}」配置脚本文件夹` : '绑定本地项目脚本文件夹' }}
         </div>
         <p class="script-empty-desc">
-          像桌面 SQL IDE 一样在右侧直接管理项目 SQL 脚本与 Markdown 查询手册，支持新建、编辑、重命名、复制与删除。
+          在右侧直接管理项目 SQL 脚本与 Markdown 手册，支持新建、编辑、重命名、复制与删除。
         </p>
         <div class="script-empty-actions">
           <button
@@ -753,29 +847,21 @@ defineExpose({ scrollToActiveFile });
         </div>
       </div>
 
-      <div v-if="showRecentFiles && recentFiles.length > 0" style="margin-top: 12px">
+      <div v-if="showRecentFiles && recentFiles.length > 0" style="margin-top: 10px">
         <div class="recent-files-header" @click="toggleRecentCollapsed">
           <span style="display: inline-flex; align-items: center; gap: 5px">
             <span class="tree-chevron">{{ recentCollapsed ? '›' : '▾' }}</span>
             <span>{{ t('recentFiles') }}</span>
             <span class="pill pill-neutral">{{ recentFiles.length }}</span>
           </span>
-          <span style="display: inline-flex; align-items: center; gap: 3px" @click.stop>
+          <span style="display: inline-flex; align-items: center; gap: 2px" @click.stop>
             <button
               type="button"
-              class="icon-btn compact"
+              class="oi-chip-btn"
               title="清空最近打开记录"
               @click="emit('clear-recent-files')"
             >
               清空
-            </button>
-            <button
-              type="button"
-              class="icon-btn compact"
-              title="隐藏最近打开的文件"
-              @click="emit('toggle-show-recent')"
-            >
-              ×
             </button>
           </span>
         </div>
@@ -791,18 +877,18 @@ defineExpose({ scrollToActiveFile });
             @click="emit('open-file', rf)"
           >
             <span class="tree-label">{{ baseName(rf) }}</span>
-            <span class="tree-hover-actions" @click.stop>
+            <span class="oi-row-actions" @click.stop>
               <button
                 type="button"
-                class="icon-btn compact"
+                class="oi-icon-btn xs"
                 :title="`在${FILE_MANAGER_LABEL}中定位`"
                 @click="emit('reveal-path', rf)"
               >
-                打开位置
+                <IdeIcon name="external" :size="13" />
               </button>
               <button
                 type="button"
-                class="icon-btn compact"
+                class="oi-icon-btn xs"
                 title="从最近记录中移除"
                 @click="emit('remove-recent-file', rf)"
               >
@@ -814,159 +900,26 @@ defineExpose({ scrollToActiveFile });
       </div>
     </div>
 
-    <!-- Context Menu (Teleported to body so overflow containers never clip it) -->
-    <Teleport to="body">
-      <div
-        v-if="ctxMenu.visible && ctxMenu.entry"
-        class="context-menu script-context-menu"
-        role="menu"
-        :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
-        @click.stop
-      >
-        <template v-if="ctxMenu.entry.isDir">
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="openInlineCreate('sql', ctxMenu.entry.path)"
-          >
-            <span>新建 SQL 脚本 (.sql)</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="openInlineCreate('md', ctxMenu.entry.path)"
-          >
-            <span>新建 Markdown 文档 (.md)</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="openInlineCreate('dir', ctxMenu.entry.path)"
-          >
-            <span>新建子文件夹</span>
-          </button>
-          <div class="dropdown-sep" />
-          <button
-            v-if="!ctxMenu.isRoot"
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="openInlineRename(ctxMenu.entry)"
-          >
-            <span>重命名文件夹</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="closeContextMenu(); emit('refresh-dir')"
-          >
-            <span>刷新目录</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="handleCtxCopyPath"
-          >
-            <span>复制路径</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="handleCtxRevealPath"
-          >
-            <span>在{{ FILE_MANAGER_LABEL }}中显示</span>
-          </button>
-          <template v-if="!ctxMenu.isRoot">
-            <div class="dropdown-sep" />
-            <button
-              type="button"
-              class="dropdown-item is-danger"
-              role="menuitem"
-              @click="requestDeleteEntry(ctxMenu.entry)"
-            >
-              <span>删除文件夹...</span>
-            </button>
-          </template>
-          <template v-else>
-            <div class="dropdown-sep" />
-            <button
-              type="button"
-              class="dropdown-item"
-              role="menuitem"
-              @click="closeContextMenu(); emit('bind-project-folder')"
-            >
-              <span>更换项目脚本文件夹...</span>
-            </button>
-            <button
-              type="button"
-              class="dropdown-item"
-              role="menuitem"
-              @click="closeContextMenu(); emit('close-mounted-dir')"
-            >
-              <span>关闭当前目录视图</span>
-            </button>
-          </template>
-        </template>
+    <!-- OpenIDEA Tool Window Options Menu (⋮) -->
+    <ActionMenu
+      :open="optionsMenuOpen"
+      :anchor-el="optionsBtnRef"
+      align="end"
+      :items="optionsMenuItems"
+      :min-width="224"
+      @close="optionsMenuOpen = false"
+    />
 
-        <template v-else>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="handleCtxOpenFile"
-          >
-            <span>打开编辑</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="openInlineRename(ctxMenu.entry)"
-          >
-            <span>重命名</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="handleCtxDuplicateFile"
-          >
-            <span>复制一份</span>
-          </button>
-          <div class="dropdown-sep" />
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="handleCtxCopyPath"
-          >
-            <span>复制路径</span>
-          </button>
-          <button
-            type="button"
-            class="dropdown-item"
-            role="menuitem"
-            @click="handleCtxRevealPath"
-          >
-            <span>在{{ FILE_MANAGER_LABEL }}中显示</span>
-          </button>
-          <div class="dropdown-sep" />
-          <button
-            type="button"
-            class="dropdown-item is-danger"
-            role="menuitem"
-            @click="requestDeleteEntry(ctxMenu.entry)"
-          >
-            <span>删除文件...</span>
-          </button>
-        </template>
-      </div>
-    </Teleport>
+    <!-- OpenIDEA Row / Tree Context Menu (⋯ / Right-Click) -->
+    <ActionMenu
+      :open="ctxMenu.visible"
+      :anchor-el="ctxMenu.anchorEl"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      align="end"
+      :items="ctxMenuItems"
+      :min-width="208"
+      @close="closeContextMenu"
+    />
   </div>
 </template>

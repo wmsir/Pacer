@@ -18,6 +18,8 @@ import {
 } from '../api/ipc';
 import { buildRedisNamespaceTree, type RedisNamespaceNode } from '../utils/commercialTools';
 import { isViewTableType } from '../utils/sqlTools';
+import IdeIcon from './IdeIcon.vue';
+import ActionMenu, { type ActionMenuEntry } from './ActionMenu.vue';
 
 export interface ConnectionHealthInfo {
   status: 'ok' | 'error' | 'testing';
@@ -564,6 +566,78 @@ function closeContext() {
   ctxMenu.value.visible = false;
   moreMenuOpen.value = false;
 }
+
+const moreBtnRef = ref<HTMLButtonElement | null>(null);
+
+const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
+  const items: ActionMenuEntry[] = [
+    { kind: 'header', label: '数据源与项目' },
+    {
+      id: 'db-new-conn',
+      label: t('newConnection'),
+      icon: 'plus',
+      run: () => emit('new-connection', props.activeProjectId),
+    },
+    {
+      id: 'db-new-proj',
+      label: t('newProject'),
+      icon: 'folder-plus',
+      run: () => emit('new-project'),
+    },
+    {
+      id: 'db-import',
+      label: t('importDbeaver'),
+      icon: 'archive',
+      run: () => emit('import-dbeaver', props.activeProjectId),
+    },
+    {
+      id: 'db-test-all',
+      label: '批量检测连接健康',
+      icon: 'refresh',
+      disabled: Boolean(props.batchTesting),
+      run: () => emit('test-all-connections'),
+    },
+    { kind: 'separator' },
+    { kind: 'header', label: '驱动与示例' },
+  ];
+  if (props.pacerConnected) {
+    items.push({
+      id: 'db-server-drv',
+      label: '刷新 / 查看服务端驱动状态...',
+      icon: 'sliders',
+      run: () => emit('open-server-drivers'),
+    });
+  }
+  items.push(
+    {
+      id: 'db-local-drv',
+      label: '本地驱动目录 (JDBC / ODBC)...',
+      icon: 'folder',
+      run: () => emit('open-local-drivers'),
+    },
+    {
+      id: 'db-demo',
+      label: t('openDemoDb'),
+      icon: 'database',
+      run: () => emit('init-demo', props.activeProjectId),
+    },
+    { kind: 'separator' },
+    { kind: 'header', label: '视图与布局' },
+    {
+      id: 'db-collapse-all',
+      label: '全部折叠目录树',
+      icon: 'collapse-all',
+      run: () => emit('collapse-all-tree'),
+    },
+    {
+      id: 'db-hide',
+      label: '隐藏数据源面板',
+      icon: 'hide',
+      run: () => emit('minimize-panel'),
+    },
+  );
+  return items;
+});
 </script>
 
 <template>
@@ -571,76 +645,71 @@ function closeContext() {
     <div class="tw-header">
       <span class="tw-title" :title="t('toolDatabase')">
         <span class="tw-title-text">数据源</span>
+        <span v-if="connections.length > 0" class="oi-header-count">{{ connections.length }}</span>
       </span>
       <div class="tw-actions" @click.stop>
-        <button class="icon-btn compact" :title="t('newConnection')" @click="emit('new-connection', activeProjectId)">
-          + 新建
+        <button
+          type="button"
+          class="oi-icon-btn"
+          :title="t('newConnection')"
+          :aria-label="t('newConnection')"
+          @click="emit('new-connection', activeProjectId)"
+        >
+          <IdeIcon name="plus" :size="15" />
         </button>
         <button
-          class="icon-btn compact"
+          type="button"
+          class="oi-icon-btn"
           title="在数据库中全局搜索表名、字段名与 Redis Key"
+          aria-label="全局查找数据库对象"
           @click="emit('open-object-search')"
         >
-          查找
+          <IdeIcon name="search" :size="15" />
         </button>
-        <div class="menu-trigger">
-          <button
-            class="icon-btn compact"
-            :class="{ active: moreMenuOpen }"
-            aria-label="更多数据库操作"
-            title="更多数据库操作"
-            @click="moreMenuOpen = !moreMenuOpen"
-          >
-            ···
-          </button>
-          <div v-if="moreMenuOpen" class="dropdown-menu align-right" style="min-width: 190px">
-            <button class="dropdown-item" @click="moreMenuOpen = false; emit('new-project')">
-              <span>{{ t('newProject') }}</span>
-            </button>
-            <button class="dropdown-item" @click="moreMenuOpen = false; emit('import-dbeaver', activeProjectId)">
-              <span>{{ t('importDbeaver') }}</span>
-            </button>
-            <button
-              class="dropdown-item"
-              :disabled="batchTesting"
-              @click="moreMenuOpen = false; emit('test-all-connections')"
-            >
-              <span>批量检测连接健康</span>
-            </button>
-            <button
-              v-if="pacerConnected"
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('open-server-drivers')"
-            >
-              <span>刷新 / 查看服务端驱动状态...</span>
-            </button>
-            <button
-              class="dropdown-item"
-              @click="moreMenuOpen = false; emit('open-local-drivers')"
-            >
-              <span>本地驱动目录 (JDBC / ODBC)...</span>
-            </button>
-            <button class="dropdown-item" @click="moreMenuOpen = false; emit('collapse-all-tree')">
-              <span>全部折叠</span>
-            </button>
-            <button class="dropdown-item" @click="moreMenuOpen = false; emit('init-demo', activeProjectId)">
-              <span>{{ t('openDemoDb') }}</span>
-            </button>
-            <div class="dropdown-sep" />
-            <button class="dropdown-item" @click="moreMenuOpen = false; emit('minimize-panel')">
-              <span>收起侧栏</span>
-            </button>
-          </div>
-        </div>
+        <button
+          type="button"
+          class="oi-icon-btn"
+          :disabled="batchTesting"
+          title="批量检测全部数据源连接健康"
+          aria-label="批量检测连接健康"
+          @click="emit('test-all-connections')"
+        >
+          <IdeIcon name="refresh" :size="15" />
+        </button>
+        <button
+          ref="moreBtnRef"
+          type="button"
+          class="oi-icon-btn"
+          :class="{ active: moreMenuOpen }"
+          aria-label="数据源更多选项"
+          aria-haspopup="menu"
+          :aria-expanded="moreMenuOpen"
+          title="数据源选项 (更多操作与布局)"
+          @click="ctxMenu.visible = false; moreMenuOpen = !moreMenuOpen"
+        >
+          <IdeIcon name="more-vertical" :size="15" />
+        </button>
+        <button
+          type="button"
+          class="oi-icon-btn"
+          title="隐藏数据源面板"
+          aria-label="隐藏数据源面板"
+          @click="emit('minimize-panel')"
+        >
+          <IdeIcon name="hide" :size="15" />
+        </button>
       </div>
     </div>
 
     <div class="tw-search">
-      <input
-        v-model="search"
-        class="field"
-        :placeholder="t('treeSearchPlaceholder')"
-      />
+      <div class="oi-search-wrap">
+        <span class="oi-search-icon"><IdeIcon name="search" :size="14" /></span>
+        <input
+          v-model="search"
+          class="field oi-search-input"
+          :placeholder="t('treeSearchPlaceholder')"
+        />
+      </div>
       <div class="tree-obj-filter-row">
         <button
           class="tree-filter-chip"
@@ -1747,5 +1816,14 @@ function closeContext() {
         </button>
       </template>
     </div>
+
+    <ActionMenu
+      :open="moreMenuOpen"
+      :anchor-el="moreBtnRef"
+      align="end"
+      :items="dbOptionsMenuItems"
+      :min-width="220"
+      @close="moreMenuOpen = false"
+    />
   </div>
 </template>

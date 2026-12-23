@@ -209,6 +209,8 @@ import DatabaseTree, {
   type FavoriteTableEntry,
 } from './components/DatabaseTree.vue';
 import FileExplorer from './components/FileExplorer.vue';
+import IdeIcon from './components/IdeIcon.vue';
+import ActionMenu, { type ActionMenuEntry } from './components/ActionMenu.vue';
 import ResultGrid, {
   type ConsoleLogEntry,
   type GridMutationPreviewPayload,
@@ -544,6 +546,261 @@ const openMenu = ref<
   | 'subbar-more'
   | null
 >(null);
+const mainMenuBarVisible = ref(false);
+const subbarMoreBtnRef = ref<HTMLButtonElement | null>(null);
+const stripeMoreOpen = ref(false);
+const stripeMoreBtnRef = ref<HTMLButtonElement | null>(null);
+const tabMoreOpen = ref(false);
+const tabMoreBtnRef = ref<HTMLButtonElement | null>(null);
+
+function projectMonogram(name?: string | null): string {
+  const clean = (name || 'P').trim();
+  if (!clean) return 'P';
+  const asciiParts = clean.split(/[\s_\-.]+/).filter(Boolean);
+  if (asciiParts.length >= 2 && /^[A-Za-z0-9]/.test(asciiParts[0]) && /^[A-Za-z0-9]/.test(asciiParts[1])) {
+    return `${asciiParts[0][0]}${asciiParts[1][0]}`.toUpperCase();
+  }
+  if (/^[A-Za-z0-9]+/.test(clean)) {
+    return clean.slice(0, 2).toUpperCase();
+  }
+  return Array.from(clean)[0] || 'P';
+}
+
+function restoreDefaultIdeLayout() {
+  filesDockSide.value = 'right';
+  localStorage.setItem('pacer.filesDockSide', 'right');
+  leftTool.value = 'database';
+  rightTool.value = viewportWidth.value >= 1180 ? 'files' : null;
+  leftWidth.value = 252;
+  rightWidth.value = 268;
+  bottomHeight.value = 260;
+  setBottomVisible(true);
+  setEditorCollapsed(false);
+  setStatus('已恢复 OpenIDEA 默认三栏工作台布局');
+}
+
+const stripeMoreMenuItems = computed<ActionMenuEntry[]>(() => [
+  { kind: 'header', label: '侧边工具窗口' },
+  {
+    id: 'tw-db',
+    label: t('toolDatabase'),
+    icon: 'database',
+    checked: leftTool.value === 'database',
+    shortcut: keymap.getDisplay('toggleDbPanel'),
+    run: () => {
+      leftTool.value = leftTool.value === 'database' ? null : 'database';
+    },
+  },
+  {
+    id: 'tw-files',
+    label: '项目脚本文件夹',
+    icon: 'folder',
+    checked:
+      (filesDockSide.value === 'right' && rightTool.value === 'files') ||
+      (filesDockSide.value === 'left' && leftTool.value === 'files'),
+    shortcut: keymap.getDisplay('toggleFilesPanel'),
+    run: () => toggleFilesPanel(),
+  },
+  {
+    id: 'tw-structure',
+    label: t('toolStructure'),
+    icon: 'structure',
+    checked: rightTool.value === 'structure',
+    shortcut: keymap.getDisplay('toggleStructurePanel'),
+    run: () => {
+      rightTool.value = rightTool.value === 'structure' ? null : 'structure';
+    },
+  },
+  {
+    id: 'tw-snippets',
+    label: t('toolSnippets'),
+    icon: 'snippets',
+    checked: leftTool.value === 'snippets',
+    run: () => {
+      leftTool.value = leftTool.value === 'snippets' ? null : 'snippets';
+    },
+  },
+  {
+    id: 'tw-extensions',
+    label: t('toolExtensions'),
+    icon: 'extensions',
+    checked: rightTool.value === 'extensions',
+    run: () => {
+      rightTool.value = rightTool.value === 'extensions' ? null : 'extensions';
+    },
+  },
+  { kind: 'separator' },
+  { kind: 'header', label: '底部服务窗口' },
+  {
+    id: 'tw-result',
+    label: '结果集',
+    icon: 'services',
+    checked: bottomVisible.value && activeServiceTab.value === 'result',
+    shortcut: keymap.getDisplay('toggleBottomPanel'),
+    run: () => openServiceTab('result'),
+  },
+  {
+    id: 'tw-output',
+    label: '控制台输出',
+    checked: bottomVisible.value && activeServiceTab.value === 'output',
+    run: () => openServiceTab('output'),
+  },
+  {
+    id: 'tw-history',
+    label: '执行历史',
+    icon: 'history',
+    checked: bottomVisible.value && activeServiceTab.value === 'history',
+    run: () => openServiceTab('history'),
+  },
+  {
+    id: 'tw-problems',
+    label: 'SQL 静态检查',
+    icon: 'warning',
+    checked: bottomVisible.value && activeServiceTab.value === 'problems',
+    run: () => openServiceTab('problems'),
+  },
+  { kind: 'separator' },
+  { kind: 'header', label: '工具与布局' },
+  {
+    id: 'tw-mcp',
+    label: 'AI MCP 服务与策略...',
+    icon: 'sparkle',
+    badge: mcpStatus.value?.running ? '运行中' : undefined,
+    run: () => openMcpServerModal(),
+  },
+  {
+    id: 'tw-drivers',
+    label: '本地驱动目录 (JDBC / ODBC)...',
+    icon: 'sliders',
+    run: () => openLocalDriversModal(null),
+  },
+  {
+    id: 'tw-reset',
+    label: '恢复默认工作台布局',
+    icon: 'refresh',
+    run: () => restoreDefaultIdeLayout(),
+  },
+]);
+
+const tabMoreMenuItems = computed<ActionMenuEntry[]>(() => [
+  { kind: 'header', label: '控制台与标签页' },
+  {
+    id: 'tab-new-console',
+    label: t('newConsole'),
+    icon: 'plus',
+    shortcut: keymap.getDisplay('newConsole'),
+    run: () => createNewConsoleTab(''),
+  },
+  {
+    id: 'tab-open-file',
+    label: t('openFile'),
+    icon: 'folder',
+    shortcut: keymap.getDisplay('openFile'),
+    run: () => void openFileFromDialog(),
+  },
+  {
+    id: 'tab-save',
+    label: t('saveFile'),
+    icon: 'save',
+    shortcut: keymap.getDisplay('saveFile'),
+    disabled: !activeTab.value,
+    run: () => void saveActiveTab(false),
+  },
+  { kind: 'separator' },
+  {
+    id: 'tab-split',
+    label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比',
+    icon: 'split',
+    checked: Boolean(splitTab.value),
+    run: () => toggleSplitEditor(),
+  },
+  {
+    id: 'tab-demo-md',
+    label: t('openDemoMd'),
+    icon: 'file-md',
+    run: () => void openDemoMarkdownHandbook(),
+  },
+  {
+    id: 'tab-collapse',
+    label: editorCollapsed.value ? '展开 SQL 编辑器' : '收起 SQL 编辑器',
+    icon: 'hide',
+    run: () => toggleEditorMinimize(),
+  },
+  { kind: 'separator' },
+  {
+    id: 'tab-close-cur',
+    label: '关闭当前标签页',
+    shortcut: keymap.getDisplay('closeTab'),
+    disabled: !activeTab.value,
+    run: () => {
+      if (activeTab.value) closeEditorTab(activeTab.value.id);
+    },
+  },
+]);
+
+const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() => {
+  const tab = activeTab.value;
+  const items: ActionMenuEntry[] = [
+    { kind: 'header', label: '脚本与分屏' },
+    {
+      id: 'subbar-archive',
+      label: '存入 SQL / 文档...',
+      icon: 'archive',
+      disabled: !tab,
+      run: () => handleArchiveEditorSql(),
+    },
+    {
+      id: 'subbar-split',
+      label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比',
+      icon: 'split',
+      checked: Boolean(splitTab.value),
+      run: () => toggleSplitEditor(),
+    },
+  ];
+  if (tab && (tab.path || consoleScratchPaths[tab.id])) {
+    items.push({
+      id: 'subbar-locate',
+      label: '在项目脚本树中定位当前文件',
+      icon: 'locate',
+      run: () => void locateFileInTreeByPath(tab.path || consoleScratchPaths[tab.id]),
+    });
+  }
+  if (astAnalysis.value) {
+    const warnCnt = astAnalysis.value.statements.reduce((a, s) => a + s.warnings.length, 0);
+    items.push(
+      { kind: 'separator' },
+      { kind: 'header', label: 'SQL 检查与诊断' },
+      {
+        id: 'subbar-ast',
+        label: 'SQL 静态检查详情',
+        icon: 'warning',
+        badge: warnCnt > 0 ? `${astAnalysis.value.overallKind} · ${warnCnt}` : astAnalysis.value.overallKind,
+        run: () => openServiceTab('problems'),
+      },
+    );
+  }
+  if (canUseGovernanceActions.value && !isMarkdownTab.value) {
+    items.push(
+      { kind: 'separator' },
+      { kind: 'header', label: '企业治理与工单' },
+      {
+        id: 'subbar-gov-audit',
+        label: pacerQuickAuditing.value ? '校验中...' : '服务端规则校验 SQL',
+        icon: 'sparkle',
+        disabled: busy.value || pacerQuickAuditing.value || !tab,
+        run: () => void handleQuickServerAuditSql(),
+      },
+      {
+        id: 'subbar-gov-ticket',
+        label: '打开完整 SQL 工单表单...',
+        icon: 'external',
+        disabled: busy.value || !tab,
+        run: () => openPacerTicketSubmit(),
+      },
+    );
+  }
+  return items;
+});
 const showDemoManual = ref<boolean>(localStorage.getItem('pacer.hideDemoManual') !== '1');
 const editorFontSize = ref<number>(
   Math.max(11, Math.min(22, Number(localStorage.getItem('pacer.editorFontSize')) || 13)),
@@ -8360,6 +8617,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
 
 function onGlobalClick() {
   openMenu.value = null;
+  mainMenuBarVisible.value = false;
   tabCtxMenu.visible = false;
 }
 
@@ -8881,6 +9139,7 @@ onBeforeUnmount(() => {
       'is-tablet': isTabletViewport,
       'is-phone': isPhoneViewport,
     }"
+    :style="{ '--project-color': activeProject?.color || 'var(--accent)' }"
     :data-mobile-pane="mobilePane"
   >
     <div
@@ -8900,25 +9159,79 @@ onBeforeUnmount(() => {
       </button>
       <button class="pacer-toast-close" title="关闭提示" @click="toastNotice = null">×</button>
     </div>
-    <!-- ==================== 1. Top Unified Apple Toolbar ==================== -->
+    <!-- ==================== 1. Top OpenIDEA Main Toolbar (40px Quiet Frame Bar) ==================== -->
     <header class="ide-header">
       <div class="header-left">
-        <div class="brand-mark" :title="t('appSubtitle')">
-          <span>{{ t('appTitle') }}</span>
-        </div>
-
-        <span class="header-divider" />
-
         <button
-          class="header-toggle-btn"
-          :class="{ active: leftTool !== null }"
-          :title="leftTool !== null ? '收起左侧栏' : '展开左侧栏'"
-          @click="toggleLeftSidebar"
+          type="button"
+          class="oi-icon-btn md"
+          :class="{ active: mainMenuBarVisible }"
+          title="主菜单（文件 / 编辑 / 数据库 / 工具 / 帮助）"
+          aria-label="主菜单"
+          :aria-expanded="mainMenuBarVisible"
+          @click.stop="mainMenuBarVisible = !mainMenuBarVisible; if (!mainMenuBarVisible) openMenu = null"
         >
-          侧栏
+          <IdeIcon name="menu" :size="16" />
         </button>
 
-        <nav class="menu-bar" @click.stop>
+        <!-- Compact Project Monogram Badge & Switcher (OpenIDEA style) -->
+        <div class="menu-trigger" @click.stop>
+          <button
+            type="button"
+            class="oi-toolbar-widget"
+            :class="{ open: openMenu === 'project' }"
+            :title="`工作区项目：${activeProject?.name || '默认项目'}${activeProject?.description ? ` · ${activeProject.description}` : ''}`"
+            @click="openMenu = openMenu === 'project' ? null : 'project'"
+          >
+            <span
+              class="oi-project-avatar"
+              :style="{ background: activeProject?.color || 'var(--accent)' }"
+            >
+              {{ projectMonogram(activeProject?.name) }}
+            </span>
+            <span class="oi-toolbar-widget-label">{{ activeProject?.name || '默认项目' }}</span>
+            <span class="oi-toolbar-caret">▾</span>
+          </button>
+
+          <div v-if="openMenu === 'project'" class="dropdown-menu" style="min-width: 245px">
+            <div class="oi-menu-section">切换工作区项目</div>
+            <button
+              v-for="proj in projects"
+              :key="proj.id"
+              class="dropdown-item"
+              @click="selectProject(proj.id)"
+            >
+              <span style="display: inline-flex; align-items: center; gap: 7px; min-width: 0">
+                <span
+                  class="oi-project-avatar sm"
+                  :style="{ background: proj.color || 'var(--accent)' }"
+                >
+                  {{ projectMonogram(proj.name) }}
+                </span>
+                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ proj.name }}
+                </span>
+              </span>
+              <span class="shortcut-hint">
+                {{ connectionsInProjectById(proj.id).length }} 库
+                {{ proj.id === activeProjectId ? '✓' : '' }}
+              </span>
+            </button>
+            <div class="dropdown-sep" />
+            <button class="dropdown-item" @click="openMenu = null; openProjectModal(null)">
+              <span>{{ t('newProject') }}</span>
+            </button>
+            <button
+              v-if="activeProject"
+              class="dropdown-item"
+              @click="openMenu = null; openProjectModal(activeProject)"
+            >
+              <span>{{ t('manageProject') }}</span>
+            </button>
+          </div>
+        </div>
+
+        <nav v-if="mainMenuBarVisible" class="menu-bar" @click.stop>
           <!-- 文件 -->
           <div class="menu-trigger">
             <button
@@ -9257,7 +9570,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.14' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.15' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -9275,70 +9588,17 @@ onBeforeUnmount(() => {
         </nav>
       </div>
 
-      <!-- Centered Apple Floating Context & Run Capsule -->
+      <!-- Quiet Flat Execution Context & Run Actions (OpenIDEA Main Toolbar) -->
       <div class="header-center">
-        <div class="run-widget">
-          <div class="menu-trigger" @click.stop>
-            <button
-              class="project-switcher in-run-widget"
-              :title="`工作区项目：${activeProject?.name || '默认项目'}${activeProject?.description ? ` · ${activeProject.description}` : ''}`"
-              @click="openMenu = openMenu === 'project' ? null : 'project'"
-            >
-              <span
-                class="project-dot"
-                :style="{ background: activeProject?.color || 'var(--accent)' }"
-              />
-              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                {{ activeProject?.name || '默认项目' }}
-              </span>
-              <span style="opacity: 0.55; font-size: 10px">▾</span>
-            </button>
-
-            <div v-if="openMenu === 'project'" class="dropdown-menu" style="min-width: 245px">
-              <div style="padding: 4px 10px; font-size: 11px; color: var(--text-muted)">
-                切换工作区项目
-              </div>
-              <button
-                v-for="proj in projects"
-                :key="proj.id"
-                class="dropdown-item"
-                @click="selectProject(proj.id)"
-              >
-                <span style="display: inline-flex; align-items: center; gap: 7px; min-width: 0">
-                  <span class="project-dot" :style="{ background: proj.color || 'var(--accent)' }" />
-                  <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                    {{ proj.name }}
-                  </span>
-                </span>
-                <span class="shortcut-hint">
-                  {{ connectionsInProjectById(proj.id).length }} 库
-                  {{ proj.id === activeProjectId ? '✓' : '' }}
-                </span>
-              </button>
-              <div class="dropdown-sep" />
-              <button class="dropdown-item" @click="openMenu = null; openProjectModal(null)">
-                <span>{{ t('newProject') }}</span>
-              </button>
-              <button
-                v-if="activeProject"
-                class="dropdown-item"
-                @click="openMenu = null; openProjectModal(activeProject)"
-              >
-                <span>{{ t('manageProject') }}</span>
-              </button>
-            </div>
-          </div>
-
-          <span class="run-widget-sep" />
-
+        <div class="oi-toolbar-flat-group">
           <span
             v-if="activeProfile"
             class="conn-status-dot"
             :class="connHealthByProfile[activeProfile.id]?.status ?? 'unknown'"
-            style="margin-left: 5px"
             :title="connHealthTooltip(activeProfile)"
           />
           <select
+            class="oi-toolbar-select"
             :value="activeProfile?.id ?? ''"
             title="执行数据源（按左侧项目树分组展示全部数据源）"
             @change="handleProfileSelectChange(($event.target as HTMLSelectElement).value)"
@@ -9362,9 +9622,8 @@ onBeforeUnmount(() => {
             </template>
           </select>
 
-          <span class="run-widget-sep" />
-
           <select
+            class="oi-toolbar-select schema"
             :value="activeTab?.dbName || selectedDbName"
             title="当前执行数据库 / Schema（打开本地文件时自动记住并恢复）"
             @change="handleDbSelectChange(($event.target as HTMLSelectElement).value)"
@@ -9384,41 +9643,38 @@ onBeforeUnmount(() => {
             </option>
           </select>
 
-          <span class="run-widget-sep" />
+          <span class="oi-toolbar-sep" />
 
           <button
-            class="icon-btn run-btn"
+            type="button"
+            class="oi-icon-btn md oi-run-play-btn"
             :disabled="busy || !activeProfile || !activeTab"
             :title="`${activeTab?.cursor.selectedText.trim() ? t('runSelected') : t('runCurrent')} (${keymap.getDisplay('runCurrent')})`"
+            :aria-label="t('runCurrent')"
             @click="runActiveEditor(false)"
           >
-            <span>
-              {{
-                activeTab?.cursor.selectedText.trim()
-                  ? locale === 'zh-CN'
-                    ? '执行选中'
-                    : 'Run Sel'
-                  : t('runShort')
-              }}
-            </span>
+            <IdeIcon name="play-outline" :size="16" />
           </button>
 
           <button
-            class="icon-btn compact"
+            type="button"
+            class="oi-icon-btn md"
             :disabled="busy || !activeProfile || !activeTab"
             :title="`${t('runAll')} (${keymap.getDisplay('runAll')})`"
+            :aria-label="t('runAll')"
             @click="runActiveEditor(true)"
           >
-            全部
+            <IdeIcon name="play-all" :size="15" />
           </button>
 
           <button
             v-if="queryExecuting"
+            type="button"
             class="icon-btn btn-stop-query"
             :title="`停止正在执行的查询 (${keymap.getDisplay('cancelQuery')})`"
             @click="handleCancelRunningQuery"
           >
-            <span>停止</span>
+            <IdeIcon name="stop" :size="12" />
             <span style="font-family: var(--font-mono)">{{ (queryElapsedMs / 1000).toFixed(1) }}s</span>
           </button>
         </div>
@@ -9478,19 +9734,20 @@ onBeforeUnmount(() => {
           </button>
         </template>
 
-        <!-- Unified Workspace Tools Popover (AI MCP, Local Drivers, Plugins, Theme & Language) -->
+        <!-- Unified Workspace Tools Popover (Settings Gear ⚙ — OpenIDEA Main Toolbar) -->
         <div class="menu-trigger" @click.stop>
           <button
-            class="header-toggle-btn"
+            type="button"
+            class="oi-icon-btn md"
             :class="{ active: openMenu === 'workspace-tools' || mcpStatus?.running }"
             aria-haspopup="menu"
             :aria-expanded="openMenu === 'workspace-tools'"
+            aria-label="工作台与外观设置"
             title="工作台扩展与外观设置（AI MCP、本地驱动、插件中心、主题与语言）"
             @click="openMenu = openMenu === 'workspace-tools' ? null : 'workspace-tools'"
           >
-            <span v-if="mcpStatus?.running" class="pacer-online-dot" title="AI MCP 服务运行中" />
-            <span>工作台</span>
-            <span style="opacity: 0.55; font-size: 10px">▾</span>
+            <IdeIcon name="gear" :size="16" />
+            <span v-if="mcpStatus?.running" class="oi-dot-indicator" title="AI MCP 服务运行中" />
           </button>
           <div
             v-if="openMenu === 'workspace-tools'"
@@ -9577,20 +9834,13 @@ onBeforeUnmount(() => {
         </div>
 
         <button
-          class="header-toggle-btn"
+          type="button"
+          class="oi-icon-btn md"
           :title="`随处搜索 (双击 Shift / ${keymap.getDisplay('searchEverywhere')})`"
+          aria-label="随处搜索"
           @click="activeModal = 'search'"
         >
-          搜索
-        </button>
-
-        <button
-          class="header-toggle-btn"
-          :class="{ active: rightTool !== null }"
-          :title="rightTool !== null ? '收起右侧项目脚本与检查器面板' : '展开右侧项目脚本与检查器面板'"
-          @click="toggleRightInspector"
-        >
-          右侧栏
+          <IdeIcon name="search" :size="16" />
         </button>
 
         <button
@@ -9598,48 +9848,113 @@ onBeforeUnmount(() => {
           :title="`打开数据源与连接配置 (${keymap.getDisplay('openDataSources')})`"
           @click="openConnectionModal(null)"
         >
+          <IdeIcon name="plus" :size="13" />
           <span>{{ t('newConnection') }}</span>
         </button>
       </div>
     </header>
 
-    <!-- ==================== 2. IDE Main Body (Apple Sidebar + Workspace) ==================== -->
+    <!-- ==================== 2. IDE Main Body (OpenIDEA Islands + Tool Window Stripes) ==================== -->
     <div class="ide-body">
-      <!-- Left Sidebar with Native Segmented Switcher (No Vertical Icon Rail) -->
+      <!-- Left Vertical Tool Window Stripe (OpenIDEA Signature Rail) -->
+      <aside class="oi-stripe oi-stripe-left" aria-label="左侧工具窗口栏">
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: leftTool === 'database' }"
+          :title="`${t('toolDatabase')} (${keymap.getDisplay('toggleDbPanel')})`"
+          :aria-label="t('toolDatabase')"
+          :aria-pressed="leftTool === 'database'"
+          @click="leftTool = leftTool === 'database' ? null : 'database'"
+        >
+          <IdeIcon name="database" :size="17" />
+          <span v-if="connections.length > 0" class="oi-stripe-badge">{{ connections.length }}</span>
+        </button>
+        <button
+          v-if="filesDockSide === 'left'"
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: leftTool === 'files' }"
+          :title="`项目脚本文件夹 (${keymap.getDisplay('toggleFilesPanel')})`"
+          aria-label="项目脚本"
+          :aria-pressed="leftTool === 'files'"
+          @click="leftTool = leftTool === 'files' ? null : 'files'"
+        >
+          <IdeIcon name="folder" :size="17" />
+        </button>
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: leftTool === 'snippets' }"
+          :title="t('toolSnippets')"
+          :aria-label="t('toolSnippets')"
+          :aria-pressed="leftTool === 'snippets'"
+          @click="leftTool = leftTool === 'snippets' ? null : 'snippets'"
+        >
+          <IdeIcon name="snippets" :size="17" />
+        </button>
+        <button
+          ref="stripeMoreBtnRef"
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: stripeMoreOpen }"
+          title="更多工具窗口与布局..."
+          aria-label="更多工具窗口"
+          aria-haspopup="menu"
+          :aria-expanded="stripeMoreOpen"
+          @click.stop="stripeMoreOpen = !stripeMoreOpen"
+        >
+          <IdeIcon name="more-horizontal" :size="17" />
+        </button>
+        <ActionMenu
+          :open="stripeMoreOpen"
+          :anchor-el="stripeMoreBtnRef"
+          align="start"
+          title="工具窗口"
+          :items="stripeMoreMenuItems"
+          :min-width="228"
+          @close="stripeMoreOpen = false"
+        />
+        <div class="oi-stripe-spacer" />
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: bottomVisible && (activeServiceTab === 'result' || activeServiceTab === 'output') }"
+          :title="`结果集与控制台 (${keymap.getDisplay('toggleBottomPanel')})`"
+          aria-label="结果集与控制台"
+          :aria-pressed="bottomVisible"
+          @click="toggleBottomMinimize"
+        >
+          <IdeIcon name="services" :size="17" />
+        </button>
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: bottomVisible && activeServiceTab === 'problems' }"
+          title="SQL 静态检查与问题"
+          aria-label="SQL 静态检查"
+          @click="handleSelectServiceTab('problems')"
+        >
+          <IdeIcon name="warning" :size="16" />
+        </button>
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: bottomVisible && activeServiceTab === 'history' }"
+          title="SQL 执行历史"
+          aria-label="执行历史"
+          @click="handleSelectServiceTab('history')"
+        >
+          <IdeIcon name="history" :size="16" />
+        </button>
+      </aside>
+
+      <!-- Left Tool Window Island -->
       <section
         v-if="leftTool !== null"
-        class="tool-window left"
+        class="tool-window left oi-island"
         :style="{ width: `${leftWidth}px` }"
       >
-        <div class="sidebar-switcher-bar">
-          <div class="apple-segmented">
-            <button
-              class="apple-seg-btn"
-              :class="{ active: leftTool === 'database' }"
-              :title="`${t('toolDatabase')} (${keymap.getDisplay('toggleDbPanel')})`"
-              @click="leftTool = 'database'"
-            >
-              数据库<span v-if="connections.length > 0" class="sidebar-count-badge">{{ connections.length }}</span>
-            </button>
-            <button
-              v-if="filesDockSide === 'left'"
-              class="apple-seg-btn"
-              :class="{ active: leftTool === 'files' }"
-              :title="`${t('toolFiles')} (${keymap.getDisplay('toggleFilesPanel')})`"
-              @click="leftTool = 'files'"
-            >
-              文件
-            </button>
-            <button
-              class="apple-seg-btn"
-              :class="{ active: leftTool === 'snippets' }"
-              :title="t('toolSnippets')"
-              @click="leftTool = 'snippets'"
-            >
-              片段
-            </button>
-          </div>
-        </div>
 
         <DatabaseTree
           v-if="leftTool === 'database'"
@@ -9954,10 +10269,11 @@ onBeforeUnmount(() => {
         @mousedown="startResize('left', $event)"
       />
 
-      <!-- ==================== Center Editor + Services Split ==================== -->
+      <!-- ==================== Center Editor + Services Islands ==================== -->
       <main class="center-col">
         <RedisWorkspace
           v-if="isRedisVisualActive && activeProfile"
+          class="oi-island"
           :profile="activeProfile"
           :db-name="activeTab?.dbName || selectedDbName || 'db0'"
           :databases="databasesByProfile[activeProfile.id] ?? []"
@@ -9971,7 +10287,9 @@ onBeforeUnmount(() => {
           @copy-text="copyText"
         />
         <template v-else>
-        <!-- Multi-tab Bar (Apple Safari-Style Capsule Tabs) -->
+        <!-- Editor Island -->
+        <div class="editor-island oi-island" :class="{ collapsed: editorCollapsed }">
+        <!-- Multi-tab Bar (OpenIDEA Islands Tabs) -->
         <div class="editor-tabs-bar">
           <div
             v-for="tab in tabs"
@@ -9989,6 +10307,9 @@ onBeforeUnmount(() => {
             @contextmenu.prevent="openTabContextMenu($event, tab)"
             @auxclick.middle.prevent="closeEditorTab(tab.id)"
           >
+            <span class="oi-tab-icon" :class="tab.fileKind === 'markdown' ? 'is-md' : 'is-sql'">
+              <IdeIcon :name="tab.fileKind === 'markdown' ? 'file-md' : 'file-sql'" :size="13" />
+            </span>
             <span>{{ tab.title }}</span>
             <span v-if="isTabDirty(tab)" class="dirty-dot" title="未保存更改" />
             <button
@@ -10005,31 +10326,14 @@ onBeforeUnmount(() => {
           </div>
 
           <button
-            class="icon-btn compact"
+            type="button"
+            class="oi-icon-btn"
             :title="`${t('newConsole')} (${keymap.getDisplay('newConsole')})`"
+            aria-label="新建查询控制台"
             @click="createNewConsoleTab('')"
           >
-            + 新建
+            <IdeIcon name="plus" :size="14" />
           </button>
-          <button
-            class="icon-btn compact"
-            :title="`${t('openFile')} (${keymap.getDisplay('openFile')})`"
-            @click="openFileFromDialog"
-          >
-            打开
-          </button>
-          <span v-if="showDemoManual" class="demo-chip">
-            <button :title="t('openDemoMd')" @click="openDemoMarkdownHandbook">
-              <span>示例手册</span>
-            </button>
-            <button
-              :title="t('hideDemoManual')"
-              style="opacity: 0.65; font-weight: 600"
-              @click.stop="setShowDemoManual(false)"
-            >
-              ×
-            </button>
-          </span>
 
           <div class="editor-tabs-win-controls">
             <button
@@ -10041,17 +10345,36 @@ onBeforeUnmount(() => {
               Redis 可视化
             </button>
             <button
-              class="icon-btn compact"
-              :class="{ active: editorCollapsed }"
-              :title="
-                editorCollapsed
-                  ? '展开 SQL 查询控制台编辑器'
-                  : '收起 SQL 查询控制台编辑器（下方结果集/输出将自动占满空间）'
-              "
-              @click="toggleEditorMinimize"
+              type="button"
+              class="oi-icon-btn"
+              :class="{ active: Boolean(splitTab) }"
+              :title="splitTab ? '关闭右侧分屏对比' : '开启右侧分屏对比'"
+              aria-label="切换分屏对比"
+              @click="toggleSplitEditor"
             >
-              {{ editorCollapsed ? '展开' : '收起' }}
+              <IdeIcon name="split" :size="15" />
             </button>
+            <button
+              ref="tabMoreBtnRef"
+              type="button"
+              class="oi-icon-btn"
+              :class="{ active: tabMoreOpen }"
+              title="编辑器标签与视图更多操作"
+              aria-label="编辑器更多选项"
+              aria-haspopup="menu"
+              :aria-expanded="tabMoreOpen"
+              @click.stop="tabMoreOpen = !tabMoreOpen"
+            >
+              <IdeIcon name="more-vertical" :size="15" />
+            </button>
+            <ActionMenu
+              :open="tabMoreOpen"
+              :anchor-el="tabMoreBtnRef"
+              align="end"
+              :items="tabMoreMenuItems"
+              :min-width="214"
+              @close="tabMoreOpen = false"
+            />
           </div>
         </div>
 
@@ -10128,14 +10451,26 @@ onBeforeUnmount(() => {
 
             <template v-else-if="!activeTab.cursor.selectedText.trim()">
               <button
-                class="subbar-run-btn"
+                type="button"
+                class="oi-icon-btn oi-run-play-btn"
                 :disabled="busy || !activeProfile"
                 :title="`${t('runCurrent')} (${keymap.getDisplay('runCurrent')})`"
+                :aria-label="t('runCurrent')"
                 @click="runActiveEditor(false)"
               >
-                <span>▶</span>
-                <span>{{ t('runShort') }}</span>
+                <IdeIcon name="play-outline" :size="15" />
               </button>
+              <button
+                type="button"
+                class="oi-icon-btn"
+                :disabled="busy || !activeProfile"
+                :title="`${t('runAll')} (${keymap.getDisplay('runAll')})`"
+                :aria-label="t('runAll')"
+                @click="runActiveEditor(true)"
+              >
+                <IdeIcon name="play-all" :size="14" />
+              </button>
+              <span class="oi-subbar-sep" />
               <span
                 class="subbar-path-hint"
                 :title="formatSubbarPathTitle(activeTab)"
@@ -10148,8 +10483,7 @@ onBeforeUnmount(() => {
           <div class="subbar-group subbar-right" role="toolbar" aria-label="编辑器快捷操作">
             <button
               v-if="canUseGovernanceActions && !isMarkdownTab"
-              class="btn btn-sm"
-              style="color: var(--accent); border-color: rgba(0, 122, 255, 0.34); background: var(--accent-soft)"
+              class="oi-chip-btn is-accent"
               :disabled="busy || pacerOneClickSubmitting || !activeTab"
               :title="
                 activeCustomGovernancePlugin
@@ -10163,32 +10497,37 @@ onBeforeUnmount(() => {
 
             <button
               v-if="!isMarkdownTab"
-              class="icon-btn compact"
+              type="button"
+              class="oi-icon-btn"
               :disabled="busy || !activeTab"
               :title="`${t('formatSql')} (${keymap.getDisplay('formatSql')})`"
+              :aria-label="t('formatSql')"
               @click="formatActiveSql"
             >
-              格式化
+              <IdeIcon name="format" :size="15" />
             </button>
 
             <div class="explain-split-wrap" @click.stop>
               <button
-                class="btn btn-sm explain-gen-btn"
+                type="button"
+                class="oi-icon-btn"
                 :disabled="busy || !activeTab"
                 :title="`按当前数据源方言 (${activeExplainMeta.dialectLabel}) 在新控制台生成对应执行计划 SQL`"
+                aria-label="生成执行计划"
                 @click="handleGenerateExplainPlan('standard', 'new-console')"
               >
-                <span>执行计划</span>
-                <span class="explain-dialect-tag">{{ activeExplainMeta.dialectLabel }}</span>
+                <IdeIcon name="plan" :size="15" />
               </button>
               <button
-                class="btn btn-sm explain-gen-caret"
-                :class="{ open: openMenu === 'explain-plan' }"
+                type="button"
+                class="oi-icon-btn xs"
+                :class="{ active: openMenu === 'explain-plan' }"
                 :disabled="busy || !activeTab"
                 title="选择执行计划模式（标准 / ANALYZE / 详细 / 插入当前编辑器 / 直接执行）"
+                aria-label="选择执行计划模式"
                 @click="openMenu = openMenu === 'explain-plan' ? null : 'explain-plan'"
               >
-                ▾
+                <span style="font-size: 10px">▾</span>
               </button>
               <div
                 v-if="openMenu === 'explain-plan'"
@@ -10319,96 +10658,43 @@ onBeforeUnmount(() => {
             </div>
 
             <button
-              class="btn btn-sm"
+              type="button"
+              class="oi-icon-btn"
+              :class="{ active: isTabDirty(activeTab) }"
               :disabled="!isTabDirty(activeTab) && Boolean(activeTab.path)"
+              :title="`${t('btnSave')} (${keymap.getDisplay('saveFile')})`"
+              :aria-label="t('btnSave')"
               @click="saveActiveTab(false)"
             >
-              {{ t('btnSave') }}
+              <IdeIcon name="save" :size="15" />
             </button>
 
-            <div class="menu-trigger" @click.stop>
-              <button
-                type="button"
-                class="icon-btn compact subbar-more-btn"
-                :class="{ active: openMenu === 'subbar-more' || Boolean(splitTab) }"
-                aria-label="更多编辑器操作"
-                aria-haspopup="menu"
-                :aria-expanded="openMenu === 'subbar-more'"
-                title="更多编辑器操作（存入文档、分屏对比、定位文件、SQL 静态检查）"
-                @click="openMenu = openMenu === 'subbar-more' ? null : 'subbar-more'"
-              >
-                <span>···</span>
-                <span
-                  v-if="astAnalysis && astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
-                  class="subbar-warn-dot"
-                  title="存在 SQL 静态检查提示"
-                />
-              </button>
-              <div
-                v-if="openMenu === 'subbar-more'"
-                class="dropdown-menu align-right"
-                style="min-width: 220px"
-              >
-                <button
-                  class="dropdown-item"
-                  :disabled="!activeTab"
-                  @click="openMenu = null; handleArchiveEditorSql()"
-                >
-                  <span>存入 SQL / 文档...</span>
-                </button>
-                <button
-                  class="dropdown-item"
-                  @click="openMenu = null; toggleSplitEditor()"
-                >
-                  <span>{{ splitTab ? '关闭右侧分屏对比' : '开启右侧分屏对比' }}</span>
-                  <span v-if="splitTab" class="shortcut-hint">✓</span>
-                </button>
-                <button
-                  v-if="activeTab.path || consoleScratchPaths[activeTab.id]"
-                  class="dropdown-item"
-                  @click="
-                    openMenu = null;
-                    locateFileInTreeByPath(activeTab.path || consoleScratchPaths[activeTab.id]);
-                  "
-                >
-                  <span>在文件树中定位当前文件</span>
-                </button>
-                <template v-if="astAnalysis">
-                  <div class="dropdown-sep" />
-                  <button
-                    class="dropdown-item"
-                    @click="openMenu = null; openServiceTab('problems')"
-                  >
-                    <span>SQL 静态检查详情</span>
-                    <span class="shortcut-hint">
-                      {{ astAnalysis.overallKind }}
-                      <template
-                        v-if="astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
-                      >
-                        · {{ astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) }} 提示
-                      </template>
-                    </span>
-                  </button>
-                </template>
-                <template v-if="canUseGovernanceActions && !isMarkdownTab">
-                  <div class="dropdown-sep" />
-                  <button
-                    class="dropdown-item"
-                    :disabled="busy || pacerQuickAuditing || !activeTab"
-                    @click="openMenu = null; handleQuickServerAuditSql()"
-                  >
-                    <span>{{ pacerQuickAuditing ? '校验中...' : '服务端规则校验 SQL' }}</span>
-                  </button>
-                  <button
-                    class="dropdown-item"
-                    :disabled="busy || !activeTab"
-                    @click="openMenu = null; openPacerTicketSubmit()"
-                  >
-                    <span>打开完整 SQL 工单表单...</span>
-                  </button>
-                </template>
-              </div>
-            </div>
+            <button
+              ref="subbarMoreBtnRef"
+              type="button"
+              class="oi-icon-btn subbar-more-btn"
+              :class="{ active: openMenu === 'subbar-more' || Boolean(splitTab) }"
+              aria-label="更多编辑器操作"
+              aria-haspopup="menu"
+              :aria-expanded="openMenu === 'subbar-more'"
+              title="更多编辑器操作（存入文档、分屏对比、定位文件、SQL 静态检查）"
+              @click.stop="openMenu = openMenu === 'subbar-more' ? null : 'subbar-more'"
+            >
+              <IdeIcon name="more-horizontal" :size="15" />
+              <span
+                v-if="astAnalysis && astAnalysis.statements.reduce((a, s) => a + s.warnings.length, 0) > 0"
+                class="subbar-warn-dot"
+                title="存在 SQL 静态检查提示"
+              />
+            </button>
+            <ActionMenu
+              :open="openMenu === 'subbar-more'"
+              :anchor-el="subbarMoreBtnRef"
+              align="end"
+              :items="subbarMoreMenuItems"
+              :min-width="224"
+              @close="openMenu = null"
+            />
           </div>
         </div>
 
@@ -10673,6 +10959,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+        </div>
 
         <!-- Horizontal Resizer -->
         <div
@@ -10682,9 +10969,9 @@ onBeforeUnmount(() => {
           @mousedown="startResize('bottom', $event)"
         />
 
-        <!-- Bottom Services / Result Grid Panel (Dock header stays accessible when minimized) -->
+        <!-- Bottom Services / Result Grid Island -->
         <section
-          class="services-panel"
+          class="services-panel oi-island"
           :class="{
             minimized: !bottomVisible,
             maximized: bottomVisible && editorCollapsed,
@@ -10756,41 +11043,12 @@ onBeforeUnmount(() => {
         @mousedown="startResize('right', $event)"
       />
 
-      <!-- Right Inspector Window (Apple Segmented Switcher, No Vertical Icon Rail) -->
+      <!-- Right Tool Window Island -->
       <section
         v-if="rightTool !== null"
-        class="tool-window right"
+        class="tool-window right oi-island"
         :style="{ width: `${rightWidth}px` }"
       >
-        <div class="sidebar-switcher-bar">
-          <div class="apple-segmented">
-            <button
-              v-if="filesDockSide === 'right'"
-              class="apple-seg-btn"
-              :class="{ active: rightTool === 'files' }"
-              :title="`项目脚本文件夹 (${keymap.getDisplay('toggleFilesPanel')})`"
-              @click="rightTool = 'files'"
-            >
-              项目脚本
-            </button>
-            <button
-              class="apple-seg-btn"
-              :class="{ active: rightTool === 'structure' }"
-              :title="t('toolStructure')"
-              @click="rightTool = 'structure'"
-            >
-              表结构
-            </button>
-            <button
-              class="apple-seg-btn"
-              :class="{ active: rightTool === 'extensions' }"
-              :title="t('toolExtensions')"
-              @click="rightTool = 'extensions'"
-            >
-              扩展
-            </button>
-          </div>
-        </div>
 
         <FileExplorer
           v-if="rightTool === 'files' && filesDockSide === 'right'"
@@ -10911,11 +11169,13 @@ onBeforeUnmount(() => {
               </button>
               </template>
               <button
-                class="icon-btn compact"
-                title="收起右侧检查器面板"
+                type="button"
+                class="oi-icon-btn"
+                title="隐藏右侧检查器面板"
+                aria-label="隐藏右侧检查器面板"
                 @click="rightTool = null"
               >
-                收起
+                <IdeIcon name="hide" :size="15" />
               </button>
             </div>
           </div>
@@ -11058,18 +11318,22 @@ onBeforeUnmount(() => {
             </span>
             <div class="tw-actions">
               <button
-                class="icon-btn compact"
+                type="button"
+                class="oi-icon-btn"
                 title="重新扫描本地扩展插件"
+                aria-label="刷新扩展插件"
                 @click="refreshLocalPlugins"
               >
-                刷新
+                <IdeIcon name="refresh" :size="15" />
               </button>
               <button
-                class="icon-btn compact"
-                title="收起右侧检查器面板"
+                type="button"
+                class="oi-icon-btn"
+                title="隐藏右侧检查器面板"
+                aria-label="隐藏右侧检查器面板"
                 @click="rightTool = null"
               >
-                收起
+                <IdeIcon name="hide" :size="15" />
               </button>
             </div>
           </div>
@@ -11298,6 +11562,55 @@ onBeforeUnmount(() => {
         </template>
       </section>
 
+      <!-- Right Vertical Tool Window Stripe (OpenIDEA Signature Rail) -->
+      <aside class="oi-stripe oi-stripe-right" aria-label="右侧工具窗口栏">
+        <button
+          v-if="filesDockSide === 'right'"
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: rightTool === 'files' }"
+          :title="`项目脚本文件夹 (${keymap.getDisplay('toggleFilesPanel')})`"
+          aria-label="项目脚本"
+          :aria-pressed="rightTool === 'files'"
+          @click="rightTool = rightTool === 'files' ? null : 'files'"
+        >
+          <IdeIcon name="folder" :size="17" />
+        </button>
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: rightTool === 'structure' }"
+          :title="`${t('toolStructure')} (${keymap.getDisplay('toggleStructurePanel')})`"
+          :aria-label="t('toolStructure')"
+          :aria-pressed="rightTool === 'structure'"
+          @click="rightTool = rightTool === 'structure' ? null : 'structure'"
+        >
+          <IdeIcon name="structure" :size="17" />
+        </button>
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: mcpStatus?.running }"
+          title="AI MCP 服务与安全策略..."
+          aria-label="AI MCP 服务"
+          @click="openMcpServerModal()"
+        >
+          <IdeIcon name="sparkle" :size="16" />
+          <span v-if="mcpStatus?.running" class="oi-dot-indicator" />
+        </button>
+        <button
+          type="button"
+          class="oi-stripe-btn"
+          :class="{ active: rightTool === 'extensions' }"
+          :title="t('toolExtensions')"
+          :aria-label="t('toolExtensions')"
+          :aria-pressed="rightTool === 'extensions'"
+          @click="rightTool = rightTool === 'extensions' ? null : 'extensions'"
+        >
+          <IdeIcon name="extensions" :size="17" />
+        </button>
+      </aside>
+
       <!-- Tablet / Phone Slide-over Backdrop -->
       <div
         v-if="isTabletViewport && (leftTool !== null || rightTool !== null)"
@@ -11394,6 +11707,16 @@ onBeforeUnmount(() => {
         >
           {{ getLocalDriverBadgeInfo(activeProfile)?.label }}
         </button>
+        <span v-if="activeProject" class="oi-breadcrumb">
+          <IdeIcon name="folder" :size="12" />
+          <span>{{ activeProject.name }}</span>
+          <template v-if="activeTab">
+            <span class="oi-breadcrumb-sep">›</span>
+            <IdeIcon :name="activeTab.fileKind === 'markdown' ? 'file-md' : 'file-sql'" :size="12" />
+            <span>{{ activeTab.title }}</span>
+          </template>
+        </span>
+        <span v-if="statusMessage" class="status-divider" />
         <span class="status-msg" :class="{ error: statusIsError }" :title="statusMessage">
           {{ busy ? '正在执行... ' : '' }}{{ statusMessage }}
         </span>
@@ -11561,7 +11884,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.14'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.15'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -11569,7 +11892,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.14' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.15' }}</span>
         </button>
       </div>
     </footer>
@@ -11752,7 +12075,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.14'"
+      :current-version="workspaceInfo?.appVersion || '0.10.15'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"
