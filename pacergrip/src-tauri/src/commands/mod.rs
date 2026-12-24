@@ -178,14 +178,30 @@ pub async fn pick_dialog_path_cmd(
             }
         }
     }
-    if kind == "saveFile" {
-        if let Some(def) = default_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+    if let Some(def) = default_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if pacer_core::files::reject_traversal_components(std::path::Path::new(def)).is_ok() {
+            let def_path = std::path::Path::new(def);
+            let initial_dir = if def_path.is_dir() {
+                Some(def_path.to_path_buf())
+            } else {
+                def_path
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .map(std::path::Path::to_path_buf)
+            };
+            if let Some(dir) = initial_dir {
+                builder = builder.set_directory(dir);
+            }
+        }
+        if kind == "saveFile" {
             let safe_name = def.rsplit(['/', '\\']).next().unwrap_or(def);
-            builder = builder.set_file_name(safe_name);
+            if !safe_name.is_empty() {
+                builder = builder.set_file_name(safe_name);
+            }
         }
     }
 

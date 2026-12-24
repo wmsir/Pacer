@@ -81,6 +81,60 @@ pub use pacer_client::PacerClient;
 const MAX_HISTORY_ENTRIES: usize = 2_000;
 const DEFAULT_PROJECT_ID: &str = "default-project";
 const MAX_DBEAVER_IMPORT_TEXT_BYTES: usize = 50 * 1024 * 1024;
+const APPROVED_PATHS_FILE: &str = "approved_paths.json";
+const MAX_PERSISTED_APPROVED_FILES: usize = 256;
+const MAX_PERSISTED_APPROVED_DIRS: usize = 64;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedApprovedPaths {
+    #[serde(default)]
+    read_files: Vec<String>,
+    #[serde(default)]
+    write_files: Vec<String>,
+    #[serde(default)]
+    dirs: Vec<String>,
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let an = normalize_display_path(a);
+    let bn = normalize_display_path(b);
+    #[cfg(target_os = "windows")]
+    {
+        an.eq_ignore_ascii_case(&bn)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        an == bn
+    }
+}
+
+fn path_set_contains(set: &HashSet<PathBuf>, target: &Path) -> bool {
+    if set.contains(target) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let tn = normalize_display_path(target);
+        set.iter()
+            .any(|p| normalize_display_path(p).eq_ignore_ascii_case(&tn))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn push_bounded_display_path(list: &mut Vec<String>, value: String, max_len: usize) {
+    #[cfg(target_os = "windows")]
+    list.retain(|existing| !existing.eq_ignore_ascii_case(&value));
+    #[cfg(not(target_os = "windows"))]
+    list.retain(|existing| existing != &value);
+    list.push(value);
+    if list.len() > max_len {
+        let excess = list.len() - max_len;
+        list.drain(..excess);
+    }
+}
 
 #[derive(Clone)]
 pub struct CachedBackend {
@@ -158,6 +212,7 @@ pub struct AppStateInner {
     pub approved_write_paths: RwLock<HashSet<PathBuf>>,
     pub approved_dirs: RwLock<HashSet<PathBuf>>,
     pub approved_config_paths: RwLock<HashSet<PathBuf>>,
+    persisted_approved_paths: StdMutex<PersistedApprovedPaths>,
 }
 
 #[derive(Clone)]
@@ -298,7 +353,10 @@ impl AppState {
             approved_write_paths: RwLock::new(HashSet::new()),
             approved_dirs: RwLock::new(initial_dirs),
             approved_config_paths: RwLock::new(HashSet::new()),
+            persisted_approved_paths: StdMutex::new(PersistedApprovedPaths::default()),
         }));
+
+        state.load_persisted_approved_paths();
 
         // Pre-authorize existing non-protected local paths already persisted on user profiles.
         if let Ok(conns) = state.connections.read() {
@@ -353,6 +411,7 @@ impl AppState {
             "audit.db",
             "audit.db-wal",
             "audit.db-shm",
+            "approved_paths.json",
             "connection_policies.json",
             "connections.json",
             "projects.json",
@@ -419,22 +478,233 @@ impl AppState {
         if self
             .approved_dirs
             .read()
-            .is_ok_and(|g| g.contains(canonical_target))
+            .is_ok_and(|g| path_set_contains(&g, canonical_target))
         {
             return true;
         }
         if let Ok(projects) = self.projects.read() {
             for proj in projects.iter() {
                 if let Some(ref rd) = proj.root_dir {
-                    if let Ok(c) = canonicalize_existing_path(Path::new(rd)) {
-                        if canonical_target == c {
-                            return true;
-                        }
+                    if canonicalize_existing_path(Path::new(rd))
+                        .is_ok_and(|c| paths_match(canonical_target, &c))
+                    {
+                        return true;
                     }
                 }
             }
         }
         false
+    }
+
+    fn is_inside_plugins_dir(&self, canonical_target: &Path) -> bool {
+        if let Ok(plugins_dir) = canonicalize_existing_path(&self.storage_dir.join("plugins")) {
+            is_path_within_any_root(canonical_target, &[plugins_dir])
+        } else {
+            false
+        }
+    }
+
+    fn is_active_demo_handbook(&self, canonical_target: &Path) -> bool {
+        let handbook = self.storage_dir.join("示例查询手册.md");
+        if let Ok(canon) = canonicalize_target_path(&handbook, false) {
+            paths_match(canonical_target, &canon)
+        } else {
+            false
+        }
+    }
+
+    fn is_default_workspace_covered_dir(&self, canonical_target: &Path) -> bool {
+        let mut defaults = Vec::new();
+        for sub in ["consoles", "docs", "exports", "projects"] {
+            if let Ok(c) = canonicalize_existing_path(&self.storage_dir.join(sub)) {
+                defaults.push(c);
+            }
+        }
+        is_path_within_any_root(canonical_target, &defaults)
+    }
+
+    fn is_default_workspace_covered_file(&self, canonical_target: &Path) -> bool {
+        self.is_active_demo_handbook(canonical_target)
+            || self.is_default_workspace_covered_dir(canonical_target)
+    }
+
+    fn load_persisted_approved_paths(&self) {
+        let path = self.storage_dir.join(APPROVED_PATHS_FILE);
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let parsed = match serde_json::from_str::<PersistedApprovedPaths>(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("Ignoring malformed {APPROVED_PATHS_FILE}: {err}");
+                return;
+            }
+        };
+        let storage_base = canonicalize_existing_path(&self.storage_dir)
+            .unwrap_or_else(|_| self.storage_dir.clone());
+        let mut sanitized = PersistedApprovedPaths::default();
+
+        for raw_dir in parsed.dirs {
+            if reject_traversal_components(Path::new(&raw_dir)).is_err() {
+                continue;
+            }
+            if let Ok(canon) = canonicalize_existing_path(Path::new(&raw_dir)) {
+                if !canon.is_dir()
+                    || self.is_protected_storage_target(&canon)
+                    || self.is_inside_plugins_dir(&canon)
+                {
+                    continue;
+                }
+                if let Ok(mut g) = self.approved_dirs.write() {
+                    g.insert(canon.clone());
+                }
+                if !self.is_default_workspace_covered_dir(&canon) {
+                    push_bounded_display_path(
+                        &mut sanitized.dirs,
+                        normalize_display_path(&canon),
+                        MAX_PERSISTED_APPROVED_DIRS,
+                    );
+                }
+            }
+        }
+
+        for raw_file in parsed.read_files {
+            if reject_traversal_components(Path::new(&raw_file)).is_err() {
+                continue;
+            }
+            if let Ok(canon) = canonicalize_existing_path(Path::new(&raw_file)) {
+                if !canon.is_file()
+                    || self.is_protected_storage_target(&canon)
+                    || self.is_inside_plugins_dir(&canon)
+                {
+                    continue;
+                }
+                if let Ok(mut g) = self.approved_read_paths.write() {
+                    g.insert(canon.clone());
+                }
+                if let Ok(mut g) = self.approved_config_paths.write() {
+                    g.insert(canon.clone());
+                }
+                if !self.is_default_workspace_covered_file(&canon) {
+                    push_bounded_display_path(
+                        &mut sanitized.read_files,
+                        normalize_display_path(&canon),
+                        MAX_PERSISTED_APPROVED_FILES,
+                    );
+                }
+            }
+        }
+
+        for raw_file in parsed.write_files {
+            if reject_traversal_components(Path::new(&raw_file)).is_err() {
+                continue;
+            }
+            if let Ok(canon) = canonicalize_target_path(Path::new(&raw_file), false) {
+                let directly_in_storage_root = canon
+                    .parent()
+                    .is_some_and(|p| paths_match(p, &storage_base));
+                if self.is_protected_storage_target(&canon)
+                    || self.is_inside_plugins_dir(&canon)
+                    || (directly_in_storage_root && !self.is_active_demo_handbook(&canon))
+                {
+                    continue;
+                }
+                if let Ok(mut g) = self.approved_write_paths.write() {
+                    g.insert(canon.clone());
+                }
+                if let Ok(mut g) = self.approved_config_paths.write() {
+                    g.insert(canon.clone());
+                }
+                if !self.is_default_workspace_covered_file(&canon) {
+                    push_bounded_display_path(
+                        &mut sanitized.write_files,
+                        normalize_display_path(&canon),
+                        MAX_PERSISTED_APPROVED_FILES,
+                    );
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.persisted_approved_paths.lock() {
+            *guard = sanitized;
+        }
+    }
+
+    fn save_persisted_approved_paths_locked(&self, grants: &PersistedApprovedPaths) {
+        let target = self.storage_dir.join(APPROVED_PATHS_FILE);
+        match serde_json::to_vec_pretty(grants) {
+            Ok(bytes) => {
+                if let Err(err) = write_atomic_restricted_file(&target, &bytes) {
+                    log::warn!("Failed to persist {APPROVED_PATHS_FILE}: {err}");
+                }
+            }
+            Err(err) => {
+                log::warn!("Failed to serialize {APPROVED_PATHS_FILE}: {err}");
+            }
+        }
+    }
+
+    fn persist_approved_read(&self, canon: &Path, allow_write: bool) {
+        if self.is_protected_storage_target(canon)
+            || self.is_inside_plugins_dir(canon)
+            || self.is_default_workspace_covered_file(canon)
+        {
+            return;
+        }
+        let display = normalize_display_path(canon);
+        if let Ok(mut guard) = self.persisted_approved_paths.lock() {
+            push_bounded_display_path(
+                &mut guard.read_files,
+                display.clone(),
+                MAX_PERSISTED_APPROVED_FILES,
+            );
+            if allow_write {
+                push_bounded_display_path(
+                    &mut guard.write_files,
+                    display,
+                    MAX_PERSISTED_APPROVED_FILES,
+                );
+            }
+            self.save_persisted_approved_paths_locked(&guard);
+        }
+    }
+
+    fn persist_approved_write(&self, canon: &Path) {
+        let storage_base = canonicalize_existing_path(&self.storage_dir)
+            .unwrap_or_else(|_| self.storage_dir.clone());
+        let directly_in_storage_root = canon
+            .parent()
+            .is_some_and(|p| paths_match(p, &storage_base));
+        if self.is_protected_storage_target(canon)
+            || self.is_inside_plugins_dir(canon)
+            || self.is_default_workspace_covered_file(canon)
+            || directly_in_storage_root
+        {
+            return;
+        }
+        let display = normalize_display_path(canon);
+        if let Ok(mut guard) = self.persisted_approved_paths.lock() {
+            push_bounded_display_path(
+                &mut guard.write_files,
+                display,
+                MAX_PERSISTED_APPROVED_FILES,
+            );
+            self.save_persisted_approved_paths_locked(&guard);
+        }
+    }
+
+    fn persist_approved_dir(&self, canon: &Path) {
+        if self.is_protected_storage_target(canon)
+            || self.is_inside_plugins_dir(canon)
+            || self.is_default_workspace_covered_dir(canon)
+        {
+            return;
+        }
+        let display = normalize_display_path(canon);
+        if let Ok(mut guard) = self.persisted_approved_paths.lock() {
+            push_bounded_display_path(&mut guard.dirs, display, MAX_PERSISTED_APPROVED_DIRS);
+            self.save_persisted_approved_paths_locked(&guard);
+        }
     }
 
     fn validate_managed_entry_path(&self, raw: &str) -> Result<PathBuf, String> {
@@ -501,19 +771,16 @@ impl AppState {
         if self
             .approved_read_paths
             .read()
-            .is_ok_and(|g| g.contains(&canon))
+            .is_ok_and(|g| path_set_contains(&g, &canon))
             || self
                 .approved_write_paths
                 .read()
-                .is_ok_and(|g| g.contains(&canon))
+                .is_ok_and(|g| path_set_contains(&g, &canon))
         {
             return Ok(canon);
         }
-        if let Ok(handbook) = canonicalize_existing_path(&self.storage_dir.join("示例查询手册.md"))
-        {
-            if canon == handbook {
-                return Ok(canon);
-            }
+        if self.is_active_demo_handbook(&canon) {
+            return Ok(canon);
         }
         let dirs = self.canonical_readable_dirs();
         if is_path_within_any_root(&canon, &dirs) {
@@ -549,15 +816,16 @@ impl AppState {
         if self.is_protected_storage_target(&canon) {
             return Err("安全限制：禁止写入或覆盖内部状态或凭据库文件".to_string());
         }
-        if let Ok(plugins_dir) = canonicalize_existing_path(&self.storage_dir.join("plugins")) {
-            if is_path_within_any_root(&canon, &[plugins_dir]) {
-                return Err("安全限制：禁止通过通用文件接口修改本地插件目录".to_string());
-            }
+        if self.is_inside_plugins_dir(&canon) {
+            return Err("安全限制：禁止通过通用文件接口修改本地插件目录".to_string());
+        }
+        if self.is_active_demo_handbook(&canon) {
+            return Ok(canon);
         }
         if self
             .approved_write_paths
             .read()
-            .is_ok_and(|g| g.contains(&canon))
+            .is_ok_and(|g| path_set_contains(&g, &canon))
         {
             return Ok(canon);
         }
@@ -583,6 +851,15 @@ impl AppState {
         if is_path_within_any_root(&canon, &dirs) {
             return Ok(canon);
         }
+        if for_write
+            && canonicalize_existing_path(&self.storage_dir)
+                .is_ok_and(|base| paths_match(&canon, &base))
+        {
+            return Err(
+                "工作空间根目录包含内部配置，请切换到 projects、consoles 或 docs 子目录后再新建或保存文件"
+                    .to_string(),
+            );
+        }
         Err(format!("安全限制：拒绝访问未授权工作区之外的目录 ({raw})"))
     }
 
@@ -594,7 +871,7 @@ impl AppState {
         if self
             .approved_read_paths
             .read()
-            .is_ok_and(|g| g.contains(&canon))
+            .is_ok_and(|g| path_set_contains(&g, &canon))
         {
             return Ok(canon);
         }
@@ -610,22 +887,25 @@ impl AppState {
 
     fn validate_reveal_path(&self, raw: &str) -> Result<PathBuf, String> {
         let canon = canonicalize_existing_path(Path::new(raw)).map_err(map_err)?;
-        if let Ok(base) = canonicalize_existing_path(&self.storage_dir) {
-            if canon == base {
-                return Ok(canon);
-            }
+        if canonicalize_existing_path(&self.storage_dir)
+            .is_ok_and(|base| paths_match(&canon, &base))
+        {
+            return Ok(canon);
         }
         if self.is_protected_storage_target(&canon) {
             return Err("安全限制：禁止直接定位内部凭据或状态文件".to_string());
         }
+        if self.is_active_demo_handbook(&canon) {
+            return Ok(canon);
+        }
         if self
             .approved_read_paths
             .read()
-            .is_ok_and(|g| g.contains(&canon))
+            .is_ok_and(|g| path_set_contains(&g, &canon))
             || self
                 .approved_write_paths
                 .read()
-                .is_ok_and(|g| g.contains(&canon))
+                .is_ok_and(|g| path_set_contains(&g, &canon))
         {
             return Ok(canon);
         }
@@ -739,15 +1019,15 @@ impl AppState {
         let explicitly_approved = self
             .approved_config_paths
             .read()
-            .is_ok_and(|g| g.contains(&canon))
+            .is_ok_and(|g| path_set_contains(&g, &canon))
             || self
                 .approved_read_paths
                 .read()
-                .is_ok_and(|g| g.contains(&canon))
+                .is_ok_and(|g| path_set_contains(&g, &canon))
             || self
                 .approved_write_paths
                 .read()
-                .is_ok_and(|g| g.contains(&canon))
+                .is_ok_and(|g| path_set_contains(&g, &canon))
             || ctx.existing_canon_paths.contains(&canon)
             || is_path_within_any_root(&canon, &ctx.readable_dirs);
         if explicitly_approved {
@@ -3625,7 +3905,22 @@ impl AppState {
         match kind {
             "openDir" => {
                 let canon = canonicalize_existing_path(pb).map_err(map_err)?;
+                if !canon.is_dir() {
+                    return Err(format!("目录不存在: {}", pb.display()));
+                }
+                if self.is_inside_plugins_dir(&canon) {
+                    return Err("安全限制：禁止直接授权本地插件目录作为可写工作区".to_string());
+                }
+                if self.is_protected_storage_target(&canon) {
+                    if canonicalize_existing_path(&self.storage_dir)
+                        .is_ok_and(|base| paths_match(&canon, &base))
+                    {
+                        return Ok(normalize_display_path(&canon));
+                    }
+                    return Err("安全限制：禁止选择内部凭据或状态路径".to_string());
+                }
                 self.approve_dir(canon.clone());
+                self.persist_approved_dir(&canon);
                 Ok(normalize_display_path(&canon))
             }
             "saveFile" => {
@@ -3633,8 +3928,12 @@ impl AppState {
                 if self.is_protected_storage_target(&canon) {
                     return Err("安全限制：禁止选择内部凭据或状态文件作为保存目标".to_string());
                 }
+                if self.is_inside_plugins_dir(&canon) {
+                    return Err("安全限制：禁止选择本地插件目录作为保存目标".to_string());
+                }
                 self.approve_write_path(canon.clone());
                 self.approve_config_path(canon.clone());
+                self.persist_approved_write(&canon);
                 Ok(normalize_display_path(&canon))
             }
             "openTextFile" => {
@@ -3642,8 +3941,12 @@ impl AppState {
                 if self.is_protected_storage_target(&canon) {
                     return Err("安全限制：禁止直接打开内部凭据或状态文件".to_string());
                 }
-                self.approve_read_path(canon.clone(), true);
+                let allow_write = !self.is_inside_plugins_dir(&canon);
+                self.approve_read_path(canon.clone(), allow_write);
                 self.approve_config_path(canon.clone());
+                if allow_write {
+                    self.persist_approved_read(&canon, true);
+                }
                 Ok(normalize_display_path(&canon))
             }
             "openFile" => {
@@ -3653,6 +3956,7 @@ impl AppState {
                 }
                 self.approve_read_path(canon.clone(), false);
                 self.approve_config_path(canon.clone());
+                self.persist_approved_read(&canon, false);
                 Ok(normalize_display_path(&canon))
             }
             other => Err(format!("不支持的对话框类型: {other}")),
@@ -4394,7 +4698,8 @@ pub async fn save_text_file_cmd(
     })
     .await
     .map_err(|e| e.to_string())??;
-    state.approve_read_path(canon_for_approve, true);
+    state.approve_read_path(canon_for_approve.clone(), true);
+    state.persist_approved_read(&canon_for_approve, true);
     Ok(stats)
 }
 
@@ -4402,10 +4707,36 @@ pub async fn list_workspace_files_cmd(
     state: &AppState,
     dir_path: String,
 ) -> Result<Vec<WorkspaceFileEntry>, String> {
-    let canon = state.validate_dir_path(&dir_path, false)?;
-    tokio::task::spawn_blocking(move || list_workspace_files(&canon).map_err(map_err))
-        .await
-        .map_err(|e| e.to_string())?
+    let canon = match state.validate_dir_path(&dir_path, false) {
+        Ok(c) => c,
+        Err(err) => {
+            let candidate =
+                canonicalize_existing_path(Path::new(&dir_path)).map_err(|_| err.clone())?;
+            let base =
+                canonicalize_existing_path(&state.storage_dir).map_err(|_| err.clone())?;
+            if candidate.is_dir() && paths_match(&candidate, &base) {
+                candidate
+            } else {
+                return Err(err);
+            }
+        }
+    };
+    let state_ref = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let entries = list_workspace_files(&canon).map_err(map_err)?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                let p = Path::new(&entry.path);
+                match canonicalize_existing_path(p) {
+                    Ok(ec) => !state_ref.is_protected_storage_target(&ec),
+                    Err(_) => !state_ref.is_protected_storage_target(p),
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn sanitize_single_entry_name(raw: &str) -> Result<String, String> {
@@ -4658,9 +4989,14 @@ pub async fn delete_workspace_entry_cmd(
 
 pub async fn create_demo_markdown_file_cmd(state: &AppState) -> Result<OpenedFileDto, String> {
     let storage_dir = state.storage_dir.clone();
-    tokio::task::spawn_blocking(move || ensure_demo_markdown_file(&storage_dir).map_err(map_err))
-        .await
-        .map_err(|e| e.to_string())?
+    let opened =
+        tokio::task::spawn_blocking(move || ensure_demo_markdown_file(&storage_dir).map_err(map_err))
+            .await
+            .map_err(|e| e.to_string())??;
+    if let Ok(canon) = canonicalize_existing_path(Path::new(&opened.path)) {
+        state.approve_read_path(canon, true);
+    }
+    Ok(opened)
 }
 
 pub async fn reveal_in_explorer_cmd(state: &AppState, path: String) -> Result<(), String> {
@@ -7397,5 +7733,179 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn test_persisted_approved_paths_survive_restart_and_block_protected_files() {
+        let dir = std::env::temp_dir().join(format!("pacer_grants_ws_{}", Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("pacer_grants_ext_{}", Uuid::new_v4()));
+        let outside_dir = outside.join("team_scripts");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let text_file = outside.join("notes.md");
+        let readonly_file = outside.join("readonly.sql");
+        let saved_file = outside.join("saved_as.sql");
+        let child_in_dir = outside_dir.join("query.sql");
+        std::fs::write(&text_file, "# hello\n").unwrap();
+        std::fs::write(&readonly_file, "SELECT 1;\n").unwrap();
+        std::fs::write(&child_in_dir, "SELECT 2;\n").unwrap();
+
+        {
+            let state = AppState::new(dir.clone(), false);
+            std::fs::write(dir.join("credentials.dat"), b"secret").unwrap();
+            std::fs::write(dir.join("vault_v4_gcm.json"), b"{}").unwrap();
+
+            // Dialog approvals persist across restart while blocking protected files
+            assert!(state
+                .approve_dialog_path("openTextFile", &dir.join("credentials.dat"))
+                .is_err());
+            assert!(state
+                .approve_dialog_path("openTextFile", &dir.join(APPROVED_PATHS_FILE))
+                .is_err());
+
+            state
+                .approve_dialog_path("openTextFile", &text_file)
+                .unwrap();
+            state
+                .approve_dialog_path("openFile", &readonly_file)
+                .unwrap();
+            state.approve_dialog_path("saveFile", &saved_file).unwrap();
+            state.approve_dialog_path("openDir", &outside_dir).unwrap();
+
+            // Save-as file written once becomes readable & writable after restart too
+            save_text_file_cmd(
+                &state,
+                saved_file.to_string_lossy().to_string(),
+                "SELECT 3;\n".to_string(),
+                "UTF-8".to_string(),
+                "LF".to_string(),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Tamper with approved_paths.json by injecting protected/traversal paths; reload must ignore them.
+        let grants_path = dir.join(APPROVED_PATHS_FILE);
+        let mut persisted: PersistedApprovedPaths =
+            serde_json::from_str(&std::fs::read_to_string(&grants_path).unwrap()).unwrap();
+        persisted
+            .read_files
+            .push(dir.join("credentials.dat").to_string_lossy().to_string());
+        persisted
+            .write_files
+            .push(dir.join("vault_v4_gcm.json").to_string_lossy().to_string());
+        persisted
+            .read_files
+            .push(grants_path.to_string_lossy().to_string());
+        persisted
+            .dirs
+            .push(dir.join("plugins").to_string_lossy().to_string());
+        persisted
+            .dirs
+            .push(dir.to_string_lossy().to_string());
+        std::fs::write(&grants_path, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
+
+        // Simulate app restart with brand-new AppState
+        let restarted = AppState::new(dir.clone(), false);
+
+        // Legitimate grants survive restart with exact read vs write scope preserved
+        assert!(restarted
+            .validate_read_path(&text_file.to_string_lossy())
+            .is_ok());
+        assert!(restarted
+            .validate_write_path(&text_file.to_string_lossy())
+            .is_ok());
+        assert!(restarted
+            .validate_read_path(&readonly_file.to_string_lossy())
+            .is_ok());
+        assert!(
+            restarted
+                .validate_write_path(&readonly_file.to_string_lossy())
+                .is_err(),
+            "openFile (read-only) must never escalate to write after restart"
+        );
+        assert!(restarted
+            .validate_read_path(&saved_file.to_string_lossy())
+            .is_ok());
+        assert!(restarted
+            .validate_write_path(&saved_file.to_string_lossy())
+            .is_ok());
+        assert!(restarted
+            .validate_read_path(&child_in_dir.to_string_lossy())
+            .is_ok());
+        assert!(restarted
+            .validate_dir_path(&outside_dir.to_string_lossy(), true)
+            .is_ok());
+
+        // Injected protected files & approved_paths.json itself remain strictly blocked
+        assert!(restarted
+            .validate_read_path(&dir.join("credentials.dat").to_string_lossy())
+            .is_err());
+        assert!(restarted
+            .validate_write_path(&dir.join("vault_v4_gcm.json").to_string_lossy())
+            .is_err());
+        assert!(restarted
+            .validate_read_path(&grants_path.to_string_lossy())
+            .is_err());
+        assert!(restarted
+            .validate_write_path(&dir.join("plugins/evil.json").to_string_lossy())
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn test_demo_handbook_and_workspace_root_browsing() {
+        let dir = std::env::temp_dir().join(format!("pacer_demo_ws_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = AppState::new(dir.clone(), false);
+        std::fs::write(dir.join("credentials.dat"), b"secret").unwrap();
+        std::fs::write(dir.join("connections.json"), b"[]").unwrap();
+
+        // Demo handbook can be created, read, saved (Ctrl+S), and revealed safely
+        let dto = create_demo_markdown_file_cmd(&state).await.unwrap();
+        assert_eq!(dto.name, "示例查询手册.md");
+        assert!(state.validate_read_path(&dto.path).is_ok());
+        assert!(state.validate_write_path(&dto.path).is_ok());
+        assert!(state.validate_reveal_path(&dto.path).is_ok());
+        save_text_file_cmd(
+            &state,
+            dto.path.clone(),
+            format!("{}\n-- updated\n", dto.content),
+            "UTF-8".to_string(),
+            "LF".to_string(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Workspace root browsing works read-only and hides internal protected files
+        let root_entries = list_workspace_files_cmd(&state, dir.to_string_lossy().to_string())
+            .await
+            .unwrap();
+        assert!(root_entries.iter().any(|e| e.name == "示例查询手册.md"));
+        assert!(root_entries.iter().any(|e| e.name == "projects"));
+        assert!(!root_entries.iter().any(|e| e.name == "credentials.dat"));
+        assert!(!root_entries.iter().any(|e| e.name == "connections.json"));
+        assert!(!root_entries.iter().any(|e| e.name == APPROVED_PATHS_FILE));
+
+        // Direct writes into storage_dir root remain rejected with clear guidance
+        assert!(create_workspace_file_cmd(
+            &state,
+            dir.to_string_lossy().to_string(),
+            "stray.sql".to_string(),
+            None
+        )
+        .await
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

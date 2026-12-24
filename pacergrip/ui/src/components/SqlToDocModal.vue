@@ -203,7 +203,7 @@ async function handlePickExistingDoc() {
   pickingFile.value = true;
   emit('clear-error');
   try {
-    const picked = await pickTextFileToOpen();
+    const picked = await pickTextFileToOpen(targetPath.value.trim() || undefined);
     if (picked) {
       targetPath.value = picked;
     }

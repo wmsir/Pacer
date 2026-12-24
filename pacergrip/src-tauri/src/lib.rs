@@ -30,6 +30,7 @@ fn migrate_legacy_storage(target_dir: &Path, fallback_app_data: &Path) {
         "vault_v4.dpapi",
         "connection_policies.json",
         "audit.db",
+        "approved_paths.json",
         "history.json",
         "mcp_config.json",
         "mcp_audit.json",

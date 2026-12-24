@@ -266,6 +266,13 @@ import {
   mergeDocContent,
 } from './utils/sqlDocArchive';
 import {
+  classifyFileAccessError,
+  isDemoHandbookPath,
+  normalizeSlashPath,
+  replaceRecentFilePath,
+  sameFsPath,
+} from './utils/workspacePathRecovery';
+import {
   getPathBaseName,
   getPathParentDir,
   inferScriptFileKind,
@@ -7132,7 +7139,7 @@ async function handleConfirmArchiveSqlToDoc(payload: SqlToDocSubmitPayload) {
       } catch (readErr) {
         if (isUnauthorizedFileError(readErr)) {
           sqlToDocError.value =
-            '该路径位于当前工作区之外，重启应用后需要重新通过系统文件对话框确认授权才能读写。';
+            '该路径尚未在当前工作区授权，请点击「重新选择文件授权」确认一次，后续将自动记住授权。';
           sqlToDocNeedsReauth.value = true;
           return;
         }
@@ -7167,7 +7174,7 @@ async function handleConfirmArchiveSqlToDoc(payload: SqlToDocSubmitPayload) {
   } catch (err) {
     if (isUnauthorizedFileError(err)) {
       sqlToDocError.value =
-        '安全限制：该文档不在当前挂载工作区内，请点击「重新选择文件授权」或重新通过按钮选择该文档。';
+        '该文档尚未在当前工作区授权，请点击「重新选择文件授权」确认一次，后续将自动记住授权。';
       sqlToDocNeedsReauth.value = true;
     } else {
       sqlToDocError.value = `写入文档失败: ${String(err)}`;
@@ -7453,13 +7460,14 @@ function switchAdjacentTab(delta: number) {
 }
 
 function recordRecentFile(path: string) {
-  const norm = path.replace(/\\/g, '/');
-  recentFiles.value = [norm, ...recentFiles.value.filter((p) => p !== norm)].slice(0, 12);
+  const norm = normalizeSlashPath(path);
+  if (!norm) return;
+  recentFiles.value = [norm, ...recentFiles.value.filter((p) => !sameFsPath(p, norm))].slice(0, 12);
   localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
 }
 
 function openFileDtoInTab(dto: OpenedFileDto) {
-  const existing = tabs.value.find((t) => t.path && t.path === dto.path);
+  const existing = tabs.value.find((t) => t.path && sameFsPath(t.path, dto.path));
   const defaultMdMode: EditorTab['mdViewMode'] = 'preview';
   const savedBinding = getFileDbBinding(dto.path);
   const boundProf = savedBinding
@@ -7531,6 +7539,24 @@ function openFileDtoInTab(dto: OpenedFileDto) {
   scheduleAstInspect();
 }
 
+function replaceRecentFileEntry(stalePath: string, replacementPath?: string | null) {
+  recentFiles.value = replaceRecentFilePath(recentFiles.value, stalePath, replacementPath, 12);
+  localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
+}
+
+async function reauthorizeAndOpenFile(stalePath: string, encodingOverride?: string) {
+  try {
+    const picked = await pickTextFileToOpen(stalePath);
+    if (!picked) return;
+    if (!sameFsPath(picked, stalePath) && recentFiles.value.some((p) => sameFsPath(p, stalePath))) {
+      replaceRecentFileEntry(stalePath, picked);
+    }
+    await openLocalFileByPath(picked, encodingOverride);
+  } catch (err) {
+    setStatus(`打开文件失败: ${String(err)}`, true);
+  }
+}
+
 async function openFileFromDialog() {
   try {
     const picked = await pickTextFileToOpen();
@@ -7548,7 +7574,60 @@ async function openLocalFileByPath(path: string, encodingOverride?: string) {
     redisWorkspaceMode.value = 'console';
     openFileDtoInTab(dto);
   } catch (err) {
-    setStatus(`读取文件失败: ${String(err)}`, true);
+    // Auto-heal stale demo handbook paths left over from portable/previous workspace folders
+    if (
+      (isUnauthorizedFileError(err) || isFileNotFoundError(err)) &&
+      isDemoHandbookPath(path) &&
+      isTauriRuntime()
+    ) {
+      try {
+        const healedDto = await createDemoMarkdownFile();
+        redisWorkspaceMode.value = 'console';
+        replaceRecentFileEntry(path, healedDto.path);
+        openFileDtoInTab(healedDto);
+        const notice = '检测到历史或便携版示例手册路径，已自动切换至当前工作区的「示例查询手册.md」';
+        setStatus(notice);
+        showToast(notice, 'info', 5000);
+        return;
+      } catch {
+        // Fall through to standard error handling if active demo creation fails
+      }
+    }
+
+    const classified = classifyFileAccessError(err, path, 'read');
+    if (classified.kind === 'unauthorized') {
+      setStatus(classified.summary, true);
+      showToast(classified.summary, 'warn', 9000, {
+        label: '重新选择授权',
+        onClick: () => {
+          void reauthorizeAndOpenFile(path, encodingOverride);
+        },
+      });
+    } else if (classified.kind === 'not_found') {
+      setStatus(classified.summary, true);
+      const isInRecent = recentFiles.value.some((p) => sameFsPath(p, path));
+      showToast(
+        classified.summary,
+        'warn',
+        7500,
+        isInRecent
+          ? {
+              label: '移出最近列表',
+              onClick: () => {
+                removeRecentFile(path);
+                setStatus(`已将失效路径「${classified.fileName}」移出最近打开列表`);
+              },
+            }
+          : {
+              label: '重新选择文件',
+              onClick: () => {
+                void reauthorizeAndOpenFile(path, encodingOverride);
+              },
+            },
+      );
+    } else {
+      setStatus(`读取文件失败: ${classified.summary}`, true);
+    }
   } finally {
     busy.value = false;
   }
@@ -7605,10 +7684,21 @@ async function saveActiveTab(forceSaveAs = false) {
       }),
     );
     if (mountedDir.value) {
-      await loadDirectory(mountedDir.value);
+      await loadDirectory(mountedDir.value, { silentFallback: true });
     }
   } catch (err) {
-    setStatus(`保存文件失败: ${String(err)}`, true);
+    const classified = classifyFileAccessError(err, tab.path || tab.title, 'write');
+    if (classified.kind === 'unauthorized') {
+      setStatus(classified.summary, true);
+      showToast(classified.summary, 'warn', 8500, {
+        label: '另存为并授权',
+        onClick: () => {
+          void saveActiveTab(true);
+        },
+      });
+    } else {
+      setStatus(`保存文件失败: ${classified.summary}`, true);
+    }
   }
 }
 
@@ -7651,10 +7741,24 @@ async function mountFolderDialog() {
   }
 }
 
-async function loadDirectory(dirPath: string) {
-  if (!dirPath) return;
+async function reauthorizeAndMountDir(staleDir: string) {
   try {
-    const norm = dirPath.replace(/\\/g, '/').replace(/\/+$/, '') || dirPath;
+    const dir = await pickDirectoryToMount(staleDir);
+    if (!dir) return;
+    await loadDirectory(dir);
+    openFilesPanel();
+  } catch (err) {
+    setStatus(`挂载本地目录失败: ${String(err)}`, true);
+  }
+}
+
+async function loadDirectory(
+  dirPath: string,
+  options?: { silentFallback?: boolean },
+): Promise<boolean> {
+  if (!dirPath) return false;
+  try {
+    const norm = normalizeSlashPath(dirPath) || dirPath;
     workspaceEntries.value = await listWorkspaceFiles(norm);
     mountedDir.value = norm;
     rootDirExpanded.value = true;
@@ -7670,8 +7774,36 @@ async function loadDirectory(dirPath: string) {
           .catch(() => {});
       }
     }
+    return true;
   } catch (err) {
-    setStatus(`读取目录失败: ${String(err)}`, true);
+    const classified = classifyFileAccessError(err, dirPath, 'dir');
+    if (options?.silentFallback && (classified.kind === 'unauthorized' || classified.kind === 'not_found')) {
+      if (sameFsPath(dirPath, mountedDir.value)) {
+        mountedDir.value = '';
+        localStorage.removeItem('pacergrip.mountedDir');
+      }
+      return false;
+    }
+    if (classified.kind === 'unauthorized') {
+      setStatus(classified.summary, true);
+      showToast(classified.summary, 'warn', 8500, {
+        label: '重新选择文件夹',
+        onClick: () => {
+          void reauthorizeAndMountDir(dirPath);
+        },
+      });
+    } else if (classified.kind === 'not_found') {
+      setStatus(classified.summary, true);
+      showToast(classified.summary, 'warn', 7000, {
+        label: '选择其他文件夹',
+        onClick: () => {
+          void mountFolderDialog();
+        },
+      });
+    } else {
+      setStatus(`读取目录失败: ${classified.summary}`, true);
+    }
+    return false;
   }
 }
 
@@ -7719,7 +7851,8 @@ async function toggleFileDir(dirPath: string) {
     fileTreeChildren[dirPath] = await listWorkspaceFiles(dirPath);
     expandedFileDirs[dirPath] = true;
   } catch (err) {
-    setStatus(`展开目录失败: ${String(err)}`, true);
+    const classified = classifyFileAccessError(err, dirPath, 'dir');
+    setStatus(`展开目录失败: ${classified.summary}`, true);
   }
 }
 
@@ -8011,7 +8144,21 @@ async function handleRevealInExplorer(targetPath: string) {
   try {
     await revealInExplorer(targetPath);
   } catch (err) {
-    setStatus(`打开系统位置失败: ${String(err)}`, true);
+    if (
+      isUnauthorizedFileError(err) &&
+      isDemoHandbookPath(targetPath) &&
+      workspaceInfo.value?.workspaceDir
+    ) {
+      try {
+        const activeDemo = `${normalizeSlashPath(workspaceInfo.value.workspaceDir)}/示例查询手册.md`;
+        await revealInExplorer(activeDemo);
+        return;
+      } catch {
+        // fall through to friendly message
+      }
+    }
+    const classified = classifyFileAccessError(err, targetPath, 'reveal');
+    setStatus(`打开系统位置失败: ${classified.summary}`, true);
   }
 }
 
@@ -8835,6 +8982,7 @@ async function restoreEditorSession() {
 
     const baseTs = Date.now();
     const isDesktop = isTauriRuntime();
+    const skippedUnauthorizedPaths: string[] = [];
     const restoredSlots = await Promise.all(
       saved.tabs.map(async (s, i): Promise<EditorTab | null> => {
         if (s.path && isDesktop) {
@@ -8861,8 +9009,39 @@ async function restoreEditorSession() {
               mdViewMode: dto.fileKind === 'markdown' ? (s.mdViewMode || 'preview') : 'source',
               cursor: createEmptyCursor(dto.content),
             };
-          } catch {
-            // File may have been moved/deleted; skip silently
+          } catch (restoreErr) {
+            if (
+              (isUnauthorizedFileError(restoreErr) || isFileNotFoundError(restoreErr)) &&
+              isDemoHandbookPath(s.path)
+            ) {
+              try {
+                const healed = await createDemoMarkdownFile();
+                replaceRecentFileEntry(s.path, healed.path);
+                return {
+                  id: `restored-${baseTs}-${i}`,
+                  title: healed.name,
+                  path: healed.path,
+                  fileKind: healed.fileKind,
+                  content: healed.content,
+                  savedContent: healed.content,
+                  encoding: healed.encoding,
+                  hasBom: healed.hasBom,
+                  lineEnding: healed.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
+                  byteSize: healed.byteSize,
+                  readOnly: Boolean(s.readOnly),
+                  profileId: s.profileId || selectedProfileId.value || connections.value[0]?.id || '',
+                  dbName: s.dbName || '',
+                  mdViewMode: s.mdViewMode || 'preview',
+                  cursor: createEmptyCursor(healed.content),
+                };
+              } catch {
+                return null;
+              }
+            }
+            if (isUnauthorizedFileError(restoreErr)) {
+              skippedUnauthorizedPaths.push(s.path);
+            }
+            // File may have been moved/deleted or outside workspace; skip safely
             return null;
           }
         }
@@ -8902,6 +9081,20 @@ async function restoreEditorSession() {
       const idx = Math.max(0, Math.min(saved.activeIndex ?? 0, restored.length - 1));
       activeTabId.value = restored[idx].id;
       void applyTabDatabaseBinding(restored[idx], false);
+    }
+    if (skippedUnauthorizedPaths.length > 0) {
+      const firstPath = skippedUnauthorizedPaths[0];
+      showToast(
+        `上次会话中有 ${skippedUnauthorizedPaths.length} 个工作区外文件需重新授权后才能恢复`,
+        'info',
+        7500,
+        {
+          label: '重新选择打开',
+          onClick: () => {
+            void reauthorizeAndOpenFile(firstPath);
+          },
+        },
+      );
     }
   } catch {
     // non-fatal
@@ -9021,11 +9214,13 @@ onMounted(async () => {
       })
       .catch(() => {});
   }
-  await restoreEditorSession();
   if (isDesktop) {
     workspaceInfo.value = wsInfo;
     extensions.value = extList;
     localPlugins.value = pluginList;
+  }
+  await restoreEditorSession();
+  if (isDesktop) {
     for (const tab of tabs.value) {
       if (!tab.path) {
         void saveConsoleScratch(tab.title, tab.content)
@@ -9039,22 +9234,32 @@ onMounted(async () => {
       }
     }
     const curProj = activeProject.value;
-    let dirToMount = curProj?.rootDir || mountedDir.value || '';
-    if (!dirToMount && curProj && !localStorage.getItem('pacer.projectScriptsAutoInitDone')) {
+    const startupDirCandidates: string[] = [];
+    if (curProj?.rootDir) startupDirCandidates.push(curProj.rootDir);
+    if (mountedDir.value && !startupDirCandidates.some((d) => sameFsPath(d, mountedDir.value))) {
+      startupDirCandidates.push(mountedDir.value);
+    }
+    let mountedOk = false;
+    for (const candidate of startupDirCandidates) {
+      if (await loadDirectory(candidate, { silentFallback: true })) {
+        mountedOk = true;
+        break;
+      }
+    }
+    if (!mountedOk && curProj && !curProj.rootDir && !localStorage.getItem('pacer.projectScriptsAutoInitDone')) {
       try {
         const initialized = await ensureProjectScriptsDir(curProj.id);
         upsertProjectInList(initialized);
-        dirToMount = initialized.rootDir || '';
         localStorage.setItem('pacer.projectScriptsAutoInitDone', '1');
+        if (initialized.rootDir) {
+          mountedOk = await loadDirectory(initialized.rootDir, { silentFallback: true });
+        }
       } catch {
-        dirToMount = workspaceInfo.value?.workspaceDir || '';
+        // Fall through to workspaceDir below
       }
     }
-    if (!dirToMount) {
-      dirToMount = workspaceInfo.value?.workspaceDir || '';
-    }
-    if (dirToMount) {
-      void loadDirectory(dirToMount);
+    if (!mountedOk && workspaceInfo.value?.workspaceDir) {
+      await loadDirectory(workspaceInfo.value.workspaceDir, { silentFallback: true });
     }
   } else {
     // Browser preview: seed active project's virtual scripts folder so right-side DataGrip panel is live
@@ -9570,7 +9775,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.15' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.16' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -11884,7 +12089,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.15'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.16'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -11892,7 +12097,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.15' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.16' }}</span>
         </button>
       </div>
     </footer>
@@ -12075,7 +12280,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.15'"
+      :current-version="workspaceInfo?.appVersion || '0.10.16'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"

@@ -769,8 +769,8 @@ async function pickViaBackendDialog(
   });
 }
 
-export async function pickTextFileToOpen(): Promise<string | null> {
-  return pickViaBackendDialog('openTextFile', undefined, [
+export async function pickTextFileToOpen(defaultPath?: string): Promise<string | null> {
+  return pickViaBackendDialog('openTextFile', defaultPath, [
     { name: 'SQL & Markdown', extensions: ['md', 'markdown', 'sql', 'ddl', 'dml', 'txt'] },
     { name: 'Markdown', extensions: ['md', 'markdown', 'mdx'] },
     { name: 'SQL 脚本', extensions: ['sql', 'ddl', 'dml', 'psql'] },
@@ -778,8 +778,8 @@ export async function pickTextFileToOpen(): Promise<string | null> {
   ]);
 }
 
-export async function pickDirectoryToMount(): Promise<string | null> {
-  return pickViaBackendDialog('openDir');
+export async function pickDirectoryToMount(defaultPath?: string): Promise<string | null> {
+  return pickViaBackendDialog('openDir', defaultPath);
 }
 
 export async function pickSaveFilePath(defaultPath?: string): Promise<string | null> {
