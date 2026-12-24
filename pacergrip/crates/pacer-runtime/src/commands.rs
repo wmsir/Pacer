@@ -109,18 +109,18 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 }
 
 fn path_set_contains(set: &HashSet<PathBuf>, target: &Path) -> bool {
-    if set.contains(target) {
-        return true;
-    }
     #[cfg(target_os = "windows")]
     {
+        if set.contains(target) {
+            return true;
+        }
         let tn = normalize_display_path(target);
         set.iter()
             .any(|p| normalize_display_path(p).eq_ignore_ascii_case(&tn))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        false
+        set.contains(target)
     }
 }
 
