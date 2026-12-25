@@ -1939,9 +1939,10 @@ mod tests {
         let managed_profile = ConnectionProfile {
             id: "managed-prod-1".to_string(),
             project_id: Some("pacer-managed-project".to_string()),
+            source_uuid: None,
             name: "企业生产核心库(受管)".to_string(),
             db_type: DbEngineType::MySql,
-            env: EnvLevel::Prod,
+            env: pacer_core::EnvLevel::Prod,
             color: Some("#dc2626".to_string()),
             comment: None,
             tags: vec!["managed".to_string()],
@@ -1953,7 +1954,9 @@ mod tests {
                 database: Some("core".to_string()),
             },
             mode: ConnectionMode::PacerManaged {
-                pacer_instance_id: 99,
+                workspace_url: "https://pacer.internal".to_string(),
+                instance_id: 99,
+                env: pacer_core::EnvLevel::Prod,
             },
             capabilities: pacer_core::CapabilityFlags::default(),
         };

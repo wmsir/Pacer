@@ -477,7 +477,7 @@ class P0P1SecurityHardeningTest {
         DbInstance activeInst = new DbInstance();
         activeInst.setId(100L);
         activeInst.setName("prod-orders");
-        activeInst.setExecConfigJson("{\"requireTableQueryGrant\":true}");
+        activeInst.setInstanceConfig("{\"requireTableQueryGrant\":true}");
         when(dbSvc.listInstancesForUser(devUser)).thenReturn(List.of(activeInst));
 
         QueryAccessRequest grant = new QueryAccessRequest();
