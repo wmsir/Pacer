@@ -45,6 +45,7 @@ public class AuditChainService {
     private final SqlAuditLogMapper sqlAuditLogMapper;
     private final JdbcTemplate jdbcTemplate;
 
+    @org.springframework.context.annotation.Lazy
     @Autowired(required = false)
     private SiemAuditExporter siemAuditExporter;
 

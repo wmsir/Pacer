@@ -90,7 +90,7 @@ public class SiemAuditExporter {
                              DbCredentialCrypto dbCredentialCrypto,
                              ObjectMapper objectMapper,
                              @Autowired(required = false) StorageService storageService,
-                             @Autowired(required = false) AuditChainService auditChainService) {
+                             @org.springframework.context.annotation.Lazy @Autowired(required = false) AuditChainService auditChainService) {
         this.configMapper = configMapper;
         this.deliveryLogMapper = deliveryLogMapper;
         this.outboundUrlValidator = outboundUrlValidator;
