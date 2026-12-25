@@ -1955,6 +1955,7 @@ fn collect_authorized_connections(
     db_type_filter: Option<&str>,
 ) -> Vec<Value> {
     let all = commands::list_connections(state).unwrap_or_default();
+    let server_allows_mcp = state.server_allows_local_mcp();
     let target_env = env_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1965,7 +1966,7 @@ fn collect_authorized_connections(
         .map(DbEngineType::from_str_loose);
 
     all.into_iter()
-        .filter(|p| policy.is_connection_allowed(&p.id))
+        .filter(|p| policy.is_profile_allowed(p, server_allows_mcp).is_ok())
         .filter(|p| target_env.is_none_or(|e| p.env == e))
         .filter(|p| {
             target_db.as_ref().is_none_or(|d| {
@@ -1996,9 +1997,18 @@ fn resolve_authorized_profile(
         ));
     }
     let all = commands::list_connections(state).unwrap_or_default();
-    all.into_iter()
+    let profile = all
+        .into_iter()
         .find(|p| p.id == cid)
-        .ok_or_else(|| (false, Vec::new(), format!("未找到指定数据源连接: {cid}")))
+        .ok_or_else(|| (false, Vec::new(), format!("未找到指定数据源连接: {cid}")))?;
+    if let Err(reason) = policy.is_profile_allowed(&profile, state.server_allows_local_mcp()) {
+        return Err((
+            true,
+            vec!["MANAGED_CONNECTION_MCP_BLOCKED".to_string()],
+            reason,
+        ));
+    }
+    Ok(profile)
 }
 
 fn make_preview(raw: &str) -> String {

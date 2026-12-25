@@ -25,16 +25,74 @@ spec:
           env:
             - name: WMDB_JWT_SECRET
               value: {{ required "env.WMDB_JWT_SECRET is required" .Values.env.WMDB_JWT_SECRET | quote }}
+            - name: WMDB_DB_AES_KEY
+              value: {{ required "env.WMDB_DB_AES_KEY is required" .Values.env.WMDB_DB_AES_KEY | quote }}
+            {{- if .Values.env.WMDB_RSA_PRIVATE_KEY }}
+            - name: WMDB_RSA_PRIVATE_KEY
+              value: {{ .Values.env.WMDB_RSA_PRIVATE_KEY | quote }}
+            {{- end }}
             - name: MINIO_ENDPOINT
               value: {{ .Values.env.MINIO_ENDPOINT | quote }}
             - name: MINIO_ACCESS_KEY
               value: {{ required "env.MINIO_ACCESS_KEY is required" .Values.env.MINIO_ACCESS_KEY | quote }}
             - name: MINIO_SECRET_KEY
               value: {{ required "env.MINIO_SECRET_KEY is required" .Values.env.MINIO_SECRET_KEY | quote }}
+            - name: MINIO_BUCKET
+              value: {{ .Values.env.MINIO_BUCKET | default "wmdb-attachments" | quote }}
             - name: WMDB_AUTH_CENTER_ENABLED
               value: {{ .Values.env.WMDB_AUTH_CENTER_ENABLED | quote }}
             - name: WMDB_DATA_DIR
               value: /app/data
+            - name: WMDB_DRIVERS_DIR
+              value: {{ .Values.env.WMDB_DRIVERS_DIR | default "/app/drivers" | quote }}
+            - name: WMDB_DRIVERS_ALLOW_WEB_UPLOAD
+              value: {{ .Values.env.WMDB_DRIVERS_ALLOW_WEB_UPLOAD | default "false" | quote }}
+            - name: WMDB_DRIVERS_REQUIRE_TRUSTED_HASH
+              value: {{ .Values.env.WMDB_DRIVERS_REQUIRE_TRUSTED_HASH | default "true" | quote }}
+            - name: WMDB_DRIVERS_ALLOW_SIGNED_JARS
+              value: {{ .Values.env.WMDB_DRIVERS_ALLOW_SIGNED_JARS | default "false" | quote }}
+            - name: WMDB_DRIVERS_TRUSTED_SHA256
+              value: {{ .Values.env.WMDB_DRIVERS_TRUSTED_SHA256 | default "" | quote }}
+            - name: WMDB_CORS_ALLOWED_ORIGINS
+              value: {{ .Values.env.WMDB_CORS_ALLOWED_ORIGINS | default "" | quote }}
+            - name: WMDB_TRUST_PROXY_HEADERS
+              value: {{ .Values.env.WMDB_TRUST_PROXY_HEADERS | default "false" | quote }}
+            - name: WMDB_JWT_COOKIE_SECURE
+              value: {{ .Values.env.WMDB_JWT_COOKIE_SECURE | default "auto" | quote }}
+            - name: WMDB_BRANDING_PRODUCT_NAME
+              value: {{ .Values.env.WMDB_BRANDING_PRODUCT_NAME | default "稳骥 Pacer" | quote }}
+            - name: WMDB_BRANDING_COMPANY_NAME
+              value: {{ .Values.env.WMDB_BRANDING_COMPANY_NAME | default "稳骥 Pacer 企业数据库治理平台" | quote }}
+            - name: WMDB_BRANDING_WEBSITE
+              value: {{ .Values.env.WMDB_BRANDING_WEBSITE | default "" | quote }}
+            - name: WMDB_BRANDING_SUPPORT_EMAIL
+              value: {{ .Values.env.WMDB_BRANDING_SUPPORT_EMAIL | default "" | quote }}
+            - name: WMDB_ALLOW_SELF_REGISTER
+              value: {{ .Values.env.WMDB_ALLOW_SELF_REGISTER | default "false" | quote }}
+            - name: WMDB_ALLOW_SELF_DELETE_ACCOUNT
+              value: {{ .Values.env.WMDB_ALLOW_SELF_DELETE_ACCOUNT | default "false" | quote }}
+            - name: WMDB_AIR_GAPPED_MODE
+              value: {{ .Values.env.WMDB_AIR_GAPPED_MODE | default "false" | quote }}
+            - name: WMDB_LOCAL_WORKBENCH_REQUIRE_AUTH
+              value: {{ .Values.env.WMDB_LOCAL_WORKBENCH_REQUIRE_AUTH | default "false" | quote }}
+            - name: WMDB_PROMETHEUS_PUBLIC
+              value: {{ .Values.env.WMDB_PROMETHEUS_PUBLIC | default "false" | quote }}
+            - name: WMDB_AI_SANITIZE_SQL_LITERALS
+              value: {{ .Values.env.WMDB_AI_SANITIZE_SQL_LITERALS | default "true" | quote }}
+            - name: WMDB_AI_PRIVATE_ENDPOINT_ONLY
+              value: {{ .Values.env.WMDB_AI_PRIVATE_ENDPOINT_ONLY | default "false" | quote }}
+            - name: WMDB_AI_ALLOWED_PRIVATE_HOSTS
+              value: {{ .Values.env.WMDB_AI_ALLOWED_PRIVATE_HOSTS | default "" | quote }}
+            - name: WMDB_EXEC_DDL_LOCK_WAIT_TIMEOUT_SEC
+              value: {{ .Values.env.WMDB_EXEC_DDL_LOCK_WAIT_TIMEOUT_SEC | default "10" | quote }}
+            - name: WMDB_EXEC_DDL_LOCK_WAIT_FAIL_CLOSED
+              value: {{ .Values.env.WMDB_EXEC_DDL_LOCK_WAIT_FAIL_CLOSED | default "false" | quote }}
+            - name: WMDB_EXEC_DDL_MAX_WAITING_SESSIONS
+              value: {{ .Values.env.WMDB_EXEC_DDL_MAX_WAITING_SESSIONS | default "20" | quote }}
+            - name: WMDB_CLIENT_BACKUP_REQUIRE_PASSPHRASE
+              value: {{ .Values.env.WMDB_CLIENT_BACKUP_REQUIRE_PASSPHRASE | default "false" | quote }}
+            - name: WMDB_CLIENT_ALLOW_LOCAL_MCP_MANAGED
+              value: {{ .Values.env.WMDB_CLIENT_ALLOW_LOCAL_MCP_MANAGED | default "false" | quote }}
             {{- if or .Values.license.key .Values.license.existingSecret }}
             - name: WMDB_LICENSE_KEY
               valueFrom:
@@ -52,6 +110,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /app/data
+            - name: drivers
+              mountPath: /app/drivers
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -62,3 +122,5 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        - name: drivers
+          emptyDir: {}

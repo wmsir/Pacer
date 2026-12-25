@@ -22,7 +22,18 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.CodeSigner;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.cert.CertPath;
+import java.security.cert.CertPathValidator;
+import java.security.cert.Certificate;
+import java.security.cert.PKIXParameters;
+import java.security.cert.TrustAnchor;
+import java.security.cert.X509Certificate;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.Driver;
@@ -360,18 +371,25 @@ public class DynamicJdbcDriverManager {
     private volatile String lastReloadAt = serviceStartedAt;
     private volatile PoolEvictionHook poolEvictionHook;
 
-    // P0 安全隔离策略：生产默认关闭 Web 上传、加载前强制校验受信任 SHA-256 或合法 JAR 代码签名
+    // P0 安全隔离策略：生产默认关闭 Web 上传与盲目签名放行，强制仅认受信任官方/企业 SHA-256 白名单；
+    // 若显式开启 allowSignedJars，必须通过 PKIX 证书链与受信任根 CA（JVM cacerts 或企业自定义 TrustStore）校验
     @Value("${wmdb.drivers.allow-web-upload:false}")
     private volatile boolean allowWebUpload = false;
 
     @Value("${wmdb.drivers.require-trusted-hash:true}")
     private volatile boolean requireTrustedHash = true;
 
-    @Value("${wmdb.drivers.allow-signed-jars:true}")
-    private volatile boolean allowSignedJars = true;
+    @Value("${wmdb.drivers.allow-signed-jars:false}")
+    private volatile boolean allowSignedJars = false;
 
     @Value("${wmdb.drivers.trusted-sha256:}")
     private volatile String configuredTrustedSha256 = "";
+
+    @Value("${wmdb.drivers.truststore-path:}")
+    private volatile String configuredTrustStorePath = "";
+
+    @Value("${wmdb.drivers.truststore-password:}")
+    private volatile String configuredTrustStorePassword = "";
 
     // 均受 rwLock 保护
     private DriverManifest manifest = new DriverManifest();
@@ -419,6 +437,11 @@ public class DynamicJdbcDriverManager {
 
     public void setConfiguredTrustedSha256(String configuredTrustedSha256) {
         this.configuredTrustedSha256 = configuredTrustedSha256 != null ? configuredTrustedSha256 : "";
+    }
+
+    public void setConfiguredTrustStore(String trustStorePath, String trustStorePassword) {
+        this.configuredTrustStorePath = trustStorePath != null ? trustStorePath : "";
+        this.configuredTrustStorePassword = trustStorePassword != null ? trustStorePassword : "";
     }
 
     public boolean isAllowWebUpload() {
@@ -1373,7 +1396,7 @@ public class DynamicJdbcDriverManager {
                 String sha256 = computeFileSha256(p);
                 JarTrustVerdict trustVerdict = evaluateJarTrust(p, sha256);
                 if (requireTrustedHash && !trustVerdict.allowed()) {
-                    log.warn("[DriverSecurity] Skipping untrusted external driver jar [{}] (sha256={}): {}",
+                    log.error("[DriverSecurity] Blocked untrusted external driver jar during reload [{}] (sha256={}): {}",
                             name, sha256, trustVerdict.reason());
                     continue;
                 }
@@ -1384,6 +1407,8 @@ public class DynamicJdbcDriverManager {
                 }
                 String mtime = Files.getLastModifiedTime(p).toInstant().toString();
                 result.put(name, new ScannedJarInfo(name, p, size, sha256, trustVerdict.trustedHash(), trustVerdict.jarSigned(), mtime, detected));
+            } catch (BusinessException be) {
+                log.error("[DriverSecurity] Blocked driver jar [{}] during directory scan: {}", name, be.getMessage());
             } catch (Exception e) {
                 log.warn("Skipping invalid driver jar {}: {}", name, e.getMessage());
             }
@@ -1855,26 +1880,79 @@ public class DynamicJdbcDriverManager {
     private record JarTrustVerdict(boolean allowed, boolean trustedHash, boolean jarSigned, String reason) {}
 
     /**
-     * P0 驱动安全校验：在加载任何 class 之前执行 SHA-256 白名单与 JAR 数字签名核验。
-     * 注意：若 JAR 带有签名但签名条目被篡改（抛出 SecurityException），无论是否开启白名单均直接拦截。
+     * P0 驱动安全校验：在加载任何 class 之前执行 SHA-256 白名单与受信任 CA PKIX JAR 数字签名核验。
+     * 注意：若 JAR 带有签名但签名条目被篡改（抛出 SecurityException），无论是否开启白名单均直接拦截；
+     * 自签名或不在受信任根 CA（JVM cacerts / 企业 TrustStore）证书链内的签名一律拒绝。
      */
     private JarTrustVerdict evaluateJarTrust(Path jarPath, String sha256) {
         String normHash = sha256 != null ? sha256.trim().toLowerCase(Locale.ROOT) : "";
         boolean hashTrusted = isSha256InTrustedWhitelist(normHash);
-        JarSignatureStatus sigStatus = verifyJarCodeSignature(jarPath);
+        JarSignatureStatus sigStatus = verifyJarCodeSignature(jarPath, loadTrustedAnchors());
         if (sigStatus == JarSignatureStatus.TAMPERED) {
             throw new BusinessException("A0403",
                     "安全拦截：检测到驱动 JAR 数字签名校验失败或文件已被篡改，禁止加载！");
         }
-        boolean signed = (sigStatus == JarSignatureStatus.SIGNED_VALID);
+        boolean signedTrusted = (sigStatus == JarSignatureStatus.SIGNED_TRUSTED);
         if (hashTrusted) {
-            return new JarTrustVerdict(true, true, signed, "SHA-256 命中受信任官方/企业白名单");
+            return new JarTrustVerdict(true, true, signedTrusted, "SHA-256 命中受信任官方/企业白名单");
         }
-        if (allowSignedJars && signed) {
-            return new JarTrustVerdict(true, false, true, "通过 JAR 完整数字代码签名校验");
+        if (allowSignedJars && signedTrusted) {
+            return new JarTrustVerdict(true, false, true, "通过受信任根 CA 的 PKIX JAR 数字代码签名校验");
         }
-        return new JarTrustVerdict(false, false, signed,
-                signed ? "已签名但未开启签名放行且未命中 SHA-256 白名单" : "未命中官方/企业 SHA-256 白名单且缺少有效 JAR 代码签名");
+        String reason = switch (sigStatus) {
+            case SIGNED_TRUSTED -> "已通过 CA 代码签名但未开启签名放行（wmdb.drivers.allow-signed-jars=false）且未命中 SHA-256 白名单";
+            case SIGNED_UNTRUSTED -> "检测到自签名或不受信任 CA 签发的 JAR 证书，已拦截（严禁自签名驱动绕过）";
+            case UNSIGNED -> "未命中官方/企业 SHA-256 白名单且缺少有效 JAR 代码签名";
+            case TAMPERED -> "JAR 数字签名被篡改";
+        };
+        return new JarTrustVerdict(false, false, signedTrusted, reason);
+    }
+
+    private Set<TrustAnchor> loadTrustedAnchors() {
+        Set<TrustAnchor> anchors = new HashSet<>();
+        String customPath = this.configuredTrustStorePath;
+        if (customPath != null && !customPath.isBlank()) {
+            Path tsPath = Paths.get(customPath.trim());
+            if (Files.isRegularFile(tsPath)) {
+                try (InputStream in = Files.newInputStream(tsPath)) {
+                    KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+                    char[] pwd = (this.configuredTrustStorePassword != null && !this.configuredTrustStorePassword.isEmpty())
+                            ? this.configuredTrustStorePassword.toCharArray()
+                            : null;
+                    ks.load(in, pwd);
+                    Enumeration<String> aliases = ks.aliases();
+                    while (aliases.hasMoreElements()) {
+                        Certificate cert = ks.getCertificate(aliases.nextElement());
+                        if (cert instanceof X509Certificate x509) {
+                            anchors.add(new TrustAnchor(x509, null));
+                        }
+                    }
+                    if (!anchors.isEmpty()) {
+                        return anchors;
+                    }
+                } catch (Exception e) {
+                    log.warn("[DriverSecurity] Failed to load custom driver TrustStore [{}]: {}", customPath, e.getMessage());
+                    return Collections.emptySet();
+                }
+            } else {
+                log.warn("[DriverSecurity] Configured driver TrustStore not found: {}", customPath);
+                return Collections.emptySet();
+            }
+        }
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init((KeyStore) null);
+            for (TrustManager tm : tmf.getTrustManagers()) {
+                if (tm instanceof X509TrustManager x509Tm) {
+                    for (X509Certificate ca : x509Tm.getAcceptedIssuers()) {
+                        anchors.add(new TrustAnchor(ca, null));
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[DriverSecurity] Unable to load JVM default TrustAnchors: {}", e.getMessage());
+        }
+        return anchors;
     }
 
     private boolean isSha256InTrustedWhitelist(String normalizedLowerSha256) {
@@ -1897,14 +1975,16 @@ public class DynamicJdbcDriverManager {
 
     private enum JarSignatureStatus {
         UNSIGNED,
-        SIGNED_VALID,
+        SIGNED_TRUSTED,
+        SIGNED_UNTRUSTED,
         TAMPERED
     }
 
-    private static JarSignatureStatus verifyJarCodeSignature(Path jarPath) {
+    private static JarSignatureStatus verifyJarCodeSignature(Path jarPath, Set<TrustAnchor> trustAnchors) {
         try (JarFile jarFile = new JarFile(jarPath.toFile(), true)) {
             int classCount = 0;
             int signedClassCount = 0;
+            Set<CodeSigner> seenSigners = new LinkedHashSet<>();
             byte[] buf = new byte[8192];
             Enumeration<JarEntry> entries = jarFile.entries();
             while (entries.hasMoreElements()) {
@@ -1924,15 +2004,41 @@ public class DynamicJdbcDriverManager {
                 }
                 if (name.endsWith(".class")) {
                     classCount++;
-                    if (entry.getCodeSigners() != null && entry.getCodeSigners().length > 0) {
+                    CodeSigner[] signers = entry.getCodeSigners();
+                    if (signers != null && signers.length > 0) {
                         signedClassCount++;
+                        Collections.addAll(seenSigners, signers);
                     }
                 }
             }
-            if (classCount > 0 && signedClassCount == classCount) {
-                return JarSignatureStatus.SIGNED_VALID;
+            if (classCount == 0 || signedClassCount != classCount || seenSigners.isEmpty()) {
+                return JarSignatureStatus.UNSIGNED;
             }
-            return JarSignatureStatus.UNSIGNED;
+            if (trustAnchors == null || trustAnchors.isEmpty()) {
+                return JarSignatureStatus.SIGNED_UNTRUSTED;
+            }
+            CertPathValidator validator = CertPathValidator.getInstance("PKIX");
+            PKIXParameters pkixParams = new PKIXParameters(trustAnchors);
+            // 关闭在线 CRL/OCSP 网络回源，兼顾企业内网离线场景，同时严格校验证书链签名与有效期
+            pkixParams.setRevocationEnabled(false);
+            for (CodeSigner signer : seenSigners) {
+                CertPath certPath = signer.getSignerCertPath();
+                if (certPath == null || certPath.getCertificates().isEmpty()) {
+                    return JarSignatureStatus.SIGNED_UNTRUSTED;
+                }
+                for (Certificate c : certPath.getCertificates()) {
+                    if (!(c instanceof X509Certificate x509)) {
+                        return JarSignatureStatus.SIGNED_UNTRUSTED;
+                    }
+                    x509.checkValidity();
+                }
+                try {
+                    validator.validate(certPath, pkixParams);
+                } catch (Exception certEx) {
+                    return JarSignatureStatus.SIGNED_UNTRUSTED;
+                }
+            }
+            return JarSignatureStatus.SIGNED_TRUSTED;
         } catch (SecurityException se) {
             return JarSignatureStatus.TAMPERED;
         } catch (Exception e) {

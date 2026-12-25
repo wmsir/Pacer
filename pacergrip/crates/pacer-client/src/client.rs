@@ -137,6 +137,7 @@ impl PacerClient {
     fn prepare(&self, method: Method, path: &str) -> RequestBuilder {
         let mut req = self.http.request(method, self.endpoint(path));
         req = req.header("X-Tenant-Id", self.tenant_id());
+        req = req.header("X-Pacer-Client", "desktop");
         if let Some(tok) = self.token() {
             if !tok.is_empty() {
                 req = req.bearer_auth(tok);
@@ -328,6 +329,7 @@ impl PacerClient {
         }
         let mut req = self.http.request(Method::POST, self.endpoint("/api/v1/auth/refresh"));
         req = req.header("X-Tenant-Id", self.tenant_id());
+        req = req.header("X-Pacer-Client", "desktop");
         let resp: LoginResponse = self.send_json(req.json(&RefreshReq { refresh_token: &rt })).await?;
         if resp.token.trim().is_empty() {
             return Err(CoreError::AuthRequired("刷新会话失败，请重新登录".to_string()));

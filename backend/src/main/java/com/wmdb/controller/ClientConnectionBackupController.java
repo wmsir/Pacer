@@ -9,7 +9,9 @@ import com.wmdb.service.ClientConnectionBackupService.BackupMetaDTO;
 import com.wmdb.service.ClientConnectionBackupService.BackupUploadRequest;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
@@ -27,6 +29,23 @@ import java.util.Map;
 public class ClientConnectionBackupController {
 
     private final ClientConnectionBackupService backupService;
+
+    @Value("${wmdb.security.trust-proxy-headers:false}")
+    private boolean trustProxyHeaders = false;
+
+    private String resolveClientIp(HttpServletRequest request) {
+        if (request == null) {
+            return "127.0.0.1";
+        }
+        String ip = request.getRemoteAddr();
+        if (trustProxyHeaders) {
+            String xff = request.getHeader("X-Forwarded-For");
+            if (xff != null && !xff.isBlank()) {
+                ip = xff.split(",")[0].trim();
+            }
+        }
+        return (ip == null || ip.isBlank()) ? "127.0.0.1" : ip;
+    }
 
     private static String requireAuthenticatedPrincipal() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
@@ -56,15 +75,15 @@ public class ClientConnectionBackupController {
     @Operation(summary = "上传或更新当前账号云端连接加密备份")
     @RateLimit(time = 60, count = 30)
     @PutMapping
-    public Result<BackupMetaDTO> upload(@RequestBody BackupUploadRequest request) {
-        return Result.success(backupService.saveBackup(requireAuthenticatedPrincipal(), request));
+    public Result<BackupMetaDTO> upload(@RequestBody BackupUploadRequest request, HttpServletRequest httpRequest) {
+        return Result.success(backupService.saveBackup(requireAuthenticatedPrincipal(), request, resolveClientIp(httpRequest)));
     }
 
     @Operation(summary = "清空当前账号云端连接备份")
     @RateLimit(time = 60, count = 20)
     @DeleteMapping
-    public Result<Map<String, Object>> delete() {
-        boolean deleted = backupService.deleteBackup(requireAuthenticatedPrincipal());
+    public Result<Map<String, Object>> delete(HttpServletRequest httpRequest) {
+        boolean deleted = backupService.deleteBackup(requireAuthenticatedPrincipal(), resolveClientIp(httpRequest));
         return Result.success(Map.of("deleted", deleted));
     }
 }

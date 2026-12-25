@@ -316,6 +316,7 @@ request.interceptors.request.use(
   config => {
     if (isHarmonyRuntime()) {
       config.adapter = harmonyHttpAdapter
+      config.headers['X-Pacer-Client'] = 'harmony'
     }
     const userStore = useUserStore()
     if (userStore.token) {

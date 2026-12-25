@@ -109,6 +109,9 @@ pub struct PersistedPacerServerConfig {
     pub allow_insecure_lan_http: bool,
     #[serde(default)]
     pub product_name: Option<String>,
+    /// 服务端下发的受管连接本机 MCP 暴露允许开关（默认 false，防本机第三方 AI 代理拖库）
+    #[serde(default)]
+    pub allow_local_mcp_managed: bool,
     #[serde(default)]
     pub last_sync_at: Option<String>,
     #[serde(default)]
@@ -124,6 +127,7 @@ impl Default for PersistedPacerServerConfig {
             tenant_id: default_tenant_id(),
             allow_insecure_lan_http: false,
             product_name: None,
+            allow_local_mcp_managed: false,
             last_sync_at: None,
             user: None,
             prefs: PacerClientPrefsDto::default(),
@@ -144,6 +148,14 @@ pub struct PacerServerState {
 }
 
 impl PacerServerState {
+    pub fn server_allows_local_mcp(&self) -> bool {
+        self.config
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.allow_local_mcp_managed))
+            .unwrap_or(false)
+    }
+
     pub fn load(storage_dir: &Path, persisted_vault: &HashMap<String, String>) -> Arc<Self> {
         let cfg = load_server_config_from_disk(storage_dir);
         let mut active_client = None;
@@ -718,6 +730,9 @@ pub async fn pacer_get_session_cmd(
         }
         Err(CoreError::AuthRequired(_)) => {
             clear_tokens_from_vault(state);
+    if let Ok(mut g) = state.cloud_sync_passphrase.write() {
+        *g = None;
+    }
             if let Ok(mut c) = state.pacer_server.client.write() {
                 *c = None;
             }
@@ -925,12 +940,14 @@ async fn finalize_authenticated_session(
     fallback_real_name: Option<String>,
     fallback_role: Option<String>,
 ) -> Result<PacerLoginOutput, String> {
-    let product_name = client
-        .public_config()
-        .await
-        .ok()
-        .and_then(|c| c.product_name)
+    let pub_cfg = client.public_config().await.ok();
+    let product_name = pub_cfg
+        .as_ref()
+        .and_then(|c| c.product_name.clone())
         .filter(|s| !s.trim().is_empty());
+    let allow_local_mcp_managed = pub_cfg
+        .as_ref()
+        .is_some_and(|c| c.allow_local_mcp_managed);
 
     let user_info = match client.user_info().await {
         Ok(u) => u,
@@ -990,6 +1007,7 @@ async fn finalize_authenticated_session(
         tenant_id,
         allow_insecure_lan_http,
         product_name,
+        allow_local_mcp_managed,
         last_sync_at: None,
         user: Some(user_info.clone()),
         prefs: existing_prefs,
@@ -1029,6 +1047,9 @@ pub async fn pacer_logout_cmd(state: &AppState) -> Result<PacerSessionDto, Strin
         let _ = client.logout().await;
     }
     clear_tokens_from_vault(state);
+    if let Ok(mut g) = state.cloud_sync_passphrase.write() {
+        *g = None;
+    }
 
     if let Ok(mut g) = state.pacer_server.client.write() {
         *g = None;

@@ -1,5 +1,7 @@
 package com.wmdb.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wmdb.config.TenantContextHolder;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.security.DbCredentialCrypto;
@@ -8,6 +10,7 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -33,14 +36,56 @@ import java.util.Map;
 public class ClientConnectionBackupService {
 
     public static final int MAX_PAYLOAD_BYTES = 8 * 1024 * 1024; // 8 MB
+    public static final String ENCRYPTED_ENVELOPE_FORMAT = "pacer-encrypted-envelope";
+
+    private static final ObjectMapper JSON_INSPECTOR = new ObjectMapper();
 
     private final JdbcTemplate jdbcTemplate;
     private final DbCredentialCrypto credentialCrypto;
     private volatile boolean tableEnsured = false;
 
+    @Value("${wmdb.client-backup.require-passphrase:false}")
+    private boolean requirePassphrase = false;
+
     public ClientConnectionBackupService(JdbcTemplate jdbcTemplate, DbCredentialCrypto credentialCrypto) {
         this.jdbcTemplate = jdbcTemplate;
         this.credentialCrypto = credentialCrypto;
+    }
+
+    public void setRequirePassphrase(boolean requirePassphrase) {
+        this.requirePassphrase = requirePassphrase;
+    }
+
+    public boolean isRequirePassphrase() {
+        return requirePassphrase;
+    }
+
+    /**
+     * 服务端独立校验备份负载是否为客户端端到端加密信封（pacer-encrypted-envelope），
+     * 严禁盲目信任请求体中的 hasSyncPassphrase 布尔字段。
+     */
+    public static boolean isClientEncryptedEnvelope(String payload) {
+        if (payload == null || payload.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode root = JSON_INSPECTOR.readTree(payload);
+            if (root == null || !root.isObject()) {
+                return false;
+            }
+            String format = root.path("format").asText("");
+            String cipher = root.path("cipher").asText("");
+            String ciphertext = root.path("ciphertextB64").asText("");
+            String salt = root.path("saltB64").asText("");
+            String nonce = root.path("nonceB64").asText("");
+            return ENCRYPTED_ENVELOPE_FORMAT.equals(format)
+                    && "aes-256-gcm".equalsIgnoreCase(cipher)
+                    && !ciphertext.isBlank()
+                    && !salt.isBlank()
+                    && !nonce.isBlank();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private void ensureTable() {
@@ -179,6 +224,18 @@ public class ClientConnectionBackupService {
         String decrypted = encrypted.isEmpty() ? "" : credentialCrypto.decrypt(encrypted);
 
         BackupMetaDTO meta = toMetaDto(row);
+        String expectedSha = meta.getPayloadSha256();
+        if (expectedSha != null && !expectedSha.isBlank()) {
+            String actualSha = sha256Hex(decrypted);
+            boolean digestOk = MessageDigest.isEqual(
+                    expectedSha.trim().toLowerCase().getBytes(StandardCharsets.UTF_8),
+                    actualSha.getBytes(StandardCharsets.UTF_8)
+            );
+            if (!digestOk) {
+                log.error("[ClientBackup] SHA-256 integrity verification failed for user={} tenant={}", user, tenantId);
+                throw new BusinessException("A0500", "云端连接备份完整性校验失败（SHA-256 不匹配），已拦截加载");
+            }
+        }
         return BackupDownloadDTO.builder()
                 .exists(true)
                 .formatVersion(meta.getFormatVersion())
@@ -196,6 +253,10 @@ public class ClientConnectionBackupService {
     }
 
     public BackupMetaDTO saveBackup(String principal, BackupUploadRequest req) {
+        return saveBackup(principal, req, null);
+    }
+
+    public BackupMetaDTO saveBackup(String principal, BackupUploadRequest req, String clientIp) {
         ensureTable();
         String user = normalizePrincipal(principal);
         String tenantId = normalizeTenantId();
@@ -208,11 +269,19 @@ public class ClientConnectionBackupService {
             throw new BusinessException("A0400", "备份数据超过 8MB 上限，请精简后再上传");
         }
 
+        boolean envelopeDetected = isClientEncryptedEnvelope(req.getPayload());
+        if (Boolean.TRUE.equals(req.getHasSyncPassphrase()) && !envelopeDetected) {
+            throw new BusinessException("A0400", "备份声明为端到端口令加密，但负载并非合法加密信封，已拒绝保存");
+        }
+        if (requirePassphrase && !envelopeDetected) {
+            throw new BusinessException("A0400", "企业安全策略要求云端连接备份必须启用端到端同步加密口令（pacer-encrypted-envelope）");
+        }
+
         int formatVersion = req.getFormatVersion() != null && req.getFormatVersion() > 0 ? req.getFormatVersion() : 1;
         int projectCount = Math.max(0, req.getProjectCount() != null ? req.getProjectCount() : 0);
         int connectionCount = Math.max(0, req.getConnectionCount() != null ? req.getConnectionCount() : 0);
         int credentialCount = Math.max(0, req.getCredentialCount() != null ? req.getCredentialCount() : 0);
-        boolean hasSyncPassphrase = Boolean.TRUE.equals(req.getHasSyncPassphrase());
+        boolean hasSyncPassphrase = envelopeDetected;
         String deviceName = trimNullable(req.getDeviceName(), 128);
         String appVersion = trimNullable(req.getAppVersion(), 32);
 
@@ -259,8 +328,9 @@ public class ClientConnectionBackupService {
         }
 
         recordAuditSafe(tenantId, user, "CLIENT_BACKUP_UPLOAD",
-                String.format("上传客户端连接配置云端加密备份（%d 个项目，%d 个连接，%d 条凭据，版本 #%d）",
-                        projectCount, connectionCount, credentialCount, nextRevision));
+                String.format("上传客户端连接配置云端加密备份（%d 个项目，%d 个连接，%d 条凭据，版本 #%d，E2E=%s）",
+                        projectCount, connectionCount, credentialCount, nextRevision, hasSyncPassphrase),
+                clientIp);
 
         return BackupMetaDTO.builder()
                 .exists(true)
@@ -278,6 +348,10 @@ public class ClientConnectionBackupService {
     }
 
     public boolean deleteBackup(String principal) {
+        return deleteBackup(principal, null);
+    }
+
+    public boolean deleteBackup(String principal, String clientIp) {
         ensureTable();
         String user = normalizePrincipal(principal);
         String tenantId = normalizeTenantId();
@@ -287,7 +361,7 @@ public class ClientConnectionBackupService {
                 tenantId, user
         );
         if (deleted > 0) {
-            recordAuditSafe(tenantId, user, "CLIENT_BACKUP_DELETE", "清空客户端连接配置云端备份");
+            recordAuditSafe(tenantId, user, "CLIENT_BACKUP_DELETE", "清空客户端连接配置云端备份", clientIp);
         }
         return deleted > 0;
     }
@@ -312,16 +386,20 @@ public class ClientConnectionBackupService {
                 .build();
     }
 
-    private void recordAuditSafe(String tenantId, String username, String op, String details) {
+    private void recordAuditSafe(String tenantId, String username, String op, String details, String clientIp) {
         try {
             long tid = 1L;
             try {
                 tid = Long.parseLong(tenantId);
             } catch (NumberFormatException ignored) {
             }
+            String resolvedIp = trimNullable(clientIp, 64);
+            if (resolvedIp == null) {
+                resolvedIp = "127.0.0.1";
+            }
             jdbcTemplate.update(
                     "INSERT INTO sys_audit_log (tenant_id, username, resource_type, operation, details, ip_address, result, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    tid, username, "PACER_CLIENT_BACKUP", op, details, "client", "SUCCESS", Timestamp.from(Instant.now())
+                    tid, username, "PACER_CLIENT_BACKUP", op, details, resolvedIp, "SUCCESS", Timestamp.from(Instant.now())
             );
         } catch (Exception ignored) {
         }

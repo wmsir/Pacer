@@ -67,6 +67,9 @@ public class AsyncTicketExecutor {
     @Value("${wmdb.execution.ddl-max-waiting-sessions:20}")
     private int ddlMaxWaitingSessions = 20;
 
+    @Value("${wmdb.execution.ddl-lock-wait-fail-closed:false}")
+    private boolean ddlLockWaitFailClosed = false;
+
     private final SqlTicketMapper sqlTicketMapper;
     private final SqlTicketDetailMapper sqlTicketDetailMapper;
     private final DbInstanceMapper dbInstanceMapper;
@@ -579,16 +582,22 @@ public class AsyncTicketExecutor {
     }
 
     /**
-     * P1: 按方言生成旁路锁等待会话水位探测 SQL。
+     * P1: 按方言生成旁路锁等待会话水位探测 SQL（覆盖 MySQL 系、PostgreSQL/信创系、Oracle、达梦 DM8 与 SQL Server）。
      */
     public static String buildWaitingSessionsProbeSql(String dbType) {
         if (dbType == null) return null;
         String dt = dbType.trim().toLowerCase(Locale.ROOT);
         return switch (dt) {
-            case "mysql", "mariadb", "tidb", "polardb" ->
+            case "mysql", "mariadb", "tidb", "polardb", "oceanbase" ->
                     "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE LOWER(STATE) LIKE '%metadata lock%' OR LOWER(STATE) LIKE '%waiting for%lock%'";
-            case "postgresql", "postgres", "opengauss", "kingbase" ->
+            case "postgresql", "postgres", "opengauss", "kingbase", "greenplum" ->
                     "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND state = 'active'";
+            case "oracle" ->
+                    "SELECT COUNT(*) FROM v$session WHERE blocking_session IS NOT NULL AND wait_class != 'Idle'";
+            case "dm", "dameng" ->
+                    "SELECT COUNT(*) FROM v$sessions WHERE state = 'ACTIVE' AND trx_id IN (SELECT trx_id FROM v$lock WHERE blocked = 1)";
+            case "sqlserver", "mssql" ->
+                    "SELECT COUNT(*) FROM sys.dm_exec_requests WHERE blocking_session_id > 0";
             default -> null;
         };
     }
@@ -609,7 +618,17 @@ public class AsyncTicketExecutor {
             try (Statement lockStmt = conn.createStatement()) {
                 lockStmt.execute(lockWaitSql);
             } catch (Exception e) {
-                log.debug("Apply DDL lock_wait_timeout [{}] skipped: {}", lockWaitSql, e.getMessage());
+                log.warn("[DDLGuard] Failed to apply session lock_wait_timeout [{}] on instance={} ({}): {}",
+                        lockWaitSql,
+                        instance != null ? instance.getName() : "unknown",
+                        dbType,
+                        e.getMessage());
+                boolean isProd = instance != null && instance.getEnv() != null
+                        && "PROD".equalsIgnoreCase(instance.getEnv().trim());
+                if (ddlLockWaitFailClosed && isProd) {
+                    throw new com.wmdb.exception.BusinessException("A0500",
+                            "生产库 DDL 会话级锁等待超时注入失败（Fail-Closed 已启用），为防止 MDL 队列雪崩已中止执行：" + e.getMessage());
+                }
             }
         }
 

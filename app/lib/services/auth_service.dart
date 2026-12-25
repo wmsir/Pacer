@@ -93,6 +93,7 @@ class AuthService extends ChangeNotifier {
         );
         await _saveUserToLocal();
         ApiService().setAuthToken(_currentUser!.token);
+        ApiService().syncServerPublicConfig();
         _isLoading = false;
         notifyListeners();
         return true;
@@ -184,6 +185,7 @@ class AuthService extends ChangeNotifier {
         );
         await _saveUserToLocal();
         ApiService().setAuthToken(_currentUser!.token);
+        ApiService().syncServerPublicConfig();
         _isLoading = false;
         notifyListeners();
         return true;
@@ -262,6 +264,7 @@ class AuthService extends ChangeNotifier {
         );
         await _saveUserToLocal();
         ApiService().setAuthToken(_currentUser!.token);
+        ApiService().syncServerPublicConfig();
         _isLoading = false;
         notifyListeners();
         return true;

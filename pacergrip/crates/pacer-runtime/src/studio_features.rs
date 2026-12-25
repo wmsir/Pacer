@@ -1384,6 +1384,7 @@ fn sql_literal_for_value(val: &Value, _db_type: &DbEngineType) -> String {
 impl McpHost for AppState {
     async fn list_safe_connections(&self, env_filter: Option<&str>) -> Vec<SafeConnectionInfo> {
         let policy_cfg = self.mcp_server.current_config().policy;
+        let server_allows_mcp = self.server_allows_local_mcp();
         let all = commands::list_connections(self).unwrap_or_default();
         let target_env = env_filter
             .map(str::trim)
@@ -1391,7 +1392,7 @@ impl McpHost for AppState {
             .map(str::to_ascii_uppercase);
 
         all.into_iter()
-            .filter(|p| policy_cfg.is_connection_allowed(&p.id))
+            .filter(|p| policy_cfg.is_profile_allowed(p, server_allows_mcp).is_ok())
             .filter(|p| {
                 target_env
                     .as_deref()
@@ -1413,10 +1414,8 @@ impl McpHost for AppState {
 
     async fn get_connection_info(&self, connection_id: &str) -> Result<SafeConnectionInfo, String> {
         let policy_cfg = self.mcp_server.current_config().policy;
-        if !policy_cfg.is_connection_allowed(connection_id) {
-            return Err(format!("连接 {connection_id} 未列入 MCP 白名单"));
-        }
         let p = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&p, self.server_allows_local_mcp())?;
         let conn_pol = effective_policy_for_profile(self, &p);
         Ok(SafeConnectionInfo {
             connection_id: p.id,
@@ -1429,7 +1428,9 @@ impl McpHost for AppState {
     }
 
     async fn get_connection_policy(&self, connection_id: &str) -> Result<ConnectionPolicy, String> {
+        let policy_cfg = self.mcp_server.current_config().policy;
         let p = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&p, self.server_allows_local_mcp())?;
         Ok(effective_policy_for_profile(self, &p))
     }
 
@@ -1440,6 +1441,9 @@ impl McpHost for AppState {
         table: Option<&str>,
         include_indexes: bool,
     ) -> Result<Value, String> {
+        let policy_cfg = self.mcp_server.current_config().policy;
+        let pre_profile = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&pre_profile, self.server_allows_local_mcp())?;
         let (profile, backend) = self.resolve_backend_pub(connection_id, None).await?;
         let eff_db = database
             .map(str::trim)
@@ -1497,6 +1501,9 @@ impl McpHost for AppState {
         connection_id: &str,
         database: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        let policy_cfg = self.mcp_server.current_config().policy;
+        let pre_profile = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&pre_profile, self.server_allows_local_mcp())?;
         let (profile, backend) = self.resolve_backend_pub(connection_id, None).await?;
         let eff_db = database
             .map(str::trim)
@@ -1519,6 +1526,9 @@ impl McpHost for AppState {
         max_rows: usize,
         timeout_ms: u64,
     ) -> Result<RawQueryOutput, String> {
+        let policy_cfg = self.mcp_server.current_config().policy;
+        let pre_profile = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&pre_profile, self.server_allows_local_mcp())?;
         let (profile, backend) = self.resolve_backend_pub(connection_id, None).await?;
         let eff_db = database
             .map(str::trim)
@@ -1594,6 +1604,9 @@ impl McpHost for AppState {
         database: Option<&str>,
         sql: &str,
     ) -> Result<RawQueryOutput, String> {
+        let policy_cfg = self.mcp_server.current_config().policy;
+        let pre_profile = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&pre_profile, self.server_allows_local_mcp())?;
         let (profile, backend) = self.resolve_backend_pub(connection_id, None).await?;
         let eff_db = database
             .map(str::trim)
@@ -1643,6 +1656,9 @@ impl McpHost for AppState {
         sql: &str,
         format: IoFormat,
     ) -> Result<SandboxedExportOutcome, String> {
+        let policy_cfg = self.mcp_server.current_config().policy;
+        let pre_profile = self.get_profile_pub(connection_id)?;
+        policy_cfg.is_profile_allowed(&pre_profile, self.server_allows_local_mcp())?;
         let (profile, backend) = self.resolve_backend_pub(connection_id, None).await?;
         let eff_db = database
             .map(str::trim)
@@ -1906,6 +1922,60 @@ mod tests {
         );
 
         let _ = commands::disconnect_connection_cmd(&state, demo.id.clone()).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_pacer_managed_connection_blocked_from_local_mcp_by_default() {
+        let dir = std::env::temp_dir().join(format!("pacer_mcp_managed_lock_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = AppState::new(dir.clone(), true);
+        let demo = commands::create_demo_sqlite_connection(&state, None)
+            .await
+            .unwrap();
+
+        let managed_profile = ConnectionProfile {
+            id: "managed-prod-1".to_string(),
+            project_id: Some("pacer-managed-project".to_string()),
+            name: "企业生产核心库(受管)".to_string(),
+            db_type: DbEngineType::MySql,
+            env: EnvLevel::Prod,
+            color: Some("#dc2626".to_string()),
+            comment: None,
+            tags: vec!["managed".to_string()],
+            resource_groups: Vec::new(),
+            fingerprint: pacer_core::ConnectionFingerprint {
+                db_type: DbEngineType::MySql,
+                host: Some("prod.internal".to_string()),
+                port: Some(3306),
+                database: Some("core".to_string()),
+            },
+            mode: ConnectionMode::PacerManaged {
+                pacer_instance_id: 99,
+            },
+            capabilities: pacer_core::CapabilityFlags::default(),
+        };
+        state.connections.write().unwrap().push(managed_profile);
+
+        // Local Direct connection is listed, whereas enterprise PacerManaged connection is hidden & blocked
+        let listed = state.list_safe_connections(None).await;
+        assert!(listed.iter().any(|c| c.connection_id == demo.id));
+        assert!(
+            !listed.iter().any(|c| c.connection_id == "managed-prod-1"),
+            "PacerManaged connection MUST NOT appear in local MCP list_connections by default"
+        );
+        let err = state
+            .get_connection_info("managed-prod-1")
+            .await
+            .expect_err("PacerManaged must be blocked from MCP get_connection_info");
+        assert!(err.contains("企业受管连接"));
+        assert!(state
+            .inspect_schema("managed-prod-1", None, None, false)
+            .await
+            .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

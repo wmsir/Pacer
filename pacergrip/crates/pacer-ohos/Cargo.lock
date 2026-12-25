@@ -1253,7 +1253,7 @@ checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
 
 [[package]]
 name = "pacer-core"
-version = "0.10.16"
+version = "0.10.17"
 dependencies = [
  "aes",
  "async-trait",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-dbeaver-io"
-version = "0.10.16"
+version = "0.10.17"
 dependencies = [
  "aes",
  "cbc",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-drivers"
-version = "0.10.16"
+version = "0.10.17"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-ohos"
-version = "0.10.16"
+version = "0.10.17"
 dependencies = [
  "napi-derive-ohos",
  "napi-ohos",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-runtime"
-version = "0.10.16"
+version = "0.10.17"
 dependencies = [
  "aes",
  "cbc",
@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "pacer-sql-ast"
-version = "0.10.16"
+version = "0.10.17"
 dependencies = [
  "pacer-core",
  "serde",

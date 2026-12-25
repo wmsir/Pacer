@@ -260,13 +260,18 @@ import { ElMessage } from 'element-plus'
 router.beforeEach(async (to, _from, next) => {
   const userStore = useUserStore()
 
-  // 企业策略：离线本地 SQL 工作台若开启强制登录管控，未登录先尝试无感续期
+  // 企业策略：离线本地 SQL 工作台若开启强制登录管控，或公开策略接口不可达（Fail-Closed），未登录先尝试无感续期
   if (to.path === '/local-workbench') {
     await loadPublicConfig()
-    if (brandingState.localWorkbenchRequireAuth && !userStore.isAuthenticated) {
+    const mustAuthenticate = brandingState.localWorkbenchRequireAuth || brandingState.loadFailed
+    if (mustAuthenticate && !userStore.isAuthenticated) {
       const ok = await userStore.trySilentRefresh()
       if (!ok) {
-        ElMessage.warning('企业合规策略要求登录后方可使用本地 SQL 工作台')
+        ElMessage.warning(
+          brandingState.loadFailed
+            ? '无法校验企业安全策略，请先登录后再使用本地 SQL 工作台'
+            : '企业合规策略要求登录后方可使用本地 SQL 工作台'
+        )
         next({ name: 'Login' })
         return
       }

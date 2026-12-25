@@ -13,10 +13,12 @@ export interface PublicBrandingConfig {
   allowSelfDeleteAccount: boolean
   airGappedMode: boolean
   localWorkbenchRequireAuth: boolean
+  allowLocalMcpManaged: boolean
   smsEnabled: boolean
   smsProvider: string
   emailEnabled: boolean
   loaded: boolean
+  loadFailed: boolean
 }
 
 export const brandingState = reactive<PublicBrandingConfig>({
@@ -31,10 +33,12 @@ export const brandingState = reactive<PublicBrandingConfig>({
   allowSelfDeleteAccount: false,
   airGappedMode: false,
   localWorkbenchRequireAuth: false,
+  allowLocalMcpManaged: false,
   smsEnabled: false,
   smsProvider: 'NONE',
   emailEnabled: false,
-  loaded: false
+  loaded: false,
+  loadFailed: false
 })
 
 let inFlight: Promise<PublicBrandingConfig> | null = null
@@ -74,14 +78,17 @@ export async function loadPublicConfig(force = false): Promise<PublicBrandingCon
         brandingState.allowSelfDeleteAccount = Boolean(data.allowSelfDeleteAccount)
         brandingState.airGappedMode = Boolean(data.airGappedMode)
         brandingState.localWorkbenchRequireAuth = Boolean(data.localWorkbenchRequireAuth)
+        brandingState.allowLocalMcpManaged = Boolean(data.allowLocalMcpManaged)
         brandingState.smsEnabled = Boolean(data.smsEnabled)
         brandingState.smsProvider = typeof data.smsProvider === 'string' ? data.smsProvider : 'NONE'
         brandingState.emailEnabled = Boolean(data.emailEnabled)
         brandingState.loaded = true
+        brandingState.loadFailed = false
         applyBrandingToDocument(brandingState)
       }
     } catch {
-      // 静默保持默认值
+      // 接口超时或不可达时标记 loadFailed=true，供高敏路由执行 Fail-Closed 兜底
+      brandingState.loadFailed = true
     } finally {
       inFlight = null
     }

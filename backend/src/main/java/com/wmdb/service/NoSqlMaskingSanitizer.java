@@ -40,6 +40,8 @@ public class NoSqlMaskingSanitizer {
     private static final Pattern EMAIL_PATTERN = Pattern.compile("\\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\b");
     private static final Pattern PEM_KEY_PATTERN = Pattern.compile("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----");
     private static final Pattern SECRET_TOKEN_PATTERN = Pattern.compile("\\b(?:sk-[A-Za-z0-9_\\-]{12,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\\b");
+    private static final Pattern JWT_TOKEN_PATTERN = Pattern.compile("\\beyJ[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}\\b");
+    private static final Pattern URI_PASSWORD_PATTERN = Pattern.compile("([a-zA-Z][a-zA-Z0-9+.\\-]{1,24}://[^:/@\\s]{1,128}:)([^@\\s/]{1,256})@");
 
     private final ObjectMapper objectMapper;
     private final MaskingEngine maskingEngine;
@@ -193,9 +195,12 @@ public class NoSqlMaskingSanitizer {
     }
 
     private static boolean isSensitiveKey(String normKey) {
-        return normKey.contains("phone") || normKey.contains("mobile") || normKey.contains("id_card")
-                || normKey.contains("idcard") || normKey.contains("bank_card") || normKey.contains("card_no")
-                || normKey.contains("password") || normKey.contains("secret") || normKey.contains("token");
+        if (normKey == null || normKey.isEmpty()) return false;
+        return normKey.contains("phone") || normKey.contains("mobile") || normKey.contains("tel") || normKey.contains("shouji")
+                || normKey.contains("id_card") || normKey.contains("idcard") || normKey.contains("identity") || normKey.contains("cert_no")
+                || normKey.contains("bank_card") || normKey.contains("card_no") || normKey.contains("credit_card")
+                || normKey.contains("password") || normKey.contains("passwd") || normKey.contains("secret")
+                || normKey.contains("private_key") || normKey.contains("access_key") || normKey.contains("token");
     }
 
     public static String maskSensitivePatternsInText(String input) {
@@ -203,6 +208,8 @@ public class NoSqlMaskingSanitizer {
             return input;
         }
         String out = PEM_KEY_PATTERN.matcher(input).replaceAll("[REDACTED_PRIVATE_KEY]");
+        out = URI_PASSWORD_PATTERN.matcher(out).replaceAll("$1[REDACTED_SECRET]@");
+        out = JWT_TOKEN_PATTERN.matcher(out).replaceAll("[REDACTED_JWT]");
         out = SECRET_TOKEN_PATTERN.matcher(out).replaceAll("[REDACTED_SECRET]");
         out = ID_CARD_PATTERN.matcher(out).replaceAll(mr -> {
             String g = mr.group(1);

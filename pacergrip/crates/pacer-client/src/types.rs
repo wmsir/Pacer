@@ -202,6 +202,14 @@ pub struct PublicConfigDto {
     #[serde(default)]
     pub allow_self_register: bool,
     #[serde(default)]
+    pub allow_self_delete_account: bool,
+    #[serde(default)]
+    pub air_gapped_mode: bool,
+    #[serde(default)]
+    pub local_workbench_require_auth: bool,
+    #[serde(default)]
+    pub allow_local_mcp_managed: bool,
+    #[serde(default)]
     pub sms_enabled: bool,
     #[serde(default)]
     pub email_enabled: bool,

@@ -7,6 +7,7 @@ import com.wmdb.common.Result;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.QueryAuditLogMapper;
 import com.wmdb.model.DbInstance;
+import com.wmdb.model.InstanceExecConfig;
 import com.wmdb.model.PageResultDTO;
 import com.wmdb.model.PendingApprovalDTO;
 import com.wmdb.model.QueryAccessRequest;
@@ -403,6 +404,53 @@ public class WorkbenchSearchController {
 
     private List<Map<String, Object>> extractRecentTablesForUser(SysUser user, String kwLower, int maxItems) {
         Map<String, Map<String, Object>> dedup = new LinkedHashMap<>();
+
+        // 1. 拉取当前仍有效的实例授权范围与未过期的库表查询授权，避免转岗或授权过期后仍通过历史日志枚举敏感库表
+        Map<Long, DbInstance> accessibleInstances = new LinkedHashMap<>();
+        try {
+            List<DbInstance> instances = dbInstanceService.listInstancesForUser(user);
+            if (instances != null) {
+                for (DbInstance inst : instances) {
+                    if (inst != null && inst.getId() != null) {
+                        accessibleInstances.put(inst.getId(), inst);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Resolve accessible instances skipped: {}", e.getMessage());
+        }
+        if (accessibleInstances.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        boolean isPrivilegedQueryRole = privilegeGuard.hasAnyRole(user, "ADMIN", "SUPER_ADMIN", "DBA");
+        List<QueryAccessRequest> activeGrants = Collections.emptyList();
+        try {
+            List<QueryAccessRequest> fetched = queryAccessService.listActiveGrantsForUser(user.getUsername(), null, null);
+            if (fetched != null) {
+                activeGrants = fetched;
+            }
+        } catch (Exception e) {
+            log.debug("Resolve active table grants skipped: {}", e.getMessage());
+        }
+
+        // 按 (instanceId -> dbLower -> grantedTablesLower) 建索引用于实时过滤
+        Map<Long, Map<String, Set<String>>> grantIndex = new HashMap<>();
+        for (QueryAccessRequest g : activeGrants) {
+            if (g == null || g.getInstanceId() == null || !accessibleInstances.containsKey(g.getInstanceId())) {
+                continue;
+            }
+            String gDb = g.getDbName() != null ? g.getDbName().trim().toLowerCase(Locale.ROOT) : "";
+            Map<String, Set<String>> dbMap = grantIndex.computeIfAbsent(g.getInstanceId(), k -> new HashMap<>());
+            Set<String> tableSet = dbMap.computeIfAbsent(gDb, k -> new HashSet<>());
+            for (String t : parseTableList(g.getTableNames())) {
+                String lt = t.trim().toLowerCase(Locale.ROOT);
+                if (!lt.isEmpty()) {
+                    tableSet.add(lt);
+                }
+            }
+        }
+
         try {
             List<QueryAuditLog> logs = queryAuditLogMapper.selectList(
                     new QueryWrapper<QueryAuditLog>()
@@ -414,6 +462,13 @@ public class WorkbenchSearchController {
             if (logs != null) {
                 for (QueryAuditLog logRow : logs) {
                     if (logRow.getInstanceId() == null || logRow.getSqlText() == null) continue;
+                    DbInstance inst = accessibleInstances.get(logRow.getInstanceId());
+                    if (inst == null) {
+                        // 实例访问权限已被收回，不再暴露历史查询表名
+                        continue;
+                    }
+                    boolean requireGrant = !isPrivilegedQueryRole
+                            && Boolean.TRUE.equals(InstanceExecConfig.parse(inst).getRequireTableQueryGrant());
                     Matcher m = TABLE_REF_PATTERN.matcher(logRow.getSqlText());
                     while (m.find()) {
                         String tbl = m.group(2);
@@ -421,16 +476,22 @@ public class WorkbenchSearchController {
                         String db = (m.group(1) != null && !m.group(1).isBlank())
                                 ? m.group(1)
                                 : (logRow.getDbName() != null ? logRow.getDbName() : "");
+                        if (requireGrant && !isTableCoveredByActiveGrant(grantIndex, inst.getId(), db, tbl)) {
+                            continue;
+                        }
+                        String instDisplayName = inst.getName() != null
+                                ? inst.getName()
+                                : (logRow.getInstanceName() != null ? logRow.getInstanceName() : ("实例 #" + logRow.getInstanceId()));
                         if (kwLower != null && !containsIgnoreCase(tbl, kwLower)
                                 && !containsIgnoreCase(db, kwLower)
-                                && !containsIgnoreCase(logRow.getInstanceName(), kwLower)) {
+                                && !containsIgnoreCase(instDisplayName, kwLower)) {
                             continue;
                         }
                         String key = logRow.getInstanceId() + "|" + db.toLowerCase(Locale.ROOT) + "|" + tbl.toLowerCase(Locale.ROOT);
                         if (!dedup.containsKey(key)) {
                             Map<String, Object> item = new LinkedHashMap<>();
                             item.put("instanceId", logRow.getInstanceId());
-                            item.put("instanceName", logRow.getInstanceName() != null ? logRow.getInstanceName() : ("实例 #" + logRow.getInstanceId()));
+                            item.put("instanceName", instDisplayName);
                             item.put("dbName", db);
                             item.put("tableName", tbl);
                             item.put("lastUsedAt", logRow.getCreateTime());
@@ -444,38 +505,58 @@ public class WorkbenchSearchController {
             log.debug("Extract recent tables skipped: {}", e.getMessage());
         }
 
-        // 补充来自已审批有效库表授权的表
+        // 补充来自已审批有效库表授权的表（同样限定在当前仍有权访问的实例范围内）
         if (dedup.size() < maxItems) {
-            try {
-                List<QueryAccessRequest> grants = queryAccessService.listActiveGrantsForUser(user.getUsername(), null, null);
-                if (grants != null) {
-                    for (QueryAccessRequest g : grants) {
-                        for (String tbl : parseTableList(g.getTableNames())) {
-                            if ("*".equals(tbl)) continue;
-                            if (kwLower != null && !containsIgnoreCase(tbl, kwLower)
-                                    && !containsIgnoreCase(g.getDbName(), kwLower)
-                                    && !containsIgnoreCase(g.getInstanceName(), kwLower)) {
-                                continue;
-                            }
-                            String key = g.getInstanceId() + "|" + String.valueOf(g.getDbName()).toLowerCase(Locale.ROOT) + "|" + tbl.toLowerCase(Locale.ROOT);
-                            if (!dedup.containsKey(key)) {
-                                Map<String, Object> item = new LinkedHashMap<>();
-                                item.put("instanceId", g.getInstanceId());
-                                item.put("instanceName", g.getInstanceName());
-                                item.put("dbName", g.getDbName());
-                                item.put("tableName", tbl);
-                                item.put("lastUsedAt", g.getApprovedAt());
-                                dedup.put(key, item);
-                                if (dedup.size() >= maxItems) break;
-                            }
-                        }
+            for (QueryAccessRequest g : activeGrants) {
+                if (g == null || g.getInstanceId() == null) continue;
+                DbInstance inst = accessibleInstances.get(g.getInstanceId());
+                if (inst == null) continue;
+                String instDisplayName = inst.getName() != null ? inst.getName() : g.getInstanceName();
+                for (String tbl : parseTableList(g.getTableNames())) {
+                    if ("*".equals(tbl)) continue;
+                    if (kwLower != null && !containsIgnoreCase(tbl, kwLower)
+                            && !containsIgnoreCase(g.getDbName(), kwLower)
+                            && !containsIgnoreCase(instDisplayName, kwLower)) {
+                        continue;
+                    }
+                    String key = g.getInstanceId() + "|" + String.valueOf(g.getDbName()).toLowerCase(Locale.ROOT) + "|" + tbl.toLowerCase(Locale.ROOT);
+                    if (!dedup.containsKey(key)) {
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("instanceId", g.getInstanceId());
+                        item.put("instanceName", instDisplayName);
+                        item.put("dbName", g.getDbName());
+                        item.put("tableName", tbl);
+                        item.put("lastUsedAt", g.getApprovedAt());
+                        dedup.put(key, item);
                         if (dedup.size() >= maxItems) break;
                     }
                 }
-            } catch (Exception ignored) {
+                if (dedup.size() >= maxItems) break;
             }
         }
         return new ArrayList<>(dedup.values());
+    }
+
+    private static boolean isTableCoveredByActiveGrant(
+            Map<Long, Map<String, Set<String>>> grantIndex,
+            Long instanceId,
+            String dbName,
+            String tableName) {
+        Map<String, Set<String>> dbMap = grantIndex.get(instanceId);
+        if (dbMap == null || dbMap.isEmpty()) {
+            return false;
+        }
+        String normDb = dbName != null ? dbName.trim().toLowerCase(Locale.ROOT) : "";
+        String normTbl = tableName != null ? tableName.trim().toLowerCase(Locale.ROOT) : "";
+        if (normTbl.isEmpty()) {
+            return false;
+        }
+        Set<String> globalTables = dbMap.get("*");
+        if (globalTables != null && (globalTables.contains("*") || globalTables.contains(normTbl))) {
+            return true;
+        }
+        Set<String> dbTables = dbMap.get(normDb);
+        return dbTables != null && (dbTables.contains("*") || dbTables.contains(normTbl));
     }
 
     private List<String> parseTableList(String rawJson) {

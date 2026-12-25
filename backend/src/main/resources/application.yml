@@ -74,13 +74,13 @@ wmdb:
     local-workbench-require-auth: ${WMDB_LOCAL_WORKBENCH_REQUIRE_AUTH:false}
     cors-allowed-origins: ${WMDB_CORS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*,tauri://localhost,http://tauri.localhost,http://tauri.localhost:*,https://tauri.localhost,https://tauri.localhost:*,capacitor://localhost,https://localhost}
   branding:
-    product-name: ${WMDB_BRAND_PRODUCT_NAME:稳骥 Pacer}
-    desktop-app-name: ${WMDB_BRAND_DESKTOP_NAME:Pacer Studio}
-    company-name: ${WMDB_BRAND_COMPANY_NAME:稳骥 Pacer 企业数据库治理平台}
-    website: ${WMDB_BRAND_WEBSITE:}
-    support-email: ${WMDB_BRAND_SUPPORT_EMAIL:}
+    product-name: ${WMDB_BRANDING_PRODUCT_NAME:${WMDB_BRAND_PRODUCT_NAME:稳骥 Pacer}}
+    desktop-app-name: ${WMDB_BRANDING_DESKTOP_NAME:${WMDB_BRAND_DESKTOP_NAME:Pacer Studio}}
+    company-name: ${WMDB_BRANDING_COMPANY_NAME:${WMDB_BRAND_COMPANY_NAME:稳骥 Pacer 企业数据库治理平台}}
+    website: ${WMDB_BRANDING_WEBSITE:${WMDB_BRAND_WEBSITE:}}
+    support-email: ${WMDB_BRANDING_SUPPORT_EMAIL:${WMDB_BRAND_SUPPORT_EMAIL:}}
     frontend-base-url: ${WMDB_FRONTEND_BASE_URL:http://localhost:5173}
-    icp-record: ${WMDB_BRAND_ICP:}
+    icp-record: ${WMDB_BRANDING_ICP:${WMDB_BRAND_ICP:}}
   fwpt-legacy:
     enabled: ${WMDB_FWPT_LEGACY_ENABLED:false}
   sms:
@@ -130,10 +130,15 @@ wmdb:
     dir: ${WMDB_DRIVERS_DIR:/app/drivers}
     # 生产默认关闭 Web 上传驱动 JAR，推荐通过只读宿主机卷（:ro）挂载官方驱动
     allow-web-upload: ${WMDB_DRIVERS_ALLOW_WEB_UPLOAD:false}
-    # 加载外置驱动 JAR 前强制校验 SHA-256 白名单或合法 JAR 数字签名
+    # 加载外置驱动 JAR 前强制校验 SHA-256 白名单；仅当显式开启 allow-signed-jars 时才允许受信任根 CA 的 PKIX 代码签名放行
     require-trusted-hash: ${WMDB_DRIVERS_REQUIRE_TRUSTED_HASH:true}
-    allow-signed-jars: ${WMDB_DRIVERS_ALLOW_SIGNED_JARS:true}
+    allow-signed-jars: ${WMDB_DRIVERS_ALLOW_SIGNED_JARS:false}
     trusted-sha256: ${WMDB_DRIVERS_TRUSTED_SHA256:}
+    truststore-path: ${WMDB_DRIVERS_TRUSTSTORE_PATH:}
+    truststore-password: ${WMDB_DRIVERS_TRUSTSTORE_PASSWORD:}
+  client-backup:
+    # 生产零知识企业模式可开启强制要求客户端端到端同步加密口令（pacer-encrypted-envelope）
+    require-passphrase: ${WMDB_CLIENT_BACKUP_REQUIRE_PASSPHRASE:false}
   ai:
     sanitize-sql-literals: ${WMDB_AI_SANITIZE_SQL_LITERALS:true}
     private-endpoint-only: ${WMDB_AI_PRIVATE_ENDPOINT_ONLY:false}
@@ -145,6 +150,8 @@ wmdb:
     ddl-timeout-sec: ${WMDB_EXEC_DDL_TIMEOUT_SEC:0}
     # 原生 DDL 强制会话级锁等待超时（秒），防止遇长事务引发 MDL 队列雪崩
     ddl-lock-wait-timeout-sec: ${WMDB_EXEC_DDL_LOCK_WAIT_TIMEOUT_SEC:10}
+    # 生产库注入会话级锁等待超时失败时是否 Fail-Closed 中止执行
+    ddl-lock-wait-fail-closed: ${WMDB_EXEC_DDL_LOCK_WAIT_FAIL_CLOSED:false}
     # DDL 执行期间旁路监测目标库活跃锁等待会话熔断阈值（0 表示关闭旁路监测）
     ddl-max-waiting-sessions: ${WMDB_EXEC_DDL_MAX_WAITING_SESSIONS:20}
     # 滞留 EXECUTING 工单自动巡检恢复开关与超时阈值（分钟）
@@ -187,6 +194,8 @@ wmdb:
     github-tag-prefix: ${WMDB_CLIENT_GITHUB_TAG_PREFIX:pacer-v}
     github-sync-enabled: ${WMDB_CLIENT_GITHUB_SYNC_ENABLED:false}
     github-cache-seconds: ${WMDB_CLIENT_GITHUB_CACHE_SECONDS:600}
+    # 默认禁止桌面端将企业服务端受管连接（PacerManaged）暴露给本机第三方 AI MCP 客户端
+    allow-local-mcp-managed: ${WMDB_CLIENT_ALLOW_LOCAL_MCP_MANAGED:false}
 
 pacer:
   public-base-url: ${PACER_PUBLIC_BASE_URL:https://fwpt.cn}

@@ -126,6 +126,11 @@ async function loadCloudBackupMeta(silent = true) {
 }
 
 async function handleCloudBackupUpload() {
+  const pass = cloudPassphrase.value.trim();
+  if (cloudIncludePasswords.value && !pass) {
+    cloudError.value = '含账号密码的云端备份必须填写同步加密口令，以保障本地端到端零知识加密。';
+    return;
+  }
   cloudUploading.value = true;
   cloudError.value = '';
   cloudNotice.value = '';
@@ -133,16 +138,19 @@ async function handleCloudBackupUpload() {
   confirmCloudDelete.value = false;
   try {
     const meta = await pacerCloudBackupUpload(
-      cloudPassphrase.value.trim() || null,
+      pass || null,
       cloudIncludePasswords.value,
     );
     cloudMeta.value = meta;
-    const encTip = meta.hasSyncPassphrase ? '端到端口令加密' : '官方账号云端加密';
+    const encTip = meta.hasSyncPassphrase ? '端到端口令加密' : '仅连接元数据';
     const msg = `已备份 ${meta.connectionCount} 个连接与 ${meta.credentialCount} 条凭据到远程云端（${encTip}，版本 #${meta.revision}）`;
     cloudNotice.value = msg;
     emit('notify', msg, 'info');
   } catch (err) {
-    cloudError.value = parsePacerError(err).message;
+    const raw = parsePacerError(err).message;
+    cloudError.value = raw.includes('PASSPHRASE_REQUIRED')
+      ? '含账号密码的云端备份必须设置同步加密口令，请在上方输入口令后再点击备份。'
+      : raw;
   } finally {
     cloudUploading.value = false;
   }
@@ -905,7 +913,9 @@ const isQrImageData = computed(() => {
                   :placeholder="
                     cloudMeta?.hasSyncPassphrase
                       ? '云端备份已启用端到端加密口令，请输入口令用于同步或更新备份...'
-                      : '可选：自定义端到端加密口令（留空则换机登录官方账号即可一键直连恢复）'
+                      : cloudIncludePasswords
+                        ? '必填：设置同步加密口令（含密码凭据将在本机端到端加密后再上传）'
+                        : '可选：设置端到端同步加密口令'
                   "
                 />
               </div>

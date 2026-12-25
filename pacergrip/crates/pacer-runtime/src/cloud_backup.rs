@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use pacer_core::{
@@ -576,6 +577,42 @@ pub async fn pacer_cloud_backup_meta_cmd(
         .map_err(|e| e.to_string())
 }
 
+fn compute_payload_sha256_hex(payload: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(payload.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn verify_backup_payload_sha256(payload: &str, expected_sha256: Option<&str>) -> Result<(), String> {
+    if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let actual = compute_payload_sha256_hex(payload);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err("云端连接备份完整性校验失败（SHA-256 不匹配），已拦截导入以防篡改".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_cloud_backup_payload(
+    bundle: &PortableConnectionBundle,
+    passphrase: Option<&str>,
+) -> Result<(String, bool), String> {
+    let clean_pass = passphrase.map(str::trim).filter(|s| !s.is_empty());
+    if !bundle.credentials.is_empty() && clean_pass.is_none() {
+        return Err(
+            "PASSPHRASE_REQUIRED: 含账号密码的云端备份必须设置同步加密口令，以确保凭据在上传前完成本地端到端零知识加密"
+                .to_string(),
+        );
+    }
+    encode_bundle_payload(bundle, clean_pass)
+}
+
 #[cfg(feature = "pacer-extension")]
 pub async fn pacer_cloud_backup_upload_cmd(
     state: &AppState,
@@ -590,10 +627,26 @@ pub async fn pacer_cloud_backup_upload_cmd(
     let credential_count = bundle.credentials.len();
     let device_name = bundle.device_name.clone();
     let app_version = bundle.app_version.clone();
-    let pass_owned = passphrase.filter(|s| !s.trim().is_empty());
+
+    let explicit_pass = passphrase
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_pass: Option<Zeroizing<String>> = if let Some(p) = explicit_pass {
+        let zp = Zeroizing::new(p);
+        if let Ok(mut guard) = state.cloud_sync_passphrase.write() {
+            *guard = Some(zp.clone());
+        }
+        Some(zp)
+    } else {
+        state
+            .cloud_sync_passphrase
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    };
 
     let (payload, has_sync_passphrase) = tokio::task::spawn_blocking(move || {
-        encode_bundle_payload(&bundle, pass_owned.as_deref())
+        encode_cloud_backup_payload(&bundle, effective_pass.as_deref().map(String::as_str))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -642,12 +695,23 @@ pub async fn pacer_cloud_backup_restore_cmd(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "云端备份内容为空".to_string())?;
 
-    let pass_owned = passphrase.filter(|s| !s.trim().is_empty());
+    verify_backup_payload_sha256(&payload, dl.payload_sha256.as_deref())?;
+
+    let pass_owned = passphrase
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pass_for_cache = pass_owned.clone();
     let bundle = tokio::task::spawn_blocking(move || {
         decode_bundle_payload(&payload, pass_owned.as_deref())
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    if let Some(p) = pass_for_cache {
+        if let Ok(mut guard) = state.cloud_sync_passphrase.write() {
+            *guard = Some(Zeroizing::new(p));
+        }
+    }
 
     let import_res = apply_portable_bundle(state, bundle, merge_mode.as_deref()).await?;
     let meta = pacer_client::ClientBackupMetaDto {
@@ -845,6 +909,18 @@ mod tests {
                 .map(String::as_str),
             Some("JumpPass#888")
         );
+
+        // Cloud backup MUST reject uploading plaintext credentials without a sync passphrase
+        let err = encode_cloud_backup_payload(&bundle, None)
+            .expect_err("cloud backup with credentials must require passphrase");
+        assert!(err.contains("PASSPHRASE_REQUIRED"));
+        let (cloud_encoded, cloud_encrypted) =
+            encode_cloud_backup_payload(&bundle, Some("CloudPass#2026")).expect("cloud encrypt");
+        assert!(cloud_encrypted);
+        assert!(!cloud_encoded.contains("DbPass#999"));
+        let expected_sha = compute_payload_sha256_hex(&cloud_encoded);
+        assert!(verify_backup_payload_sha256(&cloud_encoded, Some(&expected_sha)).is_ok());
+        assert!(verify_backup_payload_sha256(&cloud_encoded, Some(&"0".repeat(64))).is_err());
 
         // Re-importing same bundle updates in place without duplicating
         let decoded2 =

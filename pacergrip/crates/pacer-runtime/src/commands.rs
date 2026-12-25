@@ -212,6 +212,7 @@ pub struct AppStateInner {
     pub approved_write_paths: RwLock<HashSet<PathBuf>>,
     pub approved_dirs: RwLock<HashSet<PathBuf>>,
     pub approved_config_paths: RwLock<HashSet<PathBuf>>,
+    pub cloud_sync_passphrase: RwLock<Option<zeroize::Zeroizing<String>>>,
     persisted_approved_paths: StdMutex<PersistedApprovedPaths>,
 }
 
@@ -353,6 +354,7 @@ impl AppState {
             approved_write_paths: RwLock::new(HashSet::new()),
             approved_dirs: RwLock::new(initial_dirs),
             approved_config_paths: RwLock::new(HashSet::new()),
+            cloud_sync_passphrase: RwLock::new(None),
             persisted_approved_paths: StdMutex::new(PersistedApprovedPaths::default()),
         }));
 
@@ -797,6 +799,17 @@ impl AppState {
 
     pub(crate) fn get_profile_pub(&self, profile_id: &str) -> Result<ConnectionProfile, String> {
         self.get_profile(profile_id)
+    }
+
+    pub(crate) fn server_allows_local_mcp(&self) -> bool {
+        #[cfg(feature = "pacer-extension")]
+        {
+            self.pacer_server.server_allows_local_mcp()
+        }
+        #[cfg(not(feature = "pacer-extension"))]
+        {
+            false
+        }
     }
 
     pub(crate) async fn resolve_backend_pub(

@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config/app_config.dart';
 
 /// Unified FWPT platform fleet telemetry reporter for Pacer App.
 class FwptTelemetryService {
@@ -18,9 +19,26 @@ class FwptTelemetryService {
 
   static Timer? _timer;
   static bool _started = false;
+  static bool _airGappedRuntime = false;
+
+  static bool get isBlocked =>
+      AppConfig.airGappedMode || _airGappedRuntime || !enabled;
+
+  static void setAirGappedRuntime(bool airGapped) {
+    _airGappedRuntime = airGapped;
+    if (airGapped) {
+      stop();
+    }
+  }
+
+  static void stop() {
+    _timer?.cancel();
+    _timer = null;
+    _started = false;
+  }
 
   static void start() {
-    if (!enabled || _started) return;
+    if (isBlocked || _started) return;
     _started = true;
     Future<void>.delayed(const Duration(seconds: 4), () {
       unawaited(ping());
@@ -87,7 +105,7 @@ class FwptTelemetryService {
   }
 
   static Future<void> ping() async {
-    if (!enabled) return;
+    if (isBlocked) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       if (prefs.getBool(_optOutKey) == true) return;

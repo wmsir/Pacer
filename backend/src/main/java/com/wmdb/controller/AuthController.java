@@ -20,10 +20,13 @@ import org.springframework.http.ResponseCookie;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -49,6 +52,7 @@ public class AuthController {
     public static final String REFRESH_COOKIE_NAME = "PACER_REFRESH_TOKEN";
     public static final String CSRF_COOKIE_NAME = "PACER_CSRF_TOKEN";
     public static final String CSRF_HEADER_NAME = "X-Pacer-CSRF";
+    public static final String CLIENT_TYPE_HEADER = "X-Pacer-Client";
     private static final SecureRandom CSRF_RANDOM = new SecureRandom();
 
     @Value("${wmdb.security.trust-proxy-headers:false}")
@@ -68,6 +72,9 @@ public class AuthController {
 
     @Value("${wmdb.security.local-workbench-require-auth:false}")
     private boolean localWorkbenchRequireAuth = false;
+
+    @Value("${wmdb.client.allow-local-mcp-managed:false}")
+    private boolean allowLocalMcpManaged = false;
 
     public AuthController(AuthService authService, JdbcTemplate jdbcTemplate) {
         this.authService = authService;
@@ -144,10 +151,16 @@ public class AuthController {
             loggedUsername = response.get("username") != null ? String.valueOf(response.get("username")) : account;
         }
 
-        // P1 渐进双模：Web 端下发 HttpOnly Refresh Token Cookie + 双重 CSRF 校验 Cookie；同时保留 JSON 字段兼容移动端与桌面端
+        // Web 端下发 HttpOnly Refresh Token Cookie + 双重 CSRF Cookie，不在 JSON Body 中明文暴露 refreshToken；
+        // 仅原生客户端（携带 X-Pacer-Client: desktop|mobile|harmony|cli 或 X-Client-Platform: Pacer-*）在 Body 中保留 refreshToken
         Object issuedRefresh = response.get("refreshToken");
         if (issuedRefresh instanceof String rt && !rt.isBlank()) {
             writeSessionCookies(request, httpResponse, rt);
+            if (!isNativeTokenBodyClient(request)) {
+                Map<String, Object> sanitized = new HashMap<>(response);
+                sanitized.remove("refreshToken");
+                response = sanitized;
+            }
         }
 
         // 自动记录全平台跨系统登录审计轨迹，供超级管理员大屏实时检视
@@ -253,6 +266,7 @@ public class AuthController {
         resp.put("allowSelfDeleteAccount", brandingService != null ? brandingService.isAllowSelfDeleteAccount() : allowSelfDeleteAccount);
         resp.put("airGappedMode", brandingService != null ? brandingService.isAirGappedMode() : airGappedMode);
         resp.put("localWorkbenchRequireAuth", brandingService != null ? brandingService.isLocalWorkbenchRequireAuth() : localWorkbenchRequireAuth);
+        resp.put("allowLocalMcpManaged", allowLocalMcpManaged);
         resp.put("smsEnabled", authService.isSmsAvailable(request));
         resp.put("smsProvider", smsDeliveryService != null ? smsDeliveryService.getConfiguredProvider() : "NONE");
         resp.put("emailEnabled", emailService != null && emailService.isEmailConfigured());
@@ -297,13 +311,11 @@ public class AuthController {
             effectiveRefreshToken = extractCookieValue(request, REFRESH_COOKIE_NAME);
             if (effectiveRefreshToken != null && !effectiveRefreshToken.isBlank()) {
                 usedCookie = true;
-                // 使用 HttpOnly Cookie 刷新时校验双重提交 CSRF Token（防跨站静默续期）
+                // 使用 HttpOnly Cookie 刷新时强制执行双重提交 CSRF 恒定时间校验（缺省 Cookie 或请求头一律 Fail-Closed 拒绝）
                 String csrfCookie = extractCookieValue(request, CSRF_COOKIE_NAME);
                 String csrfHeader = request != null ? request.getHeader(CSRF_HEADER_NAME) : null;
-                if (csrfCookie != null && !csrfCookie.isBlank()) {
-                    if (csrfHeader == null || !csrfCookie.equals(csrfHeader.trim())) {
-                        throw new com.wmdb.exception.BusinessException("A0403", "CSRF 校验未通过，拒绝刷新会话令牌");
-                    }
+                if (!constantTimeEquals(csrfCookie, csrfHeader)) {
+                    throw new com.wmdb.exception.BusinessException("A0403", "CSRF 校验未通过，拒绝刷新会话令牌");
                 }
             }
         }
@@ -408,8 +420,41 @@ public class AuthController {
         if (request.isSecure()) {
             return true;
         }
-        String proto = request.getHeader("X-Forwarded-Proto");
-        return proto != null && "https".equalsIgnoreCase(proto.split(",")[0].trim());
+        if (trustProxyHeaders) {
+            String proto = request.getHeader("X-Forwarded-Proto");
+            return proto != null && "https".equalsIgnoreCase(proto.split(",")[0].trim());
+        }
+        return false;
+    }
+
+    private static boolean isNativeTokenBodyClient(HttpServletRequest request) {
+        if (request == null) {
+            return false;
+        }
+        String clientType = request.getHeader(CLIENT_TYPE_HEADER);
+        if (clientType != null && !clientType.isBlank()) {
+            String norm = clientType.trim().toLowerCase(Locale.ROOT);
+            if (norm.equals("desktop") || norm.equals("mobile") || norm.equals("harmony") || norm.equals("cli")) {
+                return true;
+            }
+        }
+        String legacyPlatform = request.getHeader("X-Client-Platform");
+        return legacyPlatform != null && legacyPlatform.trim().toLowerCase(Locale.ROOT).startsWith("pacer-");
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        String ta = a.trim();
+        String tb = b.trim();
+        if (ta.isEmpty() || tb.isEmpty()) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                ta.getBytes(StandardCharsets.UTF_8),
+                tb.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private static String extractCookieValue(HttpServletRequest request, String cookieName) {

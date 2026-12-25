@@ -5,7 +5,9 @@ import com.alibaba.druid.sql.SQLUtils;
 import com.alibaba.druid.sql.ast.SQLLimit;
 import com.alibaba.druid.sql.ast.SQLObject;
 import com.alibaba.druid.sql.ast.SQLStatement;
+import com.alibaba.druid.sql.ast.expr.SQLBinaryExpr;
 import com.alibaba.druid.sql.ast.expr.SQLCharExpr;
+import com.alibaba.druid.sql.ast.expr.SQLHexExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIntegerExpr;
 import com.alibaba.druid.sql.ast.expr.SQLNCharExpr;
 import com.alibaba.druid.sql.ast.expr.SQLNumberExpr;
@@ -29,6 +31,8 @@ public final class AiSqlSanitizer {
     private static final Pattern BLOCK_COMMENT = Pattern.compile("/\\*[\\s\\S]*?\\*/");
     private static final Pattern LINE_COMMENT = Pattern.compile("(?m)(?:--[^\\r\\n]*|#[^\\r\\n]*)");
     private static final Pattern SINGLE_QUOTED_LITERAL = Pattern.compile("'(?:''|\\\\'|[^'])*'");
+    private static final Pattern PG_DOLLAR_QUOTED_LITERAL = Pattern.compile("\\$([A-Za-z_][A-Za-z0-9_]*)?\\$[\\s\\S]*?\\$\\1\\$");
+    private static final Pattern HEX_OR_BIN_LITERAL = Pattern.compile("(?i)(?:\\b0x[0-9a-f]{2,}\\b|\\b[xb]'[^']*')");
     private static final Pattern URI_PASSWORD = Pattern.compile("([a-zA-Z][a-zA-Z0-9+.\\-]{1,24}://[^:/@\\s]{1,128}:)([^@\\s/]{1,256})@");
     private static final Pattern BEARER_AUTH = Pattern.compile("(?i)(\\bAuthorization\\s*:\\s*Bearer\\s+)([A-Za-z0-9._\\-+/=]{8,})");
 
@@ -74,6 +78,18 @@ public final class AiSqlSanitizer {
                         }
 
                         @Override
+                        public boolean visit(SQLHexExpr x) {
+                            SQLUtils.replaceInParent(x, new SQLCharExpr(REDACTED_STR_PLACEHOLDER));
+                            return false;
+                        }
+
+                        @Override
+                        public boolean visit(SQLBinaryExpr x) {
+                            SQLUtils.replaceInParent(x, new SQLCharExpr(REDACTED_STR_PLACEHOLDER));
+                            return false;
+                        }
+
+                        @Override
                         public boolean visit(SQLIntegerExpr x) {
                             if (!isStructuralLimitOrOffset(x)) {
                                 x.setNumber(0);
@@ -96,6 +112,8 @@ public final class AiSqlSanitizer {
                 }
                 String cleaned = BLOCK_COMMENT.matcher(out.toString()).replaceAll(" ");
                 cleaned = LINE_COMMENT.matcher(cleaned).replaceAll(" ");
+                cleaned = PG_DOLLAR_QUOTED_LITERAL.matcher(cleaned).replaceAll("'" + REDACTED_STR_PLACEHOLDER + "'");
+                cleaned = HEX_OR_BIN_LITERAL.matcher(cleaned).replaceAll("'" + REDACTED_STR_PLACEHOLDER + "'");
                 return scrubFreeTextForLlm(cleaned);
             }
         } catch (Exception ignored) {
@@ -119,7 +137,9 @@ public final class AiSqlSanitizer {
     private static String sanitizeLexicalSqlFallback(String rawSql) {
         String noComments = BLOCK_COMMENT.matcher(rawSql).replaceAll(" ");
         noComments = LINE_COMMENT.matcher(noComments).replaceAll(" ");
-        String noStrings = SINGLE_QUOTED_LITERAL.matcher(noComments).replaceAll("'" + REDACTED_STR_PLACEHOLDER + "'");
+        String noDollar = PG_DOLLAR_QUOTED_LITERAL.matcher(noComments).replaceAll("'" + REDACTED_STR_PLACEHOLDER + "'");
+        String noHexBin = HEX_OR_BIN_LITERAL.matcher(noDollar).replaceAll("'" + REDACTED_STR_PLACEHOLDER + "'");
+        String noStrings = SINGLE_QUOTED_LITERAL.matcher(noHexBin).replaceAll("'" + REDACTED_STR_PLACEHOLDER + "'");
         return scrubFreeTextForLlm(noStrings);
     }
 

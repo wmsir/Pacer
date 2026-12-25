@@ -6,6 +6,12 @@ class AppConfig {
   );
   static const String appVersion = '1.1.0';
   static const String buildNumber = '20261216.1';
+
+  /// 编译期企业内网离线隔离宏：--dart-define=PACER_AIR_GAPPED=true 时物理阻断一切外部遥测与外网请求
+  static const bool airGappedMode = bool.fromEnvironment(
+    'PACER_AIR_GAPPED',
+    defaultValue: false,
+  );
   static const String officialWebsite = String.fromEnvironment(
     'PACER_WEBSITE',
     defaultValue: 'https://pacer.example.com',

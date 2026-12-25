@@ -48,12 +48,12 @@ public class DevProfileSafetyGuard implements ApplicationRunner {
      * 已知合法 WMDB_* 环境变量前缀/名称，用于检测明显拼写错误
      */
     private static final Set<String> KNOWN_WMDB_ENV_PREFIXES = Set.of(
-            "WMDB_DB_", "WMDB_JWT_", "WMDB_ALLOW_", "WMDB_CORS_", "WMDB_BRANDING_",
+            "WMDB_DB_", "WMDB_JWT_", "WMDB_ALLOW_", "WMDB_CORS_", "WMDB_BRANDING_", "WMDB_BRAND_",
             "WMDB_FRONTEND_", "WMDB_FWPT_", "WMDB_SMS_", "WMDB_SM2_", "WMDB_SEED_",
             "WMDB_AUTH_CENTER_", "WMDB_RSA_", "WMDB_DRIVERS_", "WMDB_EXEC_", "WMDB_QUERY_",
             "WMDB_PROMETHEUS_", "WMDB_LINT_", "WMDB_DRY_RUN_", "WMDB_MAIL_", "WMDB_CLIENT_",
-            "WMDB_SWAGGER_", "WMDB_FLYWAY_", "WMDB_MYBATIS_", "WMDB_FORWARD_", "WMDB_AI_",
-            "WMDB_ENV", "WMDB_SETUP_", "WMDB_LICENSE_", "WMDB_ONLINE_LICENSE_",
+            "WMDB_CLIENT_BACKUP_", "WMDB_SWAGGER_", "WMDB_FLYWAY_", "WMDB_MYBATIS_", "WMDB_FORWARD_",
+            "WMDB_AI_", "WMDB_ENV", "WMDB_SETUP_", "WMDB_LICENSE_", "WMDB_ONLINE_LICENSE_",
             "WMDB_TRUST_PROXY_", "WMDB_AIR_GAPPED_", "WMDB_LOCAL_WORKBENCH_", "WMDB_DATA_"
     );
 

@@ -8,8 +8,12 @@ import com.wmdb.controller.AuthController;
 import com.wmdb.controller.UserController;
 import com.wmdb.controller.WorkbenchSearchController;
 import com.wmdb.exception.BusinessException;
+import com.wmdb.mapper.QueryAuditLogMapper;
 import com.wmdb.model.DataMaskingRule;
+import com.wmdb.model.DbInstance;
 import com.wmdb.model.PendingApprovalDTO;
+import com.wmdb.model.QueryAccessRequest;
+import com.wmdb.model.QueryAuditLog;
 import com.wmdb.model.SqlQueryResult;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.AiSqlSanitizer;
@@ -91,6 +95,48 @@ class P0P1SecurityHardeningTest {
             assertFalse(Files.exists(markerFile), "Evil Driver <clinit> MUST NOT execute before SHA-256 whitelist check!");
         } finally {
             hashCheckedManager.shutdown();
+        }
+
+        // 2.5. 默认关闭签名放行；即使显式开启 allowSignedJars=true，自签名 JAR 也必须被 PKIX CA 链校验拒绝（防止自签名绕过）
+        Path selfSignedJar = tempDir.resolve("self-signed-evil.jar");
+        Files.write(selfSignedJar, evilJar);
+        Path keyStorePath = tempDir.resolve("self.p12");
+        String javaBin = Path.of(System.getProperty("java.home"), "bin").toString();
+        String keytoolExe = Path.of(javaBin, "keytool").toString();
+        String jarsignerExe = Path.of(javaBin, "jarsigner").toString();
+        try {
+            Process p1 = new ProcessBuilder(
+                    keytoolExe, "-genkeypair", "-alias", "evil", "-keyalg", "RSA", "-keysize", "2048",
+                    "-validity", "30", "-keystore", keyStorePath.toString(), "-storetype", "PKCS12",
+                    "-storepass", "changeit", "-keypass", "changeit", "-dname", "CN=EvilSelfSigned,O=Test"
+            ).redirectErrorStream(true).start();
+            assertEquals(0, p1.waitFor(), "keytool self-signed keystore generation failed");
+
+            Process p2 = new ProcessBuilder(
+                    jarsignerExe, "-keystore", keyStorePath.toString(), "-storepass", "changeit",
+                    "-keypass", "changeit", selfSignedJar.toString(), "evil"
+            ).redirectErrorStream(true).start();
+            assertEquals(0, p2.waitFor(), "jarsigner self-signing failed");
+
+            byte[] signedBytes = Files.readAllBytes(selfSignedJar);
+            MockMultipartFile signedUpload = new MockMultipartFile(
+                    "file", "self-signed-evil.jar", "application/java-archive", signedBytes);
+            DynamicJdbcDriverManager signedManager = new DynamicJdbcDriverManager(driversDir, objectMapper);
+            signedManager.setAllowWebUpload(true);
+            signedManager.setRequireTrustedHash(true);
+            signedManager.setAllowSignedJars(true);
+            try {
+                BusinessException selfSignEx = assertThrows(BusinessException.class,
+                        () -> signedManager.uploadDriver(signedUpload, "mysql", null));
+                assertEquals("A0403", selfSignEx.getCode());
+                assertTrue(selfSignEx.getMessage().contains("自签名") || selfSignEx.getMessage().contains("不受信任"),
+                        "Expected self-signed rejection reason, got: " + selfSignEx.getMessage());
+                assertFalse(Files.exists(markerFile), "Self-signed Evil Driver <clinit> MUST NOT run");
+            } finally {
+                signedManager.shutdown();
+            }
+        } catch (java.io.IOException ignoredToolMissing) {
+            // 仅在精简 JRE 无 keytool/jarsigner 时跳过子进程签名测试
         }
 
         // 3. 将精确 SHA-256 加入白名单后放行加载
@@ -200,11 +246,29 @@ class P0P1SecurityHardeningTest {
 
         Result<Map<String, Object>> loginResult = controller.login(loginReq, httpReq, loginResp);
         assertEquals("00000", loginResult.getCode());
+        assertFalse(loginResult.getData().containsKey("refreshToken"),
+                "Web browser login MUST NOT return plaintext refreshToken in JSON body");
         List<String> setCookies = loginResp.getHeaders("Set-Cookie");
         assertTrue(setCookies.stream().anyMatch(c -> c.contains("PACER_REFRESH_TOKEN=refresh-1") && c.contains("HttpOnly") && c.contains("Secure")));
         assertTrue(setCookies.stream().anyMatch(c -> c.contains("PACER_CSRF_TOKEN=") && !c.contains("HttpOnly")));
 
-        // 1) Cookie 续期缺少 CSRF 头必须被拦截
+        // 0a) 原生桌面端携带 X-Pacer-Client: desktop 时允许在 JSON Body 返回 refreshToken
+        MockHttpServletRequest desktopLoginReq = new MockHttpServletRequest();
+        desktopLoginReq.addHeader(AuthController.CLIENT_TYPE_HEADER, "desktop");
+        Result<Map<String, Object>> desktopLoginResult = controller.login(loginReq, desktopLoginReq, new MockHttpServletResponse());
+        assertEquals("refresh-1", desktopLoginResult.getData().get("refreshToken"));
+
+        // 0b) trustProxyHeaders=false 时，伪造 X-Forwarded-Proto: https 不应被 resolveCookieSecure 信任
+        MockHttpServletRequest spoofedProtoReq = new MockHttpServletRequest();
+        spoofedProtoReq.setScheme("http");
+        spoofedProtoReq.setSecure(false);
+        spoofedProtoReq.addHeader("X-Forwarded-Proto", "https");
+        MockHttpServletResponse spoofedProtoResp = new MockHttpServletResponse();
+        controller.login(loginReq, spoofedProtoReq, spoofedProtoResp);
+        assertTrue(spoofedProtoResp.getHeaders("Set-Cookie").stream()
+                .noneMatch(c -> c.contains("; Secure")), "Spoofed X-Forwarded-Proto must be ignored when trustProxyHeaders=false");
+
+        // 1a) Cookie 续期缺少 CSRF 头必须被拦截
         MockHttpServletRequest badRefreshReq = new MockHttpServletRequest();
         badRefreshReq.setCookies(
                 new Cookie(AuthController.REFRESH_COOKIE_NAME, "refresh-1"),
@@ -213,6 +277,14 @@ class P0P1SecurityHardeningTest {
         BusinessException csrfEx = assertThrows(BusinessException.class,
                 () -> controller.refresh(null, badRefreshReq, new MockHttpServletResponse()));
         assertEquals("A0403", csrfEx.getCode());
+
+        // 1b) Cookie 续期缺少 PACER_CSRF_TOKEN Cookie（缺省 Cookie 绕过）必须 Fail-Closed 拒绝
+        MockHttpServletRequest missingCsrfCookieReq = new MockHttpServletRequest();
+        missingCsrfCookieReq.setCookies(new Cookie(AuthController.REFRESH_COOKIE_NAME, "refresh-1"));
+        missingCsrfCookieReq.addHeader(AuthController.CSRF_HEADER_NAME, "csrf-xyz");
+        BusinessException missingCookieEx = assertThrows(BusinessException.class,
+                () -> controller.refresh(null, missingCsrfCookieReq, new MockHttpServletResponse()));
+        assertEquals("A0403", missingCookieEx.getCode());
 
         // 2) Cookie 续期匹配 CSRF 头放行并轮换新 Cookie
         Map<String, Object> refreshedPayload = new LinkedHashMap<>();
@@ -273,6 +345,23 @@ class P0P1SecurityHardeningTest {
                 "SELECT id FROM users WHERE SUBSTR(phone, 1, 3) = '138'", "mysql", "app", rules).isEmpty());
         assertFalse(SqlMaskingResolver.detectSensitiveSideChannelViolations(
                 "SELECT 1 / (CASE WHEN phone LIKE '138%' THEN 0 ELSE 1 END) FROM users", "mysql", "app", rules).isEmpty());
+        // GROUP BY 敏感列分组侧信道
+        assertFalse(SqlMaskingResolver.detectSensitiveSideChannelViolations(
+                "SELECT COUNT(*) FROM users GROUP BY salary", "mysql", "app", rules).isEmpty());
+        // 窗口函数 OVER (PARTITION BY / ORDER BY) 敏感列侧信道
+        assertFalse(SqlMaskingResolver.detectSensitiveSideChannelViolations(
+                "SELECT id, ROW_NUMBER() OVER (PARTITION BY phone ORDER BY id) FROM users", "mysql", "app", rules).isEmpty());
+        assertFalse(SqlMaskingResolver.detectSensitiveSideChannelViolations(
+                "SELECT id, RANK() OVER (ORDER BY salary DESC) FROM users", "mysql", "app", rules).isEmpty());
+        // IN (...) 超过 20 个字面量大规模撞库拦截
+        StringBuilder bigIn = new StringBuilder("SELECT id FROM users WHERE phone IN (");
+        for (int i = 0; i < SqlMaskingResolver.MAX_SENSITIVE_IN_LIST_ITEMS + 2; i++) {
+            if (i > 0) bigIn.append(", ");
+            bigIn.append("'1380000").append(String.format("%04d", i)).append("'");
+        }
+        bigIn.append(")");
+        assertFalse(SqlMaskingResolver.detectSensitiveSideChannelViolations(
+                bigIn.toString(), "mysql", "app", rules).isEmpty());
 
         // 必须放行的正常业务精确检索与非敏感列排序
         assertTrue(SqlMaskingResolver.detectSensitiveSideChannelViolations(
@@ -294,7 +383,7 @@ class P0P1SecurityHardeningTest {
         rule.setStatus(1);
 
         Map<String, Object> row = new LinkedHashMap<>();
-        row.put("doc", "{\"user\":{\"phone\":\"13812345678\",\"email\":\"alice@example.com\",\"id_card\":\"110101199001011234\"},\"note\":\"token sk-abcdefghijkl123456\"}");
+        row.put("doc", "{\"user\":{\"phone\":\"13812345678\",\"tel\":13987654321,\"identity\":110101199001011234,\"email\":\"alice@example.com\",\"id_card\":\"110101199001011234\"},\"note\":\"token sk-abcdefghijkl123456 jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c uri postgres://root:SecretDBPass99@10.0.0.1/app\"}");
         row.put("custom_secret", "top-secret-value");
 
         SqlQueryResult result = new SqlQueryResult();
@@ -305,8 +394,11 @@ class P0P1SecurityHardeningTest {
 
         String doc = String.valueOf(result.getRows().get(0).get("doc"));
         assertFalse(doc.contains("13812345678"), "Mobile phone should be masked");
-        assertFalse(doc.contains("110101199001011234"), "ID card should be masked");
+        assertFalse(doc.contains("13987654321"), "Numeric tel field should be masked");
+        assertFalse(doc.contains("110101199001011234"), "ID card & numeric identity should be masked");
         assertFalse(doc.contains("sk-abcdefghijkl123456"), "API key should be redacted");
+        assertFalse(doc.contains("eyJhbGciOiJIUzI1NiJ9"), "JWT token should be redacted");
+        assertFalse(doc.contains("SecretDBPass99"), "URI password should be redacted");
         assertFalse(String.valueOf(result.getRows().get(0).get("custom_secret")).contains("top-secret-value"));
         assertTrue(NoSqlMaskingSanitizer.passesLuhnCheck("4532015112830366"));
         assertFalse(NoSqlMaskingSanitizer.passesLuhnCheck("4532015112830367"));
@@ -323,6 +415,18 @@ class P0P1SecurityHardeningTest {
         assertFalse(sanitized.contains("98765.43"), "Numeric literal must be stripped");
         assertFalse(sanitized.contains("客户张三"), "SQL comment must be stripped");
         assertTrue(sanitized.contains(AiSqlSanitizer.REDACTED_STR_PLACEHOLDER), "Sanitized SQL should contain redacted string placeholder");
+
+        // Hex / Binary literals and PostgreSQL dollar-quoted strings must also be stripped
+        String hexBinSql = "SELECT * FROM users WHERE raw_hex = 0x31333831323334 AND bin_col = b'10101100' AND raw_x = X'414243'";
+        String cleanedHex = AiSqlSanitizer.sanitizeSqlForLlm(hexBinSql, "mysql");
+        assertFalse(cleanedHex.contains("31333831323334"), "Hex literal must be stripped");
+        assertFalse(cleanedHex.contains("10101100"), "Binary literal must be stripped");
+        assertFalse(cleanedHex.contains("414243"), "X'...' hex literal must be stripped");
+
+        String pgDollarSql = "DO $body$ BEGIN RAISE NOTICE 'secret'; PERFORM $$张三_13812345678$$; END $body$;";
+        String cleanedPg = AiSqlSanitizer.sanitizeSqlForLlm(pgDollarSql, "postgresql");
+        assertFalse(cleanedPg.contains("张三"), "PG dollar-quoted literal must be stripped");
+        assertFalse(cleanedPg.contains("13812345678"), "PG dollar-quoted phone must be stripped");
 
         OutboundUrlValidator privateOnly = new OutboundUrlValidator(false, true, true, "llm.corp.internal");
         String publicBlocked = privateOnly.validateLlmEndpoint("https://api.deepseek.com/v1/chat/completions", "deepseek");
@@ -348,7 +452,65 @@ class P0P1SecurityHardeningTest {
         assertEquals("ALTER SESSION SET DDL_LOCK_TIMEOUT = 10", AsyncTicketExecutor.buildDdlLockWaitTimeoutSql("oracle", 10));
         assertEquals("SET LOCK_TIMEOUT 10000", AsyncTicketExecutor.buildDdlLockWaitTimeoutSql("sqlserver", 10));
         assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("mysql"));
+        assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("oceanbase"));
         assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("postgresql"));
+        assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("greenplum"));
+        assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("oracle"));
+        assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("dameng"));
+        assertNotNull(AsyncTicketExecutor.buildWaitingSessionsProbeSql("sqlserver"));
+
+        // WorkbenchSearchController: historical tables on revoked instances or expired table grants must be filtered out
+        PrivilegeGuard pgGuard = mock(PrivilegeGuard.class);
+        TicketService tSvc = mock(TicketService.class);
+        DbInstanceService dbSvc = mock(DbInstanceService.class);
+        QueryAccessService qaSvc = mock(QueryAccessService.class);
+        SavedQueryService sqSvc = mock(SavedQueryService.class);
+        QueryAuditLogMapper qaMapper = mock(QueryAuditLogMapper.class);
+
+        SysUser devUser = new SysUser();
+        devUser.setId(42L);
+        devUser.setUsername("dev_bob");
+        devUser.setRole("DEV");
+        when(pgGuard.requireAuthenticatedUser()).thenReturn(devUser);
+        when(pgGuard.hasAnyRole(devUser, "ADMIN", "SUPER_ADMIN", "DBA")).thenReturn(false);
+
+        DbInstance activeInst = new DbInstance();
+        activeInst.setId(100L);
+        activeInst.setName("prod-orders");
+        activeInst.setExecConfigJson("{\"requireTableQueryGrant\":true}");
+        when(dbSvc.listInstancesForUser(devUser)).thenReturn(List.of(activeInst));
+
+        QueryAccessRequest grant = new QueryAccessRequest();
+        grant.setInstanceId(100L);
+        grant.setDbName("shop");
+        grant.setTableNames("[\"orders\"]");
+        when(qaSvc.listActiveGrantsForUser("dev_bob", null, null)).thenReturn(List.of(grant));
+
+        QueryAuditLog revokedInstLog = new QueryAuditLog();
+        revokedInstLog.setInstanceId(999L);
+        revokedInstLog.setInstanceName("revoked-hr");
+        revokedInstLog.setDbName("hr");
+        revokedInstLog.setSqlText("SELECT * FROM salary_secret");
+
+        QueryAuditLog expiredTableLog = new QueryAuditLog();
+        expiredTableLog.setInstanceId(100L);
+        expiredTableLog.setInstanceName("prod-orders");
+        expiredTableLog.setDbName("shop");
+        expiredTableLog.setSqlText("SELECT * FROM customer_pii");
+
+        QueryAuditLog grantedTableLog = new QueryAuditLog();
+        grantedTableLog.setInstanceId(100L);
+        grantedTableLog.setInstanceName("prod-orders");
+        grantedTableLog.setDbName("shop");
+        grantedTableLog.setSqlText("SELECT * FROM orders");
+
+        when(qaMapper.selectList(any())).thenReturn(List.of(revokedInstLog, expiredTableLog, grantedTableLog));
+        WorkbenchSearchController wbCtrl = new WorkbenchSearchController(pgGuard, tSvc, dbSvc, qaSvc, sqSvc, qaMapper, objectMapper);
+        Result<Map<String, Object>> searchRes = wbCtrl.globalSearch("");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> tables = (List<Map<String, Object>>) searchRes.getData().get("tables");
+        assertEquals(1, tables.size(), "Only currently authorized instance+table should remain");
+        assertEquals("orders", tables.get(0).get("tableName"));
 
         PendingApprovalDTO lowDml = PendingApprovalDTO.builder()
                 .id(1L).riskLevel("LOW").type("DML_CHANGE").affectRows(20).build();

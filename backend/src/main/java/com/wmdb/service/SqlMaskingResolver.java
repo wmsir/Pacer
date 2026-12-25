@@ -6,6 +6,7 @@ import com.alibaba.druid.sql.ast.SQLExpr;
 import com.alibaba.druid.sql.ast.SQLName;
 import com.alibaba.druid.sql.ast.SQLObject;
 import com.alibaba.druid.sql.ast.SQLOrderBy;
+import com.alibaba.druid.sql.ast.SQLOver;
 import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.expr.SQLAllColumnExpr;
 import com.alibaba.druid.sql.ast.expr.SQLBetweenExpr;
@@ -60,6 +61,11 @@ import java.util.Set;
  */
 @Slf4j
 public final class SqlMaskingResolver {
+
+    /**
+     * 高敏列精确 IN (...) 单次允许枚举的元素上限，防止单条 SQL 塞入大规模字典批量撞库。
+     */
+    public static final int MAX_SENSITIVE_IN_LIST_ITEMS = 20;
 
     private SqlMaskingResolver() {
     }
@@ -195,8 +201,20 @@ public final class SqlMaskingResolver {
             inspectPredicateExpr(qb.getWhere(), "WHERE", ctes, from, ruleIndex, violations);
         }
         SQLSelectGroupByClause groupBy = qb.getGroupBy();
-        if (groupBy != null && groupBy.getHaving() != null) {
-            inspectPredicateExpr(groupBy.getHaving(), "HAVING", ctes, from, ruleIndex, violations);
+        if (groupBy != null) {
+            if (groupBy.getItems() != null) {
+                for (SQLExpr groupItem : groupBy.getItems()) {
+                    if (groupItem == null) continue;
+                    String sensitiveCol = findFirstSensitiveColumn(groupItem, ctes, from, ruleIndex);
+                    if (sensitiveCol != null) {
+                        violations.add(new SideChannelViolation(
+                                "GROUP BY", sensitiveCol, "禁止按脱敏敏感列分组以防通过频次与分布侧信道推断明文"));
+                    }
+                }
+            }
+            if (groupBy.getHaving() != null) {
+                inspectPredicateExpr(groupBy.getHaving(), "HAVING", ctes, from, ruleIndex, violations);
+            }
         }
         if (qb.getOrderBy() != null) {
             inspectOrderBySideChannels(qb.getOrderBy(), ctes, from, ruleIndex, violations);
@@ -272,6 +290,24 @@ public final class SqlMaskingResolver {
             }
 
             @Override
+            public boolean visit(SQLOver over) {
+                if (over.getPartitionBy() != null) {
+                    for (SQLExpr partExpr : over.getPartitionBy()) {
+                        if (partExpr == null) continue;
+                        String col = findFirstSensitiveColumn(partExpr, ctes, from, ruleIndex);
+                        if (col != null) {
+                            violations.add(new SideChannelViolation(
+                                    "OVER PARTITION BY", col, "禁止在窗口函数 PARTITION BY 中引用脱敏敏感列以防分组侧信道泄露"));
+                        }
+                    }
+                }
+                if (over.getOrderBy() != null) {
+                    inspectOrderBySideChannels(over.getOrderBy(), ctes, from, ruleIndex, violations);
+                }
+                return true;
+            }
+
+            @Override
             public boolean visit(SQLBinaryOpExpr bin) {
                 SQLBinaryOperator op = bin.getOperator();
                 if (op == SQLBinaryOperator.Divide || op == SQLBinaryOperator.Modulus) {
@@ -320,10 +356,19 @@ public final class SqlMaskingResolver {
 
             @Override
             public boolean visit(SQLInListExpr inList) {
-                if (inList.getExpr() != null && !isDirectOrSafeHashColumnRef(inList.getExpr())) {
+                if (inList.getExpr() != null) {
                     String col = findFirstSensitiveColumn(inList.getExpr(), ctes, from, ruleIndex);
                     if (col != null) {
-                        violations.add(new SideChannelViolation(clause, col, "禁止对敏感列做函数/表达式变换后参与 IN 检索"));
+                        if (!isDirectOrSafeHashColumnRef(inList.getExpr())) {
+                            violations.add(new SideChannelViolation(clause, col, "禁止对敏感列做函数/表达式变换后参与 IN 检索"));
+                        } else if (inList.getTargetList() != null
+                                && inList.getTargetList().size() > MAX_SENSITIVE_IN_LIST_ITEMS) {
+                            violations.add(new SideChannelViolation(
+                                    clause,
+                                    col,
+                                    "脱敏敏感列 IN (...) 枚举项达到 " + inList.getTargetList().size()
+                                            + " 项（安全上限 " + MAX_SENSITIVE_IN_LIST_ITEMS + " 项），禁止大规模字典撞库"));
+                        }
                     }
                 }
                 return true;
@@ -347,6 +392,24 @@ public final class SqlMaskingResolver {
                     violations.add(new SideChannelViolation(clause, col, "禁止在谓词 CASE WHEN 中基于敏感列构造条件分支猜解"));
                 }
                 return false;
+            }
+
+            @Override
+            public boolean visit(SQLOver over) {
+                if (over.getPartitionBy() != null) {
+                    for (SQLExpr partExpr : over.getPartitionBy()) {
+                        if (partExpr == null) continue;
+                        String col = findFirstSensitiveColumn(partExpr, ctes, from, ruleIndex);
+                        if (col != null) {
+                            violations.add(new SideChannelViolation(
+                                    "OVER PARTITION BY", col, "禁止在窗口函数 PARTITION BY 中引用脱敏敏感列以防分组侧信道泄露"));
+                        }
+                    }
+                }
+                if (over.getOrderBy() != null) {
+                    inspectOrderBySideChannels(over.getOrderBy(), ctes, from, ruleIndex, violations);
+                }
+                return true;
             }
 
             @Override

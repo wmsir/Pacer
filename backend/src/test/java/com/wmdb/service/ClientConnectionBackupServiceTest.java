@@ -69,22 +69,65 @@ class ClientConnectionBackupServiceTest {
         assertFalse(backupService.download(bob).isExists());
         assertFalse(backupService.deleteBackup(bob));
 
-        // Second upload increments revision
+        // Second upload with genuine client encrypted envelope increments revision
+        String encryptedEnvelope = "{\"format\":\"pacer-encrypted-envelope\",\"version\":2,\"kdf\":\"argon2id\",\"cipher\":\"aes-256-gcm\",\"saltB64\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"nonceB64\":\"AAAAAAAAAAAAAAAA\",\"ciphertextB64\":\"ZW5jcnlwdGVk\"}";
         BackupMetaDTO updated = backupService.saveBackup(alice, BackupUploadRequest.builder()
-                .formatVersion(1)
-                .payload(rawPayload + " ")
+                .formatVersion(2)
+                .payload(encryptedEnvelope)
                 .deviceName("Laptop-B")
-                .appVersion("0.10.11")
+                .appVersion("0.10.17")
                 .projectCount(2)
                 .connectionCount(6)
                 .credentialCount(5)
                 .hasSyncPassphrase(true)
-                .build());
+                .build(), "203.0.113.42");
         assertEquals(2L, updated.getRevision());
         assertTrue(updated.isHasSyncPassphrase());
 
+        // Real client IP is audited instead of hardcoded "client"
+        String auditedIp = jdbcTemplate.queryForObject(
+                "SELECT ip_address FROM sys_audit_log WHERE username = ? AND operation = 'CLIENT_BACKUP_UPLOAD' ORDER BY id DESC LIMIT 1",
+                String.class,
+                alice
+        );
+        assertEquals("203.0.113.42", auditedIp);
+
+        // Lying hasSyncPassphrase=true on plaintext payload must be rejected
+        assertThrows(BusinessException.class, () -> backupService.saveBackup(alice, BackupUploadRequest.builder()
+                .formatVersion(1)
+                .payload(rawPayload)
+                .hasSyncPassphrase(true)
+                .build()));
+
+        // Enterprise requirePassphrase=true blocks plaintext and allows genuine envelope
+        backupService.setRequirePassphrase(true);
+        try {
+            assertThrows(BusinessException.class, () -> backupService.saveBackup(alice, BackupUploadRequest.builder()
+                    .formatVersion(1)
+                    .payload(rawPayload)
+                    .hasSyncPassphrase(false)
+                    .build()));
+            BackupMetaDTO okEnc = backupService.saveBackup(alice, BackupUploadRequest.builder()
+                    .formatVersion(2)
+                    .payload(encryptedEnvelope)
+                    .hasSyncPassphrase(true)
+                    .build());
+            assertTrue(okEnc.isHasSyncPassphrase());
+        } finally {
+            backupService.setRequirePassphrase(false);
+        }
+
+        // Tampered payload_sha256 in DB must fail closed on download
+        jdbcTemplate.update(
+                "UPDATE client_connection_backup SET payload_sha256 = ? WHERE user_identifier = ?",
+                "0".repeat(64),
+                alice
+        );
+        BusinessException shaEx = assertThrows(BusinessException.class, () -> backupService.download(alice));
+        assertEquals("A0500", shaEx.getCode());
+
         // Delete removes backup cleanly
-        assertTrue(backupService.deleteBackup(alice));
+        assertTrue(backupService.deleteBackup(alice, "203.0.113.42"));
         assertFalse(backupService.getMeta(alice).isExists());
     }
 

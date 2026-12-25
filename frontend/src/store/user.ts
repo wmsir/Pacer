@@ -179,6 +179,8 @@ export const useUserStore = defineStore('user', {
       for (const key of ALL_AUTH_STORAGE_KEYS) {
         try { localStorage.removeItem(key) } catch {}
       }
+      try { localStorage.removeItem('pacer.localWorkbench.tabs.v1') } catch {}
+      try { sessionStorage.removeItem('pacer.localWorkbench.tabs.enc.v1') } catch {}
       clearSqlCompletionCache()
       clearScopedSqlStorage()
       try {

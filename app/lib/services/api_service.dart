@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
+import 'fwpt_telemetry_service.dart';
 
 class GatewayLatency {
   final GatewayNode node;
@@ -47,6 +48,7 @@ class ApiService {
     final headers = {
       'Content-Type': 'application/json; charset=UTF-8',
       'Accept': 'application/json',
+      'X-Pacer-Client': 'mobile',
       'X-Client-Platform': 'Pacer-Mobile',
       'X-Client-Version': AppConfig.appVersion,
     };
@@ -54,6 +56,18 @@ class ApiService {
       headers['Authorization'] = 'Bearer $_authToken';
     }
     return headers;
+  }
+
+  /// 拉取服务端公开安全配置，若启用企业离线隔离模式（airGappedMode=true）立即阻断一切外部遥测
+  Future<void> syncServerPublicConfig() async {
+    try {
+      final resp = await get('/api/v1/auth/public-config');
+      if (resp is Map && resp['airGappedMode'] == true) {
+        FwptTelemetryService.setAirGappedRuntime(true);
+      }
+    } catch (_) {
+      // 网络暂不可达时保持现有编译期离线策略
+    }
   }
 
   /// 测试单个网关节点的连通延迟 (ms)

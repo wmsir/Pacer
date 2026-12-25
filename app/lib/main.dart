@@ -8,7 +8,9 @@ import 'theme/pacer_theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LocaleController.instance.init();
-  FwptTelemetryService.start();
+  if (!AppConfig.airGappedMode && FwptTelemetryService.enabled) {
+    FwptTelemetryService.start();
+  }
   runApp(const PacerApp());
 }
 

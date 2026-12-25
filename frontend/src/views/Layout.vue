@@ -220,7 +220,7 @@
       <el-header class="layout-header">
         <div class="header-left">
           <!-- 返回官网快捷入口（仅配置了企业官网时显示） -->
-          <template v-if="!inHarmony && brandingState.website">
+          <template v-if="!inHarmony && !brandingState.airGappedMode && brandingState.website">
             <a :href="brandingState.website" target="_blank" rel="noopener noreferrer" class="portal-return-link" title="访问官网">
               <el-icon><Back /></el-icon>
               <span>官网</span>

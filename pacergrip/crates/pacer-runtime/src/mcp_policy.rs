@@ -9,7 +9,9 @@ use sqlparser::ast::{
 use sqlparser::parser::Parser;
 use uuid::Uuid;
 
-use pacer_core::{write_atomic_restricted_file, DbEngineType, EnvLevel};
+use pacer_core::{
+    write_atomic_restricted_file, ConnectionMode, ConnectionProfile, DbEngineType, EnvLevel,
+};
 use pacer_sql_ast::{
     analyze_redis_script, analyze_sql, dialect_for_engine, split_redis_commands,
     split_sql_statements_for_dialect, strip_sql_comments_for_dialect, tokenize_redis_command,
@@ -218,6 +220,10 @@ pub struct McpPolicyConfigDto {
     pub restrict_connections: bool,
     #[serde(default)]
     pub allowed_connection_ids: Vec<String>,
+    /// 企业内网防本地 AI 拖库锁：默认 false，禁止将企业服务端受管连接（PacerManaged）暴露给本机第三方 MCP 客户端；
+    /// 即使开启，仍需服务端公开策略显式允许（allowLocalMcpManaged=true）方可放行。
+    #[serde(default)]
+    pub allow_managed_connections: bool,
     #[serde(default)]
     pub custom_blocked_patterns: Vec<String>,
 }
@@ -238,6 +244,7 @@ impl McpPolicyConfigDto {
             query_timeout_sec: DEFAULT_QUERY_TIMEOUT_SEC,
             restrict_connections: false,
             allowed_connection_ids: Vec::new(),
+            allow_managed_connections: false,
             custom_blocked_patterns: Vec::new(),
         }
     }
@@ -251,6 +258,7 @@ impl McpPolicyConfigDto {
             query_timeout_sec: DEFAULT_QUERY_TIMEOUT_SEC,
             restrict_connections: false,
             allowed_connection_ids: Vec::new(),
+            allow_managed_connections: false,
             custom_blocked_patterns: Vec::new(),
         }
     }
@@ -332,6 +340,38 @@ impl McpPolicyConfigDto {
         self.allowed_connection_ids
             .iter()
             .any(|id| id == profile_id)
+    }
+
+    /// Checks whether a profile may be exposed over local MCP (`stdio` / `127.0.0.1` HTTP):
+    /// `PacerManaged` (and server-proxied `Hybrid`) connections are blocked by default unless
+    /// BOTH the enterprise server policy (`server_allows_local_mcp`) AND local MCP policy
+    /// (`allow_managed_connections`) explicitly authorize exposure.
+    pub fn is_profile_allowed(
+        &self,
+        profile: &ConnectionProfile,
+        server_allows_local_mcp: bool,
+    ) -> Result<(), String> {
+        let is_managed = match &profile.mode {
+            ConnectionMode::PacerManaged { .. } => true,
+            ConnectionMode::Hybrid {
+                prefer_server_proxy,
+                ..
+            } => *prefer_server_proxy,
+            ConnectionMode::Direct(_) => false,
+        };
+        if is_managed && !(self.allow_managed_connections && server_allows_local_mcp) {
+            return Err(format!(
+                "安全限制：企业受管连接「{}」默认禁止通过本机 MCP 暴露给外部 AI 代理（防内网数据经第三方模型外泄）",
+                profile.name
+            ));
+        }
+        if !self.is_connection_allowed(&profile.id) {
+            return Err(format!(
+                "安全策略已拦截：连接「{}」未加入 MCP 授权连接白名单",
+                profile.id
+            ));
+        }
+        Ok(())
     }
 }
 

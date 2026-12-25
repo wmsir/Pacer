@@ -164,6 +164,7 @@ interface LocalSqlTab {
 }
 
 const STORAGE_KEY = 'pacer.localWorkbench.tabs.v1'
+const ENCRYPTED_SESSION_STORAGE_KEY = 'pacer.localWorkbench.tabs.enc.v1'
 const MAX_TABS = 12
 const MAX_PERSIST_SQL_LEN = 32 * 1024
 const MAX_TOTAL_PERSIST_BYTES = 256 * 1024
@@ -265,23 +266,69 @@ function makeTabId(): string {
   return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
 }
 
+function normalizeLoadedTabs(parsed: unknown): LocalSqlTab[] | null {
+  if (!Array.isArray(parsed) || parsed.length === 0) return null
+  return parsed.slice(0, MAX_TABS).map((item: any, idx: number) => ({
+    id: typeof item?.id === 'string' ? item.id : makeTabId(),
+    name: typeof item?.name === 'string' && item.name.trim() ? item.name : `脚本_${idx + 1}.sql`,
+    dbType: typeof item?.dbType === 'string' ? item.dbType : 'MYSQL',
+    sql: typeof item?.sql === 'string' ? item.sql : '',
+    dirty: Boolean(item?.dirty)
+  }))
+}
+
+async function deriveSessionAesKey(tokenSeed: string): Promise<CryptoKey | null> {
+  if (!tokenSeed || typeof crypto === 'undefined' || !crypto.subtle) return null
+  const seedBytes = new TextEncoder().encode(`pacer-local-wb-v1::${tokenSeed}`)
+  const digest = await crypto.subtle.digest('SHA-256', seedBytes)
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+}
+
+async function encryptSessionPayload(plaintext: string, tokenSeed: string): Promise<string | null> {
+  const key = await deriveSessionAesKey(tokenSeed)
+  if (!key) return null
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(plaintext)
+  )
+  const combined = new Uint8Array(iv.length + cipherBuf.byteLength)
+  combined.set(iv, 0)
+  combined.set(new Uint8Array(cipherBuf), iv.length)
+  let bin = ''
+  for (let i = 0; i < combined.length; i += 0x2000) {
+    bin += String.fromCharCode(...combined.subarray(i, i + 0x2000))
+  }
+  return btoa(bin)
+}
+
+async function decryptSessionPayload(encoded: string, tokenSeed: string): Promise<string | null> {
+  const key = await deriveSessionAesKey(tokenSeed)
+  if (!key) return null
+  const bin = atob(encoded)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  if (bytes.length <= 12) return null
+  const iv = bytes.subarray(0, 12)
+  const cipher = bytes.subarray(12)
+  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher)
+  return new TextDecoder().decode(plainBuf)
+}
+
 function loadInitialTabs(): LocalSqlTab[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.slice(0, MAX_TABS).map((item: any, idx: number) => ({
-          id: typeof item?.id === 'string' ? item.id : makeTabId(),
-          name: typeof item?.name === 'string' && item.name.trim() ? item.name : `脚本_${idx + 1}.sql`,
-          dbType: typeof item?.dbType === 'string' ? item.dbType : 'MYSQL',
-          sql: typeof item?.sql === 'string' ? item.sql : '',
-          dirty: Boolean(item?.dirty)
-        }))
+  if (!userStore.isAuthenticated) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY)
+      if (raw) {
+        const normalized = normalizeLoadedTabs(JSON.parse(raw))
+        if (normalized) return normalized
       }
+    } catch {
+      // fallback to sample tab
     }
-  } catch {
-    // fallback to sample tab
   }
   return [
     {
@@ -292,6 +339,27 @@ function loadInitialTabs(): LocalSqlTab[] {
       dirty: false
     }
   ]
+}
+
+async function hydrateEncryptedSessionTabs() {
+  if (!userStore.isAuthenticated || !userStore.token) return
+  try {
+    const encRaw = sessionStorage.getItem(ENCRYPTED_SESSION_STORAGE_KEY)
+    if (encRaw) {
+      const decrypted = await decryptSessionPayload(encRaw, userStore.token)
+      if (decrypted) {
+        const normalized = normalizeLoadedTabs(JSON.parse(decrypted))
+        if (normalized) {
+          tabs.value = normalized
+          activeTabId.value = normalized[0].id
+        }
+      }
+    }
+    // 已登录会话不再在 localStorage 明文留存历史本地脚本
+    localStorage.removeItem(STORAGE_KEY)
+  } catch {
+    // 忽略过期会话密文
+  }
 }
 
 const tabs = ref<LocalSqlTab[]>(loadInitialTabs())
@@ -354,7 +422,18 @@ const schedulePersistTabs = () => {
         serialized = JSON.stringify(payload)
       }
       if (enc.encode(serialized).byteLength <= MAX_TOTAL_PERSIST_BYTES) {
-        localStorage.setItem(STORAGE_KEY, serialized)
+        if (userStore.isAuthenticated && userStore.token) {
+          localStorage.removeItem(STORAGE_KEY)
+          void encryptSessionPayload(serialized, userStore.token)
+            .then(cipher => {
+              if (cipher) {
+                sessionStorage.setItem(ENCRYPTED_SESSION_STORAGE_KEY, cipher)
+              }
+            })
+            .catch(() => {})
+        } else {
+          localStorage.setItem(STORAGE_KEY, serialized)
+        }
       }
     } catch {
       // ignore localStorage quota
@@ -569,6 +648,7 @@ const goToLoginOrConsole = () => {
 }
 
 onMounted(() => {
+  void hydrateEncryptedSessionTabs()
   consumeIncomingHarmonyFile()
   window.addEventListener('pacer-harmony-open-file', consumeIncomingHarmonyFile)
   window.addEventListener('keydown', handleGlobalKeydown)

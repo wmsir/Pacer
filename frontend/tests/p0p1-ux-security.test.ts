@@ -27,10 +27,26 @@ test('branding and request client enforce P0/P1 security defaults', () => {
   assert.match(brandingSrc, /allowSelfDeleteAccount:\s*false/)
   assert.match(brandingSrc, /airGappedMode:\s*false/)
   assert.match(brandingSrc, /localWorkbenchRequireAuth:\s*false/)
+  assert.match(brandingSrc, /loadFailed:\s*false/)
+
+  const layoutSrc = readFileSync(resolve(process.cwd(), 'src/views/Layout.vue'), 'utf8')
+  assert.match(layoutSrc, /!brandingState\.airGappedMode && brandingState\.website/)
+
+  const routerSrc = readFileSync(resolve(process.cwd(), 'src/router/index.ts'), 'utf8')
+  assert.match(routerSrc, /brandingState\.localWorkbenchRequireAuth \|\| brandingState\.loadFailed/)
+
+  const userStoreSrc = readFileSync(resolve(process.cwd(), 'src/store/user.ts'), 'utf8')
+  assert.match(userStoreSrc, /pacer\.localWorkbench\.tabs\.v1/)
+  assert.match(userStoreSrc, /pacer\.localWorkbench\.tabs\.enc\.v1/)
+
+  const localWbSrc = readFileSync(resolve(process.cwd(), 'src/views/LocalSqlWorkbench.vue'), 'utf8')
+  assert.match(localWbSrc, /AES-GCM/)
+  assert.match(localWbSrc, /ENCRYPTED_SESSION_STORAGE_KEY/)
 
   const requestSrc = readFileSync(resolve(process.cwd(), 'src/utils/request.ts'), 'utf8')
   assert.match(requestSrc, /withCredentials:\s*true/)
   assert.match(requestSrc, /X-Pacer-CSRF/)
+  assert.match(requestSrc, /X-Pacer-Client/)
   assert.match(requestSrc, /refreshAccessTokenSingleFlight/)
   assert.doesNotMatch(requestSrc, /localStorage\.getItem\(['"]tenantId['"]\)/)
 })
