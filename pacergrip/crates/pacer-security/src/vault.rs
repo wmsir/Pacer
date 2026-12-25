@@ -199,6 +199,17 @@ impl LayeredSecretVault {
     pub fn unlock_with_master_password(&self, password: Zeroizing<String>) -> anyhow::Result<()> {
         self.inner.unlock_with_master_password_blocking(password)
     }
+
+    /// Immediately wipes the in-memory master password and derived 256-bit AES key cache
+    /// (both wrapped in `Zeroizing`), transitioning the vault backend status to `Locked`.
+    pub fn lock_now(&self) -> VaultBackendStatus {
+        self.inner.lock_now()
+    }
+
+    /// Returns `true` when either the master password or derived AES key is currently cached in memory.
+    pub fn has_unlocked_secret_cache(&self) -> bool {
+        self.inner.has_unlocked_secret_cache()
+    }
 }
 
 impl VaultInner {
@@ -287,6 +298,21 @@ impl VaultInner {
         if let Ok(mut guard) = self.cached_key.write() {
             *guard = None;
         }
+    }
+
+    fn lock_now(&self) -> VaultBackendStatus {
+        if let Ok(mut mp) = self.master_password.write() {
+            *mp = None;
+        }
+        self.invalidate_key_cache();
+        self.set_active_backend(VaultBackendKind::Locked);
+        self.status()
+    }
+
+    fn has_unlocked_secret_cache(&self) -> bool {
+        let has_mp = self.master_password.read().is_ok_and(|g| g.is_some());
+        let has_key = self.cached_key.read().is_ok_and(|g| g.is_some());
+        has_mp || has_key
     }
 
     fn current_master_password(&self) -> anyhow::Result<Option<Zeroizing<String>>> {
@@ -1209,6 +1235,17 @@ mod tests {
             .has_secret("conn-1", secret_kinds::DB_PASSWORD)
             .await
             .unwrap());
+
+        // Locking vault immediately wipes cached key & master password and blocks reads until re-unlocked
+        assert!(cold_vault.has_unlocked_secret_cache());
+        let locked_status = cold_vault.lock_now();
+        assert_eq!(locked_status.active_backend, VaultBackendKind::Locked);
+        assert!(!locked_status.master_password_configured);
+        assert!(!cold_vault.has_unlocked_secret_cache());
+        assert!(cold_vault
+            .get_secret("conn-2", secret_kinds::SSH_PASSPHRASE)
+            .await
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

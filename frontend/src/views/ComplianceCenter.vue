@@ -771,6 +771,11 @@
           </el-table>
         </el-card>
       </el-tab-pane>
+
+      <!-- 6. 高级基础设施与终端治理 (P4) -->
+      <el-tab-pane label="高级治理与终端管控" name="p4-ext">
+        <ComplianceP4Extensions />
+      </el-tab-pane>
     </el-tabs>
 
     <!-- 模拟 SCIM 转岗 / 离职演练弹窗 -->
@@ -875,9 +880,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Key, Refresh } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import StepUpMfaDialog from '../components/StepUpMfaDialog.vue'
+import ComplianceP4Extensions from '../components/ComplianceP4Extensions.vue'
 import { inspectBlindWatermark } from '../utils/blindWatermark'
 
-const activeTab = ref<'triad' | 'row-budget' | 'scim' | 'kms' | 'siem'>('triad')
+const activeTab = ref<'triad' | 'row-budget' | 'scim' | 'kms' | 'siem' | 'p4-ext'>('triad')
 const refreshingCurrent = ref(false)
 
 // ---- 1. 三员分立与高危二次核验 ----

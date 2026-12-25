@@ -900,46 +900,8 @@
       </el-card>
     </div>
 
-    <!-- 7. 业务上线与执行约束属性 (如上线版本号、年月日、执行时间窗口等) -->
-    <div v-if="parsedCustomFields && Object.keys(parsedCustomFields).length > 0" class="section-card-wrapper">
-      <el-card shadow="hover" class="custom-fields-card">
-        <template #header>
-          <div class="section-title-wrap">
-            <el-icon style="color: var(--c-accent);"><Tickets /></el-icon>
-            <span>业务上线与执行约束属性</span>
-            <el-tag size="small" type="info" effect="plain" style="margin-left: 8px;">
-              基于所属实例与资源组定制规范
-            </el-tag>
-          </div>
-        </template>
-
-        <div class="custom-fields-grid">
-          <div v-if="parsedCustomFields.releaseVersion" class="cf-item">
-            <span class="cf-label">上线发布版本号：</span>
-            <el-tag size="default" type="primary" effect="dark" style="font-family: monospace; font-weight: 700;">
-              {{ parsedCustomFields.releaseVersion }}
-            </el-tag>
-          </div>
-
-          <div v-if="parsedCustomFields.releaseDate" class="cf-item">
-            <span class="cf-label">计划上线日期 (年月日)：</span>
-            <span class="cf-val font-mono">{{ parsedCustomFields.releaseDate }}</span>
-          </div>
-
-          <div v-if="parsedCustomFields.executionTimeRange && parsedCustomFields.executionTimeRange.length > 0" class="cf-item">
-            <span class="cf-label">允许执行时间窗口：</span>
-            <el-tag size="default" type="warning" effect="light" style="font-family: monospace;">
-              {{ Array.isArray(parsedCustomFields.executionTimeRange) ? parsedCustomFields.executionTimeRange.join(' ~ ') : parsedCustomFields.executionTimeRange }}
-            </el-tag>
-          </div>
-
-          <div v-if="parsedCustomFields.demandNo" class="cf-item">
-            <span class="cf-label">关联需求/任务单号：</span>
-            <span class="cf-val font-mono">{{ parsedCustomFields.demandNo }}</span>
-          </div>
-        </div>
-      </el-card>
-    </div>
+    <!-- 7. 业务上线与执行约束属性（P4 模块化子组件） -->
+    <TicketCustomFieldsCard :custom-fields="parsedCustomFields" />
 
     <!-- 8. 申请原因与业务说明 -->
     <div class="section-card-wrapper">
@@ -1381,95 +1343,8 @@
       </el-card>
     </div>
 
-    <!-- 11. 工单操作日志 (默认横向流水线摘要，点击展开全量审计日志) -->
-    <div class="section-card-wrapper">
-      <el-card shadow="hover" class="operation-log-card">
-        <template #header>
-          <div class="table-actions-bar">
-            <div class="section-title-wrap">
-              <el-icon style="color: var(--c-accent);"><Tickets /></el-icon>
-              <span>工单操作日志 (Operation Log)</span>
-              <el-tag size="small" type="primary" effect="plain" style="margin-left: 8px;">
-                全流程节点追踪 · 共 {{ (operationLogs && operationLogs.length) || 0 }} 条记录
-              </el-tag>
-            </div>
-            <div class="right-actions" v-if="operationLogs && operationLogs.length > 0">
-              <el-button
-                size="small"
-                type="primary"
-                plain
-                @click="isLogDetailsExpanded = !isLogDetailsExpanded"
-              >
-                {{ isLogDetailsExpanded ? '收起审计明细 ▲' : '展开完整操作审计明细 ▼' }}
-              </el-button>
-            </div>
-          </div>
-        </template>
-
-        <!-- A. 默认横向简明流转流水线 (Horizontal Timeline Summary) -->
-        <div v-if="operationLogs && operationLogs.length > 0" class="horizontal-log-summary-bar">
-          <div
-            v-for="(log, idx) in operationLogs"
-            :key="log.id || idx"
-            class="summary-log-node"
-          >
-            <div class="node-icon-badge" :class="`badge-${getLogItemType(log.operationType)}`">
-            </div>
-            <div class="node-summary-text">
-              <div class="node-action-title">{{ getOperationTypeLabel(log.operationType) }}</div>
-              <div class="node-operator-sub">{{ log.operatorName || log.operatorIdCard }} · {{ formatTimeShort(log.createdTime) }}</div>
-            </div>
-            <div v-if="idx < operationLogs.length - 1" class="node-connector-arrow">→</div>
-          </div>
-        </div>
-
-        <!-- B. 展开后的纵向全量时间轴明细 (Detailed Timeline) -->
-        <el-collapse-transition>
-          <div v-if="isLogDetailsExpanded && operationLogs && operationLogs.length > 0" class="full-log-timeline-wrapper">
-            <el-divider content-position="left">
-              <span style="font-size: 12px; color: var(--c-text-4);">全流程防篡改审计明细时间轴</span>
-            </el-divider>
-            <el-timeline style="padding: 12px 10px;">
-              <el-timeline-item
-                v-for="log in operationLogs"
-                :key="log.id"
-                :timestamp="log.createdTime"
-                placement="top"
-                :type="getLogItemType(log.operationType)"
-              >
-                <el-card shadow="never" style="border: 1px solid #e8eaed; border-radius: 6px;">
-                  <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                    <el-tag
-                      :type="getLogItemType(log.operationType)"
-                      size="small"
-                      effect="dark"
-                      style="min-width: 80px; text-align: center;"
-                    >
-                      {{ getOperationTypeLabel(log.operationType) }}
-                    </el-tag>
-                    <span style="font-size: 13px; color: var(--c-text-2); font-weight: 600;">
-                      {{ log.nodeName || '操作节点' }}
-                    </span>
-                    <el-divider direction="vertical" />
-                    <span style="font-size: 13px; color: var(--c-text-3);">
-                      <el-icon style="vertical-align: middle;"><UserFilled /></el-icon>
-                      {{ log.operatorName || log.operatorIdCard }}
-                    </span>
-                  </div>
-                  <div v-if="log.comment" style="margin-top: 8px; font-size: 13px; color: var(--c-text-3); background: var(--c-muted-bg); padding: 6px 10px; border-radius: 4px; border-left: 3px solid var(--c-accent-border);">
-                    {{ log.comment }}
-                  </div>
-                </el-card>
-              </el-timeline-item>
-            </el-timeline>
-          </div>
-        </el-collapse-transition>
-
-        <div v-if="!operationLogs || operationLogs.length === 0" class="text-muted" style="padding: 16px; color: var(--c-text-3); text-align: center;">
-          <el-empty description="暂无操作日志记录" :image-size="60" />
-        </div>
-      </el-card>
-    </div>
+    <!-- 11. 工单操作日志（P4 模块化子组件） -->
+    <TicketOperationLogCard :logs="operationLogs" />
 
     <!-- 11. 重新调整定时计划执行时间 Dialog (Reschedule) -->
     <el-dialog
@@ -1735,6 +1610,8 @@ import { useUserStore } from '../store/user'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import ExecutionProgressPanel from '../components/ExecutionProgressPanel.vue'
 import TicketPrReviewPanel from '../components/TicketPrReviewPanel.vue'
+import TicketCustomFieldsCard from '../components/TicketCustomFieldsCard.vue'
+import TicketOperationLogCard from '../components/TicketOperationLogCard.vue'
 import { useRealtimeSse } from '../composables/useRealtimeSse'
 import { setTicketPrefill } from '../utils/ticketPrefill'
 import {

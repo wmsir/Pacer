@@ -6,6 +6,7 @@ import '../config/app_config.dart';
 import '../l10n/app_localizations.dart';
 import '../services/auth_service.dart';
 import '../theme/pacer_theme.dart';
+import 'break_glass_screen.dart';
 import 'login_screen.dart';
 import 'network_diagnostics_screen.dart';
 import 'qr_scanner_screen.dart';
@@ -270,6 +271,32 @@ class _ProfileScreenState extends State<ProfileScreen> {
           // 安全与设置卡片
           _buildSectionHeader('安全风控与审批设置'),
           _buildSettingsGroup([
+            ListTile(
+              leading: const Icon(
+                Icons.emergency_outlined,
+                color: PacerTheme.riskHigh,
+                size: 20,
+              ),
+              title: const Text(
+                '双人应急破窗通道',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              ),
+              subtitle: const Text(
+                '紧急豁免联合确认与 24h 事后复盘补审',
+                style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+              ),
+              trailing: const Icon(
+                Icons.chevron_right,
+                size: 20,
+                color: Color(0xFF94A3B8),
+              ),
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const BreakGlassScreen()),
+                );
+              },
+            ),
+            const Divider(height: 1, indent: 16),
             SwitchListTile(
               title: const Text('指纹 / 面容快速签批', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
               subtitle: const Text('高危工单二次人脸或生物加签', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),

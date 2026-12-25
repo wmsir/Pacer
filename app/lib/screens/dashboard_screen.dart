@@ -3,6 +3,7 @@ import '../models/ticket_model.dart';
 import '../services/cluster_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
+import 'break_glass_screen.dart';
 import 'ticket_detail_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -120,7 +121,55 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ],
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 16),
+
+              // 双人应急破窗通道快捷入口
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: const BorderSide(color: Color(0xFFFECACA)),
+                ),
+                child: ListTile(
+                  leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: PacerTheme.riskHigh.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(
+                      Icons.emergency_outlined,
+                      color: PacerTheme.riskHigh,
+                      size: 20,
+                    ),
+                  ),
+                  title: const Text(
+                    '双人应急破窗通道',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  subtitle: const Text(
+                    '封网紧急豁免联合确认与 24h 强制事后复盘补审',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                  ),
+                  trailing: const Icon(
+                    Icons.chevron_right,
+                    size: 20,
+                    color: Color(0xFF94A3B8),
+                  ),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => const BreakGlassScreen(),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 16),
 
               // AST 风险拦截分布
               Card(

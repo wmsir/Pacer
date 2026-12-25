@@ -5,6 +5,8 @@ import '../models/ticket_model.dart';
 import '../services/auth_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
+import '../widgets/step_up_mfa_dialog.dart';
+import '../widgets/ticket_pr_comments_card.dart';
 
 class TicketDetailScreen extends StatefulWidget {
   final SqlTicket ticket;
@@ -17,8 +19,11 @@ class TicketDetailScreen extends StatefulWidget {
 
 class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTickerProviderStateMixin {
   late TabController _tabController;
+  final GlobalKey<TicketPrCommentsCardState> _commentsCardKey =
+      GlobalKey<TicketPrCommentsCardState>();
   SqlTicketDetail? _detail;
   bool _isLoading = true;
+  bool _executingNow = false;
 
   @override
   void initState() {
@@ -534,42 +539,14 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                         }
 
                         final formattedDate = formatDateTime(scheduledDate);
-                        try {
-                          final success = await TicketService().approveTicket(
-                            ticketId: widget.ticket.id,
-                            executionMode: executionMode,
-                            scheduledTime: executionMode == 'SCHEDULED' ? formattedDate : null,
-                            batchSize: batchSize,
-                            intervalMs: intervalMs,
-                            comment: commentText,
-                          );
-                          if (!mounted) return;
-                          if (success) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('✓ 身份核验通过！工单已批准，微批步态已同步集群'),
-                                backgroundColor: Color(0xFF10B981),
-                                duration: Duration(seconds: 3),
-                              ),
-                            );
-                            Navigator.of(context).pop();
-                          } else {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(TicketService().errorMessage ?? '工单审批提交失败，请检查网络连接后重试'),
-                                backgroundColor: PacerTheme.riskHigh,
-                              ),
-                            );
-                          }
-                        } catch (e) {
-                          if (!mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text('工单审批请求异常：$e'),
-                              backgroundColor: PacerTheme.riskHigh,
-                            ),
-                          );
-                        }
+                        await _approveWithStepUpRetry(
+                          executionMode: executionMode,
+                          scheduledTime:
+                              executionMode == 'SCHEDULED' ? formattedDate : null,
+                          batchSize: batchSize,
+                          intervalMs: intervalMs,
+                          comment: commentText,
+                        );
                       },
                       icon: const Icon(Icons.verified_user_outlined, size: 20),
                       label: const Center(
@@ -589,6 +566,153 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
         credentialController.dispose();
       });
     });
+  }
+
+  Future<void> _approveWithStepUpRetry({
+    required String executionMode,
+    String? scheduledTime,
+    required int batchSize,
+    required int intervalMs,
+    required String comment,
+    String? stepUpToken,
+    bool isRetry = false,
+  }) async {
+    try {
+      final success = await TicketService().approveTicket(
+        ticketId: widget.ticket.id,
+        executionMode: executionMode,
+        scheduledTime: scheduledTime,
+        batchSize: batchSize,
+        intervalMs: intervalMs,
+        comment: comment,
+        stepUpToken: stepUpToken,
+      );
+      if (!mounted) return;
+      if (success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('✓ 身份核验通过！工单已批准，微批步态已同步集群'),
+            backgroundColor: Color(0xFF10B981),
+            duration: Duration(seconds: 3),
+          ),
+        );
+        Navigator.of(context).pop();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              TicketService().errorMessage ?? '工单审批提交失败，请检查网络连接后重试',
+            ),
+            backgroundColor: PacerTheme.riskHigh,
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      if (!isRetry && StepUpMfaDialog.isStepUpRequiredError(e)) {
+        final verifiedToken = await StepUpMfaDialog.show(
+          context,
+          actionCode: 'DANGEROUS_DDL',
+          targetRef: '${widget.ticket.id}',
+          actionTitle: '高危工单审批放行 (${widget.ticket.ticketNo})',
+        );
+        if (!mounted) return;
+        if (verifiedToken != null && verifiedToken.isNotEmpty) {
+          await _approveWithStepUpRetry(
+            executionMode: executionMode,
+            scheduledTime: scheduledTime,
+            batchSize: batchSize,
+            intervalMs: intervalMs,
+            comment: comment,
+            stepUpToken: verifiedToken,
+            isRetry: true,
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('已取消高危操作二次身份核验，工单未放行'),
+              backgroundColor: PacerTheme.riskMedium,
+            ),
+          );
+        }
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('工单审批请求异常：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    }
+  }
+
+  Future<void> _executeNowWithStepUpRetry({
+    String? stepUpToken,
+    bool isRetry = false,
+  }) async {
+    if (_executingNow && !isRetry) return;
+    setState(() => _executingNow = true);
+    try {
+      final success = await TicketService().executeNow(
+        widget.ticket.id,
+        stepUpToken: stepUpToken,
+      );
+      if (!mounted) return;
+      if (success) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('✓ 已触发工单流式执行，系统正按微批步态安全下发'),
+            backgroundColor: Color(0xFF10B981),
+          ),
+        );
+        Navigator.of(context).pop();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              TicketService().errorMessage ?? '立即触发执行失败，请检查网络连接后重试',
+            ),
+            backgroundColor: PacerTheme.riskHigh,
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      if (!isRetry && StepUpMfaDialog.isStepUpRequiredError(e)) {
+        setState(() => _executingNow = false);
+        final verifiedToken = await StepUpMfaDialog.show(
+          context,
+          actionCode: 'DANGEROUS_DDL',
+          targetRef: '${widget.ticket.id}',
+          actionTitle: '立即触发高危工单执行 (${widget.ticket.ticketNo})',
+        );
+        if (!mounted) return;
+        if (verifiedToken != null && verifiedToken.isNotEmpty) {
+          await _executeNowWithStepUpRetry(
+            stepUpToken: verifiedToken,
+            isRetry: true,
+          );
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('已取消高危操作二次身份核验，未触发执行'),
+              backgroundColor: PacerTheme.riskMedium,
+            ),
+          );
+        }
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('立即触发执行异常：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _executingNow = false);
+      }
+    }
   }
 
   Widget _buildModeOption({
@@ -788,8 +912,11 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                   child: TabBarView(
                     controller: _tabController,
                     children: [
-                      // SQL 变更脚本
-                      _buildSqlViewer(_detail?.fullSql ?? ticket.sqlPreview, 'SQL 变更'),
+                      // SQL 变更脚本 + PR 行级评审批注
+                      _buildSqlAndCommentsTab(
+                        _detail?.fullSql ?? ticket.sqlPreview,
+                        'SQL 变更',
+                      ),
 
                       // 逆向回滚脚本
                       _buildSqlViewer(
@@ -803,7 +930,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                   ),
                 ),
 
-                // 4. 底部审批操作栏
+                // 4. 底部审批 / 立即执行操作栏
                 if (ticket.status == TicketStatus.pending)
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -848,9 +975,149 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                         ],
                       ),
                     ),
+                  )
+                else if (ticket.status == TicketStatus.waitingExecution)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withOpacity(0.06),
+                          blurRadius: 8,
+                          offset: const Offset(0, -2),
+                        ),
+                      ],
+                    ),
+                    child: SafeArea(
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: ElevatedButton.icon(
+                          onPressed: _executingNow
+                              ? null
+                              : () => _executeNowWithStepUpRetry(),
+                          icon: _executingNow
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Icon(Icons.flash_on, size: 18),
+                          label: Text(_executingNow ? '正在触发执行...' : '立即触发流式执行'),
+                        ),
+                      ),
+                    ),
                   ),
               ],
             ),
+    );
+  }
+
+  Widget _buildSqlAndCommentsTab(String sqlText, String typeName) {
+    final lines = sqlText.replaceAll('\r\n', '\n').split('\n');
+    return ListView(
+      padding: EdgeInsets.zero,
+      children: [
+        Container(
+          color: const Color(0xFF0F172A),
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.code, color: Color(0xFF38BDF8), size: 16),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '$typeName (轻点行号可添加批注)',
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: sqlText));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('$typeName 已复制到剪贴板')),
+                      );
+                    },
+                    child: const Row(
+                      children: [
+                        Icon(Icons.copy, size: 14, color: Color(0xFF38BDF8)),
+                        SizedBox(width: 4),
+                        Text(
+                          '复制文本',
+                          style: TextStyle(
+                            color: Color(0xFF38BDF8),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Divider(color: Color(0xFF334155), height: 1),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: List.generate(lines.length, (index) {
+                    final lineNo = index + 1;
+                    return InkWell(
+                      onTap: () => _commentsCardKey.currentState
+                          ?.openAddCommentDialog(initialLine: lineNo),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            SizedBox(
+                              width: 38,
+                              child: Text(
+                                'L$lineNo',
+                                style: const TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 11.5,
+                                  color: Color(0xFF64748B),
+                                ),
+                              ),
+                            ),
+                            Text(
+                              lines[index].isEmpty ? ' ' : lines[index],
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                color: Color(0xFFE2E8F0),
+                                fontSize: 12.5,
+                                height: 1.45,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+                ),
+              ),
+            ],
+          ),
+        ),
+        TicketPrCommentsCard(
+          key: _commentsCardKey,
+          ticketId: '${widget.ticket.id}',
+          sqlText: sqlText,
+        ),
+      ],
     );
   }
 

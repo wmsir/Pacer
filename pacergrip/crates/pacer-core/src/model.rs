@@ -449,6 +449,134 @@ pub struct CapabilityFlags {
     pub can_release: bool,
 }
 
+fn default_true_mdm() -> bool {
+    true
+}
+
+fn de_bool_tolerant<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+        }
+        _ => false,
+    })
+}
+
+fn de_bool_tolerant_default_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(1) != 0,
+        Some(serde_json::Value::String(s)) => {
+            !matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no")
+        }
+        _ => true,
+    })
+}
+
+fn de_u64_tolerant<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_i64().and_then(|x| u64::try_from(x).ok()))
+            .unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+/// Enterprise Desktop MDM Governance Policy synchronized from `GET /api/v1/desktop/mdm-policy`.
+/// Standalone mode (not logged into an enterprise Pacer server) uses permissive defaults so local
+/// single-user workflows remain unrestricted unless compiled with `--features enterprise-managed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopMdmPolicy {
+    #[serde(
+        default = "default_true_mdm",
+        deserialize_with = "de_bool_tolerant_default_true"
+    )]
+    pub allow_direct_connections: bool,
+    #[serde(
+        default = "default_true_mdm",
+        deserialize_with = "de_bool_tolerant_default_true"
+    )]
+    pub allow_local_unwatermarked_export: bool,
+    #[serde(
+        default = "default_true_mdm",
+        deserialize_with = "de_bool_tolerant_default_true"
+    )]
+    pub allow_dbeaver_import: bool,
+    #[serde(
+        default = "default_true_mdm",
+        deserialize_with = "de_bool_tolerant_default_true"
+    )]
+    pub allow_connection_export: bool,
+    #[serde(default, deserialize_with = "de_bool_tolerant")]
+    pub allow_local_mcp_managed: bool,
+    #[serde(default, deserialize_with = "de_bool_tolerant")]
+    pub enforce_managed_gateway: bool,
+    #[serde(default, deserialize_with = "de_u64_tolerant")]
+    pub vault_lock_timeout_sec: u64,
+    #[serde(default, deserialize_with = "de_bool_tolerant")]
+    pub sync_desktop_audit_to_server: bool,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub updated_by: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// Indicates whether this policy was fetched from an enterprise server (`true`) or is a standalone default (`false`).
+    #[serde(default)]
+    pub enterprise_managed_active: bool,
+}
+
+impl Default for DesktopMdmPolicy {
+    fn default() -> Self {
+        Self {
+            allow_direct_connections: true,
+            allow_local_unwatermarked_export: true,
+            allow_dbeaver_import: true,
+            allow_connection_export: true,
+            allow_local_mcp_managed: false,
+            enforce_managed_gateway: false,
+            vault_lock_timeout_sec: 0,
+            sync_desktop_audit_to_server: false,
+            tenant_id: None,
+            updated_by: None,
+            updated_at: None,
+            enterprise_managed_active: false,
+        }
+    }
+}
+
+impl DesktopMdmPolicy {
+    /// Applies compile-time locked-down enterprise build restrictions (disables third-party
+    /// connection import/decryption and `.pacer-conn` portable connection export).
+    pub fn with_enterprise_build_restrictions(&self, enterprise_managed_build: bool) -> Self {
+        let mut out = self.clone();
+        if enterprise_managed_build {
+            out.allow_dbeaver_import = false;
+            out.allow_connection_export = false;
+            out.enterprise_managed_active = true;
+        }
+        out
+    }
+}
+
 impl Default for CapabilityFlags {
     fn default() -> Self {
         Self::direct_full(false)
@@ -926,5 +1054,46 @@ mod tests {
         assert!(DbEngineType::MySql.has_native_direct_driver());
         assert_eq!(DbEngineType::MariaDb.as_pacer_db_type(), "mariadb");
         assert_eq!(DbEngineType::MariaDb.canonical_family(), "mysql");
+    }
+
+    #[test]
+    fn test_desktop_mdm_policy_defaults_and_tolerant_parsing() {
+        let def = DesktopMdmPolicy::default();
+        assert!(def.allow_direct_connections);
+        assert!(def.allow_local_unwatermarked_export);
+        assert!(def.allow_dbeaver_import);
+        assert!(def.allow_connection_export);
+        assert!(!def.allow_local_mcp_managed);
+        assert!(!def.enforce_managed_gateway);
+        assert_eq!(def.vault_lock_timeout_sec, 0);
+        assert!(!def.sync_desktop_audit_to_server);
+
+        let enterprise_locked = def.with_enterprise_build_restrictions(true);
+        assert!(!enterprise_locked.allow_dbeaver_import);
+        assert!(!enterprise_locked.allow_connection_export);
+        assert!(enterprise_locked.enterprise_managed_active);
+
+        let parsed: DesktopMdmPolicy = serde_json::from_str(
+            r#"{
+                "allowDirectConnections": false,
+                "allowLocalUnwatermarkedExport": 0,
+                "allowDbeaverImport": false,
+                "allowConnectionExport": false,
+                "allowLocalMcpManaged": true,
+                "enforceManagedGateway": 1,
+                "vaultLockTimeoutSec": 900,
+                "syncDesktopAuditToServer": true,
+                "tenantId": "1"
+            }"#,
+        )
+        .expect("parse mdm policy");
+        assert!(!parsed.allow_direct_connections);
+        assert!(!parsed.allow_local_unwatermarked_export);
+        assert!(!parsed.allow_dbeaver_import);
+        assert!(!parsed.allow_connection_export);
+        assert!(parsed.allow_local_mcp_managed);
+        assert!(parsed.enforce_managed_gateway);
+        assert_eq!(parsed.vault_lock_timeout_sec, 900);
+        assert!(parsed.sync_desktop_audit_to_server);
     }
 }

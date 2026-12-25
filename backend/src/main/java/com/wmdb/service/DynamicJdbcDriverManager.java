@@ -391,6 +391,10 @@ public class DynamicJdbcDriverManager {
     @Value("${wmdb.drivers.truststore-password:}")
     private volatile String configuredTrustStorePassword = "";
 
+    @org.springframework.context.annotation.Lazy
+    @Autowired(required = false)
+    private DriverFourEyesApprovalService driverFourEyesApprovalService;
+
     // 均受 rwLock 保护
     private DriverManifest manifest = new DriverManifest();
     private Map<String, ScannedJarInfo> scannedJars = new LinkedHashMap<>();
@@ -1898,6 +1902,9 @@ public class DynamicJdbcDriverManager {
         }
         if (allowSignedJars && signedTrusted) {
             return new JarTrustVerdict(true, false, true, "通过受信任根 CA 的 PKIX JAR 数字代码签名校验");
+        }
+        if (driverFourEyesApprovalService != null && driverFourEyesApprovalService.isFourEyesApproved(normHash)) {
+            return new JarTrustVerdict(true, false, signedTrusted, "已通过双人四眼安全审批（安全保密员复核放行）");
         }
         String reason = switch (sigStatus) {
             case SIGNED_TRUSTED -> "已通过 CA 代码签名但未开启签名放行（wmdb.drivers.allow-signed-jars=false）且未命中 SHA-256 白名单";

@@ -6,6 +6,7 @@ use pacer_core::{
     CapabilityFlags, ConnectionFingerprint, ConnectionMode, ConnectionProfile, CoreError,
     CoreResult, DbEngineType, EnvLevel,
 };
+pub use pacer_core::DesktopMdmPolicy;
 
 fn default_none<T>() -> Option<T> {
     None
@@ -1302,4 +1303,98 @@ pub struct ClientBackupUploadRequest {
     pub connection_count: usize,
     pub credential_count: usize,
     pub has_sync_passphrase: bool,
+}
+
+// ============================================================================
+// Enterprise Desktop MDM, Managed Gateway Proxy, Audit Sync & PROD Forward DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedQueryRequest {
+    pub instance_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_name: Option<String>,
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAuditSyncEntry {
+    pub local_id: String,
+    pub connection_name: String,
+    pub env: String,
+    pub dialect: String,
+    pub sql_redacted: String,
+    pub action_category: String,
+    pub policy_decision: String,
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<i64>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_redacted: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAuditSyncRequest {
+    pub entries: Vec<DesktopAuditSyncEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopAuditSyncResultDto {
+    #[serde(
+        default,
+        alias = "synced",
+        alias = "accepted",
+        alias = "acceptedCount",
+        alias = "count"
+    )]
+    pub synced_count: usize,
+    #[serde(default, alias = "skipped")]
+    pub skipped_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub latest_synced_ts_ms: Option<i64>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardProdTicketRequest {
+    pub instance_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_name: Option<String>,
+    pub sql_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_sql_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardProdTicketResultDto {
+    #[serde(deserialize_with = "de_id_as_string", alias = "id")]
+    pub ticket_id: String,
+    #[serde(default)]
+    pub business_key: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub ticket_url: Option<String>,
 }

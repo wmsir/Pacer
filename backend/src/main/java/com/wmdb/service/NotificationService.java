@@ -51,6 +51,10 @@ public class NotificationService {
     @Autowired(required = false)
     private EmailService emailService;
 
+    @org.springframework.context.annotation.Lazy
+    @Autowired(required = false)
+    private ImApprovalCardBridge imApprovalCardBridge;
+
     private String productName() {
         return brandingService != null ? brandingService.getProductName() : "稳骥 Pacer";
     }
@@ -97,11 +101,23 @@ public class NotificationService {
             String markdownContent = buildApprovalStageMarkdownMessage(ticket, status, approvedNodeName, approverName, comment);
             String title = "【" + productName() + " 工单" + formatStatusZh(status) + "】#" + ticket.getId();
 
+            // 1.5 P4: 待审批节点优先通过企业 IM 交互式审批卡片自动下发（含风险摘要与签名通过/驳回按钮）
+            Set<String> cardChannels = Collections.emptySet();
+            if (imApprovalCardBridge != null) {
+                try {
+                    cardChannels = imApprovalCardBridge.dispatchInteractiveApprovalCardsByChannel(ticket, status);
+                } catch (Exception cardEx) {
+                    log.warn("[消息推送] 交互式审批卡片分发降级为标准消息: {}", cardEx.getMessage());
+                }
+            }
+
             // 2. 企业微信推送（F7：优先支持标准企微群机器人 Webhook，兼容旧版内网 SOAP）
             if (config != null && config.getWechat() != null && Boolean.TRUE.equals(config.getWechat().getEnabled())) {
                 String wecomMode = config.getWechat().getMode() != null ? config.getWechat().getMode().trim().toUpperCase(Locale.ROOT) : "WEBHOOK";
                 if ("WEBHOOK".equals(wecomMode) && StringUtils.hasText(config.getWechat().getWebhookUrl())) {
-                    notificationConfigService.sendWecomWebhookMessage(markdownContent);
+                    if (!cardChannels.contains("wecom")) {
+                        notificationConfigService.sendWecomWebhookMessage(markdownContent);
+                    }
                 } else {
                     String applicantErp = resolveApplicantErp(ticket);
                     if (StringUtils.hasText(applicantErp)) {
@@ -122,13 +138,15 @@ public class NotificationService {
                 }
             }
 
-            // 3. 钉钉群广播
-            if (config != null && config.getDingtalk() != null && Boolean.TRUE.equals(config.getDingtalk().getEnabled())) {
+            // 3. 钉钉群广播（若已下发交互式审批卡片则跳过重复 Markdown）
+            if (config != null && config.getDingtalk() != null && Boolean.TRUE.equals(config.getDingtalk().getEnabled())
+                    && !cardChannels.contains("dingtalk")) {
                 notificationConfigService.sendDingtalkMessage(title, markdownContent);
             }
 
-            // 4. 飞书群互动卡片广播
-            if (config != null && config.getFeishu() != null && Boolean.TRUE.equals(config.getFeishu().getEnabled())) {
+            // 4. 飞书群互动卡片广播（若已下发交互式审批卡片则跳过重复卡片）
+            if (config != null && config.getFeishu() != null && Boolean.TRUE.equals(config.getFeishu().getEnabled())
+                    && !cardChannels.contains("feishu")) {
                 notificationConfigService.sendFeishuMessage(title, markdownContent, status, ticket.getId());
             }
 

@@ -108,6 +108,7 @@ public class SecurityConfig {
                     .requestMatchers("/api/v1/openapi/**").permitAll()
                     .requestMatchers("/api/v1/gitops/webhook/**").permitAll()
                     .requestMatchers("/api/v1/im/callback/**").permitAll()
+                    .requestMatchers("/api/v1/hr/webhook/**").permitAll()
                     .requestMatchers("/scim/v2/**", "/api/scim/v2/**").permitAll()
                     .requestMatchers("/api/v1/admin/**").authenticated()
                     .requestMatchers("/api/v1/workflow/callback").authenticated();

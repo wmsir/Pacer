@@ -116,6 +116,7 @@ import {
   setOhosCanConsumeBack,
   setProfileProxyMode,
   setTransactionMode,
+  subscribeHostEvent,
   syncOhosWindowTheme,
   testConnection,
   toggleHistoryPin,
@@ -9176,8 +9177,21 @@ watch(
   { immediate: true },
 );
 
+let unlistenVaultLocked: (() => void) | null = null;
+
 onMounted(async () => {
   void initLocaleFromHost();
+  void subscribeHostEvent<{ timeoutSec?: number }>('vault:locked', (payload) => {
+    const sec = payload?.timeoutSec;
+    showToast(
+      sec
+        ? `安全凭据保险库因空闲超过 ${sec} 秒已自动锁定，内存密码缓存已清擦`
+        : '安全凭据保险库已锁定，内存密码缓存已清擦',
+      'warn',
+    );
+  }).then((fn) => {
+    unlistenVaultLocked = fn;
+  });
   if (isOhosEnv) {
     installOhosClipboardBridge();
     window.__PACER_HANDLE_BACK__ = handleOhosBackPress;
@@ -9282,6 +9296,10 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (unlistenVaultLocked) {
+    unlistenVaultLocked();
+    unlistenVaultLocked = null;
+  }
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', handlePacerVisibilityChange);
   }
@@ -9775,7 +9793,7 @@ onBeforeUnmount(() => {
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; handleOpenUpdateModal(true)">
                 <span>检查更新与版本信息...</span>
-                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.17' }}</span>
+                <span class="shortcut-hint">v{{ workspaceInfo?.appVersion || '0.10.18' }}</span>
               </button>
               <button
                 class="dropdown-item"
@@ -12089,7 +12107,7 @@ onBeforeUnmount(() => {
           :title="
             updateCheckResult?.hasUpdate
               ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.17'}（点击检查更新与服务器上报状态）`
+              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.18'}（点击检查更新与服务器上报状态）`
           "
           @click="handleOpenUpdateModal(true)"
         >
@@ -12097,7 +12115,7 @@ onBeforeUnmount(() => {
           <span v-else-if="updateCheckResult?.hasUpdate">
             新版本 v{{ updateCheckResult.latestVersion }}
           </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.17' }}</span>
+          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.18' }}</span>
         </button>
       </div>
     </footer>
@@ -12280,7 +12298,7 @@ onBeforeUnmount(() => {
     <UpdateModal
       :visible="updateModalOpen"
       :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.17'"
+      :current-version="workspaceInfo?.appVersion || '0.10.18'"
       :result="updateCheckResult"
       :auto-check-enabled="autoCheckUpdate"
       :server-url="updateServerUrl"
@@ -12339,7 +12357,16 @@ onBeforeUnmount(() => {
       @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
     />
 
-    <PermissionApprovalModal />
+    <PermissionApprovalModal
+      :pacer-connected="Boolean(pacerSession?.connected)"
+      @ticket-forwarded="
+        (res) =>
+          showToast(
+            `已将生产变更转交审批工单：${res.businessKey || '#' + res.ticketId}`,
+            'info',
+          )
+      "
+    />
 
     <PacerTicketSubmitModal
       :visible="pacerTicketModalOpen"

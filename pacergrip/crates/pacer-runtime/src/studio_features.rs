@@ -87,6 +87,16 @@ pub struct CommitOutcome {
     pub message: String,
 }
 
+/// Immediate lock result returned by `vault_lock_now`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultLockResult {
+    pub locked: bool,
+    pub cleared_passwords: usize,
+    pub evicted_connections: usize,
+    pub vault_status: VaultBackendStatus,
+}
+
 pub(crate) fn load_connection_policies_from_disk(
     storage_dir: &Path,
 ) -> HashMap<String, ConnectionPolicy> {
@@ -1017,6 +1027,12 @@ pub async fn io_start_export_cmd(
     state: &AppState,
     request: ExportStartRequest,
 ) -> Result<String, String> {
+    if !state.effective_mdm_policy().allow_local_unwatermarked_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出无水印本地数据文件（CSV/XLSX/JSON/Parquet），请通过企业治理平台发起带水印加密导出申请"
+                .to_string(),
+        );
+    }
     let valid_out = state.validate_write_path_pub(&request.file_path)?;
     let (profile, backend) = state
         .resolve_backend_pub(&request.connection_id, None)
@@ -1207,6 +1223,7 @@ pub async fn vault_set_secret_cmd(
     kind: String,
     value: String,
 ) -> Result<(), String> {
+    state.touch_activity();
     let secret = Zeroizing::new(value);
     state.redactor.register_secret(secret.as_str());
     state
@@ -1294,6 +1311,7 @@ pub async fn vault_set_master_password_cmd(
     state: &AppState,
     password: String,
 ) -> Result<VaultBackendStatus, String> {
+    state.touch_activity();
     state
         .secret_vault
         .set_master_password_async(Zeroizing::new(password))
@@ -1309,11 +1327,18 @@ pub async fn vault_change_master_password_cmd(
     old_password: String,
     new_password: String,
 ) -> Result<usize, String> {
+    state.touch_activity();
     state
         .secret_vault
         .change_master_password_async(Zeroizing::new(old_password), Zeroizing::new(new_password))
         .await
         .map_err(|e| state.redactor.redact_text(&e.to_string()))
+}
+
+/// Immediately clears and zeroizes in-memory session passwords, locks the layered secret vault
+/// derived key cache, and evicts active direct database connections.
+pub async fn vault_lock_now_cmd(state: &AppState) -> VaultLockResult {
+    state.lock_vault_now().await
 }
 
 /// Resolves an active interactive permission approval modal request.

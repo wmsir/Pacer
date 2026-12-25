@@ -3,6 +3,7 @@ pub mod proxy_backend;
 pub mod types;
 
 pub use client::{validate_base_url, validate_driver_jar_filename, PacerClient};
+pub type PacerApiClient = PacerClient;
 pub use proxy_backend::PacerProxyBackend;
 pub use types::*;
 
@@ -548,6 +549,170 @@ mod tests {
         assert_eq!(cols[0].comment.as_deref(), Some("主键"));
         assert!(cols[1].nullable);
         assert!(!cols[1].is_primary_key);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_mock_desktop_mdm_managed_gateway_audit_sync_and_prod_forward() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let mut total = 0;
+                    let mut expected_total = None;
+                    loop {
+                        let n = stream.read(&mut buf[total..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        let s = String::from_utf8_lossy(&buf[..total]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = s.find("\r\n\r\n") {
+                                let headers = &s[..hdr_end];
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(exp) = expected_total {
+                            if total >= exp {
+                                break;
+                            }
+                        }
+                    }
+
+                    let req_text = String::from_utf8_lossy(&buf[..total]).to_string();
+                    let first_line = req_text.lines().next().unwrap_or("");
+
+                    let body = if first_line.starts_with("GET /api/v1/desktop/mdm-policy ") {
+                        r#"{"code":"00000","data":{"allowDirectConnections":false,"allowLocalUnwatermarkedExport":false,"allowDbeaverImport":false,"allowConnectionExport":false,"allowLocalMcpManaged":false,"enforceManagedGateway":true,"vaultLockTimeoutSec":600,"syncDesktopAuditToServer":true,"tenantId":"1"}}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/desktop/managed/instances ") {
+                        r#"{"code":"00000","data":[{"id":55,"name":"Prod Core","dbType":"mysql","host":"10.8.0.1","port":3306,"databaseName":"core_db","env":"PROD"}]}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/desktop/managed/instances/55/databases ") {
+                        r#"{"code":"00000","data":["core_db","audit_db"]}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/desktop/managed/instances/55/databases/core_db/tables ") {
+                        r#"{"code":"00000","data":[{"tableName":"t_orders","tableRows":1200}]}"#.to_string()
+                    } else if first_line.starts_with("GET /api/v1/desktop/managed/instances/55/databases/core_db/tables/t_orders/columns ") {
+                        r#"{"code":"00000","data":[{"columnName":"order_id","dataType":"bigint","isNullable":"NO","columnKey":"PRI"}]}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/desktop/managed/query ") {
+                        r#"{"code":"00000","data":{"success":true,"databaseName":"core_db","columns":["order_id","mobile"],"rows":[{"order_id":1001,"mobile":"139****1234"}],"maskedColumns":{"mobile":"PHONE"},"totalRows":1,"durationMs":8,"routeNode":"MANAGED_GATEWAY"}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/desktop/audit/sync ") {
+                        assert!(req_text.contains("localId"));
+                        r#"{"code":"00000","data":{"syncedCount":1,"skippedCount":0,"message":"已追加至服务端防篡改审计链"}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/desktop/managed/forward-ticket ") {
+                        assert!(req_text.contains("ALTER TABLE"));
+                        r#"{"code":"00000","data":{"ticketId":"901234","businessKey":"CHG-2026-0099","status":"AUDITING","ticketUrl":"/tickets/901234"}}"#.to_string()
+                    } else {
+                        r#"{"code":"A0404","message":"not found"}"#.to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client = PacerApiClient::new(format!("http://{addr}")).unwrap();
+        client.set_token(Some("ent-tok".to_string()));
+
+        let policy = client.fetch_desktop_mdm_policy().await.unwrap();
+        assert!(!policy.allow_direct_connections);
+        assert!(!policy.allow_local_unwatermarked_export);
+        assert!(!policy.allow_dbeaver_import);
+        assert!(!policy.allow_connection_export);
+        assert!(policy.enforce_managed_gateway);
+        assert_eq!(policy.vault_lock_timeout_sec, 600);
+        assert!(policy.sync_desktop_audit_to_server);
+        assert!(policy.enterprise_managed_active);
+
+        let instances = client.managed_list_instances().await.unwrap();
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].id, 55);
+
+        let dbs = client.managed_list_databases(55).await.unwrap();
+        assert_eq!(dbs, vec!["core_db", "audit_db"]);
+
+        let tables = client.managed_list_tables(55, "core_db").await.unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0]["tableName"], "t_orders");
+
+        let cols = client
+            .managed_get_columns(55, "core_db", "t_orders")
+            .await
+            .unwrap();
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0]["columnName"], "order_id");
+
+        let qres = client
+            .managed_execute_query(&ManagedQueryRequest {
+                instance_id: 55,
+                db_name: Some("core_db".to_string()),
+                sql: "SELECT order_id, mobile FROM t_orders LIMIT 5".to_string(),
+                limit: Some(5),
+                page: Some(1),
+                page_size: Some(5),
+            })
+            .await
+            .unwrap();
+        assert!(qres.success);
+        assert_eq!(qres.masked_columns.get("mobile").map(String::as_str), Some("PHONE"));
+
+        let sync_res = client
+            .sync_audit_entries(&[DesktopAuditSyncEntry {
+                local_id: "aud-1".to_string(),
+                connection_name: "Prod Core".to_string(),
+                env: "PROD".to_string(),
+                dialect: "mysql".to_string(),
+                sql_redacted: "SELECT order_id FROM t_orders LIMIT 5".to_string(),
+                action_category: "ReadSchema".to_string(),
+                policy_decision: "Allow".to_string(),
+                duration_ms: 8,
+                row_count: Some(1),
+                status: "ok".to_string(),
+                error_redacted: None,
+                ts_ms: Some(1_700_000_000_000),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(sync_res.synced_count, 1);
+
+        let fwd = client
+            .forward_prod_ticket(&ForwardProdTicketRequest {
+                instance_id: 55,
+                db_name: Some("core_db".to_string()),
+                sql_text: "ALTER TABLE t_orders ADD COLUMN tag VARCHAR(32)".to_string(),
+                rollback_sql_text: None,
+                action_category: Some("DdlAlter".to_string()),
+                reason: Some("新增标签字段".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fwd.ticket_id, "901234");
+        assert_eq!(fwd.business_key.as_deref(), Some("CHG-2026-0099"));
+        assert_eq!(fwd.status.as_deref(), Some("AUDITING"));
+        assert_eq!(fwd.ticket_url.as_deref(), Some("/tickets/901234"));
 
         server.abort();
     }

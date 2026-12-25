@@ -8,6 +8,7 @@ import {
 interface PendingApprovalItem extends ApprovalRequestPayload {
   receivedAtMs: number;
   remainingSec: number;
+  responded?: boolean;
 }
 
 const state = reactive<{
@@ -33,7 +34,7 @@ function ensureCountdownRunning() {
       const item = state.queue[i];
       const elapsed = Math.floor((now - item.receivedAtMs) / 1000);
       item.remainingSec = Math.max(0, (item.timeoutSec || 120) - elapsed);
-      if (item.remainingSec <= 0) {
+      if (item.remainingSec <= 0 && !item.responded) {
         state.queue.splice(i, 1);
       }
     }
@@ -85,6 +86,10 @@ export function useApprovalStore() {
   async function decideActive(approved: boolean) {
     const current = activeRequest.value;
     if (!current || state.submitting) return;
+    if (current.responded) {
+      state.queue.shift();
+      return;
+    }
     state.submitting = true;
     state.errorMsg = '';
     try {
@@ -99,6 +104,28 @@ export function useApprovalStore() {
     }
   }
 
+  /**
+   * Immediately denies local direct execution on the backend when an intercepted PROD change
+   * is forwarded into the Web approval workflow, keeping the modal open so the user can view
+   * and open the generated ticket reference before closing.
+   */
+  async function markActiveForwarded() {
+    const current = activeRequest.value;
+    if (!current || current.responded) return;
+    current.responded = true;
+    try {
+      await permissionRespondApproval(current.approvalId, false);
+    } catch {
+      // Request may already have timed out on backend; ignore cleanly.
+    }
+  }
+
+  function dismissActive() {
+    if (state.queue.length > 0) {
+      state.queue.shift();
+    }
+  }
+
   return {
     state,
     activeRequest,
@@ -107,5 +134,7 @@ export function useApprovalStore() {
     initApprovalListener,
     disposeApprovalListener,
     decideActive,
+    markActiveForwarded,
+    dismissActive,
   };
 }

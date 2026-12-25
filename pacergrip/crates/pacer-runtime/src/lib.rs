@@ -22,5 +22,5 @@ pub use audit_store::{
 pub use commands::{AppState, EventSink};
 pub use pacer_drivers::ensure_tls_provider;
 pub use studio_features::{
-    CellEditDelta, CommitConflict, CommitOutcome, ResultBatch, IO_PROGRESS_EVENT,
+    CellEditDelta, CommitConflict, CommitOutcome, ResultBatch, VaultLockResult, IO_PROGRESS_EVENT,
 };

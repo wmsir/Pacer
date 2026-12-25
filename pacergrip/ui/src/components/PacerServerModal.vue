@@ -8,6 +8,7 @@ import {
   pacerCloudBackupRestore,
   pacerCloudBackupUpload,
   pacerDeleteServerDriver,
+  pacerGetMdmPolicy,
   pacerListServerDrivers,
   pacerLogin,
   pacerLogout,
@@ -16,13 +17,16 @@ import {
   pacerQrPoll,
   pacerReloadServerDrivers,
   pacerSendSmsCode,
+  pacerSyncAuditToServer,
   pacerSyncInstances,
   pacerTestServerDriver,
   pacerUploadServerDriver,
   parsePacerError,
   pickJdbcDriverJar,
+  vaultLockNow,
   type ClientBackupMetaDto,
   type CloudBackupRestoreResultDto,
+  type DesktopMdmPolicy,
   type PacerLoginOutput,
   type PacerQrLoginDto,
   type PacerServerProbeDto,
@@ -107,6 +111,70 @@ const cloudNotice = ref('');
 const cloudError = ref('');
 const confirmCloudReplace = ref(false);
 const confirmCloudDelete = ref(false);
+
+// ==================== Connected View: Enterprise MDM Policy, Vault Lock & Audit Chain Sync ====================
+const mdmPolicy = ref<DesktopMdmPolicy | null>(null);
+const mdmLoading = ref(false);
+const lockingVault = ref(false);
+const syncingAudit = ref(false);
+const mdmNotice = ref('');
+const mdmError = ref('');
+
+async function loadMdmPolicy(silent = true) {
+  if (!isConnected.value) return;
+  mdmLoading.value = true;
+  if (!silent) {
+    mdmError.value = '';
+  }
+  try {
+    mdmPolicy.value = await pacerGetMdmPolicy(true);
+    if (!silent) {
+      mdmNotice.value = '已刷新企业安全管控策略 (MDM)';
+    }
+  } catch (err) {
+    if (!silent) {
+      mdmError.value = parsePacerError(err).message;
+    }
+  } finally {
+    mdmLoading.value = false;
+  }
+}
+
+async function handleLockVaultNow() {
+  lockingVault.value = true;
+  mdmError.value = '';
+  mdmNotice.value = '';
+  try {
+    const res = await vaultLockNow();
+    const msg = `凭据保险库已立即锁定（清擦 ${res.clearedPasswords} 条内存凭据，释放 ${res.evictedConnections} 个直连会话）`;
+    mdmNotice.value = msg;
+    emit('notify', msg, 'info');
+  } catch (err) {
+    mdmError.value = parsePacerError(err).message;
+  } finally {
+    lockingVault.value = false;
+  }
+}
+
+async function handleSyncAuditChain() {
+  syncingAudit.value = true;
+  mdmError.value = '';
+  mdmNotice.value = '';
+  try {
+    const res = await pacerSyncAuditToServer(200);
+    const msg =
+      res.message ||
+      (res.syncedCount > 0
+        ? `已同步 ${res.syncedCount} 条本地脱敏审计记录至服务端防篡改审计链`
+        : '暂无新增本地审计记录需要同步');
+    mdmNotice.value = msg;
+    emit('notify', msg, 'info');
+  } catch (err) {
+    mdmError.value = parsePacerError(err).message;
+  } finally {
+    syncingAudit.value = false;
+  }
+}
 
 async function loadCloudBackupMeta(silent = true) {
   if (!isConnected.value) return;
@@ -479,6 +547,9 @@ watch(
         cloudNotice.value = '';
         confirmCloudReplace.value = false;
         confirmCloudDelete.value = false;
+        mdmError.value = '';
+        mdmNotice.value = '';
+        void loadMdmPolicy(true);
         void loadCloudBackupMeta(true);
         void loadServerDrivers(connectedTab.value !== 'drivers');
       }
@@ -846,6 +917,99 @@ const isQrImageData = computed(() => {
               <button class="btn" @click="handleOpenWebConsole">
                 打开 Web 控制台
               </button>
+            </div>
+
+            <!-- Enterprise MDM Policy, Vault Lock & Audit Chain Sync -->
+            <div class="pacer-cloud-card pacer-mdm-card">
+              <div class="pacer-cloud-head">
+                <div>
+                  <strong>企业安全管控与凭据保护 (MDM)</strong>
+                  <div class="pacer-cloud-sub">
+                    实时同步企业终端策略，支持一键清擦内存凭据保险库及将本地脱敏审计记录上链至服务端。
+                  </div>
+                </div>
+                <span
+                  class="pill"
+                  :class="mdmPolicy?.enterpriseManagedActive ? 'pill-test' : 'pill-neutral'"
+                  style="flex-shrink: 0"
+                >
+                  {{ mdmPolicy?.enterpriseManagedActive ? '企业集中管控' : '单机自由模式' }}
+                </span>
+              </div>
+
+              <div v-if="mdmPolicy" class="pacer-mdm-pills">
+                <span
+                  class="pill"
+                  :class="mdmPolicy.enforceManagedGateway ? 'pill-prod' : 'pill-neutral'"
+                >
+                  {{ mdmPolicy.enforceManagedGateway ? '强制受管网关代理' : '允许托管与本地模式' }}
+                </span>
+                <span
+                  class="pill"
+                  :class="mdmPolicy.allowDirectConnections ? 'pill-dev' : 'pill-prod'"
+                >
+                  {{ mdmPolicy.allowDirectConnections ? '允许本地直连' : '禁止新建本地直连' }}
+                </span>
+                <span
+                  class="pill"
+                  :class="mdmPolicy.allowLocalUnwatermarkedExport ? 'pill-dev' : 'pill-test'"
+                >
+                  {{ mdmPolicy.allowLocalUnwatermarkedExport ? '允许本地导出' : '禁止无水印导出' }}
+                </span>
+                <span v-if="!mdmPolicy.allowDbeaverImport" class="pill pill-test">
+                  禁止导入第三方连接
+                </span>
+                <span v-if="!mdmPolicy.allowConnectionExport" class="pill pill-test">
+                  禁止导出连接包
+                </span>
+                <span class="pill pill-neutral">
+                  {{
+                    mdmPolicy.vaultLockTimeoutSec > 0
+                      ? `空闲 ${mdmPolicy.vaultLockTimeoutSec}s 自动锁定`
+                      : '未启用自动锁屏'
+                  }}
+                </span>
+                <span
+                  class="pill"
+                  :class="mdmPolicy.syncDesktopAuditToServer ? 'pill-dev' : 'pill-neutral'"
+                >
+                  {{ mdmPolicy.syncDesktopAuditToServer ? '审计链同步已开启' : '审计链同步已关闭' }}
+                </span>
+              </div>
+
+              <div v-if="mdmError" class="pacer-notice-banner tone-error" style="margin: 0">
+                {{ mdmError }}
+              </div>
+              <div v-if="mdmNotice" class="pacer-notice-banner tone-info" style="margin: 0">
+                {{ mdmNotice }}
+              </div>
+
+              <div class="pacer-cloud-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="lockingVault"
+                  @click="handleLockVaultNow"
+                >
+                  {{ lockingVault ? '锁定中...' : '锁定保险库' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="syncingAudit"
+                  @click="handleSyncAuditChain"
+                >
+                  {{ syncingAudit ? '同步审计中...' : '同步审计链' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="mdmLoading"
+                  @click="loadMdmPolicy(false)"
+                >
+                  刷新策略
+                </button>
+              </div>
             </div>
 
             <!-- Cloud Connection & Credential Encrypted Backup (Cross-PC Direct Sync) -->
@@ -2065,6 +2229,11 @@ const isQrImageData = computed(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 6px;
+}
+.pacer-mdm-pills {
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 </style>

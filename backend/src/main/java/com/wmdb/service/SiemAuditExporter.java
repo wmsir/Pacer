@@ -83,6 +83,10 @@ public class SiemAuditExporter {
     @Value("${wmdb.data-dir:./data}")
     private String dataDir = "./data";
 
+    @org.springframework.context.annotation.Lazy
+    @Autowired(required = false)
+    private SiemKafkaPublisher siemKafkaPublisher;
+
     @Autowired
     public SiemAuditExporter(SiemExportConfigMapper configMapper,
                              SiemDeliveryLogMapper deliveryLogMapper,
@@ -420,6 +424,9 @@ public class SiemAuditExporter {
                         ? record.getTenantId().trim() : "1";
                 TenantContextHolder.setTenantId(tenantId);
                 try {
+                    if (siemKafkaPublisher != null) {
+                        siemKafkaPublisher.publishAsync(record, formatJsonEvent(record, objectMapper));
+                    }
                     SiemExportConfig cfg = getConfig();
                     if (!Boolean.TRUE.equals(cfg.getEnabled())) {
                         continue;

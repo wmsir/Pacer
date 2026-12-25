@@ -3,7 +3,17 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
+import '../models/compliance_models.dart';
 import 'fwpt_telemetry_service.dart';
+
+export '../models/compliance_models.dart'
+    show
+        ApiException,
+        BreakGlassRecord,
+        StepUpStatus,
+        StepUpVerifyResult,
+        TicketReviewComment,
+        isStepUpMfaRequiredError;
 
 class GatewayLatency {
   final GatewayNode node;
@@ -21,6 +31,8 @@ class ApiService {
   static final ApiService _instance = ApiService._internal();
   factory ApiService() => _instance;
   ApiService._internal();
+
+  static const String stepUpHeaderName = 'X-Pacer-Step-Up';
 
   GatewayNode _currentGateway = AppConfig.gatewayNodes.first;
   String? _authToken;
@@ -44,8 +56,8 @@ class ApiService {
     _offlineMockMode = enable;
   }
 
-  Map<String, String> _getHeaders() {
-    final headers = {
+  Map<String, String> _getHeaders({Map<String, String>? extraHeaders}) {
+    final headers = <String, String>{
       'Content-Type': 'application/json; charset=UTF-8',
       'Accept': 'application/json',
       'X-Pacer-Client': 'mobile',
@@ -55,7 +67,66 @@ class ApiService {
     if (_authToken != null && _authToken!.isNotEmpty) {
       headers['Authorization'] = 'Bearer $_authToken';
     }
+    if (extraHeaders != null) {
+      extraHeaders.forEach((key, value) {
+        if (value.trim().isNotEmpty) {
+          headers[key] = value.trim();
+        }
+      });
+    }
     return headers;
+  }
+
+  dynamic _parseGatewayResponse(http.Response response, GatewayNode node) {
+    final rawText = utf8.decode(response.bodyBytes).trim();
+    dynamic decoded;
+    if (rawText.isNotEmpty) {
+      try {
+        decoded = jsonDecode(rawText);
+      } catch (_) {
+        decoded = null;
+      }
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      if (node.baseUrl != _currentGateway.baseUrl) {
+        _currentGateway = node; // 自动转移
+      }
+      if (decoded is Map<String, dynamic> && decoded.containsKey('code')) {
+        final code = decoded['code']?.toString().trim() ?? '';
+        if (code.isNotEmpty && code != '00000' && code != '0' && code != '200') {
+          throw ApiException(
+            code: code,
+            message: (decoded['message'] ?? decoded['msg'] ?? '请求处理失败').toString(),
+            statusCode: response.statusCode,
+          );
+        }
+        if (decoded.containsKey('data')) {
+          return decoded['data'];
+        }
+      }
+      return decoded;
+    }
+
+    // 4xx 结构化业务异常（如 A0428 二次身份核验拦截、A0403 越权拦截、A0400 校验错误）直接抛出
+    if (response.statusCode >= 400 &&
+        response.statusCode < 500 &&
+        decoded is Map<String, dynamic> &&
+        (decoded.containsKey('code') ||
+            decoded.containsKey('message') ||
+            decoded.containsKey('msg'))) {
+      final code = (decoded['code'] ?? 'HTTP_${response.statusCode}').toString();
+      final msg =
+          (decoded['message'] ?? decoded['msg'] ?? '请求被拒绝 (${response.statusCode})')
+              .toString();
+      throw ApiException(
+        code: code,
+        message: msg,
+        statusCode: response.statusCode,
+      );
+    }
+
+    throw _GatewayRetryException('HTTP ${response.statusCode}');
   }
 
   /// 拉取服务端公开安全配置，若启用企业离线隔离模式（airGappedMode=true）立即阻断一切外部遥测
@@ -75,7 +146,8 @@ class ApiService {
     final stopwatch = Stopwatch()..start();
     try {
       final url = Uri.parse('${node.baseUrl}/api/v1/health');
-      final response = await http.get(url).timeout(const Duration(milliseconds: 3500));
+      final response =
+          await http.get(url).timeout(const Duration(milliseconds: 3500));
       stopwatch.stop();
       if (response.statusCode >= 200 && response.statusCode < 500) {
         return GatewayLatency(
@@ -88,7 +160,9 @@ class ApiService {
       // 备用方式：如果 /api/v1/health 不通，尝试根路径探测
       try {
         final rootUrl = Uri.parse(node.baseUrl);
-        final rootResp = await http.head(rootUrl).timeout(const Duration(milliseconds: 2500));
+        final rootResp = await http
+            .head(rootUrl)
+            .timeout(const Duration(milliseconds: 2500));
         stopwatch.stop();
         if (rootResp.statusCode < 500) {
           return GatewayLatency(
@@ -109,16 +183,20 @@ class ApiService {
 
   /// 三网自适应诊断：并行探测所有网关节点
   Future<List<GatewayLatency>> probeAllGateways() async {
-    final futures = AppConfig.gatewayNodes.map((node) => pingGateway(node)).toList();
+    final futures =
+        AppConfig.gatewayNodes.map((node) => pingGateway(node)).toList();
     final results = await Future.wait(futures);
 
     // 如果当前选中的网关不可用，自动切换到第一个可用节点
     final available = results.where((r) => r.isAvailable).toList();
     if (available.isNotEmpty) {
-      final currentStillOk = available.any((r) => r.node.baseUrl == _currentGateway.baseUrl);
+      final currentStillOk =
+          available.any((r) => r.node.baseUrl == _currentGateway.baseUrl);
       if (!currentStillOk) {
         // 按延迟从低到高排序，自动选择最快节点
-        available.sort((a, b) => (a.latencyMs ?? 9999).compareTo(b.latencyMs ?? 9999));
+        available.sort(
+          (a, b) => (a.latencyMs ?? 9999).compareTo(b.latencyMs ?? 9999),
+        );
         switchGateway(available.first.node);
       }
     } else {
@@ -128,7 +206,10 @@ class ApiService {
   }
 
   /// 通用 GET 请求，集成三网自动故障转移
-  Future<dynamic> get(String path) async {
+  Future<dynamic> get(
+    String path, {
+    Map<String, String>? extraHeaders,
+  }) async {
     if (_offlineMockMode) {
       throw Exception('当前处于离线演示模式');
     }
@@ -136,28 +217,19 @@ class ApiService {
     // 优先尝试当前网关
     final nodesToTry = [
       _currentGateway,
-      ...AppConfig.gatewayNodes.where((n) => n.baseUrl != _currentGateway.baseUrl),
+      ...AppConfig.gatewayNodes
+          .where((n) => n.baseUrl != _currentGateway.baseUrl),
     ];
 
     for (var node in nodesToTry) {
       try {
         final uri = Uri.parse('${node.baseUrl}$path');
         final response = await http
-            .get(uri, headers: _getHeaders())
+            .get(uri, headers: _getHeaders(extraHeaders: extraHeaders))
             .timeout(const Duration(milliseconds: 5000));
-
-        if (response.statusCode >= 200 && response.statusCode < 300) {
-          if (node.baseUrl != _currentGateway.baseUrl) {
-            _currentGateway = node; // 自动转移
-          }
-          final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-          if (decoded is Map<String, dynamic> &&
-              decoded.containsKey('code') &&
-              decoded.containsKey('data')) {
-            return decoded['data'];
-          }
-          return decoded;
-        }
+        return _parseGatewayResponse(response, node);
+      } on ApiException {
+        rethrow;
       } catch (e) {
         debugPrint('网关 ${node.name} 请求异常: $e，尝试备用节点...');
       }
@@ -166,15 +238,20 @@ class ApiService {
     throw Exception('三网节点均不可达，已进入本地高可用容灾保护模式');
   }
 
-  /// 通用 POST 请求
-  Future<dynamic> post(String path, Map<String, dynamic> body) async {
+  /// 通用 POST 请求（支持附加安全核验请求头如 X-Pacer-Step-Up）
+  Future<dynamic> post(
+    String path,
+    Map<String, dynamic> body, {
+    Map<String, String>? extraHeaders,
+  }) async {
     if (_offlineMockMode) {
       throw Exception('当前处于离线演示模式');
     }
 
     final nodesToTry = [
       _currentGateway,
-      ...AppConfig.gatewayNodes.where((n) => n.baseUrl != _currentGateway.baseUrl),
+      ...AppConfig.gatewayNodes
+          .where((n) => n.baseUrl != _currentGateway.baseUrl),
     ];
 
     for (var node in nodesToTry) {
@@ -183,23 +260,13 @@ class ApiService {
         final response = await http
             .post(
               uri,
-              headers: _getHeaders(),
+              headers: _getHeaders(extraHeaders: extraHeaders),
               body: jsonEncode(body),
             )
             .timeout(const Duration(milliseconds: 6000));
-
-        if (response.statusCode >= 200 && response.statusCode < 300) {
-          if (node.baseUrl != _currentGateway.baseUrl) {
-            _currentGateway = node;
-          }
-          final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-          if (decoded is Map<String, dynamic> &&
-              decoded.containsKey('code') &&
-              decoded.containsKey('data')) {
-            return decoded['data'];
-          }
-          return decoded;
-        }
+        return _parseGatewayResponse(response, node);
+      } on ApiException {
+        rethrow;
       } catch (e) {
         debugPrint('网关 ${node.name} 请求异常: $e');
       }
@@ -207,4 +274,213 @@ class ApiService {
 
     throw Exception('网络请求超时，已启用本地事务缓存');
   }
+
+  // =========================================================================
+  // P2 / P3 企业级协同评审、Step-Up 二次核验与双人应急破窗 API
+  // =========================================================================
+
+  /// 查询工单 SQL 行级评审批注列表
+  Future<List<TicketReviewComment>> fetchTicketReviewComments(
+    String ticketId,
+  ) async {
+    final resp = await get('/api/v1/ticket/$ticketId/review-comments');
+    if (resp is List) {
+      return resp
+          .whereType<Map>()
+          .map((item) => TicketReviewComment.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    if (resp is Map && resp['data'] is List) {
+      return (resp['data'] as List)
+          .whereType<Map>()
+          .map((item) => TicketReviewComment.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    return [];
+  }
+
+  /// 新增 SQL 行级评审批注
+  Future<TicketReviewComment> addTicketReviewComment(
+    String ticketId,
+    int lineNumber,
+    String content, {
+    int? endLineNumber,
+    int? revisionNo,
+  }) async {
+    final payload = <String, dynamic>{
+      'lineNumber': lineNumber,
+      'content': content.trim(),
+    };
+    if (endLineNumber != null) {
+      payload['endLineNumber'] = endLineNumber;
+    }
+    if (revisionNo != null) {
+      payload['revisionNo'] = revisionNo;
+    }
+    final resp = await post('/api/v1/ticket/$ticketId/review-comments', payload);
+    if (resp is Map) {
+      return TicketReviewComment.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '创建行级批注返回格式异常');
+  }
+
+  /// 标记或重新打开 SQL 行级评审批注
+  Future<TicketReviewComment> resolveTicketReviewComment(
+    String ticketId,
+    int commentId,
+    bool resolved,
+  ) async {
+    final resp = await post(
+      '/api/v1/ticket/$ticketId/review-comments/$commentId/resolve',
+      {'resolved': resolved},
+    );
+    if (resp is Map) {
+      return TicketReviewComment.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '更新批注状态返回格式异常');
+  }
+
+  /// 获取当前用户的二次身份核验策略状态及 2FA 绑定情况
+  Future<StepUpStatus> fetchStepUpStatus() async {
+    final resp = await get('/api/v1/compliance/step-up/status');
+    if (resp is Map) {
+      return StepUpStatus.fromJson(Map<String, dynamic>.from(resp));
+    }
+    return const StepUpStatus();
+  }
+
+  /// 提交动态口令或密码回退完成二次身份核验，签发短期 X-Pacer-Step-Up 令牌
+  Future<StepUpVerifyResult> verifyStepUpMfa(
+    String actionCode,
+    String targetRef, {
+    String? totpCode,
+    String? passwordFallback,
+  }) async {
+    final payload = <String, dynamic>{
+      'actionCode': actionCode,
+      'targetRef': targetRef,
+    };
+    if (totpCode != null && totpCode.trim().isNotEmpty) {
+      payload['totpCode'] = totpCode.trim();
+    }
+    if (passwordFallback != null && passwordFallback.trim().isNotEmpty) {
+      payload['passwordFallback'] = passwordFallback.trim();
+    }
+    final resp = await post('/api/v1/compliance/step-up/verify', payload);
+    if (resp is Map) {
+      final result = StepUpVerifyResult.fromJson(Map<String, dynamic>.from(resp));
+      if (result.stepUpToken.isEmpty) {
+        throw const ApiException(code: 'A0500', message: '未获取到有效的二次核验令牌');
+      }
+      return result;
+    }
+    throw const ApiException(code: 'A0500', message: '二次身份核验返回格式异常');
+  }
+
+  /// 审批工单（支持携带可选 X-Pacer-Step-Up 令牌头）
+  Future<dynamic> approveTicket(
+    String ticketId, {
+    String executionMode = 'IMMEDIATE',
+    String? scheduledTime,
+    int batchSize = 1000,
+    int intervalMs = 20,
+    String? comment,
+    String? stepUpToken,
+  }) async {
+    final headers = (stepUpToken != null && stepUpToken.trim().isNotEmpty)
+        ? {stepUpHeaderName: stepUpToken.trim()}
+        : null;
+    return post(
+      '/api/v1/ticket/$ticketId/approve',
+      {
+        'executionMode': executionMode,
+        'scheduledTime': scheduledTime,
+        'batchSize': batchSize,
+        'intervalMs': intervalMs,
+        'comment': comment ?? '同意执行，已配置 Pacer 微批步态',
+      },
+      extraHeaders: headers,
+    );
+  }
+
+  /// 立即触发待执行工单流式执行（支持携带可选 X-Pacer-Step-Up 令牌头）
+  Future<dynamic> executeNow(
+    String ticketId, {
+    String? stepUpToken,
+  }) async {
+    final headers = (stepUpToken != null && stepUpToken.trim().isNotEmpty)
+        ? {stepUpHeaderName: stepUpToken.trim()}
+        : null;
+    return post(
+      '/api/v1/ticket/$ticketId/execute-now',
+      const {},
+      extraHeaders: headers,
+    );
+  }
+
+  /// 查询双人应急破窗台账列表
+  Future<List<BreakGlassRecord>> fetchBreakGlassRecords({String? status}) async {
+    final query = (status != null && status.trim().isNotEmpty)
+        ? '?status=${Uri.encodeQueryComponent(status.trim())}'
+        : '';
+    final resp = await get('/api/v1/break-glass/records$query');
+    if (resp is List) {
+      return resp
+          .whereType<Map>()
+          .map((item) => BreakGlassRecord.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    if (resp is Map && resp['data'] is List) {
+      return (resp['data'] as List)
+          .whereType<Map>()
+          .map((item) => BreakGlassRecord.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    return [];
+  }
+
+  /// 第二复核人输入确认码与可选 2FA 动态口令，联合激活应急破窗窗口
+  Future<BreakGlassRecord> confirmBreakGlass(
+    int recordId,
+    String confirmCode, {
+    String? totpCode,
+  }) async {
+    final payload = <String, dynamic>{
+      'confirmCode': confirmCode.trim(),
+    };
+    if (totpCode != null && totpCode.trim().isNotEmpty) {
+      payload['coApproverTotpCode'] = totpCode.trim();
+    }
+    final resp = await post('/api/v1/break-glass/$recordId/confirm', payload);
+    if (resp is Map) {
+      return BreakGlassRecord.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '联合确认破窗返回格式异常');
+  }
+
+  /// 提交 24 小时强制事后复盘补审
+  Future<BreakGlassRecord> submitBreakGlassPostReview(
+    int recordId,
+    String reviewNotes,
+    String rootCause,
+    bool verifiedOk,
+  ) async {
+    final resp = await post('/api/v1/break-glass/$recordId/post-review', {
+      'reviewNotes': reviewNotes.trim(),
+      'rootCause': rootCause.trim(),
+      'verifiedOk': verifiedOk,
+    });
+    if (resp is Map) {
+      return BreakGlassRecord.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '提交事后补审返回格式异常');
+  }
+}
+
+class _GatewayRetryException implements Exception {
+  final String detail;
+  const _GatewayRetryException(this.detail);
+
+  @override
+  String toString() => detail;
 }

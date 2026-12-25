@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -10,12 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use pacer_client::{
     validate_base_url, ApprovalActionRequest, ClientChangeRecordRequest, DbSessionDto,
-    DbaFeedbackRequest, DryRunResultDto, LoginRequest, NonProdGovernancePolicyDto, PacerClient,
-    PacerInstance, PacerProxyBackend, PendingApprovalDto, QrLoginDto, RescheduleTicketRequest,
+    DbaFeedbackRequest, DesktopAuditSyncEntry, DesktopAuditSyncResultDto, DesktopMdmPolicy,
+    DryRunResultDto, ForwardProdTicketRequest, ForwardProdTicketResultDto, LoginRequest,
+    ManagedQueryRequest, NonProdGovernancePolicyDto, PacerClient, PacerInstance,
+    PacerProxyBackend, PendingApprovalDto, QrLoginDto, RescheduleTicketRequest,
     ResubmitTicketRequest, RoutingPreviewRequest, ServerDriverOverviewDto,
     ServerDriverReloadResultDto, ServerDriverTestResultDto, ServerDriverUploadResultDto,
-    SqlAuditCheckRequest, SqlTicketDto, SubmitTicketRequest, TicketWorkbenchResponseDto,
-    UserInfoDto,
+    SqlAuditCheckRequest, SqlQueryResultDto, SqlTicketDto, SubmitTicketRequest,
+    TicketWorkbenchResponseDto, UserInfoDto,
 };
 use pacer_core::{
     write_atomic_restricted_file, AuditEvent, ConnectionFingerprint, ConnectionMode,
@@ -25,6 +28,7 @@ use pacer_core::{
 use pacer_dbeaver_io::{match_profiles_with_pacer, MatchKind, MatchResult};
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
+use crate::audit_store::AuditFilter;
 use crate::commands::{AppState, GovernanceProviderConfig, GovernanceResponseMapping};
 
 pub const PACER_ACCESS_TOKEN_KEY: &str = "__pacer_server_access_token__";
@@ -726,13 +730,17 @@ pub async fn pacer_get_session_cmd(
             if cache_empty {
                 let _ = sync_instances_internal(state, &client).await;
             }
+            if let Ok(policy) = client.fetch_desktop_mdm_policy().await {
+                state.set_mdm_policy(policy);
+            }
             Ok(build_session_dto(state, false))
         }
         Err(CoreError::AuthRequired(_)) => {
             clear_tokens_from_vault(state);
-    if let Ok(mut g) = state.cloud_sync_passphrase.write() {
-        *g = None;
-    }
+            state.reset_mdm_policy();
+            if let Ok(mut g) = state.cloud_sync_passphrase.write() {
+                *g = None;
+            }
             if let Ok(mut c) = state.pacer_server.client.write() {
                 *c = None;
             }
@@ -945,9 +953,21 @@ async fn finalize_authenticated_session(
         .as_ref()
         .and_then(|c| c.product_name.clone())
         .filter(|s| !s.trim().is_empty());
-    let allow_local_mcp_managed = pub_cfg
+    let fetched_mdm = client.fetch_desktop_mdm_policy().await.ok();
+    let allow_local_mcp_managed = fetched_mdm
         .as_ref()
-        .is_some_and(|c| c.allow_local_mcp_managed);
+        .map(|m| m.allow_local_mcp_managed)
+        .unwrap_or_else(|| pub_cfg.as_ref().is_some_and(|c| c.allow_local_mcp_managed));
+    if let Some(mdm_policy) = fetched_mdm {
+        state.set_mdm_policy(mdm_policy);
+    } else {
+        let fallback_mdm = DesktopMdmPolicy {
+            allow_local_mcp_managed,
+            ..Default::default()
+        };
+        state.set_mdm_policy(fallback_mdm);
+    }
+    state.touch_activity();
 
     let user_info = match client.user_info().await {
         Ok(u) => u,
@@ -1047,6 +1067,8 @@ pub async fn pacer_logout_cmd(state: &AppState) -> Result<PacerSessionDto, Strin
         let _ = client.logout().await;
     }
     clear_tokens_from_vault(state);
+    state.reset_mdm_policy();
+    state.last_synced_audit_ts_ms.store(0, Ordering::Relaxed);
     if let Ok(mut g) = state.cloud_sync_passphrase.write() {
         *g = None;
     }
@@ -1118,7 +1140,10 @@ async fn sync_instances_internal(
     state: &AppState,
     client: &PacerClient,
 ) -> Result<PacerSyncResultDto, String> {
-    let instances = client.list_instances().await.map_err(format_pacer_err)?;
+    let instances = client
+        .managed_list_instances()
+        .await
+        .map_err(format_pacer_err)?;
     let synced_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let workspace_url = client.base_url().to_string();
 
@@ -1614,6 +1639,361 @@ pub async fn pacer_test_server_driver_cmd(
         )
         .await
         .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+// ============================================================================
+// Enterprise Desktop MDM Policy, Managed Gateway Proxy, Audit Sync & PROD Forward
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardProdTicketInput {
+    #[serde(default)]
+    pub instance_id: Option<i64>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub db_name: Option<String>,
+    pub sql_text: String,
+    #[serde(default)]
+    pub rollback_sql_text: Option<String>,
+    #[serde(default)]
+    pub action_category: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Fetches or returns the active enterprise Desktop MDM policy (`GET /api/v1/desktop/mdm-policy`).
+/// When not connected to an enterprise server, returns permissive standalone defaults (still
+/// respecting compile-time `enterprise-managed` feature restrictions).
+pub async fn pacer_get_mdm_policy_cmd(
+    state: &AppState,
+    refresh_remote: bool,
+) -> Result<DesktopMdmPolicy, String> {
+    if refresh_remote && state.pacer_server.is_connected() {
+        if let Ok(client) = state.pacer_server.current_client() {
+            match client.fetch_desktop_mdm_policy().await {
+                Ok(policy) => {
+                    state.set_mdm_policy(policy.clone());
+                    if let Ok(mut cfg_guard) = state.pacer_server.config.write() {
+                        if let Some(ref mut cfg) = *cfg_guard {
+                            cfg.allow_local_mcp_managed = policy.allow_local_mcp_managed;
+                            let _ = persist_server_config(&state.storage_dir, Some(cfg));
+                        }
+                    }
+                    sync_tokens_to_vault(state, &client);
+                }
+                Err(CoreError::AuthRequired(msg)) => {
+                    return Err(format_pacer_err(CoreError::AuthRequired(msg)));
+                }
+                Err(err) => {
+                    log::warn!("Failed refreshing remote MDM policy, using cached policy: {err}");
+                }
+            }
+        }
+    }
+    Ok(state.effective_mdm_policy())
+}
+
+/// Lists sanitized enterprise managed instances via `GET /api/v1/desktop/managed/instances`.
+pub async fn pacer_managed_list_instances_cmd(
+    state: &AppState,
+) -> Result<Vec<PacerInstance>, String> {
+    state.touch_activity();
+    let client = state.pacer_server.current_client()?;
+    let instances = client
+        .managed_list_instances()
+        .await
+        .map_err(format_pacer_err)?;
+    if let Ok(mut map) = state.pacer_server.instances.write() {
+        for inst in &instances {
+            map.insert(inst.id, inst.clone());
+        }
+    }
+    sync_tokens_to_vault(state, &client);
+    Ok(instances)
+}
+
+/// Lists databases for a managed instance via enterprise gateway (zero DB credentials on client).
+pub async fn pacer_managed_list_databases_cmd(
+    state: &AppState,
+    instance_id: i64,
+) -> Result<Vec<String>, String> {
+    state.touch_activity();
+    let client = state.pacer_server.current_client()?;
+    let dbs = client
+        .managed_list_databases(instance_id)
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(dbs)
+}
+
+/// Lists tables for a managed instance database via enterprise gateway.
+pub async fn pacer_managed_list_tables_cmd(
+    state: &AppState,
+    instance_id: i64,
+    db_name: String,
+) -> Result<Vec<BTreeMap<String, serde_json::Value>>, String> {
+    state.touch_activity();
+    let client = state.pacer_server.current_client()?;
+    let tables = client
+        .managed_list_tables(instance_id, &db_name)
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(tables)
+}
+
+/// Lists columns for a managed instance table via enterprise gateway.
+pub async fn pacer_managed_get_columns_cmd(
+    state: &AppState,
+    instance_id: i64,
+    db_name: String,
+    table_name: String,
+) -> Result<Vec<BTreeMap<String, serde_json::Value>>, String> {
+    state.touch_activity();
+    let client = state.pacer_server.current_client()?;
+    let cols = client
+        .managed_get_columns(instance_id, &db_name, &table_name)
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(cols)
+}
+
+/// Executes a read-only SQL query through Pacer Server enterprise managed gateway
+/// (`POST /api/v1/desktop/managed/query`) with server-side AST masking and row budget.
+pub async fn pacer_managed_execute_query_cmd(
+    state: &AppState,
+    req: ManagedQueryRequest,
+) -> Result<SqlQueryResultDto, String> {
+    state.touch_activity();
+    let client = state.pacer_server.current_client()?;
+    let res = client
+        .managed_execute_query(&req)
+        .await
+        .map_err(format_pacer_err)?;
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+/// Reads recent redacted local audit records from `AuditStore` (`audit.db`) and appends them
+/// to Pacer Server tamper-evident audit chain (`POST /api/v1/desktop/audit/sync`), honoring
+/// `DesktopMdmPolicy.sync_desktop_audit_to_server`.
+pub async fn pacer_sync_audit_to_server_cmd(
+    state: &AppState,
+    limit: Option<u32>,
+) -> Result<DesktopAuditSyncResultDto, String> {
+    let mdm = state.effective_mdm_policy();
+    if mdm.enterprise_managed_active && !mdm.sync_desktop_audit_to_server {
+        return Ok(DesktopAuditSyncResultDto {
+            synced_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            latest_synced_ts_ms: None,
+            message: Some("当前企业安全策略未开启桌面审计链同步".to_string()),
+        });
+    }
+
+    let client = state.pacer_server.current_client()?;
+    let last_ts = state.last_synced_audit_ts_ms.load(Ordering::Relaxed);
+    let mut rows = state
+        .audit_store
+        .search(AuditFilter {
+            from_ts_ms: if last_ts > 0 {
+                Some(last_ts.saturating_add(1))
+            } else {
+                None
+            },
+            limit: Some(limit.unwrap_or(100).clamp(1, 200)),
+            ..Default::default()
+        })
+        .await?;
+
+    if rows.is_empty() {
+        return Ok(DesktopAuditSyncResultDto {
+            synced_count: 0,
+            skipped_count: 0,
+            failed_count: 0,
+            latest_synced_ts_ms: (last_ts > 0).then_some(last_ts),
+            message: Some("暂无新增本地审计记录需要同步".to_string()),
+        });
+    }
+
+    // Send in ascending timestamp order so server tamper-evident hash chain preserves chronological order.
+    rows.reverse();
+    let max_ts = rows.iter().map(|r| r.ts_ms).max().unwrap_or(last_ts);
+    let entries: Vec<DesktopAuditSyncEntry> = rows
+        .into_iter()
+        .map(|r| DesktopAuditSyncEntry {
+            local_id: r.id,
+            connection_name: r.connection_name,
+            env: r.env,
+            dialect: r.dialect,
+            sql_redacted: r.sql_redacted,
+            action_category: r.action_category,
+            policy_decision: r.policy_decision,
+            duration_ms: r.duration_ms,
+            row_count: r.row_count,
+            status: r.status,
+            error_redacted: r.error_redacted,
+            ts_ms: Some(r.ts_ms),
+        })
+        .collect();
+
+    let mut res = client
+        .sync_audit_entries(&entries)
+        .await
+        .map_err(format_pacer_err)?;
+    state.last_synced_audit_ts_ms.store(max_ts, Ordering::Relaxed);
+    res.latest_synced_ts_ms = Some(max_ts);
+    sync_tokens_to_vault(state, &client);
+    Ok(res)
+}
+
+fn resolve_instance_and_db_for_forward(
+    state: &AppState,
+    explicit_instance_id: Option<i64>,
+    connection_id: Option<&str>,
+    explicit_db: Option<&str>,
+) -> Result<(i64, Option<String>), String> {
+    let mut resolved_db = explicit_db
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(id) = explicit_instance_id.filter(|&n| n > 0) {
+        return Ok((id, resolved_db));
+    }
+
+    let Some(cid) = connection_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(
+            "缺少目标实例标识，请选择已关联 Pacer 平台的受管实例后再转交审批工单".to_string(),
+        );
+    };
+
+    if let Some(parsed) = cid
+        .strip_prefix("pacer:")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|&n| n > 0)
+    {
+        if resolved_db.is_none() {
+            if let Ok(prof) = state.get_profile_pub(cid) {
+                resolved_db = prof.fingerprint.database.clone();
+            }
+        }
+        return Ok((parsed, resolved_db));
+    }
+
+    let profile = state.get_profile_pub(cid)?;
+    if resolved_db.is_none() {
+        resolved_db = match &profile.mode {
+            ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => d
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            ConnectionMode::PacerManaged { .. } => profile.fingerprint.database.clone(),
+        };
+    }
+
+    let inst_id = match &profile.mode {
+        ConnectionMode::PacerManaged { instance_id, .. } => Some(*instance_id),
+        ConnectionMode::Hybrid {
+            pacer_instance_id, ..
+        } => Some(*pacer_instance_id),
+        ConnectionMode::Direct(_) => state
+            .pacer_server
+            .config
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|c| c.prefs.local_instance_bindings.get(cid).copied())
+            })
+            .or_else(|| {
+                state
+                    .pacer_server
+                    .find_matching_instance(&profile.fingerprint)
+                    .map(|(id, _)| id)
+            }),
+    };
+
+    match inst_id.filter(|&id| id > 0) {
+        Some(id) => Ok((id, resolved_db)),
+        None => Err(format!(
+            "连接「{}」尚未关联 Pacer 平台纳管实例，请先在平台纳管该实例或配置实例绑定后再转交 Web 审批工单",
+            profile.name
+        )),
+    }
+}
+
+/// Forwards an intercepted PROD DML/DDL/Admin change script directly into Pacer Server Web
+/// approval workflow (`POST /api/v1/desktop/managed/forward-ticket`).
+pub async fn pacer_forward_prod_ticket_cmd(
+    state: &AppState,
+    input: ForwardProdTicketInput,
+) -> Result<ForwardProdTicketResultDto, String> {
+    state.touch_activity();
+    let sql = input.sql_text.trim();
+    if sql.is_empty() {
+        return Err("待转交审批的 SQL 内容不能为空".to_string());
+    }
+    let client = state.pacer_server.current_client()?;
+    let (instance_id, db_name) = resolve_instance_and_db_for_forward(
+        state,
+        input.instance_id,
+        input.connection_id.as_deref(),
+        input.db_name.as_deref(),
+    )?;
+
+    let req = ForwardProdTicketRequest {
+        instance_id,
+        db_name,
+        sql_text: sql.to_string(),
+        rollback_sql_text: input
+            .rollback_sql_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        action_category: input
+            .action_category
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        reason: input
+            .reason
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some("桌面端生产高危变更转交企业审批工单".to_string())),
+    };
+
+    let mut res = client
+        .forward_prod_ticket(&req)
+        .await
+        .map_err(format_pacer_err)?;
+
+    // Normalize relative ticketUrl to an absolute clickable URL pointing at the active Pacer Server.
+    match res
+        .ticket_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    {
+        Some(url) if url.starts_with('/') => {
+            res.ticket_url = Some(format!("{}{}", client.base_url(), url));
+        }
+        Some(url) => {
+            res.ticket_url = Some(url);
+        }
+        None => {
+            res.ticket_url = Some(format!("{}/tickets/{}", client.base_url(), res.ticket_id));
+        }
+    }
+
     sync_tokens_to_vault(state, &client);
     Ok(res)
 }
@@ -4229,6 +4609,151 @@ mod tests {
         assert!(read_plugin_username(&state, "archery-sit").is_none());
 
         let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_desktop_mdm_audit_sync_and_prod_ticket_forward_runtime() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let mut total = 0;
+                    let mut expected_total = None;
+                    loop {
+                        let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        let s = String::from_utf8_lossy(&buf[..total]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = s.find("\r\n\r\n") {
+                                let headers = &s[..hdr_end];
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(exp) = expected_total {
+                            if total >= exp {
+                                break;
+                            }
+                        }
+                    }
+
+                    let req_text = String::from_utf8_lossy(&buf[..total]).to_string();
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("GET /api/v1/desktop/mdm-policy ") {
+                        r#"{"code":"00000","data":{"allowDirectConnections":false,"allowLocalUnwatermarkedExport":false,"allowDbeaverImport":false,"allowConnectionExport":false,"allowLocalMcpManaged":false,"enforceManagedGateway":true,"vaultLockTimeoutSec":300,"syncDesktopAuditToServer":true}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/desktop/audit/sync ") {
+                        r#"{"code":"00000","data":{"syncedCount":1,"skippedCount":0,"message":"ok"}}"#.to_string()
+                    } else if first_line.starts_with("POST /api/v1/desktop/managed/forward-ticket ") {
+                        r#"{"code":"00000","data":{"ticketId":"778899","businessKey":"PROD-2026-007","status":"AUDITING","ticketUrl":"/tickets/778899"}}"#.to_string()
+                    } else {
+                        r#"{"code":"A0404","message":"not found"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pacer-mdm-rt-test-{}", uuid::Uuid::new_v4()));
+        let state = AppState::new(tmp_dir.clone(), true);
+
+        let client = PacerClient::new(&base_url).expect("client");
+        client.set_token(Some("rt-jwt".to_string()));
+        *state.pacer_server.client.write().unwrap() = Some(client);
+
+        // 1. Refresh MDM policy from server
+        let mdm = pacer_get_mdm_policy_cmd(&state, true).await.expect("mdm");
+        assert!(!mdm.allow_direct_connections);
+        assert!(mdm.enforce_managed_gateway);
+        assert!(mdm.sync_desktop_audit_to_server);
+        assert_eq!(mdm.vault_lock_timeout_sec, 300);
+
+        // 2. Insert local redacted audit row & sync to server (advances watermark)
+        state
+            .audit_store
+            .insert(crate::audit_store::AuditLogEntry {
+                id: "loc-aud-1".to_string(),
+                ts_ms: 1_750_000_000_000,
+                connection_id: "pacer:42".to_string(),
+                connection_name: "Prod DB".to_string(),
+                env: "PROD".to_string(),
+                dialect: "mysql".to_string(),
+                caller_type: "user".to_string(),
+                caller_id: Some("tab-1".to_string()),
+                sql_redacted: "SELECT id FROM t_pay LIMIT 10".to_string(),
+                action_category: "ReadSchema".to_string(),
+                policy_decision: "Allow".to_string(),
+                approval_result: None,
+                duration_ms: 14,
+                row_count: Some(10),
+                status: "ok".to_string(),
+                error_redacted: None,
+            })
+            .await
+            .expect("insert audit");
+
+        let sync1 = pacer_sync_audit_to_server_cmd(&state, Some(50))
+            .await
+            .expect("sync1");
+        assert_eq!(sync1.synced_count, 1);
+        assert_eq!(sync1.latest_synced_ts_ms, Some(1_750_000_000_000));
+
+        // Second sync with no new rows reports 0 synced
+        let sync2 = pacer_sync_audit_to_server_cmd(&state, Some(50))
+            .await
+            .expect("sync2");
+        assert_eq!(sync2.synced_count, 0);
+
+        // 3. Forward intercepted PROD DDL using `pacer:42` connection_id resolution
+        let fwd = pacer_forward_prod_ticket_cmd(
+            &state,
+            ForwardProdTicketInput {
+                instance_id: None,
+                connection_id: Some("pacer:42".to_string()),
+                db_name: Some("pay_db".to_string()),
+                sql_text: "ALTER TABLE t_pay ADD COLUMN memo VARCHAR(64)".to_string(),
+                rollback_sql_text: None,
+                action_category: Some("DdlAlter".to_string()),
+                reason: Some("生产表结构变更".to_string()),
+            },
+        )
+        .await
+        .expect("forward prod ticket");
+        assert_eq!(fwd.ticket_id, "778899");
+        assert_eq!(fwd.business_key.as_deref(), Some("PROD-2026-007"));
+        assert_eq!(
+            fwd.ticket_url.as_deref(),
+            Some(format!("{base_url}/tickets/778899").as_str())
+        );
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

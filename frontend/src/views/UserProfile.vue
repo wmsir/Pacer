@@ -249,6 +249,11 @@
           </div>
         </el-card>
 
+        <!-- P4: 硬件密钥 / 生物识别 Passkey 绑定管理 -->
+        <div style="margin-top: 16px;">
+          <PasskeyManagerCard />
+        </div>
+
         <!-- 修改登录密码 -->
         <el-card shadow="hover" class="form-card" style="margin-top: 20px;">
           <template #header>
@@ -422,6 +427,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { encryptPasswordWithConfig, fetchAuthCryptoConfig } from '../utils/authCrypto'
+import PasskeyManagerCard from '../components/PasskeyManagerCard.vue'
 import {
   User,
   UserFilled,

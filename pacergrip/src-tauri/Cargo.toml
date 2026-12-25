@@ -16,6 +16,7 @@ path = "src/main.rs"
 [features]
 default = ["pacer-extension"]
 pacer-extension = ["pacer-runtime/pacer-extension"]
+enterprise-managed = ["pacer-runtime/enterprise-managed"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

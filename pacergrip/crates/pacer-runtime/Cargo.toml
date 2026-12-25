@@ -9,6 +9,7 @@ default = ["tls-native", "pacer-extension"]
 tls-native = ["pacer-drivers/tls-native", "reqwest/native-tls", "pacer-client?/tls-native"]
 tls-rustls = ["pacer-drivers/tls-rustls", "reqwest/rustls-tls-webpki-roots", "pacer-client?/tls-rustls"]
 pacer-extension = ["dep:pacer-client"]
+enterprise-managed = []
 
 [dependencies]
 pacer-core = { path = "../pacer-core" }

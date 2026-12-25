@@ -4,6 +4,13 @@ import { ElMessage, ElNotification } from 'element-plus'
 import { useUserStore } from '../store/user'
 import router from '../router'
 import { getHarmonyServerOrigin, isHarmonyRuntime, requestViaHarmony } from './harmony'
+import {
+  STEP_UP_HEADER,
+  STEP_UP_REQUIRED_CODE,
+  hasGlobalStepUpHandler,
+  inferStepUpActionFromUrl,
+  requestGlobalStepUpToken
+} from './stepUpBus'
 
 function flattenHeaders(rawHeaders: any): Record<string, string> {
   const out: Record<string, string> = {}
@@ -381,6 +388,20 @@ request.interceptors.response.use(
         )
       }
 
+      // P4: 高危操作触发 A0428 (Step-Up MFA) 时自动拉起全局二次核验弹窗并透明重放原请求
+      if (
+        res.code === STEP_UP_REQUIRED_CODE &&
+        !origConfig._retryAfterStepUp &&
+        hasGlobalStepUpHandler()
+      ) {
+        const meta = inferStepUpActionFromUrl(origConfig.url || '', origConfig.method)
+        const token = await requestGlobalStepUpToken(meta)
+        origConfig._retryAfterStepUp = true
+        origConfig.headers = origConfig.headers || {}
+        origConfig.headers[STEP_UP_HEADER] = token
+        return request(origConfig)
+      }
+
       // 如果返回的 code 不是 00000 或 200，说明业务接口有异常
       if (res.code && res.code !== 200 && res.code !== '00000') {
         const bizError: any = new Error(res.message || 'Error')
@@ -424,6 +445,21 @@ request.interceptors.response.use(
           silentError
         )
       )
+    }
+
+    // P4: 兼容以 HTTP 428/403/400 状态码返回业务码 A0428 的高危二次核验拦截，自动弹窗核验并重放
+    const errBizCode = error?.response?.data?.code
+    if (
+      (errBizCode === STEP_UP_REQUIRED_CODE || error?.response?.status === 428) &&
+      !origConfig._retryAfterStepUp &&
+      hasGlobalStepUpHandler()
+    ) {
+      const meta = inferStepUpActionFromUrl(origConfig.url || '', origConfig.method)
+      const token = await requestGlobalStepUpToken(meta)
+      origConfig._retryAfterStepUp = true
+      origConfig.headers = origConfig.headers || {}
+      origConfig.headers[STEP_UP_HEADER] = token
+      return request(origConfig)
     }
 
     console.error('Response interceptor error:', error)

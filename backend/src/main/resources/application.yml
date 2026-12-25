@@ -136,6 +136,8 @@ wmdb:
     trusted-sha256: ${WMDB_DRIVERS_TRUSTED_SHA256:}
     truststore-path: ${WMDB_DRIVERS_TRUSTSTORE_PATH:}
     truststore-password: ${WMDB_DRIVERS_TRUSTSTORE_PASSWORD:}
+    # 高敏政企/金融场景可开启独立受限子进程隔离执行外置 JDBC 驱动（不持有主密钥环境变量）
+    sandbox-worker-enabled: ${WMDB_DRIVERS_SANDBOX_WORKER_ENABLED:false}
   client-backup:
     # 生产零知识企业模式可开启强制要求客户端端到端同步加密口令（pacer-encrypted-envelope）
     require-passphrase: ${WMDB_CLIENT_BACKUP_REQUIRE_PASSPHRASE:false}
@@ -195,7 +197,7 @@ wmdb:
     sender-name: ${WMDB_MAIL_SENDER_NAME:稳骥 Pacer 平台通知}
     enabled: ${WMDB_MAIL_ENABLED:true}
   client:
-    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.7}
+    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.18}
     min-version: ${WMDB_CLIENT_MIN_VERSION:0.0.0}
     download-url: ${WMDB_CLIENT_DOWNLOAD_URL:https://fwpt.cn/pacer/guide#desktop-ide}
     github-repo: ${WMDB_CLIENT_GITHUB_REPO:wmsir/Pacer}

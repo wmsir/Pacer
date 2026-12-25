@@ -2216,7 +2216,7 @@ export function getLocalDriverBadgeInfo(
 }
 
 export interface ParsedPacerError {
-  kind: 'auth' | 'permission' | 'approval' | 'network' | 'api' | 'proxy_recommended' | 'unknown';
+  kind: 'auth' | 'permission' | 'approval' | 'mdm' | 'network' | 'api' | 'proxy_recommended' | 'unknown';
   code?: string;
   matchedInstanceId?: number | null;
   message: string;
@@ -2228,6 +2228,9 @@ export function parsePacerError(err: unknown): ParsedPacerError {
   const trimmed = raw.trim();
   const extract = (prefix: string) => trimmed.slice(trimmed.indexOf(prefix) + prefix.length).trim();
 
+  if (trimmed.includes('ENTERPRISE_MDM_BLOCKED:')) {
+    return { kind: 'mdm', message: extract('ENTERPRISE_MDM_BLOCKED:'), raw };
+  }
   const proxyMatch = trimmed.match(/PACER_PROXY_RECOMMENDED(?:\[instanceId=(\d+)\])?:\s*(.*)$/);
   if (proxyMatch) {
     const matchedInstanceId = proxyMatch[1] ? Number(proxyMatch[1]) : null;
@@ -3673,6 +3676,138 @@ export async function vaultChangeMasterPassword(
 ): Promise<number> {
   assertTauri();
   return invoke('vault_change_master_password', { oldPassword, newPassword });
+}
+
+export interface VaultLockResultDto {
+  locked: boolean;
+  clearedPasswords: number;
+  evictedConnections: number;
+  vaultStatus: VaultBackendStatus;
+}
+
+export async function vaultLockNow(): Promise<VaultLockResultDto> {
+  assertTauri();
+  return invoke('vault_lock_now');
+}
+
+// ============================================================================
+// Enterprise Desktop MDM Policy, Managed Gateway Proxy, Audit Sync & PROD Forward
+// ============================================================================
+
+export interface DesktopMdmPolicy {
+  allowDirectConnections: boolean;
+  allowLocalUnwatermarkedExport: boolean;
+  allowDbeaverImport: boolean;
+  allowConnectionExport: boolean;
+  allowLocalMcpManaged: boolean;
+  enforceManagedGateway: boolean;
+  vaultLockTimeoutSec: number;
+  syncDesktopAuditToServer: boolean;
+  tenantId?: string | null;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+  enterpriseManagedActive: boolean;
+}
+
+export interface ManagedQueryRequest {
+  instanceId: number;
+  dbName?: string | null;
+  sql: string;
+  limit?: number | null;
+  page?: number | null;
+  pageSize?: number | null;
+}
+
+export interface ManagedQueryResultDto {
+  success: boolean;
+  databaseName?: string | null;
+  sql?: string | null;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  maskedColumns: Record<string, string>;
+  totalRows: number;
+  durationMs: number;
+  errorMessage?: string | null;
+  routeNode?: string | null;
+  routeDescription?: string | null;
+}
+
+export interface DesktopAuditSyncResultDto {
+  syncedCount: number;
+  skippedCount: number;
+  failedCount?: number;
+  latestSyncedTsMs?: number | null;
+  message?: string | null;
+}
+
+export interface ForwardProdTicketInput {
+  instanceId?: number | null;
+  connectionId?: string | null;
+  dbName?: string | null;
+  sqlText: string;
+  rollbackSqlText?: string | null;
+  actionCategory?: string | null;
+  reason?: string | null;
+}
+
+export interface ForwardProdTicketResultDto {
+  ticketId: string;
+  businessKey?: string | null;
+  status?: string | null;
+  ticketUrl?: string | null;
+}
+
+export async function pacerGetMdmPolicy(refreshRemote = false): Promise<DesktopMdmPolicy> {
+  assertTauri();
+  return invoke('pacer_get_mdm_policy', { refreshRemote });
+}
+
+export async function pacerManagedListInstances(): Promise<PacerInstanceDto[]> {
+  assertTauri();
+  return invoke('pacer_managed_list_instances');
+}
+
+export async function pacerManagedListDatabases(instanceId: number): Promise<string[]> {
+  assertTauri();
+  return invoke('pacer_managed_list_databases', { instanceId });
+}
+
+export async function pacerManagedListTables(
+  instanceId: number,
+  dbName: string,
+): Promise<Record<string, unknown>[]> {
+  assertTauri();
+  return invoke('pacer_managed_list_tables', { instanceId, dbName });
+}
+
+export async function pacerManagedGetColumns(
+  instanceId: number,
+  dbName: string,
+  tableName: string,
+): Promise<Record<string, unknown>[]> {
+  assertTauri();
+  return invoke('pacer_managed_get_columns', { instanceId, dbName, tableName });
+}
+
+export async function pacerManagedExecuteQuery(
+  req: ManagedQueryRequest,
+): Promise<ManagedQueryResultDto> {
+  assertTauri();
+  return invoke('pacer_managed_execute_query', { req });
+}
+
+export async function pacerSyncAuditToServer(
+  limit?: number | null,
+): Promise<DesktopAuditSyncResultDto> {
+  assertTauri();
+  return invoke('pacer_sync_audit_to_server', { limit: limit ?? null });
+}
+
+export async function pacerForwardProdTicket(
+  req: ForwardProdTicketInput,
+): Promise<ForwardProdTicketResultDto> {
+  assertTauri();
+  return invoke('pacer_forward_prod_ticket', { req });
 }
 
 export async function permissionRespondApproval(

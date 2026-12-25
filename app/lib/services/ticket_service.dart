@@ -115,7 +115,7 @@ class TicketService extends ChangeNotifier {
     return MockDataService.getMockDetail(ticket);
   }
 
-  /// 审批工单 (通过 / 下发)
+  /// 审批工单 (通过 / 下发)，支持携带 X-Pacer-Step-Up 二次核验令牌
   Future<bool> approveTicket({
     required int ticketId,
     required String executionMode, // IMMEDIATE / SCHEDULED / MANUAL_DBA
@@ -123,15 +123,26 @@ class TicketService extends ChangeNotifier {
     int batchSize = 1000,
     int intervalMs = 20,
     String? comment,
+    String? stepUpToken,
   }) async {
+    _errorMessage = null;
     try {
-      await ApiService().post('/api/v1/ticket/$ticketId/approve', {
-        'executionMode': executionMode,
-        'scheduledTime': scheduledTime,
-        'batchSize': batchSize,
-        'intervalMs': intervalMs,
-        'comment': comment ?? '同意执行，已配置 Pacer 微批步态',
-      });
+      await ApiService().approveTicket(
+        '$ticketId',
+        executionMode: executionMode,
+        scheduledTime: scheduledTime,
+        batchSize: batchSize,
+        intervalMs: intervalMs,
+        comment: comment ?? '同意执行，已配置 Pacer 微批步态',
+        stepUpToken: stepUpToken,
+      );
+    } on ApiException catch (e) {
+      if (e.isStepUpRequired) {
+        rethrow;
+      }
+      _errorMessage = e.message;
+      notifyListeners();
+      return false;
     } catch (e) {
       debugPrint('远程审批接口调用异常: $e');
       final allowLocalDebug = kDebugMode && (AuthService().currentUser?.isDemo ?? false);
@@ -168,6 +179,60 @@ class TicketService extends ChangeNotifier {
         submitter: old.submitter,
         submitTime: old.submitTime,
         scheduledTime: scheduledTime ?? old.scheduledTime,
+        sqlPreview: old.sqlPreview,
+        expectedRows: old.expectedRows,
+        actualRows: old.actualRows,
+        rejectReason: null,
+      );
+      notifyListeners();
+    }
+    return true;
+  }
+
+  /// 立即触发等待执行中的工单流式执行（支持携带 X-Pacer-Step-Up 令牌）
+  Future<bool> executeNow(
+    int ticketId, {
+    String? stepUpToken,
+  }) async {
+    _errorMessage = null;
+    try {
+      await ApiService().executeNow(
+        '$ticketId',
+        stepUpToken: stepUpToken,
+      );
+    } on ApiException catch (e) {
+      if (e.isStepUpRequired) {
+        rethrow;
+      }
+      _errorMessage = e.message;
+      notifyListeners();
+      return false;
+    } catch (e) {
+      debugPrint('立即触发工单执行异常: $e');
+      final allowLocalDebug = kDebugMode && (AuthService().currentUser?.isDemo ?? false);
+      if (!allowLocalDebug) {
+        _errorMessage = '立即触发执行失败，请检查网络连接后重试';
+        notifyListeners();
+        return false;
+      }
+    }
+
+    final idx = _tickets.indexWhere((t) => t.id == ticketId);
+    if (idx != -1) {
+      final old = _tickets[idx];
+      _tickets[idx] = SqlTicket(
+        id: old.id,
+        ticketNo: old.ticketNo,
+        title: old.title,
+        instanceName: old.instanceName,
+        dbName: old.dbName,
+        changeType: old.changeType,
+        status: TicketStatus.running,
+        riskLevel: old.riskLevel,
+        riskScore: old.riskScore,
+        submitter: old.submitter,
+        submitTime: old.submitTime,
+        scheduledTime: old.scheduledTime,
         sqlPreview: old.sqlPreview,
         expectedRows: old.expectedRows,
         actualRows: old.actualRows,

@@ -3,6 +3,7 @@ import '../models/ticket_model.dart';
 import '../services/api_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
+import 'break_glass_screen.dart';
 import 'network_diagnostics_screen.dart';
 import 'ticket_detail_screen.dart';
 
@@ -83,6 +84,19 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
       appBar: AppBar(
         title: const Text('稳骥 PacerSQL 审批台'),
         actions: [
+          IconButton(
+            tooltip: '双人应急破窗通道',
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const BreakGlassScreen()),
+              );
+            },
+            icon: const Icon(
+              Icons.emergency_outlined,
+              size: 20,
+              color: PacerTheme.riskHigh,
+            ),
+          ),
           TextButton.icon(
             onPressed: () {
               Navigator.of(context).push(

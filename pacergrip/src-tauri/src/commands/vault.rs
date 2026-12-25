@@ -3,7 +3,8 @@ use tauri::State;
 use pacer_runtime::commands::AppState;
 use pacer_runtime::studio_features::{
     vault_change_master_password_cmd, vault_delete_secret_cmd, vault_get_status_cmd,
-    vault_has_secret_cmd, vault_set_master_password_cmd, vault_set_secret_cmd,
+    vault_has_secret_cmd, vault_lock_now_cmd, vault_set_master_password_cmd, vault_set_secret_cmd,
+    VaultLockResult,
 };
 use pacer_security::VaultBackendStatus;
 
@@ -61,4 +62,10 @@ pub async fn vault_change_master_password(
     new_password: String,
 ) -> Result<usize, String> {
     vault_change_master_password_cmd(&state, old_password, new_password).await
+}
+
+/// Immediately clears in-memory session passwords and locks the credential vault key cache.
+#[tauri::command]
+pub async fn vault_lock_now(state: State<'_, AppState>) -> Result<VaultLockResult, String> {
+    Ok(vault_lock_now_cmd(&state).await)
 }

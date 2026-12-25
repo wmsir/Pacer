@@ -148,6 +148,15 @@
               </el-button>
             </span>
           </el-tooltip>
+          <el-button
+            type="success"
+            plain
+            :icon="MagicStick"
+            :disabled="!selectedInstanceId || !selectedDbName"
+            @click="textToSqlDrawerVisible = true"
+          >
+            AI 生成只读 SQL
+          </el-button>
           <el-tooltip
             :disabled="isQueryExportSupported"
             content="当前数据库实例未开启【支持数据导出】权限，严禁导出脱库"
@@ -632,114 +641,35 @@
               </div>
             </el-tab-pane>
 
-            <!-- 表结构元数据页签 -->
+            <!-- 表结构元数据页签（P4 模块化子组件） -->
             <el-tab-pane label="表结构元数据 (Schema)" name="schema">
-              <div class="schema-card">
-                <div class="schema-header">
-                  <span>当前数据表：<b style="color: var(--c-accent); font-family: monospace;">{{ currentActiveTable || '未选择' }}</b></span>
-                  <el-button size="small" link :icon="Refresh" @click="loadTableColumns(currentActiveTable)" :disabled="!currentActiveTable">
-                    刷新字段元数据
-                  </el-button>
-                </div>
-
-                <el-table :data="tableColumnsData" size="small" border stripe height="380px" v-loading="columnsLoading">
-                  <el-table-column type="index" label="#" width="45" align="center" />
-                  <el-table-column prop="columnName" label="字段名称" min-width="160" show-overflow-tooltip>
-                    <template #default="{ row }">
-                      <span style="font-family: monospace; font-weight: 600;">{{ row.columnName }}</span>
-                      <el-tag size="small" type="danger" v-if="row.columnKey === 'PRI'" style="margin-left: 6px;">主键</el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="columnType" label="字段类型" min-width="140">
-                    <template #default="{ row }">
-                      <span style="font-family: monospace; font-size: 12px; color: var(--c-text-2);">{{ row.columnType }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="isNullable" label="允许为空" width="90" align="center">
-                    <template #default="{ row }">
-                      <el-tag size="small" :type="row.isNullable === 'YES' ? 'success' : 'danger'">
-                        {{ row.isNullable === 'YES' ? 'YES' : 'NO' }}
-                      </el-tag>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="columnDefault" label="默认值" min-width="120" show-overflow-tooltip>
-                    <template #default="{ row }">
-                      <span style="color: var(--c-text-3); font-family: monospace;">{{ row.columnDefault !== null ? row.columnDefault : 'NULL' }}</span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column prop="columnComment" label="字段注释" min-width="180" show-overflow-tooltip />
-                </el-table>
-              </div>
+              <DataQuerySchemaPane
+                :table-name="currentActiveTable"
+                :columns="tableColumnsData"
+                :loading="columnsLoading"
+                @refresh="loadTableColumns(currentActiveTable)"
+              />
             </el-tab-pane>
           </el-tabs>
         </div>
       </div>
     </div>
 
-    <!-- SQL 执行计划 (EXPLAIN) 深度分析弹窗 -->
-    <el-dialog
-      title="SQL 执行计划深度分析 (EXPLAIN Analysis)"
+    <!-- SQL 执行计划 (EXPLAIN) 深度分析弹窗（P4 模块化子组件） -->
+    <DataQueryExplainDialog
       v-model="explainDialogVisible"
-      width="920px"
-      append-to-body
-      destroy-on-close
-    >
-      <div v-if="explainResult" class="explain-container">
-        <!-- 待测 SQL 预览 -->
-        <div style="margin-bottom: 12px; background: var(--c-muted-bg); border: 1px solid var(--c-border); border-radius: 6px; padding: 10px 14px;">
-          <div style="font-size: 11px; font-weight: 600; color: var(--c-text-3); margin-bottom: 4px;">待分析 SQL 语句：</div>
-          <code style="font-size: 13px; color: var(--c-text); word-break: break-all;">{{ explainResult.sql }}</code>
-        </div>
+      :explain-result="explainResult"
+      :diagnostics="explainDiagnostics"
+    />
 
-        <!-- 智能诊断建议卡片 -->
-        <div style="margin-bottom: 14px; background: var(--c-success-soft); border: 1px solid var(--c-success-border); border-radius: 6px; padding: 12px 16px;">
-          <div style="font-weight: 700; color: var(--c-success-strong); font-size: 13px; margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-            <span>性能与索引命中智能诊断建议：</span>
-          </div>
-          <div style="font-size: 12px; color: var(--c-success); line-height: 1.6;">
-            <div v-for="(tip, idx) in explainDiagnostics" :key="idx" style="margin-bottom: 3px;">
-              • {{ tip }}
-            </div>
-          </div>
-        </div>
-
-        <!-- 执行计划结构化表格 -->
-        <el-table :data="explainResult.rows || []" size="small" border stripe style="width: 100%; font-family: monospace;">
-          <el-table-column
-            v-for="col in explainResult.columns || []"
-            :key="col"
-            :prop="col"
-            :label="col"
-            min-width="110"
-            show-overflow-tooltip
-          >
-            <template #default="{ row }">
-              <span v-if="col.toLowerCase() === 'type'">
-                <el-tag
-                  size="small"
-                  :type="row[col] === 'ALL' ? 'danger' : (['eq_ref', 'const', 'ref', 'range'].includes(row[col]) ? 'success' : 'warning')"
-                  effect="dark"
-                >
-                  {{ row[col] }}
-                </el-tag>
-              </span>
-              <span v-else-if="col.toLowerCase() === 'key'">
-                <el-tag size="small" :type="row[col] && row[col] !== 'NULL' ? 'success' : 'info'" effect="plain">
-                  {{ row[col] }}
-                </el-tag>
-              </span>
-              <span v-else :class="{ 'null-val': row[col] === 'NULL' }">
-                {{ row[col] }}
-              </span>
-            </template>
-          </el-table-column>
-        </el-table>
-      </div>
-
-      <template #footer>
-        <el-button @click="explainDialogVisible = false">关闭分析</el-button>
-      </template>
-    </el-dialog>
+    <!-- P4: 受控 Text-to-SQL 自然语言生成只读查询侧栏（仅传 DDL 结构，绝不上传业务数据） -->
+    <TextToSqlDrawer
+      v-model="textToSqlDrawerVisible"
+      :instance-id="selectedInstanceId"
+      :db-name="selectedDbName"
+      :tables="tableList"
+      @apply-sql="handleApplyGeneratedSql"
+    />
 
     <!-- SQL 查询历史抽屉 -->
     <el-drawer
@@ -1105,6 +1035,9 @@ import { useUserStore } from '../store/user'
 import { normalizeSql } from '../utils/sqlNormalize'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import VirtualResultGrid from '../components/VirtualResultGrid.vue'
+import TextToSqlDrawer from '../components/TextToSqlDrawer.vue'
+import DataQueryExplainDialog from '../components/DataQueryExplainDialog.vue'
+import DataQuerySchemaPane from '../components/DataQuerySchemaPane.vue'
 import { embedBlindWatermark } from '../utils/blindWatermark'
 import {
   seedWebTablesCache,
@@ -1125,6 +1058,13 @@ const route = useRoute()
 const userStore = useUserStore()
 
 const showRestoredDraftBanner = ref(false)
+const textToSqlDrawerVisible = ref(false)
+const handleApplyGeneratedSql = (sql: string) => {
+  if (!currentTab.value || !sql) return
+  currentTab.value.sql = sql
+  textToSqlDrawerVisible.value = false
+  ElMessage.success('已将校验通过的只读 SQL 填入当前查询窗口')
+}
 const useVirtualGrid = ref(false)
 const myRowBudgetSummary = ref<{ label: string; circuitBroken: boolean } | null>(null)
 

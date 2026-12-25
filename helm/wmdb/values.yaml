@@ -63,6 +63,7 @@ env:
   WMDB_EXPORT_ENCRYPT_ARCHIVE: "true"
   WMDB_IM_CALLBACK_SECRET: ""
   WMDB_SCIM_BEARER_TOKEN: ""
+  WMDB_DRIVERS_SANDBOX_WORKER_ENABLED: "false"
 
 license:
   # 多副本部署时建议用环境变量提供授权码，所有副本共用同一份授权。

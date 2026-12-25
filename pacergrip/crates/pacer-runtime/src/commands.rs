@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -43,11 +43,11 @@ use pacer_core::{
     load_vault_passwords_checked, save_vault_passwords, write_atomic_restricted_file, AuditEvent,
     CapabilityFlags, ColumnMeta, ConnectionFingerprint, ConnectionMode, ConnectionOptionsConfig,
     ConnectionProfile, CoreError, DatabaseMeta, DbBackend, DbEngineType, DbeaverDiscoveryItem,
-    DirectConfig, EnvLevel, ExplainResult, ExtensionMeta, ExtensionRegistry, FileStatsDto,
-    ForeignKeyMeta, IndexMeta, MarkdownSqlBlock, ObjectSearchHit, OpenedFileDto, PingMetrics,
-    PreExecuteDecision, QueryChunk, QueryExportProgress, QueryExportResult, QueryHistoryEntry,
-    QueryReq, QuerySummary, RoutineMeta, SqlScriptProgress, SqlScriptRunResult, SshTunnelConfig,
-    SslConfig, TableMeta, TransactionStatus, VaultLoadOutcome, WorkspaceFileEntry,
+    DesktopMdmPolicy, DirectConfig, EnvLevel, ExplainResult, ExtensionMeta, ExtensionRegistry,
+    FileStatsDto, ForeignKeyMeta, IndexMeta, MarkdownSqlBlock, ObjectSearchHit, OpenedFileDto,
+    PingMetrics, PreExecuteDecision, QueryChunk, QueryExportProgress, QueryExportResult,
+    QueryHistoryEntry, QueryReq, QuerySummary, RoutineMeta, SqlScriptProgress, SqlScriptRunResult,
+    SshTunnelConfig, SslConfig, TableMeta, TransactionStatus, VaultLoadOutcome, WorkspaceFileEntry,
     WorkspaceProject, XlsxSheetPreview,
 };
 use pacer_dbeaver_io::{
@@ -206,6 +206,9 @@ pub struct AppStateInner {
     pub approval: Arc<crate::approval::ApprovalCoordinator>,
     pub io_jobs: Arc<pacer_io::IoJobManager>,
     pub connection_policies: RwLock<HashMap<String, pacer_sql_ast::ConnectionPolicy>>,
+    pub mdm_policy: RwLock<DesktopMdmPolicy>,
+    pub last_activity_epoch_ms: AtomicI64,
+    pub last_synced_audit_ts_ms: AtomicI64,
     pub storage_dir: PathBuf,
     pub is_portable: bool,
     pub approved_read_paths: RwLock<HashSet<PathBuf>>,
@@ -348,6 +351,12 @@ impl AppState {
             approval,
             io_jobs,
             connection_policies: RwLock::new(connection_policies),
+            mdm_policy: RwLock::new(
+                DesktopMdmPolicy::default()
+                    .with_enterprise_build_restrictions(cfg!(feature = "enterprise-managed")),
+            ),
+            last_activity_epoch_ms: AtomicI64::new(chrono::Utc::now().timestamp_millis()),
+            last_synced_audit_ts_ms: AtomicI64::new(0),
             storage_dir,
             is_portable,
             approved_read_paths: RwLock::new(HashSet::new()),
@@ -804,12 +813,154 @@ impl AppState {
     pub(crate) fn server_allows_local_mcp(&self) -> bool {
         #[cfg(feature = "pacer-extension")]
         {
-            self.pacer_server.server_allows_local_mcp()
+            if !self.pacer_server.is_connected() {
+                return false;
+            }
+            let mdm = self.effective_mdm_policy();
+            if mdm.enterprise_managed_active {
+                mdm.allow_local_mcp_managed
+            } else {
+                self.pacer_server.server_allows_local_mcp() || mdm.allow_local_mcp_managed
+            }
         }
         #[cfg(not(feature = "pacer-extension"))]
         {
             false
         }
+    }
+
+    /// Returns the effective desktop MDM policy merged with compile-time enterprise build guards.
+    pub fn effective_mdm_policy(&self) -> DesktopMdmPolicy {
+        let base = self
+            .mdm_policy
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        base.with_enterprise_build_restrictions(cfg!(feature = "enterprise-managed"))
+    }
+
+    pub fn set_mdm_policy(&self, policy: DesktopMdmPolicy) {
+        if let Ok(mut guard) = self.mdm_policy.write() {
+            *guard = policy
+                .with_enterprise_build_restrictions(cfg!(feature = "enterprise-managed"));
+        }
+    }
+
+    pub fn reset_mdm_policy(&self) {
+        self.set_mdm_policy(DesktopMdmPolicy::default());
+    }
+
+    pub fn touch_activity(&self) {
+        self.last_activity_epoch_ms
+            .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+    }
+
+    pub fn set_last_activity_epoch_ms(&self, epoch_ms: i64) {
+        self.last_activity_epoch_ms
+            .store(epoch_ms, Ordering::Relaxed);
+    }
+
+    /// Immediately wipes and zeroizes in-memory passwords, locks the secret vault key cache,
+    /// clears transient cloud sync passphrase, and evicts active direct DB sessions.
+    pub async fn lock_vault_now(&self) -> crate::studio_features::VaultLockResult {
+        let mut cleared_passwords = 0usize;
+        if let Ok(mut pwds) = self.passwords.write() {
+            for (_, mut val) in pwds.drain() {
+                val.zeroize();
+                cleared_passwords += 1;
+            }
+        }
+        if let Ok(mut pass) = self.cloud_sync_passphrase.write() {
+            *pass = None;
+        }
+        let vault_status = self.secret_vault.lock_now();
+
+        let direct_ids: Vec<String> = self
+            .connections
+            .read()
+            .map(|list| {
+                list.iter()
+                    .filter(|p| {
+                        matches!(
+                            p.mode,
+                            ConnectionMode::Direct(_)
+                                | ConnectionMode::Hybrid {
+                                    prefer_server_proxy: false,
+                                    ..
+                                }
+                        )
+                    })
+                    .map(|p| p.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let evicted_connections = if direct_ids.is_empty() {
+            0
+        } else {
+            let mut removed = Vec::new();
+            {
+                let mut guard = self.active_backends.write().await;
+                for id in &direct_ids {
+                    if let Some(entry) = guard.remove(id) {
+                        removed.push(entry);
+                    }
+                }
+            }
+            let count = removed.len();
+            if !removed.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
+            }
+            count
+        };
+
+        crate::studio_features::VaultLockResult {
+            locked: true,
+            cleared_passwords,
+            evicted_connections,
+            vault_status,
+        }
+    }
+
+    /// Checks idle duration against MDM `vault_lock_timeout_sec`; locks the vault automatically
+    /// when idle exceeds the threshold and emits a `vault:locked` notification event.
+    pub async fn check_and_enforce_idle_vault_lock(&self) -> bool {
+        let timeout_sec = self.effective_mdm_policy().vault_lock_timeout_sec;
+        if timeout_sec == 0 {
+            return false;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let last_ms = self.last_activity_epoch_ms.load(Ordering::Relaxed);
+        let timeout_ms = i64::try_from(timeout_sec)
+            .unwrap_or(i64::MAX / 1000)
+            .saturating_mul(1000);
+        if now_ms.saturating_sub(last_ms) < timeout_ms {
+            return false;
+        }
+
+        let has_mem_pwds = self.passwords.read().is_ok_and(|g| !g.is_empty());
+        let has_sync_pass = self.cloud_sync_passphrase.read().is_ok_and(|g| g.is_some());
+        let has_vault_cache = self.secret_vault.has_unlocked_secret_cache();
+        let has_active_direct = {
+            let guard = self.active_backends.read().await;
+            !guard.is_empty()
+        };
+        if !has_mem_pwds && !has_sync_pass && !has_vault_cache && !has_active_direct {
+            return false;
+        }
+
+        let res = self.lock_vault_now().await;
+        self.last_activity_epoch_ms.store(now_ms, Ordering::Relaxed);
+        self.approval.emit_host_event(
+            "vault:locked",
+            serde_json::json!({
+                "reason": "idle_timeout",
+                "timeoutSec": timeout_sec,
+                "clearedPasswords": res.cleared_passwords,
+                "evictedConnections": res.evicted_connections,
+            }),
+        );
+        true
     }
 
     pub(crate) async fn resolve_backend_pub(
@@ -1682,7 +1833,67 @@ impl AppState {
         profile_id: &str,
         password_override: Option<String>,
     ) -> Result<(ConnectionProfile, Arc<dyn DbBackend>), String> {
+        self.check_and_enforce_idle_vault_lock().await;
+        self.touch_activity();
         let profile = self.get_profile(profile_id)?;
+        let mdm = self.effective_mdm_policy();
+
+        if mdm.enforce_managed_gateway {
+            let forced_instance_id: Option<i64> = match &profile.mode {
+                ConnectionMode::PacerManaged { instance_id, .. } => Some(*instance_id),
+                ConnectionMode::Hybrid {
+                    pacer_instance_id, ..
+                } => Some(*pacer_instance_id),
+                ConnectionMode::Direct(_) => {
+                    #[cfg(feature = "pacer-extension")]
+                    {
+                        self.pacer_server
+                            .config
+                            .read()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref().and_then(|c| {
+                                    c.prefs.local_instance_bindings.get(profile_id).copied()
+                                })
+                            })
+                            .or_else(|| {
+                                self.pacer_server
+                                    .find_matching_instance(&profile.fingerprint)
+                                    .map(|(id, _)| id)
+                            })
+                    }
+                    #[cfg(not(feature = "pacer-extension"))]
+                    {
+                        None
+                    }
+                }
+            };
+            let Some(inst_id) = forced_instance_id else {
+                return Err(
+                    "ENTERPRISE_MDM_BLOCKED: 企业已开启「强制受管网关代理模式」，禁止本地直连未纳管数据库，请使用企业托管数据源或联系管理员纳管"
+                        .to_string(),
+                );
+            };
+            #[cfg(feature = "pacer-extension")]
+            {
+                let backend = self
+                    .pacer_server
+                    .resolve_proxy_backend_with_hint(inst_id, Some(&profile.db_type))?;
+                self.insert_active_backend(
+                    profile_id.to_string(),
+                    CachedBackend::new(Arc::clone(&backend), 1800),
+                )
+                .await;
+                return Ok((profile, backend));
+            }
+            #[cfg(not(feature = "pacer-extension"))]
+            {
+                let _ = inst_id;
+                return Err(
+                    "ENTERPRISE_MDM_BLOCKED: 当前构建未启用企业受管网关代理模块".to_string(),
+                );
+            }
+        }
 
         if password_override.is_none() {
             if let Some(cached) = self.active_backends.read().await.get(profile_id).cloned() {
@@ -3246,6 +3457,15 @@ pub async fn save_connection(
         );
     }
 
+    let mdm = state.effective_mdm_policy();
+    if (!mdm.allow_direct_connections || mdm.enforce_managed_gateway) && !resolved_use_proxy {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止新建或保存本地直连私有数据源，请使用企业受管网关代理模式连接数据库"
+                .to_string(),
+        );
+    }
+    state.touch_activity();
+
     // R3: Refuse silent Vault secret reuse when DB or SSH endpoints changed (for direct local auth).
     if !resolved_use_proxy
         && saved_direct.is_some()
@@ -3472,6 +3692,12 @@ pub async fn set_profile_proxy_mode_cmd(
     use_server_proxy: bool,
     pacer_instance_id: Option<i64>,
 ) -> Result<ConnectionProfile, String> {
+    if !use_server_proxy && state.effective_mdm_policy().enforce_managed_gateway {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业已开启「强制受管网关代理模式」，禁止将数据源切回本地直连"
+                .to_string(),
+        );
+    }
     let existing = state.get_profile(&profile_id)?;
     let (direct, current_instance_id) = match existing.mode.clone() {
         ConnectionMode::PacerManaged { .. } => {
@@ -3659,6 +3885,13 @@ pub async fn test_connection_draft_cmd(
         }
     }
 
+    let mdm = state.effective_mdm_policy();
+    if !mdm.allow_direct_connections || mdm.enforce_managed_gateway {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止本地直连测试，请选择企业受管代理实例"
+                .to_string(),
+        );
+    }
     let (db_type, mut direct, url_password) = resolve_direct_from_draft(&draft);
     state.validate_direct_config_paths(&direct, draft.id.as_deref())?;
     // R6: Never execute arbitrary startup scripts during an unsaved connection test.
@@ -3725,6 +3958,13 @@ pub async fn list_databases_draft_cmd(
         }
     }
 
+    let mdm = state.effective_mdm_policy();
+    if !mdm.allow_direct_connections || mdm.enforce_managed_gateway {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止本地直连库探测，请选择企业受管代理实例"
+                .to_string(),
+        );
+    }
     let (db_type, mut direct, url_password) = resolve_direct_from_draft(&draft);
     state.validate_direct_config_paths(&direct, draft.id.as_deref())?;
     // R6: Never execute arbitrary startup scripts during an unsaved draft probe.
@@ -3899,6 +4139,9 @@ pub async fn create_demo_sqlite_connection(
 }
 
 pub async fn discover_dbeaver_cmd() -> Vec<DbeaverDiscoveryItem> {
+    if cfg!(feature = "enterprise-managed") {
+        return Vec::new();
+    }
     tokio::task::spawn_blocking(discover_local_dbeaver_files)
         .await
         .unwrap_or_default()
@@ -3983,6 +4226,11 @@ pub async fn import_dbeaver_path_cmd(
     include_passwords: Option<bool>,
     project_id: Option<String>,
 ) -> Result<Vec<ConnectionProfile>, String> {
+    if !state.effective_mdm_policy().allow_dbeaver_import {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导入并解密第三方数据库连接配置".to_string(),
+        );
+    }
     let canon = state.validate_import_dbeaver_path(&path)?;
     let include_pwds = include_passwords.unwrap_or(true);
     let parsed = tokio::task::spawn_blocking(move || {
@@ -3998,6 +4246,11 @@ pub async fn import_dbeaver_text_cmd(
     text: String,
     project_id: Option<String>,
 ) -> Result<Vec<ConnectionProfile>, String> {
+    if !state.effective_mdm_policy().allow_dbeaver_import {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导入并解密第三方数据库连接配置".to_string(),
+        );
+    }
     if text.len() > MAX_DBEAVER_IMPORT_TEXT_BYTES {
         return Err(format!(
             "安全限制：导入文本超过 {}MB 上限",
@@ -4024,6 +4277,11 @@ pub async fn export_dbeaver_json_cmd(
     state: &AppState,
     profile_ids: Option<Vec<String>>,
 ) -> Result<String, String> {
+    if !state.effective_mdm_policy().allow_connection_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出本地数据库连接配置".to_string(),
+        );
+    }
     let selected = state.filter_profiles(profile_ids)?;
     let folders = state.folder_map_by_profile();
     tokio::task::spawn_blocking(move || {
@@ -4039,6 +4297,11 @@ pub async fn export_dbeaver_dbp_cmd(
     include_passwords: bool,
     profile_ids: Option<Vec<String>>,
 ) -> Result<ExportResultDto, String> {
+    if !state.effective_mdm_policy().allow_connection_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出本地数据库连接配置与凭据".to_string(),
+        );
+    }
     let out_path = state.validate_write_path(&path)?;
     let selected = state.filter_profiles(profile_ids)?;
     let folders = state.folder_map_by_profile();
@@ -4080,6 +4343,11 @@ pub async fn export_dbeaver_folder_cmd(
     include_passwords: bool,
     profile_ids: Option<Vec<String>>,
 ) -> Result<ExportResultDto, String> {
+    if !state.effective_mdm_policy().allow_connection_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出本地数据库连接配置与凭据".to_string(),
+        );
+    }
     let out_dir = state.validate_dir_path(&dir_path, true)?;
     let selected = state.filter_profiles(profile_ids)?;
     let folders = state.folder_map_by_profile();
@@ -4110,6 +4378,11 @@ pub async fn export_connections_xlsx_cmd(
     include_passwords: Option<bool>,
     profile_ids: Option<Vec<String>>,
 ) -> Result<ExportResultDto, String> {
+    if !state.effective_mdm_policy().allow_connection_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出本地数据库连接配置清单".to_string(),
+        );
+    }
     let include_passwords = include_passwords.unwrap_or(false);
     let out_path = state.validate_write_path(&path)?;
     let selected = state.filter_profiles(profile_ids)?;
@@ -4233,6 +4506,12 @@ pub async fn export_rows_xlsx_cmd(
     columns: Vec<String>,
     rows: Vec<BTreeMap<String, serde_json::Value>>,
 ) -> Result<usize, String> {
+    if !state.effective_mdm_policy().allow_local_unwatermarked_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出无水印本地数据表格，请通过企业治理平台发起带水印导出"
+                .to_string(),
+        );
+    }
     let out_path = state.validate_write_path(&path)?;
     tokio::task::spawn_blocking(move || {
         write_xlsx_file(&out_path, &sheet_name, &columns, &rows).map_err(map_err)
@@ -5661,6 +5940,12 @@ pub async fn export_sql_dump_cmd(
     state: &AppState,
     req: SqlDumpRequest,
 ) -> Result<SqlDumpResultDto, String> {
+    if !state.effective_mdm_policy().allow_local_unwatermarked_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出无水印本地 SQL 数据转储文件"
+                .to_string(),
+        );
+    }
     let out_path = state.validate_write_path(&req.path)?;
     let (profile, backend) = state.resolve_backend(&req.profile_id, None).await?;
     if matches!(profile.db_type, DbEngineType::Redis) {
@@ -6226,6 +6511,12 @@ pub async fn export_query_to_file_cmd(
     query_id: Option<String>,
     on_progress: EventSink<QueryExportProgress>,
 ) -> Result<QueryExportResult, String> {
+    if !state.effective_mdm_policy().allow_local_unwatermarked_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止桌面端导出无水印本地结果文件，请通过企业治理平台发起加密带水印导出"
+                .to_string(),
+        );
+    }
     let started = Instant::now();
     let (profile, backend) = state.resolve_backend(&profile_id, None).await?;
     let analysis = analyze_sql(&sql, &profile.db_type);
@@ -7918,6 +8209,136 @@ mod tests {
         )
         .await
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_enterprise_mdm_policy_gates_and_idle_vault_lock() {
+        let dir = std::env::temp_dir().join(format!("pacer_mdm_gate_{}", Uuid::new_v4()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state = AppState::new(dir.clone(), true);
+
+        // Configure strict enterprise MDM policy
+        state.set_mdm_policy(DesktopMdmPolicy {
+            allow_direct_connections: false,
+            allow_local_unwatermarked_export: false,
+            allow_dbeaver_import: false,
+            allow_connection_export: false,
+            allow_local_mcp_managed: false,
+            enforce_managed_gateway: true,
+            vault_lock_timeout_sec: 60,
+            sync_desktop_audit_to_server: true,
+            tenant_id: Some("1".to_string()),
+            updated_by: Some("sec_admin".to_string()),
+            updated_at: None,
+            enterprise_managed_active: true,
+        });
+
+        // 1. Direct connection creation blocked
+        let draft = ConnectionDraft {
+            id: None,
+            project_id: None,
+            name: "Private Direct".to_string(),
+            db_type: DbEngineType::MySql,
+            host: Some("10.0.0.1".to_string()),
+            port: Some(3306),
+            database: Some("app".to_string()),
+            jdbc_url: None,
+            username: Some("root".to_string()),
+            env: Some(EnvLevel::Prod),
+            color: None,
+            read_only: Some(false),
+            comment: None,
+            connection_type: None,
+            auth_type: None,
+            password_save_mode: None,
+            socket_path: None,
+            driver_properties: None,
+            ssl_mode: None,
+            ssl: None,
+            ssh: None,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            prefer_server_proxy: Some(false),
+            pacer_instance_id: None,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
+        };
+        let err = save_connection(&state, draft, Some("pwd".to_string()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("ENTERPRISE_MDM_BLOCKED"));
+
+        // 2. DBeaver import blocked
+        let err_imp = import_dbeaver_text_cmd(&state, "{}".to_string(), None)
+            .await
+            .unwrap_err();
+        assert!(err_imp.contains("ENTERPRISE_MDM_BLOCKED"));
+
+        // 3. Connection export (.pacer-conn + DBeaver JSON) blocked
+        let err_exp = crate::cloud_backup::export_pacer_bundle_cmd(
+            &state,
+            dir.join("exports").join("out.pacer-conn").to_string_lossy().to_string(),
+            Some(true),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_exp.contains("ENTERPRISE_MDM_BLOCKED"));
+
+        let err_json = export_dbeaver_json_cmd(&state, None).await.unwrap_err();
+        assert!(err_json.contains("ENTERPRISE_MDM_BLOCKED"));
+
+        // 4. Local unwatermarked export blocked in io_jobs and query export
+        let err_io = crate::studio_features::io_start_export_cmd(
+            &state,
+            pacer_io::ExportStartRequest {
+                connection_id: "c1".to_string(),
+                database: None,
+                sql: "SELECT 1".to_string(),
+                file_path: dir.join("exports").join("out.csv").to_string_lossy().to_string(),
+                format: pacer_io::IoFormat::Csv,
+                ndjson: false,
+                sheet_name: None,
+                max_rows: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_io.contains("ENTERPRISE_MDM_BLOCKED"));
+
+        // 5. Vault lock & idle watchdog wipe in-memory passwords and lock SecretVault
+        state
+            .passwords
+            .write()
+            .unwrap()
+            .insert("conn-1".to_string(), "TopSecret#2026".to_string());
+        state
+            .secret_vault
+            .set_master_password_async(zeroize::Zeroizing::new("VaultMaster#1".to_string()))
+            .await
+            .unwrap();
+        assert!(state.secret_vault.has_unlocked_secret_cache());
+
+        // Simulate 120s idle (> 60s timeout) -> automatic lock
+        let past = chrono::Utc::now().timestamp_millis() - 120_000;
+        state.set_last_activity_epoch_ms(past);
+        let locked_by_watchdog = state.check_and_enforce_idle_vault_lock().await;
+        assert!(locked_by_watchdog);
+        assert!(state.passwords.read().unwrap().is_empty());
+        assert!(!state.secret_vault.has_unlocked_secret_cache());
+
+        // Resetting MDM policy returns to permissive standalone defaults (unless enterprise-managed feature active)
+        state.reset_mdm_policy();
+        assert!(state.effective_mdm_policy().allow_direct_connections);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,18 +1,47 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import {
+  openExternalUrl,
+  pacerForwardProdTicket,
+  parsePacerError,
+  type ForwardProdTicketResultDto,
+} from '../api/ipc';
 import { useApprovalStore } from '../stores/approvalStore';
+
+const props = defineProps<{
+  pacerConnected?: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'ticket-forwarded', res: ForwardProdTicketResultDto): void;
+}>();
 
 const approval = useApprovalStore();
 const dialogRef = ref<HTMLDialogElement | null>(null);
 const rejectBtnRef = ref<HTMLButtonElement | null>(null);
 
 const req = computed(() => approval.activeRequest.value);
+const forwarding = ref(false);
+const forwardReason = ref('');
+const forwardError = ref('');
+const forwardedTicket = ref<ForwardProdTicketResultDto | null>(null);
 
 const envTone = computed(() => {
   const e = (req.value?.env || '').toUpperCase();
   if (e === 'PROD') return 'prod';
   if (e === 'TEST' || e === 'UAT' || e === 'SIT') return 'test';
   return 'dev';
+});
+
+const canForwardToWebApproval = computed(() => {
+  const cur = req.value;
+  if (!cur) return false;
+  const isRiskyWrite =
+    cur.actionCategory === 'DdlAlter' ||
+    cur.actionCategory === 'WriteDml' ||
+    cur.actionCategory === 'DangerousAdminBulk';
+  if (!isRiskyWrite) return false;
+  return cur.env.toUpperCase() === 'PROD' || Boolean(props.pacerConnected);
 });
 
 const categoryLabel = computed(() => {
@@ -29,6 +58,16 @@ const categoryLabel = computed(() => {
       return req.value?.actionCategory || '';
   }
 });
+
+watch(
+  () => req.value?.approvalId,
+  () => {
+    forwarding.value = false;
+    forwardReason.value = '';
+    forwardError.value = '';
+    forwardedTicket.value = null;
+  },
+);
 
 watch(
   req,
@@ -55,9 +94,42 @@ onBeforeUnmount(() => {
   approval.disposeApprovalListener();
 });
 
+async function handleForwardToWebTicket() {
+  const cur = req.value;
+  if (!cur || forwarding.value) return;
+  forwarding.value = true;
+  forwardError.value = '';
+  try {
+    const res = await pacerForwardProdTicket({
+      connectionId: cur.connectionId,
+      sqlText: cur.sqlRedacted,
+      actionCategory: cur.actionCategory,
+      reason: forwardReason.value.trim() || cur.reason,
+    });
+    forwardedTicket.value = res;
+    emit('ticket-forwarded', res);
+    await approval.markActiveForwarded();
+  } catch (err) {
+    forwardError.value = parsePacerError(err).message;
+  } finally {
+    forwarding.value = false;
+  }
+}
+
+function handleOpenForwardedTicket() {
+  const url = forwardedTicket.value?.ticketUrl;
+  if (url) {
+    void openExternalUrl(url);
+  }
+}
+
 function handleCancel(ev: Event) {
   // Pressing Esc safely rejects the pending operation rather than leaving the backend hanging.
   ev.preventDefault();
+  if (forwardedTicket.value) {
+    approval.dismissActive();
+    return;
+  }
   void approval.decideActive(false);
 }
 </script>
@@ -101,28 +173,86 @@ function handleCancel(ev: Event) {
           <div class="pam-sql-label">脱敏后 SQL（已过滤凭据与敏感字面量）</div>
           <pre class="pam-sql">{{ req.sqlRedacted }}</pre>
         </div>
+
+        <div v-if="canForwardToWebApproval && !forwardedTicket" class="pam-forward-input-wrap">
+          <input
+            v-model="forwardReason"
+            type="text"
+            class="pam-forward-input"
+            placeholder="可选：补充生产变更审批说明（留空默认使用策略命中原因）"
+            :disabled="forwarding"
+          />
+        </div>
+
+        <div v-if="forwardedTicket" class="pam-forwarded-card">
+          <div class="pam-forwarded-head">
+            <strong>已转交 Web 审批工单</strong>
+            <span class="pam-forwarded-status">{{ forwardedTicket.status || 'AUDITING' }}</span>
+          </div>
+          <div class="pam-forwarded-meta">
+            <span>工单编号：<code>{{ forwardedTicket.businessKey || `#${forwardedTicket.ticketId}` }}</code></span>
+            <button
+              v-if="forwardedTicket.ticketUrl"
+              type="button"
+              class="pam-link-btn"
+              @click="handleOpenForwardedTicket"
+            >
+              打开 Web 工单
+            </button>
+          </div>
+        </div>
+
+        <div v-if="forwardError" class="pam-err">{{ forwardError }}</div>
         <div v-if="approval.state.errorMsg" class="pam-err">{{ approval.state.errorMsg }}</div>
       </div>
 
       <div class="pam-footer">
-        <button
-          ref="rejectBtnRef"
-          type="button"
-          class="pam-btn reject"
-          autofocus
-          :disabled="approval.state.submitting"
-          @click="approval.decideActive(false)"
-        >
-          拒绝执行
-        </button>
-        <button
-          type="button"
-          class="pam-btn approve"
-          :disabled="approval.state.submitting"
-          @click="approval.decideActive(true)"
-        >
-          仅本次放行
-        </button>
+        <template v-if="forwardedTicket">
+          <button
+            v-if="forwardedTicket.ticketUrl"
+            type="button"
+            class="pam-btn forward"
+            @click="handleOpenForwardedTicket"
+          >
+            打开 Web 工单
+          </button>
+          <button
+            type="button"
+            class="pam-btn approve"
+            @click="approval.dismissActive()"
+          >
+            完成并关闭
+          </button>
+        </template>
+        <template v-else>
+          <button
+            v-if="canForwardToWebApproval"
+            type="button"
+            class="pam-btn forward"
+            :disabled="approval.state.submitting || forwarding"
+            @click="handleForwardToWebTicket"
+          >
+            {{ forwarding ? '正在转交审批工单...' : '转交 Web 审批工单' }}
+          </button>
+          <button
+            ref="rejectBtnRef"
+            type="button"
+            class="pam-btn reject"
+            autofocus
+            :disabled="approval.state.submitting || forwarding"
+            @click="approval.decideActive(false)"
+          >
+            拒绝执行
+          </button>
+          <button
+            type="button"
+            class="pam-btn approve"
+            :disabled="approval.state.submitting || forwarding"
+            @click="approval.decideActive(true)"
+          >
+            仅本次放行
+          </button>
+        </template>
       </div>
     </template>
   </dialog>
@@ -338,6 +468,78 @@ function handleCancel(ev: Event) {
   background: var(--accent);
   border-color: var(--accent);
   color: #ffffff;
+}
+
+.pam-btn.forward {
+  margin-right: auto;
+  background: var(--test-bg);
+  border-color: var(--test);
+  color: var(--test);
+}
+
+.pam-btn.forward:hover:not(:disabled) {
+  filter: brightness(0.97);
+}
+
+.pam-forward-input-wrap {
+  display: flex;
+}
+
+.pam-forward-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-editor);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.pam-forwarded-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--dev);
+  background: var(--dev-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.pam-forwarded-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--dev);
+}
+
+.pam-forwarded-status {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.pam-forwarded-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pam-link-btn {
+  border: 1px solid var(--accent);
+  background: transparent;
+  color: var(--accent);
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .pam-btn:disabled {

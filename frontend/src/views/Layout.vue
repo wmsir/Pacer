@@ -513,6 +513,15 @@
 
     <HarmonyComplianceDialog v-model="complianceVisible" initial-tab="privacy" />
 
+    <!-- P4: 全局高危操作二次身份核验弹窗（捕获全站任意接口 A0428 自动验证并重放） -->
+    <StepUpMfaDialog
+      v-model="globalStepUpVisible"
+      :action-code="globalStepUpReq.actionCode"
+      :action-label="globalStepUpReq.actionLabel"
+      :target-ref="globalStepUpReq.targetRef"
+      @verified="handleGlobalStepUpVerified"
+    />
+
     <!-- 统一登录态意见反馈与官方回复弹窗 -->
     <el-dialog v-model="feedbackVisible" title="意见反馈与官方回复 · 稳骥 PacerSQL" width="580px" align-center>
       <el-tabs v-model="feedbackTab" @tab-change="(n: any) => n === 'mine' && fetchMyFeedbacks()">
@@ -604,6 +613,12 @@ import { useUserStore } from '../store/user'
 import request from '../utils/request'
 import { useRealtimeSse } from '../composables/useRealtimeSse'
 import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
+import StepUpMfaDialog from '../components/StepUpMfaDialog.vue'
+import {
+  registerGlobalStepUpHandler,
+  unregisterGlobalStepUpHandler,
+  type StepUpRequestPayload
+} from '../utils/stepUpBus'
 import { isHarmonyRuntime } from '../utils/harmony'
 import { brandingState, loadPublicConfig } from '../utils/branding'
 import {
@@ -659,6 +674,31 @@ const userStore = useUserStore()
 const isCollapse = ref(false)
 const inHarmony = computed(() => isHarmonyRuntime())
 const complianceVisible = ref(false)
+const globalStepUpVisible = ref(false)
+const globalStepUpReq = reactive<StepUpRequestPayload>({
+  actionCode: 'DANGEROUS_DDL',
+  actionLabel: '高危操作二次身份核验',
+  targetRef: ''
+})
+let globalStepUpResolve: ((token: string) => void) | null = null
+let globalStepUpReject: ((err: Error) => void) | null = null
+
+const handleGlobalStepUpVerified = (token: string) => {
+  const resolve = globalStepUpResolve
+  globalStepUpResolve = null
+  globalStepUpReject = null
+  globalStepUpVisible.value = false
+  if (resolve) resolve(token)
+}
+
+watch(globalStepUpVisible, (visible) => {
+  if (!visible && globalStepUpReject) {
+    const reject = globalStepUpReject
+    globalStepUpResolve = null
+    globalStepUpReject = null
+    reject(new Error('用户已取消二次身份核验'))
+  }
+})
 const feedbackVisible = ref(false)
 const feedbackTab = ref<'submit' | 'mine'>('submit')
 const feedbackUnread = ref(0)
@@ -1214,12 +1254,28 @@ onMounted(async () => {
   if (typeof document === 'undefined' || !document.hidden) {
     startApprovalPolling()
   }
+  registerGlobalStepUpHandler((payload) => {
+    return new Promise<string>((resolve, reject) => {
+      globalStepUpReq.actionCode = payload.actionCode
+      globalStepUpReq.actionLabel = payload.actionLabel
+      globalStepUpReq.targetRef = payload.targetRef || ''
+      globalStepUpResolve = resolve
+      globalStepUpReject = reject
+      globalStepUpVisible.value = true
+    })
+  })
   document.addEventListener('visibilitychange', handleVisibilityChange)
   window.addEventListener('keydown', handleKeyDown)
   window.addEventListener('resize', handleResponsiveSidebar)
 })
 
 onUnmounted(() => {
+  unregisterGlobalStepUpHandler()
+  if (globalStepUpReject) {
+    globalStepUpReject(new Error('页面已卸载，二次身份核验中止'))
+    globalStepUpResolve = null
+    globalStepUpReject = null
+  }
   stopApprovalPolling()
   if (globalSearchTimer) {
     clearTimeout(globalSearchTimer)

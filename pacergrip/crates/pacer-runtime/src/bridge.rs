@@ -1774,6 +1774,110 @@ async fn dispatch_command(
         "pacer_cloud_backup_delete_cmd" => {
             to_value(crate::cloud_backup::pacer_cloud_backup_delete_cmd(state).await?)
         }
+        "vault_lock_now" => to_value(crate::studio_features::vault_lock_now_cmd(state).await),
+        #[cfg(feature = "pacer-extension")]
+        "pacer_get_mdm_policy" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                refresh_remote: Option<bool>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_get_mdm_policy_cmd(
+                    state,
+                    a.refresh_remote.unwrap_or(false),
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_managed_list_instances" => {
+            to_value(crate::pacer_server::pacer_managed_list_instances_cmd(state).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_managed_list_databases" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_managed_list_databases_cmd(state, a.instance_id)
+                    .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_managed_list_tables" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+                db_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_managed_list_tables_cmd(
+                    state,
+                    a.instance_id,
+                    a.db_name,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_managed_get_columns" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                instance_id: i64,
+                db_name: String,
+                table_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::pacer_server::pacer_managed_get_columns_cmd(
+                    state,
+                    a.instance_id,
+                    a.db_name,
+                    a.table_name,
+                )
+                .await?,
+            )
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_managed_execute_query" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: pacer_client::ManagedQueryRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_managed_execute_query_cmd(state, a.req).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_sync_audit_to_server" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                limit: Option<u32>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_sync_audit_to_server_cmd(state, a.limit).await?)
+        }
+        #[cfg(feature = "pacer-extension")]
+        "pacer_forward_prod_ticket" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                req: crate::pacer_server::ForwardProdTicketInput,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::pacer_server::pacer_forward_prod_ticket_cmd(state, a.req).await?)
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

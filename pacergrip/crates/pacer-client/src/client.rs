@@ -17,8 +17,10 @@ pub const MAX_DRIVER_JAR_BYTES: u64 = 64 * 1024 * 1024;
 use crate::types::{
     AiSqlRequest, AiText2SqlRequest, ApiResult, ApprovalActionRequest, ClientBackupDownloadDto,
     ClientBackupMetaDto, ClientBackupUploadRequest, ClientChangeRecordRequest, DbSchemaDetailDto,
-    DbSessionDto, DbVariableDto, DbaFeedbackRequest, DryRunResultDto, EnterpriseProvidersDto,
-    LoginRequest, LoginResponse, MaskingRuleDto, NonProdGovernancePolicyDto, PacerInstance,
+    DbSessionDto, DbVariableDto, DbaFeedbackRequest, DesktopAuditSyncEntry,
+    DesktopAuditSyncRequest, DesktopAuditSyncResultDto, DesktopMdmPolicy, DryRunResultDto,
+    EnterpriseProvidersDto, ForwardProdTicketRequest, ForwardProdTicketResultDto, LoginRequest,
+    LoginResponse, ManagedQueryRequest, MaskingRuleDto, NonProdGovernancePolicyDto, PacerInstance,
     PageResultDto, PendingApprovalDto, PublicConfigDto, QrLoginDto, RescheduleTicketRequest,
     ResubmitTicketRequest, RoutingPreviewRequest, SaveInstancePayload, ServerDriverBindRequest,
     ServerDriverOverviewDto, ServerDriverReloadResultDto, ServerDriverTestRequest,
@@ -1259,6 +1261,276 @@ impl PacerClient {
         })
         .await
     }
+
+    // =========================================================
+    // Enterprise Desktop MDM Policy, Managed Gateway, Audit Sync & PROD Forward
+    // =========================================================
+
+    /// Fetches enterprise desktop MDM governance policy (`GET /api/v1/desktop/mdm-policy`).
+    /// Falls back cleanly to permissive standalone defaults on older servers returning 404.
+    pub async fn fetch_desktop_mdm_policy(&self) -> CoreResult<DesktopMdmPolicy> {
+        match self
+            .send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/desktop/mdm-policy"))
+            .await
+        {
+            Ok(mut policy) => {
+                policy.enterprise_managed_active = true;
+                Ok(policy)
+            }
+            Err(err) if is_not_found_error(&err) => Ok(DesktopMdmPolicy::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists credential-stripped enterprise managed instances (`GET /api/v1/desktop/managed/instances`).
+    pub async fn managed_list_instances(&self) -> CoreResult<Vec<PacerInstance>> {
+        match self
+            .send_json_with_refresh(|| {
+                self.prepare(Method::GET, "/api/v1/desktop/managed/instances")
+            })
+            .await
+        {
+            Ok(list) => Ok(list),
+            Err(err) if is_not_found_error(&err) => self.list_instances().await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists databases for a managed instance via enterprise gateway (`GET /api/v1/desktop/managed/instances/{id}/databases`).
+    pub async fn managed_list_databases(&self, id: i64) -> CoreResult<Vec<String>> {
+        match self
+            .send_json_with_refresh(|| {
+                self.prepare(
+                    Method::GET,
+                    &format!("/api/v1/desktop/managed/instances/{id}/databases"),
+                )
+            })
+            .await
+        {
+            Ok(raw) => Ok(normalize_string_list_values(raw, &["dbName", "name", "database", "Database"])),
+            Err(err) if is_not_found_error(&err) => self.list_databases(id).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists tables for a managed instance database (`GET /api/v1/desktop/managed/instances/{id}/databases/{db}/tables`).
+    pub async fn managed_list_tables(
+        &self,
+        id: i64,
+        db_name: &str,
+    ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
+        let encoded_db = validate_path_segment(db_name, "database name")?;
+        match self
+            .send_json_with_refresh(|| {
+                self.prepare(
+                    Method::GET,
+                    &format!("/api/v1/desktop/managed/instances/{id}/databases/{encoded_db}/tables"),
+                )
+            })
+            .await
+        {
+            Ok(raw) => Ok(normalize_table_or_column_rows(raw, "tableName")),
+            Err(err) if is_not_found_error(&err) => self.list_tables(id, db_name).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists columns for a managed instance table (`GET /api/v1/desktop/managed/instances/{id}/databases/{db}/tables/{table}/columns`).
+    pub async fn managed_get_columns(
+        &self,
+        id: i64,
+        db_name: &str,
+        table_name: &str,
+    ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
+        let encoded_db = validate_path_segment(db_name, "database name")?;
+        let encoded_table = validate_path_segment(table_name, "table name")?;
+        match self
+            .send_json_with_refresh(|| {
+                self.prepare(
+                    Method::GET,
+                    &format!(
+                        "/api/v1/desktop/managed/instances/{id}/databases/{encoded_db}/tables/{encoded_table}/columns"
+                    ),
+                )
+            })
+            .await
+        {
+            Ok(raw) => Ok(normalize_table_or_column_rows(raw, "columnName")),
+            Err(err) if is_not_found_error(&err) => self.list_columns(id, db_name, table_name).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Executes a read-only query through the enterprise managed gateway (`POST /api/v1/desktop/managed/query`)
+    /// with server-side AST masking, side-channel protection, and sensitive row budget enforcement.
+    pub async fn managed_execute_query(
+        &self,
+        req: &ManagedQueryRequest,
+    ) -> CoreResult<SqlQueryResultDto> {
+        self.managed_execute_query_with_timeout(req, None).await
+    }
+
+    pub async fn managed_execute_query_with_timeout(
+        &self,
+        req: &ManagedQueryRequest,
+        timeout_sec: Option<u64>,
+    ) -> CoreResult<SqlQueryResultDto> {
+        let timeout = timeout_sec.map(|s| Duration::from_secs(s.clamp(5, 600)));
+        match self
+            .send_json_with_refresh(|| {
+                let mut b = self
+                    .prepare(Method::POST, "/api/v1/desktop/managed/query")
+                    .json(req);
+                if let Some(t) = timeout {
+                    b = b.timeout(t);
+                }
+                b
+            })
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) if is_not_found_error(&err) => {
+                let fallback = SqlQueryRequest {
+                    instance_id: req.instance_id,
+                    db_name: req.db_name.clone(),
+                    sql: req.sql.clone(),
+                    limit: req.limit.or(req.page_size),
+                };
+                self.execute_query_with_timeout(&fallback, timeout_sec).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Syncs redacted local desktop audit entries into Pacer Server tamper-evident audit chain
+    /// (`POST /api/v1/desktop/audit/sync`).
+    pub async fn sync_audit_entries(
+        &self,
+        entries: &[DesktopAuditSyncEntry],
+    ) -> CoreResult<DesktopAuditSyncResultDto> {
+        let payload = DesktopAuditSyncRequest {
+            entries: entries.to_vec(),
+        };
+        let mut res: DesktopAuditSyncResultDto = self
+            .send_json_with_refresh(|| {
+                self.prepare(Method::POST, "/api/v1/desktop/audit/sync")
+                    .timeout(Duration::from_secs(30))
+                    .json(&payload)
+            })
+            .await?;
+        if res.synced_count == 0 && !entries.is_empty() && res.skipped_count < entries.len() {
+            res.synced_count = entries.len().saturating_sub(res.skipped_count);
+        }
+        Ok(res)
+    }
+
+    /// Forwards an intercepted PROD DML/DDL/Admin change script directly into Pacer Server Web
+    /// approval workflow (`POST /api/v1/desktop/managed/forward-ticket`).
+    pub async fn forward_prod_ticket(
+        &self,
+        req: &ForwardProdTicketRequest,
+    ) -> CoreResult<ForwardProdTicketResultDto> {
+        match self
+            .send_json_with_refresh(|| {
+                self.prepare(Method::POST, "/api/v1/desktop/managed/forward-ticket")
+                    .timeout(Duration::from_secs(30))
+                    .json(req)
+            })
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) if is_not_found_error(&err) => {
+                let ticket_type = match req.action_category.as_deref() {
+                    Some("DdlAlter") => Some("DDL_CHANGE".to_string()),
+                    Some("WriteDml") => Some("DML_CHANGE".to_string()),
+                    _ => Some("SQL_AUDIT".to_string()),
+                };
+                let submit_req = SubmitTicketRequest {
+                    instance_id: req.instance_id,
+                    db_name: req.db_name.clone(),
+                    ticket_type,
+                    reason: req
+                        .reason
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "桌面端生产变更自动转交审批工单".to_string()),
+                    sql_text: req.sql_text.clone(),
+                    expected_rows: None,
+                    rollback_sql_text: req.rollback_sql_text.clone(),
+                    custom_field_values: None,
+                    record_only: None,
+                };
+                let ticket = self.submit_ticket(&submit_req).await?;
+                Ok(ForwardProdTicketResultDto {
+                    ticket_url: Some(format!("{}/tickets/{}", self.base_url(), ticket.id)),
+                    ticket_id: ticket.id,
+                    business_key: ticket.business_key,
+                    status: ticket.status,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn is_not_found_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Transport(m) => m.contains("HTTP 404"),
+        CoreError::ApiError { code, .. } => code == "404" || code == "A0404",
+        _ => false,
+    }
+}
+
+fn normalize_string_list_values(raw: Vec<serde_json::Value>, fallback_keys: &[&str]) -> Vec<String> {
+    raw.into_iter()
+        .filter_map(|val| match val {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for key in fallback_keys {
+                    if let Some(s) = map.get(*key).and_then(|v| v.as_str()) {
+                        let trimmed = s.trim().to_string();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn normalize_table_or_column_rows(
+    raw: Vec<serde_json::Value>,
+    string_key: &str,
+) -> Vec<BTreeMap<String, serde_json::Value>> {
+    raw.into_iter()
+        .filter_map(|val| match val {
+            serde_json::Value::Object(map) => {
+                let btree: BTreeMap<String, serde_json::Value> = map.into_iter().collect();
+                Some(btree)
+            }
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let mut map = BTreeMap::new();
+                    map.insert(string_key.to_string(), serde_json::Value::String(trimmed));
+                    Some(map)
+                }
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn validate_driver_jar_filename(raw: &str) -> CoreResult<String> {

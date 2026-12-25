@@ -501,6 +501,12 @@ pub async fn export_pacer_bundle_cmd(
     passphrase: Option<String>,
     profile_ids: Option<Vec<String>>,
 ) -> Result<ExportResultDto, String> {
+    if !state.effective_mdm_policy().allow_connection_export {
+        return Err(
+            "ENTERPRISE_MDM_BLOCKED: 企业安全策略已禁止导出本地连接配置包 (.pacer-conn)"
+                .to_string(),
+        );
+    }
     let out_path = state.validate_write_path_pub(&path)?;
     let include_pwds = include_passwords.unwrap_or(true);
     let bundle = build_portable_bundle(state, include_pwds, profile_ids).await?;

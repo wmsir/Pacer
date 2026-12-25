@@ -9,7 +9,7 @@ use pacer_core::{
 };
 
 use crate::client::PacerClient;
-use crate::types::{parse_pacer_string_list, PacerInstance, SqlQueryRequest};
+use crate::types::{parse_pacer_string_list, ManagedQueryRequest, PacerInstance, SqlQueryRequest};
 
 const STREAM_CHUNK_SIZE: usize = 500;
 
@@ -146,7 +146,7 @@ impl DbBackend for PacerProxyBackend {
                 })
                 .collect()),
             _ => {
-                let names = self.client.list_databases(self.instance.id).await?;
+                let names = self.client.managed_list_databases(self.instance.id).await?;
                 Ok(names
                     .into_iter()
                     .filter_map(|name| {
@@ -171,7 +171,10 @@ impl DbBackend for PacerProxyBackend {
     }
 
     async fn list_tables(&self, db: &str) -> CoreResult<Vec<TableMeta>> {
-        let raw_tables = self.client.list_tables(self.instance.id, db).await?;
+        let raw_tables = self
+            .client
+            .managed_list_tables(self.instance.id, db)
+            .await?;
         Ok(raw_tables
             .into_iter()
             .filter_map(|m| {
@@ -259,7 +262,7 @@ impl DbBackend for PacerProxyBackend {
     async fn list_columns(&self, db: &str, table: &str) -> CoreResult<Vec<ColumnMeta>> {
         let raw_cols = self
             .client
-            .list_columns(self.instance.id, db, table)
+            .managed_get_columns(self.instance.id, db, table)
             .await?;
         let masking_rules = self
             .client
@@ -411,15 +414,17 @@ impl DbBackend for PacerProxyBackend {
         req: QueryReq,
         tx: mpsc::Sender<QueryChunk>,
     ) -> CoreResult<QuerySummary> {
-        let payload = SqlQueryRequest {
+        let payload = ManagedQueryRequest {
             instance_id: self.instance.id,
             db_name: req.database.clone(),
             sql: req.sql,
             limit: req.limit,
+            page: None,
+            page_size: None,
         };
         let res = self
             .client
-            .execute_query_with_timeout(&payload, req.timeout_sec.map(u64::from))
+            .managed_execute_query_with_timeout(&payload, req.timeout_sec.map(u64::from))
             .await?;
 
         let columns = if !res.columns.is_empty() {

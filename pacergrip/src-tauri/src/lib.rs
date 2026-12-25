@@ -364,6 +364,9 @@ pub fn run() {
                     ticks = ticks.wrapping_add(1);
                     let st = handle.state::<AppState>();
                     st.flush_dirty_history().await;
+                    if ticks.is_multiple_of(5) {
+                        let _ = st.check_and_enforce_idle_vault_lock().await;
+                    }
                     if ticks.is_multiple_of(30) {
                         let _ = st.evict_idle_backends().await;
                     }
@@ -507,6 +510,15 @@ pub fn run() {
             commands::vault::vault_get_status,
             commands::vault::vault_set_master_password,
             commands::vault::vault_change_master_password,
+            commands::vault::vault_lock_now,
+            commands::pacer_server::pacer_get_mdm_policy,
+            commands::pacer_server::pacer_managed_list_instances,
+            commands::pacer_server::pacer_managed_list_databases,
+            commands::pacer_server::pacer_managed_list_tables,
+            commands::pacer_server::pacer_managed_get_columns,
+            commands::pacer_server::pacer_managed_execute_query,
+            commands::pacer_server::pacer_sync_audit_to_server,
+            commands::pacer_server::pacer_forward_prod_ticket,
             commands::approval::permission_respond_approval,
             commands::approval::permission_get_connection_policy,
             commands::approval::permission_save_connection_policy,

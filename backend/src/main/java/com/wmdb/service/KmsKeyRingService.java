@@ -10,6 +10,7 @@ import com.wmdb.model.KmsKeyRotationJob;
 import com.wmdb.model.KmsKeyVersion;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.DbCredentialCrypto;
+import com.wmdb.security.ExternalKmsProviderService;
 import com.wmdb.security.KmsKeyRing;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -41,6 +42,9 @@ public class KmsKeyRingService {
     private final AuditChainService auditChainService;
     private final List<KmsKeyRing.ExternalKmsProvider> externalProviders;
     private final ReentrantLock rotationLock = new ReentrantLock();
+
+    @Autowired(required = false)
+    private ExternalKmsProviderService externalKmsProviderService;
 
     @Autowired
     public KmsKeyRingService(KmsKeyRing kmsKeyRing,
@@ -280,6 +284,9 @@ public class KmsKeyRingService {
     }
 
     private KmsKeyRing.ExternalKmsProvider findExternalProvider(String externalKeyRef) {
+        if (externalKmsProviderService != null && externalKmsProviderService.isExternalProviderActive()) {
+            return externalKmsProviderService;
+        }
         if (externalKeyRef == null || externalKeyRef.isBlank() || externalProviders.isEmpty()) {
             return null;
         }
@@ -295,6 +302,9 @@ public class KmsKeyRingService {
 
     private byte[] unwrapDek(String providerType, String wrappedDek, String externalKeyRef) {
         if (providerType != null && !KmsKeyRing.PROVIDER_LOCAL_ENVELOPE.equalsIgnoreCase(providerType)) {
+            if (externalKmsProviderService != null && externalKmsProviderService.supportsProviderType(providerType)) {
+                return externalKmsProviderService.unwrapDekForProvider(providerType, wrappedDek, externalKeyRef);
+            }
             for (KmsKeyRing.ExternalKmsProvider p : externalProviders) {
                 if (providerType.equalsIgnoreCase(p.providerType())) {
                     return p.unwrapDek(wrappedDek, externalKeyRef);
