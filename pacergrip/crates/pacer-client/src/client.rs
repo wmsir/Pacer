@@ -1270,7 +1270,9 @@ impl PacerClient {
     /// Falls back cleanly to permissive standalone defaults on older servers returning 404.
     pub async fn fetch_desktop_mdm_policy(&self) -> CoreResult<DesktopMdmPolicy> {
         match self
-            .send_json_with_refresh(|| self.prepare(Method::GET, "/api/v1/desktop/mdm-policy"))
+            .send_json_with_refresh::<DesktopMdmPolicy, _>(|| {
+                self.prepare(Method::GET, "/api/v1/desktop/mdm-policy")
+            })
             .await
         {
             Ok(mut policy) => {
@@ -1285,7 +1287,7 @@ impl PacerClient {
     /// Lists credential-stripped enterprise managed instances (`GET /api/v1/desktop/managed/instances`).
     pub async fn managed_list_instances(&self) -> CoreResult<Vec<PacerInstance>> {
         match self
-            .send_json_with_refresh(|| {
+            .send_json_with_refresh::<Vec<PacerInstance>, _>(|| {
                 self.prepare(Method::GET, "/api/v1/desktop/managed/instances")
             })
             .await
@@ -1299,7 +1301,7 @@ impl PacerClient {
     /// Lists databases for a managed instance via enterprise gateway (`GET /api/v1/desktop/managed/instances/{id}/databases`).
     pub async fn managed_list_databases(&self, id: i64) -> CoreResult<Vec<String>> {
         match self
-            .send_json_with_refresh(|| {
+            .send_json_with_refresh::<serde_json::Value, _>(|| {
                 self.prepare(
                     Method::GET,
                     &format!("/api/v1/desktop/managed/instances/{id}/databases"),
@@ -1321,7 +1323,7 @@ impl PacerClient {
     ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
         let encoded_db = validate_path_segment(db_name, "database name")?;
         match self
-            .send_json_with_refresh(|| {
+            .send_json_with_refresh::<serde_json::Value, _>(|| {
                 self.prepare(
                     Method::GET,
                     &format!("/api/v1/desktop/managed/instances/{id}/databases/{encoded_db}/tables"),
@@ -1345,7 +1347,7 @@ impl PacerClient {
         let encoded_db = validate_path_segment(db_name, "database name")?;
         let encoded_table = validate_path_segment(table_name, "table name")?;
         match self
-            .send_json_with_refresh(|| {
+            .send_json_with_refresh::<serde_json::Value, _>(|| {
                 self.prepare(
                     Method::GET,
                     &format!(
@@ -1377,7 +1379,7 @@ impl PacerClient {
     ) -> CoreResult<SqlQueryResultDto> {
         let timeout = timeout_sec.map(|s| Duration::from_secs(s.clamp(5, 600)));
         match self
-            .send_json_with_refresh(|| {
+            .send_json_with_refresh::<SqlQueryResultDto, _>(|| {
                 let mut b = self
                     .prepare(Method::POST, "/api/v1/desktop/managed/query")
                     .json(req);

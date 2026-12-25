@@ -21,6 +21,8 @@ export interface StepUpRequestContext extends StepUpActionDescriptor {
   reason?: string
 }
 
+export type StepUpRequestPayload = StepUpRequestContext
+
 export type GlobalStepUpHandler = (req: StepUpRequestContext) => Promise<string>
 
 const ACTION_LABEL_MAP: Record<string, string> = {

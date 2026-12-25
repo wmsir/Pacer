@@ -1849,35 +1849,6 @@ const fetchOperationLogs = async (id: string) => {
   }
 }
 
-const getOperationTypeLabel = (type: string): string => {
-  const map: Record<string, string> = {
-    SUBMIT: '提交工单',
-    APPROVE: '审批通过',
-    REJECT: '审批驳回',
-    SCHEDULED: '定时排期',
-    RESCHEDULE: '定时任务调整',
-    CANARY_BATCH: '灰度分批',
-    MANUAL_DBA: '转DBA线下',
-    EXECUTE: '立即触发',
-    ENGINE_EXECUTE: '流式引擎执行',
-    EXECUTE_SUCCESS: '执行成功',
-    EXECUTE_FAIL: '执行失败',
-    DBA_FEEDBACK: 'DBA反馈结果',
-    ARCHIVE: '合规归档',
-    REVOKE: '工单撤回'
-  }
-  return map[type] || type
-}
-
-const getLogItemType = (type: string): '' | 'primary' | 'success' | 'warning' | 'danger' | 'info' => {
-  if (type === 'SUBMIT') return 'primary'
-  if (type === 'APPROVE' || type === 'EXECUTE_SUCCESS' || type === 'DBA_FEEDBACK' || type === 'ARCHIVE') return 'success'
-  if (type === 'ENGINE_EXECUTE') return 'primary'
-  if (type === 'REJECT' || type === 'EXECUTE_FAIL') return 'danger'
-  if (type === 'SCHEDULED' || type === 'CANARY_BATCH') return 'warning'
-  return 'info'
-}
-
 const handleManualRefresh = async () => {
   refreshLoading.value = true
   try {
@@ -2856,7 +2827,6 @@ const loadInstances = async () => {
 }
 
 const isRollbackExpanded = ref(false)
-const isLogDetailsExpanded = ref(false)
 
 const isRollbackLong = computed(() => {
   const text = ticketDetail.value?.detail?.rollbackSqlText || ''
@@ -2918,12 +2888,6 @@ const formatExecutionWindow = (win?: string) => {
   if (win.includes('canary')) return `🚦 灰度分批流式执行 (${win})`
   if (win.includes('manual')) return '🛠️ 转交核心 DBA 线下安全执行'
   return win
-}
-
-const formatTimeShort = (timeStr?: string) => {
-  if (!timeStr) return ''
-  const parts = timeStr.split(' ')
-  return parts.length > 1 ? parts[1] : timeStr
 }
 
 const handleDownloadRollbackSql = async () => {

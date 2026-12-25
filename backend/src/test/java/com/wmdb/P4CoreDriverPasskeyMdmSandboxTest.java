@@ -195,7 +195,7 @@ class P4CoreDriverPasskeyMdmSandboxTest {
         Map<String, Object> parsed = JdbcSandboxWorkerMain.parseJsonObject(rawReq);
         assertEquals("com.example.Drv", parsed.get("driverClass"));
         assertEquals("p\"w\\d\n1", parsed.get("password"));
-        assertEquals(50L, parsed.get("maxRows"));
+        assertEquals(50L, ((Number) parsed.get("maxRows")).longValue());
         assertEquals(true, parsed.get("readOnly"));
         String serialized = JdbcSandboxWorkerMain.toJson(parsed);
         assertEquals(parsed, JdbcSandboxWorkerMain.parseJsonObject(serialized));

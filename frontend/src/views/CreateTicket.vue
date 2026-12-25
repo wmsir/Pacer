@@ -907,9 +907,9 @@ import { takeTicketPrefill } from '../utils/ticketPrefill'
 import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
   UploadFilled, VideoPlay,
-  InfoFilled, FullScreen, ScaleToOriginal,
+  FullScreen, ScaleToOriginal,
   Share, Refresh, Warning, Tickets, Document,
-  User, UserFilled, Operation, Setting, Lock
+  Setting
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { isHarmonyRuntime } from '../utils/harmony'
@@ -1046,42 +1046,6 @@ const isGatewayHighRiskActive = computed(() => {
   if (declaredRows > threshold) return true
   if (detectedSqlSubtype.value?.type === 'DDL_CHANGE' || form.value.sqlSubtype === 'DDL_CHANGE') return true
   return Boolean(routingPreview.value?.isHighRisk)
-})
-
-// 结构化解析判定依据文本，避免长串括号与原始 JSON 数组直接堆砌
-const parsedRoutingBasis = computed(() => {
-  const raw = String(routingPreview.value?.routingReason || '')
-  const rgMatch = raw.match(/资源组【([^】]+)】/)
-  const ctMatch = raw.match(/变更类型【([^】]+)】/)
-  if (!rgMatch && !ctMatch) {
-    return {
-      structured: false,
-      resourceGroup: '',
-      changeType: '',
-      tags: [] as string[],
-      thresholdNote: ''
-    }
-  }
-  let tags: string[] = []
-  const tagArrMatch = raw.match(/实例标签(\[[^\]]+\])/)
-  if (tagArrMatch) {
-    try {
-      const parsed = JSON.parse(tagArrMatch[1])
-      if (Array.isArray(parsed)) {
-        tags = parsed.map(x => String(x))
-      }
-    } catch {
-      tags = tagArrMatch[1].replace(/[\[\]"']/g, '').split(',').map(s => s.trim()).filter(Boolean)
-    }
-  }
-  const noteMatch = raw.match(/[（(]([^）)]*阈值[^）)]*)[）)]/)
-  return {
-    structured: true,
-    resourceGroup: rgMatch ? rgMatch[1] : (form.value.resourceGroup || '默认资源组'),
-    changeType: ctMatch ? ctMatch[1] : (form.value.type || 'SQL_AUDIT'),
-    tags,
-    thresholdNote: noteMatch ? noteMatch[1] : ''
-  }
 })
 
 // 全局安全策略配置
@@ -2010,43 +1974,6 @@ const loadDatabasesForInstance = async (instanceId: number | string) => {
       databasesLoading.value = false
     }
   }
-}
-
-const getNodeCardClass = (role?: string) => {
-  if (!role) return 'task-lead'
-  const r = role.toUpperCase()
-  if (r.includes('SYSTEM') || r.includes('AUTO') || r.includes('预检') || r.includes('直通')) return 'task-lead'
-  if (r.includes('DBA')) return 'task-dba'
-  if (r.includes('ADMIN')) return 'task-dba'
-  if (r.includes('SERVICE') || r.includes('EXEC')) return 'task-service'
-  if (r.includes('AUDITOR') || r.includes('SECURITY')) return 'task-lead'
-  return 'task-lead'
-}
-
-const getNodeIcon = (role?: string) => {
-  if (!role) return User
-  const r = role.toUpperCase()
-  if (r.includes('SYSTEM') || r.includes('AUTO') || r.includes('预检') || r.includes('直通')) return Operation
-  if (r.includes('DBA')) return UserFilled
-  if (r.includes('ADMIN')) return UserFilled
-  if (r.includes('SERVICE') || r.includes('EXEC')) return Setting
-  if (r.includes('AUDITOR') || r.includes('SECURITY')) return Lock
-  return User
-}
-
-const formatRoleText = (role?: string) => {
-  if (!role) return '审批人'
-  const map: Record<string, string> = {
-    DEV_LEAD: '业务开发组长',
-    DBA: '核心数据库管理员',
-    ADMIN: '系统管理员终审',
-    AUDITOR: '安全合规审计员',
-    OPS: '业务系统运维',
-    SECURITY: '数据安全官',
-    SYSTEM: '系统预检引擎 (自动)',
-    SERVICE: 'JDBC 流式执行引擎'
-  }
-  return map[role.toUpperCase()] || role
 }
 
 const fetchRoutingPreview = async () => {
