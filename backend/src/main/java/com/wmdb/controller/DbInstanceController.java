@@ -4,10 +4,13 @@ import com.wmdb.common.Result;
 import com.wmdb.model.*;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.DbInstanceService;
+import com.wmdb.service.StepUpMfaService;
+import com.wmdb.service.TriadComplianceService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -31,6 +34,12 @@ public class DbInstanceController {
 
     private final DbInstanceService dbInstanceService;
     private final PrivilegeGuard privilegeGuard;
+
+    @Autowired(required = false)
+    private TriadComplianceService triadComplianceService;
+
+    @Autowired(required = false)
+    private StepUpMfaService stepUpMfaService;
 
     @Operation(summary = "获取实例列表（全量兼容）")
     @GetMapping("/list")
@@ -140,8 +149,14 @@ public class DbInstanceController {
 
     @Operation(summary = "终止/Kill 指定会话进程")
     @PostMapping("/{id:\\d+}/sessions/{processId:\\d+}/kill")
-    public Result<Void> killSession(@PathVariable("id") Long id, @PathVariable("processId") Long processId) {
-        privilegeGuard.requireAdminOrDba();
+    public Result<Void> killSession(
+            @PathVariable("id") Long id,
+            @PathVariable("processId") Long processId,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        if (stepUpMfaService != null) {
+            stepUpMfaService.requireStepUpIfEnabled(user, StepUpMfaService.ACTION_SESSION_KILL, id + ":" + processId, stepUpToken);
+        }
         dbInstanceService.killSession(id, processId);
         return Result.success(null);
     }
@@ -254,16 +269,33 @@ public class DbInstanceController {
 
     @Operation(summary = "保存数据库实例")
     @PostMapping("/save")
-    public Result<Void> saveInstance(@RequestBody DbInstance instance) {
-        privilegeGuard.requireAdminOrDba();
+    public Result<Void> saveInstance(
+            @RequestBody DbInstance instance,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        if (triadComplianceService != null) {
+            triadComplianceService.enforceDomainBoundary(user, TriadComplianceService.DOMAIN_SYSTEM_OPS);
+        }
+        if (stepUpMfaService != null && instance != null && isProdEnv(instance.getEnv())) {
+            String targetRef = instance.getId() != null ? String.valueOf(instance.getId()) : (instance.getName() != null ? instance.getName() : "new-prod");
+            stepUpMfaService.requireStepUpIfEnabled(user, StepUpMfaService.ACTION_PROD_INSTANCE_CHANGE, targetRef, stepUpToken);
+        }
         dbInstanceService.saveInstance(instance);
         return Result.success(null);
     }
 
     @Operation(summary = "删除数据库实例")
     @DeleteMapping("/{id:\\d+}")
-    public Result<Void> deleteInstance(@PathVariable("id") Long id) {
-        privilegeGuard.requireAdminOrDba();
+    public Result<Void> deleteInstance(
+            @PathVariable("id") Long id,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        if (triadComplianceService != null) {
+            triadComplianceService.enforceDomainBoundary(user, TriadComplianceService.DOMAIN_SYSTEM_OPS);
+        }
+        if (stepUpMfaService != null && isProdInstanceId(id, user)) {
+            stepUpMfaService.requireStepUpIfEnabled(user, StepUpMfaService.ACTION_PROD_INSTANCE_CHANGE, String.valueOf(id), stepUpToken);
+        }
         dbInstanceService.deleteInstance(id);
         return Result.success(null);
     }
@@ -271,16 +303,42 @@ public class DbInstanceController {
     @Operation(summary = "审核通过实例")
     @PostMapping("/{id:\\d+}/approve")
     public Result<Void> approveInstance(@PathVariable("id") Long id) {
-        privilegeGuard.requireAdminOrDba();
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        if (triadComplianceService != null) {
+            triadComplianceService.enforceDomainBoundary(user, TriadComplianceService.DOMAIN_SYSTEM_OPS);
+        }
         dbInstanceService.approveInstance(id);
         return Result.success(null);
     }
 
     @Operation(summary = "启用/禁用数据库实例")
     @PostMapping("/{id:\\d+}/toggle-status")
-    public Result<Void> toggleStatus(@PathVariable("id") Long id) {
-        privilegeGuard.requireAdminOrDba();
+    public Result<Void> toggleStatus(
+            @PathVariable("id") Long id,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        if (triadComplianceService != null) {
+            triadComplianceService.enforceDomainBoundary(user, TriadComplianceService.DOMAIN_SYSTEM_OPS);
+        }
+        if (stepUpMfaService != null && isProdInstanceId(id, user)) {
+            stepUpMfaService.requireStepUpIfEnabled(user, StepUpMfaService.ACTION_PROD_INSTANCE_CHANGE, String.valueOf(id), stepUpToken);
+        }
         dbInstanceService.toggleStatus(id);
         return Result.success(null);
+    }
+
+    private boolean isProdInstanceId(Long id, SysUser user) {
+        try {
+            DbInstance inst = dbInstanceService.requireInstanceAccess(id, user);
+            return inst != null && isProdEnv(inst.getEnv());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isProdEnv(String env) {
+        if (env == null) return false;
+        String e = env.trim().toUpperCase(java.util.Locale.ROOT);
+        return "PROD".equals(e) || "PRODUCTION".equals(e) || "PRD".equals(e) || "PRE".equals(e);
     }
 }

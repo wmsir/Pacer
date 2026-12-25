@@ -106,6 +106,17 @@ public class TicketService {
     @Autowired(required = false)
     private TimeWindowService timeWindowService;
 
+    @org.springframework.context.annotation.Lazy
+    @Autowired(required = false)
+    private TicketCollaborationService ticketCollaborationService;
+
+    @Autowired(required = false)
+    private RealtimeEventBus realtimeEventBus;
+
+    @org.springframework.context.annotation.Lazy
+    @Autowired(required = false)
+    private BreakGlassService breakGlassService;
+
     @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
     private boolean flywayEnabled = true;
 
@@ -192,6 +203,16 @@ public class TicketService {
                     .createdTime(now)
                     .build();
             ticketOperationLogMapper.insert(logEntry);
+            if (realtimeEventBus != null) {
+                Map<String, Object> logPayload = new LinkedHashMap<>();
+                logPayload.put("ticketId", String.valueOf(ticketId));
+                logPayload.put("operatorName", logEntry.getOperatorName() != null ? logEntry.getOperatorName() : "");
+                logPayload.put("operationType", operationType != null ? operationType : "");
+                logPayload.put("nodeName", nodeName != null ? nodeName : "");
+                logPayload.put("comment", comment != null ? comment : "");
+                logPayload.put("createdTime", now);
+                realtimeEventBus.publishTicketLog(ticketId, logPayload);
+            }
         } catch (Exception e) {
             log.warn("Write ticket log failed: {}", e.getMessage());
         }
@@ -642,6 +663,14 @@ public class TicketService {
 
         sqlTicketMapper.insert(ticket);
         sqlTicketDetailMapper.insert(detail);
+        if (ticketCollaborationService != null && rawSqlContent != null && !rawSqlContent.isBlank()) {
+            try {
+                ticketCollaborationService.recordRevision(ticketId, rawSqlContent, rawRollbackSql, "工单初始提交版本", principal, applicantName);
+            } catch (Exception ignored) {}
+        }
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishPendingApprovalsChanged(null);
+        }
         appendLog(ticketId, principal, applicantName, "SUBMIT", "工单提交节点", "提交工单 类型:" + type + (reason != null ? " 原因:" + reason : ""));
         if (ruleAuditReport != null && ruleAuditReport.getWarnCount() > 0) {
             appendLog(ticketId, "SYSTEM", "SQL 审核规则引擎", "RULE_AUDIT_WARN", "规则预检告警",
@@ -934,6 +963,9 @@ public class TicketService {
         ticket.setExecutionWindow("立即流式执行");
         sqlTicketMapper.updateById(ticket);
         eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "APPROVED"));
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishPendingApprovalsChanged(null);
+        }
         appendLog(ticketId, operatorPrincipal, opName, "APPROVE", finalNodeName,
                 "终审通过，全流程审批完成，已提交安全流式执行引擎异步执行！" + formatCommentSuffix(comment));
         dispatchAsyncExecutionAfterCommit(ticketId, null, null);
@@ -966,7 +998,12 @@ public class TicketService {
         DbInstance targetInst = ticket.getInstanceId() != null ? dbInstanceMapper.selectById(ticket.getInstanceId()) : null;
         requireTicketResourceGroupPermission(ticket, targetInst, operator, "立即执行工单");
         if (timeWindowService != null && targetInst != null) {
-            timeWindowService.assertAllowed(targetInst, "CHANGE");
+            boolean hasApplicantBreakGlass = breakGlassService != null
+                    && ticket.getApplicantIdCard() != null
+                    && breakGlassService.hasActiveBreakGlass(ticket.getApplicantIdCard(), targetInst.getId());
+            if (!hasApplicantBreakGlass) {
+                timeWindowService.assertAllowed(targetInst, "CHANGE", operatorPrincipal);
+            }
         }
         String currentStatus = ticket.getStatus();
         if (currentStatus == null || !EXECUTABLE_TICKET_STATUSES.contains(currentStatus)) {
@@ -1256,6 +1293,9 @@ public class TicketService {
         }
         ticket.setStatus("REJECTED");
         ticket.setReason(updatedReason);
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishPendingApprovalsChanged(null);
+        }
 
         if (workflowRuntimeEngine != null) {
             workflowRuntimeEngine.markStagesClosed(ticket, "REJECTED", safeReason);
@@ -1905,6 +1945,9 @@ public class TicketService {
         appendLog(ticketId, operatorPrincipal, operatorName, "TERMINATE", "工单流程终止",
                 String.format("操作人【%s】主动终止工单流程。终止说明：【%s】", operatorName, reasonText));
         eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "TERMINATED"));
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishPendingApprovalsChanged(null);
+        }
         return ticket;
     }
 
@@ -1940,6 +1983,9 @@ public class TicketService {
         appendLog(ticketId, operatorPrincipal, operatorName, "WITHDRAW", "工单主动撤回",
                 String.format("申请人【%s】主动撤回工单，终止当前审批流并返回重新编辑。", operatorName));
         eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "WITHDRAWN"));
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishPendingApprovalsChanged(null);
+        }
         return ticket;
     }
 
@@ -2027,6 +2073,15 @@ public class TicketService {
         }
         if (isNewDetail) sqlTicketDetailMapper.insert(detail);
         else sqlTicketDetailMapper.updateById(detail);
+
+        if (ticketCollaborationService != null && !rawSql.isBlank()) {
+            try {
+                ticketCollaborationService.recordRevision(ticketId, rawSql, rawRollback, "工单修改重新提交", operatorPrincipal, operatorName);
+            } catch (Exception ignored) {}
+        }
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishPendingApprovalsChanged(null);
+        }
 
         appendLog(ticketId, operatorPrincipal, operatorName, "RESUBMIT", "修改并重新提交",
                 "操作人【" + operatorName + "】修改了工单内容与 SQL 脚本，通过 AST/Lint 校验后重新提交审批流。");

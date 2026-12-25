@@ -167,7 +167,7 @@
           </el-sub-menu>
 
           <!-- 6. 系统与配置 -->
-          <el-sub-menu index="/system" v-if="hasAnyPermission(['/workflow-designer', '/time-windows', '/ai-config', '/notification-config', '/license', '/settings'])">
+          <el-sub-menu index="/system" v-if="hasAnyPermission(['/workflow-designer', '/time-windows', '/compliance-center', '/ai-config', '/notification-config', '/license', '/settings'])">
             <template #title>
               <el-icon class="menu-icon"><Operation /></el-icon>
               <span>{{ $t('menu.system') }}</span>
@@ -179,6 +179,10 @@
             <el-menu-item index="/time-windows" v-if="userStore.hasPermission('/time-windows')">
               <el-icon><Clock /></el-icon>
               <template #title><span>{{ $t('menu.timeWindows') }}</span></template>
+            </el-menu-item>
+            <el-menu-item index="/compliance-center" v-if="userStore.isAdmin || userStore.hasPermission('/compliance-center')">
+              <el-icon><Lock /></el-icon>
+              <template #title><span>企业合规中心</span></template>
             </el-menu-item>
             <el-menu-item index="/ai-config" v-if="userStore.hasPermission('/ai-config') || userStore.hasPermission('/settings')">
               <el-icon><Cpu /></el-icon>
@@ -592,12 +596,13 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElNotification } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { setAppLocale, SUPPORTED_LOCALES, getLocaleNativeName } from '../i18n'
 import { useRouter, useRoute } from 'vue-router'
 import { useUserStore } from '../store/user'
 import request from '../utils/request'
+import { useRealtimeSse } from '../composables/useRealtimeSse'
 import HarmonyComplianceDialog from '../components/HarmonyComplianceDialog.vue'
 import { isHarmonyRuntime } from '../utils/harmony'
 import { brandingState, loadPublicConfig } from '../utils/branding'
@@ -884,6 +889,8 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/user-list': { module: '用户与权限', page: '用户管理' },
   '/role-list': { module: '用户与权限', page: '角色与权限' },
   '/workflow-designer': { module: '系统与配置', page: '流程设计与模板' },
+  '/time-windows': { module: '系统与配置', page: '变更时间窗口与封网' },
+  '/compliance-center': { module: '系统与配置', page: '企业合规与治理中心' },
   '/ai-config': { module: '系统与配置', page: 'AI 模型配置' },
   '/notification-config': { module: '系统与配置', page: '消息通知与告警配置' },
   '/license': { module: '系统与配置', page: '授权管理' },
@@ -924,6 +931,7 @@ const quickNavItems = [
   { name: '全局参数查看 (Variables)', desc: 'MySQL 系统全局参数与平台策略', path: '/instance-params', icon: '⚙️', category: '实例与资源' },
   { name: '表结构对比与同步', desc: '两个库的表、字段、索引差异与同步 DDL', path: '/schema-compare', icon: '🔁', category: '实例与资源' },
   { name: '流程设计与模板 (BPMN)', desc: '可视化工作流拓扑编排与模板绑定', path: '/workflow-designer', icon: '🔀', category: '系统配置' },
+  { name: '企业合规与治理中心', desc: '三员分立互斥、高危二次核验、敏感行配额、SCIM 联动、密钥轮换与审计外发', path: '/compliance-center', icon: '🛡️', category: '系统配置' },
   { name: 'AI 模型配置', desc: 'DeepSeek、Qwen、OpenAI、Ollama 接入配置与连通自检', path: '/ai-config', icon: '🧠', category: '系统配置' },
   { name: '消息通知与告警配置', desc: '企业微信工作消息、阿里钉钉机器人、电话语音外呼与频次策略', path: '/notification-config', icon: '🔔', category: '系统配置' },
   { name: '用户管理', desc: '系统人员账号维护与组织分配', path: '/user-list', icon: '👥', category: '用户与权限' },
@@ -1003,7 +1011,7 @@ const menuGroups: Record<string, string[]> = {
   '/data': ['/data-query', '/data-masking', '/audit-dashboard'],
   '/instances': ['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare', '/instance/'],
   '/perms': ['/user-list', '/role-list'],
-  '/system': ['/workflow-designer', '/ai-config', '/notification-config', '/license', '/settings']
+  '/system': ['/workflow-designer', '/time-windows', '/compliance-center', '/ai-config', '/notification-config', '/license', '/settings']
 }
 const defaultOpenGroups = computed(() => {
   const path = route.path
@@ -1047,12 +1055,43 @@ const fetchPendingApprovals = async () => {
   }
 }
 
+const approvalSse = useRealtimeSse({
+  url: '/pacer/api/v1/stream/events',
+  getToken: () => userStore.token,
+  autoStart: false,
+  fallbackPollFn: fetchPendingApprovals,
+  fallbackIntervalMs: 30000,
+  onEvent: (evt) => {
+    if (evt.event === 'pending-approvals') {
+      void fetchPendingApprovals()
+    } else if (evt.event === 'security-alert' && evt.data) {
+      try {
+        const parsed = JSON.parse(evt.data)
+        ElNotification({
+          title: parsed.title || '安全合规告警',
+          message: parsed.detail || parsed.message || '检测到高优先级安全事件，请及时核查',
+          type: 'warning',
+          duration: 8000
+        })
+      } catch {
+        // ignore non-json alert payload
+      }
+    }
+  }
+})
+
 const startApprovalPolling = () => {
-  if (pollTimer !== null) return
-  pollTimer = window.setInterval(fetchPendingApprovals, 15000)
+  if (!userStore.token) return
+  if (isHarmonyRuntime()) {
+    if (pollTimer !== null) return
+    pollTimer = window.setInterval(fetchPendingApprovals, 20000)
+    return
+  }
+  approvalSse.start()
 }
 
 const stopApprovalPolling = () => {
+  approvalSse.stop()
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null

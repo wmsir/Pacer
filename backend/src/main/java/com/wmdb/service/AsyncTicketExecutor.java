@@ -103,6 +103,13 @@ public class AsyncTicketExecutor {
     @Autowired(required = false)
     private TimeWindowService timeWindowService;
 
+    @Autowired(required = false)
+    private RealtimeEventBus realtimeEventBus;
+
+    @Lazy
+    @Autowired(required = false)
+    private BreakGlassService breakGlassService;
+
     private String extractDbName(String reason) {
         if (reason == null) return null;
         Matcher m = Pattern.compile("\\[目标库:\\s*([^\\],]+)\\]").matcher(reason);
@@ -260,15 +267,23 @@ public class AsyncTicketExecutor {
                 return ExecutionResult.builder().success(false).message("工单明细或目标数据库实例不存在").build();
             }
             if (timeWindowService != null) {
-                TimeWindowService.WindowCheckResult win = timeWindowService.evaluateAccess(instance, "CHANGE", java.time.LocalDateTime.now());
-                if (!win.isAllowed()) {
-                    // 处于封网或非允许时间窗，退回 WAITING_EXECUTION 并在日志中留痕
-                    sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
-                            .eq("id", ticketId)
-                            .set("status", "WAITING_EXECUTION")
-                            .set("execution_window", "时间窗口保护等待中：" + win.getBlockingPolicyName()));
-                    appendLog(ticketId, auditExecutor, "时间窗口管控引擎", "TIME_WINDOW_HOLD", "SQL 变更执行节点", win.getReason());
-                    return ExecutionResult.builder().success(false).message(win.getReason()).build();
+                boolean hasBreakGlass = breakGlassService != null
+                        && ticket.getApplicantIdCard() != null
+                        && breakGlassService.hasActiveBreakGlass(ticket.getApplicantIdCard(), instance.getId());
+                if (!hasBreakGlass) {
+                    TimeWindowService.WindowCheckResult win = timeWindowService.evaluateAccess(instance, "CHANGE", java.time.LocalDateTime.now());
+                    if (!win.isAllowed()) {
+                        // 处于封网或非允许时间窗，退回 WAITING_EXECUTION 并在日志中留痕
+                        sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>()
+                                .eq("id", ticketId)
+                                .set("status", "WAITING_EXECUTION")
+                                .set("execution_window", "时间窗口保护等待中：" + win.getBlockingPolicyName()));
+                        appendLog(ticketId, auditExecutor, "时间窗口管控引擎", "TIME_WINDOW_HOLD", "SQL 变更执行节点", win.getReason());
+                        return ExecutionResult.builder().success(false).message(win.getReason()).build();
+                    }
+                } else {
+                    appendLog(ticketId, auditExecutor, "应急破窗通道", "BREAK_GLASS_BYPASS", "SQL 变更执行节点",
+                            "检测到有效双人确认应急破窗授权，已放行封网窗口限制并记录强制 24h 事后补审台账");
                 }
             }
 
@@ -472,6 +487,15 @@ public class AsyncTicketExecutor {
 
                     log.info("Ticket #{} executed successfully in {}ms! Total affected rows: {}", ticketId, totalDuration, totalActualRows);
                     eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "EXECUTED"));
+                    if (realtimeEventBus != null) {
+                        Map<String, Object> doneEvt = new LinkedHashMap<>();
+                        doneEvt.put("ticketId", String.valueOf(ticketId));
+                        doneEvt.put("status", "EXECUTED");
+                        doneEvt.put("totalActualRows", totalActualRows);
+                        doneEvt.put("durationMs", totalDuration);
+                        realtimeEventBus.publishTicketProgress(ticketId, doneEvt);
+                        realtimeEventBus.publishPendingApprovalsChanged(null);
+                    }
 
                     appendLog(ticketId, "system_engine", "安全流式调度引擎", "ENGINE_EXECUTE", "SQL 变更执行节点",
                             "安全流式调度引擎执行完成（" + windowMsg + "），实际影响 " + totalActualRows + " 行，耗时 " + totalDuration + "ms");
@@ -750,6 +774,17 @@ public class AsyncTicketExecutor {
                 existing.setExecutedAt(new Date());
                 statementResultMapper.updateById(existing);
             }
+            if (realtimeEventBus != null) {
+                Map<String, Object> prog = new LinkedHashMap<>();
+                prog.put("ticketId", String.valueOf(ticketId));
+                prog.put("stmtIndex", stmtIndex);
+                prog.put("status", status);
+                prog.put("execMode", execMode);
+                prog.put("affectedRows", affectedRows);
+                prog.put("costTimeMs", costMs);
+                if (errorMsg != null) prog.put("errorMessage", errorMsg);
+                realtimeEventBus.publishTicketProgress(ticketId, prog);
+            }
         } catch (Exception e) {
             log.debug("Upsert ticket_statement_result skipped: {}", e.getMessage());
         }
@@ -834,6 +869,13 @@ public class AsyncTicketExecutor {
             sqlTicketMapper.update(null, new UpdateWrapper<SqlTicket>().eq("id", ticket.getId()).set("status", "CANCELLED"));
         }
         if (pacerMetricsService != null) pacerMetricsService.recordTicketCancelled();
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishTicketProgress(ticket.getId(), Map.of(
+                    "ticketId", String.valueOf(ticket.getId()),
+                    "status", "CANCELLED",
+                    "totalActualRows", totalActualRows,
+                    "durationMs", totalDuration));
+        }
         try {
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
         } catch (Exception ignored) {
@@ -870,6 +912,13 @@ public class AsyncTicketExecutor {
             }
         }
         if (pacerMetricsService != null) pacerMetricsService.recordTicketFailed();
+        if (realtimeEventBus != null) {
+            realtimeEventBus.publishTicketProgress(ticket.getId(), Map.of(
+                    "ticketId", String.valueOf(ticket.getId()),
+                    "status", "FAILED",
+                    "totalActualRows", totalActualRows,
+                    "durationMs", totalDuration));
+        }
         try {
             eventPublisher.publishEvent(TicketNotificationEvent.status(ticket, "FAILED"));
         } catch (Exception notifyEx) {

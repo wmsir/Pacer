@@ -66,7 +66,7 @@ public class SecurityConfig {
         configuration.setAllowedOriginPatterns(origins);
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(Arrays.asList(
-                "Authorization", "Content-Type", "X-Tenant-Id", "X-Requested-With", "Accept", "X-Pacer-CSRF"
+                "Authorization", "Content-Type", "X-Tenant-Id", "X-Requested-With", "Accept", "X-Pacer-CSRF", "X-Pacer-Step-Up", "Last-Event-ID"
         ));
         configuration.setExposedHeaders(Arrays.asList("Authorization", "Content-Disposition"));
         configuration.setAllowCredentials(true);
@@ -107,6 +107,8 @@ public class SecurityConfig {
                     .requestMatchers("/api/v1/client/check-update", "/api/v1/client/latest").permitAll()
                     .requestMatchers("/api/v1/openapi/**").permitAll()
                     .requestMatchers("/api/v1/gitops/webhook/**").permitAll()
+                    .requestMatchers("/api/v1/im/callback/**").permitAll()
+                    .requestMatchers("/scim/v2/**", "/api/scim/v2/**").permitAll()
                     .requestMatchers("/api/v1/admin/**").authenticated()
                     .requestMatchers("/api/v1/workflow/callback").authenticated();
                 if (prometheusPublic) {

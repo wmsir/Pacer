@@ -1274,6 +1274,20 @@
       </div>
     </el-card>
 
+    <!-- 9.5 PR 式行级 SQL 评审、版本对比 Diff 与一键跨环境晋级 (P2) -->
+    <div v-if="ticketDetail?.ticket?.id" class="section-card-wrapper">
+      <TicketPrReviewPanel
+        :ticket-id="ticketDetail.ticket.id"
+        :current-sql="ticketDetail?.detail?.sqlText || ''"
+        :ticket-status="ticketDetail?.ticket?.status || ''"
+        :can-promote="['APPROVED', 'EXECUTED'].includes(String(ticketDetail?.ticket?.status || '').toUpperCase())"
+        :can-resubmit="['REJECTED', 'TERMINATED', 'FAILED', 'AUDITING', 'SUBMITTED'].includes(String(ticketDetail?.ticket?.status || '').toUpperCase())"
+        :instances="instances"
+        @promoted="handlePromotedToNewTicket"
+        @resubmitted="fetchTicketDetail"
+      />
+    </div>
+
     <!-- 10. 数据备份与回滚方案 (Rollback & Backup Scheme - 支持超长折叠与多格式下载) -->
 
     <div class="section-card-wrapper">
@@ -1720,6 +1734,8 @@ import { downloadTicketAttachment } from '../api/ticket'
 import { useUserStore } from '../store/user'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import ExecutionProgressPanel from '../components/ExecutionProgressPanel.vue'
+import TicketPrReviewPanel from '../components/TicketPrReviewPanel.vue'
+import { useRealtimeSse } from '../composables/useRealtimeSse'
 import { setTicketPrefill } from '../utils/ticketPrefill'
 import {
   getHarmonyServerOrigin,
@@ -2003,8 +2019,41 @@ const POLL_MAX_DURATION = 10 * 60 * 1000
 let pollSession = 0
 let isUnmounted = false
 
+const handlePromotedToNewTicket = (newTicketId: number | string) => {
+  if (newTicketId) {
+    router.push(`/ticket/${encodeURIComponent(String(newTicketId))}`)
+  }
+}
+
+const ticketSse = useRealtimeSse({
+  url: () => `/pacer/api/v1/stream/tickets/${encodeURIComponent(getRouteTicketId() || '')}`,
+  getToken: () => userStore.token,
+  autoStart: false,
+  onEvent: (evt) => {
+    const id = getRouteTicketId()
+    if (!id || isUnmounted) return
+    if (evt.event === 'progress' || evt.event === 'status') {
+      void fetchExecutionProgress(id)
+      try {
+        const payload = evt.data ? JSON.parse(evt.data) : null
+        const st = String(payload?.status || '').toUpperCase()
+        if (st && !POLL_ACTIVE_STATUSES.includes(st)) {
+          void fetchTicketDetail()
+          void fetchOperationLogs(id)
+          stopPolling()
+        }
+      } catch {
+        void fetchTicketDetail()
+      }
+    } else if (evt.event === 'log') {
+      void fetchOperationLogs(id)
+    }
+  }
+})
+
 const stopPolling = () => {
   pollSession++
+  ticketSse.stop()
   if (pollTimer) {
     clearTimeout(pollTimer)
     pollTimer = null
@@ -2019,9 +2068,14 @@ const startPollingIfNeeded = () => {
   const id = getRouteTicketId()
   if (!id || !POLL_ACTIVE_STATUSES.includes(currentStatus)) return
 
+  // 优先走统一实时推送通道（SSE）实时接收逐条 SQL 执行进度与日志，保留低频兜底轮询保障断线自愈
+  if (!isHarmonyRuntime() && userStore.token) {
+    ticketSse.start()
+  }
+
   const session = pollSession
   const startedAt = Date.now()
-  let delay = POLL_MIN_DELAY
+  let delay = Math.max(POLL_MIN_DELAY, 6000)
   let consecutiveErrors = 0
 
   const tick = async () => {

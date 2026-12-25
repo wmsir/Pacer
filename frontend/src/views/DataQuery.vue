@@ -422,6 +422,23 @@
                     </span>
                   </div>
                   <div class="status-right" v-if="currentTab.result && currentTab.result.rows && currentTab.result.rows.length > 0">
+                    <el-tag
+                      v-if="myRowBudgetSummary"
+                      size="small"
+                      :type="myRowBudgetSummary.circuitBroken ? 'danger' : 'info'"
+                      effect="plain"
+                      style="margin-right: 4px;"
+                    >
+                      今日敏感行配额：{{ myRowBudgetSummary.label }}
+                    </el-tag>
+                    <el-button
+                      size="small"
+                      :type="useVirtualGrid ? 'primary' : 'default'"
+                      plain
+                      @click="useVirtualGrid = !useVirtualGrid"
+                    >
+                      {{ useVirtualGrid ? '虚拟高速网格' : '切换虚拟网格' }}
+                    </el-button>
                     <el-tooltip
                       :disabled="isQueryExportSupported"
                       content="当前实例未开放数据导出/复制权限"
@@ -474,8 +491,17 @@
                   </el-alert>
                 </div>
 
-                <!-- 动态表格 -->
+                <!-- 动态表格（支持高性能虚拟结果网格与经典分页双模式切换） -->
                 <div v-if="currentTab.result && currentTab.result.success" class="table-render-wrap">
+                  <VirtualResultGrid
+                    v-if="useVirtualGrid"
+                    :columns="currentTab.result.columns || []"
+                    :rows="sortedQueryResultRows"
+                    :watermark-user="userStore.userInfo?.username || 'user'"
+                    :watermark-tenant="userStore.userInfo?.tenantId || '1'"
+                    :max-height="380"
+                  />
+                  <template v-else>
                   <el-table
                     :key="`${currentTab.id}_${currentTab.resultVersion}`"
                     :data="pagedQueryResultRows"
@@ -597,6 +623,7 @@
                       small
                     />
                   </div>
+                  </template>
                 </div>
 
                 <div v-if="!currentTab.result" class="empty-result-placeholder">
@@ -1077,6 +1104,8 @@ import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { normalizeSql } from '../utils/sqlNormalize'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
+import VirtualResultGrid from '../components/VirtualResultGrid.vue'
+import { embedBlindWatermark } from '../utils/blindWatermark'
 import {
   seedWebTablesCache,
   seedWebColumnsCache,
@@ -1096,6 +1125,39 @@ const route = useRoute()
 const userStore = useUserStore()
 
 const showRestoredDraftBanner = ref(false)
+const useVirtualGrid = ref(false)
+const myRowBudgetSummary = ref<{ label: string; circuitBroken: boolean } | null>(null)
+
+const fetchMyRowBudgetStatus = async () => {
+  try {
+    const res: any = await request.get('/v1/compliance/row-budget/my', { silentError: true } as any)
+    const data = res?.data
+    const levels = data?.levels || data?.usage || []
+    if (Array.isArray(levels) && levels.length > 0) {
+      const l4 = levels.find((x: any) => String(x.level || x.sensitivityLevel).toUpperCase() === 'L4') || levels[0]
+      const used = Number(l4.consumed ?? l4.rowsConsumed ?? 0)
+      const limit = Number(l4.limit ?? l4.dailyLimit ?? 5000)
+      const broken = levels.some((x: any) => Boolean(x.circuitBroken))
+      myRowBudgetSummary.value = {
+        label: `${l4.level || l4.sensitivityLevel || 'L4'} ${used}/${limit}`,
+        circuitBroken: broken
+      }
+    }
+  } catch {
+    // ignore optional budget status errors
+  }
+}
+
+const applyCopyBlindWatermark = (plainText: string, sourceTag: string): string => {
+  const username = userStore.userInfo?.username || 'anonymous'
+  const tenantId = String(userStore.userInfo?.tenantId || '1')
+  return embedBlindWatermark(plainText, {
+    username,
+    tenantId,
+    epochSec: Math.floor(Date.now() / 1000),
+    sourceTag
+  })
+}
 const shortcutHelpVisible = ref(false)
 const quickAccessDrawerVisible = ref(false)
 const quickAccessSubmitting = ref(false)
@@ -2534,9 +2596,9 @@ const handleCopyCellValue = async (val: any) => {
     return
   }
   const text = val === null || val === undefined ? '' : String(val)
-  const ok = await copyTextToClipboard(text)
+  const ok = await copyTextToClipboard(applyCopyBlindWatermark(text, 'web_cell_copy'))
   if (ok) {
-    ElMessage.success('已复制单元格内容')
+    ElMessage.success('已复制单元格内容（已嵌入防泄密溯源盲水印）')
   } else {
     ElMessage.error('复制失败，请检查浏览器剪贴板权限')
   }
@@ -2559,9 +2621,9 @@ const handleCopyCurrentPageTsv = async () => {
   }
   const headerLine = cols.map(sanitize).join('\t')
   const dataLines = rows.map((row: any) => cols.map(c => sanitize(row?.[c])).join('\t'))
-  const ok = await copyTextToClipboard([headerLine, ...dataLines].join('\n'))
+  const ok = await copyTextToClipboard(applyCopyBlindWatermark([headerLine, ...dataLines].join('\n'), 'web_tsv_copy'))
   if (ok) {
-    ElMessage.success(`已复制当前页 ${rows.length} 行数据 (TSV)`)
+    ElMessage.success(`已复制当前页 ${rows.length} 行数据 (TSV · 已嵌入溯源盲水印)`)
   } else {
     ElMessage.error('复制失败，请检查浏览器剪贴板权限')
   }
@@ -2577,9 +2639,9 @@ const handleCopyRowJson = async (row: any) => {
   for (const col of cols) {
     obj[col] = row?.[col]
   }
-  const ok = await copyTextToClipboard(JSON.stringify(obj, null, 2))
+  const ok = await copyTextToClipboard(applyCopyBlindWatermark(JSON.stringify(obj, null, 2), 'web_json_copy'))
   if (ok) {
-    ElMessage.success('已复制当前行 JSON')
+    ElMessage.success('已复制当前行 JSON（已嵌入防泄密溯源盲水印）')
   } else {
     ElMessage.error('复制失败，请检查浏览器剪贴板权限')
   }
@@ -2797,6 +2859,7 @@ onMounted(() => {
   window.addEventListener('beforeunload', persistNow)
   window.addEventListener('keydown', handleDataQueryKeyDown)
   loadInstances()
+  void fetchMyRowBudgetStatus()
 })
 
 onBeforeUnmount(() => {

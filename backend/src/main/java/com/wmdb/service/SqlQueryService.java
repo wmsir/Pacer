@@ -80,6 +80,12 @@ public class SqlQueryService {
     @Autowired(required = false)
     private NoSqlMaskingSanitizer noSqlMaskingSanitizer;
 
+    @Autowired(required = false)
+    private SensitiveRowBudgetService sensitiveRowBudgetService;
+
+    @Autowired(required = false)
+    private TriadComplianceService triadComplianceService;
+
     @Value("${wmdb.query.block-masking-side-channel:true}")
     private boolean blockMaskingSideChannel = true;
 
@@ -233,6 +239,9 @@ public class SqlQueryService {
                                                 Integer page, Integer pageSize, boolean isExplain) {
         SysUser currentUser = privilegeGuard.requireAuthenticatedUser();
         DbInstance instance = dbInstanceService.requireInstanceAccess(instanceId, currentUser);
+        if (!isExplain && triadComplianceService != null) {
+            triadComplianceService.enforceDomainBoundary(currentUser, TriadComplianceService.DOMAIN_DATA_QUERY);
+        }
 
         if (instance.getSupportedOps() != null && !instance.getSupportedOps().trim().isEmpty()) {
             if (!instance.getSupportedOps().contains("支持查询")) {
@@ -259,13 +268,19 @@ public class SqlQueryService {
             String pwd = dbInstanceService.resolvePassword(instance);
             SqlQueryResult nosqlRes = noSqlReadOnlyQueryService.executeReadOnly(instance, dbName, sql.trim(), pwd, effTimeoutSec, effMaxRows);
             // P1: ClickHouse / MongoDB / Redis 统一字段 + JSONPath + 高敏正则脱敏兜底
+            List<DataMaskingRule> nosqlRules = Collections.emptyList();
             if (noSqlMaskingSanitizer != null) {
                 try {
-                    List<DataMaskingRule> nosqlRules = dataMaskingRuleService.listActiveRulesForInstance(instanceId);
+                    nosqlRules = dataMaskingRuleService.listActiveRulesForInstance(instanceId);
                     noSqlMaskingSanitizer.sanitizeResult(nosqlRes, nosqlRules);
                 } catch (Exception maskEx) {
                     log.warn("NoSQL masking sanitizer warning on instance {}: {}", instanceId, maskEx.getMessage());
                 }
+            }
+            if (sensitiveRowBudgetService != null && nosqlRes != null && nosqlRes.getTotalRows() > 0) {
+                String nosqlLevel = SensitiveRowBudgetService.classifySensitivityLevel(nosqlRules);
+                sensitiveRowBudgetService.checkAndConsume(currentUser, nosqlLevel, nosqlRes.getTotalRows(),
+                        instance.getId(), nosqlRes.getDatabaseName());
             }
             try {
                 QueryAuditLog auditLog = new QueryAuditLog();
@@ -330,6 +345,7 @@ public class SqlQueryService {
         List<String> columns = new ArrayList<>();
         List<Map<String, Object>> rows = new ArrayList<>();
         Map<String, String> maskedColumnsMap = new LinkedHashMap<>();
+        List<SqlMaskingResolver.ResolvedMask> appliedMasks = new ArrayList<>();
         String opType = isExplain ? "EXPLAIN" : resolveOpType(trimmedSql);
         int truncatedCellsCount = 0;
         boolean hasMore = false;
@@ -391,6 +407,9 @@ public class SqlQueryService {
                         Map<Integer, SqlMaskingResolver.ResolvedMask> resolvedMasks = isExplain
                                 ? Collections.emptyMap()
                                 : SqlMaskingResolver.resolveColumnMasks(trimmedSql, dbType, targetDb, activeRuleList, colMetas);
+                        if (!resolvedMasks.isEmpty()) {
+                            appliedMasks.addAll(resolvedMasks.values());
+                        }
 
                         int seenRows = 0;
                         while (rs.next()) {
@@ -431,6 +450,12 @@ public class SqlQueryService {
                             }
                             rows.add(row);
                         }
+                    }
+
+                    if (!isExplain && sensitiveRowBudgetService != null && !rows.isEmpty()) {
+                        String sensitivityLevel = SensitiveRowBudgetService.classifyFromResolvedMasks(appliedMasks);
+                        sensitiveRowBudgetService.checkAndConsume(currentUser, sensitivityLevel, rows.size(),
+                                instance.getId(), targetDb);
                     }
 
                     long duration = System.currentTimeMillis() - startTime;

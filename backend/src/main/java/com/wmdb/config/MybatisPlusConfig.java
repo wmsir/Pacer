@@ -39,10 +39,12 @@ public class MybatisPlusConfig {
 
             @Override
             public boolean ignoreTable(String tableName) {
-                // 用户表、基础角色表与全局唯一 AK 的 open_api_key 表不强制前置租户条件（OpenApiKeyService.listKeys 按当前租户过滤）
+                // 用户表、基础角色表、全局唯一 AK 的 open_api_key 表及平台级 KMS 密钥环表不强制前置租户条件
                 return "sys_user".equalsIgnoreCase(tableName)
                         || "sys_role".equalsIgnoreCase(tableName)
-                        || "open_api_key".equalsIgnoreCase(tableName);
+                        || "open_api_key".equalsIgnoreCase(tableName)
+                        || "kms_key_version".equalsIgnoreCase(tableName)
+                        || "kms_key_rotation_job".equalsIgnoreCase(tableName);
             }
         }));
         // 2. 物理分页插件

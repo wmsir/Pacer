@@ -207,6 +207,11 @@ const routes = [
         component: () => import('../views/TimeWindows.vue')
       },
       {
+        path: 'compliance-center',
+        name: 'ComplianceCenter',
+        component: () => import('../views/ComplianceCenter.vue')
+      },
+      {
         path: 'license',
         name: 'License',
         component: () => import('../views/License.vue')

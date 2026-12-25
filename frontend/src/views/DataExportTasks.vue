@@ -4,7 +4,7 @@
       <div>
         <h2 style="margin: 0; font-size: 20px; color: var(--c-text);">受控异步数据导出工单</h2>
         <p style="margin: 4px 0 0; font-size: 13px; color: var(--c-text-3);">
-          支持超过 1000 行的受控大数据只读导出：走审批流、强制执行动态脱敏与防公式注入转义、自动嵌入导出人水印头并 24 小时后自动销毁。
+          支持超过 1000 行的受控大数据只读导出：走审批流、强制执行动态脱敏与防公式注入转义、自动嵌入导出人明/盲双水印并封装 AES-256 加密压缩包（解压密码异道独立下发），24 小时后自动销毁。
         </p>
       </div>
       <div style="display: flex; gap: 10px;">
@@ -76,7 +76,16 @@
               size="small"
               @click="handleDownload(row)"
             >
-              下载脱敏 CSV
+              {{ row.format === 'ENCRYPTED_ZIP' ? '下载加密 ZIP' : '下载脱敏 CSV' }}
+            </el-button>
+            <el-button
+              v-if="row.status === 'COMPLETED' && row.format === 'ENCRYPTED_ZIP'"
+              link
+              type="info"
+              size="small"
+              @click="handleInspectArchiveSecurity(row)"
+            >
+              密包回执
             </el-button>
           </template>
         </el-table-column>
@@ -116,6 +125,14 @@
         <el-button type="primary" :loading="submitting" @click="submitExport">提交审批</el-button>
       </template>
     </el-dialog>
+
+    <StepUpMfaDialog
+      v-model="stepUpVisible"
+      action-code="EXPORT_DOWNLOAD"
+      action-label="受控数据导出文件下载"
+      :target-ref="pendingDownloadRow ? String(pendingDownloadRow.id) : ''"
+      @verified="handleStepUpVerified"
+    />
   </div>
 </template>
 
@@ -124,6 +141,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
+import StepUpMfaDialog from '../components/StepUpMfaDialog.vue'
 
 const userStore = useUserStore()
 const loading = ref(false)
@@ -134,6 +152,8 @@ const tasks = ref<any[]>([])
 const instances = ref<any[]>([])
 const databases = ref<string[]>([])
 const submitVisible = ref(false)
+const stepUpVisible = ref(false)
+const pendingDownloadRow = ref<any>(null)
 
 const form = reactive<{ instanceId: number | null; dbName: string; maxRows: number; sqlText: string; reason: string }>({
   instanceId: null,
@@ -221,21 +241,96 @@ const handleReject = async (row: any) => {
   } catch {}
 }
 
-const handleDownload = async (row: any) => {
+const handleDownload = async (row: any, stepUpToken?: string) => {
   try {
-    const res: any = await request.get(`/v1/data-export/${row.id}/download`, { responseType: 'blob' })
-    const blob = new Blob([res instanceof Blob ? res : res.data], { type: 'text/csv;charset=utf-8;' })
+    const headers: Record<string, string> = {}
+    if (stepUpToken) {
+      headers['X-Pacer-Step-Up'] = stepUpToken
+    }
+    const res: any = await request.get(`/v1/data-export/${row.id}/download`, {
+      responseType: 'blob',
+      headers,
+      // @ts-expect-error custom flag supported by request interceptor
+      silentError: true
+    })
+    const isZip = String(row.format || '').toUpperCase() === 'ENCRYPTED_ZIP'
+    const mime = isZip ? 'application/zip' : 'text/csv;charset=utf-8;'
+    const ext = isZip ? 'zip' : 'csv'
+    const rawBlob = res instanceof Blob ? res : res.data
+    // 若后端返回 JSON 业务错误（如 A0428 Step-Up 核验），尝试解析 Blob
+    if (rawBlob instanceof Blob && rawBlob.type.includes('application/json')) {
+      const txt = await rawBlob.text()
+      try {
+        const parsed = JSON.parse(txt)
+        if (parsed?.code === 'A0428') {
+          pendingDownloadRow.value = row
+          stepUpVisible.value = true
+          return
+        }
+        ElMessage.error(parsed?.message || '下载失败')
+        return
+      } catch {
+        // fallback continue
+      }
+    }
+    const blob = new Blob([rawBlob], { type: mime })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `pacer_export_${row.id}.csv`
+    a.download = `pacer_export_${row.id}.${ext}`
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
-  } catch {
-    ElMessage.error('下载失败，文件可能已过期或无权访问')
+    if (isZip) {
+      ElMessage.success('已开始下载 AES-256 加密压缩包，解压密码已通过企业微信/邮箱等带外通道独立发送给您')
+    }
+  } catch (err: any) {
+    const respBlob = err?.response?.data
+    if (respBlob instanceof Blob) {
+      try {
+        const txt = await respBlob.text()
+        const parsed = JSON.parse(txt)
+        if (parsed?.code === 'A0428') {
+          pendingDownloadRow.value = row
+          stepUpVisible.value = true
+          return
+        }
+        ElMessage.error(parsed?.message || '下载失败')
+        return
+      } catch {}
+    }
+    if (err?.response?.data?.code === 'A0428' || String(err?.message || '').includes('Step-Up')) {
+      pendingDownloadRow.value = row
+      stepUpVisible.value = true
+      return
+    }
+    ElMessage.error(err?.response?.data?.message || '下载失败，文件可能已过期或无权访问')
   }
+}
+
+const handleStepUpVerified = (token: string) => {
+  const row = pendingDownloadRow.value
+  pendingDownloadRow.value = null
+  if (row) {
+    void handleDownload(row, token)
+  }
+}
+
+const handleInspectArchiveSecurity = async (row: any) => {
+  try {
+    const res: any = await request.get(`/v1/data-export/${row.id}/security`)
+    const sec = res?.data
+    if (!sec) {
+      ElMessage.info('该导出任务暂无加密分发元数据记录')
+      return
+    }
+    await ElMessageBox.alert(
+      `压缩格式：${sec.archiveFormat || 'ENCRYPTED_ZIP'}\n密码投递通道：${sec.deliveryChannel || '-'}\n接收目标：${sec.deliveryTarget || '-'}\n投递状态：${sec.deliveryStatus || '-'}\n盲水印指纹：${sec.watermarkFingerprint || '-'}\n\n（注：为符合等保防泄密要求，解压密码绝不在网页端展示）`,
+      `导出工单 #${row.id} 加密分发回执`,
+      { confirmButtonText: '我知道了' }
+    )
+  } catch {}
 }
 
 const statusType = (st: string) => {

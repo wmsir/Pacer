@@ -80,6 +80,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
     children: [
       { id: '/workflow-designer', name: '流程设计与模板', description: 'BPMN 2.0 拓扑编排、排他网关条件路由与模板绑定' },
       { id: '/time-windows', name: '变更时间窗口与封网', description: '按环境或实例配置允许变更/查询时段与节假日封网日期' },
+      { id: '/compliance-center', name: '企业合规与治理中心', description: '三员分立互斥、高危二次核验、敏感行配额、盲水印溯源、SCIM 身份联动、密钥轮换与审计实时外发' },
       { id: '/ai-config', name: 'AI 模型配置', description: '主流大模型提供商（DeepSeek、通义千问、OpenAI、智谱、文心、Kimi、Ollama）与自定义大模型接入及连通自检' },
       { id: '/notification-config', name: '消息通知与告警配置', description: '企业微信工作消息 (WSDL/SOAP)、阿里钉钉群机器人、紧急电话智能语音外呼及推送频次策略配置' },
       { id: '/license', name: '授权管理', description: '查看版本、配额与到期状态，导入授权码' },
@@ -239,7 +240,8 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/dashboard',
       '/ticket-list',
       '/audit-dashboard',
-      '/data-masking'
+      '/data-masking',
+      '/compliance-center'
     ]
   },
   OPS: {

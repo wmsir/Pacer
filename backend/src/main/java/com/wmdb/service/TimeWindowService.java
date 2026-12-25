@@ -10,6 +10,8 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
@@ -34,6 +36,10 @@ public class TimeWindowService {
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm");
 
     private final TimeWindowPolicyMapper policyMapper;
+
+    @Lazy
+    @Autowired(required = false)
+    private BreakGlassService breakGlassService;
 
     @Data
     @AllArgsConstructor
@@ -107,6 +113,16 @@ public class TimeWindowService {
     }
 
     public void assertAllowed(DbInstance instance, String actionType) {
+        assertAllowed(instance, actionType, null);
+    }
+
+    public void assertAllowed(DbInstance instance, String actionType, String username) {
+        if (instance != null && breakGlassService != null && username != null && !username.isBlank()
+                && breakGlassService.hasActiveBreakGlass(username, instance.getId())) {
+            log.warn("[BreakGlass] Bypassing time window guard for user={} instance={} action={}",
+                    username, instance.getId(), actionType);
+            return;
+        }
         WindowCheckResult res = evaluateAccess(instance, actionType, LocalDateTime.now());
         if (!res.isAllowed()) {
             throw new BusinessException("A0403", res.getReason());

@@ -16,6 +16,7 @@ import com.wmdb.security.VerificationCodeStore;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -42,6 +43,9 @@ public class UserService {
     private static final Pattern PHONE_PATTERN = Pattern.compile("^1[3-9]\\d{9}$");
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$");
     private static final int MAX_PAGE_SIZE = 100;
+
+    @Autowired(required = false)
+    private TriadComplianceService triadComplianceService;
 
     private final SysUserMapper sysUserMapper;
     private final DataSource dataSource;
@@ -604,6 +608,9 @@ public class UserService {
         }
         if (user.getRole() == null || user.getRole().isEmpty()) {
             user.setRole("DEV");
+        }
+        if (triadComplianceService != null) {
+            triadComplianceService.validateRoleAssignment(user.getRole());
         }
 
         if (user.getPasswordCipher() != null && !user.getPasswordCipher().trim().isEmpty()) {

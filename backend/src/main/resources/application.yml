@@ -139,6 +139,14 @@ wmdb:
   client-backup:
     # 生产零知识企业模式可开启强制要求客户端端到端同步加密口令（pacer-encrypted-envelope）
     require-passphrase: ${WMDB_CLIENT_BACKUP_REQUIRE_PASSPHRASE:false}
+  data-dir: ${WMDB_DATA_DIR:./data}
+  export:
+    # 受控数据导出默认打包为 AES-256 加密压缩包，解压密码经带外通道发送给申请人
+    encrypt-archive: ${WMDB_EXPORT_ENCRYPT_ARCHIVE:true}
+  im:
+    callback-secret: ${WMDB_IM_CALLBACK_SECRET:}
+  scim:
+    bearer-token: ${WMDB_SCIM_BEARER_TOKEN:}
   ai:
     sanitize-sql-literals: ${WMDB_AI_SANITIZE_SQL_LITERALS:true}
     private-endpoint-only: ${WMDB_AI_PRIVATE_ENDPOINT_ONLY:false}

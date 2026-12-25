@@ -45,6 +45,9 @@ public class AuditChainService {
     private final SqlAuditLogMapper sqlAuditLogMapper;
     private final JdbcTemplate jdbcTemplate;
 
+    @Autowired(required = false)
+    private SiemAuditExporter siemAuditExporter;
+
     @org.springframework.beans.factory.annotation.Value("${spring.flyway.enabled:true}")
     private boolean flywayEnabled = true;
 
@@ -106,6 +109,9 @@ public class AuditChainService {
             record.setCreatedAt(Date.from(now));
 
             sqlAuditLogMapper.insert(record);
+            if (siemAuditExporter != null) {
+                siemAuditExporter.publishAsync(record);
+            }
             return record;
         } catch (Exception e) {
             log.error("[AuditChain] 追加防篡改审计日志失败 (ticketId={}): {}", ticketId, e.getMessage());

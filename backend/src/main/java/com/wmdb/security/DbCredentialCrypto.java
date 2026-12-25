@@ -2,6 +2,7 @@ package com.wmdb.security;
 
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
@@ -54,6 +55,9 @@ public class DbCredentialCrypto {
 
     private byte[] aes256KeyBytes;
     private String effectiveKeyString;
+
+    @Autowired(required = false)
+    private KmsKeyRing kmsKeyRing;
 
     public DbCredentialCrypto(Environment environment) {
         this.environment = environment;
@@ -131,6 +135,9 @@ public class DbCredentialCrypto {
         if (plaintext == null || plaintext.isEmpty()) {
             return "";
         }
+        if (kmsKeyRing != null && kmsKeyRing.hasVersionedKey()) {
+            return kmsKeyRing.encryptVersioned(plaintext);
+        }
         if (aes256KeyBytes == null) {
             throw new IllegalStateException("Database credential encryption key is not initialized");
         }
@@ -155,6 +162,9 @@ public class DbCredentialCrypto {
     public String decrypt(String cipherText) {
         if (cipherText == null || cipherText.isEmpty()) {
             return "";
+        }
+        if (cipherText.startsWith(KmsKeyRing.VERSIONED_PREFIX) && kmsKeyRing != null) {
+            return kmsKeyRing.decryptVersioned(cipherText);
         }
         if (cipherText.startsWith(GCM_PREFIX)) {
             if (aes256KeyBytes == null) {

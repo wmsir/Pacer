@@ -6,10 +6,12 @@ import com.wmdb.config.TenantContextHolder;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.DataExportTaskMapper;
 import com.wmdb.mapper.DbInstanceMapper;
+import com.wmdb.mapper.SysUserMapper;
 import com.wmdb.model.DataExportTask;
 import com.wmdb.model.DataMaskingRule;
 import com.wmdb.model.DbInstance;
 import com.wmdb.model.SysUser;
+import com.wmdb.security.BlindWatermarkCodec;
 import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.wmdb.security.PrivilegeGuard;
 import lombok.RequiredArgsConstructor;
@@ -61,6 +63,12 @@ public class DataExportService {
     @Lazy
     @Autowired(required = false)
     private DataExportService selfProxy;
+
+    @Autowired(required = false)
+    private ExportArchiveCryptoService exportArchiveCryptoService;
+
+    @Autowired(required = false)
+    private SysUserMapper sysUserMapper;
 
     @Value("${wmdb.data-dir:./data}")
     private String dataDir = "./data";
@@ -247,6 +255,10 @@ public class DataExportService {
 
             long rowCount = 0L;
             int maxRows = task.getMaxRows() != null && task.getMaxRows() > 0 ? Math.min(task.getMaxRows(), HARD_MAX_EXPORT_ROWS) : 50_000;
+            long wmEpoch = java.time.Instant.now().getEpochSecond();
+            String wmTag = "export_" + taskId;
+            String wmFingerprint = BlindWatermarkCodec.fingerprint(
+                    task.getApplicantUsername(), task.getTenantId(), wmEpoch, wmTag);
 
             try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, 120);
                  Statement stmt = conn.createStatement();
@@ -258,9 +270,10 @@ public class DataExportService {
                 stmt.setMaxRows(maxRows);
                 stmt.setQueryTimeout(120);
 
-                // UTF-8 BOM + 不可抵赖数据防泄密水印注释头
+                // UTF-8 BOM + 不可抵赖数据防泄密明/盲双水印注释头
                 writer.write('\uFEFF');
-                writer.write(buildWatermarkHeader(task));
+                writer.write(BlindWatermarkCodec.embedInText(
+                        buildWatermarkHeader(task), task.getApplicantUsername(), task.getTenantId(), wmEpoch, wmTag));
 
                 try (ResultSet rs = stmt.executeQuery(trimmedSql)) {
                     ResultSetMetaData md = rs.getMetaData();
@@ -306,6 +319,16 @@ public class DataExportService {
                         rowCount++;
                     }
                 }
+            }
+
+            if (exportArchiveCryptoService != null && exportArchiveCryptoService.isEncryptArchiveEnabled()) {
+                SysUser applicant = sysUserMapper != null
+                        ? sysUserMapper.selectOne(new QueryWrapper<SysUser>().eq("username", task.getApplicantUsername()).last("LIMIT 1"))
+                        : null;
+                ExportArchiveCryptoService.ArchiveResult archiveRes =
+                        exportArchiveCryptoService.packageAndDeliverPassword(task, outFile, applicant, wmFingerprint);
+                outFile = archiveRes.getZipPath();
+                task.setFormat(archiveRes.getArchiveFormat());
             }
 
             long sizeBytes = Files.size(outFile);

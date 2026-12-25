@@ -8,6 +8,7 @@ import com.wmdb.model.SqlTicket;
 import com.wmdb.model.SqlTicketDetail;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.SqlQueryService;
+import com.wmdb.service.StepUpMfaService;
 import com.wmdb.service.StorageService;
 import com.wmdb.service.TicketService;
 import io.minio.GetPresignedObjectUrlArgs;
@@ -16,6 +17,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
@@ -43,6 +45,15 @@ public class TicketController {
     private final SqlQueryService sqlQueryService;
     private final PrivilegeGuard privilegeGuard;
     private final StorageService storageService;
+
+    @Autowired(required = false)
+    private StepUpMfaService stepUpMfaService;
+
+    @Autowired(required = false)
+    private com.wmdb.mapper.SqlTicketMapper sqlTicketMapper;
+
+    @Autowired(required = false)
+    private com.wmdb.mapper.SqlTicketDetailMapper sqlTicketDetailMapper;
 
     public TicketController(TicketService ticketService, SqlQueryService sqlQueryService,
                             PrivilegeGuard privilegeGuard, StorageService storageService) {
@@ -140,9 +151,12 @@ public class TicketController {
      */
     @Operation(summary = "审批通过工单", description = "支持选择三种执行模式：IMMEDIATE(立即执行)、SCHEDULED(定时执行)、MANUAL_DBA(转DBA工具手工执行)")
     @PostMapping("/{id}/approve")
-    public Result<com.wmdb.service.AsyncTicketExecutor.ExecutionResult> approveTicket(@PathVariable("id") Long id,
-                                                                                      @RequestBody(required = false) ApprovalActionRequest request) {
-        privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "DEV_LEAD", "LEAD", "AUDITOR");
+    public Result<com.wmdb.service.AsyncTicketExecutor.ExecutionResult> approveTicket(
+            @PathVariable("id") Long id,
+            @RequestBody(required = false) ApprovalActionRequest request,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
+        com.wmdb.model.SysUser operator = privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA", "DEV_LEAD", "LEAD", "AUDITOR");
+        requireStepUpIfDangerousDdl(id, operator, stepUpToken);
         String operatorIdCard = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
         String executionMode = (request != null && request.getExecutionMode() != null) ? request.getExecutionMode() : "IMMEDIATE";
         String scheduledTime = (request != null) ? request.getScheduledTime() : null;
@@ -179,11 +193,38 @@ public class TicketController {
      */
     @Operation(summary = "立即触发执行", description = "针对定时执行或等待中的工单，管理员/DBA 可手动提前立即触发流式执行")
     @PostMapping("/{id}/execute-now")
-    public Result<com.wmdb.service.AsyncTicketExecutor.ExecutionResult> executeNow(@PathVariable("id") Long id) {
-        privilegeGuard.requireAdminOrDba();
+    public Result<com.wmdb.service.AsyncTicketExecutor.ExecutionResult> executeNow(
+            @PathVariable("id") Long id,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
+        com.wmdb.model.SysUser operator = privilegeGuard.requireAdminOrDba();
+        requireStepUpIfDangerousDdl(id, operator, stepUpToken);
         String operatorIdCard = (String) SecurityContextHolder.getContext().getAuthentication().getPrincipal();
         com.wmdb.service.AsyncTicketExecutor.ExecutionResult result = ticketService.executeNow(id, operatorIdCard);
         return Result.success(result);
+    }
+
+    private void requireStepUpIfDangerousDdl(Long ticketId, com.wmdb.model.SysUser operator, String stepUpToken) {
+        if (stepUpMfaService == null || ticketId == null) return;
+        boolean dangerous = false;
+        if (sqlTicketMapper != null) {
+            SqlTicket t = sqlTicketMapper.selectById(ticketId);
+            if (t != null && t.getRiskLevel() != null) {
+                String r = t.getRiskLevel().trim().toUpperCase(java.util.Locale.ROOT);
+                if ("HIGH".equals(r) || "CRITICAL".equals(r)) dangerous = true;
+            }
+        }
+        if (!dangerous && sqlTicketDetailMapper != null) {
+            SqlTicketDetail d = sqlTicketDetailMapper.selectOne(
+                    new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<SqlTicketDetail>()
+                            .eq("ticket_id", ticketId).last("LIMIT 1"));
+            if (d != null && d.getSqlText() != null) {
+                String up = d.getSqlText().toUpperCase(java.util.Locale.ROOT);
+                if (up.contains("DROP ") || up.contains("TRUNCATE ")) dangerous = true;
+            }
+        }
+        if (dangerous) {
+            stepUpMfaService.requireStepUpIfEnabled(operator, StepUpMfaService.ACTION_DANGEROUS_DDL, String.valueOf(ticketId), stepUpToken);
+        }
     }
 
     @Operation(summary = "实时取消正在执行中的 SQL 工单 (S2 / F8)")

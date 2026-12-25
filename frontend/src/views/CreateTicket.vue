@@ -834,7 +834,16 @@
                 <span class="badge-num">2</span>
                 <span class="badge-title">SQL 执行脚本编辑与上传</span>
               </div>
-              <div class="editor-header-actions">
+              <div class="editor-header-actions" style="display: flex; align-items: center; gap: 8px;">
+                <el-button
+                  size="small"
+                  type="danger"
+                  plain
+                  :icon="Warning"
+                  @click="breakGlassVisible = true"
+                >
+                  应急破窗通道
+                </el-button>
                 <el-button
                   size="small"
                   :type="isSqlFullscreen ? 'warning' : 'primary'"
@@ -874,8 +883,23 @@
                 :instance-id="form.instanceId"
                 :db-name="form.dbName"
               />
+              <MixedScriptSplitBanner
+                :sql-text="form.sqlText"
+                :instance-id="form.instanceId ? Number(form.instanceId) : null"
+                :db-name="form.dbName"
+                @apply-segment="handleApplySplitSegment"
+                @split-submitted="handleSplitTicketsSubmitted"
+              />
               <AuditRuleViolationsPanel :report="ruleAuditReport" />
             </div>
+
+            <BreakGlassModal
+              v-model="breakGlassVisible"
+              :instance-id="form.instanceId ? Number(form.instanceId) : null"
+              :instance-name="currentSelectedInstance?.name || ''"
+              :db-name="form.dbName"
+              @activated="handleBreakGlassActivated"
+            />
 
             <SqlChangeWizardModal
               v-model:visible="ddlWizardVisible"
@@ -1238,10 +1262,27 @@ import { useUserStore } from '../store/user'
 import { capSqlForStorage, getScopedSqlStorageKey } from '../utils/sqlCompletionCache'
 import SqlChangeWizardModal from '../components/SqlChangeWizardModal.vue'
 import AuditRuleViolationsPanel, { type AuditRuleReport } from '../components/AuditRuleViolationsPanel.vue'
+import MixedScriptSplitBanner from '../components/MixedScriptSplitBanner.vue'
+import BreakGlassModal from '../components/BreakGlassModal.vue'
 
 const ddlWizardVisible = ref(false)
+const breakGlassVisible = ref(false)
 const ruleAuditLoading = ref(false)
 const ruleAuditReport = ref<AuditRuleReport | null>(null)
+
+const handleApplySplitSegment = (sql: string) => {
+  form.value.sqlText = sql
+  ElMessage.success('已切换为所选独立事务分段 SQL，请核对后提交')
+}
+
+const handleSplitTicketsSubmitted = (tickets: any[]) => {
+  ElMessage.success(`已按事务边界成功拆分为 ${Array.isArray(tickets) ? tickets.length : 0} 个有序关联子工单`)
+  router.push('/ticket-list')
+}
+
+const handleBreakGlassActivated = () => {
+  ElMessage.warning('双人应急破窗通道已激活，当前封网窗口将临时放行，请务必在 24 小时内完成事后补审归档')
+}
 
 const handleApplyWizardSql = ({ sql, mode }: { sql: string; mode: 'append' | 'replace' }) => {
   if (mode === 'replace' || !form.value.sqlText.trim()) {

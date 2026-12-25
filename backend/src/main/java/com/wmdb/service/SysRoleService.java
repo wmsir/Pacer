@@ -14,6 +14,7 @@ import com.wmdb.model.SysUserDTO;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -43,6 +44,9 @@ public class SysRoleService {
     private final UserDisplayNameService userDisplayNameService;
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
+
+    @Autowired(required = false)
+    private TriadComplianceService triadComplianceService;
 
     public static final String PERM_ALL = "[\"*\"]";
     public static final String PERM_DBA = "[\"/dashboard\",\"/ticket-list\",\"/ticket-create\",\"/batch-release\",\"/ai-sql-review\",\"/sql-audit-rules\",\"/data-query\",\"/query-access\",\"/data-export\",\"/data-masking\",\"/audit-dashboard\",\"/instance-list\",\"/instance-sessions\",\"/slow-query\",\"/instance-databases\",\"/instance-accounts\",\"/instance-params\",\"/schema-compare\",\"/resource-group-list\",\"/workflow-designer\",\"/time-windows\"]";
@@ -296,6 +300,9 @@ public class SysRoleService {
             List<String> roles = new ArrayList<>(userDisplayNameService.parseRoles(user.getRole()));
             if (!roles.contains(safeCode)) {
                 roles.add(safeCode);
+                if (triadComplianceService != null) {
+                    triadComplianceService.validateRoleAssignment(String.join(",", roles));
+                }
                 try {
                     user.setRole(objectMapper.writeValueAsString(roles));
                 } catch (Exception e) {

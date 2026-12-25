@@ -2,10 +2,14 @@ package com.wmdb.controller;
 
 import com.wmdb.common.Result;
 import com.wmdb.model.DataExportTask;
+import com.wmdb.model.ExportArchiveSecurity;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.DataExportService;
+import com.wmdb.service.ExportArchiveCryptoService;
+import com.wmdb.service.StepUpMfaService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
@@ -15,6 +19,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -27,6 +32,12 @@ public class DataExportController {
 
     private final DataExportService dataExportService;
     private final PrivilegeGuard privilegeGuard;
+
+    @Autowired(required = false)
+    private ExportArchiveCryptoService exportArchiveCryptoService;
+
+    @Autowired(required = false)
+    private StepUpMfaService stepUpMfaService;
 
     @GetMapping
     public Result<List<DataExportTask>> list(
@@ -62,12 +73,32 @@ public class DataExportController {
     }
 
     @GetMapping("/{id}/download")
-    public ResponseEntity<Resource> download(@PathVariable Long id) {
+    public ResponseEntity<Resource> download(
+            @PathVariable Long id,
+            @RequestHeader(value = StepUpMfaService.HEADER_STEP_UP_TOKEN, required = false) String stepUpToken) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
+        if (stepUpMfaService != null) {
+            stepUpMfaService.requireStepUpIfEnabled(user, StepUpMfaService.ACTION_EXPORT_DOWNLOAD, String.valueOf(id), stepUpToken);
+        }
         Path file = dataExportService.resolveDownloadFile(id, user);
+        String fname = file.getFileName().toString();
+        MediaType mediaType = fname.toLowerCase(Locale.ROOT).endsWith(".zip")
+                ? MediaType.parseMediaType("application/zip")
+                : MediaType.parseMediaType("text/csv; charset=UTF-8");
         return ResponseEntity.ok()
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + file.getFileName().toString() + "\"")
-                .contentType(MediaType.parseMediaType("text/csv; charset=UTF-8"))
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + fname + "\"")
+                .contentType(mediaType)
                 .body(new FileSystemResource(file));
+    }
+
+    @GetMapping("/{id}/security")
+    public Result<ExportArchiveSecurity> getArchiveSecurity(@PathVariable Long id) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        // 复用权限核验（仅本人或管理员/DBA/审计员可查看带外加密分发元数据，绝不返回明文密码）
+        dataExportService.resolveDownloadFile(id, user);
+        if (exportArchiveCryptoService == null) {
+            return Result.success(null);
+        }
+        return Result.success(exportArchiveCryptoService.getSecurityRecord(id).orElse(null));
     }
 }
