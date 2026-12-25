@@ -1301,7 +1301,7 @@ impl PacerClient {
     /// Lists databases for a managed instance via enterprise gateway (`GET /api/v1/desktop/managed/instances/{id}/databases`).
     pub async fn managed_list_databases(&self, id: i64) -> CoreResult<Vec<String>> {
         match self
-            .send_json_with_refresh::<serde_json::Value, _>(|| {
+            .send_json_with_refresh::<Vec<serde_json::Value>, _>(|| {
                 self.prepare(
                     Method::GET,
                     &format!("/api/v1/desktop/managed/instances/{id}/databases"),
@@ -1323,7 +1323,7 @@ impl PacerClient {
     ) -> CoreResult<Vec<BTreeMap<String, serde_json::Value>>> {
         let encoded_db = validate_path_segment(db_name, "database name")?;
         match self
-            .send_json_with_refresh::<serde_json::Value, _>(|| {
+            .send_json_with_refresh::<Vec<serde_json::Value>, _>(|| {
                 self.prepare(
                     Method::GET,
                     &format!("/api/v1/desktop/managed/instances/{id}/databases/{encoded_db}/tables"),
@@ -1347,7 +1347,7 @@ impl PacerClient {
         let encoded_db = validate_path_segment(db_name, "database name")?;
         let encoded_table = validate_path_segment(table_name, "table name")?;
         match self
-            .send_json_with_refresh::<serde_json::Value, _>(|| {
+            .send_json_with_refresh::<Vec<serde_json::Value>, _>(|| {
                 self.prepare(
                     Method::GET,
                     &format!(
