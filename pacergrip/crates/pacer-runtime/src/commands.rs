@@ -6769,7 +6769,8 @@ pub async fn check_app_update_cmd(
 }
 
 pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || crate::updater::open_external_url(&url))
+    let resolved = crate::updater::resolve_client_update_download_url(&url).await;
+    tokio::task::spawn_blocking(move || crate::updater::open_external_url(&resolved))
         .await
         .map_err(|e| e.to_string())?
 }

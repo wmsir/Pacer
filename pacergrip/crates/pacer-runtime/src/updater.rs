@@ -69,6 +69,13 @@ struct ServerCheckData {
 }
 
 #[derive(Debug, Deserialize)]
+struct OfficialManifestAsset {
+    name: Option<String>,
+    url: Option<String>,
+    browser_download_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct OfficialManifestPayload {
     version: Option<String>,
     tag_name: Option<String>,
@@ -76,6 +83,77 @@ struct OfficialManifestPayload {
     notes: Option<String>,
     published_at: Option<String>,
     pub_date: Option<String>,
+    #[serde(default)]
+    assets: Vec<OfficialManifestAsset>,
+}
+
+fn is_running_portable_exe() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let name = exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.contains("portable") {
+                return true;
+            }
+            if let Some(dir) = exe.parent() {
+                if dir.join("portable.flag").is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn pick_pacer_manifest_asset_url(assets: &[OfficialManifestAsset]) -> Option<String> {
+    let os = current_platform_os();
+    let arch = std::env::consts::ARCH;
+    let portable = is_running_portable_exe();
+    let mut best: Option<&OfficialManifestAsset> = None;
+    for a in assets {
+        let name = a.name.as_deref().unwrap_or("").to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let matched = match os {
+            "windows" => {
+                if portable {
+                    name.contains("portable") && name.ends_with(".exe")
+                } else {
+                    name.contains("setup") && name.ends_with(".exe")
+                }
+            }
+            "macos" => {
+                if arch == "aarch64" {
+                    (name.contains("aarch64") || name.contains("arm64")) && name.ends_with(".dmg")
+                } else {
+                    (name.contains("x64") || name.contains("x86_64")) && name.ends_with(".dmg")
+                }
+            }
+            "harmonyos" => name.ends_with(".hap"),
+            _ => false,
+        };
+        if matched {
+            best = Some(a);
+            break;
+        }
+    }
+    let chosen = best?;
+    let raw = chosen
+        .browser_download_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| chosen.url.as_deref().filter(|s| !s.trim().is_empty()))?;
+    let full = if raw.starts_with('/') {
+        format!("https://fwpt.cn{raw}")
+    } else {
+        raw.to_string()
+    };
+    validate_external_download_url(&full).ok()
 }
 
 fn current_platform_os() -> &'static str {
@@ -139,6 +217,11 @@ async fn query_server_check_update(
         .post(&endpoint)
         .header("Accept", "application/json")
         .header("User-Agent", user_agent)
+        .header("X-FWPT-Client-App", "pacer")
+        .header("X-FWPT-Client-Version", &payload.version)
+        .header("X-FWPT-Client-Platform", &payload.os)
+        .header("X-FWPT-Client-Arch", &payload.arch)
+        .header("X-FWPT-Client-Intent", "self-update")
         .json(payload)
         .send()
         .await
@@ -175,6 +258,11 @@ async fn query_official_manifest_fallback(
         .get(OFFICIAL_MANIFEST_URL)
         .header("Accept", "application/json")
         .header("User-Agent", user_agent)
+        .header("X-FWPT-Client-App", "pacer")
+        .header("X-FWPT-Client-Version", current_version)
+        .header("X-FWPT-Client-Platform", current_platform_os())
+        .header("X-FWPT-Client-Arch", std::env::consts::ARCH)
+        .header("X-FWPT-Client-Intent", "self-update")
         .send()
         .await
         .map_err(|e| format!("请求官方更新清单失败: {e}"))?;
@@ -280,10 +368,21 @@ pub async fn check_app_update(
                 min_version != "0.0.0"
                     && compare_semver(&current_version, &min_version) == std::cmp::Ordering::Less
             });
-            let download_url = data
+            let server_download_url = data
                 .download_url
                 .filter(|u| !u.trim().is_empty() && validate_external_download_url(u).is_ok())
                 .unwrap_or_else(|| OFFICIAL_DOWNLOAD_PAGE_URL.to_string());
+            let download_url = if has_update
+                && !server_download_url.contains("/downloads/pacer/")
+            {
+                match query_official_manifest_fallback(&current_version).await {
+                    Ok(manifest) => pick_pacer_manifest_asset_url(&manifest.assets)
+                        .unwrap_or(server_download_url),
+                    Err(_) => server_download_url,
+                }
+            } else {
+                server_download_url
+            };
 
             UpdateCheckResultDto {
                 current_version,
@@ -313,9 +412,12 @@ pub async fn check_app_update(
                     .unwrap_or("");
                 let latest_version = normalize_version_str(raw_ver);
                 let has_update = is_update_available(&current_version, &latest_version);
-                let download_url = manifest
-                    .download_url
-                    .filter(|u| !u.trim().is_empty() && validate_external_download_url(u).is_ok())
+                let download_url = pick_pacer_manifest_asset_url(&manifest.assets)
+                    .or_else(|| {
+                        manifest
+                            .download_url
+                            .filter(|u| !u.trim().is_empty() && validate_external_download_url(u).is_ok())
+                    })
                     .unwrap_or_else(|| OFFICIAL_DOWNLOAD_PAGE_URL.to_string());
                 let notes = manifest
                     .notes
@@ -363,6 +465,65 @@ pub async fn check_app_update(
             },
         },
     }
+}
+
+/// Exchanges a direct `https://fwpt.cn/downloads/pacer/...` installer URL for a short-lived,
+/// IP-bound client self-update download URL using only local software identity (no user login needed).
+pub async fn resolve_client_update_download_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let path = if let Some(rest) = trimmed.strip_prefix("https://fwpt.cn") {
+        rest.split(['?', '#']).next().unwrap_or("")
+    } else if let Some(rest) = trimmed.strip_prefix("https://www.fwpt.cn") {
+        rest.split(['?', '#']).next().unwrap_or("")
+    } else {
+        return trimmed.to_string();
+    };
+    if !path.starts_with("/downloads/pacer/")
+        || path.ends_with("/latest.json")
+        || path.ends_with("/SHA256SUMS.txt")
+    {
+        return trimmed.to_string();
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let os_name = current_platform_os();
+    let arch = std::env::consts::ARCH;
+    let ticket_url = "https://fwpt.cn/api/v1/downloads/client-update-ticket";
+    let Ok(client) = build_http_client(ticket_url) else {
+        return trimmed.to_string();
+    };
+    let body = serde_json::json!({
+        "app": "pacer",
+        "version": current,
+        "platform": os_name,
+        "arch": arch,
+        "path": path,
+    });
+    if let Ok(resp) = client
+        .post(ticket_url)
+        .header("Accept", "application/json")
+        .header("User-Agent", format!("Pacer-Desktop/{current} ({os_name}; {arch})"))
+        .header("X-FWPT-Client-App", "pacer")
+        .header("X-FWPT-Client-Version", current)
+        .header("X-FWPT-Client-Platform", os_name)
+        .header("X-FWPT-Client-Arch", arch)
+        .header("X-FWPT-Client-Intent", "self-update")
+        .json(&body)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(bytes) = read_bounded_body(resp, 64 * 1024).await {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(dl) = v.pointer("/data/download_url").and_then(|x| x.as_str()) {
+                        if dl.starts_with("https://fwpt.cn/") {
+                            return dl.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn open_external_url(url: &str) -> Result<(), String> {

@@ -197,7 +197,7 @@ wmdb:
     sender-name: ${WMDB_MAIL_SENDER_NAME:稳骥 Pacer 平台通知}
     enabled: ${WMDB_MAIL_ENABLED:true}
   client:
-    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.19}
+    latest-version: ${WMDB_CLIENT_LATEST_VERSION:0.10.20}
     min-version: ${WMDB_CLIENT_MIN_VERSION:0.0.0}
     download-url: ${WMDB_CLIENT_DOWNLOAD_URL:https://fwpt.cn/pacer/guide#desktop-ide}
     github-repo: ${WMDB_CLIENT_GITHUB_REPO:wmsir/Pacer}
