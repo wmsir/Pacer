@@ -9,7 +9,6 @@ import {
   ref,
   shallowReactive,
   shallowRef,
-  triggerRef,
   watch,
 } from 'vue';
 import { initLocaleFromHost, SUPPORTED_LOCALES, useI18n } from './i18n';
@@ -901,6 +900,21 @@ function setEditorCollapsed(collapsed: boolean) {
 function openServiceTab(tab: 'result' | 'output' | 'ddl' | 'history' | 'problems') {
   activeServiceTab.value = tab;
   setBottomVisible(true);
+  if (isPhoneViewport.value) {
+    mobilePane.value = 'results';
+  }
+}
+
+function handleClickServicesStripeButton() {
+  if (!bottomVisible.value) {
+    openServiceTab('result');
+    return;
+  }
+  if (activeServiceTab.value !== 'result' && activeServiceTab.value !== 'output') {
+    activeServiceTab.value = 'result';
+    return;
+  }
+  setBottomVisible(false);
 }
 
 function handleSelectServiceTab(tab: 'result' | 'output' | 'ddl' | 'history' | 'problems') {
@@ -2943,27 +2957,26 @@ function pushProjectLog(opts: {
   const defaultPid = projects.value[0]?.id || 'default-project';
   const pid = opts.projectId || (opts.profileId ? activeProjectId.value : defaultPid) || defaultPid;
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  consoleLogs.value.push(
-    markRaw({
-      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: ts,
-      projectId: pid,
-      profileId: opts.profileId,
-      profileName: opts.profileName,
-      dbName: opts.dbName,
-      level: opts.level,
-      summary: opts.summary,
-      detail: opts.detail,
-      durationMs: opts.durationMs,
-      sourceTabId: opts.sourceTabId,
-      errorFrom: opts.errorFrom,
-      errorTo: opts.errorTo,
-    }),
-  );
-  if (consoleLogs.value.length > 1200) {
-    consoleLogs.value.splice(0, consoleLogs.value.length - 1200);
-  }
-  triggerRef(consoleLogs);
+  const entry = markRaw({
+    id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: ts,
+    projectId: pid,
+    profileId: opts.profileId,
+    profileName: opts.profileName,
+    dbName: opts.dbName,
+    level: opts.level,
+    summary: opts.summary,
+    detail: opts.detail,
+    durationMs: opts.durationMs,
+    sourceTabId: opts.sourceTabId,
+    errorFrom: opts.errorFrom,
+    errorTo: opts.errorTo,
+  });
+  // Always replace the array reference on shallowRef so child props (ResultGrid)
+  // detect the prop change via Object.is and invalidate computed log lists/counts.
+  const prev = consoleLogs.value;
+  consoleLogs.value =
+    prev.length >= 1200 ? [...prev.slice(prev.length - 1199), entry] : [...prev, entry];
 }
 
 function appendLog(line: string, level: ConsoleLogEntry['level'] = 'info', profileName = 'Pacer') {
@@ -4960,6 +4973,7 @@ async function handleRunLocalSqlFile(profile: ConnectionProfile, dbName: string)
   busy.value = true;
   queryExecuting.value = true;
   const queryId = startQueryTimer();
+  openServiceTab('output');
   setStatus(`正在服务端流式执行脚本 ${fileName}...`);
   pushProjectLog({
     projectId: profile.projectId,
@@ -5180,6 +5194,10 @@ function handleJumpStructureFromTool(profileId: string, dbName: string, tableNam
 // ==================== SQL Execution Engine (with High-Risk Guard) ====================
 
 async function runActiveEditor(runAll: boolean) {
+  if (queryExecuting.value) {
+    setStatus('当前已有查询正在执行，请稍候或先点击停止');
+    return;
+  }
   const tab = activeTab.value;
   if (!tab) return;
   const prof = activeProfile.value;
@@ -5191,6 +5209,10 @@ async function runActiveEditor(runAll: boolean) {
 }
 
 async function runSplitEditor(runAll: boolean) {
+  if (queryExecuting.value) {
+    setStatus('当前已有查询正在执行，请稍候或先点击停止');
+    return;
+  }
   const tab = splitTab.value;
   if (!tab) return;
   const prof = connections.value.find((c) => c.id === tab.profileId) ?? activeProfile.value;
@@ -5205,6 +5227,10 @@ async function handleRunGutterStatement(
   targetTab: EditorTab | null | undefined,
   payload: { sql: string; from: number; to: number },
 ) {
+  if (queryExecuting.value) {
+    setStatus('当前已有查询正在执行，请稍候或先点击停止');
+    return;
+  }
   if (!targetTab) return;
   const prof =
     connections.value.find((c) => c.id === targetTab.profileId) ?? activeProfile.value;
@@ -5227,18 +5253,31 @@ async function executeEditorTabSource(tab: EditorTab, prof: ConnectionProfile, r
   // 1. Selected text ALWAYS has highest priority (works in .md, .sql, .txt!)
   const selected = tab.cursor.selectedText.trim();
   if (!runAll && selected) {
-    const stmts = isRedis ? splitRedisCommands(selected) : [selected];
-    const approxIdx = tab.content.indexOf(selected);
-    await runStatementsWithGuard(
-      stmts.length > 0 ? stmts : [selected],
-      isRedis ? '选中 Redis 命令' : '选中 SQL',
-      prof,
-      tab.dbName,
-      false,
-      approxIdx >= 0
-        ? { tabId: tab.id, offsets: [approxIdx], docLength: tab.content.length }
-        : undefined,
-    );
+    const approxIdx = Math.max(0, tab.content.indexOf(selected));
+    if (isRedis) {
+      const stmts = splitRedisCommands(selected);
+      await runStatementsWithGuard(
+        stmts.length > 0 ? stmts : [selected],
+        '选中 Redis 命令',
+        prof,
+        tab.dbName,
+        false,
+        { tabId: tab.id, offsets: [approxIdx], docLength: tab.content.length },
+      );
+      return;
+    }
+    const localRanges = splitSqlStatementsWithRanges(selected, {
+      engineKey: engineKeyOf(prof),
+      fileKind: tab.fileKind,
+    });
+    const stmts = localRanges.length > 0 ? localRanges.map((r) => r.sql) : [selected];
+    const offsets =
+      localRanges.length > 0 ? localRanges.map((r) => approxIdx + r.from) : [approxIdx];
+    await runStatementsWithGuard(stmts, '选中 SQL', prof, tab.dbName, false, {
+      tabId: tab.id,
+      offsets,
+      docLength: tab.content.length,
+    });
     return;
   }
 
@@ -5953,6 +5992,9 @@ async function executeStatementsBatch(
           if (errorDiag && !errorDiagnosticByTab[sourceTrack.tabId]) {
             errorDiagnosticByTab[sourceTrack.tabId] = errorDiag;
           }
+          item.errorSourceTabId = sourceTrack.tabId;
+          item.errorFrom = errorDiag?.from ?? stmtFrom;
+          item.errorTo = errorDiag?.to ?? stmtFrom;
         }
         pushProjectLog({
           projectId: targetProjectId,
@@ -5995,7 +6037,7 @@ async function executeStatementsBatch(
       resultGridRef.value?.pruneTabState(resultTabs.value.map((r) => r.id));
       const focusTab = newTabs.find((t) => t.id === firstFailedTabId) ?? newTabs[0];
       activeResultTabId.value = focusTab.id;
-      openServiceTab(lastError && focusTab.columns.length === 0 ? 'output' : 'result');
+      openServiceTab('result');
     }
 
     if (lastError) {
@@ -6050,7 +6092,40 @@ async function executeStatementsBatch(
       summary: 'SQL 执行异常',
       detail: msg,
     });
-    openServiceTab('output');
+    const failedTabId = `res-err-${Date.now()}`;
+    const failedItem: ResultTabItem = {
+      id: failedTabId,
+      title: label,
+      sql: statements.join(';\n'),
+      profileId: profile.id,
+      profileName: profile.name,
+      profileEnv: profile.env,
+      engineKey,
+      dbName,
+      readOnly: true,
+      sourceTable: null,
+      availableTables: [],
+      primaryKeys: [],
+      columns: markRaw([]),
+      rows: markRaw([]),
+      summary: {
+        success: false,
+        database: dbName || '',
+        totalRows: 0,
+        affectedRows: null,
+        isDmlOrDdl: false,
+        durationMs: queryElapsedMs.value,
+        maskedColumns: {},
+        errorMessage: msg,
+      },
+      errorSourceTabId: sourceTrack?.tabId,
+      errorFrom: sourceTrack?.offsets[0],
+      errorTo: sourceTrack?.offsets[0],
+    };
+    resultTabs.value = mergeResultTabsWithPins([...newTabs, failedItem]);
+    resultGridRef.value?.pruneTabState(resultTabs.value.map((r) => r.id));
+    activeResultTabId.value = failedTabId;
+    openServiceTab('result');
     setStatus(`执行 SQL 出错: ${msg}`, true);
   } finally {
     stopQueryTimer();
@@ -6085,6 +6160,7 @@ async function handleServerQueryPage(
   busy.value = true;
   queryExecuting.value = true;
   const queryId = startQueryTimer();
+  openServiceTab('result');
   try {
     const rawCols: string[] = [];
     const rawRows: Record<string, unknown>[] = [];
@@ -6145,6 +6221,7 @@ async function handleServerCountRows(tab: ResultTabItem) {
     whereClause: tab.serverWhere,
   });
   busy.value = true;
+  openServiceTab('result');
   try {
     const rows: Record<string, unknown>[] = [];
     const summary = await executeSql(prof.id, tab.dbName || null, countSql, 5, (chunk) => {
@@ -6502,9 +6579,7 @@ async function runGridSqlExecution(
     }
 
     if (failedErr) {
-      if (!opts?.onDone) {
-        openServiceTab('output');
-      }
+      showToast(`数据修改失败: ${failedErr}`, 'error');
       setStatus(`数据修改失败: ${failedErr}`, true);
       opts?.onDone?.(false, failedErr);
     } else {
@@ -6545,6 +6620,7 @@ async function runGridSqlExecution(
           targetTab.columns = markRaw(refreshedCols.length > 0 ? refreshedCols : targetTab.columns);
           targetTab.rows = markRaw(refreshedRows);
           targetTab.summary = summary;
+          openServiceTab('result');
         }
       }
       recordNonProdDirectChangeInBackground(
@@ -6569,9 +6645,7 @@ async function runGridSqlExecution(
       summary: '结果集修改提交异常',
       detail: msg,
     });
-    if (!opts?.onDone) {
-      openServiceTab('output');
-    }
+    showToast(`数据修改异常: ${msg}`, 'error');
     setStatus(`数据修改异常: ${msg}`, true);
     opts?.onDone?.(false, msg);
   } finally {
@@ -6763,6 +6837,7 @@ async function runExplainSql(sql: string, customTitle?: string) {
     return;
   }
   busy.value = true;
+  openServiceTab('result');
   try {
     const dbName = activeTab.value?.dbName || selectedDbName.value || 'main';
     const res = await explainSql(prof.id, dbName, cleaned);
@@ -6812,6 +6887,38 @@ async function runExplainSql(sql: string, customTitle?: string) {
     setStatus(res.success ? `执行计划生成成功 (${res.durationMs}ms)` : `EXPLAIN 失败: ${res.errorMessage}`, !res.success);
   } catch (err) {
     const msg = String(err);
+    const dbName = activeTab.value?.dbName || selectedDbName.value || 'main';
+    const failedTabId = `explain-err-${Date.now()}`;
+    const failedItem: ResultTabItem = {
+      id: failedTabId,
+      title: `${customTitle || 'EXPLAIN'} (失败)`,
+      sql: cleaned,
+      profileId: prof.id,
+      profileName: prof.name,
+      profileEnv: prof.env,
+      engineKey: engineKeyOf(prof),
+      dbName,
+      readOnly: true,
+      sourceTable: null,
+      availableTables: [],
+      primaryKeys: [],
+      columns: markRaw([]),
+      rows: markRaw([]),
+      summary: {
+        success: false,
+        database: dbName,
+        totalRows: 0,
+        affectedRows: null,
+        isDmlOrDdl: false,
+        durationMs: 0,
+        maskedColumns: {},
+        errorMessage: msg,
+      },
+    };
+    resultTabs.value = mergeResultTabsWithPins([failedItem]);
+    resultGridRef.value?.pruneTabState(resultTabs.value.map((r) => r.id));
+    activeResultTabId.value = failedTabId;
+    openServiceTab('result');
     pushProjectLog({
       projectId: prof.projectId,
       profileId: prof.id,
@@ -10146,7 +10253,7 @@ onBeforeUnmount(() => {
           :title="`结果集与控制台 (${keymap.getDisplay('toggleBottomPanel')})`"
           aria-label="结果集与控制台"
           :aria-pressed="bottomVisible"
-          @click="toggleBottomMinimize"
+          @click="handleClickServicesStripeButton"
         >
           <IdeIcon name="services" :size="17" />
         </button>

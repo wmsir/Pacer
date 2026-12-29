@@ -100,6 +100,9 @@ export interface ResultTabItem {
   pageIndex?: number;
   pageSize?: number;
   totalRowCount?: number | null;
+  errorSourceTabId?: string;
+  errorFrom?: number;
+  errorTo?: number;
 }
 
 export interface ConsoleLogEntry {
@@ -2637,9 +2640,9 @@ function submitQuickConsoleSql(ev?: Event) {
 }
 
 watch(
-  () => props.consoleLogs.length,
+  [() => props.consoleLogs.length, () => props.activeServiceTab, () => props.minimized],
   async () => {
-    if (props.activeServiceTab === 'output') {
+    if (!props.minimized && props.activeServiceTab === 'output') {
       await nextTick();
       if (consoleScrollEl.value) {
         consoleScrollEl.value.scrollTop = consoleScrollEl.value.scrollHeight;
@@ -3431,7 +3434,20 @@ function exportQuickChartSvg() {
           @click="emit('select-service-tab', 'result')"
         >
           {{ t('tabResult') }}
-          <span v-if="currentResult" style="opacity: 0.7">({{ displayedRows.length }})</span>
+          <span
+            v-if="currentResult && currentResult.summary && !currentResult.summary.success"
+            class="pill pill-prod"
+            style="margin-left: 4px"
+          >
+            ✕
+          </span>
+          <span
+            v-else-if="currentResult && currentResult.summary?.isDmlOrDdl && currentResult.columns.length === 0"
+            style="opacity: 0.75"
+          >
+            (影响 {{ currentResult.summary.affectedRows ?? 0 }} 行)
+          </span>
+          <span v-else-if="currentResult" style="opacity: 0.7">({{ displayedRows.length }})</span>
           <span v-if="pendingStats.total > 0" class="pill pill-test" style="margin-left: 4px">
             {{ pendingStats.total }} 待提交
           </span>
@@ -3526,8 +3542,17 @@ function exportQuickChartSvg() {
           v-for="rt in resultTabs"
           :key="rt.id"
           class="result-tab-pill"
-          :class="{ active: rt.id === activeResultTabId }"
-          :title="`${rt.title} · ${rt.rows.length} 行`"
+          :class="{
+            active: rt.id === activeResultTabId,
+            'is-error': Boolean(rt.summary && !rt.summary.success),
+          }"
+          :title="
+            rt.summary && !rt.summary.success
+              ? `${rt.title} · 执行失败`
+              : rt.summary?.isDmlOrDdl && rt.columns.length === 0
+                ? `${rt.title} · 影响 ${rt.summary.affectedRows ?? 0} 行`
+                : `${rt.title} · ${rt.rows.length} 行`
+          "
           @click="emit('update:activeResultTabId', rt.id)"
         >
           <span
@@ -3539,7 +3564,11 @@ function exportQuickChartSvg() {
             {{ rt.pinned ? '已固' : '固' }}
           </span>
           <span class="result-tab-title">{{ rt.title }}</span>
-          <span class="result-tab-count">{{ rt.rows.length }}</span>
+          <span v-if="rt.summary && !rt.summary.success" class="result-tab-count is-error">✕</span>
+          <span v-else-if="rt.summary?.isDmlOrDdl && rt.columns.length === 0" class="result-tab-count">
+            {{ rt.summary.affectedRows ?? 0 }}
+          </span>
+          <span v-else class="result-tab-count">{{ rt.rows.length }}</span>
           <span
             class="result-tab-close"
             title="关闭该结果页"
@@ -3565,6 +3594,54 @@ function exportQuickChartSvg() {
         </div>
         <div v-else-if="!currentResult || currentResult.columns.length === 0" class="empty-state">
           <div v-if="!currentResult">{{ t('emptyGridHint') }}</div>
+          <div v-else-if="currentResult.summary && !currentResult.summary.success" class="result-error-card">
+            <div class="result-error-head">
+              <span class="pill pill-prod">SQL 执行失败</span>
+              <span class="result-error-meta">
+                {{ currentResult.profileName }}{{ currentResult.dbName ? ` / ${currentResult.dbName}` : '' }}
+                · {{ currentResult.summary.durationMs }} ms
+              </span>
+              <div class="result-error-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="copyText(currentResult.summary?.errorMessage || '执行失败')"
+                >
+                  复制报错
+                </button>
+                <button
+                  v-if="currentResult.errorFrom !== undefined"
+                  type="button"
+                  class="btn btn-sm"
+                  @click="
+                    emit('jump-to-editor-range', {
+                      tabId: currentResult.errorSourceTabId,
+                      from: currentResult.errorFrom!,
+                      to: currentResult.errorTo ?? currentResult.errorFrom!,
+                    })
+                  "
+                >
+                  定位错误
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="emit('rerun-result', currentResult)"
+                >
+                  重新执行
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="emit('update:activeServiceTab', 'output')"
+                >
+                  查看控制台输出
+                </button>
+              </div>
+            </div>
+            <pre class="result-error-message">{{ currentResult.summary.errorMessage || '执行失败' }}</pre>
+            <pre v-if="currentResult.sql" class="result-error-sql">{{ currentResult.sql }}</pre>
+          </div>
           <div v-else-if="currentResult.summary?.isDmlOrDdl">
             <span class="pill pill-dev">执行成功</span>
             <span style="margin-left: 8px">
