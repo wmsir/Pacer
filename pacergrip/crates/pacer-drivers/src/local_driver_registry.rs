@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
+use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ const MANAGED_ENGINES: &[(&str, &str, bool)] = &[
     ("dameng", "达梦 (DM8)", false),
     ("sqlserver", "SQL Server", true),
     ("clickhouse", "ClickHouse", true),
+    ("db2", "IBM Db2", false),
+    ("trino", "Trino", false),
 ];
 
 const WELL_KNOWN_DRIVER_CLASSES: &[(&str, &str)] = &[
@@ -64,8 +67,209 @@ const WELL_KNOWN_DRIVER_CLASSES: &[(&str, &str)] = &[
         "ru/yandex/clickhouse/ClickHouseDriver.class",
         "ru.yandex.clickhouse.ClickHouseDriver",
     ),
+    ("com/ibm/db2/jcc/DB2Driver.class", "com.ibm.db2.jcc.DB2Driver"),
+    ("io/trino/jdbc/TrinoDriver.class", "io.trino.jdbc.TrinoDriver"),
     ("org/sqlite/JDBC.class", "org.sqlite.JDBC"),
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadableJdbcDriverDto {
+    pub key: String,
+    pub name: String,
+    pub engine: String,
+    pub driver_class: String,
+    pub version: String,
+    pub file_name: String,
+    pub primary_url: String,
+    pub fallback_url: String,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadedJdbcDriverResultDto {
+    pub file_name: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub bound_engine: String,
+}
+
+struct OfficialJdbcDriverSpec {
+    key: &'static str,
+    name: &'static str,
+    engine: &'static str,
+    driver_class: &'static str,
+    version: &'static str,
+    file_name: &'static str,
+    maven_path: &'static str,
+}
+
+const ALIYUN_MAVEN_PUBLIC: &str = "https://maven.aliyun.com/repository/public";
+const MAVEN_CENTRAL_PUBLIC: &str = "https://repo1.maven.org/maven2";
+
+const OFFICIAL_JDBC_CATALOG: &[OfficialJdbcDriverSpec] = &[
+    OfficialJdbcDriverSpec {
+        key: "oracle",
+        name: "Oracle Database JDBC (ojdbc11)",
+        engine: "oracle",
+        driver_class: "oracle.jdbc.OracleDriver",
+        version: "23.4.0.24.05",
+        file_name: "ojdbc11-23.4.0.24.05.jar",
+        maven_path: "com/oracle/database/jdbc/ojdbc11/23.4.0.24.05/ojdbc11-23.4.0.24.05.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "dameng",
+        name: "达梦数据库 DM8 JDBC (DmJdbcDriver18)",
+        engine: "dameng",
+        driver_class: "dm.jdbc.driver.DmDriver",
+        version: "8.1.3.140",
+        file_name: "DmJdbcDriver18-8.1.3.140.jar",
+        maven_path: "com/dameng/DmJdbcDriver18/8.1.3.140/DmJdbcDriver18-8.1.3.140.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "oceanbase",
+        name: "OceanBase 官方 JDBC (oceanbase-client)",
+        engine: "oceanbase",
+        driver_class: "com.oceanbase.jdbc.Driver",
+        version: "2.4.11",
+        file_name: "oceanbase-client-2.4.11.jar",
+        maven_path: "com/oceanbase/oceanbase-client/2.4.11/oceanbase-client-2.4.11.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "postgresql",
+        name: "PostgreSQL 官方 JDBC (pgjdbc)",
+        engine: "postgresql",
+        driver_class: "org.postgresql.Driver",
+        version: "42.7.4",
+        file_name: "postgresql-42.7.4.jar",
+        maven_path: "org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "clickhouse",
+        name: "ClickHouse 官方 JDBC (clickhouse-jdbc)",
+        engine: "clickhouse",
+        driver_class: "com.clickhouse.jdbc.ClickHouseDriver",
+        version: "0.7.1",
+        file_name: "clickhouse-jdbc-0.7.1-all.jar",
+        maven_path: "com/clickhouse/clickhouse-jdbc/0.7.1/clickhouse-jdbc-0.7.1-all.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "db2",
+        name: "IBM Db2 官方 JDBC (jcc)",
+        engine: "db2",
+        driver_class: "com.ibm.db2.jcc.DB2Driver",
+        version: "11.5.9.0",
+        file_name: "jcc-11.5.9.0.jar",
+        maven_path: "com/ibm/db2/jcc/11.5.9.0/jcc-11.5.9.0.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "trino",
+        name: "Trino 官方 JDBC (trino-jdbc)",
+        engine: "trino",
+        driver_class: "io.trino.jdbc.TrinoDriver",
+        version: "466",
+        file_name: "trino-jdbc-466.jar",
+        maven_path: "io/trino/trino-jdbc/466/trino-jdbc-466.jar",
+    },
+    OfficialJdbcDriverSpec {
+        key: "mysql",
+        name: "MySQL / Doris / StarRocks 官方 JDBC (mysql-connector-j)",
+        engine: "mysql",
+        driver_class: "com.mysql.cj.jdbc.Driver",
+        version: "9.1.0",
+        file_name: "mysql-connector-j-9.1.0.jar",
+        maven_path: "com/mysql/mysql-connector-j/9.1.0/mysql-connector-j-9.1.0.jar",
+    },
+];
+
+/// Returns the curated catalog of official JDBC drivers with domestic mirror + Maven Central URLs.
+pub fn official_jdbc_driver_catalog() -> Vec<DownloadableJdbcDriverDto> {
+    OFFICIAL_JDBC_CATALOG
+        .iter()
+        .map(|spec| DownloadableJdbcDriverDto {
+            key: spec.key.to_string(),
+            name: spec.name.to_string(),
+            engine: spec.engine.to_string(),
+            driver_class: spec.driver_class.to_string(),
+            version: spec.version.to_string(),
+            file_name: spec.file_name.to_string(),
+            primary_url: format!("{ALIYUN_MAVEN_PUBLIC}/{}", spec.maven_path),
+            fallback_url: format!("{MAVEN_CENTRAL_PUBLIC}/{}", spec.maven_path),
+            installed: false,
+        })
+        .collect()
+}
+
+/// Validates downloaded JAR bytes: verifies non-empty size <= 128 MB and `PK\x03\x04` header,
+/// returning the lowercase SHA-256 hex digest.
+pub fn validate_downloaded_jar_bytes(bytes: &[u8], file_name: &str) -> CoreResult<String> {
+    if bytes.len() < 4 {
+        return Err(CoreError::InvalidConfig(format!(
+            "下载的驱动包文件不完整 ({file_name})"
+        )));
+    }
+    if (bytes.len() as u64) > MAX_LOCAL_DRIVER_JAR_BYTES {
+        let mb = bytes.len() as f64 / (1024.0 * 1024.0);
+        return Err(CoreError::InvalidConfig(format!(
+            "下载的驱动包体积超过 128 MB 安全上限 ({mb:.1} MB): {file_name}"
+        )));
+    }
+    if bytes[..4] != [0x50, 0x4B, 0x03, 0x04] {
+        return Err(CoreError::InvalidConfig(format!(
+            "下载的驱动包不是有效的 JAR/ZIP 归档格式（缺少 PK 文件头）: {file_name}"
+        )));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Ok(encode_hex_lower(&hasher.finalize()))
+}
+
+async fn download_jar_with_limit(
+    client: &reqwest::Client,
+    url: &str,
+    file_name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("网络请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP 状态码异常: {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_LOCAL_DRIVER_JAR_BYTES {
+            return Err(format!(
+                "远端驱动包体积超限 ({:.1} MB > 128 MB): {file_name}",
+                len as f64 / (1024.0 * 1024.0)
+            ));
+        }
+    }
+    let cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(16 * 1024 * 1024))
+        .unwrap_or(256 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取下载数据流失败: {e}"))?
+    {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > MAX_LOCAL_DRIVER_JAR_BYTES {
+            return Err(format!(
+                "驱动包下载字节数超过 128 MB 安全上限: {file_name}"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.len() < 4 || buf[..4] != [0x50, 0x4B, 0x03, 0x04] {
+        return Err(format!(
+            "下载内容不是合法的 JAR/ZIP 归档（缺少 PK 文件头）: {file_name}"
+        ));
+    }
+    Ok(buf)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,6 +411,16 @@ pub fn normalize_local_db_type(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
+    let low = trimmed.to_ascii_lowercase();
+    if low == "db2" || low == "ibm_db2" || low == "ibmdb2" {
+        return Some("db2".to_string());
+    }
+    if low == "trino" || low == "presto" {
+        return Some("trino".to_string());
+    }
+    if low == "doris" || low == "starrocks" {
+        return Some("mysql".to_string());
+    }
     let parsed = DbEngineType::from_str_loose(trimmed);
     match parsed {
         DbEngineType::Unknown(_) => None,
@@ -323,6 +537,10 @@ pub fn infer_db_types_for_driver(class_name: &str, file_name: &str) -> Vec<Strin
         || cls.contains("clickhouse")
     {
         push_unique_db_type(&mut out, "clickhouse");
+    } else if cls.starts_with("com.ibm.db2.") || cls.contains("db2driver") {
+        push_unique_db_type(&mut out, "db2");
+    } else if cls.starts_with("io.trino.") || cls.contains("trinodriver") {
+        push_unique_db_type(&mut out, "trino");
     } else if cls.starts_with("org.sqlite.") {
         push_unique_db_type(&mut out, "sqlite");
     }
@@ -351,6 +569,10 @@ pub fn infer_db_types_for_driver(class_name: &str, file_name: &str) -> Vec<Strin
             push_unique_db_type(&mut out, "sqlserver");
         } else if fname.contains("clickhouse") {
             push_unique_db_type(&mut out, "clickhouse");
+        } else if fname.contains("jcc") || fname.contains("db2") {
+            push_unique_db_type(&mut out, "db2");
+        } else if fname.contains("trino") {
+            push_unique_db_type(&mut out, "trino");
         }
     }
 
@@ -1712,6 +1934,127 @@ impl LocalDriverRegistry {
         aux
     }
 
+    /// Lists curated official JDBC drivers together with local installation state.
+    pub fn list_downloadable_jdbc_drivers(&self) -> Vec<DownloadableJdbcDriverDto> {
+        let dir = self.drivers_dir();
+        let existing_names: HashSet<String> = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flat_map(|rd| rd.flatten())
+            .filter_map(|e| {
+                if e.path().is_file() {
+                    e.file_name().to_str().map(|s| s.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        official_jdbc_driver_catalog()
+            .into_iter()
+            .map(|mut item| {
+                item.installed = existing_names.contains(&item.file_name.to_ascii_lowercase());
+                item
+            })
+            .collect()
+    }
+
+    /// Downloads an official JDBC driver from Aliyun Maven mirror with Maven Central fallback,
+    /// verifies the `PK\x03\x04` archive header and 128 MB cap, writes atomically, computes SHA-256,
+    /// and binds the target engine in the local driver registry.
+    pub async fn download_official_jdbc_driver(
+        &self,
+        driver_key: &str,
+    ) -> CoreResult<DownloadedJdbcDriverResultDto> {
+        let needle = driver_key.trim().to_ascii_lowercase();
+        let spec = OFFICIAL_JDBC_CATALOG
+            .iter()
+            .find(|s| s.key.eq_ignore_ascii_case(&needle) || s.engine.eq_ignore_ascii_case(&needle))
+            .ok_or_else(|| {
+                CoreError::InvalidConfig(format!("未找到官方 JDBC 驱动目录项: {driver_key}"))
+            })?;
+
+        let safe_name = validate_safe_jar_file_name(spec.file_name)?;
+        let primary_url = format!("{ALIYUN_MAVEN_PUBLIC}/{}", spec.maven_path);
+        let fallback_url = format!("{MAVEN_CENTRAL_PUBLIC}/{}", spec.maven_path);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent("PacerGrip/1.0")
+            .build()
+            .map_err(|e| CoreError::Transport(format!("初始化驱动下载客户端失败: {e}")))?;
+
+        let mut last_err = String::new();
+        let mut downloaded: Option<Vec<u8>> = None;
+
+        for url in [&primary_url, &fallback_url] {
+            match download_jar_with_limit(&client, url, &safe_name).await {
+                Ok(bytes) => {
+                    downloaded = Some(bytes);
+                    break;
+                }
+                Err(err) => {
+                    last_err = format!("{url} -> {err}");
+                }
+            }
+        }
+
+        let bytes = downloaded.ok_or_else(|| {
+            CoreError::Transport(format!(
+                "下载官方驱动 {} 失败（主镜像与备用源均不可用）：{last_err}",
+                spec.name
+            ))
+        })?;
+
+        let sha256 = validate_downloaded_jar_bytes(&bytes, &safe_name)?;
+        let byte_len = bytes.len() as u64;
+        let target_dir = self.drivers_dir();
+        std::fs::create_dir_all(&target_dir).map_err(|e| {
+            CoreError::Transport(format!(
+                "创建本地驱动目录失败 ({}): {e}",
+                target_dir.display()
+            ))
+        })?;
+        let tmp_path = target_dir.join(format!(".{safe_name}.{}.tmp", Uuid::new_v4()));
+        let dest_path = target_dir.join(&safe_name);
+
+        if let Err(err) = std::fs::write(&tmp_path, &bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Transport(format!(
+                "写入驱动包临时文件失败 ({safe_name}): {err}"
+            )));
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Transport(format!(
+                "原子保存驱动包失败 ({safe_name}): {err}"
+            )));
+        }
+
+        // Verify ZIP structure cleanly before binding
+        if let Err(err) = inspect_jar_file(&dest_path) {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(err);
+        }
+
+        self.bind_engine(
+            spec.engine,
+            "jdbc",
+            Some(&safe_name),
+            Some(spec.driver_class),
+            None,
+            None,
+        )?;
+
+        Ok(DownloadedJdbcDriverResultDto {
+            file_name: safe_name,
+            sha256,
+            bytes: byte_len,
+            bound_engine: spec.engine.to_string(),
+        })
+    }
+
     /// Searches the local drivers directory for a `.jar` whose detected drivers match `engine`.
     pub fn find_matching_jar_for(&self, engine: &DbEngineType) -> Option<(String, Option<String>)> {
         let target = engine.as_pacer_db_type();
@@ -1882,6 +2225,67 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&storage);
         let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn test_official_jdbc_driver_catalog_and_jar_validation() {
+        let catalog = official_jdbc_driver_catalog();
+        assert_eq!(catalog.len(), 8);
+
+        let keys: Vec<&str> = catalog.iter().map(|d| d.key.as_str()).collect();
+        for expected in [
+            "oracle",
+            "dameng",
+            "oceanbase",
+            "postgresql",
+            "clickhouse",
+            "db2",
+            "trino",
+            "mysql",
+        ] {
+            assert!(keys.contains(&expected), "missing catalog key {expected}");
+        }
+
+        for item in &catalog {
+            assert!(
+                item.primary_url
+                    .starts_with("https://maven.aliyun.com/repository/public/"),
+                "primary mirror mismatch for {}",
+                item.key
+            );
+            assert!(
+                item.fallback_url
+                    .starts_with("https://repo1.maven.org/maven2/"),
+                "fallback mirror mismatch for {}",
+                item.key
+            );
+            assert!(validate_safe_jar_file_name(&item.file_name).is_ok());
+            assert!(validate_driver_class_name(&item.driver_class).is_ok());
+            assert!(normalize_local_db_type(&item.engine).is_some());
+        }
+
+        // Valid PK\x03\x04 header passes and yields 64-char SHA-256
+        let sha = validate_downloaded_jar_bytes(b"PK\x03\x04dummyjarbytes", "ojdbc11.jar")
+            .expect("valid PK header");
+        assert_eq!(sha.len(), 64);
+
+        // HTML error page / non-ZIP payload must be rejected
+        assert!(validate_downloaded_jar_bytes(b"<html>404</html>", "ojdbc11.jar").is_err());
+
+        // Installed detection reflects local drivers directory
+        let storage = std::env::temp_dir().join(format!("pacer_cat_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&storage).unwrap();
+        let reg = LocalDriverRegistry::new(&storage);
+        let before = reg.list_downloadable_jdbc_drivers();
+        assert!(before.iter().all(|d| !d.installed));
+        let jar_dest = reg.drivers_dir().join("mysql-connector-j-9.1.0.jar");
+        create_sample_jar(&jar_dest, Some("com.mysql.cj.jdbc.Driver\n"), None);
+        let after = reg.list_downloadable_jdbc_drivers();
+        assert!(after
+            .iter()
+            .find(|d| d.key == "mysql")
+            .is_some_and(|d| d.installed));
+        let _ = std::fs::remove_dir_all(&storage);
     }
 
     #[test]

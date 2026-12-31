@@ -367,6 +367,9 @@ pub fn run() {
                     if ticks.is_multiple_of(5) {
                         let _ = st.check_and_enforce_idle_vault_lock().await;
                     }
+                    if ticks.is_multiple_of(10) {
+                        let _ = pacer_runtime::studio_power::automation_tick_due_tasks(&st).await;
+                    }
                     if ticks.is_multiple_of(30) {
                         let _ = st.evict_idle_backends().await;
                     }
@@ -559,6 +562,17 @@ pub fn run() {
             commands::read_large_file_slice_cmd,
             commands::ai_sql_assist_cmd,
             commands::open_detached_editor_window_cmd,
+            commands::automation_list_logs_cmd,
+            commands::automation_test_webhook_cmd,
+            commands::list_downloadable_jdbc_drivers_cmd,
+            commands::download_official_jdbc_driver_cmd,
+            commands::duckdb_query_multi_files_cmd,
+            commands::mongo_gridfs_list_cmd,
+            commands::mongo_watch_changes_poll_cmd,
+            commands::generate_cloud_auth_token_cmd,
+            commands::profile_sql_execution_cmd,
+            commands::advise_sql_indexes_cmd,
+            commands::inspect_olap_cluster_metadata_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

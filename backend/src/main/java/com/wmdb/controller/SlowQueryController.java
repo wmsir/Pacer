@@ -40,4 +40,16 @@ public class SlowQueryController {
         Map<String, Object> metrics = body.get("metrics") instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
         return Result.success(slowQueryService.adviseSlowSql(user, instanceId, dbName, sqlText, metrics));
     }
+
+    @PostMapping("/index-advisor")
+    public Result<Map<String, Object>> indexAdvisor(@RequestBody Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        Long instanceId = null;
+        if (body != null && body.get("instanceId") != null && !String.valueOf(body.get("instanceId")).isBlank()) {
+            instanceId = Long.parseLong(String.valueOf(body.get("instanceId")));
+        }
+        String dbName = (body != null && body.get("dbName") != null) ? String.valueOf(body.get("dbName")) : null;
+        String sqlText = (body != null && body.get("sqlText") != null) ? String.valueOf(body.get("sqlText")) : "";
+        return Result.success(slowQueryService.recommendIndexes(user, instanceId, dbName, sqlText));
+    }
 }

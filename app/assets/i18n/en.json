@@ -51,5 +51,15 @@
   "demoBadge": "DEMO Mode",
   "versionLabel": "Current Version",
   "privacyPolicy": "Privacy Policy",
-  "termsOfService": "User Agreement"
+  "termsOfService": "User Agreement",
+  "navOnCall": "On-Call",
+  "oncallTitle": "On-Call Emergency Console",
+  "oncallTabSessions": "Active & Blocked Sessions",
+  "oncallTabSlowSql": "Top Slow SQL & Index Advisor",
+  "oncallSelectInstance": "Select Target Instance",
+  "oncallKillWithMfa": "Verify MFA & Kill",
+  "oncallDiagnoseIndex": "Smart Index Advisor",
+  "oncallCopyDdl": "Copy DDL",
+  "oncallQuickAction": "On-Call / Kill Sessions",
+  "oncallBlockingTag": "Blocked / Lock Wait"
 }

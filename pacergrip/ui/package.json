@@ -1,7 +1,7 @@
 {
   "name": "pacer-ui",
   "private": true,
-  "version": "0.10.22",
+  "version": "0.10.23",
   "author": "fwpt.cn",
   "type": "module",
   "scripts": {

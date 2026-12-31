@@ -51,5 +51,15 @@
   "demoBadge": "Mode DEMO",
   "versionLabel": "Version actuelle",
   "privacyPolicy": "Politique de confidentialité",
-  "termsOfService": "Conditions d'utilisation"
+  "termsOfService": "Conditions d'utilisation",
+  "navOnCall": "Astreinte",
+  "oncallTitle": "Console d’urgence d’astreinte",
+  "oncallTabSessions": "Sessions actives et bloquées",
+  "oncallTabSlowSql": "SQL lents et conseil d’index",
+  "oncallSelectInstance": "Sélectionner une instance",
+  "oncallKillWithMfa": "Vérifier MFA et terminer",
+  "oncallDiagnoseIndex": "Diagnostic d’index",
+  "oncallCopyDdl": "Copier le DDL",
+  "oncallQuickAction": "Urgence / Arrêter sessions",
+  "oncallBlockingTag": "Bloqué / Verrou"
 }

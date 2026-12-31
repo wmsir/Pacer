@@ -1825,3 +1825,113 @@ pub async fn open_detached_editor_window_cmd(
 
     Ok(true)
 }
+
+// ============================================================================
+// v0.10.23 Competitive Parity Commands (Cron, Drivers, Multi-File, Profiler, OLAP)
+// ============================================================================
+
+#[tauri::command]
+pub async fn automation_list_logs_cmd(
+    state: State<'_, AppState>,
+    task_id: Option<String>,
+) -> Result<Vec<pacer_runtime::studio_power::AutomationRunLogDto>, String> {
+    pacer_runtime::studio_power::automation_list_logs(&state, task_id).await
+}
+
+#[tauri::command]
+pub async fn automation_test_webhook_cmd(
+    webhook_url: String,
+    webhook_kind: String,
+) -> Result<pacer_runtime::studio_power::WebhookTestResultDto, String> {
+    pacer_runtime::studio_power::automation_test_webhook(webhook_url, webhook_kind).await
+}
+
+#[tauri::command]
+pub async fn list_downloadable_jdbc_drivers_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<pacer_runtime::studio_power::DownloadableJdbcDriverDto>, String> {
+    pacer_runtime::studio_power::list_downloadable_jdbc_drivers(&state).await
+}
+
+#[tauri::command]
+pub async fn download_official_jdbc_driver_cmd(
+    state: State<'_, AppState>,
+    driver_key: String,
+) -> Result<pacer_runtime::studio_power::DownloadedJdbcDriverResultDto, String> {
+    pacer_runtime::studio_power::download_official_jdbc_driver(&state, driver_key).await
+}
+
+#[tauri::command]
+pub async fn duckdb_query_multi_files_cmd(
+    state: State<'_, AppState>,
+    file_paths: Vec<String>,
+    sql: String,
+    limit: Option<usize>,
+) -> Result<pacer_runtime::studio_power::DuckDbMultiFileQueryOutput, String> {
+    pacer_runtime::studio_power::duckdb_query_multi_files(&state, file_paths, sql, limit).await
+}
+
+#[tauri::command]
+pub async fn mongo_gridfs_list_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    bucket: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<pacer_runtime::studio_power::MongoGridFsFileDto>, String> {
+    pacer_runtime::studio_power::mongo_gridfs_list(&state, profile_id, db_name, bucket, limit).await
+}
+
+#[tauri::command]
+pub async fn mongo_watch_changes_poll_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    collection: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<serde_json::Value>, String> {
+    pacer_runtime::studio_power::mongo_watch_changes_poll(
+        &state,
+        profile_id,
+        db_name,
+        collection,
+        limit,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn generate_cloud_auth_token_cmd(
+    request: pacer_runtime::studio_power::CloudAuthTokenRequest,
+) -> Result<pacer_runtime::studio_power::CloudAuthTokenResultDto, String> {
+    pacer_runtime::studio_power::generate_cloud_auth_token(request).await
+}
+
+#[tauri::command]
+pub async fn profile_sql_execution_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<pacer_runtime::studio_power::SqlProfileResultDto, String> {
+    pacer_runtime::studio_power::profile_sql_execution(&state, profile_id, db_name, sql).await
+}
+
+#[tauri::command]
+pub async fn advise_sql_indexes_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<pacer_runtime::studio_power::IndexAdviceResultDto, String> {
+    pacer_runtime::studio_power::advise_sql_indexes(&state, profile_id, db_name, sql).await
+}
+
+#[tauri::command]
+pub async fn inspect_olap_cluster_metadata_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: Option<String>,
+) -> Result<pacer_runtime::studio_power::OlapClusterSnapshotDto, String> {
+    pacer_runtime::studio_power::inspect_olap_cluster_metadata(&state, profile_id, db_name).await
+}

@@ -171,8 +171,26 @@ class LocaleController extends ChangeNotifier {
     notifyListeners();
   }
 
+  static const Map<String, String> _builtinFallbackMessages = {
+    'navOnCall': '应急运维',
+    'oncallTitle': '值班应急运维台',
+    'oncallTabSessions': '活跃与阻塞会话',
+    'oncallTabSlowSql': 'Top 慢 SQL 与索引建议',
+    'oncallSelectInstance': '选择目标实例',
+    'oncallKillWithMfa': 'MFA 核验并强杀',
+    'oncallDiagnoseIndex': '智能索引诊断',
+    'oncallCopyDdl': '一键复制 DDL',
+    'oncallQuickAction': '应急运维 / 查杀会话',
+    'oncallBlockingTag': '阻塞 / 锁等待',
+    'refresh': '刷新',
+    'retry': '重试',
+  };
+
   String t(String key, [Map<String, Object?>? params]) {
-    var text = _messages[key] ?? _enMessages[key] ?? key;
+    var text = _messages[key] ??
+        _enMessages[key] ??
+        _builtinFallbackMessages[key] ??
+        key;
     if (params != null && params.isNotEmpty) {
       params.forEach((k, v) {
         text = text.replaceAll('{$k}', '${v ?? ''}');

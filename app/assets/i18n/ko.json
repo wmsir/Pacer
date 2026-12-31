@@ -51,5 +51,15 @@
   "demoBadge": "DEMO 체험",
   "versionLabel": "현재 버전",
   "privacyPolicy": "개인정보 처리방침",
-  "termsOfService": "이용약관"
+  "termsOfService": "이용약관",
+  "navOnCall": "긴급대응",
+  "oncallTitle": "온콜 긴급 운영 콘솔",
+  "oncallTabSessions": "활성 및 차단 세션",
+  "oncallTabSlowSql": "슬로우 SQL 및 인덱스 제안",
+  "oncallSelectInstance": "대상 인스턴스 선택",
+  "oncallKillWithMfa": "MFA 인증 후 강제 종료",
+  "oncallDiagnoseIndex": "스마트 인덱스 진단",
+  "oncallCopyDdl": "DDL 복사",
+  "oncallQuickAction": "긴급 운영 / 세션 종료",
+  "oncallBlockingTag": "차단 / 잠금 대기"
 }

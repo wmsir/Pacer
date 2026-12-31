@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,6 +31,34 @@ pub struct DuckDbQueryOutput {
     pub rows: Vec<BTreeMap<String, JsonValue>>,
     pub duration_ms: u64,
     pub engine_used: String,
+}
+
+/// Alias-to-path mapping for multi-file local analytical SQL queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuckDbMultiFileAliasDto {
+    pub alias: String,
+    pub path: String,
+}
+
+/// Result returned by `duckdb_query_multi_files` with resolved table aliases.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuckDbMultiFileQueryOutput {
+    pub columns: Vec<String>,
+    pub rows: Vec<BTreeMap<String, JsonValue>>,
+    pub duration_ms: u64,
+    pub engine_used: String,
+    pub aliases: Vec<DuckDbMultiFileAliasDto>,
+}
+
+/// Single parsed tabular dataset loaded into a shared multi-table in-memory analytical SQLite session.
+#[derive(Debug, Clone)]
+pub struct InMemoryTableInput {
+    pub alias: String,
+    pub path: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<JsonValue>>,
 }
 
 #[cfg(target_os = "windows")]
@@ -81,6 +109,312 @@ pub fn sanitize_table_alias(path: &Path) -> String {
     } else {
         trimmed
     }
+}
+
+/// Builds collision-free sanitized SQL table aliases for multiple local files
+/// (e.g. `orders.csv`, `users.json`, `dir2/orders.csv` -> `orders`, `users`, `orders_2`).
+pub fn build_unique_file_aliases(paths: &[PathBuf]) -> Vec<DuckDbMultiFileAliasDto> {
+    let mut used = HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let base = sanitize_table_alias(path);
+        let mut candidate = base.clone();
+        let mut seq = 2usize;
+        while !used.insert(candidate.to_ascii_lowercase()) {
+            candidate = format!("{base}_{seq}");
+            seq += 1;
+        }
+        out.push(DuckDbMultiFileAliasDto {
+            alias: candidate,
+            path: path.to_string_lossy().replace('\\', "/"),
+        });
+    }
+    out
+}
+
+/// Attempts to run a read-only cross-file SQL query over multiple local data files via `duckdb` CLI.
+/// Returns `Ok(Some(output))` when CLI succeeds, or `Ok(None)` when CLI is unavailable or any file
+/// requires the built-in offline engine (e.g. `.xlsx`).
+pub async fn try_query_multi_files_via_duckdb_cli(
+    files: &[(String, PathBuf)],
+    sql: &str,
+    limit: usize,
+) -> CoreResult<Option<DuckDbMultiFileQueryOutput>> {
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = (files, sql, limit);
+        Ok(None)
+    }
+
+    #[cfg(not(target_env = "ohos"))]
+    {
+        if files.is_empty() {
+            return Err(CoreError::InvalidConfig("请至少提供一个本地数据文件".to_string()));
+        }
+        let clean_sql = validate_readonly_analytics_sql(sql)?;
+        let eff_limit = limit.clamp(1, MAX_QUERY_LIMIT);
+
+        for (_, p) in files {
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "parquet" | "pq" | "csv" | "tsv" | "json" | "ndjson" | "jsonl"
+            ) {
+                return Ok(None);
+            }
+        }
+
+        let files_owned: Vec<(String, PathBuf)> = files.to_vec();
+        let started = Instant::now();
+        let res =
+            tokio::task::spawn_blocking(move || -> CoreResult<Option<DuckDbMultiFileQueryOutput>> {
+                if !is_duckdb_cli_available() {
+                    return Ok(None);
+                }
+                let mut preamble = String::new();
+                let mut aliases = Vec::with_capacity(files_owned.len());
+                let mut has_data_alias = false;
+
+                for (alias, path) in &files_owned {
+                    let norm_path = path.to_string_lossy().replace('\\', "/");
+                    let escaped_path = escape_sql_single_quoted(&norm_path)?;
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let reader_expr = match ext.as_str() {
+                        "parquet" | "pq" => format!("read_parquet('{escaped_path}')"),
+                        "csv" | "tsv" => format!("read_csv_auto('{escaped_path}')"),
+                        "json" | "ndjson" | "jsonl" => format!("read_json_auto('{escaped_path}')"),
+                        _ => return Ok(None),
+                    };
+                    let q_alias = quote_sqlite_ident(alias);
+                    preamble.push_str(&format!(
+                        "CREATE TEMP VIEW {q_alias} AS SELECT * FROM {reader_expr};\n"
+                    ));
+                    if alias.eq_ignore_ascii_case("data") {
+                        has_data_alias = true;
+                    }
+                    aliases.push(DuckDbMultiFileAliasDto {
+                        alias: alias.clone(),
+                        path: norm_path,
+                    });
+                }
+
+                if !has_data_alias {
+                    if let Some((first_alias, _)) = files_owned.first() {
+                        preamble.push_str(&format!(
+                            "CREATE TEMP VIEW \"data\" AS SELECT * FROM {};\n",
+                            quote_sqlite_ident(first_alias)
+                        ));
+                    }
+                }
+
+                let wrapped_sql = format!(
+                    "{preamble}SELECT * FROM ({clean_sql}) AS _pacer_q LIMIT {eff_limit};"
+                );
+                let mut cmd = std::process::Command::new("duckdb");
+                cmd.arg("-json").arg(":memory:").arg("-c").arg(&wrapped_sql);
+                configure_hidden_cmd(&mut cmd);
+
+                let output = cmd.output().map_err(|e| {
+                    CoreError::ExecutionFailed(format!("调用本机 duckdb CLI 失败: {e}"))
+                })?;
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    return Err(CoreError::ExecutionFailed(format!(
+                        "DuckDB 多文件查询执行失败: {stderr}"
+                    )));
+                }
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let (columns, rows) = parse_duckdb_json_array(&stdout)?;
+                Ok(Some(DuckDbMultiFileQueryOutput {
+                    columns,
+                    rows,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    engine_used: "duckdb-cli".to_string(),
+                    aliases,
+                }))
+            })
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(format!("DuckDB 多文件任务异常: {e}")))??;
+
+        Ok(res)
+    }
+}
+
+/// Loads multiple tabular files into a single isolated read-only in-memory SQLite instance so
+/// cross-file JOINs (`SELECT ... FROM orders o JOIN users u ON ...`) execute 100% offline.
+pub async fn query_multi_tables_in_memory_sqlite(
+    tables: &[InMemoryTableInput],
+    sql: &str,
+    limit: usize,
+) -> CoreResult<DuckDbMultiFileQueryOutput> {
+    let started = Instant::now();
+    if tables.is_empty() {
+        return Err(CoreError::InvalidConfig("请至少提供一个本地数据文件".to_string()));
+    }
+    let clean_sql = validate_readonly_analytics_sql(sql)?;
+    let eff_limit = limit.clamp(1, MAX_QUERY_LIMIT);
+
+    let opts = SqliteConnectOptions::new()
+        .filename(":memory:")
+        .create_if_missing(true);
+    let pool: SqlitePool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect_with(opts)
+        .await
+        .map_err(|e| CoreError::Transport(format!("初始化内置多文件分析引擎失败: {e}")))?;
+
+    let mut aliases = Vec::with_capacity(tables.len());
+    let mut has_data_table = false;
+    let per_table_row_cap = (MAX_INMEM_LOAD_ROWS / tables.len().max(1)).max(10_000);
+
+    for tbl in tables {
+        let q_tbl = quote_sqlite_ident(&tbl.alias);
+        if tbl.alias.eq_ignore_ascii_case("data") {
+            has_data_table = true;
+        }
+        aliases.push(DuckDbMultiFileAliasDto {
+            alias: tbl.alias.clone(),
+            path: tbl.path.clone(),
+        });
+
+        if tbl.headers.is_empty() {
+            let create_empty = format!("CREATE TABLE {q_tbl} (\"_empty\" TEXT);");
+            pool.execute(create_empty.as_str())
+                .await
+                .map_err(|e| CoreError::ExecutionFailed(format!("创建空分析内存表失败: {e}")))?;
+            continue;
+        }
+
+        let mut safe_cols: Vec<String> = Vec::with_capacity(tbl.headers.len());
+        let mut used = BTreeSet::new();
+        for (idx, h) in tbl.headers.iter().enumerate() {
+            let base = if h.trim().is_empty() {
+                format!("col_{}", idx + 1)
+            } else {
+                h.trim().to_string()
+            };
+            let mut candidate = base.clone();
+            let mut seq = 2usize;
+            while !used.insert(candidate.to_ascii_lowercase()) {
+                candidate = format!("{base}_{seq}");
+                seq += 1;
+            }
+            safe_cols.push(candidate);
+        }
+
+        let affinities = infer_column_affinities(safe_cols.len(), &tbl.rows);
+        let col_defs: Vec<String> = safe_cols
+            .iter()
+            .zip(affinities.iter())
+            .map(|(col, aff)| {
+                let ty = match aff {
+                    InferredAffinity::Integer => "INTEGER",
+                    InferredAffinity::Real => "REAL",
+                    InferredAffinity::Text => "TEXT",
+                };
+                format!("{} {ty}", quote_sqlite_ident(col))
+            })
+            .collect();
+        let create_ddl = format!("CREATE TABLE {q_tbl} ({});", col_defs.join(", "));
+        pool.execute(create_ddl.as_str())
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(format!("创建分析内存表失败: {e}")))?;
+
+        let quoted_col_list = safe_cols
+            .iter()
+            .map(|c| quote_sqlite_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(format!("开启分析写入事务失败: {e}")))?;
+        let capped_rows = &tbl.rows[..tbl.rows.len().min(per_table_row_cap)];
+        for chunk in capped_rows.chunks(200) {
+            let mut tuples = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                let vals: Vec<String> = (0..safe_cols.len())
+                    .map(|cidx| {
+                        let v = row.get(cidx).unwrap_or(&JsonValue::Null);
+                        format_sqlite_literal(v, affinities[cidx])
+                    })
+                    .collect();
+                tuples.push(format!("({})", vals.join(", ")));
+            }
+            let insert_sql = format!(
+                "INSERT INTO {q_tbl} ({quoted_col_list}) VALUES {};",
+                tuples.join(", ")
+            );
+            tx.execute(insert_sql.as_str()).await.map_err(|e| {
+                CoreError::ExecutionFailed(format!("装载数据至内存分析引擎失败: {e}"))
+            })?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::ExecutionFailed(format!("提交分析装载事务失败: {e}")))?;
+    }
+
+    if !has_data_table {
+        if let Some(first) = tables.first() {
+            let view_ddl = format!(
+                "CREATE VIEW \"data\" AS SELECT * FROM {};",
+                quote_sqlite_ident(&first.alias)
+            );
+            let _ = pool.execute(view_ddl.as_str()).await;
+        }
+    }
+
+    pool.execute("PRAGMA query_only = ON;")
+        .await
+        .map_err(|e| CoreError::ExecutionFailed(format!("设置分析引擎只读模式失败: {e}")))?;
+
+    let is_explain = clean_sql
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("EXPLAIN"));
+    let exec_sql = if is_explain {
+        clean_sql
+    } else {
+        format!("SELECT * FROM ({clean_sql}) AS _pacer_q LIMIT {eff_limit}")
+    };
+
+    let fetched = sqlx::query(&exec_sql)
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| CoreError::ExecutionFailed(format!("多文件分析 SQL 执行失败: {e}")))?;
+
+    let columns: Vec<String> = fetched
+        .first()
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+
+    let mut out_rows = Vec::with_capacity(fetched.len());
+    for row in &fetched {
+        let mut map = BTreeMap::new();
+        for (i, col) in columns.iter().enumerate() {
+            map.insert(col.clone(), extract_sqlite_row_cell(row, i));
+        }
+        out_rows.push(map);
+    }
+
+    pool.close().await;
+
+    Ok(DuckDbMultiFileQueryOutput {
+        columns,
+        rows: out_rows,
+        duration_ms: started.elapsed().as_millis() as u64,
+        engine_used: "builtin-sqlite-analytics".to_string(),
+        aliases,
+    })
 }
 
 /// Validates that a local-file analytical SQL query is strictly read-only.
@@ -968,5 +1302,62 @@ mod tests {
         assert_eq!(j_res.rows[0]["user"], json!("bob"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_alias_dedup_and_cross_join() {
+        let aliases = build_unique_file_aliases(&[
+            PathBuf::from("/tmp/a/orders.csv"),
+            PathBuf::from("/tmp/b/users.json"),
+            PathBuf::from("/tmp/c/orders.csv"),
+        ]);
+        assert_eq!(aliases.len(), 3);
+        assert_eq!(aliases[0].alias, "orders");
+        assert_eq!(aliases[1].alias, "users");
+        assert_eq!(aliases[2].alias, "orders_2");
+
+        let tables = vec![
+            InMemoryTableInput {
+                alias: "orders".to_string(),
+                path: "/tmp/a/orders.csv".to_string(),
+                headers: vec![
+                    "order_id".to_string(),
+                    "user_id".to_string(),
+                    "amount".to_string(),
+                ],
+                rows: vec![
+                    vec![json!(101), json!(1), json!(80.5)],
+                    vec![json!(102), json!(2), json!(120.0)],
+                    vec![json!(103), json!(1), json!(19.5)],
+                ],
+            },
+            InMemoryTableInput {
+                alias: "users".to_string(),
+                path: "/tmp/b/users.json".to_string(),
+                headers: vec!["id".to_string(), "name".to_string()],
+                rows: vec![
+                    vec![json!(1), json!("Alice")],
+                    vec![json!(2), json!("Bob")],
+                ],
+            },
+        ];
+
+        let out = query_multi_tables_in_memory_sqlite(
+            &tables,
+            "SELECT u.name, COUNT(o.order_id) AS order_cnt, ROUND(SUM(o.amount), 2) AS total_amount \
+             FROM orders o JOIN users u ON o.user_id = u.id \
+             GROUP BY u.name ORDER BY total_amount DESC",
+            50,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.aliases.len(), 2);
+        assert_eq!(out.rows.len(), 2);
+        assert_eq!(out.rows[0]["name"], json!("Bob"));
+        assert_eq!(out.rows[0]["total_amount"], json!(120.0));
+        assert_eq!(out.rows[1]["name"], json!("Alice"));
+        assert_eq!(out.rows[1]["order_cnt"], json!(2));
+        assert_eq!(out.rows[1]["total_amount"], json!(100.0));
     }
 }

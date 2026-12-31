@@ -2,9 +2,11 @@
 import { computed, reactive, ref, watch } from 'vue';
 import {
   automationDeleteTask,
+  automationListLogs,
   automationListTasks,
   automationRunTask,
   automationSaveTask,
+  automationTestWebhook,
   isNativeRuntime,
   listDatabases,
   pickQueryExportPath,
@@ -15,6 +17,7 @@ import {
   type AutomationTaskDto,
   type ConnectionProfile,
   type DatabaseMeta,
+  type WebhookTestResultDto,
 } from '../api/ipc';
 import { getEngineDisplayName, isRedisEngineKey } from '../utils/sqlTools';
 
@@ -82,6 +85,20 @@ const runningTaskId = ref<string | null>(null);
 const confirmDeleteId = ref<string | null>(null);
 const errorMsg = ref('');
 const runLogs = ref<AutomationRunLogDto[]>([]);
+const logsLoading = ref(false);
+const logScope = ref<'selected' | 'all'>('selected');
+const testingWebhook = ref(false);
+const webhookTestResult = ref<WebhookTestResultDto | null>(null);
+
+const WEBHOOK_KIND_OPTIONS: Array<{
+  value: NonNullable<AutomationTaskDto['webhookKind']>;
+  label: string;
+}> = [
+  { value: 'feishu', label: '飞书机器人' },
+  { value: 'dingtalk', label: '钉钉机器人' },
+  { value: 'wecom', label: '企业微信机器人' },
+  { value: 'generic', label: '自定义 JSON Webhook' },
+];
 
 const draft = reactive<{
   id: string;
@@ -94,6 +111,9 @@ const draft = reactive<{
   lastRunAt: string | null;
   lastStatus: string;
   lastMessage: string | null;
+  webhookUrl: string;
+  webhookKind: NonNullable<AutomationTaskDto['webhookKind']>;
+  notifyOn: NonNullable<AutomationTaskDto['notifyOn']>;
 }>({
   id: '',
   name: '',
@@ -105,6 +125,9 @@ const draft = reactive<{
   lastRunAt: null,
   lastStatus: 'never',
   lastMessage: null,
+  webhookUrl: '',
+  webhookKind: 'feishu',
+  notifyOn: 'failure',
 });
 
 const cfg = reactive<TaskConfigForm>({
@@ -149,8 +172,10 @@ const filteredTasks = computed(() => {
   );
 });
 
+const enabledTaskCount = computed(() => tasks.value.filter((t) => t.enabled).length);
+
 const selectedTaskLogs = computed(() =>
-  selectedTaskId.value
+  logScope.value === 'selected' && selectedTaskId.value
     ? runLogs.value.filter((l) => l.taskId === selectedTaskId.value)
     : runLogs.value,
 );
@@ -291,10 +316,49 @@ function serializeConfigJson(): string {
   }
 }
 
+async function loadPersistentLogs() {
+  logsLoading.value = true;
+  try {
+    const list = await automationListLogs(null);
+    runLogs.value = list;
+  } catch {
+    // Keep existing in-memory logs if persistence query fails
+  } finally {
+    logsLoading.value = false;
+  }
+}
+
+async function handleTestWebhook() {
+  const url = draft.webhookUrl.trim();
+  if (!url) {
+    errorMsg.value = '请先填写 Webhook 推送地址';
+    return;
+  }
+  testingWebhook.value = true;
+  webhookTestResult.value = null;
+  errorMsg.value = '';
+  try {
+    const res = await automationTestWebhook(url, draft.webhookKind);
+    webhookTestResult.value = res;
+    emit(
+      'notify',
+      res.ok ? `Webhook 测试推送成功 (HTTP ${res.status})` : `Webhook 推送失败：${res.message}`,
+      !res.ok,
+    );
+  } catch (err) {
+    const msg = String(err);
+    webhookTestResult.value = { ok: false, status: 0, message: msg };
+    emit('notify', `Webhook 测试推送异常：${msg}`, true);
+  } finally {
+    testingWebhook.value = false;
+  }
+}
+
 async function selectTask(task: AutomationTaskDto) {
   selectedTaskId.value = task.id;
   confirmDeleteId.value = null;
   errorMsg.value = '';
+  webhookTestResult.value = null;
   draft.id = task.id;
   draft.name = task.name;
   draft.kind = task.kind;
@@ -305,6 +369,18 @@ async function selectTask(task: AutomationTaskDto) {
   draft.lastRunAt = task.lastRunAt ?? null;
   draft.lastStatus = task.lastStatus ?? 'never';
   draft.lastMessage = task.lastMessage ?? null;
+  draft.webhookUrl = task.webhookUrl ?? '';
+  draft.webhookKind =
+    task.webhookKind === 'dingtalk' ||
+    task.webhookKind === 'wecom' ||
+    task.webhookKind === 'generic' ||
+    task.webhookKind === 'feishu'
+      ? task.webhookKind
+      : 'feishu';
+  draft.notifyOn =
+    task.notifyOn === 'always' || task.notifyOn === 'never' || task.notifyOn === 'failure'
+      ? task.notifyOn
+      : 'failure';
   applyConfigJson(task.configJson);
   srcDbs.value = await fetchDbsCached(draft.profileId);
   if (cfg.targetProfileId) {
@@ -316,6 +392,7 @@ async function createNewTaskDraft() {
   selectedTaskId.value = null;
   confirmDeleteId.value = null;
   errorMsg.value = '';
+  webhookTestResult.value = null;
   draft.id = `task-${Date.now().toString(36)}`;
   draft.name = '新建自动化任务';
   draft.kind = 'query_export';
@@ -326,6 +403,9 @@ async function createNewTaskDraft() {
   draft.lastRunAt = null;
   draft.lastStatus = 'never';
   draft.lastMessage = null;
+  draft.webhookUrl = '';
+  draft.webhookKind = 'feishu';
+  draft.notifyOn = 'failure';
   resetConfigDefaults();
   srcDbs.value = await fetchDbsCached(draft.profileId);
   if (!draft.dbName && srcDbs.value[0]) draft.dbName = srcDbs.value[0].name;
@@ -339,7 +419,7 @@ async function loadTasks() {
   loadingList.value = true;
   errorMsg.value = '';
   try {
-    const list = await automationListTasks();
+    const [list] = await Promise.all([automationListTasks(), loadPersistentLogs()]);
     tasks.value = list;
     if (list.length > 0) {
       const target = list.find((t) => t.id === selectedTaskId.value) ?? list[0];
@@ -431,6 +511,9 @@ async function saveCurrentTask() {
       lastRunAt: draft.lastRunAt,
       lastStatus: draft.lastStatus,
       lastMessage: draft.lastMessage,
+      webhookUrl: draft.webhookUrl.trim() || null,
+      webhookKind: draft.webhookUrl.trim() ? draft.webhookKind : null,
+      notifyOn: draft.notifyOn,
     };
     const updated = await automationSaveTask(payload);
     tasks.value = updated;
@@ -476,8 +559,13 @@ async function runTaskNow(taskId: string) {
   errorMsg.value = '';
   try {
     const log = await automationRunTask(taskId);
-    runLogs.value = [log, ...runLogs.value].slice(0, 50);
-    const refreshed = await automationListTasks().catch(() => tasks.value);
+    const [refreshed] = await Promise.all([
+      automationListTasks().catch(() => tasks.value),
+      loadPersistentLogs(),
+    ]);
+    if (!runLogs.value.some((l) => l.taskId === log.taskId && l.startedAt === log.startedAt)) {
+      runLogs.value = [log, ...runLogs.value].slice(0, 200);
+    }
     tasks.value = refreshed;
     const latest = refreshed.find((t) => t.id === taskId);
     if (latest && selectedTaskId.value === taskId) {
@@ -512,9 +600,13 @@ watch(
   <div v-if="visible" class="modal-backdrop" @click.self="emit('close')">
     <div class="modal-card auto-modal-card">
       <div class="modal-header">
-        <div style="display: flex; align-items: center; gap: 8px">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
           <span>本地批处理与定时自动化任务</span>
           <span class="pill pill-neutral">{{ tasks.length }} 个任务</span>
+          <span class="auto-daemon-badge" title="应用运行期间内置 Cron 守护调度器自动按分钟触发已启用任务">
+            <span class="auto-daemon-dot" />
+            后台定时调度运行中 ({{ enabledTaskCount }} 项启用)
+          </span>
         </div>
         <div style="display: flex; align-items: center; gap: 6px">
           <button type="button" class="btn btn-sm" :disabled="loadingList" @click="loadTasks">
@@ -819,6 +911,51 @@ watch(
             </template>
           </div>
 
+          <!-- Webhook Alert Settings -->
+          <div class="auto-card">
+            <div class="auto-card-head">
+              <strong>Webhook 告警与结果通知</strong>
+              <span class="auto-muted">任务完成或失败时自动推送摘要至群机器人</span>
+            </div>
+            <div class="auto-webhook-grid">
+              <select v-model="draft.webhookKind" class="field" style="width: 155px">
+                <option v-for="wk in WEBHOOK_KIND_OPTIONS" :key="wk.value" :value="wk.value">
+                  {{ wk.label }}
+                </option>
+              </select>
+              <select v-model="draft.notifyOn" class="field" style="width: 122px">
+                <option value="always">始终通知</option>
+                <option value="failure">仅失败时</option>
+                <option value="never">关闭通知</option>
+              </select>
+              <input
+                v-model="draft.webhookUrl"
+                class="field mono"
+                style="flex: 1; min-width: 200px"
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+              />
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="testingWebhook || !draft.webhookUrl.trim()"
+                @click="handleTestWebhook"
+              >
+                {{ testingWebhook ? '推送中...' : '测试推送' }}
+              </button>
+            </div>
+            <div
+              v-if="webhookTestResult"
+              class="auto-webhook-feedback"
+              :class="webhookTestResult.ok ? 'ok' : 'err'"
+            >
+              {{
+                webhookTestResult.ok
+                  ? `测试推送通过 (HTTP ${webhookTestResult.status})：${webhookTestResult.message}`
+                  : `测试推送未通过 (HTTP ${webhookTestResult.status})：${webhookTestResult.message}`
+              }}
+            </div>
+          </div>
+
           <!-- Save / Run Bar -->
           <div class="auto-action-bar">
             <div class="auto-last-summary">
@@ -852,21 +989,39 @@ watch(
             </div>
           </div>
 
-          <!-- Recent Execution Logs -->
+          <!-- Persistent Execution Logs -->
           <div class="auto-log-panel">
             <div class="auto-card-head">
-              <strong>本次会话执行日志 ({{ selectedTaskLogs.length }})</strong>
-              <button
-                v-if="runLogs.length > 0"
-                type="button"
-                class="btn btn-sm"
-                @click="runLogs = []"
-              >
-                清空日志
-              </button>
+              <strong>持久化执行日志 ({{ selectedTaskLogs.length }})</strong>
+              <div style="display: flex; align-items: center; gap: 6px">
+                <button
+                  type="button"
+                  class="commercial-chip"
+                  :class="{ active: logScope === 'selected' }"
+                  @click="logScope = 'selected'"
+                >
+                  当前任务
+                </button>
+                <button
+                  type="button"
+                  class="commercial-chip"
+                  :class="{ active: logScope === 'all' }"
+                  @click="logScope = 'all'"
+                >
+                  全部任务
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="logsLoading"
+                  @click="loadPersistentLogs"
+                >
+                  {{ logsLoading ? '刷新中...' : '刷新日志' }}
+                </button>
+              </div>
             </div>
             <div class="auto-log-scroll">
-              <div v-for="(log, idx) in selectedTaskLogs" :key="idx" class="auto-log-row">
+              <div v-for="(log, idx) in selectedTaskLogs" :key="`${log.taskId}-${log.startedAt}-${idx}`" class="auto-log-row">
                 <span class="auto-log-badge" :class="log.success ? 'ok' : 'err'">
                   {{ log.success ? '成功' : '失败' }}
                 </span>
@@ -876,7 +1031,7 @@ watch(
                 <span v-if="log.outputPath" class="mono auto-log-path">→ {{ log.outputPath }}</span>
               </div>
               <div v-if="selectedTaskLogs.length === 0" class="auto-empty">
-                点击「立即运行」后将在此实时显示执行耗时、输出路径与运行日志
+                暂无持久化运行日志；后台 Cron 触发或点击「立即运行」后将自动记录耗时、结果与输出路径
               </div>
             </div>
           </div>
@@ -1137,6 +1292,45 @@ watch(
   text-align: center;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.auto-daemon-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.auto-daemon-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dev);
+}
+
+.auto-webhook-grid {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.auto-webhook-feedback {
+  margin-top: 6px;
+  font-size: 11.5px;
+}
+
+.auto-webhook-feedback.ok {
+  color: var(--dev);
+}
+
+.auto-webhook-feedback.err {
+  color: var(--prod);
 }
 
 .mono {

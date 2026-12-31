@@ -4187,6 +4187,9 @@ export interface AutomationTaskDto {
   lastRunAt?: string | null;
   lastStatus?: 'ok' | 'error' | 'never' | string;
   lastMessage?: string | null;
+  webhookUrl?: string | null;
+  webhookKind?: 'feishu' | 'dingtalk' | 'wecom' | 'generic' | null;
+  notifyOn?: 'always' | 'failure' | 'never';
 }
 
 export interface AutomationRunLogDto {
@@ -4538,4 +4541,209 @@ export async function openDetachedEditorWindow(
     }
   }
   return invoke('open_detached_editor_window_cmd', { windowLabel, title, queryString });
+}
+
+// ============================================================================
+// v0.10.23 Competitive Parity Power APIs
+// ============================================================================
+
+export interface WebhookTestResultDto {
+  ok: boolean;
+  status: number;
+  message: string;
+}
+
+export interface DownloadableJdbcDriverDto {
+  key: string;
+  name: string;
+  engine: string;
+  driverClass: string;
+  version: string;
+  fileName: string;
+  primaryUrl: string;
+  fallbackUrl: string;
+  installed: boolean;
+}
+
+export interface DownloadedJdbcDriverResultDto {
+  fileName: string;
+  sha256: string;
+  bytes: number;
+  boundEngine: string;
+}
+
+export interface DuckDbMultiFileAliasDto {
+  alias: string;
+  path: string;
+}
+
+export interface DuckDbMultiFileQueryOutputDto {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  durationMs: number;
+  engineUsed: string;
+  aliases: DuckDbMultiFileAliasDto[];
+}
+
+export interface MongoGridFsFileDto {
+  id: string;
+  filename: string;
+  length: number;
+  chunkSize: number;
+  uploadDate: string;
+  contentType?: string | null;
+  md5?: string | null;
+}
+
+export interface CloudAuthTokenRequest {
+  provider: string;
+  host: string;
+  port: number;
+  username: string;
+  region?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+}
+
+export interface CloudAuthTokenResultDto {
+  token: string;
+  expiresInSecs: number;
+  summary: string;
+}
+
+export interface SqlProfileStageDto {
+  stage: string;
+  durationUs: number;
+  pct: number;
+  category: string;
+}
+
+export interface SqlProfileResultDto {
+  totalDurationUs: number;
+  rowsReturned: number;
+  stages: SqlProfileStageDto[];
+  explainRows: Array<Record<string, unknown>>;
+  summary: string;
+}
+
+export interface IndexAdviceItemDto {
+  tableName: string;
+  columns: string[];
+  stars: number;
+  ddl: string;
+  reason: string;
+  estimatedReductionPct: number;
+  kind: 'create' | 'redundant';
+}
+
+export interface IndexAdviceResultDto {
+  items: IndexAdviceItemDto[];
+  analyzedTables: string[];
+  summary: string;
+}
+
+export interface OlapClusterSnapshotDto {
+  engine: string;
+  nodes: Array<Record<string, unknown>>;
+  partitionsOrParts: Array<Record<string, unknown>>;
+  backgroundJobs: Array<Record<string, unknown>>;
+  summary: string;
+}
+
+export async function automationListLogs(
+  taskId?: string | null,
+): Promise<AutomationRunLogDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke('automation_list_logs_cmd', { taskId: taskId || null });
+}
+
+export async function automationTestWebhook(
+  webhookUrl: string,
+  webhookKind: string,
+): Promise<WebhookTestResultDto> {
+  assertTauri();
+  return invoke('automation_test_webhook_cmd', { webhookUrl, webhookKind });
+}
+
+export async function listDownloadableJdbcDrivers(): Promise<DownloadableJdbcDriverDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke('list_downloadable_jdbc_drivers_cmd');
+}
+
+export async function downloadOfficialJdbcDriver(
+  driverKey: string,
+): Promise<DownloadedJdbcDriverResultDto> {
+  assertTauri();
+  return invoke('download_official_jdbc_driver_cmd', { driverKey });
+}
+
+export async function duckdbQueryMultiFiles(
+  filePaths: string[],
+  sql: string,
+  limit = 500,
+): Promise<DuckDbMultiFileQueryOutputDto> {
+  assertTauri();
+  return invoke('duckdb_query_multi_files_cmd', { filePaths, sql, limit });
+}
+
+export async function mongoGridfsList(
+  profileId: string,
+  dbName: string,
+  bucket = 'fs',
+  limit = 100,
+): Promise<MongoGridFsFileDto[]> {
+  assertTauri();
+  return invoke('mongo_gridfs_list_cmd', { profileId, dbName, bucket, limit });
+}
+
+export async function mongoWatchChangesPoll(
+  profileId: string,
+  dbName: string,
+  collection?: string | null,
+  limit = 50,
+): Promise<Array<Record<string, unknown>>> {
+  assertTauri();
+  return invoke('mongo_watch_changes_poll_cmd', {
+    profileId,
+    dbName,
+    collection: collection || null,
+    limit,
+  });
+}
+
+export async function generateCloudAuthToken(
+  request: CloudAuthTokenRequest,
+): Promise<CloudAuthTokenResultDto> {
+  assertTauri();
+  return invoke('generate_cloud_auth_token_cmd', { request });
+}
+
+export async function profileSqlExecution(
+  profileId: string,
+  dbName: string,
+  sql: string,
+): Promise<SqlProfileResultDto> {
+  assertTauri();
+  return invoke('profile_sql_execution_cmd', { profileId, dbName, sql });
+}
+
+export async function adviseSqlIndexes(
+  profileId: string,
+  dbName: string,
+  sql: string,
+): Promise<IndexAdviceResultDto> {
+  assertTauri();
+  return invoke('advise_sql_indexes_cmd', { profileId, dbName, sql });
+}
+
+export async function inspectOlapClusterMetadata(
+  profileId: string,
+  dbName?: string | null,
+): Promise<OlapClusterSnapshotDto> {
+  assertTauri();
+  return invoke('inspect_olap_cluster_metadata_cmd', {
+    profileId,
+    dbName: dbName || null,
+  });
 }

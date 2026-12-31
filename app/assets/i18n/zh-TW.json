@@ -51,5 +51,15 @@
   "demoBadge": "DEMO 體驗",
   "versionLabel": "目前版本",
   "privacyPolicy": "隱私權政策",
-  "termsOfService": "使用者條款"
+  "termsOfService": "使用者條款",
+  "navOnCall": "應急運維",
+  "oncallTitle": "值班應急運維台",
+  "oncallTabSessions": "活躍與阻塞會話",
+  "oncallTabSlowSql": "Top 慢 SQL 與索引建議",
+  "oncallSelectInstance": "選擇目標實例",
+  "oncallKillWithMfa": "MFA 核驗並強殺",
+  "oncallDiagnoseIndex": "智能索引診斷",
+  "oncallCopyDdl": "一鍵複製 DDL",
+  "oncallQuickAction": "應急運維 / 查殺會話",
+  "oncallBlockingTag": "阻塞 / 鎖等待"
 }

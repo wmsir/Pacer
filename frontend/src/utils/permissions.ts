@@ -41,6 +41,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
       { id: '/data-query', name: '数据查询控制台', description: '在线 SQL 安全查询与大结果集分页浏览' },
       { id: '/query-access', name: '查询权限申请', description: '按库或表申请限时只读查询权限，审批通过后生效、到期自动收回' },
       { id: '/data-export', name: '异步数据导出', description: '超过 1000 行的受控大数据导出工单，走审批流并自动脱敏加水印' },
+      { id: '/data-archiving', name: '冷热数据归档', description: '大表冷热数据分层归档、分批限流迁移、SHA-256 校验清理与活跃锁熔断保护' },
       { id: '/data-masking', name: '动态脱敏配置', description: '手机号、身份证、银行卡等脱敏规则策略配置' },
       { id: '/audit-dashboard', name: 'SQL 审计大盘', description: '全站 SQL 操作审计日志、拦截监控与合规看板' }
     ]
@@ -187,6 +188,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-query',
       '/query-access',
       '/data-export',
+      '/data-archiving',
       '/data-masking',
       '/audit-dashboard',
       '/instance-list',
@@ -216,6 +218,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-query',
       '/query-access',
       '/data-export',
+      '/data-archiving',
       '/data-masking',
       '/resource-group-list',
       '/workflow-designer'

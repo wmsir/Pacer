@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import {
   discoverDbeaver,
+  generateCloudAuthToken,
   getDirectConfig,
   getHybridProxyInfo,
   getLocalDriverBadgeInfo,
@@ -251,6 +252,57 @@ const showCommentBox = ref(false);
 const commentExpanded = ref(false);
 const showPasswordPlain = ref(false);
 const showSslKeyPasswordPlain = ref(false);
+const cloudRegion = ref('us-east-1');
+const cloudAccessKeyId = ref('');
+const cloudSecretAccessKey = ref('');
+const cloudTokenBusy = ref(false);
+const cloudTokenMsg = ref('');
+
+const OLAP_QUICK_PRESETS = [
+  { key: 'doris', label: 'Apache Doris', dbType: 'mySql', port: '9030', namePrefix: 'Doris 数仓', note: 'MySQL 协议直连 FE (默认 9030)' },
+  { key: 'starrocks', label: 'StarRocks', dbType: 'mySql', port: '9030', namePrefix: 'StarRocks 数仓', note: 'MySQL 协议直连 FE (默认 9030)' },
+  { key: 'trino', label: 'Trino / Presto', dbType: 'oracle', port: '8080', namePrefix: 'Trino 查询引擎', note: '推荐在驱动中心一键下载 trino-jdbc' },
+  { key: 'hive', label: 'Apache Hive', dbType: 'oracle', port: '10000', namePrefix: 'Hive 数仓', note: '通过本地 JDBC / 服务端代理连接' },
+  { key: 'db2', label: 'IBM DB2', dbType: 'oracle', port: '50000', namePrefix: 'IBM DB2', note: '推荐在驱动中心一键下载 DB2 JCC 驱动' },
+];
+
+function applyOlapQuickPreset(presetKey: string) {
+  const preset = OLAP_QUICK_PRESETS.find((p) => p.key === presetKey);
+  if (!preset) return;
+  connForm.dbType = preset.dbType;
+  connForm.port = preset.port;
+  if (!connForm.name.trim()) {
+    connForm.name = preset.namePrefix;
+  }
+  connForm.color = '#06B6D4';
+  emit('notify', `已应用 ${preset.label} 预设（端口 ${preset.port}）：${preset.note}`);
+}
+
+async function handleGenerateCloudAuthTokenTest() {
+  if (!connForm.cloudAuthType) return;
+  cloudTokenBusy.value = true;
+  cloudTokenMsg.value = '';
+  try {
+    const res = await generateCloudAuthToken({
+      provider: connForm.cloudAuthType,
+      host: connForm.host.trim() || '127.0.0.1',
+      port: Number(connForm.port) || 3306,
+      username: connForm.username.trim() || 'db_user',
+      region: cloudRegion.value.trim() || 'us-east-1',
+      accessKeyId: cloudAccessKeyId.value.trim() || undefined,
+      secretAccessKey: cloudSecretAccessKey.value.trim() || undefined,
+    });
+    if (res.token) {
+      connForm.password = res.token;
+    }
+    cloudTokenMsg.value = `${res.summary}（有效期约 ${Math.round(res.expiresInSecs / 60)} 分钟，已自动填入密码框）`;
+    emit('notify', '云数据库动态短期令牌已签发并填充至本次连接密码');
+  } catch (err) {
+    cloudTokenMsg.value = `签发失败: ${String(err)}`;
+  } finally {
+    cloudTokenBusy.value = false;
+  }
+}
 const urlExpanded = ref(false);
 const startupExpanded = ref(false);
 const schemaPatternExpanded = ref(false);
@@ -2466,6 +2518,30 @@ function runImportLiveTemplates() {
 
         <!-- TAB: GENERAL -->
         <div v-if="connTab === 'general'" class="conn-rows">
+          <div class="conn-row" style="align-items: center">
+            <label class="conn-row-label">数仓快捷预设:</label>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center">
+              <button
+                v-for="preset in OLAP_QUICK_PRESETS"
+                :key="preset.key"
+                type="button"
+                class="btn btn-sm"
+                :title="preset.note"
+                @click="applyOlapQuickPreset(preset.key)"
+              >
+                {{ preset.label }}
+              </button>
+              <button
+                type="button"
+                class="conn-link-btn"
+                title="前往驱动中心一键在线下载官方 JDBC 驱动包"
+                @click="emit('open-local-drivers', canonicalConnDbType)"
+              >
+                一键下载官方驱动 →
+              </button>
+            </div>
+          </div>
+
           <!-- Gentle Guidance Banner for Oracle / Dameng DM8 / MongoDB -->
           <div
             v-if="isServerRecommendedEngine && !connForm.useServerProxy && !hasConfiguredLocalExternal"
@@ -3319,6 +3395,41 @@ function runImportLiveTemplates() {
               <option value="azure_ad">Azure AD / Entra ID 令牌</option>
               <option value="kerberos">企业内网 Kerberos (GSSAPI)</option>
             </select>
+          </div>
+
+          <div
+            v-if="connForm.cloudAuthType && connForm.cloudAuthType !== 'kerberos'"
+            class="conn-rows"
+            style="padding: 8px 10px; border: 1px dashed var(--border); border-radius: 6px; margin: 4px 0 8px"
+          >
+            <div class="conn-row">
+              <label class="conn-row-label">区域 / Region:</label>
+              <input v-model="cloudRegion" class="field" placeholder="如 us-east-1 / cn-hangzhou" />
+            </div>
+            <div class="conn-row">
+              <label class="conn-row-label">Access Key ID:</label>
+              <input v-model="cloudAccessKeyId" class="field" placeholder="仅用于本次动态换取临时令牌（不落盘明文）" />
+            </div>
+            <div class="conn-row">
+              <label class="conn-row-label">Secret Access Key:</label>
+              <input v-model="cloudSecretAccessKey" type="password" class="field" placeholder="留空则读取本机环境变量凭据" />
+            </div>
+            <div class="conn-row">
+              <label class="conn-row-label" />
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="cloudTokenBusy"
+                  @click="handleGenerateCloudAuthTokenTest"
+                >
+                  {{ cloudTokenBusy ? '签发中...' : '测试签发云动态令牌' }}
+                </button>
+                <span v-if="cloudTokenMsg" style="font-size: 11.5px; color: var(--text-secondary)">
+                  {{ cloudTokenMsg }}
+                </span>
+              </div>
+            </div>
           </div>
 
           <div class="conn-section-divider">

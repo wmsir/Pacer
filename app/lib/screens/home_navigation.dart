@@ -4,6 +4,7 @@ import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
 import 'dashboard_screen.dart';
 import 'db_instance_screen.dart';
+import 'oncall_ops_screen.dart';
 import 'profile_screen.dart';
 import 'ticket_list_screen.dart';
 
@@ -20,6 +21,7 @@ class _HomeNavigationState extends State<HomeNavigation> {
   final List<Widget> _screens = const [
     TicketListScreen(),
     DbInstanceScreen(),
+    OnCallOpsScreen(),
     DashboardScreen(),
     ProfileScreen(),
   ];
@@ -96,6 +98,11 @@ class _HomeNavigationState extends State<HomeNavigation> {
                           label: Text(appTr('navInstances')),
                         ),
                         NavigationRailDestination(
+                          icon: const Icon(Icons.emergency_outlined),
+                          selectedIcon: const Icon(Icons.emergency),
+                          label: Text(appTr('navOnCall')),
+                        ),
+                        NavigationRailDestination(
                           icon: const Icon(Icons.analytics_outlined),
                           selectedIcon: const Icon(Icons.analytics),
                           label: Text(appTr('navDashboard')),
@@ -152,6 +159,11 @@ class _HomeNavigationState extends State<HomeNavigation> {
                       icon: const Icon(Icons.dns_outlined),
                       activeIcon: const Icon(Icons.dns),
                       label: appTr('navInstances'),
+                    ),
+                    BottomNavigationBarItem(
+                      icon: const Icon(Icons.emergency_outlined),
+                      activeIcon: const Icon(Icons.emergency),
+                      label: appTr('navOnCall'),
                     ),
                     BottomNavigationBarItem(
                       icon: const Icon(Icons.analytics_outlined),

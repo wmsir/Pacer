@@ -51,5 +51,15 @@
   "demoBadge": "وضع DEMO",
   "versionLabel": "الإصدار الحالي",
   "privacyPolicy": "سياسة الخصوصية",
-  "termsOfService": "اتفاقية المستخدم"
+  "termsOfService": "اتفاقية المستخدم",
+  "navOnCall": "الطوارئ",
+  "oncallTitle": "وحدة عمليات الطوارئ",
+  "oncallTabSessions": "الجلسات النشطة والمحجوبة",
+  "oncallTabSlowSql": "الاستعلامات البطيئة ومقترح الفهارس",
+  "oncallSelectInstance": "اختر النسخة المستهدفة",
+  "oncallKillWithMfa": "تحقق MFA وإنهاء الجلسة",
+  "oncallDiagnoseIndex": "تشخيص الفهارس الذكي",
+  "oncallCopyDdl": "نسخ DDL",
+  "oncallQuickAction": "طوارئ / إنهاء الجلسات",
+  "oncallBlockingTag": "محجوب / انتظار قفل"
 }

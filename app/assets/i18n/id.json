@@ -51,5 +51,15 @@
   "demoBadge": "Mode DEMO",
   "versionLabel": "Versi Saat Ini",
   "privacyPolicy": "Kebijakan Privasi",
-  "termsOfService": "Perjanjian Pengguna"
+  "termsOfService": "Perjanjian Pengguna",
+  "navOnCall": "Darurat",
+  "oncallTitle": "Konsol Operasi Darurat",
+  "oncallTabSessions": "Sesi Aktif & Terblokir",
+  "oncallTabSlowSql": "SQL Lambat & Saran Indeks",
+  "oncallSelectInstance": "Pilih Instans Target",
+  "oncallKillWithMfa": "Verifikasi MFA & Hentikan",
+  "oncallDiagnoseIndex": "Diagnosis Indeks Cerdas",
+  "oncallCopyDdl": "Salin DDL",
+  "oncallQuickAction": "Darurat / Hentikan Sesi",
+  "oncallBlockingTag": "Terblokir / Tunggu Kunci"
 }

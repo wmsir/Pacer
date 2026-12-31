@@ -446,7 +446,7 @@
                       plain
                       @click="useVirtualGrid = !useVirtualGrid"
                     >
-                      {{ useVirtualGrid ? '虚拟高速网格' : '切换虚拟网格' }}
+                      {{ useVirtualGrid ? '双轴虚拟网格' : '切换虚拟网格' }}
                     </el-button>
                     <el-tooltip
                       :disabled="isQueryExportSupported"
@@ -500,15 +500,19 @@
                   </el-alert>
                 </div>
 
-                <!-- 动态表格（支持高性能虚拟结果网格与经典分页双模式切换） -->
+                <!-- 动态表格（支持双轴高性能虚拟结果网格与经典分页双模式切换） -->
                 <div v-if="currentTab.result && currentTab.result.success" class="table-render-wrap">
-                  <VirtualResultGrid
+                  <WebVirtualResultGrid
                     v-if="useVirtualGrid"
                     :columns="currentTab.result.columns || []"
                     :rows="sortedQueryResultRows"
+                    :column-meta-map="columnMetaByName"
+                    :get-mask-rule="getMaskRuleForCol"
+                    :export-allowed="isQueryExportSupported"
                     :watermark-user="userStore.userInfo?.username || 'user'"
-                    :watermark-tenant="userStore.userInfo?.tenantId || '1'"
-                    :max-height="380"
+                    :watermark-tenant="String(userStore.userInfo?.tenantId || '1')"
+                    :table-name-hint="currentActiveTable || selectedDbName || 'query_result'"
+                    :max-height="410"
                   />
                   <template v-else>
                   <el-table
@@ -1034,7 +1038,7 @@ import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { normalizeSql } from '../utils/sqlNormalize'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
-import VirtualResultGrid from '../components/VirtualResultGrid.vue'
+import WebVirtualResultGrid from '../components/query/WebVirtualResultGrid.vue'
 import TextToSqlDrawer from '../components/TextToSqlDrawer.vue'
 import DataQueryExplainDialog from '../components/DataQueryExplainDialog.vue'
 import DataQuerySchemaPane from '../components/DataQuerySchemaPane.vue'
@@ -1065,7 +1069,7 @@ const handleApplyGeneratedSql = (sql: string) => {
   textToSqlDrawerVisible.value = false
   ElMessage.success('已将校验通过的只读 SQL 填入当前查询窗口')
 }
-const useVirtualGrid = ref(false)
+const useVirtualGrid = ref(true)
 const myRowBudgetSummary = ref<{ label: string; circuitBroken: boolean } | null>(null)
 
 const fetchMyRowBudgetStatus = async () => {

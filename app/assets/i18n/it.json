@@ -51,5 +51,15 @@
   "demoBadge": "Modalità DEMO",
   "versionLabel": "Versione corrente",
   "privacyPolicy": "Informativa sulla privacy",
-  "termsOfService": "Accordo utente"
+  "termsOfService": "Accordo utente",
+  "navOnCall": "Reperibilità",
+  "oncallTitle": "Console di emergenza",
+  "oncallTabSessions": "Sessioni attive e bloccate",
+  "oncallTabSlowSql": "SQL lenti e indici",
+  "oncallSelectInstance": "Seleziona istanza",
+  "oncallKillWithMfa": "Verifica MFA e termina",
+  "oncallDiagnoseIndex": "Diagnosi indici",
+  "oncallCopyDdl": "Copia DDL",
+  "oncallQuickAction": "Emergenza / Termina sessioni",
+  "oncallBlockingTag": "Bloccato / Lock"
 }

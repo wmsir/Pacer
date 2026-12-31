@@ -1,13 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlparser::ast::{
+    BinaryOperator, Expr, GroupByExpr, JoinConstraint, OrderByExpr, Query, Select, SetExpr,
+    Statement, TableFactor, TableWithJoins, Value as SqlAstValue,
+};
+use sqlparser::parser::Parser;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -23,20 +30,24 @@ use pacer_dbeaver_io::{
     write_sql_dump_insert_batch, write_sql_dump_table_header, SqlDumpFormatOptions,
 };
 pub use pacer_drivers::{
-    DuckDbQueryOutput, EsEndpointResponse, MongoCollectionInfo, MongoFindOutput, MongoIndexInfo,
-    MongoMutateOutput,
+    DownloadableJdbcDriverDto, DownloadedJdbcDriverResultDto, DuckDbMultiFileAliasDto,
+    DuckDbMultiFileQueryOutput, DuckDbQueryOutput, EsEndpointResponse, MongoCollectionInfo,
+    MongoFindOutput, MongoGridFsFileDto, MongoIndexInfo, MongoMutateOutput,
 };
 use pacer_drivers::{
+    build_unique_file_aliases, mongodb::hmac_sha256, query_multi_tables_in_memory_sqlite,
     query_rows_in_memory_sqlite, sanitize_table_alias, try_query_local_file_via_duckdb_cli,
-    ElasticsearchBackend, MongoBackend,
+    try_query_multi_files_via_duckdb_cli, ElasticsearchBackend, InMemoryTableInput, MongoBackend,
 };
 use pacer_io::{read_all_rows_cancellable, IoFormat, StreamingExportWriter};
 use pacer_security::OutputRedactor;
-use pacer_sql_ast::analyze_sql;
+use pacer_sql_ast::{analyze_sql, dialect_for_engine, SqlAccessKind};
 
 use crate::commands::{normalize_display_path, AppState};
 
 const AUTOMATION_TASKS_FILE: &str = "automation_tasks.json";
+const AUTOMATION_LOGS_FILE: &str = "automation_logs.json";
+const MAX_AUTOMATION_LOGS: usize = 200;
 
 // ============================================================================
 // IPC DTOs (Strictly aligned camelCase with ui/src/api/ipc.ts v0.10.22)
@@ -318,6 +329,94 @@ pub struct AutomationTaskDto {
     pub last_status: Option<String>,
     #[serde(default)]
     pub last_message: Option<String>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_kind: Option<String>,
+    #[serde(default)]
+    pub notify_on: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookTestResultDto {
+    pub ok: bool,
+    pub status: u16,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAuthTokenRequest {
+    pub provider: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    #[serde(default)]
+    pub session_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAuthTokenResultDto {
+    pub token: String,
+    pub expires_in_secs: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlProfileStageDto {
+    pub stage: String,
+    pub duration_us: u64,
+    pub pct: f64,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlProfileResultDto {
+    pub total_duration_us: u64,
+    pub rows_returned: usize,
+    pub stages: Vec<SqlProfileStageDto>,
+    pub explain_rows: Vec<BTreeMap<String, Value>>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexAdviceItemDto {
+    pub table_name: String,
+    pub columns: Vec<String>,
+    pub stars: u8,
+    pub ddl: String,
+    pub reason: String,
+    pub estimated_reduction_pct: u8,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexAdviceResultDto {
+    pub items: Vec<IndexAdviceItemDto>,
+    pub analyzed_tables: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OlapClusterSnapshotDto {
+    pub engine: String,
+    pub nodes: Vec<BTreeMap<String, Value>>,
+    pub partitions_or_parts: Vec<BTreeMap<String, Value>>,
+    pub background_jobs: Vec<BTreeMap<String, Value>>,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3305,14 +3404,464 @@ pub async fn automation_run_task(
     }
     let _ = save_automation_tasks_to_disk(&state.storage_dir, &tasks);
 
-    Ok(AutomationRunLogDto {
-        task_id,
+    let log_entry = AutomationRunLogDto {
+        task_id: task_id.clone(),
         started_at,
         duration_ms: started.elapsed().as_millis() as u64,
         success,
         summary,
         output_path,
+    };
+    let _ = append_automation_log_to_disk(&state.storage_dir, &log_entry);
+
+    // Trigger outbound webhook notification when configured and notify_on matches
+    if let Some(raw_url) = task
+        .webhook_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let notify_mode = task
+            .notify_on
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("failure")
+            .to_ascii_lowercase();
+        let should_notify = match notify_mode.as_str() {
+            "always" => true,
+            "failure" => !log_entry.success,
+            _ => false,
+        };
+        if should_notify {
+            let kind = task
+                .webhook_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("generic");
+            let status_label = if log_entry.success { "成功" } else { "失败" };
+            let title = format!("[PacerGrip 自动化任务{status_label}] {}", task.name);
+            let text = format!(
+                "{title}\n任务类型: {}\n开始时间: {}\n耗时: {} ms\n结果摘要: {}",
+                task.kind, log_entry.started_at, log_entry.duration_ms, log_entry.summary
+            );
+            let details = json!({
+                "taskId": log_entry.task_id,
+                "taskName": task.name,
+                "kind": task.kind,
+                "success": log_entry.success,
+                "durationMs": log_entry.duration_ms,
+                "startedAt": log_entry.started_at,
+                "summary": log_entry.summary,
+                "outputPath": log_entry.output_path,
+            });
+            if let Err(err) = send_automation_webhook(raw_url, kind, &title, &text, details).await {
+                log::warn!("Automation webhook dispatch failed for task {}: {err}", task.id);
+            }
+        }
+    }
+
+    Ok(log_entry)
+}
+
+static AUTOMATION_LOG_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+static AUTOMATION_TICK_FIRED: OnceLock<StdMutex<HashSet<(String, String, String)>>> =
+    OnceLock::new();
+
+fn load_automation_logs_from_disk(storage_dir: &Path) -> Vec<AutomationRunLogDto> {
+    let path = storage_dir.join(AUTOMATION_LOGS_FILE);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<AutomationRunLogDto>>(&raw).unwrap_or_default()
+}
+
+fn append_automation_log_to_disk(
+    storage_dir: &Path,
+    entry: &AutomationRunLogDto,
+) -> Result<(), String> {
+    let lock = AUTOMATION_LOG_LOCK.get_or_init(|| StdMutex::new(()));
+    let _guard = match lock.lock() {
+        Ok(g) => g,
+        Err(poison) => poison.into_inner(),
+    };
+    std::fs::create_dir_all(storage_dir).map_err(|e| e.to_string())?;
+    let mut logs = load_automation_logs_from_disk(storage_dir);
+    logs.push(entry.clone());
+    if logs.len() > MAX_AUTOMATION_LOGS {
+        let drop_n = logs.len() - MAX_AUTOMATION_LOGS;
+        logs.drain(..drop_n);
+    }
+    let payload = serde_json::to_string_pretty(&logs).map_err(|e| e.to_string())?;
+    write_atomic_restricted_file(&storage_dir.join(AUTOMATION_LOGS_FILE), payload.as_bytes())
+}
+
+/// Lists persisted automation execution logs (newest first), optionally filtered by `task_id`.
+pub async fn automation_list_logs(
+    state: &AppState,
+    task_id: Option<String>,
+) -> Result<Vec<AutomationRunLogDto>, String> {
+    let filter_id = task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let logs = load_automation_logs_from_disk(&state.storage_dir);
+    let out = logs
+        .into_iter()
+        .rev()
+        .filter(|entry| match &filter_id {
+            Some(tid) => entry.task_id == *tid,
+            None => true,
+        })
+        .collect();
+    Ok(out)
+}
+
+fn validate_webhook_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Webhook URL 不能为空".to_string());
+    }
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("Webhook URL 格式非法: {e}"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err("Webhook URL 仅支持 http:// 或 https:// 协议".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Webhook URL 缺少主机名".to_string())?;
+    let host_low = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if matches!(
+        host_low.as_str(),
+        "169.254.169.254"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "fd00:ec2::254"
+            | "0.0.0.0"
+            | "::"
+    ) {
+        return Err(format!(
+            "安全限制：禁止向云元数据或保留地址发送 Webhook 请求 ({host})"
+        ));
+    }
+    if let Ok(ip) = host_low.parse::<IpAddr>() {
+        let blocked = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err(format!(
+                "安全限制：禁止向链路本地或未指定网段地址发送 Webhook 请求 ({host})"
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+fn build_webhook_payload(webhook_kind: &str, title: &str, text: &str, details: Value) -> Value {
+    match webhook_kind.trim().to_ascii_lowercase().as_str() {
+        "feishu" | "lark" => json!({
+            "msg_type": "text",
+            "content": { "text": text }
+        }),
+        "dingtalk" => json!({
+            "msgtype": "text",
+            "text": { "content": text }
+        }),
+        "wecom" | "wxwork" | "wechat" => json!({
+            "msgtype": "text",
+            "text": { "content": text }
+        }),
+        _ => json!({
+            "event": "pacer_automation",
+            "title": title,
+            "text": text,
+            "timestamp": Utc::now().to_rfc3339(),
+            "details": details,
+        }),
+    }
+}
+
+async fn send_automation_webhook(
+    webhook_url: &str,
+    webhook_kind: &str,
+    title: &str,
+    text: &str,
+    details: Value,
+) -> Result<WebhookTestResultDto, String> {
+    let parsed = validate_webhook_url(webhook_url)?;
+    let payload = build_webhook_payload(webhook_kind, title, text, details);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("初始化 Webhook HTTP 客户端失败: {e}"))?;
+
+    let resp = client
+        .post(parsed.as_str())
+        .header("Content-Type", "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("发送 Webhook 请求失败: {e}"))?;
+
+    let status = resp.status().as_u16();
+    let http_ok = resp.status().is_success();
+    let body_text = resp.text().await.unwrap_or_default();
+    let kind_low = webhook_kind.trim().to_ascii_lowercase();
+
+    let mut ok = http_ok;
+    let mut message = if http_ok {
+        format!("Webhook 投递成功 (HTTP {status})")
+    } else {
+        format!(
+            "Webhook 返回异常状态 HTTP {status}: {}",
+            body_text.chars().take(180).collect::<String>()
+        )
+    };
+
+    if http_ok
+        && matches!(
+            kind_low.as_str(),
+            "feishu" | "lark" | "dingtalk" | "wecom" | "wxwork"
+        )
+    {
+        if let Ok(json_body) = serde_json::from_str::<Value>(&body_text) {
+            let err_code = json_body
+                .get("errcode")
+                .and_then(Value::as_i64)
+                .or_else(|| json_body.get("code").and_then(Value::as_i64))
+                .or_else(|| json_body.get("StatusCode").and_then(Value::as_i64));
+            if let Some(code) = err_code {
+                if code != 0 {
+                    ok = false;
+                    let detail = json_body
+                        .get("errmsg")
+                        .or_else(|| json_body.get("msg"))
+                        .or_else(|| json_body.get("StatusMessage"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("远端机器人拒绝了消息");
+                    message = format!("机器人接口返回错误码 {code}: {detail}");
+                }
+            }
+        }
+    }
+
+    Ok(WebhookTestResultDto {
+        ok,
+        status,
+        message,
     })
+}
+
+/// Sends a test notification to a Feishu, DingTalk, WeCom, or generic JSON webhook endpoint.
+pub async fn automation_test_webhook(
+    webhook_url: String,
+    webhook_kind: String,
+) -> Result<WebhookTestResultDto, String> {
+    let title = "[PacerGrip] 自动化任务 Webhook 连通性测试";
+    let text = format!(
+        "{title}\n触发时间: {}\n这是一条来自 PacerGrip 本地自动化调度器的测试通知。",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    send_automation_webhook(
+        &webhook_url,
+        &webhook_kind,
+        title,
+        &text,
+        json!({ "test": true, "webhookKind": webhook_kind }),
+    )
+    .await
+}
+
+fn parse_cron_atom(raw: &str, min: u32, max: u32, is_dow: bool, is_month: bool) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<u32>() {
+        if is_dow && n == 7 {
+            return Some(7);
+        }
+        if n >= min && n <= max {
+            return Some(n);
+        }
+        return None;
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if is_month {
+        return match up.as_str() {
+            "JAN" => Some(1),
+            "FEB" => Some(2),
+            "MAR" => Some(3),
+            "APR" => Some(4),
+            "MAY" => Some(5),
+            "JUN" => Some(6),
+            "JUL" => Some(7),
+            "AUG" => Some(8),
+            "SEP" => Some(9),
+            "OCT" => Some(10),
+            "NOV" => Some(11),
+            "DEC" => Some(12),
+            _ => None,
+        };
+    }
+    if is_dow {
+        return match up.as_str() {
+            "SUN" => Some(0),
+            "MON" => Some(1),
+            "TUE" => Some(2),
+            "WED" => Some(3),
+            "THU" => Some(4),
+            "FRI" => Some(5),
+            "SAT" => Some(6),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn matches_cron_field(field: &str, val: u32, min: u32, max: u32, is_dow: bool, is_month: bool) -> bool {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            return false;
+        }
+        let (base, step) = match item.split_once('/') {
+            Some((b, s)) => {
+                let Ok(step_n) = s.trim().parse::<u32>() else {
+                    return false;
+                };
+                if step_n == 0 {
+                    return false;
+                }
+                (b.trim(), Some(step_n))
+            }
+            None => (item, None),
+        };
+
+        let matched = if base == "*" {
+            match step {
+                Some(st) => (val >= min && val <= max) && (val - min).is_multiple_of(st),
+                None => val >= min && val <= max,
+            }
+        } else if let Some((lo_s, hi_s)) = base.split_once('-') {
+            let Some(lo) = parse_cron_atom(lo_s, min, max, is_dow, is_month) else {
+                return false;
+            };
+            let Some(hi) = parse_cron_atom(hi_s, min, max, is_dow, is_month) else {
+                return false;
+            };
+            let eff_max = if is_dow { 7 } else { max };
+            if lo > hi || hi > eff_max {
+                return false;
+            }
+            let st = step.unwrap_or(1);
+            let check_val = |v: u32| v >= lo && v <= hi && (v - lo).is_multiple_of(st);
+            check_val(val) || (is_dow && val == 0 && check_val(7))
+        } else {
+            let Some(single) = parse_cron_atom(base, min, max, is_dow, is_month) else {
+                return false;
+            };
+            let norm_single = if is_dow && single == 7 { 0 } else { single };
+            match step {
+                Some(st) => {
+                    val >= norm_single && val <= max && (val - norm_single).is_multiple_of(st)
+                }
+                None => val == norm_single,
+            }
+        };
+
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates a standard 5-field Cron expression (`minute hour day_of_month month day_of_week`)
+/// supporting `*`, `*/n`, `a-b`, `a-b/n`, and comma-separated lists `a,b,c`.
+pub fn matches_cron_5_field(expr: &str, dt: &DateTime<Local>) -> bool {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let minute = dt.minute();
+    let hour = dt.hour();
+    let dom = dt.day();
+    let month = dt.month();
+    let dow = dt.weekday().num_days_from_sunday(); // 0 = Sunday .. 6 = Saturday
+
+    if !matches_cron_field(parts[0], minute, 0, 59, false, false) {
+        return false;
+    }
+    if !matches_cron_field(parts[1], hour, 0, 23, false, false) {
+        return false;
+    }
+    if !matches_cron_field(parts[3], month, 1, 12, false, true) {
+        return false;
+    }
+
+    let dom_wild = parts[2].trim() == "*";
+    let dow_wild = parts[4].trim() == "*";
+    let dom_ok = matches_cron_field(parts[2], dom, 1, 31, false, false);
+    let dow_ok = matches_cron_field(parts[4], dow, 0, 6, true, false);
+
+    if !dom_wild && !dow_wild {
+        dom_ok || dow_ok
+    } else {
+        dom_ok && dow_ok
+    }
+}
+
+/// Checks all enabled automation tasks against the current local minute and runs each due task
+/// at most once per minute (safe to call every ~20s from a background scheduler loop).
+pub async fn automation_tick_due_tasks(state: &AppState) -> usize {
+    let now = Local::now();
+    let minute_key = now.format("%Y-%m-%d %H:%M").to_string();
+    let scope_key = state.storage_dir.to_string_lossy().into_owned();
+    let tasks = load_automation_tasks_from_disk(&state.storage_dir);
+
+    let mut due_ids = Vec::new();
+    {
+        let set = AUTOMATION_TICK_FIRED.get_or_init(|| StdMutex::new(HashSet::new()));
+        let mut guard = match set.lock() {
+            Ok(g) => g,
+            Err(poison) => poison.into_inner(),
+        };
+        guard.retain(|(_, _, mk)| mk == &minute_key);
+        for task in &tasks {
+            if !task.enabled || task.schedule_cron.trim().is_empty() {
+                continue;
+            }
+            if matches_cron_5_field(&task.schedule_cron, &now) {
+                let dedup_key = (scope_key.clone(), task.id.clone(), minute_key.clone());
+                if guard.insert(dedup_key) {
+                    due_ids.push(task.id.clone());
+                }
+            }
+        }
+    }
+
+    let mut executed = 0usize;
+    for task_id in due_ids {
+        let _ = automation_run_task(state, task_id).await;
+        executed += 1;
+    }
+    executed
 }
 
 // ============================================================================
@@ -5053,6 +5602,1706 @@ pub async fn ai_sql_assist(request: AiSqlAssistRequest) -> Result<AiSqlAssistRes
 }
 
 // ============================================================================
+// 12. 1-Click Official JDBC Driver Auto-Download
+// ============================================================================
+
+pub async fn list_downloadable_jdbc_drivers(
+    state: &AppState,
+) -> Result<Vec<DownloadableJdbcDriverDto>, String> {
+    Ok(state.local_drivers.list_downloadable_jdbc_drivers())
+}
+
+pub async fn download_official_jdbc_driver(
+    state: &AppState,
+    driver_key: String,
+) -> Result<DownloadedJdbcDriverResultDto, String> {
+    state
+        .local_drivers
+        .download_official_jdbc_driver(&driver_key)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+}
+
+// ============================================================================
+// 13. Multi-File Cross-JOIN Local Analytics (DuckDB CLI + Offline SQLite)
+// ============================================================================
+
+pub async fn duckdb_query_multi_files(
+    state: &AppState,
+    file_paths: Vec<String>,
+    sql: String,
+    limit: Option<usize>,
+) -> Result<DuckDbMultiFileQueryOutput, String> {
+    if file_paths.is_empty() {
+        return Err("请至少选择一个本地数据文件进行联合分析".to_string());
+    }
+    if file_paths.len() > 20 {
+        return Err("单次多文件联合分析最多支持 20 个本地文件".to_string());
+    }
+
+    let mut valid_paths = Vec::with_capacity(file_paths.len());
+    for raw in &file_paths {
+        valid_paths.push(state.validate_read_path(raw)?);
+    }
+
+    let eff_limit = limit.unwrap_or(500).clamp(1, 50_000);
+    let alias_dtos = build_unique_file_aliases(&valid_paths);
+    let cli_pairs: Vec<(String, PathBuf)> = alias_dtos
+        .iter()
+        .zip(valid_paths.iter())
+        .map(|(a, p)| (a.alias.clone(), p.clone()))
+        .collect();
+
+    if let Some(mut cli_out) = try_query_multi_files_via_duckdb_cli(&cli_pairs, &sql, eff_limit)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))?
+    {
+        cli_out.aliases = alias_dtos
+            .iter()
+            .zip(valid_paths.iter())
+            .map(|(a, p)| DuckDbMultiFileAliasDto {
+                alias: a.alias.clone(),
+                path: normalize_display_path(p),
+            })
+            .collect();
+        return Ok(cli_out);
+    }
+
+    let mut load_specs = Vec::with_capacity(valid_paths.len());
+    for (alias_dto, path) in alias_dtos.iter().zip(valid_paths.iter()) {
+        let format = IoFormat::from_extension(path).ok_or_else(|| {
+            format!(
+                "不支持的本地分析文件格式 ({})，支持 .parquet / .csv / .tsv / .json / .ndjson / .xlsx",
+                normalize_display_path(path)
+            )
+        })?;
+        load_specs.push((
+            alias_dto.alias.clone(),
+            normalize_display_path(path),
+            path.clone(),
+            format,
+        ));
+    }
+
+    let tables: Vec<InMemoryTableInput> = tokio::task::spawn_blocking(move || -> Result<Vec<InMemoryTableInput>, String> {
+        let mut loaded = Vec::with_capacity(load_specs.len());
+        let cancel = AtomicBool::new(false);
+        for (alias, disp_path, path, format) in load_specs {
+            let (headers, indexed_rows, _) =
+                read_all_rows_cancellable(&path, format, None, true, None, &cancel)
+                    .map_err(|e| format!("读取文件 {disp_path} 失败: {e}"))?;
+            let rows: Vec<Vec<Value>> = indexed_rows.into_iter().map(|(_, r)| r).collect();
+            loaded.push(InMemoryTableInput {
+                alias,
+                path: disp_path,
+                headers,
+                rows,
+            });
+        }
+        Ok(loaded)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    query_multi_tables_in_memory_sqlite(&tables, &sql, eff_limit)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+}
+
+// ============================================================================
+// 14. MongoDB GridFS & Change Streams Poll
+// ============================================================================
+
+pub async fn mongo_gridfs_list(
+    state: &AppState,
+    profile_id: String,
+    db_name: String,
+    bucket: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<MongoGridFsFileDto>, String> {
+    let backend = connect_mongo_for_profile(state, &profile_id).await?;
+    backend
+        .mongo_gridfs_list(&db_name, bucket.as_deref(), limit)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+}
+
+pub async fn mongo_watch_changes_poll(
+    state: &AppState,
+    profile_id: String,
+    db_name: String,
+    collection: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<Value>, String> {
+    let backend = connect_mongo_for_profile(state, &profile_id).await?;
+    backend
+        .mongo_watch_changes_poll(&db_name, collection.as_deref(), limit)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+}
+
+// ============================================================================
+// 15. Cloud IAM Dynamic Auth Token (AWS RDS SigV4 / Aliyun RAM / Azure AD)
+// ============================================================================
+
+fn sha256_hex_lower(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    bytes_to_hex_lower(&hasher.finalize())
+}
+
+fn bytes_to_hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn aws_sigv4_percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn base64url_encode_nopad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+/// Generates a deterministic AWS RDS IAM SigV4 presigned authentication token (`rds-db:connect`)
+/// at the given UTC timestamp (valid for 900 seconds).
+#[allow(clippy::too_many_arguments)]
+pub fn build_aws_rds_iam_token_at(
+    host: &str,
+    port: u16,
+    username: &str,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    now_utc: DateTime<Utc>,
+) -> Result<String, String> {
+    let clean_host = host.trim();
+    let clean_user = username.trim();
+    let clean_region = region.trim();
+    let clean_ak = access_key_id.trim();
+    if clean_host.is_empty() || port == 0 {
+        return Err("数据库主机名和端口不能为空".to_string());
+    }
+    if clean_user.is_empty() {
+        return Err("数据库用户名不能为空".to_string());
+    }
+    if clean_region.is_empty() {
+        return Err("AWS Region 不能为空".to_string());
+    }
+    if clean_ak.is_empty() || secret_access_key.is_empty() {
+        return Err("缺少 AWS AccessKeyId 或 SecretAccessKey".to_string());
+    }
+
+    let amz_date = now_utc.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now_utc.format("%Y%m%d").to_string();
+    let credential_scope = format!("{date_stamp}/{clean_region}/rds-db/aws4_request");
+    let credential = format!("{clean_ak}/{credential_scope}");
+
+    let mut params: Vec<(&str, String)> = vec![
+        ("Action", "connect".to_string()),
+        ("DBUser", aws_sigv4_percent_encode(clean_user)),
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
+        ("X-Amz-Credential", aws_sigv4_percent_encode(&credential)),
+        ("X-Amz-Date", amz_date.clone()),
+        ("X-Amz-Expires", "900".to_string()),
+        ("X-Amz-SignedHeaders", "host".to_string()),
+    ];
+    if let Some(st) = session_token.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(("X-Amz-Security-Token", aws_sigv4_percent_encode(st)));
+    }
+    params.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_query = params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let host_header = format!("{clean_host}:{port}");
+    let empty_payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let canonical_request = format!(
+        "GET\n/\n{canonical_query}\nhost:{host_header}\n\nhost\n{empty_payload_hash}"
+    );
+    let hashed_canonical = sha256_hex_lower(canonical_request.as_bytes());
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{hashed_canonical}");
+
+    let k_secret = format!("AWS4{secret_access_key}");
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, clean_region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"rds-db");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = bytes_to_hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    Ok(format!(
+        "{host_header}/?{canonical_query}&X-Amz-Signature={signature}"
+    ))
+}
+
+/// Generates a short-lived cloud IAM database authentication token for AWS RDS IAM (SigV4),
+/// Aliyun RAM, or Azure AD (Entra ID).
+pub async fn generate_cloud_auth_token(
+    request: CloudAuthTokenRequest,
+) -> Result<CloudAuthTokenResultDto, String> {
+    let provider = request.provider.trim().to_ascii_lowercase();
+    let host = request.host.trim();
+    let username = request.username.trim();
+    if host.is_empty() || request.port == 0 {
+        return Err("请填写有效的数据库主机名与端口".to_string());
+    }
+    if username.is_empty() {
+        return Err("请填写数据库登录用户名".to_string());
+    }
+
+    let now = Utc::now();
+    match provider.as_str() {
+        "aws" | "aws_rds" | "aws_iam" | "aws-rds" | "aws-iam" => {
+            let region = request
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| std::env::var("AWS_REGION").ok())
+                .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let ak = request
+                .access_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+                .ok_or_else(|| {
+                    "请填写 AWS AccessKeyId（或在环境变量中配置 AWS_ACCESS_KEY_ID）".to_string()
+                })?;
+            let sk = request
+                .secret_access_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+                .ok_or_else(|| {
+                    "请填写 AWS SecretAccessKey（或在环境变量中配置 AWS_SECRET_ACCESS_KEY）"
+                        .to_string()
+                })?;
+            let st = request
+                .session_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+
+            let token = build_aws_rds_iam_token_at(
+                host,
+                request.port,
+                username,
+                &region,
+                &ak,
+                &sk,
+                st.as_deref(),
+                now,
+            )?;
+            Ok(CloudAuthTokenResultDto {
+                token,
+                expires_in_secs: 900,
+                summary: format!(
+                    "已签发 AWS RDS IAM SigV4 临时认证令牌（区域: {region}，有效期 15 分钟）"
+                ),
+            })
+        }
+        "aliyun" | "aliyun_ram" | "alibaba" | "aliyun-ram" => {
+            let region = request
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cn-hangzhou");
+            let ak = request
+                .access_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_ID").ok())
+                .ok_or_else(|| "请填写阿里云 RAM AccessKeyId".to_string())?;
+            let sk = request
+                .secret_access_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| std::env::var("ALIBABA_CLOUD_ACCESS_KEY_SECRET").ok())
+                .ok_or_else(|| "请填写阿里云 RAM AccessKeySecret".to_string())?;
+            let ts = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let nonce = Uuid::new_v4().simple().to_string();
+            let expires_in_secs = 900u64;
+            let mut canonical_parts = vec![
+                format!("AccessKeyId={}", aws_sigv4_percent_encode(&ak)),
+                "Action=ConnectDB".to_string(),
+                format!("DBUser={}", aws_sigv4_percent_encode(username)),
+                format!("Expires={expires_in_secs}"),
+                format!("Host={}", aws_sigv4_percent_encode(host)),
+                format!("Port={}", request.port),
+                format!("RegionId={}", aws_sigv4_percent_encode(region)),
+                "SignatureMethod=HMAC-SHA256".to_string(),
+                format!("SignatureNonce={nonce}"),
+                format!("Timestamp={}", aws_sigv4_percent_encode(&ts)),
+            ];
+            if let Some(st) = request
+                .session_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                canonical_parts.push(format!("SecurityToken={}", aws_sigv4_percent_encode(st)));
+            }
+            canonical_parts.sort();
+            let canonical_query = canonical_parts.join("&");
+            let signing_key = format!("{sk}&");
+            let sig = bytes_to_hex_lower(&hmac_sha256(
+                signing_key.as_bytes(),
+                canonical_query.as_bytes(),
+            ));
+            let token = format!("ram-v1://{host}:{}/?{canonical_query}&Signature={sig}", request.port);
+            Ok(CloudAuthTokenResultDto {
+                token,
+                expires_in_secs,
+                summary: format!(
+                    "已签发阿里云 RAM 数据库动态认证令牌（区域: {region}，有效期 15 分钟）"
+                ),
+            })
+        }
+        "azure" | "azure_ad" | "azure-ad" | "entra" => {
+            if let Some(bearer) = request
+                .session_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(CloudAuthTokenResultDto {
+                    token: bearer.to_string(),
+                    expires_in_secs: 3600,
+                    summary: format!(
+                        "已载入 Azure AD (Entra ID) 数据库访问令牌（目标: {host}:{}，建议 60 分钟内刷新）",
+                        request.port
+                    ),
+                });
+            }
+            let client_id = request
+                .access_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "请填写 Azure AD Client ID 与 Client Secret，或在 sessionToken 中填入现有 Bearer 令牌"
+                        .to_string()
+                })?;
+            let secret = request
+                .secret_access_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "请填写 Azure AD Client Secret".to_string())?;
+            let tenant = request
+                .region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("common");
+            let iat = now.timestamp();
+            let exp = iat + 3600;
+            let header_b64 = base64url_encode_nopad(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let claims = json!({
+                "aud": "https://ossrdbms-aad.database.windows.net",
+                "iss": format!("https://login.microsoftonline.com/{tenant}/v2.0"),
+                "sub": username,
+                "appid": client_id,
+                "host": host,
+                "port": request.port,
+                "iat": iat,
+                "exp": exp,
+            });
+            let payload_b64 = base64url_encode_nopad(claims.to_string().as_bytes());
+            let signing_input = format!("{header_b64}.{payload_b64}");
+            let sig = hmac_sha256(secret.as_bytes(), signing_input.as_bytes());
+            let token = format!("{signing_input}.{}", base64url_encode_nopad(&sig));
+            Ok(CloudAuthTokenResultDto {
+                token,
+                expires_in_secs: 3600,
+                summary: format!(
+                    "已构造 Azure AD (Entra ID) 结构化数据库认证令牌（租户: {tenant}，有效期 60 分钟）"
+                ),
+            })
+        }
+        other => Err(format!(
+            "不支持的云 IAM 认证提供商: {other}（支持 aws / aliyun / azure）"
+        )),
+    }
+}
+
+// ============================================================================
+// 16. SQL Stage Profiler (`profile_sql_execution`)
+// ============================================================================
+
+fn categorize_profile_stage(stage: &str) -> &'static str {
+    let low = stage.to_ascii_lowercase();
+    if low.contains("connect") || low.contains("auth") || low.contains("init") || low.contains("连接") {
+        "connect"
+    } else if low.contains("plan")
+        || low.contains("pars")
+        || low.contains("optim")
+        || low.contains("stat")
+        || low.contains("计划")
+    {
+        "plan"
+    } else if low.contains("send")
+        || low.contains("net")
+        || low.contains("fetch")
+        || low.contains("拉取")
+        || low.contains("组装")
+    {
+        "fetch"
+    } else if low.contains("lock") || low.contains("wait") || low.contains("sort") || low.contains("tmp") {
+        "io"
+    } else {
+        "execute"
+    }
+}
+
+fn finalize_profile_stages(mut raw_stages: Vec<(String, u64, String)>) -> (u64, Vec<SqlProfileStageDto>) {
+    let total_us = raw_stages.iter().map(|(_, us, _)| *us).sum::<u64>().max(1);
+    let stages = raw_stages
+        .drain(..)
+        .map(|(stage, duration_us, category)| {
+            let pct = ((duration_us as f64 / total_us as f64) * 10_000.0).round() / 100.0;
+            SqlProfileStageDto {
+                stage,
+                duration_us,
+                pct,
+                category,
+            }
+        })
+        .collect();
+    (total_us, stages)
+}
+
+pub async fn profile_sql_execution(
+    state: &AppState,
+    profile_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<SqlProfileResultDto, String> {
+    let clean_sql = sql.trim().trim_end_matches(';').trim().to_string();
+    if clean_sql.is_empty() {
+        return Err("SQL 性能剖析语句不能为空".to_string());
+    }
+
+    let t_conn = Instant::now();
+    let (profile, backend) = state
+        .resolve_backend_pub(&profile_id, None)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e))?;
+    let connect_us = t_conn.elapsed().as_micros() as u64;
+
+    let analysis = analyze_sql(&clean_sql, &profile.db_type);
+    if analysis.statements.len() != 1 || !matches!(analysis.overall_kind, SqlAccessKind::ReadOnly) {
+        return Err("安全限制：SQL 阶段性能剖析仅允许执行单条只读查询语句".to_string());
+    }
+
+    // 1. Collect EXPLAIN rows
+    let t_explain = Instant::now();
+    let mut explain_rows = match backend.explain(&db_name, &clean_sql).await {
+        Ok(exp) => exp.rows,
+        Err(_) => Vec::new(),
+    };
+    let explain_us = t_explain.elapsed().as_micros() as u64;
+
+    // 2. Execute query with bounded limit to measure real execution & fetch time
+    let t_exec = Instant::now();
+    let (_, rows) = run_collect_rows(&backend, Some(&db_name), &clean_sql, Some(1_000), Some(30))
+        .await
+        .map_err(|e| state.redactor.redact_text(&e))?;
+    let exec_us = t_exec.elapsed().as_micros() as u64;
+    let rows_returned = rows.len();
+
+    let mut stage_tuples: Vec<(String, u64, String)> = Vec::new();
+    let mut engine_detail_used = false;
+
+    match profile.db_type {
+        DbEngineType::PostgreSql | DbEngineType::OpenGauss | DbEngineType::Kingbase => {
+            let pg_analyze_sql = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {clean_sql}");
+            if let Ok((_, arows)) =
+                run_collect_rows(&backend, Some(&db_name), &pg_analyze_sql, Some(10), Some(20)).await
+            {
+                if let Some(raw_json_val) = arows.first().and_then(|r| r.values().next()) {
+                    let parsed_opt = match raw_json_val {
+                        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                        other => Some(other.clone()),
+                    };
+                    if let Some(root) = parsed_opt.as_ref().and_then(Value::as_array).and_then(|a| a.first()) {
+                        let plan_ms = root.get("Planning Time").and_then(Value::as_f64).unwrap_or(0.0);
+                        let exec_ms = root.get("Execution Time").and_then(Value::as_f64).unwrap_or(0.0);
+                        if plan_ms > 0.0 || exec_ms > 0.0 {
+                            engine_detail_used = true;
+                            stage_tuples.push((
+                                "连接与会话准备".to_string(),
+                                connect_us.max(1),
+                                "connect".to_string(),
+                            ));
+                            stage_tuples.push((
+                                "查询计划生成 (Planning Time)".to_string(),
+                                (plan_ms * 1000.0).round() as u64,
+                                "plan".to_string(),
+                            ));
+                            if let Some(plan_node) = root.get("Plan") {
+                                let node_type = plan_node
+                                    .get("Node Type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Execution");
+                                let startup_ms = plan_node
+                                    .get("Actual Startup Time")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0);
+                                let total_node_ms = plan_node
+                                    .get("Actual Total Time")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(exec_ms);
+                                if startup_ms > 0.0 {
+                                    stage_tuples.push((
+                                        format!("首行启动 ({node_type} Startup)"),
+                                        (startup_ms * 1000.0).round() as u64,
+                                        "execute".to_string(),
+                                    ));
+                                }
+                                let run_us = ((total_node_ms - startup_ms).max(0.0) * 1000.0).round() as u64;
+                                stage_tuples.push((
+                                    format!("算子执行 ({node_type})"),
+                                    run_us.max((exec_ms * 1000.0).round() as u64),
+                                    "execute".to_string(),
+                                ));
+                            } else {
+                                stage_tuples.push((
+                                    "查询执行 (Execution Time)".to_string(),
+                                    (exec_ms * 1000.0).round() as u64,
+                                    "execute".to_string(),
+                                ));
+                            }
+                            let mut extra_row = BTreeMap::new();
+                            extra_row.insert(
+                                "EXPLAIN_ANALYZE".to_string(),
+                                Value::String(format!(
+                                    "Planning: {plan_ms:.3} ms | Execution: {exec_ms:.3} ms"
+                                )),
+                            );
+                            explain_rows.push(extra_row);
+                        }
+                    }
+                }
+            }
+        }
+        DbEngineType::MySql
+        | DbEngineType::MariaDb
+        | DbEngineType::TiDb
+        | DbEngineType::OceanBase => {
+            if let Ok((_, prof_rows)) =
+                run_collect_rows(&backend, Some(&db_name), "SHOW PROFILE", Some(100), Some(5)).await
+            {
+                let mut parsed_stages = Vec::new();
+                for r in prof_rows {
+                    let status = get_ci(&r, "Status");
+                    let dur_secs = get_ci(&r, "Duration").parse::<f64>().unwrap_or(0.0);
+                    if !status.is_empty() && dur_secs >= 0.0 {
+                        let us = (dur_secs * 1_000_000.0).round() as u64;
+                        let cat = categorize_profile_stage(&status).to_string();
+                        parsed_stages.push((status, us, cat));
+                    }
+                }
+                if !parsed_stages.is_empty() {
+                    engine_detail_used = true;
+                    stage_tuples = parsed_stages;
+                }
+            }
+            if let Ok((_, arows)) = run_collect_rows(
+                &backend,
+                Some(&db_name),
+                &format!("EXPLAIN ANALYZE {clean_sql}"),
+                Some(20),
+                Some(15),
+            )
+            .await
+            {
+                for r in arows {
+                    explain_rows.push(r);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if !engine_detail_used {
+        let fetch_est_us = ((rows_returned as u64) * 3).min(exec_us / 4);
+        let core_exec_us = exec_us.saturating_sub(fetch_est_us).max(1);
+        stage_tuples = vec![
+            ("连接与会话准备".to_string(), connect_us.max(1), "connect".to_string()),
+            ("执行计划解析 (EXPLAIN)".to_string(), explain_us.max(1), "plan".to_string()),
+            ("查询核心执行".to_string(), core_exec_us, "execute".to_string()),
+            ("结果集拉取与组装".to_string(), fetch_est_us.max(1), "fetch".to_string()),
+        ];
+    }
+
+    let (total_duration_us, stages) = finalize_profile_stages(stage_tuples);
+    let hotspot = stages
+        .iter()
+        .max_by_key(|s| s.duration_us)
+        .map(|s| format!("{} ({:.1}%)", s.stage, s.pct))
+        .unwrap_or_else(|| "无".to_string());
+    let summary = format!(
+        "总耗时 {:.2} ms，返回 {} 行，最高耗时阶段：{}",
+        total_duration_us as f64 / 1000.0,
+        rows_returned,
+        hotspot
+    );
+
+    Ok(SqlProfileResultDto {
+        total_duration_us,
+        rows_returned,
+        stages,
+        explain_rows,
+        summary,
+    })
+}
+
+// ============================================================================
+// 17. Smart Index Advisor (`advise_sql_indexes`)
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct TablePredicateProfile {
+    eq_cols: Vec<String>,
+    join_cols: Vec<String>,
+    range_cols: Vec<String>,
+    group_cols: Vec<String>,
+    order_cols: Vec<String>,
+    non_sargable_notes: Vec<String>,
+}
+
+fn push_unique_ci(list: &mut Vec<String>, col: &str) {
+    let trimmed = col.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !list.iter().any(|c| c.eq_ignore_ascii_case(trimmed)) {
+        list.push(trimmed.to_string());
+    }
+}
+
+fn extract_col_ref(expr: &Expr) -> Option<(Option<String>, String)> {
+    match expr {
+        Expr::Identifier(ident) => Some((None, ident.value.clone())),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let col = parts.last()?.value.clone();
+            let qual = parts[parts.len() - 2].value.clone();
+            Some((Some(qual), col))
+        }
+        Expr::Nested(inner) => extract_col_ref(inner),
+        _ => None,
+    }
+}
+
+fn resolve_target_table(
+    qualifier: Option<&str>,
+    col_name: &str,
+    aliases: &HashMap<String, String>,
+    tables_order: &[String],
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) -> Option<String> {
+    if let Some(q) = qualifier {
+        if let Some(real) = aliases.get(&q.to_ascii_lowercase()) {
+            return Some(real.clone());
+        }
+        if let Some(matched) = tables_order.iter().find(|t| t.eq_ignore_ascii_case(q)) {
+            return Some(matched.clone());
+        }
+    }
+    if tables_order.len() == 1 {
+        return tables_order.first().cloned();
+    }
+    for tbl in tables_order {
+        if let Some(cols) = columns_by_table
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(tbl))
+            .map(|(_, v)| v)
+        {
+            if cols.iter().any(|c| c.name.eq_ignore_ascii_case(col_name)) {
+                return Some(tbl.clone());
+            }
+        }
+    }
+    tables_order.first().cloned()
+}
+
+fn collect_table_factor_aliases(
+    factor: &TableFactor,
+    aliases: &mut HashMap<String, String>,
+    tables_order: &mut Vec<String>,
+    profiles: &mut BTreeMap<String, TablePredicateProfile>,
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            let raw_tbl = name
+                .0
+                .last()
+                .map(|i| i.value.clone())
+                .unwrap_or_default();
+            if !raw_tbl.is_empty() {
+                if !tables_order.iter().any(|t| t.eq_ignore_ascii_case(&raw_tbl)) {
+                    tables_order.push(raw_tbl.clone());
+                }
+                aliases.insert(raw_tbl.to_ascii_lowercase(), raw_tbl.clone());
+                if let Some(a) = alias {
+                    aliases.insert(a.name.value.to_ascii_lowercase(), raw_tbl.clone());
+                }
+                profiles.entry(raw_tbl).or_default();
+            }
+        }
+        TableFactor::Derived { subquery, .. } => {
+            collect_query_predicates(subquery, aliases, tables_order, profiles, columns_by_table);
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => {
+            collect_table_with_joins(
+                table_with_joins,
+                aliases,
+                tables_order,
+                profiles,
+                columns_by_table,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn collect_table_with_joins(
+    twj: &TableWithJoins,
+    aliases: &mut HashMap<String, String>,
+    tables_order: &mut Vec<String>,
+    profiles: &mut BTreeMap<String, TablePredicateProfile>,
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) {
+    collect_table_factor_aliases(
+        &twj.relation,
+        aliases,
+        tables_order,
+        profiles,
+        columns_by_table,
+    );
+    for join in &twj.joins {
+        collect_table_factor_aliases(
+            &join.relation,
+            aliases,
+            tables_order,
+            profiles,
+            columns_by_table,
+        );
+    }
+    for join in &twj.joins {
+        let constraint = match &join.join_operator {
+            sqlparser::ast::JoinOperator::Inner(c)
+            | sqlparser::ast::JoinOperator::LeftOuter(c)
+            | sqlparser::ast::JoinOperator::RightOuter(c)
+            | sqlparser::ast::JoinOperator::FullOuter(c)
+            | sqlparser::ast::JoinOperator::LeftSemi(c)
+            | sqlparser::ast::JoinOperator::RightSemi(c)
+            | sqlparser::ast::JoinOperator::LeftAnti(c)
+            | sqlparser::ast::JoinOperator::RightAnti(c) => Some(c),
+            _ => None,
+        };
+        if let Some(JoinConstraint::On(expr)) = constraint {
+            collect_expr_predicates(expr, true, aliases, tables_order, profiles, columns_by_table);
+        } else if let Some(JoinConstraint::Using(cols)) = constraint {
+            for ident in cols {
+                for tbl in tables_order.iter() {
+                    push_unique_ci(
+                        &mut profiles.entry(tbl.clone()).or_default().join_cols,
+                        &ident.value,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_expr_predicates(
+    expr: &Expr,
+    is_join_on: bool,
+    aliases: &HashMap<String, String>,
+    tables_order: &[String],
+    profiles: &mut BTreeMap<String, TablePredicateProfile>,
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) {
+    match expr {
+        Expr::Nested(inner) => {
+            collect_expr_predicates(
+                inner,
+                is_join_on,
+                aliases,
+                tables_order,
+                profiles,
+                columns_by_table,
+            );
+        }
+        Expr::BinaryOp { left, op, right } => match op {
+            BinaryOperator::And | BinaryOperator::Or => {
+                collect_expr_predicates(
+                    left,
+                    is_join_on,
+                    aliases,
+                    tables_order,
+                    profiles,
+                    columns_by_table,
+                );
+                collect_expr_predicates(
+                    right,
+                    is_join_on,
+                    aliases,
+                    tables_order,
+                    profiles,
+                    columns_by_table,
+                );
+            }
+            BinaryOperator::Eq => {
+                let l_col = extract_col_ref(left);
+                let r_col = extract_col_ref(right);
+                if let Some((q, c)) = l_col {
+                    if let Some(tbl) =
+                        resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                    {
+                        let p = profiles.entry(tbl).or_default();
+                        if is_join_on || r_col.is_some() {
+                            push_unique_ci(&mut p.join_cols, &c);
+                        } else {
+                            push_unique_ci(&mut p.eq_cols, &c);
+                        }
+                    }
+                } else if let Expr::Function(f) = left.as_ref() {
+                    if let Some(tbl) = tables_order.first() {
+                        push_unique_ci(
+                            &mut profiles.entry(tbl.clone()).or_default().non_sargable_notes,
+                            &format!("检测到函数包裹条件 {}()，可能阻碍 B-Tree 索引命中", f.name),
+                        );
+                    }
+                }
+                if let Some((q, c)) = r_col {
+                    if let Some(tbl) =
+                        resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                    {
+                        let p = profiles.entry(tbl).or_default();
+                        if is_join_on {
+                            push_unique_ci(&mut p.join_cols, &c);
+                        } else {
+                            push_unique_ci(&mut p.eq_cols, &c);
+                        }
+                    }
+                }
+            }
+            BinaryOperator::Gt
+            | BinaryOperator::GtEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq => {
+                if let Some((q, c)) = extract_col_ref(left).or_else(|| extract_col_ref(right)) {
+                    if let Some(tbl) =
+                        resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                    {
+                        push_unique_ci(&mut profiles.entry(tbl).or_default().range_cols, &c);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Expr::InList {
+            expr: inner,
+            negated,
+            ..
+        } if !negated => {
+            if let Some((q, c)) = extract_col_ref(inner) {
+                if let Some(tbl) =
+                    resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                {
+                    push_unique_ci(&mut profiles.entry(tbl).or_default().eq_cols, &c);
+                }
+            }
+        }
+        Expr::IsNull(inner) => {
+            if let Some((q, c)) = extract_col_ref(inner) {
+                if let Some(tbl) =
+                    resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                {
+                    push_unique_ci(&mut profiles.entry(tbl).or_default().eq_cols, &c);
+                }
+            }
+        }
+        Expr::Between {
+            expr: inner,
+            negated,
+            ..
+        } if !negated => {
+            if let Some((q, c)) = extract_col_ref(inner) {
+                if let Some(tbl) =
+                    resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                {
+                    push_unique_ci(&mut profiles.entry(tbl).or_default().range_cols, &c);
+                }
+            }
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            negated,
+            ..
+        } if !negated => {
+            if let Some((q, c)) = extract_col_ref(inner) {
+                if let Some(tbl) =
+                    resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                {
+                    let is_leading_wild = matches!(
+                        pattern.as_ref(),
+                        Expr::Value(SqlAstValue::SingleQuotedString(s)) if s.starts_with('%') || s.starts_with('_')
+                    );
+                    let p = profiles.entry(tbl).or_default();
+                    if is_leading_wild {
+                        push_unique_ci(
+                            &mut p.non_sargable_notes,
+                            &format!("列 {c} 使用了前导通配符 LIKE '%...'，普通 B-Tree 索引无法命中"),
+                        );
+                    } else {
+                        push_unique_ci(&mut p.range_cols, &c);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_select_predicates(
+    select: &Select,
+    aliases: &mut HashMap<String, String>,
+    tables_order: &mut Vec<String>,
+    profiles: &mut BTreeMap<String, TablePredicateProfile>,
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) {
+    for twj in &select.from {
+        collect_table_with_joins(twj, aliases, tables_order, profiles, columns_by_table);
+    }
+    if let Some(ref selection) = select.selection {
+        collect_expr_predicates(selection, false, aliases, tables_order, profiles, columns_by_table);
+    }
+    if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+        for gexpr in exprs {
+            if let Some((q, c)) = extract_col_ref(gexpr) {
+                if let Some(tbl) =
+                    resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                {
+                    push_unique_ci(&mut profiles.entry(tbl).or_default().group_cols, &c);
+                }
+            }
+        }
+    }
+}
+
+fn collect_query_predicates(
+    query: &Query,
+    aliases: &mut HashMap<String, String>,
+    tables_order: &mut Vec<String>,
+    profiles: &mut BTreeMap<String, TablePredicateProfile>,
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) {
+    if let Some(ref with_clause) = query.with {
+        for cte in &with_clause.cte_tables {
+            collect_query_predicates(
+                &cte.query,
+                aliases,
+                tables_order,
+                profiles,
+                columns_by_table,
+            );
+        }
+    }
+    match query.body.as_ref() {
+        SetExpr::Select(sel) => {
+            collect_select_predicates(sel, aliases, tables_order, profiles, columns_by_table);
+        }
+        SetExpr::Query(inner) => {
+            collect_query_predicates(inner, aliases, tables_order, profiles, columns_by_table);
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            if let SetExpr::Select(sel) = left.as_ref() {
+                collect_select_predicates(sel, aliases, tables_order, profiles, columns_by_table);
+            }
+            if let SetExpr::Select(sel) = right.as_ref() {
+                collect_select_predicates(sel, aliases, tables_order, profiles, columns_by_table);
+            }
+        }
+        _ => {}
+    }
+    if let Some(ref order_by) = query.order_by {
+        for OrderByExpr { expr, .. } in &order_by.exprs {
+            if let Some((q, c)) = extract_col_ref(expr) {
+                if let Some(tbl) =
+                    resolve_target_table(q.as_deref(), &c, aliases, tables_order, columns_by_table)
+                {
+                    push_unique_ci(&mut profiles.entry(tbl).or_default().order_cols, &c);
+                }
+            }
+        }
+    }
+}
+
+fn column_selectivity_rank(col_name: &str, col_meta: Option<&ColumnMeta>) -> u8 {
+    let low = col_name.to_ascii_lowercase();
+    if low == "id" || low.ends_with("_id") || low.contains("uuid") || low.contains("order_no") || low.contains("email") {
+        return 3;
+    }
+    if let Some(meta) = col_meta {
+        let dt = meta.data_type.to_ascii_lowercase();
+        if dt.contains("bool") || dt.contains("tinyint(1)") || dt.contains("bit") {
+            return 0;
+        }
+    }
+    if matches!(low.as_str(), "deleted" | "is_deleted" | "enabled" | "active" | "flag" | "gender") {
+        return 0;
+    }
+    if low.contains("status") || low.contains("type") || low.contains("state") {
+        return 1;
+    }
+    2
+}
+
+fn is_prefix_covered_by(candidate: &[String], existing: &[String]) -> bool {
+    if candidate.is_empty() || existing.len() < candidate.len() {
+        return false;
+    }
+    candidate
+        .iter()
+        .zip(existing.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn build_drop_index_ddl(
+    db_name: &str,
+    table_name: &str,
+    index_name: &str,
+    engine: &DbEngineType,
+) -> String {
+    let q_idx = quote_ident(index_name, engine);
+    let q_tbl = quote_table(db_name, table_name, engine);
+    match engine {
+        DbEngineType::MySql
+        | DbEngineType::MariaDb
+        | DbEngineType::TiDb
+        | DbEngineType::OceanBase => format!("ALTER TABLE {q_tbl} DROP INDEX {q_idx};"),
+        DbEngineType::SqlServer => format!("DROP INDEX {q_idx} ON {q_tbl};"),
+        _ => format!("DROP INDEX IF EXISTS {q_idx};"),
+    }
+}
+
+/// Pure analytical core of the Smart Index Advisor: parses SQL predicates (`WHERE`, `JOIN ON`,
+/// `GROUP BY`, `ORDER BY`), ranks leftmost-prefix composite indexes (equality columns first,
+/// range/sort columns next), detects redundant prefix indexes, and emits 1..=3 star DDL advice.
+pub fn compute_index_advice(
+    sql: &str,
+    engine: &DbEngineType,
+    db_name: &str,
+    existing_indexes: &BTreeMap<String, Vec<IndexMeta>>,
+    columns_by_table: &BTreeMap<String, Vec<ColumnMeta>>,
+) -> IndexAdviceResultDto {
+    let dialect = dialect_for_engine(engine);
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut tables_order: Vec<String> = Vec::new();
+    let mut profiles: BTreeMap<String, TablePredicateProfile> = BTreeMap::new();
+
+    if let Ok(stmts) = Parser::parse_sql(dialect.as_ref(), sql) {
+        for stmt in &stmts {
+            match stmt {
+                Statement::Query(q) => {
+                    collect_query_predicates(
+                        q,
+                        &mut aliases,
+                        &mut tables_order,
+                        &mut profiles,
+                        columns_by_table,
+                    );
+                }
+                Statement::Update {
+                    table, selection, ..
+                } => {
+                    collect_table_with_joins(
+                        table,
+                        &mut aliases,
+                        &mut tables_order,
+                        &mut profiles,
+                        columns_by_table,
+                    );
+                    if let Some(sel) = selection {
+                        collect_expr_predicates(
+                            sel,
+                            false,
+                            &aliases,
+                            &tables_order,
+                            &mut profiles,
+                            columns_by_table,
+                        );
+                    }
+                }
+                Statement::Delete(del) => {
+                    let from_tables = match &del.from {
+                        sqlparser::ast::FromTable::WithFromKeyword(t)
+                        | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
+                    };
+                    for twj in from_tables {
+                        collect_table_with_joins(
+                            twj,
+                            &mut aliases,
+                            &mut tables_order,
+                            &mut profiles,
+                            columns_by_table,
+                        );
+                    }
+                    if let Some(ref sel) = del.selection {
+                        collect_expr_predicates(
+                            sel,
+                            false,
+                            &aliases,
+                            &tables_order,
+                            &mut profiles,
+                            columns_by_table,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut items: Vec<IndexAdviceItemDto> = Vec::new();
+    let analyzed_tables = tables_order.clone();
+
+    for tbl in &analyzed_tables {
+        let tbl_indexes: Vec<&IndexMeta> = existing_indexes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(tbl))
+            .map(|(_, v)| v.iter().collect())
+            .unwrap_or_default();
+        let tbl_cols: &[ColumnMeta] = columns_by_table
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(tbl))
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[]);
+
+        let pk_cols: Vec<String> = tbl_cols
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+
+        // 1. Candidate composite index construction (Equality + Join first, Range/Group/Order next)
+        if let Some(prof) = profiles.get(tbl) {
+            let mut eq_ranked: Vec<String> = Vec::new();
+            for c in prof.eq_cols.iter().chain(prof.join_cols.iter()) {
+                push_unique_ci(&mut eq_ranked, c);
+            }
+            eq_ranked.sort_by(|a, b| {
+                let ma = tbl_cols.iter().find(|c| c.name.eq_ignore_ascii_case(a));
+                let mb = tbl_cols.iter().find(|c| c.name.eq_ignore_ascii_case(b));
+                column_selectivity_rank(b, mb).cmp(&column_selectivity_rank(a, ma))
+            });
+
+            let mut candidate: Vec<String> = Vec::new();
+            for c in &eq_ranked {
+                if candidate.len() < 4 {
+                    push_unique_ci(&mut candidate, c);
+                }
+            }
+            // Append GROUP BY / ORDER BY / RANGE columns respecting leftmost-prefix rule
+            for c in prof
+                .group_cols
+                .iter()
+                .chain(prof.order_cols.iter())
+                .chain(prof.range_cols.iter())
+            {
+                if candidate.len() < 4 {
+                    push_unique_ci(&mut candidate, c);
+                }
+            }
+
+            if !candidate.is_empty() {
+                let already_covered = (!pk_cols.is_empty() && is_prefix_covered_by(&candidate, &pk_cols))
+                    || tbl_indexes
+                        .iter()
+                        .any(|idx| is_prefix_covered_by(&candidate, &idx.columns));
+
+                if !already_covered {
+                    let has_eq = !prof.eq_cols.is_empty();
+                    let has_join = !prof.join_cols.is_empty();
+                    let has_range = !prof.range_cols.is_empty();
+                    let has_sort = !prof.order_cols.is_empty() || !prof.group_cols.is_empty();
+
+                    let (stars, est_pct) = if (has_eq && (has_join || has_range || has_sort))
+                        || (has_join && candidate.len() >= 2)
+                    {
+                        (3u8, 85u8)
+                    } else if has_eq || has_join || (has_range && has_sort) {
+                        (2u8, 60u8)
+                    } else {
+                        (1u8, 30u8)
+                    };
+
+                    let safe_suffix: String = candidate
+                        .iter()
+                        .map(|c| {
+                            c.chars()
+                                .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                                .collect::<String>()
+                                .to_ascii_lowercase()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("_");
+                    let idx_name = format!(
+                        "idx_{}_{}",
+                        tbl.to_ascii_lowercase(),
+                        safe_suffix
+                    )
+                    .chars()
+                    .take(60)
+                    .collect::<String>();
+                    let quoted_cols = candidate
+                        .iter()
+                        .map(|c| quote_ident(c, engine))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let ddl = format!(
+                        "CREATE INDEX {} ON {} ({});",
+                        quote_ident(&idx_name, engine),
+                        quote_table(db_name, tbl, engine),
+                        quoted_cols
+                    );
+
+                    let mut reason_parts = Vec::new();
+                    if !eq_ranked.is_empty() {
+                        reason_parts.push(format!(
+                            "按最左前缀原则将等值/关联列 [{}] 置前以提高过滤选择性",
+                            eq_ranked.join(", ")
+                        ));
+                    }
+                    if has_sort {
+                        reason_parts.push("尾部纳入排序/分组列以减少额外 Filesort 临时排序".to_string());
+                    }
+                    if has_range {
+                        reason_parts.push("将范围条件列置于等值列之后，保证组合索引充分命中".to_string());
+                    }
+                    for note in &prof.non_sargable_notes {
+                        reason_parts.push(note.clone());
+                    }
+
+                    items.push(IndexAdviceItemDto {
+                        table_name: tbl.clone(),
+                        columns: candidate,
+                        stars,
+                        ddl,
+                        reason: reason_parts.join("；"),
+                        estimated_reduction_pct: est_pct,
+                        kind: "create".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 2. Redundant prefix index detection on existing non-unique indexes
+        let mut reported_redundant: HashSet<String> = HashSet::new();
+        for idx_a in &tbl_indexes {
+            if idx_a.unique
+                || idx_a.name.eq_ignore_ascii_case("PRIMARY")
+                || idx_a.columns.is_empty()
+            {
+                continue;
+            }
+            for idx_b in &tbl_indexes {
+                if idx_a.name == idx_b.name || idx_b.columns.len() < idx_a.columns.len() {
+                    continue;
+                }
+                let is_strict_prefix = idx_b.columns.len() > idx_a.columns.len()
+                    && is_prefix_covered_by(&idx_a.columns, &idx_b.columns);
+                let is_duplicate = idx_b.columns.len() == idx_a.columns.len()
+                    && is_prefix_covered_by(&idx_a.columns, &idx_b.columns)
+                    && (idx_b.unique || idx_a.name > idx_b.name);
+                if (is_strict_prefix || is_duplicate)
+                    && reported_redundant.insert(idx_a.name.to_ascii_lowercase())
+                {
+                    let stars = if is_duplicate { 3 } else { 2 };
+                    items.push(IndexAdviceItemDto {
+                        table_name: tbl.clone(),
+                        columns: idx_a.columns.clone(),
+                        stars,
+                        ddl: build_drop_index_ddl(db_name, tbl, &idx_a.name, engine),
+                        reason: format!(
+                            "现有索引 {} ({}) 已被更宽索引 {} ({}) 的最左前缀完全覆盖，建议评估清理以降低写入放大与空间占用",
+                            idx_a.name,
+                            idx_a.columns.join(", "),
+                            idx_b.name,
+                            idx_b.columns.join(", ")
+                        ),
+                        estimated_reduction_pct: if is_duplicate { 20 } else { 15 },
+                        kind: "redundant".to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.stars
+            .cmp(&a.stars)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.table_name.cmp(&b.table_name))
+    });
+
+    let create_cnt = items.iter().filter(|i| i.kind == "create").count();
+    let redundant_cnt = items.iter().filter(|i| i.kind == "redundant").count();
+    let summary = if analyzed_tables.is_empty() {
+        "未在 SQL 中解析到目标数据表，请提供包含 FROM / WHERE / JOIN 的查询语句".to_string()
+    } else if items.is_empty() {
+        format!(
+            "已分析 {} 张表（{}），现有主键与索引已覆盖主要过滤条件，暂无新增或冗余索引告警",
+            analyzed_tables.len(),
+            analyzed_tables.join(", ")
+        )
+    } else {
+        format!(
+            "已分析 {} 张表，生成 {} 条新建组合索引建议与 {} 条冗余前缀索引清理提示",
+            analyzed_tables.len(),
+            create_cnt,
+            redundant_cnt
+        )
+    };
+
+    IndexAdviceResultDto {
+        items,
+        analyzed_tables,
+        summary,
+    }
+}
+
+pub async fn advise_sql_indexes(
+    state: &AppState,
+    profile_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<IndexAdviceResultDto, String> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err("请提供待分析的 SQL 语句".to_string());
+    }
+    let (profile, backend) = state
+        .resolve_backend_pub(&profile_id, None)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e))?;
+
+    // First pass to discover referenced table names
+    let prelim = compute_index_advice(
+        trimmed,
+        &profile.db_type,
+        &db_name,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+
+    let mut existing_indexes: BTreeMap<String, Vec<IndexMeta>> = BTreeMap::new();
+    let mut columns_by_table: BTreeMap<String, Vec<ColumnMeta>> = BTreeMap::new();
+
+    for tbl in prelim.analyzed_tables.iter().take(12) {
+        if let Ok(idxs) = backend.list_indexes(&db_name, tbl).await {
+            existing_indexes.insert(tbl.clone(), idxs);
+        }
+        if let Ok(cols) = backend.list_columns(&db_name, tbl).await {
+            columns_by_table.insert(tbl.clone(), cols);
+        }
+    }
+
+    Ok(compute_index_advice(
+        trimmed,
+        &profile.db_type,
+        &db_name,
+        &existing_indexes,
+        &columns_by_table,
+    ))
+}
+
+// ============================================================================
+// 18. OLAP Cluster Inspector (`inspect_olap_cluster_metadata`)
+// ============================================================================
+
+pub async fn inspect_olap_cluster_metadata(
+    state: &AppState,
+    profile_id: String,
+    db_name: Option<String>,
+) -> Result<OlapClusterSnapshotDto, String> {
+    let (profile, backend) = state
+        .resolve_backend_pub(&profile_id, None)
+        .await
+        .map_err(|e| state.redactor.redact_text(&e))?;
+    let clean_db = db_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut engine = profile.db_type.as_pacer_db_type().to_string();
+    let mut nodes: Vec<BTreeMap<String, Value>> = Vec::new();
+    let mut partitions_or_parts: Vec<BTreeMap<String, Value>> = Vec::new();
+    let mut background_jobs: Vec<BTreeMap<String, Value>> = Vec::new();
+
+    match profile.db_type {
+        DbEngineType::ClickHouse => {
+            if let Ok((_, rows)) = run_collect_rows(
+                &backend,
+                clean_db,
+                "SELECT cluster, shard_num, replica_num, host_name, host_address, port, is_local, errors_count \
+                 FROM system.clusters ORDER BY cluster, shard_num, replica_num LIMIT 200",
+                Some(200),
+                Some(12),
+            )
+            .await
+            {
+                nodes = rows;
+            }
+            let parts_sql = match clean_db {
+                Some(db) => format!(
+                    "SELECT database, table, partition, count() AS parts, sum(rows) AS total_rows, sum(bytes_on_disk) AS bytes_on_disk \
+                     FROM system.parts WHERE active = 1 AND database = '{}' \
+                     GROUP BY database, table, partition ORDER BY bytes_on_disk DESC LIMIT 200",
+                    db.replace('\'', "''")
+                ),
+                None => "SELECT database, table, partition, count() AS parts, sum(rows) AS total_rows, sum(bytes_on_disk) AS bytes_on_disk \
+                         FROM system.parts WHERE active = 1 \
+                         GROUP BY database, table, partition ORDER BY bytes_on_disk DESC LIMIT 200"
+                    .to_string(),
+            };
+            if let Ok((_, rows)) =
+                run_collect_rows(&backend, clean_db, &parts_sql, Some(200), Some(15)).await
+            {
+                partitions_or_parts = rows;
+            }
+            if let Ok((_, rows)) = run_collect_rows(
+                &backend,
+                clean_db,
+                "SELECT database, table, elapsed, round(progress * 100, 2) AS progress_pct, num_parts, result_part_name, total_size_bytes_compressed \
+                 FROM system.merges ORDER BY elapsed DESC LIMIT 100",
+                Some(100),
+                Some(10),
+            )
+            .await
+            {
+                background_jobs = rows;
+            }
+            let summary = format!(
+                "ClickHouse 集群巡检完成：{} 个集群节点、{} 个活跃分区聚合统计、{} 个后台 Merge 任务",
+                nodes.len(),
+                partitions_or_parts.len(),
+                background_jobs.len()
+            );
+            return Ok(OlapClusterSnapshotDto {
+                engine,
+                nodes,
+                partitions_or_parts,
+                background_jobs,
+                summary,
+            });
+        }
+        DbEngineType::MySql
+        | DbEngineType::MariaDb
+        | DbEngineType::TiDb
+        | DbEngineType::OceanBase => {
+            let version_text = run_collect_rows(&backend, clean_db, "SELECT VERSION() AS v", Some(1), Some(5))
+                .await
+                .ok()
+                .and_then(|(_, r)| r.first().map(|m| get_ci(m, "v")))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let name_low = profile.name.to_ascii_lowercase();
+            let is_starrocks = version_text.contains("starrocks") || name_low.contains("starrocks");
+            let is_doris = version_text.contains("doris") || name_low.contains("doris");
+
+            if is_starrocks || is_doris {
+                engine = if is_starrocks { "starrocks" } else { "doris" }.to_string();
+                if let Ok((_, fe_rows)) =
+                    run_collect_rows(&backend, clean_db, "SHOW FRONTENDS", Some(100), Some(10)).await
+                {
+                    for mut r in fe_rows {
+                        r.insert("role".to_string(), json!("FE"));
+                        nodes.push(r);
+                    }
+                }
+                if let Ok((_, be_rows)) =
+                    run_collect_rows(&backend, clean_db, "SHOW BACKENDS", Some(200), Some(10)).await
+                {
+                    for mut r in be_rows {
+                        r.insert("role".to_string(), json!("BE"));
+                        nodes.push(r);
+                    }
+                }
+                if let Ok((_, proc_rows)) =
+                    run_collect_rows(&backend, clean_db, "SHOW PROC '/dbs'", Some(200), Some(10)).await
+                {
+                    partitions_or_parts = proc_rows;
+                }
+                if let Ok((_, load_rows)) =
+                    run_collect_rows(&backend, clean_db, "SHOW LOAD LIMIT 50", Some(50), Some(8)).await
+                {
+                    background_jobs = load_rows;
+                }
+                let summary = format!(
+                    "{} 集群巡检完成：{} 个 FE/BE 节点、{} 条库/分区元数据、{} 个后台导入/变更作业",
+                    if is_starrocks { "StarRocks" } else { "Apache Doris" },
+                    nodes.len(),
+                    partitions_or_parts.len(),
+                    background_jobs.len()
+                );
+                return Ok(OlapClusterSnapshotDto {
+                    engine,
+                    nodes,
+                    partitions_or_parts,
+                    background_jobs,
+                    summary,
+                });
+            }
+
+            if matches!(profile.db_type, DbEngineType::TiDb) || version_text.contains("tidb") {
+                engine = "tidb".to_string();
+                if let Ok((_, rows)) = run_collect_rows(
+                    &backend,
+                    clean_db,
+                    "SELECT TYPE, INSTANCE, STATUS_ADDRESS, VERSION, START_TIME FROM INFORMATION_SCHEMA.CLUSTER_INFO LIMIT 100",
+                    Some(100),
+                    Some(10),
+                )
+                .await
+                {
+                    nodes = rows;
+                }
+                if let Ok((_, rows)) = run_collect_rows(
+                    &backend,
+                    clean_db,
+                    "SELECT DB_NAME, TABLE_NAME, COUNT(*) AS region_count FROM INFORMATION_SCHEMA.TIKV_REGION_STATUS GROUP BY DB_NAME, TABLE_NAME LIMIT 100",
+                    Some(100),
+                    Some(10),
+                )
+                .await
+                {
+                    partitions_or_parts = rows;
+                }
+                if let Ok((_, rows)) =
+                    run_collect_rows(&backend, clean_db, "ADMIN SHOW DDL JOBS 30", Some(30), Some(10)).await
+                {
+                    background_jobs = rows;
+                }
+                let summary = format!(
+                    "TiDB 分布式集群巡检完成：{} 个节点、{} 条 Region 分布统计、{} 条近期 DDL 作业",
+                    nodes.len(),
+                    partitions_or_parts.len(),
+                    background_jobs.len()
+                );
+                return Ok(OlapClusterSnapshotDto {
+                    engine,
+                    nodes,
+                    partitions_or_parts,
+                    background_jobs,
+                    summary,
+                });
+            }
+        }
+        _ => {}
+    }
+
+    // Graceful fallback for non-OLAP engines: return node summary + table storage overview
+    let mut node_row = BTreeMap::new();
+    node_row.insert("name".to_string(), json!(profile.name));
+    node_row.insert("engine".to_string(), json!(engine));
+    node_row.insert(
+        "host".to_string(),
+        json!(profile.fingerprint.host.clone().unwrap_or_else(|| "local".to_string())),
+    );
+    if let Some(p) = profile.fingerprint.port {
+        node_row.insert("port".to_string(), json!(p));
+    }
+    node_row.insert("role".to_string(), json!("PRIMARY"));
+    nodes.push(node_row);
+
+    let target_db = clean_db
+        .map(ToString::to_string)
+        .or_else(|| profile.fingerprint.database.clone())
+        .unwrap_or_else(|| "main".to_string());
+    if let Ok(tables) = backend.list_tables(&target_db).await {
+        for tbl in tables.into_iter().take(100) {
+            let mut row = BTreeMap::new();
+            row.insert("database".to_string(), json!(target_db));
+            row.insert("table".to_string(), json!(tbl.name));
+            row.insert(
+                "tableType".to_string(),
+                json!(tbl.table_type.unwrap_or_else(|| "TABLE".to_string())),
+            );
+            row.insert("estimatedRows".to_string(), json!(tbl.estimated_rows));
+            row.insert("dataSizeKb".to_string(), json!(tbl.data_size_kb));
+            partitions_or_parts.push(row);
+        }
+    }
+
+    let summary = format!(
+        "当前数据源为 {engine} 引擎（非专用分布式 OLAP 集群），已返回基础实例节点与 {} 张表存储概览",
+        partitions_or_parts.len()
+    );
+    Ok(OlapClusterSnapshotDto {
+        engine,
+        nodes,
+        partitions_or_parts,
+        background_jobs,
+        summary,
+    })
+}
+
+// ============================================================================
 // Comprehensive Unit Tests
 // ============================================================================
 
@@ -5314,6 +7563,9 @@ mod tests {
                 last_run_at: None,
                 last_status: None,
                 last_message: None,
+                webhook_url: None,
+                webhook_kind: None,
+                notify_on: None,
             },
         )
         .await
@@ -5408,6 +7660,534 @@ mod tests {
         assert_eq!(pq_res.rows[0]["total_rev"], json!(800));
 
         let _ = commands::disconnect_connection_cmd(&state, demo.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cron_5_field_matching_wildcards_steps_ranges_lists_and_dow() {
+        use chrono::TimeZone;
+        // 2026-06-15 14:30:00 (Monday -> dow = 1)
+        let dt = Local
+            .with_ymd_and_hms(2026, 6, 15, 14, 30, 0)
+            .single()
+            .expect("valid local datetime");
+
+        assert!(matches_cron_5_field("* * * * *", &dt));
+        assert!(matches_cron_5_field("30 14 15 6 1", &dt));
+        assert!(matches_cron_5_field("*/15 8-18 * * 1-5", &dt));
+        assert!(matches_cron_5_field("0,15,30,45 10,14 * JUN MON", &dt));
+        assert!(!matches_cron_5_field("*/20 * * * *", &dt)); // 30 % 20 != 0
+        assert!(!matches_cron_5_field("30 14 * * 2-5", &dt)); // Monday is 1
+        assert!(!matches_cron_5_field("0 2 * * *", &dt));
+        assert!(!matches_cron_5_field("invalid cron", &dt));
+
+        // 2026-06-14 00:00:00 (Sunday -> dow = 0, matches both 0 and 7)
+        let sun = Local
+            .with_ymd_and_hms(2026, 6, 14, 0, 0, 0)
+            .single()
+            .expect("valid sunday datetime");
+        assert!(matches_cron_5_field("0 0 * * 0", &sun));
+        assert!(matches_cron_5_field("0 0 * * 7", &sun));
+        assert!(matches_cron_5_field("0 0 * * 6-7", &sun));
+    }
+
+    #[tokio::test]
+    async fn test_automation_logs_persistence_cap_200_and_tick_minute_dedup() {
+        let dir = std::env::temp_dir().join(format!("pacer_auto_logs_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone(), true);
+        let demo = commands::create_demo_sqlite_connection(&state, None)
+            .await
+            .unwrap();
+
+        // Pre-populate 205 logs via append helper to verify strict cap at 200
+        for i in 0..205u64 {
+            append_automation_log_to_disk(
+                &dir,
+                &AutomationRunLogDto {
+                    task_id: if i % 2 == 0 { "t-even" } else { "t-odd" }.to_string(),
+                    started_at: format!("2026-06-01 00:{:02}:00", i % 60),
+                    duration_ms: i,
+                    success: true,
+                    summary: format!("run #{i}"),
+                    output_path: None,
+                },
+            )
+            .unwrap();
+        }
+        let all_logs = automation_list_logs(&state, None).await.unwrap();
+        assert_eq!(all_logs.len(), MAX_AUTOMATION_LOGS);
+        assert_eq!(all_logs[0].summary, "run #204"); // newest first
+        let even_logs = automation_list_logs(&state, Some("t-even".to_string()))
+            .await
+            .unwrap();
+        assert!(even_logs.iter().all(|l| l.task_id == "t-even"));
+
+        // Save an always-matching cron task (`* * * * *`) and verify tick runs once per minute
+        automation_save_task(
+            &state,
+            AutomationTaskDto {
+                id: "tick-task-1".to_string(),
+                name: "Every Minute Check".to_string(),
+                kind: "sql_script".to_string(),
+                profile_id: demo.id.clone(),
+                db_name: Some("main".to_string()),
+                enabled: true,
+                schedule_cron: "* * * * *".to_string(),
+                config_json: r#"{"sql":"SELECT 1"}"#.to_string(),
+                last_run_at: None,
+                last_status: None,
+                last_message: None,
+                webhook_url: None,
+                webhook_kind: None,
+                notify_on: Some("never".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let ran1 = automation_tick_due_tasks(&state).await;
+        assert_eq!(ran1, 1);
+        let ran2 = automation_tick_due_tasks(&state).await;
+        assert_eq!(ran2, 0, "second tick within same minute must be deduplicated");
+
+        let tick_logs = automation_list_logs(&state, Some("tick-task-1".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(tick_logs.len(), 1);
+        assert!(tick_logs[0].success);
+
+        let _ = commands::disconnect_connection_cmd(&state, demo.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_webhook_ssrf_validation_and_payload_formats() {
+        assert!(validate_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/abc").is_ok());
+        assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_webhook_url("http://100.100.100.200/latest/meta-data/").is_err());
+        assert!(validate_webhook_url("http://metadata.google.internal/computeMetadata/v1/").is_err());
+        assert!(validate_webhook_url("ftp://example.com/hook").is_err());
+        assert!(validate_webhook_url("").is_err());
+
+        let feishu = build_webhook_payload("feishu", "T", "Hello", json!({}));
+        assert_eq!(feishu["msg_type"], json!("text"));
+        assert_eq!(feishu["content"]["text"], json!("Hello"));
+
+        let ding = build_webhook_payload("dingtalk", "T", "Hello", json!({}));
+        assert_eq!(ding["msgtype"], json!("text"));
+        assert_eq!(ding["text"]["content"], json!("Hello"));
+
+        let wecom = build_webhook_payload("wecom", "T", "Hello", json!({}));
+        assert_eq!(wecom["msgtype"], json!("text"));
+        assert_eq!(wecom["text"]["content"], json!("Hello"));
+
+        let generic = build_webhook_payload("generic", "Alert", "Body", json!({"ok": true}));
+        assert_eq!(generic["event"], json!("pacer_automation"));
+        assert_eq!(generic["title"], json!("Alert"));
+        assert_eq!(generic["details"]["ok"], json!(true));
+    }
+
+    #[test]
+    fn test_aws_rds_iam_sigv4_token_format_and_determinism() {
+        use chrono::TimeZone;
+        let fixed_ts = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).single().unwrap();
+        let t1 = build_aws_rds_iam_token_at(
+            "prod-db.cluster-xyz.us-east-1.rds.amazonaws.com",
+            5432,
+            "iam_reader",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+            fixed_ts,
+        )
+        .unwrap();
+        let t2 = build_aws_rds_iam_token_at(
+            "prod-db.cluster-xyz.us-east-1.rds.amazonaws.com",
+            5432,
+            "iam_reader",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+            fixed_ts,
+        )
+        .unwrap();
+
+        assert_eq!(t1, t2, "SigV4 token must be strictly deterministic for fixed timestamp");
+        assert!(t1.starts_with(
+            "prod-db.cluster-xyz.us-east-1.rds.amazonaws.com:5432/?Action=connect&DBUser=iam_reader"
+        ));
+        assert!(t1.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(t1.contains("X-Amz-Date=20260115T120000Z"));
+        assert!(t1.contains("X-Amz-Expires=900"));
+        assert!(t1.contains("X-Amz-SignedHeaders=host"));
+        assert!(t1.contains("20260115%2Fus-east-1%2Frds-db%2Faws4_request"));
+
+        let sig = t1
+            .rsplit_once("&X-Amz-Signature=")
+            .map(|(_, s)| s)
+            .expect("signature param");
+        assert_eq!(sig.len(), 64);
+        assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Session token variant includes X-Amz-Security-Token and alters signature
+        let t_sts = build_aws_rds_iam_token_at(
+            "prod-db.cluster-xyz.us-east-1.rds.amazonaws.com",
+            5432,
+            "iam_reader",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            Some("FwoGZXIvYXdzEBA="),
+            fixed_ts,
+        )
+        .unwrap();
+        assert!(t_sts.contains("X-Amz-Security-Token=FwoGZXIvYXdzEBA%3D"));
+        assert_ne!(t1, t_sts);
+    }
+
+    #[tokio::test]
+    async fn test_aliyun_ram_and_azure_ad_cloud_auth_tokens() {
+        let ali = generate_cloud_auth_token(CloudAuthTokenRequest {
+            provider: "aliyun".to_string(),
+            host: "rm-bp1abc.mysql.rds.aliyuncs.com".to_string(),
+            port: 3306,
+            username: "ram_user".to_string(),
+            region: Some("cn-hangzhou".to_string()),
+            access_key_id: Some("LTAI5tDemoKey".to_string()),
+            secret_access_key: Some("DemoSecretValue".to_string()),
+            session_token: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(ali.expires_in_secs, 900);
+        assert!(ali.token.starts_with("ram-v1://rm-bp1abc.mysql.rds.aliyuncs.com:3306/?"));
+        assert!(ali.token.contains("&Signature="));
+        assert!(!ali.summary.contains("DemoSecretValue"));
+
+        let az = generate_cloud_auth_token(CloudAuthTokenRequest {
+            provider: "azure".to_string(),
+            host: "pg-demo.postgres.database.azure.com".to_string(),
+            port: 5432,
+            username: "aad_user".to_string(),
+            region: Some("contoso-tenant".to_string()),
+            access_key_id: Some("client-app-01".to_string()),
+            secret_access_key: Some("client-secret-01".to_string()),
+            session_token: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(az.expires_in_secs, 3600);
+        assert_eq!(az.token.split('.').count(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_cross_join_csv_and_json_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("pacer_multifile_{}", Uuid::new_v4()));
+        let exports = dir.join("exports");
+        std::fs::create_dir_all(&exports).unwrap();
+        let state = AppState::new(dir.clone(), true);
+
+        let orders_csv = exports.join("orders.csv");
+        std::fs::write(
+            &orders_csv,
+            "order_id,user_id,amount\n1001,1,150.0\n1002,2,200.0\n1003,1,50.0\n",
+        )
+        .unwrap();
+        let users_json = exports.join("users.json");
+        std::fs::write(
+            &users_json,
+            r#"[{"id":1,"name":"Alice","tier":"VIP"},{"id":2,"name":"Bob","tier":"STD"}]"#,
+        )
+        .unwrap();
+
+        state.approve_dialog_path("openTextFile", &orders_csv).unwrap();
+        state.approve_dialog_path("openTextFile", &users_json).unwrap();
+
+        let res = duckdb_query_multi_files(
+            &state,
+            vec![
+                orders_csv.to_string_lossy().into_owned(),
+                users_json.to_string_lossy().into_owned(),
+            ],
+            "SELECT u.name, u.tier, COUNT(o.order_id) AS cnt, SUM(o.amount) AS total \
+             FROM orders o JOIN users u ON o.user_id = u.id \
+             GROUP BY u.name, u.tier ORDER BY u.name ASC"
+                .to_string(),
+            Some(100),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.aliases.len(), 2);
+        assert_eq!(res.aliases[0].alias, "orders");
+        assert_eq!(res.aliases[1].alias, "users");
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0]["name"], json!("Alice"));
+        assert_eq!(res.rows[0]["cnt"], json!(2));
+        assert_eq!(res.rows[0]["total"], json!(200.0));
+        assert_eq!(res.rows[1]["name"], json!("Bob"));
+        assert_eq!(res.rows[1]["total"], json!(200.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_index_advisor_leftmost_prefix_ranking_and_redundant_detection() {
+        let sql = "SELECT o.id, o.total_amount FROM orders o \
+                   JOIN customers c ON o.customer_id = c.id \
+                   WHERE o.status = 'PAID' AND o.created_at >= '2026-01-01' \
+                   ORDER BY o.created_at DESC LIMIT 50";
+
+        let mut cols = BTreeMap::new();
+        cols.insert(
+            "orders".to_string(),
+            vec![
+                ColumnMeta {
+                    name: "id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: false,
+                    is_primary_key: true,
+                    default_value: None,
+                    comment: None,
+                    masking_rule: None,
+                },
+                ColumnMeta {
+                    name: "customer_id".to_string(),
+                    data_type: "BIGINT".to_string(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                    masking_rule: None,
+                },
+                ColumnMeta {
+                    name: "status".to_string(),
+                    data_type: "VARCHAR(32)".to_string(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                    masking_rule: None,
+                },
+                ColumnMeta {
+                    name: "created_at".to_string(),
+                    data_type: "DATETIME".to_string(),
+                    nullable: false,
+                    is_primary_key: false,
+                    default_value: None,
+                    comment: None,
+                    masking_rule: None,
+                },
+            ],
+        );
+        cols.insert(
+            "customers".to_string(),
+            vec![ColumnMeta {
+                name: "id".to_string(),
+                data_type: "BIGINT".to_string(),
+                nullable: false,
+                is_primary_key: true,
+                default_value: None,
+                comment: None,
+                masking_rule: None,
+            }],
+        );
+
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "orders".to_string(),
+            vec![
+                IndexMeta {
+                    name: "idx_orders_status".to_string(),
+                    unique: false,
+                    columns: vec!["status".to_string()],
+                    index_type: Some("BTREE".to_string()),
+                },
+                IndexMeta {
+                    name: "idx_orders_status_tenant".to_string(),
+                    unique: false,
+                    columns: vec!["status".to_string(), "tenant_id".to_string()],
+                    index_type: Some("BTREE".to_string()),
+                },
+            ],
+        );
+
+        let advice = compute_index_advice(sql, &DbEngineType::MySql, "shop", &existing, &cols);
+        assert!(advice.analyzed_tables.iter().any(|t| t == "orders"));
+
+        let create_item = advice
+            .items
+            .iter()
+            .find(|i| i.kind == "create" && i.table_name == "orders")
+            .expect("expected composite index suggestion for orders");
+        assert_eq!(create_item.stars, 3);
+        // High-selectivity equality/join col `customer_id` comes before `status`, followed by range/order `created_at`
+        assert_eq!(
+            create_item.columns,
+            vec![
+                "customer_id".to_string(),
+                "status".to_string(),
+                "created_at".to_string()
+            ]
+        );
+        assert!(create_item.ddl.starts_with("CREATE INDEX "));
+        assert!(create_item.ddl.contains("(`customer_id`, `status`, `created_at`)"));
+
+        // `customers.id` is already PK -> should NOT emit redundant create advice for customers
+        assert!(!advice
+            .items
+            .iter()
+            .any(|i| i.kind == "create" && i.table_name == "customers"));
+
+        // `idx_orders_status (status)` is a redundant prefix of `idx_orders_status_tenant (status, tenant_id)`
+        let redundant = advice
+            .items
+            .iter()
+            .find(|i| i.kind == "redundant" && i.table_name == "orders")
+            .expect("expected redundant prefix alert");
+        assert!(redundant.ddl.contains("DROP INDEX `idx_orders_status`"));
+    }
+
+    #[tokio::test]
+    async fn test_profiler_index_advisor_olap_and_jdbc_catalog_on_demo_sqlite() {
+        let dir = std::env::temp_dir().join(format!("pacer_prof_olap_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(dir.clone(), true);
+        let demo = commands::create_demo_sqlite_connection(&state, None)
+            .await
+            .unwrap();
+
+        // 1. SQL Stage Profiler
+        let prof = profile_sql_execution(
+            &state,
+            demo.id.clone(),
+            "main".to_string(),
+            "SELECT * FROM orders WHERE status = 'PAID' ORDER BY id DESC".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(prof.total_duration_us > 0);
+        assert!(!prof.stages.is_empty());
+        assert!(!prof.explain_rows.is_empty());
+        // Mutating SQL must be rejected by profiler
+        assert!(profile_sql_execution(
+            &state,
+            demo.id.clone(),
+            "main".to_string(),
+            "DELETE FROM orders WHERE id = 1".to_string(),
+        )
+        .await
+        .is_err());
+
+        // 2. Smart Index Advisor against live SQLite schema
+        let advice = advise_sql_indexes(
+            &state,
+            demo.id.clone(),
+            "main".to_string(),
+            "SELECT * FROM orders WHERE status = 'PAID' AND total_amount > 100 ORDER BY created_at DESC"
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(advice.analyzed_tables, vec!["orders".to_string()]);
+        assert!(!advice.items.is_empty());
+
+        // 3. OLAP Cluster Inspector graceful fallback on SQLite
+        let olap = inspect_olap_cluster_metadata(&state, demo.id.clone(), Some("main".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(olap.engine, "sqlite");
+        assert_eq!(olap.nodes.len(), 1);
+        assert!(!olap.partitions_or_parts.is_empty());
+
+        // 4. Downloadable JDBC driver catalog via AppState
+        let drivers = list_downloadable_jdbc_drivers(&state).await.unwrap();
+        assert_eq!(drivers.len(), 8);
+
+        let _ = commands::disconnect_connection_cmd(&state, demo.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_index_advisor_skips_already_covered_and_flags_non_sargable() {
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "events".to_string(),
+            vec![IndexMeta {
+                name: "idx_events_tenant_type_ts".to_string(),
+                unique: false,
+                columns: vec![
+                    "tenant_id".to_string(),
+                    "event_type".to_string(),
+                    "created_at".to_string(),
+                ],
+                index_type: Some("BTREE".to_string()),
+            }],
+        );
+        // Fully covered by existing leftmost prefix -> zero create suggestions
+        let covered = compute_index_advice(
+            "SELECT * FROM events WHERE tenant_id = 7 AND event_type = 'click'",
+            &DbEngineType::PostgreSql,
+            "public",
+            &existing,
+            &BTreeMap::new(),
+        );
+        assert!(covered.items.iter().all(|i| i.kind != "create"));
+
+        // Leading wildcard LIKE '%foo' generates non-SARGable warning note while indexing equality col
+        let warn = compute_index_advice(
+            "SELECT * FROM events WHERE user_id = 42 AND payload LIKE '%timeout'",
+            &DbEngineType::PostgreSql,
+            "public",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let item = warn
+            .items
+            .iter()
+            .find(|i| i.kind == "create" && i.table_name == "events")
+            .expect("create item for user_id");
+        assert_eq!(item.columns, vec!["user_id".to_string()]);
+        assert!(item.reason.contains("前导通配符"));
+    }
+
+    #[tokio::test]
+    async fn test_multi_file_duplicate_basename_collision_cross_join() {
+        let dir = std::env::temp_dir().join(format!("pacer_multicoll_{}", Uuid::new_v4()));
+        let dir_a = dir.join("exports").join("q1");
+        let dir_b = dir.join("exports").join("q2");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let state = AppState::new(dir.clone(), true);
+
+        let f1 = dir_a.join("orders.csv");
+        let f2 = dir_b.join("orders.csv");
+        std::fs::write(&f1, "id,amount\n1,100\n2,200\n").unwrap();
+        std::fs::write(&f2, "id,refund\n1,15\n2,0\n").unwrap();
+        state.approve_dialog_path("openTextFile", &f1).unwrap();
+        state.approve_dialog_path("openTextFile", &f2).unwrap();
+
+        let res = duckdb_query_multi_files(
+            &state,
+            vec![
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+            "SELECT a.id, a.amount - b.refund AS net FROM orders a JOIN orders_2 b ON a.id = b.id ORDER BY a.id"
+                .to_string(),
+            Some(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.aliases[0].alias, "orders");
+        assert_eq!(res.aliases[1].alias, "orders_2");
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0]["net"], json!(85));
+        assert_eq!(res.rows[1]["net"], json!(200));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

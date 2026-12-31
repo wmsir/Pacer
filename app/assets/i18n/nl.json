@@ -51,5 +51,15 @@
   "demoBadge": "DEMO-modus",
   "versionLabel": "Huidige versie",
   "privacyPolicy": "Privacybeleid",
-  "termsOfService": "Gebruikersovereenkomst"
+  "termsOfService": "Gebruikersovereenkomst",
+  "navOnCall": "Noodbeheer",
+  "oncallTitle": "Noodbeheerconsole",
+  "oncallTabSessions": "Actieve & geblokkeerde sessies",
+  "oncallTabSlowSql": "Trage SQL & indexadvies",
+  "oncallSelectInstance": "Selecteer instantie",
+  "oncallKillWithMfa": "MFA verifiëren & stoppen",
+  "oncallDiagnoseIndex": "Slimme indexdiagnose",
+  "oncallCopyDdl": "DDL kopiëren",
+  "oncallQuickAction": "Noodbeheer / Sessies stoppen",
+  "oncallBlockingTag": "Geblokkeerd / Lock"
 }

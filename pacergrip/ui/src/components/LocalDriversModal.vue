@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 import {
+  downloadOfficialJdbcDriver,
+  listDownloadableJdbcDrivers,
   localDriversBindEngine,
   localDriversDeleteJar,
   localDriversImportJar,
@@ -13,6 +15,7 @@ import {
   parsePacerError,
   pickJdbcDriverJar,
   pickLocalDriversDir,
+  type DownloadableJdbcDriverDto,
   type LocalDriverEngineBindingDto,
   type LocalDriverJarDto,
   type LocalDriverOverviewDto,
@@ -85,6 +88,11 @@ const testResultsByDb = ref<Record<string, LocalDriverTestResultDto>>({});
 // JAR deletion inline confirm
 const confirmDeleteJar = ref<string | null>(null);
 const deletingJarName = ref<string | null>(null);
+
+// Official online JDBC driver catalog
+const downloadableDrivers = ref<DownloadableJdbcDriverDto[]>([]);
+const loadingCatalog = ref(false);
+const downloadingDriverKey = ref<string | null>(null);
 
 // Highlighted engine when opened from connection form
 const highlightedDbType = ref('');
@@ -290,12 +298,46 @@ function isCustomOdbcDriver(dbType: string, name: string): boolean {
   return !(overview.value?.env.odbcDrivers ?? []).some((d) => d.name === trimmed);
 }
 
+async function loadDownloadableCatalog() {
+  loadingCatalog.value = true;
+  try {
+    downloadableDrivers.value = await listDownloadableJdbcDrivers();
+  } catch {
+    downloadableDrivers.value = [];
+  } finally {
+    loadingCatalog.value = false;
+  }
+}
+
+async function handleDownloadOfficialDriver(drv: DownloadableJdbcDriverDto) {
+  if (downloadingDriverKey.value) return;
+  downloadingDriverKey.value = drv.key;
+  errorMsg.value = '';
+  noticeMsg.value = '';
+  try {
+    const res = await downloadOfficialJdbcDriver(drv.key);
+    const shortHash = res.sha256 ? res.sha256.slice(0, 12) : '';
+    const msg = `已下载「${res.fileName}」（${formatBytes(res.bytes)}${shortHash ? ` · SHA256 ${shortHash}...` : ''}）并自动绑定至 ${res.boundEngine.toUpperCase()}`;
+    await loadOverview(true);
+    noticeMsg.value = msg;
+    emit('updated');
+    emit('notify', msg, 'info');
+  } catch (err) {
+    errorMsg.value = `下载官方驱动「${drv.name}」失败：${parsePacerError(err).message}`;
+  } finally {
+    downloadingDriverKey.value = null;
+  }
+}
+
 async function loadOverview(isRescan = false) {
   if (isRescan) rescanning.value = true;
   else loading.value = true;
   errorMsg.value = '';
   try {
-    const data = isRescan ? await localDriversRescan() : await localDriversOverview();
+    const [data] = await Promise.all([
+      isRescan ? localDriversRescan() : localDriversOverview(),
+      loadDownloadableCatalog(),
+    ]);
     overview.value = data;
     syncDraftsFromOverview(data);
     if (isRescan) {
@@ -843,6 +885,79 @@ watch(
             >
               {{ importingJar ? '正在导入...' : '确认导入' }}
             </button>
+          </div>
+        </div>
+
+        <!-- 2.5 Official JDBC Drivers 1-Click Online Download -->
+        <div class="ld-section">
+          <div class="ld-section-head">
+            <div>
+              <strong>官方驱动一键在线下载</strong>
+              <span class="ld-pill ld-pill-accent">国内镜像加速</span>
+              <span class="ld-muted-meta">
+                自动校验官方安装包完整性并绑定对应数据库引擎，国内网络自动优先加速通道
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="loadingCatalog"
+              @click="loadDownloadableCatalog"
+            >
+              {{ loadingCatalog ? '刷新清单...' : '刷新驱动源' }}
+            </button>
+          </div>
+
+          <div v-if="loadingCatalog && downloadableDrivers.length === 0" class="ld-empty-box">
+            正在读取官方驱动清单...
+          </div>
+          <div v-else-if="downloadableDrivers.length === 0" class="ld-empty-box">
+            当前运行环境未提供在线驱动清单，可使用上方「导入驱动包 (.jar)」手动添加。
+          </div>
+          <div v-else class="ld-dl-grid">
+            <div
+              v-for="drv in downloadableDrivers"
+              :key="drv.key"
+              class="ld-dl-card"
+              :class="{
+                'is-highlighted':
+                  highlightedDbType && normalizeLocalDbType(drv.engine) === highlightedDbType,
+              }"
+            >
+              <div class="ld-dl-main">
+                <div class="ld-dl-head">
+                  <strong class="ld-dl-name">{{ drv.name }}</strong>
+                  <span class="ld-tag">v{{ drv.version }}</span>
+                  <span class="ld-pill" :class="drv.installed ? 'ld-pill-ready' : 'ld-pill-missing'">
+                    {{ drv.installed ? '已安装' : '未安装' }}
+                  </span>
+                </div>
+                <div class="ld-dl-meta">
+                  <code class="ld-jar-code">{{ drv.fileName }}</code>
+                  <span class="ld-muted-meta ld-mono">{{ drv.driverClass }}</span>
+                </div>
+              </div>
+              <div class="ld-dl-ops">
+                <span class="ld-mirror-badge" title="优先国内加速镜像，异常时自动切换官方主源">
+                  国内镜像优先
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="{ 'btn-primary': !drv.installed }"
+                  :disabled="downloadingDriverKey !== null"
+                  @click="handleDownloadOfficialDriver(drv)"
+                >
+                  {{
+                    downloadingDriverKey === drv.key
+                      ? '下载校验中...'
+                      : drv.installed
+                        ? '重新下载'
+                        : '一键下载'
+                  }}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1690,7 +1805,67 @@ watch(
   gap: 5px;
   flex-shrink: 0;
 }
+.ld-dl-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ld-dl-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+.ld-dl-card.is-highlighted {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.ld-dl-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ld-dl-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ld-dl-name {
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.ld-dl-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  overflow: hidden;
+}
+.ld-dl-ops {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ld-mirror-badge {
+  font-size: 10px;
+  color: var(--dev);
+  background: var(--dev-bg);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
 @media (max-width: 720px) {
+  .ld-dl-grid {
+    grid-template-columns: 1fr;
+  }
   .ld-env-sep {
     display: none;
   }

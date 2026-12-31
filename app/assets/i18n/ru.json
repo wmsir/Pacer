@@ -51,5 +51,15 @@
   "demoBadge": "DEMO-режим",
   "versionLabel": "Текущая версия",
   "privacyPolicy": "Политика конфиденциальности",
-  "termsOfService": "Пользовательское соглашение"
+  "termsOfService": "Пользовательское соглашение",
+  "navOnCall": "Дежурство",
+  "oncallTitle": "Консоль экстренного реагирования",
+  "oncallTabSessions": "Активные и блокировки",
+  "oncallTabSlowSql": "Медленные SQL и индексы",
+  "oncallSelectInstance": "Выберите экземпляр БД",
+  "oncallKillWithMfa": "MFA и завершить",
+  "oncallDiagnoseIndex": "Анализ индексов",
+  "oncallCopyDdl": "Копировать DDL",
+  "oncallQuickAction": "Экстренно / Снять сессии",
+  "oncallBlockingTag": "Блокировка / Ожидание"
 }

@@ -21,6 +21,7 @@ import {
   type ErdTableModel,
   type FkCascadeAction,
 } from '../utils/erdForwardDdl';
+import { loadVirtualFkRules } from '../utils/virtualFkAndDict';
 
 const props = defineProps<{
   visible: boolean;
@@ -231,6 +232,44 @@ const mergedModels = computed<{ tables: ErdTableModel[]; fks: ErdForeignKeyModel
     if (seen.has(sig)) continue;
     seen.add(sig);
     fks.push({ ...dfk, isDraft: true });
+  }
+
+  // 2.5 Client-side Virtual Foreign Key rules (enables ER links on physical-FK-free schemas)
+  const virtualRules = loadVirtualFkRules().filter((r) => r.enabled);
+  const tableNameByLower = new Map<string, string>();
+  for (const tbl of tables) {
+    tableNameByLower.set(tbl.tableName.toLowerCase(), tbl.tableName);
+  }
+  for (const tbl of tables) {
+    const colLowerSet = new Set(tbl.columns.map((c) => c.name.toLowerCase()));
+    for (const rule of virtualRules) {
+      const pat = rule.sourceTablePattern.trim().toLowerCase();
+      const tblMatch =
+        pat === '*' ||
+        pat === tbl.tableName.toLowerCase() ||
+        (pat.includes('*') &&
+          new RegExp(`^${pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`, 'i').test(
+            tbl.tableName,
+          ));
+      if (!tblMatch) continue;
+      if (!colLowerSet.has(rule.sourceColumn.toLowerCase())) continue;
+      const targetCanonical = tableNameByLower.get(rule.targetTable.toLowerCase());
+      if (!targetCanonical || targetCanonical.toLowerCase() === tbl.tableName.toLowerCase()) continue;
+      const sig = `${tbl.tableName.toLowerCase()}->${rule.sourceColumn.toLowerCase()}->${targetCanonical.toLowerCase()}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      fks.push({
+        id: `vfk:${rule.id}:${tbl.tableName}:${rule.sourceColumn}`,
+        fromTable: tbl.tableName,
+        fromColumn: rule.sourceColumn,
+        toTable: targetCanonical,
+        toColumn: rule.targetColumn,
+        onDelete: 'RESTRICT',
+        onUpdate: 'CASCADE',
+        inferredReason: `虚拟外键${rule.note ? ` (${rule.note})` : ''}`,
+        isDraft: false,
+      });
+    }
   }
 
   // 3. Inferred naming-convention relationships

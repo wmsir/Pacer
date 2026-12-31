@@ -1,18 +1,22 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import {
   duckdbQueryLocalFile,
+  duckdbQueryMultiFiles,
   esQueryEndpoint,
   isNativeRuntime,
   mongoAggregate,
   mongoFindDocuments,
+  mongoGridfsList,
   mongoListCollections,
   mongoListIndexes,
   mongoMutateDocument,
+  mongoWatchChangesPoll,
   pickDataImportFile,
   type ConnectionProfile,
   type DatabaseMeta,
   type MongoCollectionInfoDto,
+  type MongoGridFsFileDto,
 } from '../api/ipc';
 import { flattenJsonTree } from '../utils/redisVisual';
 import {
@@ -22,7 +26,7 @@ import {
 } from '../utils/sqlTools';
 
 type StudioMode = 'mongodb' | 'duckdb' | 'elasticsearch';
-type MongoSubTab = 'documents' | 'aggregate' | 'indexes';
+type MongoSubTab = 'documents' | 'aggregate' | 'indexes' | 'gridfs' | 'changes';
 type DocViewMode = 'json' | 'tree' | 'table';
 type AggOperator = '$match' | '$group' | '$sort' | '$project' | '$limit' | '$unwind' | '$lookup';
 
@@ -142,6 +146,34 @@ const indexes = ref<Array<{ name: string; key: Record<string, unknown>; unique: 
 const newIndexSpec = ref('{"createdAt": -1}');
 const newIndexName = ref('');
 const creatingIndex = ref(false);
+
+// GridFS Files
+const gridfsBucket = ref('fs');
+const gridfsLimit = ref(100);
+const gridfsFilter = ref('');
+const gridfsLoading = ref(false);
+const gridfsError = ref('');
+const gridfsFiles = ref<MongoGridFsFileDto[]>([]);
+
+const filteredGridfsFiles = computed(() => {
+  const q = gridfsFilter.value.trim().toLowerCase();
+  if (!q) return gridfsFiles.value;
+  return gridfsFiles.value.filter(
+    (f) =>
+      f.filename.toLowerCase().includes(q) ||
+      (f.contentType ?? '').toLowerCase().includes(q) ||
+      f.id.toLowerCase().includes(q),
+  );
+});
+
+// Change Streams Polling
+const changesScope = ref<'collection' | 'db'>('collection');
+const changesLimit = ref(50);
+const changesLoading = ref(false);
+const changesError = ref('');
+const changeEvents = ref<Array<Record<string, unknown>>>([]);
+const changesAutoPoll = ref(false);
+let changesPollTimer: ReturnType<typeof setInterval> | null = null;
 
 const filteredCollections = computed(() => {
   const q = collectionFilter.value.trim().toLowerCase();
@@ -481,8 +513,88 @@ async function dropMongoIndex(indexName: string) {
   }
 }
 
-// ==================== 2. DuckDB Local File Analytics State ====================
+function formatGridfsBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function loadMongoGridfsFiles() {
+  if (!props.profile) {
+    gridfsError.value = '请先选择 MongoDB 数据源';
+    return;
+  }
+  gridfsLoading.value = true;
+  gridfsError.value = '';
+  try {
+    gridfsFiles.value = await mongoGridfsList(
+      props.profile.id,
+      mongoDb.value,
+      gridfsBucket.value.trim() || 'fs',
+      Math.max(1, Math.min(500, Math.floor(gridfsLimit.value || 100))),
+    );
+  } catch (err) {
+    gridfsError.value = `加载 GridFS 文件列表失败：${String(err)}`;
+  } finally {
+    gridfsLoading.value = false;
+  }
+}
+
+async function pollMongoChanges() {
+  if (!props.profile) {
+    changesError.value = '请先选择 MongoDB 数据源';
+    return;
+  }
+  changesLoading.value = true;
+  changesError.value = '';
+  try {
+    const colArg =
+      changesScope.value === 'collection' && selectedCollection.value
+        ? selectedCollection.value
+        : null;
+    changeEvents.value = await mongoWatchChangesPoll(
+      props.profile.id,
+      mongoDb.value,
+      colArg,
+      Math.max(1, Math.min(200, Math.floor(changesLimit.value || 50))),
+    );
+  } catch (err) {
+    changesError.value = `拉取变更流事件失败：${String(err)}`;
+  } finally {
+    changesLoading.value = false;
+  }
+}
+
+function stopChangesAutoPoll() {
+  if (changesPollTimer) {
+    clearInterval(changesPollTimer);
+    changesPollTimer = null;
+  }
+}
+
+function toggleChangesAutoPoll(enabled: boolean) {
+  changesAutoPoll.value = enabled;
+  stopChangesAutoPoll();
+  if (enabled) {
+    void pollMongoChanges();
+    changesPollTimer = setInterval(() => {
+      if (activeMode.value === 'mongodb' && mongoSubTab.value === 'changes') {
+        void pollMongoChanges();
+      }
+    }, 5000);
+  }
+}
+
+// ==================== 2. DuckDB Local File Analytics (Single & Multi-File Cross-JOIN) ====================
+interface DuckFileEntry {
+  path: string;
+  alias: string;
+  ext: string;
+}
+
 const duckFilePath = ref('');
+const duckFiles = ref<DuckFileEntry[]>([]);
 const duckSql = ref('SELECT * FROM data LIMIT 100;');
 const duckLimit = ref(500);
 const duckRunning = ref(false);
@@ -494,10 +606,68 @@ const duckResult = ref<{
   engineUsed: string;
 } | null>(null);
 
-const duckFileExt = computed(() => {
-  const m = /\.([A-Za-z0-9]+)$/.exec(duckFilePath.value.trim());
+function extractFileExt(p: string): string {
+  const m = /\.([A-Za-z0-9]+)$/.exec(p.trim());
   return m ? m[1].toUpperCase() : 'FILE';
-});
+}
+
+function sanitizeDuckAlias(filePath: string, existingAliases: string[]): string {
+  const fileName = filePath.split(/[/\\]/).pop() || 'data';
+  const stem = fileName.replace(/\.[^.]+$/, '');
+  let base = stem
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!base || /^\d/.test(base)) base = `t_${base || 'file'}`;
+  const used = new Set(existingAliases.map((a) => a.toLowerCase()));
+  if (!used.has(base)) return base;
+  let seq = 2;
+  while (used.has(`${base}_${seq}`)) seq += 1;
+  return `${base}_${seq}`;
+}
+
+function addDuckPathToList(rawPath: string) {
+  const cleaned = rawPath.trim();
+  if (!cleaned) return;
+  if (duckFiles.value.some((f) => f.path === cleaned)) {
+    emit('notify', '该本地文件已在多文件分析列表中');
+    return;
+  }
+  const alias = sanitizeDuckAlias(
+    cleaned,
+    duckFiles.value.map((f) => f.alias),
+  );
+  duckFiles.value.push({ path: cleaned, alias, ext: extractFileExt(cleaned) });
+  duckFilePath.value = cleaned;
+  if (duckFiles.value.length === 2 && duckSql.value.trim() === 'SELECT * FROM data LIMIT 100;') {
+    applyDuckTemplate('join');
+  }
+}
+
+function removeDuckFile(idx: number) {
+  duckFiles.value.splice(idx, 1);
+  if (duckFiles.value.length === 1) {
+    duckFilePath.value = duckFiles.value[0].path;
+  }
+}
+
+function insertDuckJoinSnippet(alias: string) {
+  const current = duckSql.value.trim().replace(/;+\s*$/, '');
+  if (!current || current === 'SELECT * FROM data LIMIT 100;') {
+    duckSql.value = `SELECT * FROM ${alias} LIMIT 100;`;
+    return;
+  }
+  const firstAlias = duckFiles.value[0]?.alias || 'data';
+  const snippet = `\nINNER JOIN ${alias} ON ${firstAlias}.id = ${alias}.id`;
+  const limitIdx = current.search(/\bLIMIT\b/i);
+  if (limitIdx > 0) {
+    duckSql.value = `${current.slice(0, limitIdx).trimEnd()}${snippet}\n${current.slice(limitIdx)};`;
+  } else {
+    duckSql.value = `${current}${snippet};`;
+  }
+}
+
+const duckFileExt = computed(() => extractFileExt(duckFilePath.value));
 
 async function pickDuckLocalFile() {
   if (!isNativeRuntime()) {
@@ -506,22 +676,37 @@ async function pickDuckLocalFile() {
   }
   try {
     const picked = await pickDataImportFile();
-    if (picked) duckFilePath.value = picked;
+    if (picked) {
+      addDuckPathToList(picked);
+    }
   } catch (err) {
     duckError.value = String(err);
   }
 }
 
-function applyDuckTemplate(kind: 'preview' | 'count' | 'schema' | 'groupby') {
-  if (kind === 'preview') duckSql.value = 'SELECT * FROM data LIMIT 100;';
-  else if (kind === 'count') duckSql.value = 'SELECT COUNT(*) AS total_rows FROM data;';
-  else if (kind === 'schema') duckSql.value = 'DESCRIBE SELECT * FROM data;';
-  else duckSql.value = 'SELECT 1 AS group_key, COUNT(*) AS cnt FROM data GROUP BY 1 LIMIT 50;';
+function applyDuckTemplate(kind: 'preview' | 'count' | 'schema' | 'groupby' | 'join') {
+  const primaryAlias = duckFiles.value.length >= 2 ? duckFiles.value[0].alias : 'data';
+  if (kind === 'preview') duckSql.value = `SELECT * FROM ${primaryAlias} LIMIT 100;`;
+  else if (kind === 'count') duckSql.value = `SELECT COUNT(*) AS total_rows FROM ${primaryAlias};`;
+  else if (kind === 'schema') duckSql.value = `DESCRIBE SELECT * FROM ${primaryAlias};`;
+  else if (kind === 'join' && duckFiles.value.length >= 2) {
+    const a = duckFiles.value[0].alias;
+    const b = duckFiles.value[1].alias;
+    duckSql.value = `SELECT a.*, b.*\nFROM ${a} a\nINNER JOIN ${b} b ON a.id = b.id\nLIMIT 100;`;
+  } else {
+    duckSql.value = `SELECT 1 AS group_key, COUNT(*) AS cnt FROM ${primaryAlias} GROUP BY 1 LIMIT 50;`;
+  }
 }
 
 async function runDuckQuery() {
-  if (!duckFilePath.value.trim()) {
-    duckError.value = '请先选择或输入本地 Parquet / CSV / JSON 文件路径';
+  const activePaths =
+    duckFiles.value.length > 0
+      ? duckFiles.value.map((f) => f.path)
+      : duckFilePath.value.trim()
+        ? [duckFilePath.value.trim()]
+        : [];
+  if (activePaths.length === 0) {
+    duckError.value = '请先添加或输入本地 Parquet / CSV / JSON / XLSX 文件路径';
     return;
   }
   if (!duckSql.value.trim()) {
@@ -531,11 +716,28 @@ async function runDuckQuery() {
   duckRunning.value = true;
   duckError.value = '';
   try {
-    duckResult.value = await duckdbQueryLocalFile(
-      duckFilePath.value.trim(),
-      duckSql.value.trim(),
-      duckLimit.value,
-    );
+    if (activePaths.length >= 2) {
+      const multi = await duckdbQueryMultiFiles(activePaths, duckSql.value.trim(), duckLimit.value);
+      duckResult.value = {
+        columns: multi.columns,
+        rows: multi.rows,
+        durationMs: multi.durationMs,
+        engineUsed: multi.engineUsed,
+      };
+      if (Array.isArray(multi.aliases) && multi.aliases.length > 0) {
+        duckFiles.value = multi.aliases.map((item) => ({
+          alias: item.alias,
+          path: item.path,
+          ext: extractFileExt(item.path),
+        }));
+      }
+    } else {
+      duckResult.value = await duckdbQueryLocalFile(
+        activePaths[0],
+        duckSql.value.trim(),
+        duckLimit.value,
+      );
+    }
   } catch (err) {
     duckError.value = `本地文件查询失败：${String(err)}`;
   } finally {
@@ -743,9 +945,20 @@ watch(
 );
 
 watch(mongoSubTab, (tab) => {
+  if (tab !== 'changes' && changesAutoPoll.value) {
+    toggleChangesAutoPoll(false);
+  }
   if (tab === 'indexes' && selectedCollection.value) {
     void loadMongoIndexes();
+  } else if (tab === 'gridfs' && props.profile) {
+    void loadMongoGridfsFiles();
+  } else if (tab === 'changes' && props.profile) {
+    void pollMongoChanges();
   }
+});
+
+onBeforeUnmount(() => {
+  stopChangesAutoPoll();
 });
 </script>
 
@@ -874,6 +1087,22 @@ watch(mongoSubTab, (tab) => {
               @click="mongoSubTab = 'indexes'"
             >
               索引管理 ({{ indexes.length }})
+            </button>
+            <button
+              type="button"
+              class="mw-subtab-btn"
+              :class="{ active: mongoSubTab === 'gridfs' }"
+              @click="mongoSubTab = 'gridfs'"
+            >
+              GridFS 文件 ({{ gridfsFiles.length }})
+            </button>
+            <button
+              type="button"
+              class="mw-subtab-btn"
+              :class="{ active: mongoSubTab === 'changes' }"
+              @click="mongoSubTab = 'changes'"
+            >
+              Change Streams 变更流 ({{ changeEvents.length }})
             </button>
           </div>
           <span v-if="selectedCollection" class="mw-muted mono">
@@ -1148,7 +1377,7 @@ watch(mongoSubTab, (tab) => {
         </div>
 
         <!-- Mongo Subtab 3: Indexes -->
-        <div v-else class="mw-pane">
+        <div v-else-if="mongoSubTab === 'indexes'" class="mw-pane">
           <div class="mw-index-create-bar">
             <input v-model="newIndexSpec" class="field mono" style="flex: 2" placeholder='索引键 JSON，如 {"email": 1}' />
             <input v-model="newIndexName" class="field" style="flex: 1" placeholder="自定义索引名（可选）" />
@@ -1199,20 +1428,143 @@ watch(mongoSubTab, (tab) => {
             </table>
           </div>
         </div>
+
+        <!-- Mongo Subtab 4: GridFS Files -->
+        <div v-else-if="mongoSubTab === 'gridfs'" class="mw-pane">
+          <div class="mw-index-create-bar">
+            <span class="mw-muted">Bucket：</span>
+            <input v-model="gridfsBucket" class="field mono" style="width: 110px" placeholder="fs" />
+            <input v-model="gridfsFilter" class="field" style="flex: 1" placeholder="筛选文件名 / Content-Type / ID..." />
+            <select v-model.number="gridfsLimit" class="field" style="width: 105px">
+              <option :value="50">Limit 50</option>
+              <option :value="100">Limit 100</option>
+              <option :value="200">Limit 200</option>
+            </select>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="gridfsLoading || !profile"
+              @click="loadMongoGridfsFiles"
+            >
+              {{ gridfsLoading ? '加载中...' : '刷新 GridFS 文件' }}
+            </button>
+          </div>
+          <div v-if="gridfsError" class="status-banner-error">{{ gridfsError }}</div>
+          <div class="mw-doc-scroll">
+            <table class="designer-table">
+              <thead>
+                <tr>
+                  <th>文件名</th>
+                  <th style="width: 96px">大小</th>
+                  <th style="width: 96px">分块大小</th>
+                  <th>Content-Type</th>
+                  <th style="width: 165px">上传时间</th>
+                  <th style="width: 72px; text-align: right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="f in filteredGridfsFiles" :key="f.id">
+                  <td class="mono" :title="`${f.filename} (${f.id})`">{{ f.filename }}</td>
+                  <td class="mono">{{ formatGridfsBytes(f.length) }}</td>
+                  <td class="mono">{{ formatGridfsBytes(f.chunkSize) }}</td>
+                  <td class="mono">{{ f.contentType || 'application/octet-stream' }}</td>
+                  <td class="mono">{{ f.uploadDate }}</td>
+                  <td style="text-align: right">
+                    <button
+                      type="button"
+                      class="cell-inline-btn"
+                      @click="copyText(JSON.stringify(f, null, 2), '已复制 GridFS 文件元数据')"
+                    >
+                      复制
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="!gridfsLoading && filteredGridfsFiles.length === 0">
+                  <td colspan="6" class="mw-empty-main">
+                    当前 Bucket ({{ gridfsBucket || 'fs' }}.files) 暂无 GridFS 文件
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Mongo Subtab 5: Change Streams -->
+        <div v-else class="mw-pane">
+          <div class="mw-index-create-bar">
+            <select v-model="changesScope" class="field" style="width: 150px">
+              <option value="collection">当前选中集合</option>
+              <option value="db">整个数据库</option>
+            </select>
+            <select v-model.number="changesLimit" class="field" style="width: 105px">
+              <option :value="20">最近 20 条</option>
+              <option :value="50">最近 50 条</option>
+              <option :value="100">最近 100 条</option>
+            </select>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="changesLoading || !profile"
+              @click="pollMongoChanges"
+            >
+              {{ changesLoading ? '拉取中...' : '拉取最新变更' }}
+            </button>
+            <label class="commercial-check">
+              <input
+                type="checkbox"
+                :checked="changesAutoPoll"
+                @change="toggleChangesAutoPoll(($event.target as HTMLInputElement).checked)"
+              />
+              <span>每 5 秒自动轮询</span>
+            </label>
+          </div>
+          <div v-if="changesError" class="status-banner-error">{{ changesError }}</div>
+          <div class="mw-doc-scroll">
+            <div v-for="(ev, idx) in changeEvents" :key="idx" class="mw-doc-card">
+              <div class="mw-doc-card-head">
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span class="pill pill-neutral mono">
+                    {{ String(ev.operationType || ev.op || 'event') }}
+                  </span>
+                  <span class="mono mw-muted">
+                    {{ String(ev.ns || ev.namespace || `${mongoDb}.${selectedCollection || '*'}`) }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  @click="copyText(JSON.stringify(ev, null, 2), '已复制变更事件 JSON')"
+                >
+                  复制事件
+                </button>
+              </div>
+              <pre class="mw-json-pre">{{ JSON.stringify(ev, null, 2) }}</pre>
+            </div>
+            <div v-if="!changesLoading && changeEvents.length === 0" class="mw-empty-main">
+              暂未捕获变更流事件，点击「拉取最新变更」或开启自动轮询查看实时变更记录
+            </div>
+          </div>
+        </div>
       </section>
     </div>
 
     <!-- ==================== MODE 2: DUCKDB LOCAL FILE ANALYTICS ==================== -->
     <div v-else-if="activeMode === 'duckdb'" class="mw-pane mw-single-pane">
       <div class="mw-file-bar">
-        <span class="pill pill-neutral">{{ duckFileExt }}</span>
+        <span class="pill pill-neutral">{{ duckFiles.length >= 2 ? `多表 (${duckFiles.length})` : duckFileExt }}</span>
         <input
           v-model="duckFilePath"
           class="field mono"
           style="flex: 1"
           placeholder="选择或粘贴本地 Parquet / CSV / JSON / XLSX 文件路径..."
+          @keyup.enter="addDuckPathToList(duckFilePath)"
         />
-        <button type="button" class="btn btn-sm" @click="pickDuckLocalFile">选择本地文件...</button>
+        <button type="button" class="btn btn-sm" @click="addDuckPathToList(duckFilePath)">
+          + 加入列表
+        </button>
+        <button type="button" class="btn btn-sm" @click="pickDuckLocalFile">
+          + 添加本地文件...
+        </button>
         <select v-model.number="duckLimit" class="field" style="width: 100px">
           <option :value="100">Limit 100</option>
           <option :value="500">Limit 500</option>
@@ -1220,16 +1572,51 @@ watch(mongoSubTab, (tab) => {
           <option :value="5000">Limit 5000</option>
         </select>
         <button type="button" class="btn btn-sm btn-primary" :disabled="duckRunning" @click="runDuckQuery">
-          {{ duckRunning ? '分析中...' : '执行 SQL 分析' }}
+          {{ duckRunning ? '分析中...' : duckFiles.length >= 2 ? '执行多文件 Cross-JOIN' : '执行 SQL 分析' }}
         </button>
       </div>
 
+      <!-- Active Multi-File Cross-JOIN Table -->
+      <div v-if="duckFiles.length > 0" class="mw-duck-files-box">
+        <div class="mw-duck-files-head">
+          <strong>已加载本地数据文件 ({{ duckFiles.length }}) — 点击 SQL 别名即可插入 JOIN 片段</strong>
+          <button type="button" class="btn btn-sm" @click="duckFiles = []">清空文件</button>
+        </div>
+        <div class="mw-duck-files-list">
+          <div v-for="(f, fIdx) in duckFiles" :key="`${f.alias}-${fIdx}`" class="mw-duck-file-row">
+            <button
+              type="button"
+              class="commercial-chip mono active"
+              title="点击将此文件别名作为 JOIN 片段插入 SQL 编辑器"
+              @click="insertDuckJoinSnippet(f.alias)"
+            >
+              {{ f.alias }} + JOIN
+            </button>
+            <span class="pill pill-neutral">{{ f.ext }}</span>
+            <span class="mono mw-duck-path" :title="f.path">{{ f.path }}</span>
+            <button type="button" class="cell-inline-btn" style="color: var(--prod)" @click="removeDuckFile(fIdx)">
+              移除
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="mw-template-bar">
-        <span class="mw-muted">快捷分析模板（表别名默认为 <code>data</code>）：</span>
+        <span class="mw-muted">
+          快捷分析模板（单文件别名 <code>data</code>，多文件请使用上方表别名跨表 JOIN）：
+        </span>
         <button type="button" class="commercial-chip" @click="applyDuckTemplate('preview')">预览前 100 行</button>
         <button type="button" class="commercial-chip" @click="applyDuckTemplate('count')">统计总行数</button>
         <button type="button" class="commercial-chip" @click="applyDuckTemplate('schema')">查看列结构</button>
         <button type="button" class="commercial-chip" @click="applyDuckTemplate('groupby')">分组聚合模板</button>
+        <button
+          v-if="duckFiles.length >= 2"
+          type="button"
+          class="commercial-chip active"
+          @click="applyDuckTemplate('join')"
+        >
+          多表 Cross-JOIN 模板
+        </button>
         <button
           v-if="duckResult && duckResult.rows.length > 0"
           type="button"
@@ -1775,6 +2162,47 @@ watch(mongoSubTab, (tab) => {
   width: 100%;
   font-size: 12px;
   min-height: 82px;
+}
+
+.mw-duck-files-box {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mw-duck-files-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+}
+
+.mw-duck-files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 112px;
+  overflow-y: auto;
+}
+
+.mw-duck-file-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+}
+
+.mw-duck-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
 }
 
 .mw-es-index-item {

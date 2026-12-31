@@ -51,5 +51,15 @@
   "demoBadge": "Chế độ DEMO",
   "versionLabel": "Phiên bản hiện tại",
   "privacyPolicy": "Chính sách quyền riêng tư",
-  "termsOfService": "Thỏa thuận người dùng"
+  "termsOfService": "Thỏa thuận người dùng",
+  "navOnCall": "Trực chiến",
+  "oncallTitle": "Bảng điều hành khẩn cấp",
+  "oncallTabSessions": "Phiên hoạt động & bị chặn",
+  "oncallTabSlowSql": "SQL chậm & Gợi ý chỉ mục",
+  "oncallSelectInstance": "Chọn phiên bản mục tiêu",
+  "oncallKillWithMfa": "Xác thực MFA & Dừng phiên",
+  "oncallDiagnoseIndex": "Chẩn đoán chỉ mục thông minh",
+  "oncallCopyDdl": "Sao chép DDL",
+  "oncallQuickAction": "Khẩn cấp / Dừng phiên",
+  "oncallBlockingTag": "Bị chặn / Chờ khóa"
 }

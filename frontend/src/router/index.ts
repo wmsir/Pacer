@@ -95,6 +95,11 @@ const routes = [
         component: () => import('../views/DataExportTasks.vue')
       },
       {
+        path: 'data-archiving',
+        name: 'DataArchiving',
+        component: () => import('../views/DataArchiving.vue')
+      },
+      {
         path: 'sql-query',
         redirect: '/data-query'
       },
@@ -330,7 +335,12 @@ router.beforeEach(async (to, _from, next) => {
         ? '/instance-list'
         : to.path
 
-    if (!userStore.hasPermission(requiredPermissionPath)) {
+    const hasRoutePermission =
+      requiredPermissionPath === '/data-archiving'
+        ? userStore.hasPermission('/data-archiving') || userStore.hasPermission('/data-export')
+        : userStore.hasPermission(requiredPermissionPath)
+
+    if (!hasRoutePermission) {
       ElMessage.warning({
         message: `您所属角色【${userStore.userRole}】无权访问【${String(to.name || to.path)}】页签功能`,
         grouping: true

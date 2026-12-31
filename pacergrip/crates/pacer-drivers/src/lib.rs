@@ -22,19 +22,23 @@ use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
 pub use clickhouse::ClickHouseBackend;
 pub use duckdb::{
-    duckdb_query_local_file_standalone, is_duckdb_cli_available, query_rows_in_memory_sqlite,
-    sanitize_table_alias, try_query_local_file_via_duckdb_cli, DuckDbBackend, DuckDbQueryOutput,
+    build_unique_file_aliases, duckdb_query_local_file_standalone, is_duckdb_cli_available,
+    query_multi_tables_in_memory_sqlite, query_rows_in_memory_sqlite, sanitize_table_alias,
+    try_query_local_file_via_duckdb_cli, try_query_multi_files_via_duckdb_cli, DuckDbBackend,
+    DuckDbMultiFileAliasDto, DuckDbMultiFileQueryOutput, DuckDbQueryOutput, InMemoryTableInput,
 };
 pub use elasticsearch::{ElasticsearchBackend, EsEndpointResponse};
 pub use jdbc_bridge::{test_local_jdbc_driver, JdbcBridgeBackend};
 pub use local_driver_registry::{
-    normalize_local_db_type, validate_driver_class_name, validate_safe_jar_file_name,
+    normalize_local_db_type, official_jdbc_driver_catalog, validate_driver_class_name,
+    validate_safe_jar_file_name, DownloadableJdbcDriverDto, DownloadedJdbcDriverResultDto,
     LocalDetectedJdbcDriverDto, LocalDriverEngineBindingDto, LocalDriverEnvDto, LocalDriverJarDto,
     LocalDriverOverviewDto, LocalDriverRegistry, LocalDriverTestResultDto,
     LocalEngineDriverBinding, LocalOdbcDriverDto, LocalOdbcDsnDto,
 };
 pub use mongodb::{
-    MongoBackend, MongoCollectionInfo, MongoFindOutput, MongoIndexInfo, MongoMutateOutput,
+    MongoBackend, MongoCollectionInfo, MongoFindOutput, MongoGridFsFileDto, MongoIndexInfo,
+    MongoMutateOutput,
 };
 pub use mysql::MySqlBackend;
 pub use odbc_bridge::{

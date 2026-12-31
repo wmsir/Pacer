@@ -268,6 +268,16 @@ import MockDataModal from './components/MockDataModal.vue';
 import BackupRestoreModal from './components/BackupRestoreModal.vue';
 import AutomationTasksModal from './components/AutomationTasksModal.vue';
 import CommandPaletteModal, { type CommandPaletteAction } from './components/CommandPaletteModal.vue';
+import VisualQueryBuilderModal from './components/VisualQueryBuilderModal.vue';
+import BiDashboardModal from './components/BiDashboardModal.vue';
+import RoutineDesignerProfilerModal from './components/RoutineDesignerProfilerModal.vue';
+import VirtualFkDictModal from './components/VirtualFkDictModal.vue';
+import SqlFormatterProfileModal from './components/SqlFormatterProfileModal.vue';
+import {
+  formatSqlWithProfile,
+  loadSqlFormatterProfile,
+  type SqlFormatterProfile,
+} from './utils/smartJoinAndFormatter';
 import { parseSqlParameters } from './utils/sqlParams';
 import {
   detectDocFormat,
@@ -311,6 +321,8 @@ interface EditorTab {
   dbName: string;
   mdViewMode: 'source' | 'split' | 'preview';
   cursor: EditorCursorTelemetry;
+  pinned?: boolean;
+  tabColor?: string | null;
 }
 
 const { t, locale, setLocale, toggleLocale, getLocaleNativeName } = useI18n();
@@ -804,6 +816,26 @@ const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() => {
       label: 'AI SQL 智能助手 (生成 / 诊断 / 调优)...',
       icon: 'sparkle',
       run: () => openAiSqlAssistant('text_to_sql'),
+    },
+    {
+      id: 'subbar-query-builder',
+      label: '可视化拖拽查询构建器...',
+      icon: 'plan',
+      run: () => openVisualQueryBuilder(),
+    },
+    {
+      id: 'subbar-profiler',
+      label: 'SQL 耗时火焰图与智能索引顾问...',
+      icon: 'sliders',
+      run: () => openRoutineProfilerModal('profiler'),
+    },
+    {
+      id: 'subbar-formatter-profile',
+      label: 'SQL 代码格式化风格规范...',
+      icon: 'format',
+      run: () => {
+        sqlFormatterProfileVisible.value = true;
+      },
     },
     {
       id: 'subbar-detach-window',
@@ -3054,6 +3086,92 @@ const backupRestoreInitialTab = ref<'backup' | 'restore'>('backup');
 const automationTasksVisible = ref(false);
 const commandPaletteVisible = ref(false);
 
+// v0.10.23 Modals, Tab Organization & Concurrent Tab Execution State
+const visualQueryBuilderVisible = ref(false);
+const visualQueryBuilderProfileId = ref('');
+const visualQueryBuilderDbName = ref('');
+const biDashboardVisible = ref(false);
+const routineProfilerVisible = ref(false);
+const routineProfilerInitialTab = ref<'routine' | 'profiler' | 'index' | 'olap'>('profiler');
+const routineProfilerInitialSql = ref('');
+const virtualFkModalVisible = ref(false);
+const sqlFormatterProfileVisible = ref(false);
+
+const TAB_COLOR_SWATCHES = [
+  { label: '无色', value: '' },
+  { label: '绿色', value: '#22c55e' },
+  { label: '蓝色', value: '#3b82f6' },
+  { label: '琥珀', value: '#f59e0b' },
+  { label: '红色', value: '#ef4444' },
+  { label: '紫色', value: '#a855f7' },
+];
+
+const executingQueryByTab = reactive<Record<string, string>>({});
+const activeRunningBatchCount = ref(0);
+
+function isTabExecuting(tabId: string | undefined | null): boolean {
+  return Boolean(tabId && executingQueryByTab[tabId]);
+}
+
+function togglePinEditorTab(tab: EditorTab) {
+  tab.pinned = !tab.pinned;
+  // Sort pinned tabs gently to the left
+  tabs.value = [...tabs.value.filter((t) => t.pinned), ...tabs.value.filter((t) => !t.pinned)];
+  setStatus(tab.pinned ? `已固定标签页「${tab.title}」` : `已取消固定标签页「${tab.title}」`);
+}
+
+function setEditorTabColor(tab: EditorTab, color: string) {
+  tab.tabColor = color || null;
+  setStatus(color ? `已设置「${tab.title}」标签颜色` : `已清除「${tab.title}」标签颜色`);
+}
+
+function openVisualQueryBuilder(profile?: ConnectionProfile, dbName?: string) {
+  const target = resolveActiveDbTarget(profile, dbName);
+  visualQueryBuilderProfileId.value = target?.profile.id ?? '';
+  visualQueryBuilderDbName.value = target?.dbName ?? '';
+  visualQueryBuilderVisible.value = true;
+}
+
+function openBiDashboardModal() {
+  biDashboardVisible.value = true;
+}
+
+function openRoutineProfilerModal(
+  tab: 'routine' | 'profiler' | 'index' | 'olap' = 'profiler',
+  sqlOverride?: string,
+) {
+  routineProfilerInitialTab.value = tab;
+  const sel = activeTab.value?.cursor.selectedText.trim();
+  routineProfilerInitialSql.value = sqlOverride ?? (sel || activeTab.value?.content || '');
+  routineProfilerVisible.value = true;
+}
+
+async function handleRunVisualBuilderSql(sql: string, profileId: string, dbName: string) {
+  visualQueryBuilderVisible.value = false;
+  const prof = connections.value.find((c) => c.id === profileId) ?? activeProfile.value;
+  if (!prof) {
+    setStatus('未找到目标数据源连接', true);
+    return;
+  }
+  await runStatementsWithGuard([sql], '可视化查询', prof, dbName, false);
+}
+
+function handleApplySqlFormatterProfile(profile: SqlFormatterProfile) {
+  sqlFormatterProfileVisible.value = false;
+  const tab = activeTab.value;
+  if (!tab || tab.readOnly) {
+    setStatus(`已保存 SQL 格式化规范「${profile.presetName}」`);
+    return;
+  }
+  const sel = tab.cursor.selectedText;
+  if (sel.trim()) {
+    editorRef.value?.replaceSelection(formatSqlWithProfile(sel, profile));
+  } else if (tab.fileKind !== 'markdown') {
+    updateTabContent(formatSqlWithProfile(tab.content, profile));
+  }
+  setStatus(`已按「${profile.presetName}」规范格式化当前 SQL`);
+}
+
 function getTabHistoryDocKey(tab: EditorTab | null | undefined): string {
   if (!tab) return 'console:default';
   return tab.path ? `file:${normalizeSlashPath(tab.path)}` : `console:${tab.title}`;
@@ -3393,6 +3511,14 @@ const commandPaletteActions = computed<CommandPaletteAction[]>(() => {
     { id: 'run-all', label: '执行整个脚本 (全部语句)', group: '编辑器', shortcut: keymap.getDisplay('runAll'), disabled: !hasTab || !hasProfile, keywords: ['run all', 'script'] },
     { id: 'explain-plan', label: '生成执行计划 (EXPLAIN)', group: '编辑器', shortcut: keymap.getDisplay('explainSql'), disabled: !hasTab, keywords: ['explain', 'plan', 'jihua'] },
     { id: 'format-sql', label: '格式化 SQL 代码', group: '编辑器', shortcut: keymap.getDisplay('formatSql'), disabled: !hasTab, keywords: ['format', 'beautify', 'geshihua'] },
+    { id: 'sql-formatter-profile', label: '配置 SQL 代码格式化风格规范 (大小写/前导逗号/团队模板)', group: '编辑器', keywords: ['style', 'formatter', 'comma', 'guifan', 'geshihua'] },
+    { id: 'visual-query-builder', label: '可视化拖拽查询构建器 (多表连线拼 SQL)', group: '查询与分析', badge: '可视化', keywords: ['query builder', 'visual', 'join', 'keshihua', 'goujian'] },
+    { id: 'bi-dashboard', label: '多图表持久化 BI 数据看板与汇报导出', group: '查询与分析', badge: 'BI 看板', keywords: ['bi', 'dashboard', 'chart', 'kpi', 'kanban', 'tubiao'] },
+    { id: 'sql-profiler', label: 'SQL 阶段耗时火焰图与改写 A/B 性能对比', group: '性能调优', badge: '火焰图', keywords: ['profile', 'flame', 'ab', 'xingneng', 'huoyantu'] },
+    { id: 'index-advisor', label: '智能索引推荐顾问 (最左前缀联合索引 / 冗余索引)', group: '性能调优', badge: '索引顾问', keywords: ['index', 'advisor', 'suoyin', 'tuijian'] },
+    { id: 'routine-designer', label: '存储过程与函数可视化设计器与调试台', group: '建模与同步', keywords: ['routine', 'procedure', 'function', 'guocheng'] },
+    { id: 'olap-cluster', label: 'OLAP 数仓集群监控 (Doris / StarRocks / ClickHouse)', group: '运维与导入导出', badge: 'OLAP', keywords: ['doris', 'starrocks', 'clickhouse', 'olap', 'shucang'] },
+    { id: 'virtual-fk-dict', label: '管理客户端虚拟外键与字段注释枚举字典', group: '数据检索与对比', badge: '虚拟外键', keywords: ['virtual fk', 'enum', 'dict', 'xuni', 'zidian'] },
     { id: 'ai-sql-assist', label: 'AI SQL 智能助手 (自然语言生成 / 报错修复 / 调优)', group: '智能辅助', badge: 'AI', keywords: ['ai', 'text to sql', 'fix', 'optimize', 'zhushou'] },
     { id: 'local-history', label: '查看本地版本历史与行级 Diff 恢复', group: '编辑器', disabled: !hasTab, keywords: ['history', 'snapshot', 'diff', 'lishi'] },
     { id: 'split-editor', label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比编辑器', group: '视图布局', keywords: ['split', 'fenping', 'compare'] },
@@ -3448,6 +3574,30 @@ function handleExecuteCommandPaletteAction(actionId: string) {
       break;
     case 'format-sql':
       void formatActiveSql();
+      break;
+    case 'sql-formatter-profile':
+      sqlFormatterProfileVisible.value = true;
+      break;
+    case 'visual-query-builder':
+      openVisualQueryBuilder();
+      break;
+    case 'bi-dashboard':
+      openBiDashboardModal();
+      break;
+    case 'sql-profiler':
+      openRoutineProfilerModal('profiler');
+      break;
+    case 'index-advisor':
+      openRoutineProfilerModal('index');
+      break;
+    case 'routine-designer':
+      openRoutineProfilerModal('routine');
+      break;
+    case 'olap-cluster':
+      openRoutineProfilerModal('olap');
+      break;
+    case 'virtual-fk-dict':
+      virtualFkModalVisible.value = true;
       break;
     case 'ai-sql-assist':
       openAiSqlAssistant(lastSqlErrorMessage.value ? 'fix_error' : 'text_to_sql');
@@ -5883,12 +6033,12 @@ function handleJumpStructureFromTool(profileId: string, dbName: string, tableNam
 // ==================== SQL Execution Engine (with High-Risk Guard) ====================
 
 async function runActiveEditor(runAll: boolean) {
-  if (queryExecuting.value) {
-    setStatus('当前已有查询正在执行，请稍候或先点击停止');
-    return;
-  }
   const tab = activeTab.value;
   if (!tab) return;
+  if (isTabExecuting(tab.id)) {
+    setStatus('当前标签页已有查询正在执行，可切换其他标签并发执行或先点击停止');
+    return;
+  }
   const prof = activeProfile.value;
   if (!prof) {
     setStatus('请先在顶部工具栏选择一个目标数据源', true);
@@ -5899,12 +6049,12 @@ async function runActiveEditor(runAll: boolean) {
 }
 
 async function runSplitEditor(runAll: boolean) {
-  if (queryExecuting.value) {
-    setStatus('当前已有查询正在执行，请稍候或先点击停止');
-    return;
-  }
   const tab = splitTab.value;
   if (!tab) return;
+  if (isTabExecuting(tab.id)) {
+    setStatus('分屏标签页已有查询正在执行，请稍候或先点击停止');
+    return;
+  }
   const prof = connections.value.find((c) => c.id === tab.profileId) ?? activeProfile.value;
   if (!prof) {
     setStatus('请先为分屏窗口选择目标数据源', true);
@@ -5917,11 +6067,11 @@ async function handleRunGutterStatement(
   targetTab: EditorTab | null | undefined,
   payload: { sql: string; from: number; to: number },
 ) {
-  if (queryExecuting.value) {
-    setStatus('当前已有查询正在执行，请稍候或先点击停止');
+  if (!targetTab) return;
+  if (isTabExecuting(targetTab.id)) {
+    setStatus('当前标签页已有查询正在执行，请稍候或先点击停止');
     return;
   }
-  if (!targetTab) return;
   const prof =
     connections.value.find((c) => c.id === targetTab.profileId) ?? activeProfile.value;
   if (!prof) {
@@ -6468,9 +6618,14 @@ async function executeStatementsBatch(
   if (sourceTrack?.tabId) {
     errorDiagnosticByTab[sourceTrack.tabId] = null;
   }
+  activeRunningBatchCount.value += 1;
   busy.value = true;
   queryExecuting.value = true;
   const queryId = startQueryTimer();
+  const trackTabId = sourceTrack?.tabId ?? activeTab.value?.id ?? null;
+  if (trackTabId) {
+    executingQueryByTab[trackTabId] = queryId;
+  }
   openServiceTab('result');
   const newTabs: ResultTabItem[] = [];
   let totalRowsAll = 0;
@@ -6875,9 +7030,15 @@ async function executeStatementsBatch(
     openServiceTab('result');
     setStatus(`执行 SQL 出错: ${msg}`, true);
   } finally {
-    stopQueryTimer();
-    queryExecuting.value = false;
-    busy.value = false;
+    if (trackTabId && executingQueryByTab[trackTabId] === queryId) {
+      delete executingQueryByTab[trackTabId];
+    }
+    activeRunningBatchCount.value = Math.max(0, activeRunningBatchCount.value - 1);
+    if (activeRunningBatchCount.value === 0) {
+      stopQueryTimer();
+      queryExecuting.value = false;
+      busy.value = false;
+    }
     void refreshActiveConnections();
     if (!isRedis) {
       void refreshTransactionStatus(profile.id);
@@ -7686,14 +7847,15 @@ async function runExplainSql(sql: string, customTitle?: string) {
 async function formatActiveSql() {
   const tab = activeTab.value;
   if (!tab || tab.readOnly) return;
+  const styleProfile = loadSqlFormatterProfile();
   const selected = tab.cursor.selectedText;
   // Selection present → format only the selected SQL (works in .sql, consoles and .md SQL blocks)
   if (selected.trim()) {
     try {
-      const formatted = await formatSql(selected);
+      const formatted = formatSqlWithProfile(selected, styleProfile);
       const keepTrailingNewline = /\n\s*$/.test(selected) && !/\n$/.test(formatted);
       editorRef.value?.replaceSelection(keepTrailingNewline ? `${formatted}\n` : formatted);
-      setStatus('已格式化选中的 SQL（Ctrl+Z 可撤销）');
+      setStatus(`已按「${styleProfile.presetName}」格式化选中的 SQL（Ctrl+Z 可撤销）`);
     } catch (err) {
       setStatus(`SQL 格式化失败: ${String(err)}`, true);
     }
@@ -7704,9 +7866,9 @@ async function formatActiveSql() {
     return;
   }
   try {
-    const formatted = await formatSql(tab.content);
+    const formatted = formatSqlWithProfile(tab.content, styleProfile);
     updateTabContent(formatted);
-    setStatus('已完成全文 SQL 格式化（选中部分文本后可只格式化选中内容）');
+    setStatus(`已按「${styleProfile.presetName}」完成全文 SQL 格式化`);
   } catch (err) {
     setStatus(`SQL 格式化失败: ${String(err)}`, true);
   }
@@ -8200,21 +8362,31 @@ function confirmUnsavedDiscardClose() {
 function closeOtherTabs(keepId: string) {
   const target = tabs.value.find((t) => t.id === keepId);
   if (!target) return;
-  const toClose = tabs.value.filter((t) => t.id !== keepId);
+  const toClose = tabs.value.filter((t) => t.id !== keepId && !t.pinned);
   pushClosedTabs(toClose);
-  tabs.value = [target];
+  tabs.value = tabs.value.filter((t) => t.id === keepId || Boolean(t.pinned));
   activeTabId.value = target.id;
-  if (splitTabId.value && splitTabId.value !== keepId) splitTabId.value = null;
+  if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
+    splitTabId.value = null;
+  }
   scheduleAstInspect();
 }
 
 function closeAllTabs() {
   if (tabs.value.length === 0) return;
-  pushClosedTabs(tabs.value);
-  tabs.value = [];
-  activeTabId.value = '';
-  splitTabId.value = null;
-  astAnalysis.value = null;
+  const toClose = tabs.value.filter((t) => !t.pinned);
+  pushClosedTabs(toClose);
+  tabs.value = tabs.value.filter((t) => Boolean(t.pinned));
+  if (tabs.value.length === 0) {
+    activeTabId.value = '';
+    splitTabId.value = null;
+    astAnalysis.value = null;
+  } else {
+    activeTabId.value = tabs.value[0].id;
+    if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
+      splitTabId.value = null;
+    }
+  }
 }
 
 function closeTabsToLeft(targetId: string) {
@@ -9618,6 +9790,16 @@ function onGlobalKeydown(e: KeyboardEvent) {
     tabCtxMenu.visible = false;
     if (commandPaletteVisible.value) {
       commandPaletteVisible.value = false;
+    } else if (visualQueryBuilderVisible.value) {
+      visualQueryBuilderVisible.value = false;
+    } else if (biDashboardVisible.value) {
+      biDashboardVisible.value = false;
+    } else if (routineProfilerVisible.value) {
+      routineProfilerVisible.value = false;
+    } else if (virtualFkModalVisible.value) {
+      virtualFkModalVisible.value = false;
+    } else if (sqlFormatterProfileVisible.value) {
+      sqlFormatterProfileVisible.value = false;
     } else if (sqlParamModalOpen.value) {
       sqlParamModalOpen.value = false;
     } else if (aiAssistantVisible.value) {
@@ -10585,6 +10767,24 @@ onBeforeUnmount(() => {
               <button class="dropdown-item" @click="openMenu = null; openAiSqlAssistant('text_to_sql')">
                 <span>AI SQL 智能助手 (生成 / 诊断 / 调优)...</span>
               </button>
+              <button class="dropdown-item" @click="openMenu = null; openVisualQueryBuilder()">
+                <span>可视化拖拽查询构建器 (多表连线拼 SQL)...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openBiDashboardModal()">
+                <span>多图表持久化 BI 数据看板与导出...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openRoutineProfilerModal('profiler')">
+                <span>SQL 阶段耗时火焰图 / 索引顾问 / 例程设计器...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openRoutineProfilerModal('olap')">
+                <span>OLAP 数仓集群监控 (Doris / StarRocks / ClickHouse)...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; virtualFkModalVisible = true">
+                <span>虚拟外键与字段枚举字典配置...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; sqlFormatterProfileVisible = true">
+                <span>SQL 代码格式化风格规范配置...</span>
+              </button>
               <button class="dropdown-item" @click="openMenu = null; openLocalHistoryForActiveTab()">
                 <span>本地版本历史与快照 Diff 恢复...</span>
               </button>
@@ -11491,23 +11691,28 @@ onBeforeUnmount(() => {
             :key="tab.id"
             class="editor-tab"
             :class="[
-              { active: tab.id === activeTabId },
+              { active: tab.id === activeTabId, 'is-pinned': Boolean(tab.pinned) },
               tab.id === activeTabId && activeProfile ? `env-${activeProfile.env}` : '',
             ]"
+            :style="tab.tabColor ? { boxShadow: `inset 0 2px 0 ${tab.tabColor}` } : undefined"
             :title="tab.path ?? tab.title"
             @click="
               activeTabId = tab.id;
               if (editorCollapsed) setEditorCollapsed(false);
             "
             @contextmenu.prevent="openTabContextMenu($event, tab)"
-            @auxclick.middle.prevent="closeEditorTab(tab.id)"
+            @auxclick.middle.prevent="if (!tab.pinned) closeEditorTab(tab.id)"
           >
+            <span v-if="tab.pinned" class="tab-pin-badge" title="已固定标签页">📌</span>
+            <span v-if="tab.tabColor" class="tab-color-dot" :style="{ background: tab.tabColor }" />
+            <span v-if="isTabExecuting(tab.id)" class="tab-running-spinner" title="该标签页正在并发执行查询" />
             <span class="oi-tab-icon" :class="tab.fileKind === 'markdown' ? 'is-md' : 'is-sql'">
               <IdeIcon :name="tab.fileKind === 'markdown' ? 'file-md' : 'file-sql'" :size="13" />
             </span>
             <span>{{ tab.title }}</span>
             <span v-if="isTabDirty(tab)" class="dirty-dot" title="未保存更改" />
             <button
+              v-if="!tab.pinned"
               class="tab-close-btn"
               :title="
                 IS_MAC
@@ -11967,6 +12172,7 @@ onBeforeUnmount(() => {
               @open-ai-assistant="(p) => openAiSqlAssistant(p.mode, p)"
               @open-local-history="openLocalHistoryForActiveTab"
               @open-split-compare="toggleSplitEditor"
+              @open-formatter-profile="sqlFormatterProfileVisible = true"
               @explain-shortcut="runExplainActive"
               @save-shortcut="saveActiveTab(false)"
               @format-shortcut="formatActiveSql"
@@ -12230,10 +12436,12 @@ onBeforeUnmount(() => {
             :ddl-title="ddlTitle"
             :history-entries="historyEntries"
             :ast-analysis="astAnalysis"
+            :all-foreign-keys-by-key="foreignKeysByKey"
             :executing="queryExecuting"
             :minimized="!bottomVisible"
             :maximized="bottomVisible && editorCollapsed"
             :toggle-shortcut-hint="keymap.getDisplay('toggleBottomPanel')"
+            @open-virtual-fk-modal="virtualFkModalVisible = true"
             @update:active-service-tab="openServiceTab($event)"
             @select-service-tab="handleSelectServiceTab"
             @toggle-minimize="toggleBottomMinimize"
@@ -13391,6 +13599,74 @@ onBeforeUnmount(() => {
       @execute="handleExecuteCommandPaletteAction"
     />
 
+    <!-- ==================== v0.10.23 Competitive Parity Modals ==================== -->
+    <VisualQueryBuilderModal
+      :visible="visualQueryBuilderVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :columns-by-key="columnsByKey"
+      :foreign-keys-by-key="foreignKeysByKey"
+      :initial-profile-id="visualQueryBuilderProfileId"
+      :initial-db-name="visualQueryBuilderDbName"
+      @close="visualQueryBuilderVisible = false"
+      @send-sql-to-editor="(sql, pid, db) => { visualQueryBuilderVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @run-sql="handleRunVisualBuilderSql"
+      @notify="setStatus($event)"
+    />
+
+    <BiDashboardModal
+      :visible="biDashboardVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :initial-profile-id="activeProfile?.id ?? ''"
+      :initial-db-name="activeTab?.dbName || selectedDbName || ''"
+      @close="biDashboardVisible = false"
+      @send-sql-to-editor="(sql, pid, db) => { biDashboardVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+    />
+
+    <RoutineDesignerProfilerModal
+      :visible="routineProfilerVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :initial-profile-id="activeProfile?.id ?? ''"
+      :initial-db-name="activeTab?.dbName || selectedDbName || ''"
+      :initial-sql="routineProfilerInitialSql"
+      :initial-tab="routineProfilerInitialTab"
+      @close="routineProfilerVisible = false"
+      @send-sql-to-editor="(sql, pid, db) => { routineProfilerVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @run-statements="handleRunWholeDbOrErdStatements"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+    />
+
+    <VirtualFkDictModal
+      :visible="virtualFkModalVisible"
+      :available-tables="
+        activeProfile && (activeTab?.dbName || selectedDbName)
+          ? (tablesByKey[`${activeProfile.id}:${activeTab?.dbName || selectedDbName}`] ?? []).map((t) => t.name)
+          : []
+      "
+      :current-table="inspectedTable?.tableName ?? null"
+      :current-columns="
+        inspectedTable
+          ? (columnsByKey[`${inspectedTable.profileId}:${inspectedTable.dbName}:${inspectedTable.tableName}`] ?? [])
+          : []
+      "
+      @close="virtualFkModalVisible = false"
+      @updated="setStatus('已更新虚拟外键与字段枚举字典，网格与 ER 图已实时生效')"
+      @notify="setStatus($event)"
+    />
+
+    <SqlFormatterProfileModal
+      :visible="sqlFormatterProfileVisible"
+      :sample-sql="activeTab?.content || undefined"
+      @close="sqlFormatterProfileVisible = false"
+      @saved="(p) => setStatus(`已保存 SQL 格式化规范「${p.presetName}」`)"
+      @apply-to-editor="handleApplySqlFormatterProfile"
+      @notify="setStatus($event)"
+    />
+
     <CommercialToolsModals
       :modal-kind="commercialModalKind"
       :connections="connections"
@@ -13818,6 +14094,32 @@ onBeforeUnmount(() => {
       >
         <span>关闭未修改的标签页</span>
       </button>
+      <button
+        class="dropdown-item"
+        @click="
+          tabCtxMenu.visible = false;
+          togglePinEditorTab(tabCtxTab);
+        "
+      >
+        <span>{{ tabCtxTab.pinned ? '取消固定标签页' : '固定标签页 (Pin Tab)' }}</span>
+      </button>
+      <div class="tab-color-swatches" title="为当前标签页设置自定义颜色标记">
+        <span style="font-size: 11px; color: var(--text-secondary)">颜色:</span>
+        <button
+          v-for="sw in TAB_COLOR_SWATCHES"
+          :key="sw.label"
+          type="button"
+          class="tab-color-swatch"
+          :class="{ active: (tabCtxTab.tabColor || '') === sw.value }"
+          :style="{ background: sw.value || 'transparent' }"
+          :title="sw.label"
+          @click="
+            setEditorTabColor(tabCtxTab, sw.value);
+            tabCtxMenu.visible = false;
+          "
+        />
+      </div>
+      <div class="dropdown-sep" />
       <button
         class="dropdown-item"
         @click="

@@ -52,7 +52,7 @@
 
     <!-- 自动保存草稿恢复提示条（非阻塞，防止刷新/续期丢稿） -->
     <el-alert
-      v-if="ticketAutoDraft.showRecoveryBanner.value"
+      v-if="showDraftRecoveryBanner"
       type="warning"
       show-icon
       :closable="false"
@@ -65,7 +65,7 @@
           </span>
           <div style="display: flex; align-items: center; gap: 8px;">
             <el-button size="small" type="primary" @click="applyPendingAutoDraft">恢复上次草稿</el-button>
-            <el-button size="small" link @click="ticketAutoDraft.dismissBanner(true, getDraftKey())">丢弃草稿</el-button>
+            <el-button size="small" link @click="dismissDraftBanner(true)">丢弃草稿</el-button>
           </div>
         </div>
       </template>
@@ -774,25 +774,21 @@
               </span>
             </div>
 
-            <!-- 校验结果表格 -->
+            <!-- 校验结果表格与风险路由摘要横幅（模块化组件） -->
             <div v-if="dryRunResult" class="dry-run-result-box">
-              <el-alert
-                :title="dryRunResult.summaryMessage"
-                :type="dryRunResult.passed ? 'success' : 'error'"
-                :closable="false"
-                show-icon
-                style="margin-bottom: 8px;"
+              <TicketRiskSummaryStrip
+                mode="create"
+                :passed="dryRunResult.passed"
+                :summary-message="dryRunResult.summaryMessage"
+                :is-test-auto-execute="isCurrentInstanceTestEnv"
+                :env-label="currentSelectedInstance?.env || 'TEST'"
+                :template-name="routingPreview?.templateName"
+                :affect-rows="dryRunResult.totalActualRows"
+                :threshold="routingPreview?.affectRowsThreshold || 1000"
+                :spel-expression="routingPreview?.spelExpression || '#{affectRows > 1000}'"
+                :high-risk-role="routingPreview?.highRiskRole || '核心 DBA'"
+                :low-risk-role="routingPreview?.lowRiskRole || '运维/开发组长'"
               />
-
-              <div v-if="isCurrentInstanceTestEnv" class="dry-run-gateway-hint" style="background: var(--c-success-soft); border-color: var(--c-success-border); color: var(--c-success-strong);">
-                <el-icon style="color: var(--c-success); margin-right: 6px; font-size: 16px;"><Check /></el-icon>
-                <span><b>测试环境自动通过并执行</b>：目标为【{{ currentSelectedInstance?.env || 'TEST' }}】测试环境，审批流【{{ routingPreview?.templateName }}】已开启自动执行，提交并通过预校验后将<b>自动审批通过并执行</b>，无需人工审核。</span>
-              </div>
-
-              <div v-else-if="dryRunResult.totalActualRows !== undefined" class="dry-run-gateway-hint">
-                <el-icon style="color: var(--c-accent); margin-right: 4px;"><Share /></el-icon>
-                <span>智能排他网关判定：预执行累计影响行数为 <b>{{ dryRunResult.totalActualRows }}</b> 行（判定阈值：{{ routingPreview?.affectRowsThreshold || 1000 }} 行，SpEL: <code>{{ routingPreview?.spelExpression || '#{affectRows > 1000}' }}</code>） → 提交后将自动路由至【<b :style="{ color: dryRunResult.totalActualRows > (routingPreview?.affectRowsThreshold || 1000) ? '#F56C6C' : '#67C23A' }">{{ dryRunResult.totalActualRows > (routingPreview?.affectRowsThreshold || 1000) ? `${routingPreview?.highRiskRole || '核心 DBA'} 审核 (触发高危管控)` : `${routingPreview?.lowRiskRole || '运维/开发组长'} 审核 (常规放行)` }}</b>】</span>
-              </div>
 
               <el-table :data="dryRunResult.items" size="small" border stripe max-height="240px">
                 <el-table-column prop="index" label="#" width="45" align="center" />
@@ -896,7 +892,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { useAutoDraft } from '../composables/useAutoDraft'
+import { useTicketSqlDraft } from '../composables/useTicketSqlDraft'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
@@ -914,12 +910,12 @@ import {
 import request from '../utils/request'
 import { isHarmonyRuntime } from '../utils/harmony'
 import { useUserStore } from '../store/user'
-import { capSqlForStorage, getScopedSqlStorageKey } from '../utils/sqlCompletionCache'
 import SqlChangeWizardModal from '../components/SqlChangeWizardModal.vue'
 import AuditRuleViolationsPanel, { type AuditRuleReport } from '../components/AuditRuleViolationsPanel.vue'
 import MixedScriptSplitBanner from '../components/MixedScriptSplitBanner.vue'
 import BreakGlassModal from '../components/BreakGlassModal.vue'
 import TicketBpmnPreviewCard from '../components/TicketBpmnPreviewCard.vue'
+import TicketRiskSummaryStrip from '../components/ticket/TicketRiskSummaryStrip.vue'
 
 const ddlWizardVisible = ref(false)
 const breakGlassVisible = ref(false)
@@ -2516,106 +2512,30 @@ watch(
   }
 )
 
-// ==================== 本地草稿自动保存 / 恢复 & 离开保护（按 tenantId:userId 隔离且限长 ≤ 32 KB） ====================
-const getDraftKey = () =>
-  getScopedSqlStorageKey('createTicket.draft', userStore.userInfo?.id ?? userStore.userInfo?.username)
-const ticketSubmitted = ref(false)
-const draftReady = ref(false)
-let draftSaveTimer: ReturnType<typeof setTimeout> | null = null
-
-interface CreateTicketDraft {
-  resourceGroup?: string
-  instanceId?: string | number
-  dbName?: string
-  type?: string
-  sqlSubtype?: 'AUTO' | 'DML_CHANGE' | 'DDL_CHANGE'
-  reason?: string
-  sqlText?: string
-  rollbackSqlText?: string
-  sqlInputMode?: 'TEXT' | 'FILE'
-  rollbackInputMode?: 'TEXT' | 'FILE'
-  savedAt?: number
-}
-
-const draftHasContent = (d: CreateTicketDraft | null | undefined) =>
-  Boolean(d && ((d.sqlText || '').trim() || (d.rollbackSqlText || '').trim() || (d.reason || '').trim()))
-
-const ticketAutoDraft = useAutoDraft<CreateTicketDraft>({
-  name: 'createTicket',
+// ==================== 本地草稿自动保存 / 恢复 & 离开保护（useTicketSqlDraft 模块化 Composable） ====================
+const {
+  showRecoveryBanner: showDraftRecoveryBanner,
+  pendingDraftSavedAtLabel,
+  ticketSubmitted,
+  draftReady,
+  saveDraftNow,
+  clearDraft,
+  tryRestoreDraft,
+  consumePendingDraft,
+  dismissDraftBanner,
+  hasUnsavedSql,
+  handleBeforeUnload
+} = useTicketSqlDraft({
+  form,
+  sqlInputMode,
+  rollbackInputMode,
   getUserScope: () => userStore.userInfo?.id ?? userStore.userInfo?.username,
-  debounceMs: 700,
-  hasContent: draftHasContent
+  getToken: () => userStore.token,
+  debounceMs: 800
 })
-
-const pendingDraftSavedAtLabel = computed(() => {
-  const ts = ticketAutoDraft.pendingDraft.value?.savedAt
-  return ts ? new Date(ts).toLocaleString() : '最近一次编辑'
-})
-
-const clearDraft = () => {
-  if (draftSaveTimer) {
-    clearTimeout(draftSaveTimer)
-    draftSaveTimer = null
-  }
-  ticketAutoDraft.clearDraft(getDraftKey())
-  try {
-    localStorage.removeItem(getDraftKey())
-    localStorage.removeItem('pacer.createTicket.draft')
-  } catch {}
-}
-
-const saveDraftNow = () => {
-  if (!userStore.token) return
-  const draft: CreateTicketDraft = {
-    resourceGroup: form.value.resourceGroup,
-    instanceId: form.value.instanceId,
-    dbName: form.value.dbName,
-    type: form.value.type,
-    sqlSubtype: form.value.sqlSubtype,
-    reason: capSqlForStorage(form.value.reason || '', 4096),
-    sqlText: capSqlForStorage(form.value.sqlText || ''),
-    rollbackSqlText: capSqlForStorage(form.value.rollbackSqlText || ''),
-    sqlInputMode: sqlInputMode.value,
-    rollbackInputMode: rollbackInputMode.value,
-    savedAt: Date.now()
-  }
-  ticketAutoDraft.saveNow(draft, getDraftKey())
-  try {
-    if (draftHasContent(draft)) {
-      localStorage.setItem(getDraftKey(), JSON.stringify(draft))
-    } else {
-      localStorage.removeItem(getDraftKey())
-    }
-  } catch {}
-}
-
-watch(
-  () => [
-    form.value.resourceGroup, form.value.instanceId, form.value.dbName, form.value.type, form.value.sqlSubtype,
-    form.value.reason, form.value.sqlText, form.value.rollbackSqlText, sqlInputMode.value, rollbackInputMode.value
-  ],
-  () => {
-    if (!draftReady.value || ticketSubmitted.value || !userStore.token) return
-    if (draftSaveTimer) clearTimeout(draftSaveTimer)
-    draftSaveTimer = setTimeout(saveDraftNow, 800)
-  }
-)
-
-watch(
-  () => userStore.token,
-  (nextToken) => {
-    if (!nextToken && draftSaveTimer) {
-      clearTimeout(draftSaveTimer)
-      draftSaveTimer = null
-    }
-  }
-)
-
-const isFormEmptyForDraft = () =>
-  !(form.value.sqlText || '').trim() && !(form.value.rollbackSqlText || '').trim() && !(form.value.reason || '').trim()
 
 const applyPendingAutoDraft = async () => {
-  const d = ticketAutoDraft.consumeDraft()
+  const d = consumePendingDraft()
   if (!d) return
   if (d.resourceGroup && availableResourceGroups.value.includes(d.resourceGroup)) {
     form.value.resourceGroup = d.resourceGroup
@@ -2639,21 +2559,6 @@ const applyPendingAutoDraft = async () => {
   dryRunResult.value = null
   await fetchRoutingPreview()
   ElMessage.success('已恢复上次自动保存的工单草稿（上传附件需重新选择）')
-}
-
-const tryRestoreDraft = async () => {
-  if (!userStore.token || !isFormEmptyForDraft()) return
-  ticketAutoDraft.checkPendingDraft(getDraftKey())
-}
-
-const hasUnsavedSql = () => !ticketSubmitted.value && Boolean((form.value.sqlText || '').trim())
-
-const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-  if (!hasUnsavedSql()) return
-  // 离开前立即落盘草稿，避免最后 800ms 内的修改丢失
-  saveDraftNow()
-  e.preventDefault()
-  e.returnValue = ''
 }
 
 onBeforeRouteLeave(async () => {
@@ -2795,11 +2700,6 @@ onBeforeUnmount(() => {
     clearTimeout(t)
   }
   pendingUiTimers.clear()
-  if (draftSaveTimer) {
-    clearTimeout(draftSaveTimer)
-    draftSaveTimer = null
-    if (!ticketSubmitted.value && userStore.token) saveDraftNow()
-  }
 })
 </script>
 

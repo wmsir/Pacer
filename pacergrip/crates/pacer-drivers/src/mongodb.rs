@@ -1094,14 +1094,286 @@ struct MongoEndpoint {
     port: u16,
     connect_host: String,
     connect_port: u16,
+    seeds: Vec<(String, u16)>,
     default_db: String,
     auth_source: String,
+    #[allow(dead_code)]
+    replica_set: Option<String>,
     username: Option<String>,
     password: Option<String>,
     use_tls: bool,
     #[cfg_attr(not(feature = "tls-native"), allow(dead_code))]
     ssl_mode: Option<String>,
     ca_cert: Option<String>,
+    via_ssh_tunnel: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMongoSeeds {
+    pub is_srv: bool,
+    pub seeds: Vec<(String, u16)>,
+    pub default_db: String,
+    pub auth_source: String,
+    pub replica_set: Option<String>,
+    pub use_tls: bool,
+}
+
+fn parse_single_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ipv6, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return Some((ipv6.to_string(), port));
+        }
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !h.is_empty() && !h.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return Some((h.trim().to_string(), port));
+            }
+        }
+    }
+    Some((trimmed.to_string(), default_port))
+}
+
+fn parse_comma_seeds(raw: &str, default_port: u16) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        if let Some(hp) = parse_single_host_port(item, default_port) {
+            if !out.contains(&hp) {
+                out.push(hp);
+            }
+        }
+    }
+    out
+}
+
+/// Parses `mongodb://` / `mongodb+srv://` URIs and multi-seed comma-separated hosts from `DirectConfig`.
+pub fn parse_mongo_connection_seeds(config: &DirectConfig) -> ParsedMongoSeeds {
+    let default_port = config.port.unwrap_or(27017);
+    let mut seeds: Vec<(String, u16)> = config
+        .host
+        .as_deref()
+        .map(|h| parse_comma_seeds(h, default_port))
+        .unwrap_or_default();
+    let mut default_db = config
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("admin")
+        .to_string();
+    let mut auth_source = config
+        .driver_properties
+        .get("authSource")
+        .or_else(|| config.driver_properties.get("auth_source"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "admin".to_string());
+    let mut replica_set = config
+        .driver_properties
+        .get("replicaSet")
+        .or_else(|| config.driver_properties.get("replica_set"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let trimmed_url = config.jdbc_url.trim();
+    let url_low = trimmed_url.to_ascii_lowercase();
+    let is_srv = url_low.starts_with("mongodb+srv://");
+    let mut use_tls = config.ssl.as_ref().is_some_and(|s| s.enabled)
+        || is_srv
+        || url_low.contains("tls=true")
+        || url_low.contains("ssl=true")
+        || config
+            .driver_properties
+            .get("tls")
+            .or_else(|| config.driver_properties.get("ssl"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+
+    let stripped_uri = if is_srv {
+        trimmed_url.get("mongodb+srv://".len()..)
+    } else if url_low.starts_with("mongodb://") {
+        trimmed_url.get("mongodb://".len()..)
+    } else {
+        None
+    };
+
+    if let Some(uri) = stripped_uri {
+        let (before_q, query) = uri.split_once('?').unwrap_or((uri, ""));
+        let (authority, path_db) = before_q.split_once('/').unwrap_or((before_q, ""));
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+
+        let uri_seeds = parse_comma_seeds(host_port, default_port);
+        if !uri_seeds.is_empty() && (seeds.is_empty() || uri_seeds.len() > 1 || is_srv) {
+            seeds = uri_seeds;
+        }
+        if !path_db.trim().is_empty()
+            && config
+                .database
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            default_db = path_db.trim().to_string();
+        }
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("authSource") {
+                    auth_source = val.to_string();
+                } else if k.eq_ignore_ascii_case("replicaSet") {
+                    replica_set = Some(val.to_string());
+                } else if k.eq_ignore_ascii_case("tls") || k.eq_ignore_ascii_case("ssl") {
+                    if val.eq_ignore_ascii_case("false") || val == "0" {
+                        use_tls = false;
+                    } else if val.eq_ignore_ascii_case("true") || val == "1" {
+                        use_tls = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if seeds.is_empty() {
+        seeds.push(("127.0.0.1".to_string(), default_port));
+    }
+
+    ParsedMongoSeeds {
+        is_srv,
+        seeds,
+        default_db,
+        auth_source,
+        replica_set,
+        use_tls,
+    }
+}
+
+/// Parses DNS SRV output from `nslookup -type=SRV` (Windows) or `dig +short SRV` (Unix/macOS)
+/// into `(hostname, port)` seed endpoints sorted by SRV priority.
+pub fn parse_srv_lookup_output(output: &str) -> Vec<(String, u16)> {
+    let mut records: Vec<(u16, String, u16)> = Vec::new();
+    let mut cur_prio = 0u16;
+    let mut cur_port: Option<u16> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        // Unix `dig +short SRV`: "<priority> <weight> <port> <target.>"
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 4 {
+            if let (Ok(prio), Ok(_weight), Ok(port)) = (
+                parts[0].parse::<u16>(),
+                parts[1].parse::<u16>(),
+                parts[2].parse::<u16>(),
+            ) {
+                let target = parts[3].trim_end_matches('.').to_string();
+                if !target.is_empty() {
+                    records.push((prio, target, port));
+                    continue;
+                }
+            }
+        }
+        // Windows `nslookup -type=SRV` multi-line format:
+        //   priority       = 0
+        //   weight         = 0
+        //   port           = 27017
+        //   svr hostname   = cluster-shard-00-00.example.mongodb.net
+        if low.starts_with("priority") {
+            if let Some((_, v)) = line.split_once('=') {
+                cur_prio = v.trim().parse::<u16>().unwrap_or(0);
+            }
+        } else if low.starts_with("port") {
+            if let Some((_, v)) = line.split_once('=') {
+                cur_port = v.trim().parse::<u16>().ok();
+            }
+        } else if low.starts_with("svr hostname") {
+            if let Some((_, v)) = line.split_once('=') {
+                let target = v.trim().trim_end_matches('.').to_string();
+                if !target.is_empty() {
+                    records.push((cur_prio, target, cur_port.unwrap_or(27017)));
+                    cur_port = None;
+                }
+            }
+        }
+    }
+
+    records.sort_by_key(|(prio, _, _)| *prio);
+    let mut out = Vec::new();
+    for (_, host, port) in records {
+        let item = (host, port);
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn is_safe_dns_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+async fn resolve_mongo_srv_hosts(srv_host: &str) -> Vec<(String, u16)> {
+    #[cfg(target_env = "ohos")]
+    {
+        let _ = srv_host;
+        Vec::new()
+    }
+
+    #[cfg(not(target_env = "ohos"))]
+    {
+        if !is_safe_dns_hostname(srv_host) {
+            return Vec::new();
+        }
+        let query = format!("_mongodb._tcp.{srv_host}");
+        let fut = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "windows")]
+            let mut cmd = {
+                let mut c = std::process::Command::new("nslookup");
+                c.arg("-type=SRV").arg(&query);
+                crate::local_driver_registry::configure_hidden_command(&mut c);
+                c
+            };
+            #[cfg(not(target_os = "windows"))]
+            let mut cmd = {
+                let mut c = std::process::Command::new("dig");
+                c.args(["+short", "SRV"]).arg(&query);
+                c
+            };
+            let Ok(out) = cmd.output() else {
+                return Vec::new();
+            };
+            if !out.status.success() {
+                return Vec::new();
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_srv_lookup_output(&text)
+        });
+        match tokio::time::timeout(Duration::from_secs(3), fut).await {
+            Ok(Ok(hosts)) => hosts,
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[cfg(feature = "tls-native")]
@@ -1179,19 +1451,47 @@ struct MongoConn {
 
 impl MongoConn {
     async fn connect(ep: &MongoEndpoint) -> CoreResult<Self> {
-        let addr = (ep.connect_host.as_str(), ep.connect_port);
+        if ep.via_ssh_tunnel || ep.seeds.len() <= 1 {
+            return Self::connect_single(ep, &ep.host, &ep.connect_host, ep.connect_port).await;
+        }
+        let mut errors = Vec::new();
+        for (seed_host, seed_port) in &ep.seeds {
+            match Self::connect_single(ep, seed_host, seed_host, *seed_port).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) => errors.push(format!("{seed_host}:{seed_port} -> {e}")),
+            }
+        }
+        Err(CoreError::Transport(format!(
+            "MongoDB 全部种子节点连接失败: {}",
+            errors.join("; ")
+        )))
+    }
+
+    async fn connect_single(
+        ep: &MongoEndpoint,
+        tls_sni_host: &str,
+        connect_host: &str,
+        connect_port: u16,
+    ) -> CoreResult<Self> {
+        let addr = (connect_host, connect_port);
         let tcp = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| {
-                CoreError::Transport(format!("MongoDB 连接超时 ({}:{})", ep.host, ep.port))
+                CoreError::Transport(format!(
+                    "MongoDB 连接超时 ({tls_sni_host}:{connect_port})"
+                ))
             })?
             .map_err(|e| {
-                CoreError::Transport(format!("MongoDB TCP 连接失败 ({}:{}): {e}", ep.host, ep.port))
+                CoreError::Transport(format!(
+                    "MongoDB TCP 连接失败 ({tls_sni_host}:{connect_port}): {e}"
+                ))
             })?;
         let _ = tcp.set_nodelay(true);
 
         let stream = if ep.use_tls {
-            connect_mongo_tls(tcp, ep).await?
+            let mut tls_ep = ep.clone();
+            tls_ep.host = tls_sni_host.to_string();
+            connect_mongo_tls(tcp, &tls_ep).await?
         } else {
             RawMongoStream::Plain(tcp)
         };
@@ -1390,7 +1690,19 @@ pub struct MongoIndexInfo {
     pub unique: bool,
 }
 
-/// Native pure-Rust MongoDB backend over Wire Protocol `OP_MSG` + SCRAM-SHA-256 + optional TLS/SSH.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoGridFsFileDto {
+    pub id: String,
+    pub filename: String,
+    pub length: u64,
+    pub chunk_size: u64,
+    pub upload_date: String,
+    pub content_type: Option<String>,
+    pub md5: Option<String>,
+}
+
+/// Native MongoDB backend over Wire Protocol `OP_MSG` + SCRAM-SHA-256 + optional TLS/SSH + multi-seed failover.
 pub struct MongoBackend {
     endpoint: MongoEndpoint,
     read_only: bool,
@@ -1400,87 +1712,20 @@ pub struct MongoBackend {
 
 impl MongoBackend {
     pub async fn connect(config: &DirectConfig, password: Option<&str>) -> CoreResult<Self> {
-        let mut host = config
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1")
-            .to_string();
-        let mut port = config.port.unwrap_or(27017);
-        let mut default_db = config
-            .database
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("admin")
-            .to_string();
-        let mut auth_source = config
-            .driver_properties
-            .get("authSource")
-            .or_else(|| config.driver_properties.get("auth_source"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "admin".to_string());
-
-        let url_low = config.jdbc_url.to_ascii_lowercase();
-        let mut use_tls = config.ssl.as_ref().is_some_and(|s| s.enabled)
-            || url_low.contains("tls=true")
-            || url_low.contains("ssl=true")
-            || config
-                .driver_properties
-                .get("tls")
-                .or_else(|| config.driver_properties.get("ssl"))
-                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-
-        // Parse optional `mongodb://user:pass@host:port/db?authSource=...` URI if host omitted
-        if let Some(uri) = config
-            .jdbc_url
-            .trim()
-            .strip_prefix("mongodb://")
-            .or_else(|| config.jdbc_url.trim().strip_prefix("mongodb+srv://"))
-        {
-            if config.jdbc_url.trim().starts_with("mongodb+srv://") {
-                use_tls = true;
-            }
-            let (before_q, query) = uri.split_once('?').unwrap_or((uri, ""));
-            let (authority, path_db) = before_q.split_once('/').unwrap_or((before_q, ""));
-            let host_port = authority
-                .rsplit_once('@')
-                .map(|(_, hp)| hp)
-                .unwrap_or(authority);
-            if let Some(first_hp) = host_port.split(',').next().filter(|s| !s.is_empty()) {
-                if config.host.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                    if let Some((h, p)) = first_hp.rsplit_once(':') {
-                        if !h.is_empty() {
-                            host = h.to_string();
-                        }
-                        if let Ok(parsed_port) = p.parse::<u16>() {
-                            port = parsed_port;
-                        }
-                    } else {
-                        host = first_hp.to_string();
-                    }
-                }
-            }
-            if !path_db.trim().is_empty()
-                && config
-                    .database
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .is_empty()
-            {
-                default_db = path_db.trim().to_string();
-            }
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if k.eq_ignore_ascii_case("authSource") && !v.trim().is_empty() {
-                        auth_source = v.trim().to_string();
-                    }
+        let parsed = parse_mongo_connection_seeds(config);
+        let mut seeds = parsed.seeds;
+        if parsed.is_srv {
+            if let Some((srv_host, _)) = seeds.first().cloned() {
+                let resolved = resolve_mongo_srv_hosts(&srv_host).await;
+                if !resolved.is_empty() {
+                    seeds = resolved;
                 }
             }
         }
+        let (host, port) = seeds
+            .first()
+            .cloned()
+            .unwrap_or_else(|| ("127.0.0.1".to_string(), config.port.unwrap_or(27017)));
 
         let ssh_tunnel = match config.ssh.as_ref().filter(|s| s.enabled) {
             Some(ssh_cfg) => Some(open_ssh_tunnel(ssh_cfg, &host, port).await?),
@@ -1496,11 +1741,13 @@ impl MongoBackend {
             port,
             connect_host,
             connect_port,
-            default_db,
-            auth_source,
+            seeds,
+            default_db: parsed.default_db,
+            auth_source: parsed.auth_source,
+            replica_set: parsed.replica_set,
             username: config.username.clone().filter(|s| !s.trim().is_empty()),
             password: password.map(ToString::to_string).filter(|s| !s.is_empty()),
-            use_tls,
+            use_tls: parsed.use_tls,
             ssl_mode: config.ssl.as_ref().and_then(|s| s.mode.clone()),
             ca_cert: config
                 .ssl
@@ -1509,6 +1756,7 @@ impl MongoBackend {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string),
+            via_ssh_tunnel: ssh_tunnel.is_some(),
         };
 
         let initial = MongoConn::connect(&endpoint).await?;
@@ -1864,6 +2112,212 @@ impl MongoBackend {
         }
         Ok(out)
     }
+
+    /// Lists GridFS file metadata from `<bucket>.files` ordered by `uploadDate` descending.
+    pub async fn mongo_gridfs_list(
+        &self,
+        db_name: &str,
+        bucket: Option<&str>,
+        limit: Option<u32>,
+    ) -> CoreResult<Vec<MongoGridFsFileDto>> {
+        let db = self.effective_db(db_name);
+        let bucket_name = bucket
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("fs");
+        if bucket_name.contains('\0') || bucket_name.chars().any(char::is_control) {
+            return Err(CoreError::InvalidConfig(
+                "GridFS bucket 名称包含非法控制字符".to_string(),
+            ));
+        }
+        let files_col = format!("{bucket_name}.files");
+        let eff_limit = limit.unwrap_or(100).clamp(1, 1_000) as i32;
+
+        let cmd = BsonDoc::new()
+            .with("find", BsonValue::String(files_col))
+            .with("filter", BsonValue::Doc(BsonDoc::new()))
+            .with(
+                "sort",
+                BsonValue::Doc(BsonDoc::new().with("uploadDate", BsonValue::Int32(-1))),
+            )
+            .with("limit", BsonValue::Int32(eff_limit))
+            .with("$db", BsonValue::String(db.to_string()));
+
+        let reply = self.run_command(&cmd).await?;
+        let batch = reply
+            .get_doc("cursor")
+            .and_then(|c| c.get_array("firstBatch"))
+            .unwrap_or(&[]);
+
+        let mut out = Vec::with_capacity(batch.len());
+        for item in batch {
+            if let BsonValue::Doc(d) = item {
+                let id = match d.get("_id") {
+                    Some(BsonValue::ObjectId(oid)) => encode_hex(oid),
+                    Some(BsonValue::String(s)) => s.clone(),
+                    Some(other) => other.to_json().to_string(),
+                    None => String::new(),
+                };
+                let filename = d.get_str("filename").unwrap_or_default().to_string();
+                let length = d.get_i64("length").unwrap_or(0).max(0) as u64;
+                let chunk_size = d.get_i64("chunkSize").unwrap_or(261_120).max(0) as u64;
+                let upload_date = match d.get("uploadDate") {
+                    Some(BsonValue::DateTime(ms)) => DateTime::<Utc>::from_timestamp_millis(*ms)
+                        .map(|dt| dt.to_rfc3339())
+                        .unwrap_or_else(|| ms.to_string()),
+                    Some(BsonValue::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let content_type = d
+                    .get_str("contentType")
+                    .or_else(|| d.get_doc("metadata").and_then(|m| m.get_str("contentType")))
+                    .map(ToString::to_string);
+                let md5 = d.get_str("md5").map(ToString::to_string);
+
+                out.push(MongoGridFsFileDto {
+                    id,
+                    filename,
+                    length,
+                    chunk_size,
+                    upload_date,
+                    content_type,
+                    md5,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Polls recent database/collection changes from `local.oplog.rs` (replica sets), falling back
+    /// to latest documents sorted by `_id: -1` on standalone deployments.
+    pub async fn mongo_watch_changes_poll(
+        &self,
+        db_name: &str,
+        collection: Option<&str>,
+        limit: Option<u32>,
+    ) -> CoreResult<Vec<JsonValue>> {
+        let db = self.effective_db(db_name);
+        let eff_limit = limit.unwrap_or(50).clamp(1, 500) as i32;
+        let col_clean = collection.map(str::trim).filter(|s| !s.is_empty());
+
+        // 1. Try replica set oplog (`local.oplog.rs`)
+        let mut oplog_filter = BsonDoc::new();
+        if let Some(col) = col_clean {
+            oplog_filter.push("ns", BsonValue::String(format!("{db}.{col}")));
+        } else {
+            let escaped_db = escape_mongo_regex_literal(db);
+            oplog_filter.push(
+                "ns",
+                BsonValue::Regex(format!("^{escaped_db}\\."), String::new()),
+            );
+        }
+        let oplog_cmd = BsonDoc::new()
+            .with("find", BsonValue::String("oplog.rs".to_string()))
+            .with("filter", BsonValue::Doc(oplog_filter))
+            .with(
+                "sort",
+                BsonValue::Doc(BsonDoc::new().with("$natural", BsonValue::Int32(-1))),
+            )
+            .with("limit", BsonValue::Int32(eff_limit))
+            .with("$db", BsonValue::String("local".to_string()));
+
+        if let Ok(reply) = self.run_command(&oplog_cmd).await {
+            let raw_docs = extract_cursor_docs(&reply);
+            if !raw_docs.is_empty() {
+                let events = raw_docs
+                    .into_iter()
+                    .map(|doc| {
+                        let op_code = doc.get("op").and_then(JsonValue::as_str).unwrap_or("");
+                        let op_type = match op_code {
+                            "i" => "insert",
+                            "u" => "update",
+                            "d" => "delete",
+                            "c" => "command",
+                            _ => "other",
+                        };
+                        serde_json::json!({
+                            "source": "oplog.rs",
+                            "opType": op_type,
+                            "op": op_code,
+                            "ns": doc.get("ns").cloned().unwrap_or(JsonValue::Null),
+                            "ts": doc.get("ts").cloned().unwrap_or(JsonValue::Null),
+                            "documentKey": doc.get("o2").cloned().unwrap_or(JsonValue::Null),
+                            "fullDocument": doc.get("o").cloned().unwrap_or(JsonValue::Null),
+                        })
+                    })
+                    .collect();
+                return Ok(events);
+            }
+        }
+
+        // 2. Fallback: latest documents ordered by `_id: -1`
+        if let Some(col) = col_clean {
+            let found = self
+                .mongo_find_documents(db, col, None, Some(r#"{"_id": -1}"#), None, None, Some(eff_limit as u64))
+                .await?;
+            return Ok(found
+                .documents
+                .into_iter()
+                .map(|doc| {
+                    let doc_id = doc.get("_id").cloned().unwrap_or(JsonValue::Null);
+                    serde_json::json!({
+                        "source": "collection_poll",
+                        "opType": "snapshot",
+                        "ns": format!("{db}.{col}"),
+                        "documentKey": { "_id": doc_id },
+                        "fullDocument": doc,
+                    })
+                })
+                .collect());
+        }
+
+        let collections = self.mongo_list_collections(db).await.unwrap_or_default();
+        let mut combined = Vec::new();
+        let per_col_limit = (eff_limit as u64 / 3).max(5);
+        for info in collections.into_iter().take(3) {
+            if let Ok(found) = self
+                .mongo_find_documents(
+                    db,
+                    &info.name,
+                    None,
+                    Some(r#"{"_id": -1}"#),
+                    None,
+                    None,
+                    Some(per_col_limit),
+                )
+                .await
+            {
+                for doc in found.documents {
+                    let doc_id = doc.get("_id").cloned().unwrap_or(JsonValue::Null);
+                    combined.push(serde_json::json!({
+                        "source": "collection_poll",
+                        "opType": "snapshot",
+                        "ns": format!("{db}.{}", info.name),
+                        "documentKey": { "_id": doc_id },
+                        "fullDocument": doc,
+                    }));
+                    if combined.len() >= eff_limit as usize {
+                        return Ok(combined);
+                    }
+                }
+            }
+        }
+        Ok(combined)
+    }
+}
+
+fn escape_mongo_regex_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn parse_optional_json_doc(raw: Option<&str>, label: &str) -> CoreResult<Option<BsonDoc>> {
@@ -2511,5 +2965,89 @@ mod tests {
         // Command key MUST be placed first regardless of alphabetical JSON key order
         assert_eq!(d3.fields[0].0, "ping");
         assert_eq!(d3.get_str("$db"), Some("test"));
+    }
+
+    #[test]
+    fn test_parse_mongo_srv_and_multi_seed_failover_parsing() {
+        let mut base = DirectConfig {
+            db_type: pacer_core::DbEngineType::MongoDb,
+            host: None,
+            port: None,
+            database: None,
+            jdbc_url: "mongodb+srv://app:secret@cluster0.demo.mongodb.net/analytics?authSource=admin&replicaSet=atlas-rs0".to_string(),
+            driver_ref: None,
+            driver_class: None,
+            username: Some("app".to_string()),
+            driver_properties: BTreeMap::new(),
+            ssh: None,
+            ssl: None,
+            read_only: false,
+            schema_pattern: None,
+            object_filter: None,
+            options: None,
+            connection_type: None,
+            auth_type: None,
+            password_save_mode: None,
+            socket_path: None,
+            has_saved_password: false,
+            driver_override_mode: None,
+            external_driver_jar: None,
+            external_driver_class: None,
+            odbc_driver_name: None,
+            odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
+        };
+
+        let srv = parse_mongo_connection_seeds(&base);
+        assert!(srv.is_srv);
+        assert!(srv.use_tls);
+        assert_eq!(srv.default_db, "analytics");
+        assert_eq!(srv.auth_source, "admin");
+        assert_eq!(srv.replica_set.as_deref(), Some("atlas-rs0"));
+        assert_eq!(srv.seeds, vec![("cluster0.demo.mongodb.net".to_string(), 27017)]);
+
+        // Multi-seed comma-separated hosts with tls=false
+        base.jdbc_url =
+            "mongodb://node1.internal:27017,node2.internal:27018,node3.internal/orders?replicaSet=rs1&tls=false"
+                .to_string();
+        let multi = parse_mongo_connection_seeds(&base);
+        assert!(!multi.is_srv);
+        assert!(!multi.use_tls);
+        assert_eq!(multi.default_db, "orders");
+        assert_eq!(multi.replica_set.as_deref(), Some("rs1"));
+        assert_eq!(
+            multi.seeds,
+            vec![
+                ("node1.internal".to_string(), 27017),
+                ("node2.internal".to_string(), 27018),
+                ("node3.internal".to_string(), 27017),
+            ]
+        );
+
+        // Parse both dig and Windows nslookup SRV output formats
+        let dig_out = "10 5 27017 shard-b.demo.net.\n0 0 27017 shard-a.demo.net.\n";
+        let dig_hosts = parse_srv_lookup_output(dig_out);
+        assert_eq!(
+            dig_hosts,
+            vec![
+                ("shard-a.demo.net".to_string(), 27017),
+                ("shard-b.demo.net".to_string(), 27017),
+            ]
+        );
+
+        let nslookup_out = "priority = 5\nweight = 0\nport = 27017\nsvr hostname = m2.demo.net\npriority = 1\nweight = 0\nport = 27018\nsvr hostname = m1.demo.net\n";
+        let win_hosts = parse_srv_lookup_output(nslookup_out);
+        assert_eq!(
+            win_hosts,
+            vec![
+                ("m1.demo.net".to_string(), 27018),
+                ("m2.demo.net".to_string(), 27017),
+            ]
+        );
     }
 }

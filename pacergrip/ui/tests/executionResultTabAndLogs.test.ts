@@ -102,7 +102,7 @@ test('Selected SQL execution splits multi-statement selections and guards concur
   );
   assert.match(
     app,
-    /async function runActiveEditor\(runAll: boolean\)\s*\{\s*if\s*\(queryExecuting\.value\)/,
-    'runActiveEditor must prevent overlapping duplicate execution',
+    /async function runActiveEditor\(runAll: boolean\)\s*\{[\s\S]{0,140}if\s*\((?:queryExecuting\.value|isTabExecuting\(tab\.id\))\)/,
+    'runActiveEditor must prevent overlapping duplicate execution in the same tab',
   );
 });

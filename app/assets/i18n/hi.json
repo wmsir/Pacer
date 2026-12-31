@@ -51,5 +51,15 @@
   "demoBadge": "DEMO मोड",
   "versionLabel": "वर्तमान संस्करण",
   "privacyPolicy": "गोपनीयता नीति",
-  "termsOfService": "उपयोगकर्ता अनुबंध"
+  "termsOfService": "उपयोगकर्ता अनुबंध",
+  "navOnCall": "आपातकाल",
+  "oncallTitle": "ऑन-कॉल आपातकालीन कंसोल",
+  "oncallTabSessions": "सक्रिय व अवरुद्ध सत्र",
+  "oncallTabSlowSql": "धीमे SQL व इंडेक्स सलाहकार",
+  "oncallSelectInstance": "लक्ष्य इंस्टेंस चुनें",
+  "oncallKillWithMfa": "MFA सत्यापित कर समाप्त करें",
+  "oncallDiagnoseIndex": "स्मार्ट इंडेक्स निदान",
+  "oncallCopyDdl": "DDL कॉपी करें",
+  "oncallQuickAction": "आपातकालीन संचालन / सत्र समाप्त",
+  "oncallBlockingTag": "अवरुद्ध / लॉक प्रतीक्षा"
 }

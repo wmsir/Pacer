@@ -3,12 +3,19 @@ import { computed, ref, watch } from 'vue';
 import { formatHexDump } from '../utils/commercialTools';
 import { decodeCellToBinaryDownload, parseGeoGeometry } from '../utils/gridPivotTools';
 import { formatSqlLiteral, quoteIdentifier } from '../utils/sqlTools';
+import {
+  inspectCellWhitespace,
+  lookupEnumLabel,
+  parseEnumDictFromComment,
+} from '../utils/virtualFkAndDict';
 import GeoPreviewSvg from './GeoPreviewSvg.vue';
 
 const props = defineProps<{
   visible: boolean;
   columnName: string;
   columnType?: string | null;
+  columnComment?: string | null;
+  enumLabel?: string | null;
   value: unknown;
   row: Record<string, unknown> | null;
   columns: string[];
@@ -24,9 +31,33 @@ const emit = defineEmits<{
 type PreviewMode = 'auto' | 'text' | 'json' | 'hex' | 'geo';
 const mode = ref<PreviewMode>('auto');
 const wrapLines = ref(true);
+const showWhitespaceSymbols = ref(false);
 
 const isNull = computed(() => props.value === null || props.value === undefined);
 const detectedGeo = computed(() => (isNull.value ? null : parseGeoGeometry(props.value)));
+const wsInfo = computed(() => inspectCellWhitespace(props.value));
+
+const resolvedEnumLabel = computed<string | null>(() => {
+  if (props.enumLabel && props.enumLabel.trim()) return props.enumLabel.trim();
+  if (!props.columnComment || isNull.value) return null;
+  const dict = parseEnumDictFromComment(props.columnComment);
+  return lookupEnumLabel(props.value, dict);
+});
+
+const whitespaceDiagnostics = computed<string[]>(() => {
+  const info = wsInfo.value;
+  if (info.isNull) return [];
+  const tags: string[] = [];
+  if (info.isEmptyString) tags.push('空字符串 ""');
+  if (info.leadingSpaces > 0) tags.push(`前导空格 ${info.leadingSpaces}`);
+  if (info.trailingSpaces > 0) tags.push(`尾随空格 ${info.trailingSpaces}`);
+  if (info.hasZeroWidth) tags.push(`零宽字符 ${info.zeroWidthCount}`);
+  if (info.hasTab) tags.push('含 TAB');
+  if (info.crlfCount > 0) tags.push(`CRLF ×${info.crlfCount}`);
+  if (info.lfCount > 0) tags.push(`LF ×${info.lfCount}`);
+  if (info.crCount > 0) tags.push(`CR ×${info.crCount}`);
+  return tags;
+});
 
 const rawText = computed(() => {
   if (isNull.value) return '';
@@ -78,6 +109,9 @@ const displayContent = computed(() => {
   }
   if (effectiveMode.value === 'hex') {
     return formatHexDump(rawText.value);
+  }
+  if (showWhitespaceSymbols.value) {
+    return wsInfo.value.visualPreview;
   }
   return rawText.value;
 });
@@ -178,7 +212,11 @@ function saveCellToLocalFile() {
         <span class="cpd-col-name">{{ columnName || '未选择列' }}</span>
         <span v-if="columnType" class="cpd-type-pill">{{ columnType }}</span>
         <span v-if="isNull" class="cpd-null-pill">NULL</span>
+        <span v-else-if="wsInfo.isEmptyString" class="cpd-empty-pill">"" 空串</span>
         <span v-else class="cpd-meta-len">{{ rawText.length }} 字符 · {{ byteLength }} B</span>
+        <span v-if="resolvedEnumLabel" class="cpd-enum-pill" title="来自列注释或自定义字典的枚举译文">
+          译文: {{ resolvedEnumLabel }}
+        </span>
       </div>
       <button type="button" class="cpd-close-btn" aria-label="关闭预览抽屉" @click="emit('close')">
         ×
@@ -219,10 +257,23 @@ function saveCellToLocalFile() {
           空间地图{{ detectedGeo ? ' ●' : '' }}
         </button>
       </div>
-      <label class="cpd-wrap-toggle">
-        <input v-model="wrapLines" type="checkbox" />
-        <span>自动换行</span>
-      </label>
+      <div class="cpd-toolbar-toggles">
+        <label v-if="effectiveMode === 'text' && !isNull" class="cpd-wrap-toggle" title="可视化空格、制表符、换行与零宽字符">
+          <input v-model="showWhitespaceSymbols" type="checkbox" />
+          <span>显影空白</span>
+        </label>
+        <label class="cpd-wrap-toggle">
+          <input v-model="wrapLines" type="checkbox" />
+          <span>自动换行</span>
+        </label>
+      </div>
+    </div>
+
+    <div v-if="whitespaceDiagnostics.length > 0" class="cpd-ws-diag-bar">
+      <span class="cpd-ws-diag-title">不可见字符诊断</span>
+      <span v-for="tag in whitespaceDiagnostics" :key="tag" class="cpd-ws-diag-pill">
+        {{ tag }}
+      </span>
     </div>
 
     <div class="cpd-body">
@@ -311,6 +362,56 @@ function saveCellToLocalFile() {
   background: var(--test-bg);
   color: var(--test);
   font-weight: 600;
+}
+
+.cpd-empty-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.cpd-enum-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cpd-toolbar-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cpd-ws-diag-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.cpd-ws-diag-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #d97706;
+}
+
+.cpd-ws-diag-pill {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--text-primary);
 }
 
 .cpd-close-btn {

@@ -51,5 +51,15 @@
   "demoBadge": "DEMO Modu",
   "versionLabel": "Mevcut Sürüm",
   "privacyPolicy": "Gizlilik Politikası",
-  "termsOfService": "Kullanıcı Sözleşmesi"
+  "termsOfService": "Kullanıcı Sözleşmesi",
+  "navOnCall": "Nöbet",
+  "oncallTitle": "Acil Müdahale Konsolu",
+  "oncallTabSessions": "Aktif ve Kilitli Oturumlar",
+  "oncallTabSlowSql": "Yavaş SQL ve İndeks Önerisi",
+  "oncallSelectInstance": "Hedef Örneği Seçin",
+  "oncallKillWithMfa": "MFA Doğrula ve Sonlandır",
+  "oncallDiagnoseIndex": "Akıllı İndeks Analizi",
+  "oncallCopyDdl": "DDL Kopyala",
+  "oncallQuickAction": "Acil İşlem / Oturum Sonlandır",
+  "oncallBlockingTag": "Engelli / Kilit Bekliyor"
 }

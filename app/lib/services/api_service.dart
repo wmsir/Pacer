@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/compliance_models.dart';
+import '../models/oncall_ops_models.dart';
 import 'fwpt_telemetry_service.dart';
 
 export '../models/compliance_models.dart'
@@ -474,6 +475,93 @@ class ApiService {
       return BreakGlassRecord.fromJson(Map<String, dynamic>.from(resp));
     }
     throw const ApiException(code: 'A0500', message: '提交事后补审返回格式异常');
+  }
+
+  // =========================================================================
+  // P5 值班应急运维：活跃/阻塞会话查杀（MFA Step-Up）与慢 SQL 智能索引诊断
+  // =========================================================================
+
+  /// 查询目标实例当前活跃及阻塞会话列表
+  Future<List<DbSessionItem>> fetchInstanceSessions(int instanceId) async {
+    final resp = await get('/api/v1/instance/$instanceId/sessions');
+    if (resp is List) {
+      return resp
+          .whereType<Map>()
+          .map((item) => DbSessionItem.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    if (resp is Map && resp['data'] is List) {
+      return (resp['data'] as List)
+          .whereType<Map>()
+          .map((item) => DbSessionItem.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    return [];
+  }
+
+  /// 携带二次身份核验令牌 (X-Pacer-Step-Up) 强杀指定数据库会话进程
+  Future<void> killInstanceSession(
+    int instanceId,
+    int sessionId, {
+    String? stepUpToken,
+  }) async {
+    final headers = (stepUpToken != null && stepUpToken.trim().isNotEmpty)
+        ? {stepUpHeaderName: stepUpToken.trim()}
+        : null;
+    await post(
+      '/api/v1/instance/$instanceId/sessions/$sessionId/kill',
+      const {},
+      extraHeaders: headers,
+    );
+  }
+
+  /// 查询目标实例 Top 慢查询指纹与耗时排行
+  Future<List<SlowQueryItem>> fetchSlowQueries(
+    int instanceId, {
+    String? dbName,
+    int limit = 30,
+  }) async {
+    final params = <String>[
+      'instanceId=$instanceId',
+      'limit=$limit',
+    ];
+    if (dbName != null && dbName.trim().isNotEmpty) {
+      params.add('dbName=${Uri.encodeQueryComponent(dbName.trim())}');
+    }
+    final resp = await get('/api/v1/slow-query/analyze?${params.join('&')}');
+    if (resp is Map && resp['items'] is List) {
+      return (resp['items'] as List)
+          .whereType<Map>()
+          .map((item) => SlowQueryItem.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    if (resp is List) {
+      return resp
+          .whereType<Map>()
+          .map((item) => SlowQueryItem.fromJson(Map<String, dynamic>.from(item)))
+          .toList();
+    }
+    return [];
+  }
+
+  /// 调用智能基数感知索引建议引擎生成可执行 CREATE INDEX DDL
+  Future<IndexAdvisorResult> analyzeSlowQueryIndex(
+    int instanceId,
+    String sqlText, {
+    String? dbName,
+  }) async {
+    final payload = <String, dynamic>{
+      'instanceId': instanceId,
+      'sqlText': sqlText,
+    };
+    if (dbName != null && dbName.trim().isNotEmpty) {
+      payload['dbName'] = dbName.trim();
+    }
+    final resp = await post('/api/v1/slow-query/index-advisor', payload);
+    if (resp is Map) {
+      return IndexAdvisorResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '智能索引诊断返回格式异常');
   }
 }
 

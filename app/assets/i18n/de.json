@@ -51,5 +51,15 @@
   "demoBadge": "DEMO-Modus",
   "versionLabel": "Aktuelle Version",
   "privacyPolicy": "Datenschutzerklärung",
-  "termsOfService": "Nutzungsbedingungen"
+  "termsOfService": "Nutzungsbedingungen",
+  "navOnCall": "Bereitschaft",
+  "oncallTitle": "Notfall-Betriebskonsole",
+  "oncallTabSessions": "Aktive & blockierte Sitzungen",
+  "oncallTabSlowSql": "Langsame SQL & Indexberater",
+  "oncallSelectInstance": "Zielinstanz auswählen",
+  "oncallKillWithMfa": "MFA prüfen & beenden",
+  "oncallDiagnoseIndex": "Index-Diagnose",
+  "oncallCopyDdl": "DDL kopieren",
+  "oncallQuickAction": "Notfall / Sitzungen beenden",
+  "oncallBlockingTag": "Blockiert / Sperre"
 }

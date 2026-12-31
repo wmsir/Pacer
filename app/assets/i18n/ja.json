@@ -51,5 +51,15 @@
   "demoBadge": "DEMO モード",
   "versionLabel": "現在のバージョン",
   "privacyPolicy": "プライバシーポリシー",
-  "termsOfService": "利用規約"
+  "termsOfService": "利用規約",
+  "navOnCall": "緊急対応",
+  "oncallTitle": "オンコール緊急運用コンソール",
+  "oncallTabSessions": "稼働・ブロック中セッション",
+  "oncallTabSlowSql": "スローSQLとインデックス提案",
+  "oncallSelectInstance": "対象インスタンスを選択",
+  "oncallKillWithMfa": "MFA認証して強制終了",
+  "oncallDiagnoseIndex": "スマートインデックス診断",
+  "oncallCopyDdl": "DDLをコピー",
+  "oncallQuickAction": "緊急運用 / セッション終了",
+  "oncallBlockingTag": "ブロック / ロック待機"
 }

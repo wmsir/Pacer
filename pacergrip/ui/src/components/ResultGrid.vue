@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   getCoreRowModel,
   getSortedRowModel,
@@ -15,6 +15,7 @@ import CellPreviewDrawer from './CellPreviewDrawer.vue';
 import EditCommitBar from './EditCommitBar.vue';
 import QueryHistoryPanel from './QueryHistoryPanel.vue';
 import ResultCompareModal from './ResultCompareModal.vue';
+import VirtualFkDictModal from './VirtualFkDictModal.vue';
 import { useGridEditStore } from '../stores/gridEditStore';
 import {
   executeSql,
@@ -57,7 +58,6 @@ import {
   buildChartDataFromRows,
   computeFixedVirtualRange,
   computeGridColumnWidths,
-  computeVariableVirtualRange,
   decodeUnixTimestampHint,
   detectChartColumns,
   downloadTextFile,
@@ -111,6 +111,31 @@ import {
   type DataBarMetric,
   type PivotAggOp,
 } from '../utils/gridPivotTools';
+import {
+  VIRTUAL_FK_DICT_UPDATED_EVENT,
+  computeHorizontalColumnWindow,
+  estimateColumnAutoFitWidth,
+  evaluateConditionalFormats,
+  exportRowsAsCode,
+  inspectCellWhitespace,
+  loadColumnEnumDictOverrides,
+  loadVirtualFkRules,
+  lookupEnumLabel,
+  resolveChildRelationsForTable,
+  resolveColumnEnumDict,
+  resolveParentFkForColumn,
+  sortRowsMultiColumn,
+  type CellWhitespaceInfo,
+  type ChildTableRelation,
+  type CodeExportKind,
+  type ColumnEnumDictOverride,
+  type ConditionalFormatColor,
+  type ConditionalFormatOp,
+  type ConditionalFormatRule,
+  type EnumDictEntry,
+  type MultiSortSpec,
+  type VirtualFkRule,
+} from '../utils/virtualFkAndDict';
 
 export interface ResultTabItem {
   id: string;
@@ -199,6 +224,7 @@ const props = defineProps<{
   minimized?: boolean;
   maximized?: boolean;
   toggleShortcutHint?: string;
+  allForeignKeysByKey?: Record<string, ForeignKeyMeta[]>;
 }>();
 
 const emit = defineEmits<{
@@ -234,6 +260,7 @@ const emit = defineEmits<{
   (e: 'server-count-rows', tab: ResultTabItem): void;
   (e: 'jump-foreign-key', tab: ResultTabItem, fk: ForeignKeyMeta, cellValue: unknown): void;
   (e: 'open-data-diff', tab: ResultTabItem): void;
+  (e: 'open-virtual-fk-modal'): void;
   (e: 'export-full-query', tab: ResultTabItem, format: 'xlsx' | 'csv' | 'json'): void;
   (e: 'toggle-history-pin', entry: QueryHistoryEntry): void;
   (e: 'delete-history-entry', entry: QueryHistoryEntry): void;
@@ -244,6 +271,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const currentInstance = getCurrentInstance();
 
 // ==================== Grid State ====================
 const panelRootRef = ref<HTMLDivElement | null>(null);
@@ -266,8 +294,14 @@ watch(filterText, (next) => {
 });
 const serverWhereInput = ref('');
 const serverOrderByInput = ref('');
-const sortCol = ref<string | null>(null);
-const sortDir = ref<'asc' | 'desc'>('asc');
+const sortSpecs = ref<MultiSortSpec[]>([]);
+const sortBadgeMap = computed(() => {
+  const m = new Map<string, { order: number; dir: 'asc' | 'desc' }>();
+  sortSpecs.value.forEach((s, idx) => {
+    m.set(s.col, { order: idx + 1, dir: s.dir });
+  });
+  return m;
+});
 const transposeMode = ref(false);
 const recordFieldFilter = ref('');
 const visualExplainMode = ref(false);
@@ -287,6 +321,50 @@ const valueViewerDraft = ref<string>('');
 const selectedRowIndices = ref<number[]>([]);
 const lastClickedDisplayIdx = ref<number | null>(null);
 const pinnedColsByTab = reactive<Record<string, string[]>>({});
+const pinnedRightColsByTab = reactive<Record<string, string[]>>({});
+
+// ==================== Pro v2: Virtual FK, Enum Dict, Master-Detail, Conditional Formatting, Whitespace ====================
+const virtualFkRules = ref<VirtualFkRule[]>(loadVirtualFkRules());
+const enumDictOverrides = ref<ColumnEnumDictOverride[]>(loadColumnEnumDictOverrides());
+const showLocalVirtualFkModal = ref(false);
+const enumDictUserToggle = ref<boolean | null>(null);
+const showWhitespaceMode = ref(false);
+const showCondFormatPopover = ref(false);
+const showCellCodeSubmenu = ref(false);
+
+const conditionalFormatRules = ref<ConditionalFormatRule[]>([]);
+const newCfCol = ref('');
+const newCfOp = ref<ConditionalFormatOp>('=');
+const newCfVal = ref('');
+const newCfScope = ref<'cell' | 'row'>('cell');
+const newCfColor = ref<ConditionalFormatColor>('amber');
+
+const masterDetailOpen = ref(false);
+const masterDetailSelectedRelKey = ref('');
+const masterDetailLoading = ref(false);
+const masterDetailError = ref<string | null>(null);
+const masterDetailColumns = ref<string[]>([]);
+const masterDetailRows = ref<Record<string, unknown>[]>([]);
+const masterDetailDurationMs = ref(0);
+const masterDetailLastSql = ref('');
+let masterDetailReqSeq = 0;
+let masterDetailDebounceTimer: number | null = null;
+
+function reloadVirtualFkAndDicts() {
+  virtualFkRules.value = loadVirtualFkRules();
+  enumDictOverrides.value = loadColumnEnumDictOverrides();
+}
+
+function openVirtualFkModal() {
+  const vProps = currentInstance?.vnode.props as Record<string, unknown> | null | undefined;
+  const hasParentHandler = Boolean(
+    vProps && (vProps.onOpenVirtualFkModal || vProps['onOpen-virtual-fk-modal']),
+  );
+  emit('open-virtual-fk-modal');
+  if (!hasParentHandler) {
+    showLocalVirtualFkModal.value = true;
+  }
+}
 
 interface FloatingCellEditorState {
   isInserted: boolean;
@@ -509,6 +587,9 @@ function pruneTabState(validTabIds: string[]) {
   for (const key of Object.keys(pinnedColsByTab)) {
     if (!valid.has(key)) delete pinnedColsByTab[key];
   }
+  for (const key of Object.keys(pinnedRightColsByTab)) {
+    if (!valid.has(key)) delete pinnedRightColsByTab[key];
+  }
   for (const key of Object.keys(watchPrevRowsByTab)) {
     if (!valid.has(key)) delete watchPrevRowsByTab[key];
   }
@@ -686,8 +767,24 @@ const currentPinnedCols = computed(() => {
 
 const pinnedColumnsSet = computed(() => new Set(currentPinnedCols.value));
 
+const currentPinnedRightCols = computed(() => {
+  const res = currentResult.value;
+  if (!res) return [];
+  const visSet = new Set(visibleColumns.value);
+  const leftSet = pinnedColumnsSet.value;
+  return (pinnedRightColsByTab[res.id] ?? []).filter((c) => visSet.has(c) && !leftSet.has(c));
+});
+
+const pinnedRightColumnsSet = computed(() => new Set(currentPinnedRightCols.value));
+
+const totalPinnedColCount = computed(
+  () => currentPinnedCols.value.length + currentPinnedRightCols.value.length,
+);
+
 const scrollableColumns = computed(() =>
-  visibleColumns.value.filter((c) => !pinnedColumnsSet.value.has(c)),
+  visibleColumns.value.filter(
+    (c) => !pinnedColumnsSet.value.has(c) && !pinnedRightColumnsSet.value.has(c),
+  ),
 );
 
 const fkByColMap = computed(() => {
@@ -701,29 +798,409 @@ const fkByColMap = computed(() => {
 });
 
 function getFkForCol(col: string): ForeignKeyMeta | undefined {
-  return fkByColMap.value.get(col.toLowerCase());
+  const phys = fkByColMap.value.get(col.toLowerCase());
+  if (phys) return phys;
+  const res = currentResult.value;
+  if (!res || virtualFkRules.value.length === 0) return undefined;
+  const resolved = resolveParentFkForColumn(
+    effectiveTargetTable.value || res.sourceTable || '',
+    col,
+    [],
+    virtualFkRules.value,
+  );
+  if (!resolved || resolved.origin !== 'virtual') return undefined;
+  return {
+    name: resolved.name,
+    columnName: resolved.columnName,
+    referencedTable: resolved.referencedTable,
+    referencedColumn: resolved.referencedColumn,
+  };
+}
+
+function pinColumnLeft(col: string) {
+  const res = currentResult.value;
+  if (!res || !col) return;
+  const rightList = pinnedRightColsByTab[res.id] ?? [];
+  if (rightList.includes(col)) {
+    pinnedRightColsByTab[res.id] = rightList.filter((c) => c !== col);
+  }
+  const leftList = [...(pinnedColsByTab[res.id] ?? [])];
+  if (!leftList.includes(col)) {
+    leftList.push(col);
+    pinnedColsByTab[res.id] = leftList;
+  }
+  emit('notify', `已固定列 [${col}] 到左侧`);
+}
+
+function pinColumnRight(col: string) {
+  const res = currentResult.value;
+  if (!res || !col) return;
+  const leftList = pinnedColsByTab[res.id] ?? [];
+  if (leftList.includes(col)) {
+    pinnedColsByTab[res.id] = leftList.filter((c) => c !== col);
+  }
+  const rightList = [...(pinnedRightColsByTab[res.id] ?? [])];
+  if (!rightList.includes(col)) {
+    rightList.push(col);
+    pinnedRightColsByTab[res.id] = rightList;
+  }
+  emit('notify', `已固定列 [${col}] 到右侧`);
+}
+
+function unpinColumn(col: string) {
+  const res = currentResult.value;
+  if (!res || !col) return;
+  const leftList = pinnedColsByTab[res.id] ?? [];
+  const rightList = pinnedRightColsByTab[res.id] ?? [];
+  let changed = false;
+  if (leftList.includes(col)) {
+    pinnedColsByTab[res.id] = leftList.filter((c) => c !== col);
+    changed = true;
+  }
+  if (rightList.includes(col)) {
+    pinnedRightColsByTab[res.id] = rightList.filter((c) => c !== col);
+    changed = true;
+  }
+  if (changed) {
+    emit('notify', `已取消固定列 [${col}]`);
+  }
 }
 
 function togglePinColumn(col: string) {
   const res = currentResult.value;
   if (!res || !col) return;
-  const list = [...(pinnedColsByTab[res.id] ?? [])];
-  const idx = list.indexOf(col);
-  if (idx >= 0) {
-    list.splice(idx, 1);
-    emit('notify', `已取消固定列 [${col}]`);
+  if (pinnedColumnsSet.value.has(col) || pinnedRightColumnsSet.value.has(col)) {
+    unpinColumn(col);
   } else {
-    list.push(col);
-    emit('notify', `已固定列 [${col}] 到左侧`);
+    pinColumnLeft(col);
   }
-  pinnedColsByTab[res.id] = list;
 }
 
 function clearPinnedColumns() {
   const res = currentResult.value;
   if (!res) return;
   delete pinnedColsByTab[res.id];
+  delete pinnedRightColsByTab[res.id];
 }
+
+// ==================== Enum Dictionary, Conditional Formatting, Whitespace & Master-Detail ====================
+const columnEnumDictMap = computed<Record<string, EnumDictEntry[]>>(() => {
+  const res = currentResult.value;
+  if (!res) return {};
+  const tbl = effectiveTargetTable.value || res.sourceTable || '';
+  const metaMap = new Map<string, ColumnMeta>();
+  for (const m of res.columnMeta ?? []) {
+    metaMap.set(m.name.toLowerCase(), m);
+  }
+  const out: Record<string, EnumDictEntry[]> = {};
+  for (const col of res.columns) {
+    const meta = metaMap.get(col.toLowerCase());
+    const dict = resolveColumnEnumDict(tbl, col, meta?.comment, enumDictOverrides.value);
+    if (dict.length > 0) {
+      out[col] = dict;
+    }
+  }
+  return out;
+});
+
+const enumDictColCount = computed(() => Object.keys(columnEnumDictMap.value).length);
+const hasAnyEnumDict = computed(() => enumDictColCount.value > 0);
+const showEnumDictBadges = computed(() =>
+  enumDictUserToggle.value !== null ? enumDictUserToggle.value : hasAnyEnumDict.value,
+);
+
+function toggleEnumDictBadges() {
+  enumDictUserToggle.value = !showEnumDictBadges.value;
+}
+
+function getEnumLabelAlways(col: string, val: unknown): string | null {
+  const dict = columnEnumDictMap.value[col];
+  if (!dict || dict.length === 0) return null;
+  return lookupEnumLabel(val, dict);
+}
+
+function getEnumLabelForCell(col: string, val: unknown): string | null {
+  if (!showEnumDictBadges.value) return null;
+  return getEnumLabelAlways(col, val);
+}
+
+const enabledCondFormatRules = computed(() =>
+  conditionalFormatRules.value.filter((r) => r.enabled),
+);
+
+function addConditionalFormatRule() {
+  const res = currentResult.value;
+  const col = newCfCol.value || res?.columns[0] || '';
+  if (!col) return;
+  conditionalFormatRules.value.push({
+    id: `cfmt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    column: col,
+    op: newCfOp.value,
+    value: newCfVal.value,
+    scope: newCfScope.value,
+    color: newCfColor.value,
+    enabled: true,
+  });
+  newCfVal.value = '';
+}
+
+function toggleConditionalFormatRule(id: string) {
+  conditionalFormatRules.value = conditionalFormatRules.value.map((r) =>
+    r.id === id ? { ...r, enabled: !r.enabled } : r,
+  );
+}
+
+function removeConditionalFormatRule(id: string) {
+  conditionalFormatRules.value = conditionalFormatRules.value.filter((r) => r.id !== id);
+}
+
+function clearConditionalFormatRules() {
+  conditionalFormatRules.value = [];
+}
+
+function getCellCondFormatClass(row: Record<string, unknown>, col: string, val: unknown): string {
+  const rules = enabledCondFormatRules.value;
+  if (rules.length === 0) return '';
+  const hit = evaluateConditionalFormats(rules, row, col, val);
+  return hit ? `cf-${hit.scope}-${hit.color}` : '';
+}
+
+function getCellWhitespace(val: unknown): CellWhitespaceInfo | null {
+  if (!showWhitespaceMode.value) return null;
+  return inspectCellWhitespace(val);
+}
+
+function formatWhitespaceHint(ws: CellWhitespaceInfo): string {
+  const bits: string[] = [];
+  if (ws.isEmptyString) bits.push('空字符串 ""');
+  if (ws.leadingSpaces > 0) bits.push(`前导空格 ${ws.leadingSpaces}`);
+  if (ws.trailingSpaces > 0) bits.push(`尾随空格 ${ws.trailingSpaces}`);
+  if (ws.hasTab) bits.push('含 TAB');
+  if (ws.hasNewline) bits.push(`换行 ${ws.crlfCount + ws.lfCount + ws.crCount}`);
+  if (ws.hasZeroWidth) bits.push(`零宽字符 ${ws.zeroWidthCount}`);
+  return bits.join(' · ');
+}
+
+const scopedAllForeignKeys = computed<Record<string, ForeignKeyMeta[]>>(() => {
+  const all = props.allForeignKeysByKey;
+  const res = currentResult.value;
+  if (!all || !res) return {};
+  const out: Record<string, ForeignKeyMeta[]> = {};
+  const profPrefix = `${res.profileId}:`;
+  const profDbPrefix = res.dbName ? `${res.profileId}:${res.dbName}:` : '';
+  const profDbPrefix2 = res.dbName ? `${res.profileId}::${res.dbName}::` : '';
+  for (const [k, list] of Object.entries(all)) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    const isScopedKey = k.includes(':');
+    if (isScopedKey) {
+      if (
+        (profDbPrefix && k.startsWith(profDbPrefix)) ||
+        (profDbPrefix2 && k.startsWith(profDbPrefix2)) ||
+        (!res.dbName && k.startsWith(profPrefix))
+      ) {
+        out[k] = list;
+      }
+    } else {
+      out[k] = list;
+    }
+  }
+  return out;
+});
+
+const childRelations = computed<ChildTableRelation[]>(() => {
+  const res = currentResult.value;
+  if (!res) return [];
+  const masterTable = (effectiveTargetTable.value || res.sourceTable || '').trim();
+  if (!masterTable) return [];
+  return resolveChildRelationsForTable(
+    masterTable,
+    res.availableTables ?? [],
+    scopedAllForeignKeys.value,
+    virtualFkRules.value,
+  );
+});
+
+function childRelKey(rel: ChildTableRelation): string {
+  return `${rel.childTable}|${rel.childColumn}|${rel.masterColumn}`;
+}
+
+const activeChildRelation = computed<ChildTableRelation | null>(() => {
+  const list = childRelations.value;
+  if (list.length === 0) return null;
+  if (masterDetailSelectedRelKey.value) {
+    const matched = list.find((r) => childRelKey(r) === masterDetailSelectedRelKey.value);
+    if (matched) return matched;
+  }
+  return list[0];
+});
+
+const activeMasterRowObj = computed<Record<string, unknown> | null>(() => {
+  const res = currentResult.value;
+  if (!res) return null;
+  if (selectedIsInserted.value) {
+    return activeDraft.value?.inserted[selectedRowOrigIdx.value] ?? null;
+  }
+  const mods = activeDraft.value?.modified[selectedRowOrigIdx.value];
+  const orig = res.rows[selectedRowOrigIdx.value] ?? displayedRows.value[0]?.row ?? null;
+  if (!orig) return null;
+  return mods ? { ...orig, ...mods } : orig;
+});
+
+const activeMasterJoinValue = computed<unknown>(() => {
+  const rel = activeChildRelation.value;
+  const row = activeMasterRowObj.value;
+  if (!rel || !row) return undefined;
+  if (Object.prototype.hasOwnProperty.call(row, rel.masterColumn)) {
+    return row[rel.masterColumn];
+  }
+  const keyLower = rel.masterColumn.toLowerCase();
+  const actualKey = Object.keys(row).find((k) => k.toLowerCase() === keyLower);
+  return actualKey ? row[actualKey] : undefined;
+});
+
+async function runMasterDetailQueryNow() {
+  const res = currentResult.value;
+  const rel = activeChildRelation.value;
+  if (!masterDetailOpen.value || !res || !rel) return;
+
+  const masterVal = activeMasterJoinValue.value;
+  if (masterVal === null || masterVal === undefined) {
+    masterDetailLoading.value = false;
+    masterDetailColumns.value = [];
+    masterDetailRows.value = [];
+    masterDetailError.value = `当前主表记录的关联列 [${rel.masterColumn}] 为空（NULL 或未包含在结果列中）`;
+    return;
+  }
+
+  const qChildCol = quoteIdentifier(rel.childColumn, res.engineKey);
+  const whereClause = `${qChildCol} = ${formatSqlLiteral(masterVal)}`;
+  const sql = buildTablePageQuerySql({
+    dbName: res.dbName || undefined,
+    tableName: rel.childTable,
+    engineKey: res.engineKey,
+    whereClause,
+    limit: 100,
+    offset: 0,
+  });
+
+  masterDetailLastSql.value = sql;
+  masterDetailReqSeq += 1;
+  const mySeq = masterDetailReqSeq;
+  masterDetailLoading.value = true;
+  masterDetailError.value = null;
+
+  try {
+    const collectedRows: Record<string, unknown>[] = [];
+    let cols: string[] = [];
+    const summary = await executeSql(
+      res.profileId,
+      res.dbName || null,
+      sql,
+      100,
+      (chunk: QueryChunk) => {
+        if (mySeq !== masterDetailReqSeq) return;
+        if (cols.length === 0 && chunk.columns?.length) cols = chunk.columns;
+        if (chunk.rows?.length && collectedRows.length < 100) {
+          collectedRows.push(...chunk.rows.slice(0, 100 - collectedRows.length));
+        }
+      },
+      undefined,
+      15,
+      true,
+    );
+    if (mySeq !== masterDetailReqSeq) return;
+    masterDetailDurationMs.value = summary.durationMs;
+    if (!summary.success) {
+      masterDetailColumns.value = [];
+      masterDetailRows.value = [];
+      masterDetailError.value = summary.errorMessage || `查询子表 ${rel.childTable} 失败`;
+      return;
+    }
+    masterDetailColumns.value = cols;
+    masterDetailRows.value = collectedRows;
+  } catch (err) {
+    if (mySeq !== masterDetailReqSeq) return;
+    masterDetailColumns.value = [];
+    masterDetailRows.value = [];
+    masterDetailError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (mySeq === masterDetailReqSeq) {
+      masterDetailLoading.value = false;
+    }
+  }
+}
+
+function scheduleMasterDetailReload(immediate = false) {
+  if (masterDetailDebounceTimer !== null) {
+    window.clearTimeout(masterDetailDebounceTimer);
+    masterDetailDebounceTimer = null;
+  }
+  if (!masterDetailOpen.value) return;
+  if (immediate) {
+    void runMasterDetailQueryNow();
+    return;
+  }
+  masterDetailDebounceTimer = window.setTimeout(() => {
+    masterDetailDebounceTimer = null;
+    void runMasterDetailQueryNow();
+  }, 120);
+}
+
+function openMasterDetailPanel() {
+  masterDetailOpen.value = true;
+  chartMode.value = false;
+  pivotMode.value = false;
+  visualExplainMode.value = false;
+  scheduleMasterDetailReload(true);
+}
+
+function toggleMasterDetailPanel() {
+  if (masterDetailOpen.value) {
+    masterDetailOpen.value = false;
+  } else {
+    openMasterDetailPanel();
+  }
+}
+
+function selectChildRelationTab(rel: ChildTableRelation) {
+  masterDetailSelectedRelKey.value = childRelKey(rel);
+  scheduleMasterDetailReload(true);
+}
+
+function openActiveChildAsFullTab() {
+  const res = currentResult.value;
+  const rel = activeChildRelation.value;
+  const val = activeMasterJoinValue.value;
+  if (!res || !rel) return;
+  if (val === null || val === undefined) {
+    emit('notify', `主表列 [${rel.masterColumn}] 当前值为 NULL，无法跳转到子表`, 'warn');
+    return;
+  }
+  emit(
+    'jump-foreign-key',
+    res,
+    {
+      name: `master_detail_${rel.childTable}`,
+      columnName: rel.masterColumn,
+      referencedTable: rel.childTable,
+      referencedColumn: rel.childColumn,
+    },
+    val,
+  );
+}
+
+watch(
+  () => [
+    masterDetailOpen.value,
+    currentResult.value?.id,
+    selectedRowOrigIdx.value,
+    activeChildRelation.value ? childRelKey(activeChildRelation.value) : '',
+  ],
+  ([isOpen]) => {
+    if (!isOpen) return;
+    scheduleMasterDetailReload(false);
+  },
+);
 
 const isCurrentExplain = computed(() => {
   const res = currentResult.value;
@@ -809,6 +1286,29 @@ function resetColWidth(col: string) {
   delete colWidths[`${res.id}:${col}`];
 }
 
+function autoFitColumnWidth(col: string, silent = false) {
+  const res = currentResult.value;
+  if (!res || !col) return;
+  const sampleValues = displayedRows.value.slice(0, 100).map((item) => item.row[col]);
+  const fitted = estimateColumnAutoFitWidth(col, sampleValues, {
+    comment: headerComment(col),
+    enumDict: showEnumDictBadges.value ? columnEnumDictMap.value[col] : undefined,
+  });
+  colWidths[`${res.id}:${col}`] = fitted;
+  if (!silent) {
+    emit('notify', `已自适应列 [${col}] 宽度 (${fitted}px)`);
+  }
+}
+
+function autoFitAllColumns() {
+  const cols = visibleColumns.value;
+  if (cols.length === 0) return;
+  for (const col of cols) {
+    autoFitColumnWidth(col, true);
+  }
+  emit('notify', `已自适应全部 ${cols.length} 列宽度`);
+}
+
 const effectiveTargetTable = computed(() => {
   const res = currentResult.value;
   if (!res) return '';
@@ -881,18 +1381,8 @@ const displayedRows = computed<IndexedRow[]>(() => {
     );
   }
 
-  if (sortCol.value) {
-    const col = sortCol.value;
-    const dir = sortDir.value === 'asc' ? 1 : -1;
-    list.sort((a, b) => {
-      const av = a.row[col];
-      const bv = b.row[col];
-      if (av === bv) return 0;
-      if (av === null || av === undefined) return 1;
-      if (bv === null || bv === undefined) return -1;
-      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
-      return String(av).localeCompare(String(bv)) * dir;
-    });
+  if (sortSpecs.value.length > 0) {
+    list = sortRowsMultiColumn(list, sortSpecs.value, (item, col) => item.row[col]);
   }
   return list;
 });
@@ -1206,6 +1696,37 @@ const editingColumnFk = computed<ForeignKeyMeta | undefined>(() => {
   const ed = editingCell.value;
   if (!ed) return undefined;
   return getFkForCol(ed.col);
+});
+
+const editingColumnEnumDict = computed<EnumDictEntry[]>(() => {
+  const ed = editingCell.value;
+  if (!ed) return [];
+  return columnEnumDictMap.value[ed.col] ?? [];
+});
+
+const editingEnumMergedOptions = computed<Array<{ code: string; label: string | null }>>(() => {
+  const spec = editingColumnSpec.value;
+  const dict = editingColumnEnumDict.value;
+  if (spec.kind === 'enum' && spec.enumValues.length > 0) {
+    const dictMap = new Map(dict.map((d) => [d.code.toLowerCase(), d.label]));
+    const out: Array<{ code: string; label: string | null }> = [];
+    const seen = new Set<string>();
+    for (const ev of spec.enumValues) {
+      seen.add(ev.toLowerCase());
+      out.push({ code: ev, label: dictMap.get(ev.toLowerCase()) ?? null });
+    }
+    for (const d of dict) {
+      if (!seen.has(d.code.toLowerCase())) {
+        seen.add(d.code.toLowerCase());
+        out.push({ code: d.code, label: d.label });
+      }
+    }
+    return out;
+  }
+  if (dict.length > 0 && spec.kind !== 'set') {
+    return dict.map((d) => ({ code: d.code, label: d.label }));
+  }
+  return [];
 });
 
 const editingDateTimeInputVal = computed(() => {
@@ -2080,6 +2601,7 @@ function revertCurrentDraft() {
 const orderedDisplayCols = computed(() => [
   ...currentPinnedCols.value,
   ...scrollableColumns.value,
+  ...currentPinnedRightCols.value,
 ]);
 
 const colOrderIndexMap = computed(() => {
@@ -2598,6 +3120,11 @@ watch(
     if (!newFilterCol.value || !cols.includes(newFilterCol.value)) {
       newFilterCol.value = cols[0] ?? '';
     }
+    if (!newCfCol.value || !cols.includes(newCfCol.value)) {
+      newCfCol.value = cols[0] ?? '';
+    }
+    sortSpecs.value = [];
+    masterDetailSelectedRelKey.value = '';
   },
 );
 
@@ -2773,25 +3300,61 @@ watch(
   { immediate: true },
 );
 
-function toggleSort(col: string, ev?: MouseEvent) {
-  const res = currentResult.value;
-  if (ev?.shiftKey && res?.sourceTable) {
-    const qCol = quoteIdentifier(col, res.engineKey);
-    const curOrder = serverOrderByInput.value.trim();
-    const isSameAsc = curOrder.toLowerCase() === `${qCol.toLowerCase()} asc`;
-    serverOrderByInput.value = isSameAsc ? `${qCol} DESC` : `${qCol} ASC`;
-    sortCol.value = null;
-    submitServerQuery(0);
-    emit('notify', `已按服务端 ORDER BY ${serverOrderByInput.value} 重新查询`);
+function setSingleSort(col: string | null, dir: 'asc' | 'desc' = 'asc') {
+  if (!col) {
+    sortSpecs.value = [];
     return;
   }
-  if (sortCol.value === col) {
-    if (sortDir.value === 'asc') sortDir.value = 'desc';
-    else sortCol.value = null;
+  sortSpecs.value = [{ col, dir }];
+}
+
+function appendOrToggleMultiSort(col: string) {
+  const next = [...sortSpecs.value];
+  const idx = next.findIndex((s) => s.col === col);
+  if (idx < 0) {
+    next.push({ col, dir: 'asc' });
+  } else if (next[idx].dir === 'asc') {
+    next[idx] = { col, dir: 'desc' };
   } else {
-    sortCol.value = col;
-    sortDir.value = 'asc';
+    next.splice(idx, 1);
   }
+  sortSpecs.value = next;
+  if (next.length > 0) {
+    const desc = next.map((s, i) => `${i + 1}:${s.col}${s.dir === 'asc' ? '↑' : '↓'}`).join(' · ');
+    emit('notify', `多列优先排序：${desc}`);
+  } else {
+    emit('notify', '已清除排序');
+  }
+}
+
+function clearAllSorts() {
+  sortSpecs.value = [];
+}
+
+function toggleSort(col: string, ev?: MouseEvent) {
+  if (ev?.shiftKey) {
+    appendOrToggleMultiSort(col);
+    return;
+  }
+  if (sortSpecs.value.length === 1 && sortSpecs.value[0].col === col) {
+    if (sortSpecs.value[0].dir === 'asc') {
+      sortSpecs.value = [{ col, dir: 'desc' }];
+    } else {
+      sortSpecs.value = [];
+    }
+  } else {
+    sortSpecs.value = [{ col, dir: 'asc' }];
+  }
+}
+
+function applyServerOrderByColumn(col: string, dir: 'ASC' | 'DESC') {
+  const res = currentResult.value;
+  if (!res?.sourceTable) return;
+  const qCol = quoteIdentifier(col, res.engineKey);
+  serverOrderByInput.value = `${qCol} ${dir}`;
+  sortSpecs.value = [];
+  submitServerQuery(0);
+  emit('notify', `已按服务端 ORDER BY ${serverOrderByInput.value} 重新查询`);
 }
 
 function formatCell(val: unknown): string {
@@ -2943,6 +3506,26 @@ function doCopyUpdateSql() {
     toUpdateSql(tableName, target.cols, res.primaryKeys, target.rows, res.engineKey),
     msg,
   );
+}
+
+const CODE_EXPORT_OPTIONS: ReadonlyArray<{ kind: CodeExportKind; label: string }> = [
+  { kind: 'typescript', label: 'TypeScript Interface + Fixture' },
+  { kind: 'java', label: 'Java Record + List.of' },
+  { kind: 'go', label: 'Go Struct + Slice' },
+  { kind: 'python_pandas', label: 'Python Pandas DataFrame' },
+  { kind: 'pytest', label: 'Pytest Fixture' },
+  { kind: 'mybatis', label: 'MyBatis ResultMap XML' },
+];
+
+function doCopyAsCode(kind: CodeExportKind) {
+  const res = currentResult.value;
+  if (!res) return;
+  const target = getCopyTargetSlice();
+  const tableName = effectiveTargetTable.value || res.sourceTable || res.title || 'query_result';
+  const code = exportRowsAsCode(kind, tableName, target.cols, target.rows);
+  const optLabel = CODE_EXPORT_OPTIONS.find((o) => o.kind === kind)?.label ?? kind;
+  const scopeLabel = target.isSelection ? `选区 ${target.rows.length} 行` : `当前 ${target.rows.length} 行`;
+  void copyTextWithNotice(code, `已复制${scopeLabel}为 ${optLabel}`);
 }
 
 function doCopyColumnLines() {
@@ -3099,6 +3682,8 @@ function openCellContextMenu(ev: MouseEvent, origIdx: number, col: string, dispR
   headerCtxMenu.visible = false;
   showColPicker.value = false;
   showExportMenu.value = false;
+  showCondFormatPopover.value = false;
+  showCellCodeSubmenu.value = false;
   const colIdx = colOrderIndexMap.value.get(col);
   const keepRange =
     hasMultiCellRange.value &&
@@ -3217,8 +3802,8 @@ function headerTitle(col: string): string {
     }
     if (meta.comment) parts.push(`注释: ${meta.comment}`);
   }
-  parts.push(t('localSortHint'));
-  parts.push('拖拽 ⋮⋮ 或 Alt+拖拽表头可重排列序 · 右键复制列名/选中整列');
+  parts.push('点击单列排序 · Shift+点击多列优先排序');
+  parts.push('拖拽 ⋮⋮ 或 Alt+拖拽重排列序 · 双击右边框自适应列宽 · 右键固定左右/复制列名');
   return parts.join('\n');
 }
 
@@ -3306,6 +3891,14 @@ function handleGridKeydown(ev: KeyboardEvent) {
       selectedRowOrigIdx.value = rows[0].origIdx;
       selectedColName.value = cols[0];
       syncValueViewerDraft();
+    }
+    return;
+  }
+
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === 'ArrowDown') {
+    if (currentResult.value) {
+      ev.preventDefault();
+      openMasterDetailPanel();
     }
     return;
   }
@@ -3802,7 +4395,7 @@ const viewportHeight = ref(360);
 const viewportWidth = ref(1100);
 
 const VIRTUAL_ROW_HEIGHT = 30;
-const COL_VIRTUAL_THRESHOLD = 20;
+const COL_VIRTUAL_THRESHOLD = 40;
 
 let scrollRafId: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
@@ -3858,6 +4451,8 @@ onMounted(() => {
   syncViewportDimensions();
   window.addEventListener('mouseup', finishGlobalGridDrags);
   window.addEventListener('keydown', handleWindowKeydown);
+  window.addEventListener(VIRTUAL_FK_DICT_UPDATED_EVENT, reloadVirtualFkAndDicts);
+  window.addEventListener('storage', reloadVirtualFkAndDicts);
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
       syncViewportDimensions();
@@ -3901,8 +4496,14 @@ onBeforeUnmount(() => {
     window.clearTimeout(savedFlashTimer);
     savedFlashTimer = null;
   }
+  if (masterDetailDebounceTimer !== null) {
+    window.clearTimeout(masterDetailDebounceTimer);
+    masterDetailDebounceTimer = null;
+  }
   window.removeEventListener('mouseup', finishGlobalGridDrags);
   window.removeEventListener('keydown', handleWindowKeydown);
+  window.removeEventListener(VIRTUAL_FK_DICT_UPDATED_EVENT, reloadVirtualFkAndDicts);
+  window.removeEventListener('storage', reloadVirtualFkAndDicts);
   reorderMouseMoveCleanup?.();
   activeColResizeCleanup?.();
   resizeObserver?.disconnect();
@@ -3967,6 +4568,31 @@ const pinnedColItems = computed(() => {
 
 const pinnedTotalWidth = computed(() =>
   pinnedColItems.value.reduce((sum, it) => sum + it.width, 0),
+);
+
+const pinnedRightWidthsPx = computed(() =>
+  computeGridColumnWidths(
+    currentPinnedRightCols.value,
+    currentResult.value?.rows ?? [],
+    currentColWidthOverrides.value,
+  ),
+);
+
+const pinnedRightColItems = computed(() => {
+  const cols = currentPinnedRightCols.value;
+  const widths = pinnedRightWidthsPx.value;
+  const items: Array<{ col: string; width: number; right: number }> = new Array(cols.length);
+  let rightOffset = 0;
+  for (let i = cols.length - 1; i >= 0; i -= 1) {
+    const width = widths[i] ?? 130;
+    items[i] = { col: cols[i], width, right: rightOffset };
+    rightOffset += width;
+  }
+  return items;
+});
+
+const pinnedRightTotalWidth = computed(() =>
+  pinnedRightColItems.value.reduce((sum, it) => sum + it.width, 0),
 );
 
 const scrollableColWidthsPx = computed(() =>
@@ -4111,16 +4737,6 @@ const tanstackRowVirtualizer = useVirtualizer(
   })),
 );
 
-const tanstackColVirtualizer = useVirtualizer(
-  computed(() => ({
-    horizontal: true,
-    count: scrollableColumns.value.length,
-    getScrollElement: () => gridScrollRef.value,
-    estimateSize: (index: number) => scrollableColWidthsPx.value[index] ?? 130,
-    overscan: 5,
-  })),
-);
-
 const rowWindow = computed(() => {
   const vItems = tanstackRowVirtualizer.value.getVirtualItems();
   if (vItems.length > 0 && displayedRows.value.length > 0) {
@@ -4144,27 +4760,28 @@ const renderedRows = computed(() =>
   displayedRows.value.slice(rowWindow.value.start, rowWindow.value.end),
 );
 
+const isWideColumnVirtualActive = computed(
+  () => scrollableColumns.value.length >= COL_VIRTUAL_THRESHOLD,
+);
+
 const colWindow = computed(() => {
   const widths = scrollableColWidthsPx.value;
-  if (scrollableColumns.value.length <= COL_VIRTUAL_THRESHOLD) {
+  if (scrollableColumns.value.length < COL_VIRTUAL_THRESHOLD) {
     const totalSize = widths.reduce((sum, w) => sum + w, 0);
     return { start: 0, end: widths.length, beforeSize: 0, afterSize: 0, totalSize };
   }
-  const vCols = tanstackColVirtualizer.value.getVirtualItems();
-  if (vCols.length > 0) {
-    const start = vCols[0].index;
-    const end = Math.min(widths.length, vCols[vCols.length - 1].index + 1);
-    const totalSize = tanstackColVirtualizer.value.getTotalSize();
-    const beforeSize = vCols[0].start;
-    const afterSize = Math.max(0, totalSize - vCols[vCols.length - 1].end);
-    return { start, end, beforeSize, afterSize, totalSize };
-  }
-  return computeVariableVirtualRange(
-    scrollLeft.value,
-    Math.max(320, viewportWidth.value - 44 - pinnedTotalWidth.value),
-    widths,
-    5,
+  const availWidth = Math.max(
+    320,
+    viewportWidth.value - 44 - pinnedTotalWidth.value - pinnedRightTotalWidth.value,
   );
+  const win = computeHorizontalColumnWindow(widths, scrollLeft.value, availWidth, 260);
+  return {
+    start: win.start,
+    end: win.end,
+    beforeSize: win.leftSpacerPx,
+    afterSize: win.rightSpacerPx,
+    totalSize: win.totalWidthPx,
+  };
 });
 
 // ==================== Optimistic-Lock Edit Store Bridge ====================
@@ -4228,6 +4845,17 @@ const selectedColumnType = computed(() => {
   return res.columnMeta?.find((c) => c.name === selectedColName.value)?.dataType ?? null;
 });
 
+const selectedColumnComment = computed(() => {
+  const res = currentResult.value;
+  if (!res || !selectedColName.value) return null;
+  return res.columnMeta?.find((c) => c.name === selectedColName.value)?.comment ?? null;
+});
+
+const selectedColumnEnumLabel = computed(() => {
+  if (!selectedColName.value) return null;
+  return getEnumLabelAlways(selectedColName.value, inspectedRawValue.value);
+});
+
 const selectedRowObject = computed<Record<string, unknown> | null>(() => {
   const res = currentResult.value;
   if (!res) return null;
@@ -4289,7 +4917,8 @@ const renderedColSpan = computed(
     pinnedColItems.value.length +
     (colWindow.value.beforeSize > 0 ? 1 : 0) +
     renderedColumns.value.length +
-    (colWindow.value.afterSize > 0 ? 1 : 0),
+    (colWindow.value.afterSize > 0 ? 1 : 0) +
+    pinnedRightColItems.value.length,
 );
 
 // ==================== Quick Chart View State & Geometry (Lazy-Evaluated) ====================
@@ -4551,6 +5180,8 @@ function exportQuickChartSvg() {
       headerCtxMenu.visible = false;
       showColPicker = false;
       showExportMenu = false;
+      showCondFormatPopover = false;
+      showCellCodeSubmenu = false;
     "
   >
     <div
@@ -5060,13 +5691,169 @@ function exportQuickChartSvg() {
                 预览抽屉
               </button>
               <button
-                v-if="currentPinnedCols.length > 0"
+                class="icon-btn compact"
+                :class="{ active: masterDetailOpen }"
+                title="打开底部主从关联子表联动面板 (Ctrl+Down)，选中主表行自动加载关联子表"
+                @click="toggleMasterDetailPanel"
+              >
+                子表联动{{ childRelations.length > 0 ? ` (${childRelations.length})` : '' }}
+              </button>
+              <button
+                class="icon-btn compact"
+                :class="{ active: showEnumDictBadges }"
+                :title="
+                  hasAnyEnumDict
+                    ? `自动从列注释与自定义字典翻译状态码（当前 ${enumDictColCount} 列有映射）`
+                    : '开启后自动展示列注释与自定义字典枚举译文'
+                "
+                @click="toggleEnumDictBadges"
+              >
+                字典翻译{{ enumDictColCount > 0 ? ` (${enumDictColCount})` : '' }}
+              </button>
+              <button
+                class="icon-btn compact"
+                :class="{ active: showWhitespaceMode }"
+                title="显影空白字符：直观区分 <NULL>、&quot;&quot; 空串、前导/尾随空格 (·)、制表符 (⇥)、换行 (↵) 与零宽字符"
+                @click="showWhitespaceMode = !showWhitespaceMode"
+              >
+                空白显影
+              </button>
+              <div class="grid-popover-wrap" @click.stop>
+                <button
+                  class="icon-btn compact"
+                  :class="{ active: showCondFormatPopover || enabledCondFormatRules.length > 0 }"
+                  title="为单元格或整行配置条件高亮着色规则"
+                  @click="
+                    showColPicker = false;
+                    showExportMenu = false;
+                    showCondFormatPopover = !showCondFormatPopover;
+                  "
+                >
+                  条件高亮{{ enabledCondFormatRules.length > 0 ? ` (${enabledCondFormatRules.length})` : '' }}
+                </button>
+                <div v-if="showCondFormatPopover" class="dropdown-menu cond-format-popover">
+                  <div class="cf-pop-head">
+                    <strong>条件高亮规则</strong>
+                    <button
+                      v-if="conditionalFormatRules.length > 0"
+                      type="button"
+                      class="icon-btn compact"
+                      @click="clearConditionalFormatRules"
+                    >
+                      清空全部
+                    </button>
+                  </div>
+                  <div class="cf-pop-form">
+                    <select v-model="newCfCol" class="field cf-input">
+                      <option v-for="col in currentResult.columns" :key="`cf-${col}`" :value="col">
+                        {{ col }}
+                      </option>
+                    </select>
+                    <select v-model="newCfOp" class="field cf-input">
+                      <option value="=">等于 (=)</option>
+                      <option value="!=">不等于 (!=)</option>
+                      <option value=">">大于 (&gt;)</option>
+                      <option value="<">小于 (&lt;)</option>
+                      <option value="contains">包含</option>
+                      <option value="is_null">为 NULL</option>
+                      <option value="not_null">非 NULL</option>
+                      <option value="empty_str">为空串 ""</option>
+                    </select>
+                    <input
+                      v-if="newCfOp !== 'is_null' && newCfOp !== 'not_null' && newCfOp !== 'empty_str'"
+                      v-model="newCfVal"
+                      class="field cf-input"
+                      placeholder="匹配值..."
+                      @keydown.enter.prevent="!$event.isComposing && addConditionalFormatRule()"
+                    />
+                    <div class="cf-pop-row">
+                      <select v-model="newCfScope" class="field cf-input" style="flex: 1">
+                        <option value="cell">仅单元格</option>
+                        <option value="row">高亮整行</option>
+                      </select>
+                      <div class="cf-color-dots">
+                        <button
+                          v-for="clr in (['red', 'amber', 'green', 'blue', 'purple'] as const)"
+                          :key="clr"
+                          type="button"
+                          class="cf-color-dot"
+                          :class="[`dot-${clr}`, { active: newCfColor === clr }]"
+                          :title="clr"
+                          @click="newCfColor = clr"
+                        />
+                      </div>
+                      <button type="button" class="btn btn-sm btn-primary" @click="addConditionalFormatRule">
+                        + 添加
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="conditionalFormatRules.length === 0" class="cf-pop-empty">
+                    暂无规则，添加后实时高亮匹配单元格或整行
+                  </div>
+                  <div v-else class="cf-rule-list">
+                    <div v-for="rule in conditionalFormatRules" :key="rule.id" class="cf-rule-item">
+                      <label class="cf-rule-label">
+                        <input
+                          type="checkbox"
+                          :checked="rule.enabled"
+                          @change="toggleConditionalFormatRule(rule.id)"
+                        />
+                        <span class="cf-color-dot small" :class="`dot-${rule.color}`" />
+                        <span class="cf-rule-text">
+                          {{ rule.scope === 'row' ? '[行]' : '[格]' }} {{ rule.column }} {{ rule.op }}
+                          {{ rule.op === 'is_null' || rule.op === 'not_null' || rule.op === 'empty_str' ? '' : rule.value }}
+                        </span>
+                      </label>
+                      <button
+                        type="button"
+                        class="col-filter-chip-close"
+                        title="删除规则"
+                        @click="removeConditionalFormatRule(rule.id)"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <button
+                class="icon-btn compact"
+                title="管理虚拟外键关联与字段枚举字典覆写"
+                @click="openVirtualFkModal"
+              >
+                虚拟外键/字典
+              </button>
+              <button
+                class="icon-btn compact"
+                title="根据表头与样本单元格内容自适应全部可见列宽"
+                @click="autoFitAllColumns"
+              >
+                自适应全部列宽
+              </button>
+              <button
+                v-if="sortSpecs.length > 1"
                 class="icon-btn compact active"
-                title="取消全部左侧冻结列"
+                title="点击清除多列优先排序"
+                @click="clearAllSorts"
+              >
+                清除多列排序 ({{ sortSpecs.length }})
+              </button>
+              <button
+                v-if="totalPinnedColCount > 0"
+                class="icon-btn compact active"
+                title="取消全部左右冻结列"
                 @click="clearPinnedColumns"
               >
-                取消固定 ({{ currentPinnedCols.length }})
+                取消固定 ({{ totalPinnedColCount }})
               </button>
+              <span
+                v-if="isWideColumnVirtualActive"
+                class="pill pill-neutral"
+                style="font-size: 10px; padding: 0 6px"
+                title="宽表列虚拟化已自动启用，仅挂载视口附近列"
+              >
+                宽表虚拟列 {{ renderedColumns.length }}/{{ scrollableColumns.length }}
+              </span>
               <span v-if="executing" class="pill pill-test">正在执行新查询...</span>
               <span v-else-if="currentResult.summary" style="display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted)">
                 <span>
@@ -5126,6 +5913,7 @@ function exportQuickChartSvg() {
                     />
                     <div style="display: flex; gap: 4px; flex-wrap: wrap">
                       <button class="icon-btn compact" @click="resetVisibleColumns">全显</button>
+                      <button class="icon-btn compact" @click="autoFitAllColumns">自适应全部列宽</button>
                       <button
                         v-if="hasCustomColumnOrder"
                         class="icon-btn compact"
@@ -5234,6 +6022,16 @@ function exportQuickChartSvg() {
                   </button>
                   <button class="dropdown-item" @click="showExportMenu = false; doCopyUpdateSql()">
                     <span>复制为 UPDATE SQL</span>
+                  </button>
+                  <div class="dropdown-sep" />
+                  <div class="dropdown-group-label">复制为代码 / ORM</div>
+                  <button
+                    v-for="opt in CODE_EXPORT_OPTIONS"
+                    :key="`exp-code-${opt.kind}`"
+                    class="dropdown-item"
+                    @click="showExportMenu = false; doCopyAsCode(opt.kind)"
+                  >
+                    <span>{{ opt.label }}</span>
                   </button>
                 </div>
               </div>
@@ -5469,6 +6267,7 @@ function exportQuickChartSvg() {
           </div>
 
           <div class="grid-split">
+            <div class="grid-main-pane">
             <div
               ref="gridScrollRef"
               class="grid-scroll"
@@ -5905,7 +6704,15 @@ function exportQuickChartSvg() {
                           >
                             &lt;NULL&gt;
                           </span>
-                          <span v-else>{{ formatCell(displayedRows[currentTransposeDisplayPos].row[col]) }}</span>
+                          <span v-else class="cell-main-content">
+                            <span>{{ formatCell(displayedRows[currentTransposeDisplayPos].row[col]) }}</span>
+                            <span
+                              v-if="getEnumLabelForCell(col, displayedRows[currentTransposeDisplayPos].row[col])"
+                              class="enum-dict-pill"
+                            >
+                              {{ getEnumLabelForCell(col, displayedRows[currentTransposeDisplayPos].row[col]) }}
+                            </span>
+                          </span>
                           <button
                             v-if="
                               getFkForCol(col) &&
@@ -5932,11 +6739,11 @@ function exportQuickChartSvg() {
                 </table>
               </div>
 
-              <!-- Standard 2D-Virtualized Editable Pacer Result Grid (with Left Pinned Columns) -->
+              <!-- Standard 2D-Virtualized Editable Pacer Result Grid (with Left & Right Pinned Columns) -->
               <table
                 v-else
                 class="dg-grid dg-grid-fixed"
-                :style="{ width: `${44 + pinnedTotalWidth + colWindow.totalSize}px` }"
+                :style="{ width: `${44 + pinnedTotalWidth + colWindow.totalSize + pinnedRightTotalWidth}px` }"
               >
                 <colgroup>
                   <col style="width: 44px" />
@@ -5944,6 +6751,7 @@ function exportQuickChartSvg() {
                   <col v-if="colWindow.beforeSize > 0" :style="{ width: `${colWindow.beforeSize}px` }" />
                   <col v-for="rc in renderedColumns" :key="`col-${rc.col}`" :style="{ width: `${rc.width}px` }" />
                   <col v-if="colWindow.afterSize > 0" :style="{ width: `${colWindow.afterSize}px` }" />
+                  <col v-for="prc in pinnedRightColItems" :key="`prcol-${prc.col}`" :style="{ width: `${prc.width}px` }" />
                 </colgroup>
                 <thead>
                   <tr>
@@ -6004,19 +6812,22 @@ function exportQuickChartSvg() {
                       <button
                         class="col-pin-btn active"
                         title="取消固定此列"
-                        @click.stop="togglePinColumn(pc.col)"
+                        @click.stop="unpinColumn(pc.col)"
                       >
-                        已固
+                        左固
                       </button>
-                      <span v-if="sortCol === pc.col" style="margin-left: 3px; color: var(--accent)">
-                        {{ sortDir === 'asc' ? '▲' : '▼' }}
-                        <span class="local-sort-pill">{{ t('localSortBadge') }}</span>
+                      <span
+                        v-if="sortBadgeMap.has(pc.col)"
+                        class="sort-priority-badge"
+                        :title="`排序优先级 #${sortBadgeMap.get(pc.col)!.order} (${sortBadgeMap.get(pc.col)!.dir === 'asc' ? '升序' : '降序'})`"
+                      >
+                        {{ sortBadgeMap.get(pc.col)!.order }}{{ sortBadgeMap.get(pc.col)!.dir === 'asc' ? '↑' : '↓' }}
                       </span>
                       <span
-                        class="col-resize-handle"
-                        title="拖拽调整列宽（双击恢复自动宽度）"
+                        class="col-resize-handle col-resizer"
+                        title="拖拽调整列宽（双击自适应列宽）"
                         @mousedown.stop.prevent="startColResize($event, pc.col)"
-                        @dblclick.stop="resetColWidth(pc.col)"
+                        @dblclick.stop="autoFitColumnWidth(pc.col)"
                         @click.stop
                       />
                     </th>
@@ -6066,24 +6877,95 @@ function exportQuickChartSvg() {
                       </span>
                       <button
                         class="col-pin-btn"
-                        title="固定此列到左侧（冻结列）"
-                        @click.stop="togglePinColumn(rc.col)"
+                        title="固定此列到左侧（右键可选择固定到右侧）"
+                        @click.stop="pinColumnLeft(rc.col)"
                       >
                         固定
                       </button>
-                      <span v-if="sortCol === rc.col" style="margin-left: 3px; color: var(--accent)">
-                        {{ sortDir === 'asc' ? '▲' : '▼' }}
-                        <span class="local-sort-pill">{{ t('localSortBadge') }}</span>
+                      <span
+                        v-if="sortBadgeMap.has(rc.col)"
+                        class="sort-priority-badge"
+                        :title="`排序优先级 #${sortBadgeMap.get(rc.col)!.order} (${sortBadgeMap.get(rc.col)!.dir === 'asc' ? '升序' : '降序'})`"
+                      >
+                        {{ sortBadgeMap.get(rc.col)!.order }}{{ sortBadgeMap.get(rc.col)!.dir === 'asc' ? '↑' : '↓' }}
                       </span>
                       <span
-                        class="col-resize-handle"
-                        title="拖拽调整列宽（双击恢复自动宽度）"
+                        class="col-resize-handle col-resizer"
+                        title="拖拽调整列宽（双击自适应列宽）"
                         @mousedown.stop.prevent="startColResize($event, rc.col)"
-                        @dblclick.stop="resetColWidth(rc.col)"
+                        @dblclick.stop="autoFitColumnWidth(rc.col)"
                         @click.stop
                       />
                     </th>
                     <th v-if="colWindow.afterSize > 0" class="virtual-spacer-cell" />
+                    <th
+                      v-for="(prc, prIdx) in pinnedRightColItems"
+                      :key="`prh-${prc.col}`"
+                      class="pinned-col-right"
+                      :class="{
+                        'pinned-col-right-first': prIdx === 0,
+                        'col-header-selected': selectedHeaderColsSet.has(prc.col),
+                        'col-header-in-range': hasMultiCellRange && selectedRangeColsSet.has(prc.col),
+                        'col-reordering-src': reorderingCol === prc.col,
+                        'col-drop-before': reorderDropTarget?.col === prc.col && reorderDropTarget.position === 'before',
+                        'col-drop-after': reorderDropTarget?.col === prc.col && reorderDropTarget.position === 'after',
+                      }"
+                      :style="{ right: `${prc.right}px` }"
+                      :title="headerTitle(prc.col)"
+                      @mousedown="onHeaderMouseDown($event, prc.col)"
+                      @mouseenter="onHeaderMouseEnter(prc.col)"
+                      @mousemove="onHeaderReorderMouseMove($event, prc.col)"
+                      @click="onHeaderClick(prc.col, $event)"
+                      @contextmenu.prevent.stop="openHeaderContextMenu($event, prc.col)"
+                    >
+                      <span
+                        class="col-drag-handle"
+                        title="拖拽调整列顺序（也可按住 Alt 拖拽表头）"
+                        @mousedown.stop.prevent="startColReorderDrag($event, prc.col)"
+                        @click.stop
+                      >
+                        ⋮⋮
+                      </span>
+                      <span v-if="currentResult.primaryKeys.includes(prc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
+                      <span>{{ prc.col }}</span>
+                      <span
+                        v-if="currentResult.summary?.maskedColumns?.[prc.col]"
+                        class="pill pill-test"
+                        style="font-size: 9px; padding: 0 4px; margin-left: 4px"
+                        :title="`Pacer 安全脱敏策略: ${currentResult.summary.maskedColumns[prc.col]}`"
+                      >
+                        脱敏
+                      </span>
+                      <span v-if="headerComment(prc.col)" class="col-header-comment">{{ headerComment(prc.col) }}</span>
+                      <span
+                        v-if="getFkForCol(prc.col)"
+                        class="fk-col-badge"
+                        :title="`外键 -> ${getFkForCol(prc.col)?.referencedTable}.${getFkForCol(prc.col)?.referencedColumn}`"
+                      >
+                        FK
+                      </span>
+                      <button
+                        class="col-pin-btn active"
+                        title="取消右侧固定此列"
+                        @click.stop="unpinColumn(prc.col)"
+                      >
+                        右固
+                      </button>
+                      <span
+                        v-if="sortBadgeMap.has(prc.col)"
+                        class="sort-priority-badge"
+                        :title="`排序优先级 #${sortBadgeMap.get(prc.col)!.order} (${sortBadgeMap.get(prc.col)!.dir === 'asc' ? '升序' : '降序'})`"
+                      >
+                        {{ sortBadgeMap.get(prc.col)!.order }}{{ sortBadgeMap.get(prc.col)!.dir === 'asc' ? '↑' : '↓' }}
+                      </span>
+                      <span
+                        class="col-resize-handle col-resizer"
+                        title="拖拽调整列宽（双击自适应列宽）"
+                        @mousedown.stop.prevent="startColResize($event, prc.col)"
+                        @dblclick.stop="autoFitColumnWidth(prc.col)"
+                        @click.stop
+                      />
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -6156,6 +7038,7 @@ function exportQuickChartSvg() {
                           'cell-has-databar': showDataBars && Boolean(getCellDataBar(pc.col, item.row[pc.col])),
                         },
                         getCellRangeEdgeClasses(rowWindow.start + localIdx, pc.col),
+                        getCellCondFormatClass(item.row, pc.col, item.row[pc.col]),
                       ]"
                       :style="{ left: `${pc.left}px` }"
                       @mousedown="onCellMouseDown($event, item.origIdx, pc.col, rowWindow.start + localIdx)"
@@ -6176,7 +7059,30 @@ function exportQuickChartSvg() {
                         <span v-if="item.row[pc.col] === null || item.row[pc.col] === undefined" class="null-pill">
                           &lt;NULL&gt;
                         </span>
-                        <span v-else>{{ formatCell(item.row[pc.col]) }}</span>
+                        <span
+                          v-else-if="showWhitespaceMode && getCellWhitespace(item.row[pc.col])?.isEmptyString"
+                          class="empty-str-pill"
+                          title="空字符串（非 NULL）"
+                        >
+                          "" 空串
+                        </span>
+                        <span v-else class="cell-main-content">
+                          <span
+                            v-if="showWhitespaceMode && getCellWhitespace(item.row[pc.col])?.hasAnyAnomaly"
+                            class="ws-visible-text"
+                            :title="formatWhitespaceHint(getCellWhitespace(item.row[pc.col])!)"
+                          >
+                            {{ getCellWhitespace(item.row[pc.col])!.visualPreview }}
+                          </span>
+                          <span v-else>{{ formatCell(item.row[pc.col]) }}</span>
+                          <span
+                            v-if="getEnumLabelForCell(pc.col, item.row[pc.col])"
+                            class="enum-dict-pill"
+                            :title="`字典译文: ${getEnumLabelForCell(pc.col, item.row[pc.col])}`"
+                          >
+                            {{ getEnumLabelForCell(pc.col, item.row[pc.col]) }}
+                          </span>
+                        </span>
                         <button
                           v-if="
                             getFkForCol(pc.col) &&
@@ -6212,6 +7118,7 @@ function exportQuickChartSvg() {
                           'cell-has-databar': showDataBars && Boolean(getCellDataBar(rc.col, item.row[rc.col])),
                         },
                         getCellRangeEdgeClasses(rowWindow.start + localIdx, rc.col),
+                        getCellCondFormatClass(item.row, rc.col, item.row[rc.col]),
                       ]"
                       @mousedown="onCellMouseDown($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
                       @mouseenter="onCellMouseEnter($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
@@ -6231,7 +7138,30 @@ function exportQuickChartSvg() {
                         <span v-if="item.row[rc.col] === null || item.row[rc.col] === undefined" class="null-pill">
                           &lt;NULL&gt;
                         </span>
-                        <span v-else>{{ formatCell(item.row[rc.col]) }}</span>
+                        <span
+                          v-else-if="showWhitespaceMode && getCellWhitespace(item.row[rc.col])?.isEmptyString"
+                          class="empty-str-pill"
+                          title="空字符串（非 NULL）"
+                        >
+                          "" 空串
+                        </span>
+                        <span v-else class="cell-main-content">
+                          <span
+                            v-if="showWhitespaceMode && getCellWhitespace(item.row[rc.col])?.hasAnyAnomaly"
+                            class="ws-visible-text"
+                            :title="formatWhitespaceHint(getCellWhitespace(item.row[rc.col])!)"
+                          >
+                            {{ getCellWhitespace(item.row[rc.col])!.visualPreview }}
+                          </span>
+                          <span v-else>{{ formatCell(item.row[rc.col]) }}</span>
+                          <span
+                            v-if="getEnumLabelForCell(rc.col, item.row[rc.col])"
+                            class="enum-dict-pill"
+                            :title="`字典译文: ${getEnumLabelForCell(rc.col, item.row[rc.col])}`"
+                          >
+                            {{ getEnumLabelForCell(rc.col, item.row[rc.col]) }}
+                          </span>
+                        </span>
                         <button
                           v-if="
                             getFkForCol(rc.col) &&
@@ -6254,6 +7184,88 @@ function exportQuickChartSvg() {
                       />
                     </td>
                     <td v-if="colWindow.afterSize > 0" class="virtual-spacer-cell" />
+                    <!-- Pinned Right Frozen Columns -->
+                    <td
+                      v-for="(prc, prIdx) in pinnedRightColItems"
+                      :key="`prc-${prc.col}`"
+                      class="pinned-col-right"
+                      :class="[
+                        {
+                          'pinned-col-right-first': prIdx === 0,
+                          'num-cell': isNumeric(item.row[prc.col]),
+                          'selected-cell': !selectedIsInserted && selectedRowOrigIdx === item.origIdx && selectedColName === prc.col,
+                          'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${prc.col}`)),
+                          'cell-dirty': isCellModified(item.origIdx, prc.col),
+                          'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${prc.col}`,
+                          'cell-has-databar': showDataBars && Boolean(getCellDataBar(prc.col, item.row[prc.col])),
+                        },
+                        getCellRangeEdgeClasses(rowWindow.start + localIdx, prc.col),
+                        getCellCondFormatClass(item.row, prc.col, item.row[prc.col]),
+                      ]"
+                      :style="{ right: `${prc.right}px` }"
+                      @mousedown="onCellMouseDown($event, item.origIdx, prc.col, rowWindow.start + localIdx)"
+                      @mouseenter="onCellMouseEnter($event, item.origIdx, prc.col, rowWindow.start + localIdx)"
+                      @dblclick="startEditCell(false, item.origIdx, prc.col, $event)"
+                      @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, prc.col, rowWindow.start + localIdx)"
+                    >
+                      <span
+                        v-if="showDataBars && getCellDataBar(prc.col, item.row[prc.col])"
+                        class="cell-databar-fill"
+                        :class="{ 'is-neg': getCellDataBar(prc.col, item.row[prc.col])!.isNegative }"
+                        :style="{
+                          width: `${getCellDataBar(prc.col, item.row[prc.col])!.widthPct}%`,
+                          opacity: getCellDataBar(prc.col, item.row[prc.col])!.intensity,
+                        }"
+                      />
+                      <div class="cell-value-wrap">
+                        <span v-if="item.row[prc.col] === null || item.row[prc.col] === undefined" class="null-pill">
+                          &lt;NULL&gt;
+                        </span>
+                        <span
+                          v-else-if="showWhitespaceMode && getCellWhitespace(item.row[prc.col])?.isEmptyString"
+                          class="empty-str-pill"
+                          title="空字符串（非 NULL）"
+                        >
+                          "" 空串
+                        </span>
+                        <span v-else class="cell-main-content">
+                          <span
+                            v-if="showWhitespaceMode && getCellWhitespace(item.row[prc.col])?.hasAnyAnomaly"
+                            class="ws-visible-text"
+                            :title="formatWhitespaceHint(getCellWhitespace(item.row[prc.col])!)"
+                          >
+                            {{ getCellWhitespace(item.row[prc.col])!.visualPreview }}
+                          </span>
+                          <span v-else>{{ formatCell(item.row[prc.col]) }}</span>
+                          <span
+                            v-if="getEnumLabelForCell(prc.col, item.row[prc.col])"
+                            class="enum-dict-pill"
+                            :title="`字典译文: ${getEnumLabelForCell(prc.col, item.row[prc.col])}`"
+                          >
+                            {{ getEnumLabelForCell(prc.col, item.row[prc.col]) }}
+                          </span>
+                        </span>
+                        <button
+                          v-if="
+                            getFkForCol(prc.col) &&
+                            item.row[prc.col] !== null &&
+                            item.row[prc.col] !== undefined
+                          "
+                          class="cell-fk-jump-btn"
+                          :title="`跳转到 ${getFkForCol(prc.col)?.referencedTable}.${getFkForCol(prc.col)?.referencedColumn}`"
+                          @click.stop="emit('jump-foreign-key', currentResult, getFkForCol(prc.col)!, item.row[prc.col])"
+                        >
+                          跳转
+                        </button>
+                      </div>
+                      <span
+                        v-if="isFillHandleAnchorCell(rowWindow.start + localIdx, prc.col)"
+                        class="cell-fill-handle"
+                        title="拖拽填充柄向下或向右快速填充数据"
+                        @mousedown.stop.prevent="startFillHandleMouseDown($event)"
+                        @dblclick.stop
+                      />
+                    </td>
                   </tr>
 
                   <!-- Bottom Virtual Row Spacer -->
@@ -6303,9 +7315,145 @@ function exportQuickChartSvg() {
                       <span v-else>{{ formatCell(insRow[rc.col]) }}</span>
                     </td>
                     <td v-if="colWindow.afterSize > 0" class="virtual-spacer-cell" />
+                    <td
+                      v-for="(prc, prIdx) in pinnedRightColItems"
+                      :key="`prins-${prc.col}`"
+                      class="pinned-col-right"
+                      :class="{
+                        'pinned-col-right-first': prIdx === 0,
+                        'selected-cell': selectedIsInserted && selectedRowOrigIdx === insIdx && selectedColName === prc.col,
+                      }"
+                      :style="{ right: `${prc.right}px` }"
+                      @click="selectCell(true, insIdx, prc.col)"
+                      @dblclick="startEditCell(true, insIdx, prc.col, $event)"
+                    >
+                      <span v-if="insRow[prc.col] === null" class="null-pill">&lt;NULL&gt;</span>
+                      <span v-else-if="insRow[prc.col] === ''" style="color: var(--text-muted); font-style: italic">
+                        &lt;双击填写&gt;
+                      </span>
+                      <span v-else>{{ formatCell(insRow[prc.col]) }}</span>
+                    </td>
                   </tr>
                 </tbody>
               </table>
+            </div>
+
+            <!-- Master-Detail Linked Sub-Table Split Panel -->
+            <div v-if="masterDetailOpen" class="master-detail-panel" aria-label="主从关联子表联动面板">
+              <div class="md-header">
+                <div class="md-title-group">
+                  <span class="pill pill-accent">主从子表</span>
+                  <span v-if="activeChildRelation" class="md-join-desc" :title="masterDetailLastSql">
+                    {{ effectiveTargetTable || currentResult.sourceTable || '主表' }}.{{ activeChildRelation.masterColumn }}
+                    =
+                    <code>{{ formatCell(activeMasterJoinValue) }}</code>
+                  </span>
+                  <div v-if="childRelations.length > 0" class="md-child-tabs">
+                    <button
+                      v-for="rel in childRelations"
+                      :key="childRelKey(rel)"
+                      type="button"
+                      class="md-child-tab"
+                      :class="{ active: activeChildRelation && childRelKey(activeChildRelation) === childRelKey(rel) }"
+                      :title="`${rel.childTable}.${rel.childColumn} -> ${rel.masterColumn} (${rel.origin})`"
+                      @click="selectChildRelationTab(rel)"
+                    >
+                      <span>{{ rel.childTable }}</span>
+                      <span class="md-child-col">({{ rel.childColumn }})</span>
+                      <span class="md-origin-tag" :class="`orig-${rel.origin}`">
+                        {{ rel.origin === 'physical' ? '物理' : rel.origin === 'virtual' ? '虚拟' : '约定' }}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div class="md-actions">
+                  <span v-if="activeChildRelation && !masterDetailLoading && !masterDetailError" class="md-stats">
+                    {{ masterDetailRows.length }} 行 · {{ masterDetailDurationMs }} ms
+                  </span>
+                  <button
+                    v-if="activeChildRelation"
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="masterDetailLoading"
+                    @click="scheduleMasterDetailReload(true)"
+                  >
+                    刷新
+                  </button>
+                  <button
+                    v-if="activeChildRelation"
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    title="在独立完整结果页打开当前关联子表（支持分页与在线编辑）"
+                    @click="openActiveChildAsFullTab"
+                  >
+                    完整结果页打开
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    title="配置自定义虚拟外键以建立或修正主从表关联"
+                    @click="openVirtualFkModal"
+                  >
+                    管理虚拟外键
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn compact"
+                    title="关闭主从子表联动面板"
+                    @click="masterDetailOpen = false"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+              <div class="md-body">
+                <div v-if="childRelations.length === 0" class="md-state">
+                  <span>
+                    未发现指向当前表「{{ effectiveTargetTable || currentResult.sourceTable || '未识别目标表' }}」的物理外键、虚拟外键或约定子表。
+                  </span>
+                  <button type="button" class="btn btn-sm btn-primary" @click="openVirtualFkModal">
+                    配置虚拟外键关联
+                  </button>
+                </div>
+                <div v-else-if="masterDetailLoading" class="md-state">
+                  正在查询子表 {{ activeChildRelation?.childTable }} ...
+                </div>
+                <div v-else-if="masterDetailError" class="md-state is-error">
+                  <span>{{ masterDetailError }}</span>
+                  <button type="button" class="btn btn-sm" @click="openVirtualFkModal">
+                    调整虚拟外键
+                  </button>
+                </div>
+                <div v-else-if="masterDetailRows.length === 0" class="md-state">
+                  子表 {{ activeChildRelation?.childTable }} 暂无匹配记录（0 行）
+                </div>
+                <div v-else class="md-table-scroll">
+                  <table class="dg-grid md-table">
+                    <thead>
+                      <tr>
+                        <th class="row-num">#</th>
+                        <th v-for="col in masterDetailColumns" :key="`mdh-${col}`">{{ col }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="(mrow, mIdx) in masterDetailRows" :key="`mdr-${mIdx}`">
+                        <td class="row-num">{{ mIdx + 1 }}</td>
+                        <td
+                          v-for="col in masterDetailColumns"
+                          :key="`mdc-${mIdx}-${col}`"
+                          :class="{ 'num-cell': isNumeric(mrow[col]) }"
+                        >
+                          <span v-if="mrow[col] === null || mrow[col] === undefined" class="null-pill">
+                            &lt;NULL&gt;
+                          </span>
+                          <span v-else>{{ formatCell(mrow[col]) }}</span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
             </div>
 
             <!-- Interactive Value Viewer & Long-Text Editor -->
@@ -6440,6 +7588,8 @@ function exportQuickChartSvg() {
               :visible="showCellPreviewDrawer"
               :column-name="selectedColName"
               :column-type="selectedColumnType"
+              :column-comment="selectedColumnComment"
+              :enum-label="selectedColumnEnumLabel"
               :value="inspectedRawValue"
               :row="selectedRowObject"
               :columns="currentResult.columns"
@@ -7170,37 +8320,70 @@ function exportQuickChartSvg() {
         role="menuitem"
         class="dropdown-item"
         @click="
-          sortCol = headerCtxMenu.col;
-          sortDir = 'asc';
+          setSingleSort(headerCtxMenu.col, 'asc');
           headerCtxMenu.visible = false;
         "
       >
-        <span>按此列升序排序 (▲)</span>
+        <span>按此列升序排序 (↑)</span>
       </button>
       <button
         type="button"
         role="menuitem"
         class="dropdown-item"
         @click="
-          sortCol = headerCtxMenu.col;
-          sortDir = 'desc';
+          setSingleSort(headerCtxMenu.col, 'desc');
           headerCtxMenu.visible = false;
         "
       >
-        <span>按此列降序排序 (▼)</span>
+        <span>按此列降序排序 (↓)</span>
       </button>
       <button
-        v-if="sortCol === headerCtxMenu.col"
         type="button"
         role="menuitem"
         class="dropdown-item"
         @click="
-          sortCol = null;
+          appendOrToggleMultiSort(headerCtxMenu.col);
           headerCtxMenu.visible = false;
         "
       >
-        <span>清除当前列排序</span>
+        <span>追加 / 切换多列优先排序 (Shift+点击)</span>
       </button>
+      <button
+        v-if="sortSpecs.length > 0"
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          clearAllSorts();
+          headerCtxMenu.visible = false;
+        "
+      >
+        <span>清除全部排序 ({{ sortSpecs.length }})</span>
+      </button>
+      <template v-if="currentResult.sourceTable">
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            applyServerOrderByColumn(headerCtxMenu.col, 'ASC');
+            headerCtxMenu.visible = false;
+          "
+        >
+          <span>服务端 ORDER BY 升序重查</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            applyServerOrderByColumn(headerCtxMenu.col, 'DESC');
+            headerCtxMenu.visible = false;
+          "
+        >
+          <span>服务端 ORDER BY 降序重查</span>
+        </button>
+      </template>
       <div class="dropdown-sep" />
       <button
         type="button"
@@ -7208,12 +8391,33 @@ function exportQuickChartSvg() {
         class="dropdown-item"
         @click="
           headerCtxMenu.visible = false;
-          togglePinColumn(headerCtxMenu.col);
+          pinColumnLeft(headerCtxMenu.col);
         "
       >
-        <span>
-          {{ pinnedColumnsSet.has(headerCtxMenu.col) ? '取消固定此列' : '固定此列到左侧' }}
-        </span>
+        <span>{{ pinnedColumnsSet.has(headerCtxMenu.col) ? '✓ 已固定到左侧' : '固定到左侧' }}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          pinColumnRight(headerCtxMenu.col);
+        "
+      >
+        <span>{{ pinnedRightColumnsSet.has(headerCtxMenu.col) ? '✓ 已固定到右侧' : '固定到右侧' }}</span>
+      </button>
+      <button
+        v-if="pinnedColumnsSet.has(headerCtxMenu.col) || pinnedRightColumnsSet.has(headerCtxMenu.col)"
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          unpinColumn(headerCtxMenu.col);
+        "
+      >
+        <span>取消固定</span>
       </button>
       <button
         type="button"
@@ -7225,6 +8429,28 @@ function exportQuickChartSvg() {
         "
       >
         <span>隐藏此列</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          autoFitColumnWidth(headerCtxMenu.col);
+        "
+      >
+        <span>自适应此列宽度（双击右边框）</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          autoFitAllColumns();
+        "
+      >
+        <span>自适应全部列宽</span>
       </button>
       <button
         type="button"
@@ -7248,6 +8474,18 @@ function exportQuickChartSvg() {
         "
       >
         <span>恢复默认列顺序</span>
+      </button>
+      <div class="dropdown-sep" />
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          openVirtualFkModal();
+        "
+      >
+        <span>配置虚拟外键 / 枚举字典...</span>
       </button>
     </div>
 
@@ -7434,12 +8672,40 @@ function exportQuickChartSvg() {
         class="dropdown-item"
         @click="
           cellCtxMenu.visible = false;
-          togglePinColumn(cellCtxMenu.col);
+          pinColumnLeft(cellCtxMenu.col);
         "
       >
-        <span>
-          {{ pinnedColumnsSet.has(cellCtxMenu.col) ? `取消固定列 [${cellCtxMenu.col}]` : `固定列 [${cellCtxMenu.col}] 到左侧` }}
-        </span>
+        <span>固定列 [{{ cellCtxMenu.col }}] 到左侧</span>
+      </button>
+      <button
+        class="dropdown-item"
+        @click="
+          cellCtxMenu.visible = false;
+          pinColumnRight(cellCtxMenu.col);
+        "
+      >
+        <span>固定列 [{{ cellCtxMenu.col }}] 到右侧</span>
+      </button>
+      <button
+        v-if="pinnedColumnsSet.has(cellCtxMenu.col) || pinnedRightColumnsSet.has(cellCtxMenu.col)"
+        class="dropdown-item"
+        @click="
+          cellCtxMenu.visible = false;
+          unpinColumn(cellCtxMenu.col);
+        "
+      >
+        <span>取消固定列 [{{ cellCtxMenu.col }}]</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          cellCtxMenu.visible = false;
+          openMasterDetailPanel();
+        "
+      >
+        <span>查看关联子表 (Master-Detail · Ctrl+↓)</span>
       </button>
       <template v-if="currentResult.sourceTable">
         <div class="dropdown-sep" />
@@ -7511,6 +8777,30 @@ function exportQuickChartSvg() {
       >
         <span>复制当前行为 INSERT SQL</span>
       </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click.stop="showCellCodeSubmenu = !showCellCodeSubmenu"
+      >
+        <span>复制为代码 / ORM {{ showCellCodeSubmenu ? '▾' : '▸' }}</span>
+      </button>
+      <div v-if="showCellCodeSubmenu" class="ctx-submenu-group">
+        <button
+          v-for="opt in CODE_EXPORT_OPTIONS"
+          :key="`ctx-code-${opt.kind}`"
+          type="button"
+          role="menuitem"
+          class="dropdown-item ctx-sub-item"
+          @click="
+            cellCtxMenu.visible = false;
+            showCellCodeSubmenu = false;
+            doCopyAsCode(opt.kind);
+          "
+        >
+          <span>{{ opt.label }}</span>
+        </button>
+      </div>
       <button
         class="dropdown-item"
         @click="
@@ -7717,9 +9007,9 @@ function exportQuickChartSvg() {
           </button>
         </div>
 
-        <!-- Type-Aware Helper: ENUM(...) -->
+        <!-- Type-Aware Helper: ENUM(...) + Comment / Custom Enum Dictionary Options -->
         <div
-          v-else-if="editingColumnSpec.kind === 'enum' && editingColumnSpec.enumValues.length > 0"
+          v-else-if="editingEnumMergedOptions.length > 0"
           class="cell-type-bar cell-type-col"
         >
           <select
@@ -7728,22 +9018,23 @@ function exportQuickChartSvg() {
             :disabled="editingCell.submitting"
             @change="selectEditingEnumValue(($event.target as HTMLSelectElement).value)"
           >
-            <option value="">请选择枚举值...</option>
-            <option v-for="ev in editingColumnSpec.enumValues" :key="`enum-${ev}`" :value="ev">
-              {{ ev }}
+            <option value="">请选择枚举 / 字典值...</option>
+            <option v-for="ev in editingEnumMergedOptions" :key="`enum-${ev.code}`" :value="ev.code">
+              {{ ev.label ? `${ev.code} — ${ev.label}` : ev.code }}
             </option>
           </select>
           <div class="cell-enum-chips">
             <button
-              v-for="ev in editingColumnSpec.enumValues"
-              :key="`ec-${ev}`"
+              v-for="ev in editingEnumMergedOptions"
+              :key="`ec-${ev.code}`"
               type="button"
               class="cell-chip-btn"
-              :class="{ active: !editingCell.setNullFlag && editingCell.draftText === ev }"
+              :class="{ active: !editingCell.setNullFlag && editingCell.draftText === ev.code }"
               :disabled="editingCell.submitting"
-              @click="selectEditingEnumValue(ev)"
+              @click="selectEditingEnumValue(ev.code)"
             >
-              {{ ev }}
+              <span>{{ ev.code }}</span>
+              <span v-if="ev.label" class="cell-chip-label">· {{ ev.label }}</span>
             </button>
           </div>
         </div>
@@ -8044,6 +9335,18 @@ function exportQuickChartSvg() {
       :initial-scope="batchColModal.initialScope"
       @close="batchColModal.visible = false"
       @apply="handleApplyBatchColumnEdit"
+    />
+
+    <!-- Virtual Foreign Key & Enum Dictionary Configuration Modal (Standalone Fallback) -->
+    <VirtualFkDictModal
+      v-if="currentResult"
+      :visible="showLocalVirtualFkModal"
+      :available-tables="currentResult.availableTables"
+      :current-table="effectiveTargetTable || currentResult.sourceTable"
+      :current-columns="currentResult.columnMeta"
+      @close="showLocalVirtualFkModal = false"
+      @updated="reloadVirtualFkAndDicts"
+      @notify="(m) => emit('notify', m)"
     />
   </div>
 </template>
@@ -8423,5 +9726,398 @@ th:hover .col-drag-handle {
   font-size: 11px;
   color: var(--dev);
   font-family: var(--font-mono);
+}
+
+/* ==================== Pro v2: Pinned Right, Multi-Sort, Enum Dict, Whitespace, Cond Format, Master-Detail ==================== */
+.grid-main-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dg-grid th.pinned-col-right,
+.dg-grid td.pinned-col-right {
+  position: sticky;
+  z-index: 2;
+  background: var(--bg-editor);
+}
+
+.dg-grid thead th.pinned-col-right {
+  z-index: 4;
+  background: var(--bg-surface);
+}
+
+.dg-grid th.pinned-col-right-first,
+.dg-grid td.pinned-col-right-first {
+  box-shadow: -2px 0 6px rgba(0, 0, 0, 0.14);
+  border-left: 2px solid var(--accent);
+}
+
+.sort-priority-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+
+.cell-main-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.enum-dict-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-control);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.cell-chip-label {
+  margin-left: 3px;
+  opacity: 0.78;
+  font-family: inherit;
+}
+
+.empty-str-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ws-visible-text {
+  font-family: var(--font-mono);
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px dashed #d97706;
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+/* Conditional Formatting Cell & Row Highlights */
+.dg-grid td.cf-cell-red {
+  background: rgba(220, 38, 38, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #dc2626;
+}
+.dg-grid td.cf-cell-amber {
+  background: rgba(217, 119, 6, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #d97706;
+}
+.dg-grid td.cf-cell-green {
+  background: rgba(22, 163, 74, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #16a34a;
+}
+.dg-grid td.cf-cell-blue {
+  background: rgba(37, 99, 235, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #2563eb;
+}
+.dg-grid td.cf-cell-purple {
+  background: rgba(147, 51, 234, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #9333ea;
+}
+
+.dg-grid td.cf-row-red {
+  background: rgba(220, 38, 38, 0.10) !important;
+}
+.dg-grid td.cf-row-amber {
+  background: rgba(217, 119, 6, 0.10) !important;
+}
+.dg-grid td.cf-row-green {
+  background: rgba(22, 163, 74, 0.10) !important;
+}
+.dg-grid td.cf-row-blue {
+  background: rgba(37, 99, 235, 0.10) !important;
+}
+.dg-grid td.cf-row-purple {
+  background: rgba(147, 51, 234, 0.10) !important;
+}
+
+.cond-format-popover {
+  width: 310px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cf-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.cf-pop-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cf-pop-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cf-input {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
+.cf-color-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cf-color-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.cf-color-dot.small {
+  width: 10px;
+  height: 10px;
+  cursor: default;
+  flex-shrink: 0;
+}
+
+.cf-color-dot.active {
+  border-color: var(--text-primary);
+  transform: scale(1.1);
+}
+
+.cf-color-dot.dot-red { background: #dc2626; }
+.cf-color-dot.dot-amber { background: #d97706; }
+.cf-color-dot.dot-green { background: #16a34a; }
+.cf-color-dot.dot-blue { background: #2563eb; }
+.cf-color-dot.dot-purple { background: #9333ea; }
+
+.cf-pop-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 6px 4px;
+}
+
+.cf-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.cf-rule-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--bg-control);
+  font-size: 11px;
+}
+
+.cf-rule-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.cf-rule-text {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dropdown-group-label {
+  padding: 4px 10px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.ctx-submenu-group {
+  margin: 2px 6px 4px 12px;
+  padding-left: 6px;
+  border-left: 2px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+}
+
+.ctx-sub-item {
+  font-size: 11.5px;
+  padding: 4px 8px;
+}
+
+/* Master-Detail Linked Sub-Table Split Panel */
+.master-detail-panel {
+  height: 220px;
+  min-height: 150px;
+  max-height: 46%;
+  display: flex;
+  flex-direction: column;
+  border-top: 2px solid var(--accent);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.md-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome);
+}
+
+.md-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.md-join-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.md-join-desc code {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.md-child-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.md-child-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-control);
+  color: var(--text-primary);
+  font-size: 11px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.md-child-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.md-child-col {
+  font-family: var(--font-mono);
+  opacity: 0.78;
+}
+
+.md-origin-tag {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.md-origin-tag.orig-physical { color: var(--dev); }
+.md-origin-tag.orig-virtual { color: var(--accent); }
+.md-origin-tag.orig-convention { color: var(--test); }
+
+.md-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.md-stats {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.md-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-editor);
+}
+
+.md-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.md-state.is-error {
+  color: var(--prod);
+}
+
+.md-table-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.md-table {
+  width: 100%;
 }
 </style>

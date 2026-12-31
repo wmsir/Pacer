@@ -186,32 +186,11 @@
       <el-tab-pane label="BPMN 可视化图形设计器" name="bpmn">
         <div class="bpmn-designer-panel" :class="{ 'is-fullscreen': isBpmnFullscreen }">
           
-          <!-- 顶部 3 步编排引导向导条 -->
-          <div class="bpmn-wizard-steps-bar">
-            <div class="wizard-step" :class="{ 'is-active': currentStepIndex === 1, 'is-finish': currentStepIndex > 1 }">
-              <span class="step-badge">1</span>
-              <div class="step-texts">
-                <span class="step-main">① 选定生效目标</span>
-                <span class="step-sub">左侧选择资源组与目标数据库</span>
-              </div>
-            </div>
-            <div class="wizard-arrow">→</div>
-            <div class="wizard-step" :class="{ 'is-active': currentStepIndex === 2, 'is-finish': currentStepIndex > 2 }">
-              <span class="step-badge">2</span>
-              <div class="step-texts">
-                <span class="step-main">② 编排审批链路</span>
-                <span class="step-sub">拖拽/添加角色组或智能排他网关</span>
-              </div>
-            </div>
-            <div class="wizard-arrow">→</div>
-            <div class="wizard-step" :class="{ 'is-active': currentStepIndex === 3, 'is-finish': currentDeployStatus.isDeployed }">
-              <span class="step-badge">3</span>
-              <div class="step-texts">
-                <span class="step-main">③ 部署生效上线</span>
-                <span class="step-sub">一键下发至 Flowable 引擎</span>
-              </div>
-            </div>
-          </div>
+          <!-- 顶部 3 步编排引导向导与节点图例面板（模块化子组件） -->
+          <WorkflowLegendPanel
+            :current-step-index="currentStepIndex"
+            :is-deployed="currentDeployStatus.isDeployed"
+          />
 
           <div class="bpmn-toolbar">
             <div class="toolbar-left">
@@ -1205,6 +1184,7 @@ import 'bpmn-js/dist/assets/bpmn-js.css'
 import 'bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css'
 import request from '../utils/request'
 import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
+import WorkflowLegendPanel from '../components/workflow/WorkflowLegendPanel.vue'
 
 const router = useRouter()
 
@@ -3407,80 +3387,6 @@ onBeforeUnmount(() => {
 .canvas {
   width: 100%;
   height: 100%;
-}
-
-/* 顶部 3 步编排向导引导条 */
-.bpmn-wizard-steps-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: var(--c-surface);
-  padding: 10px 20px;
-  border-radius: 8px;
-  border: 1px solid var(--c-border);
-  box-shadow: var(--shadow-sm);
-}
-
-.wizard-step {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  opacity: 0.65;
-  transition: all 0.3s;
-}
-
-.wizard-step.is-active {
-  opacity: 1;
-}
-
-.wizard-step.is-finish {
-  opacity: 0.9;
-}
-
-.step-badge {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: var(--c-border);
-  color: var(--c-text-2);
-  font-weight: 700;
-  font-size: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.wizard-step.is-active .step-badge {
-  background: var(--c-accent);
-  color: #ffffff;
-  box-shadow: var(--shadow-sm);
-}
-
-.wizard-step.is-finish .step-badge {
-  background: var(--c-success);
-  color: #ffffff;
-}
-
-.step-texts {
-  display: flex;
-  flex-direction: column;
-}
-
-.step-main {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--c-text);
-}
-
-.step-sub {
-  font-size: 11px;
-  color: var(--c-text-3);
-}
-
-.wizard-arrow {
-  color: var(--c-text-4);
-  font-weight: 700;
-  font-size: 14px;
 }
 
 /* 资源组卡片选中高亮 */

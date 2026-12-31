@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import '../l10n/app_localizations.dart';
 import '../models/db_instance_model.dart';
 import '../services/cluster_service.dart';
 import '../theme/pacer_theme.dart';
+import 'oncall_ops_screen.dart';
 
 class DbInstanceScreen extends StatefulWidget {
   const DbInstanceScreen({super.key});
@@ -275,6 +277,41 @@ class _DbInstanceScreenState extends State<DbInstanceScreen> {
                   ),
                 ),
               ],
+            ),
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: OutlinedButton.icon(
+                key: Key('instance_oncall_btn_${inst.id}'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: PacerTheme.riskHigh,
+                  side: BorderSide(
+                    color: PacerTheme.riskHigh.withValues(alpha: 0.55),
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => OnCallOpsScreen(
+                        initialInstanceId: inst.id,
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.emergency_outlined, size: 15),
+                label: Text(
+                  appTr('oncallQuickAction'),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
             ),
           ],
         ),

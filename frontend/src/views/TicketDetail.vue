@@ -160,30 +160,17 @@
         </div>
       </div>
 
-      <!-- 智能排他网关判定横幅 (实时展示预执行影响行数、判定阈值、SpEL 规则与当前责任审批人) -->
-      <div v-if="ticketDetail?.gatewayDecision" class="gateway-decision-banner">
-        <div class="gateway-banner-left">
-          <el-icon class="gw-icon"><Share /></el-icon>
-          <span class="gw-text">
-            智能排他网关判定：预执行累计影响行数为 <b>{{ ticketDetail.gatewayDecision.affectRows ?? ticketDetail?.detail?.affectRowsEstimate ?? 0 }}</b> 行（判定阈值：{{ ticketDetail.gatewayDecision.threshold || 1000 }} 行，SpEL: <code>{{ ticketDetail.gatewayDecision.spelExpression || '#{affectRows > 1000 || hasDdl == true}' }}</code>） → 路由至【<b :style="{ color: ticketDetail.gatewayDecision.isHighRisk ? '#dc2626' : '#16a34a' }">{{ ticketDetail.gatewayDecision.targetNodeName }}</b>】
-          </span>
-        </div>
-        <div class="gateway-banner-right" v-if="ticketDetail.gatewayDecision.eligibleApprovers && ticketDetail.gatewayDecision.eligibleApprovers.length > 0">
-          <span class="curr-approver-label">当前责任审核人：</span>
-          <div class="approver-pill-group">
-            <el-tag
-              v-for="app in ticketDetail.gatewayDecision.eligibleApprovers"
-              :key="app"
-              size="small"
-              :type="ticketDetail.gatewayDecision.isHighRisk ? 'danger' : 'success'"
-              effect="dark"
-              class="curr-approver-tag"
-            >
-              {{ app }}
-            </el-tag>
-          </div>
-        </div>
-      </div>
+      <!-- 智能排他网关判定横幅（模块化组件：实时展示预执行影响行数、判定阈值、SpEL 规则与当前责任审批人） -->
+      <TicketRiskSummaryStrip
+        v-if="ticketDetail?.gatewayDecision"
+        mode="detail"
+        :affect-rows="ticketDetail.gatewayDecision.affectRows ?? ticketDetail?.detail?.affectRowsEstimate ?? 0"
+        :threshold="ticketDetail.gatewayDecision.threshold || 1000"
+        :spel-expression="ticketDetail.gatewayDecision.spelExpression || '#{affectRows > 1000 || hasDdl == true}'"
+        :is-high-risk="Boolean(ticketDetail.gatewayDecision.isHighRisk)"
+        :target-node-name="ticketDetail.gatewayDecision.targetNodeName"
+        :eligible-approvers="ticketDetail.gatewayDecision.eligibleApprovers || []"
+      />
 
       <!-- 视图呈现切换栏与当前审批人快速指示 -->
       <div class="view-switch-row" style="display: flex; justify-content: space-between; align-items: center; margin: 12px 0 16px 0; padding: 0 4px; flex-wrap: wrap; gap: 8px;">
@@ -1602,7 +1589,7 @@ import {
   ArrowLeft, CopyDocument, Download, Connection, Check,
   Loading, Close, UserFilled, User, ChatLineSquare, Stamp,
   Document, Tickets, EditPen, VideoPlay, Clock, Tools, Finished, Refresh,
-  FullScreen, Bell, RefreshLeft, Share
+  FullScreen, Bell, RefreshLeft
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { downloadTicketAttachment } from '../api/ticket'
@@ -1612,6 +1599,7 @@ import ExecutionProgressPanel from '../components/ExecutionProgressPanel.vue'
 import TicketPrReviewPanel from '../components/TicketPrReviewPanel.vue'
 import TicketCustomFieldsCard from '../components/TicketCustomFieldsCard.vue'
 import TicketOperationLogCard from '../components/TicketOperationLogCard.vue'
+import TicketRiskSummaryStrip from '../components/ticket/TicketRiskSummaryStrip.vue'
 import { useRealtimeSse } from '../composables/useRealtimeSse'
 import { setTicketPrefill } from '../utils/ticketPrefill'
 import {
@@ -3174,70 +3162,6 @@ onBeforeUnmount(() => {
   /* inherits flex from card-header-flex */
 }
 
-/* 智能排他网关决策横幅 */
-.gateway-decision-banner {
-  background: var(--c-accent-soft);
-  border: 1px solid var(--c-accent-border);
-  border-radius: 8px;
-  padding: 10px 16px;
-  margin-bottom: 16px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-  box-shadow: var(--shadow-sm);
-}
-
-.gateway-banner-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--c-text);
-  line-height: 1.5;
-}
-
-.gw-icon {
-  font-size: 16px;
-  color: var(--c-accent);
-  flex-shrink: 0;
-}
-
-.gw-text code {
-  background: var(--c-border);
-  color: var(--c-text);
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-family: 'Fira Code', Consolas, monospace;
-  font-size: 12px;
-}
-
-.gateway-banner-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.curr-approver-label {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--c-text-2);
-}
-
-.approver-pill-group {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.curr-approver-tag {
-  font-weight: 600;
-  font-size: 11.5px;
-  border-radius: 6px;
-}
-
 /* BPMN 2.0 流程图主画布 */
 .bpmn-flow-visual-box {
   display: flex;
@@ -4508,59 +4432,6 @@ onBeforeUnmount(() => {
 
 .rollback-file-box {
   padding: 8px;
-}
-
-.gateway-decision-banner {
-  margin: 0 16px 16px 16px;
-  background: var(--c-success-soft);
-  border: 1px solid var(--c-success-border);
-  border-radius: 6px;
-  padding: 10px 14px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.gateway-decision-banner.high-risk {
-  background: var(--c-danger-soft);
-  border-color: var(--c-danger-border);
-}
-
-.banner-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--c-text-2);
-  flex-wrap: wrap;
-}
-
-.banner-icon {
-  font-size: 16px;
-  color: var(--c-accent);
-}
-
-.banner-title {
-  font-weight: 700;
-  color: var(--c-text);
-}
-
-.banner-detail {
-  color: var(--c-text-2);
-}
-
-.branch-highlight {
-  font-weight: 600;
-}
-
-.branch-highlight.red {
-  color: var(--c-danger);
-}
-
-.branch-highlight.green {
-  color: var(--c-success);
 }
 
 .custom-fields-grid {

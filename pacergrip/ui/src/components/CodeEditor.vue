@@ -19,6 +19,7 @@ import {
   ViewPlugin,
   type ViewUpdate,
   WidgetType,
+  crosshairCursor,
   drawSelection,
   gutter,
   highlightActiveLine,
@@ -27,6 +28,7 @@ import {
   hoverTooltip,
   keymap,
   lineNumbers,
+  rectangularSelection,
   showTooltip,
 } from '@codemirror/view';
 import {
@@ -52,7 +54,12 @@ import {
   syntaxHighlighting,
 } from '@codemirror/language';
 import { tags as lezerTags } from '@lezer/highlight';
-import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search';
+import {
+  highlightSelectionMatches,
+  openSearchPanel,
+  searchKeymap,
+  selectNextOccurrence,
+} from '@codemirror/search';
 import {
   acceptCompletion,
   autocompletion,
@@ -119,6 +126,12 @@ import {
   type UpdateStatementInfo,
 } from '../utils/sqlIntel';
 import { comboToCodeMirrorKey, useKeymap } from '../utils/keymap';
+import {
+  formatSqlWithProfile,
+  loadSqlFormatterProfile,
+  suggestSmartJoinClauses,
+  type SqlFormatterProfile,
+} from '../utils/smartJoinAndFormatter';
 import {
   buildLimitClauseForEngine,
   extractReferencedTablesInStatement,
@@ -229,6 +242,7 @@ const emit = defineEmits<{
   (e: 'explain-shortcut'): void;
   (e: 'save-shortcut'): void;
   (e: 'format-shortcut'): void;
+  (e: 'open-formatter-profile'): void;
   (e: 'run-md-block', block: MarkdownSqlBlock): void;
   (e: 'explain-md-block', block: MarkdownSqlBlock): void;
   (e: 'open-md-block-console', block: MarkdownSqlBlock): void;
@@ -2419,6 +2433,55 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
     }
   }
 
+  // 2b. Smart JOIN ON whole-clause autocomplete (Physical FK > Virtual FK > Naming Convention)
+  const sqlBeforeCursor = docWindow.slice(0, relPos);
+  const joinCtxMatch =
+    /\b(?:(?:inner|left|right|full|cross)\s+(?:outer\s+)?)?join\s+([`"'\[]?[A-Za-z0-9_$]*)$/i.exec(
+      sqlBeforeCursor,
+    );
+  if (joinCtxMatch) {
+    const typedRaw = joinCtxMatch[1] ?? '';
+    const typedClean = typedRaw.replace(/^[`"'\[]/, '');
+    const smartSuggestions = suggestSmartJoinClauses({
+      sqlBeforeCursor,
+      typedPrefix: typedClean,
+      schemaMap: schema,
+      foreignKeyMap: props.foreignKeyMap,
+      engineKey: props.engineKey,
+    });
+    const joinOptions: Completion[] = smartSuggestions.map((s) => ({
+      label: s.label,
+      detail: s.detail,
+      info: s.reason,
+      type: 'class',
+      boost: 99,
+      apply: (v, completion, from, to) => {
+        v.dispatch({
+          changes: { from, to, insert: s.insertText },
+          selection: EditorSelection.cursor(from + s.insertText.length),
+          annotations: pickedCompletion.of(completion),
+        });
+        emit('table-picked', s.targetTable);
+      },
+    }));
+    if (
+      tableNames.length > 0 &&
+      (typedClean.length > 0 || context.explicit || joinOptions.length > 0)
+    ) {
+      joinOptions.push(...buildTableCompletions(schema, 85, typedClean));
+    }
+    if (joinOptions.length > 0) {
+      return {
+        from: context.pos - typedRaw.length,
+        options: joinOptions,
+        validFor:
+          metadataIndex.value.tableKeys.length > MAX_TABLE_COMPLETIONS
+            ? undefined
+            : /^[`"'\[]?[A-Za-z0-9_$]*$/,
+      };
+    }
+  }
+
   // 3. Table completion directly after FROM / JOIN / INTO / UPDATE / ALTER TABLE / TRUNCATE
   const tableCtx = context.matchBefore(
     /\b(?:from|join|into|update|table|truncate)\s+([`"']?[A-Za-z0-9_$]*)$/i,
@@ -3095,6 +3158,8 @@ onMounted(() => {
         keymap.of([
           { key: 'Tab', run: tryHandleEditorTab },
           { key: 'Shift-Tab', run: tryHandleEditorShiftTab },
+          { key: 'Mod-d', run: selectNextOccurrence },
+          { key: 'Alt-j', run: selectNextOccurrence },
           { key: 'Alt-Enter', run: () => openIntentionsMenu() },
           { key: 'Shift-F6', run: () => openRenameSymbol() },
           { key: 'Ctrl-q', run: () => showQuickDoc() },
@@ -3112,6 +3177,8 @@ onMounted(() => {
       foldGutter(),
       drawSelection(),
       EditorState.allowMultipleSelections.of(true),
+      rectangularSelection(),
+      crosshairCursor(),
       indentOnInput(),
       bracketMatching(),
       closeBrackets(),
@@ -3393,6 +3460,35 @@ function replaceAll(text: string) {
   view.focus();
 }
 
+function formatWithActiveProfile(overrideProfile?: SqlFormatterProfile): string {
+  const profile = overrideProfile ?? loadSqlFormatterProfile();
+  if (!view) {
+    return formatSqlWithProfile(props.modelValue || '', profile);
+  }
+  const state = view.state;
+  const sel = state.selection.main;
+  const formatSelectionOnly = state.selection.ranges.length === 1 && !sel.empty;
+  const sourceText = formatSelectionOnly
+    ? state.sliceDoc(sel.from, sel.to)
+    : getDocString(state.doc);
+  const formatted = formatSqlWithProfile(sourceText, profile);
+  if (!effectiveReadOnly.value && formatted !== sourceText) {
+    if (formatSelectionOnly) {
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: formatted },
+        selection: { anchor: sel.from, head: sel.from + formatted.length },
+      });
+    } else {
+      view.dispatch({
+        changes: { from: 0, to: state.doc.length, insert: formatted },
+        selection: { anchor: Math.min(sel.head, formatted.length) },
+      });
+    }
+    view.focus();
+  }
+  return formatted;
+}
+
 function triggerAiAssistant(mode: 'text_to_sql' | 'fix_error' | 'optimize' = 'text_to_sql') {
   const sql = view ? getDocString(view.state.doc) : props.modelValue;
   emit('open-ai-assistant', { mode, sql, selectedSql: getSelectedText() });
@@ -3405,6 +3501,7 @@ defineExpose({
   focus,
   replaceSelection,
   replaceAll,
+  formatWithActiveProfile,
   expandTemplate,
   getStatements,
   openIntentionsMenu,
@@ -3540,6 +3637,28 @@ onBeforeUnmount(() => {
         </div>
         <div class="ce-intention-desc">{{ act.description }}</div>
       </button>
+      <div class="ce-intention-footer">
+        <button
+          type="button"
+          class="ce-intention-foot-btn"
+          @click="
+            intentionMenu.open = false;
+            formatWithActiveProfile();
+          "
+        >
+          按当前规范格式化 SQL
+        </button>
+        <button
+          type="button"
+          class="ce-intention-foot-btn is-accent"
+          @click="
+            intentionMenu.open = false;
+            emit('open-formatter-profile');
+          "
+        >
+          SQL 格式化规范…
+        </button>
+      </div>
     </div>
 
     <!-- Shift+F6 Inline Rename Symbol Floating Bar -->
@@ -3850,6 +3969,36 @@ onBeforeUnmount(() => {
 .ce-intention-desc {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.ce-intention-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised, var(--bg-chrome));
+}
+
+.ce-intention-foot-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-surface, var(--bg-island));
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ce-intention-foot-btn:hover {
+  background: var(--bg-hover);
+}
+
+.ce-intention-foot-btn.is-accent {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .ce-rename-bar {
