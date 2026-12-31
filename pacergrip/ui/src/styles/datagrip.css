@@ -2333,6 +2333,9 @@ table.dg-grid td.empty-data-cell {
 .context-menu {
   position: fixed;
   min-width: 212px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-popup);
   border: 1px solid var(--border-popup);
   border-radius: 10px;
@@ -4453,9 +4456,161 @@ table.dg-grid-fixed th.virtual-spacer-cell {
 }
 
 .range-selected-cell {
-  background: color-mix(in srgb, var(--accent) 18%, transparent) !important;
-  outline: 1px dashed color-mix(in srgb, var(--accent) 65%, transparent);
-  outline-offset: -1px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent) !important;
+  position: relative;
+}
+
+.range-edge-top {
+  box-shadow: inset 0 1.5px 0 0 var(--accent);
+}
+
+.range-edge-bottom {
+  box-shadow: inset 0 -1.5px 0 0 var(--accent);
+}
+
+.range-edge-left {
+  box-shadow: inset 1.5px 0 0 0 var(--accent);
+}
+
+.range-edge-right {
+  box-shadow: inset -1.5px 0 0 0 var(--accent);
+}
+
+.range-edge-top.range-edge-left {
+  box-shadow: inset 1.5px 1.5px 0 0 var(--accent);
+}
+
+.range-edge-top.range-edge-right {
+  box-shadow: inset -1.5px 1.5px 0 0 var(--accent);
+}
+
+.range-edge-bottom.range-edge-left {
+  box-shadow: inset 1.5px -1.5px 0 0 var(--accent);
+}
+
+.range-edge-bottom.range-edge-right {
+  box-shadow: inset -1.5px -1.5px 0 0 var(--accent);
+}
+
+.range-edge-top.range-edge-bottom {
+  box-shadow: inset 0 1.5px 0 0 var(--accent), inset 0 -1.5px 0 0 var(--accent);
+}
+
+.range-edge-left.range-edge-right {
+  box-shadow: inset 1.5px 0 0 0 var(--accent), inset -1.5px 0 0 0 var(--accent);
+}
+
+.range-edge-top.range-edge-left.range-edge-right {
+  box-shadow: inset 1.5px 1.5px 0 0 var(--accent), inset -1.5px 0 0 0 var(--accent);
+}
+
+.range-edge-bottom.range-edge-left.range-edge-right {
+  box-shadow: inset 1.5px -1.5px 0 0 var(--accent), inset -1.5px 0 0 0 var(--accent);
+}
+
+.range-edge-top.range-edge-bottom.range-edge-left {
+  box-shadow: inset 1.5px 1.5px 0 0 var(--accent), inset 0 -1.5px 0 0 var(--accent);
+}
+
+.range-edge-top.range-edge-bottom.range-edge-right {
+  box-shadow: inset -1.5px 1.5px 0 0 var(--accent), inset 0 -1.5px 0 0 var(--accent);
+}
+
+.fill-preview-cell {
+  background: color-mix(in srgb, var(--accent) 22%, transparent) !important;
+  outline: 1.5px dashed var(--accent);
+  outline-offset: -1.5px;
+}
+
+.grid-scroll.is-range-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: cell;
+}
+
+table.dg-grid td:not(.sticky-rownum):not(.pinned-col) {
+  position: relative;
+}
+
+.cell-fill-handle {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 7px;
+  height: 7px;
+  background: var(--accent);
+  border: 1px solid var(--bg-editor, #ffffff);
+  border-radius: 1px;
+  cursor: crosshair;
+  z-index: 4;
+}
+
+.cell-fill-handle:hover {
+  transform: scale(1.22);
+}
+
+table.dg-grid th.col-header-in-range {
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-chrome)) !important;
+  color: var(--accent);
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+table.dg-grid th.col-header-selected {
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg-chrome)) !important;
+  color: var(--accent);
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+}
+
+.grid-range-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-chrome));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+  flex-wrap: wrap;
+}
+
+.grid-range-col-select {
+  width: auto;
+  max-width: 190px;
+  height: 25px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+}
+
+.grid-range-col-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grid-range-input {
+  width: 210px;
+  height: 25px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.context-menu-header {
+  padding: 5px 10px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
 }
 
 .watch-row-added {

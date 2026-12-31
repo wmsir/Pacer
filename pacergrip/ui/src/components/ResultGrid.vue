@@ -70,6 +70,21 @@ import {
   type GridUpdateMergeMode,
   type QuickChartType,
 } from '../utils/sqlTools';
+import {
+  computeFillDownChanges,
+  computeFillHandleChanges,
+  computeFillHandlePreviewBounds,
+  computeFillRightChanges,
+  expandPasteMatrixToSelection,
+  formatColumnNamesForCopy,
+  getSelectedRangeColumns,
+  getSelectedRangeRowIndices,
+  isCoordInsideBounds,
+  normalizeSelectionBounds,
+  type ColumnNameCopyMode,
+  type GridCellChangeItem,
+  type GridSelectionBounds,
+} from '../utils/gridRangeTools';
 
 export interface ResultTabItem {
   id: string;
@@ -323,6 +338,20 @@ const watchDiffByTab = reactive<
 
 const rangeAnchor = ref<{ dispRow: number; colIdx: number } | null>(null);
 const rangeEnd = ref<{ dispRow: number; colIdx: number } | null>(null);
+const isDraggingRange = ref(false);
+const isDraggingFillHandle = ref(false);
+const fillPreview = ref<{
+  axis: 'down' | 'up' | 'right' | 'left';
+  targetBounds: GridSelectionBounds;
+} | null>(null);
+const selectedHeaderCols = ref<string[]>([]);
+const isDraggingHeaders = ref(false);
+const headerDragAnchorColIdx = ref<number | null>(null);
+const headerDragMoved = ref(false);
+const suppressNextHeaderClick = ref(false);
+const rangeBatchValue = ref('');
+const rangeBatchTargetCol = ref('__ALL__');
+const rangeBatchInputRef = ref<HTMLInputElement | null>(null);
 const viewerDecoderTab = ref<'raw' | 'base64' | 'url' | 'jwt' | 'hex' | 'image'>('raw');
 
 // Per-result-tab mutation drafts
@@ -700,10 +729,103 @@ function isRowDeleted(origIdx: number): boolean {
   return deletedRowSet.value.has(origIdx);
 }
 
-function onCellMouseEnter(ev: MouseEvent, origIdx: number, col: string) {
+function onCellMouseEnter(ev: MouseEvent, origIdx: number, col: string, dispRow?: number) {
   const el = ev.currentTarget as HTMLElement | null;
   if (el) {
     el.title = originalCellTooltip(origIdx, col);
+  }
+  if (dispRow === undefined) return;
+  const colIdx = colOrderIndexMap.value.get(col);
+  if (colIdx === undefined) return;
+  if (isDraggingRange.value && rangeAnchor.value) {
+    rangeEnd.value = { dispRow, colIdx };
+    return;
+  }
+  if (isDraggingFillHandle.value && selectionBounds.value) {
+    fillPreview.value = computeFillHandlePreviewBounds(selectionBounds.value, dispRow, colIdx);
+  }
+}
+
+function onCellMouseDown(ev: MouseEvent, origIdx: number, col: string, dispRow: number) {
+  if (ev.button !== 0) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('button, input, textarea, select, .cell-fill-handle')) return;
+  const colIdx = colOrderIndexMap.value.get(col);
+  if (colIdx === undefined) return;
+
+  cellCtxMenu.visible = false;
+  headerCtxMenu.visible = false;
+  selectedHeaderCols.value = [];
+  selectedIsInserted.value = false;
+  selectedRowOrigIdx.value = origIdx;
+  selectedColName.value = col;
+  syncValueViewerDraft();
+
+  if (ev.shiftKey && rangeAnchor.value) {
+    rangeEnd.value = { dispRow, colIdx };
+  } else {
+    rangeAnchor.value = { dispRow, colIdx };
+    rangeEnd.value = { dispRow, colIdx };
+    isDraggingRange.value = true;
+  }
+}
+
+function startFillHandleMouseDown(ev: MouseEvent) {
+  if (ev.button !== 0) return;
+  const res = currentResult.value;
+  if (!res || !selectionBounds.value) return;
+  if (isTargetView.value) {
+    notifyViewReadOnly('填充修改数据');
+    return;
+  }
+  if (res.readOnly) {
+    emit('notify', '当前数据源为只读模式，无法拖拽填充', 'warn');
+    return;
+  }
+  ev.preventDefault();
+  ev.stopPropagation();
+  isDraggingFillHandle.value = true;
+  fillPreview.value = null;
+}
+
+function finishGlobalGridDrags() {
+  if (isDraggingRange.value) {
+    isDraggingRange.value = false;
+  }
+  if (isDraggingHeaders.value) {
+    isDraggingHeaders.value = false;
+    headerDragAnchorColIdx.value = null;
+    if (headerDragMoved.value) {
+      suppressNextHeaderClick.value = true;
+      window.setTimeout(() => {
+        suppressNextHeaderClick.value = false;
+      }, 0);
+    }
+    headerDragMoved.value = false;
+  }
+  if (isDraggingFillHandle.value) {
+    isDraggingFillHandle.value = false;
+    const preview = fillPreview.value;
+    const src = selectionBounds.value;
+    fillPreview.value = null;
+    if (preview && src) {
+      const changes = computeFillHandleChanges(
+        src,
+        preview.axis,
+        preview.targetBounds,
+        orderedDisplayCols.value,
+        displayedRows.value,
+      );
+      stageCellChanges(changes, '已拖拽填充');
+      rangeAnchor.value = {
+        dispRow: Math.min(src.r1, preview.targetBounds.r1),
+        colIdx: Math.min(src.c1, preview.targetBounds.c1),
+      };
+      rangeEnd.value = {
+        dispRow: Math.max(src.r2, preview.targetBounds.r2),
+        colIdx: Math.max(src.c2, preview.targetBounds.c2),
+      };
+    }
   }
 }
 
@@ -1236,13 +1358,13 @@ function triggerPreviewMutations(opts?: {
   });
 }
 
-// ==================== Whole-Page Batch Column Edit ====================
+// ==================== Whole-Page / Range Batch Column Edit ====================
 const batchColModal = reactive<{
   visible: boolean;
   initialCol: string;
   initialValue: string;
   initialSetNull: boolean;
-  initialScope: 'page' | 'selected';
+  initialScope: 'page' | 'selected' | 'range';
 }>({
   visible: false,
   initialCol: '',
@@ -1278,7 +1400,7 @@ function openBatchColumnEdit(opts?: {
   col?: string;
   value?: string;
   setNull?: boolean;
-  scope?: 'page' | 'selected';
+  scope?: 'page' | 'selected' | 'range';
 }) {
   const res = currentResult.value;
   if (!res) return;
@@ -1298,10 +1420,12 @@ function openBatchColumnEdit(opts?: {
   if (tableName && res.primaryKeys.length === 0) {
     emit('resolve-table-keys', res, tableName);
   }
-  batchColModal.initialCol = opts?.col ?? selectedColName.value ?? '';
+  const defaultScope =
+    opts?.scope ?? (hasMultiCellRange.value ? 'range' : 'page');
+  batchColModal.initialCol = opts?.col ?? (defaultScope === 'range' ? '' : selectedColName.value ?? '');
   batchColModal.initialValue = opts?.value ?? '';
   batchColModal.initialSetNull = Boolean(opts?.setNull);
-  batchColModal.initialScope = opts?.scope ?? 'page';
+  batchColModal.initialScope = defaultScope;
   batchColModal.visible = true;
 }
 
@@ -1316,31 +1440,48 @@ function openBatchEditFromFloatingCell() {
     col,
     value: val,
     setNull: isNull,
-    scope: 'page',
+    scope: hasMultiCellRange.value ? 'range' : 'page',
   });
+}
+
+function applyFloatingEditToSelectedRange() {
+  const ed = editingCell.value;
+  if (!ed || ed.isInserted || !hasMultiCellRange.value) return;
+  const valText = ed.draftText;
+  const isNull = ed.setNullFlag;
+  editingCell.value = null;
+  applyUniformValueToRange(valText, isNull, '__ALL__');
 }
 
 function handleApplyBatchColumnEdit(result: BatchColumnEditResult) {
   const res = currentResult.value;
   if (!res) return;
   const draft = ensureDraft(res.id);
-  const col = result.targetColumn;
+  const cols =
+    result.targetColumns && result.targetColumns.length > 0
+      ? result.targetColumns
+      : [result.targetColumn];
   if (result.preferredKeyColumns.length > 0) {
     draft.preferredKeyColumns = [...result.preferredKeyColumns];
   }
+  let changedCells = 0;
   for (const rowIdx of result.targetRowIndices) {
-    const origVal = res.rows[rowIdx]?.[col];
-    const nextVal = result.newValueByRow[rowIdx];
-    if (nextVal === origVal) {
-      if (draft.modified[rowIdx]) {
-        delete draft.modified[rowIdx][col];
-        if (Object.keys(draft.modified[rowIdx]).length === 0) {
-          delete draft.modified[rowIdx];
+    const perRowMap =
+      result.newValuesByRow?.[rowIdx] ?? { [result.targetColumn]: result.newValueByRow[rowIdx] };
+    for (const [col, nextVal] of Object.entries(perRowMap)) {
+      const origVal = res.rows[rowIdx]?.[col];
+      if (nextVal === origVal) {
+        if (draft.modified[rowIdx]) {
+          delete draft.modified[rowIdx][col];
+          if (Object.keys(draft.modified[rowIdx]).length === 0) {
+            delete draft.modified[rowIdx];
+          }
         }
+      } else {
+        if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
+        draft.modified[rowIdx][col] = nextVal;
+        changedCells += 1;
       }
-    } else {
-      if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
-      draft.modified[rowIdx][col] = nextVal;
     }
   }
   batchColModal.visible = false;
@@ -1352,9 +1493,10 @@ function handleApplyBatchColumnEdit(result: BatchColumnEditResult) {
       preferredKeyColumns: result.preferredKeyColumns,
     });
   } else {
+    const colDesc = cols.length > 1 ? `${cols.length} 列（${changedCells} 格）` : `[${cols[0]}]`;
     emit(
       'notify',
-      `已将当前页 ${result.targetRowIndices.length} 行的 [${col}] 批量暂存，点击「预览 / 编辑 SQL」即可核对每条主键 UPDATE`,
+      `已将 ${result.targetRowIndices.length} 行的 ${colDesc} 批量暂存，点击「预览 / 编辑 SQL」即可核对每条主键 UPDATE`,
     );
   }
 }
@@ -1419,13 +1561,41 @@ const colOrderIndexMap = computed(() => {
   return m;
 });
 
-const selectionBounds = computed(() => {
-  if (!rangeAnchor.value || !rangeEnd.value) return null;
-  const r1 = Math.min(rangeAnchor.value.dispRow, rangeEnd.value.dispRow);
-  const r2 = Math.max(rangeAnchor.value.dispRow, rangeEnd.value.dispRow);
-  const c1 = Math.min(rangeAnchor.value.colIdx, rangeEnd.value.colIdx);
-  const c2 = Math.max(rangeAnchor.value.colIdx, rangeEnd.value.colIdx);
-  return { r1, r2, c1, c2 };
+const selectionBounds = computed<GridSelectionBounds | null>(() =>
+  normalizeSelectionBounds(
+    rangeAnchor.value,
+    rangeEnd.value,
+    displayedRows.value.length,
+    orderedDisplayCols.value.length,
+  ),
+);
+
+const hasMultiCellRange = computed(() => {
+  const b = selectionBounds.value;
+  return Boolean(b && (b.r2 > b.r1 || b.c2 > b.c1));
+});
+
+const selectedRangeColumns = computed(() =>
+  getSelectedRangeColumns(selectionBounds.value, orderedDisplayCols.value),
+);
+
+const selectedRangeRowIndices = computed(() =>
+  getSelectedRangeRowIndices(selectionBounds.value, displayedRows.value),
+);
+
+const selectedRangeColsSet = computed(() => new Set(selectedRangeColumns.value));
+const selectedHeaderColsSet = computed(() => new Set(selectedHeaderCols.value));
+
+watch(selectedRangeColumns, (cols) => {
+  if (cols.length === 0) {
+    rangeBatchTargetCol.value = '__ALL__';
+    return;
+  }
+  if (cols.length === 1) {
+    rangeBatchTargetCol.value = cols[0];
+  } else if (rangeBatchTargetCol.value !== '__ALL__' && !cols.includes(rangeBatchTargetCol.value)) {
+    rangeBatchTargetCol.value = '__ALL__';
+  }
 });
 
 function isCellInRange(dispRow: number, col: string): boolean {
@@ -1435,6 +1605,271 @@ function isCellInRange(dispRow: number, col: string): boolean {
   const cIdx = colOrderIndexMap.value.get(col);
   if (cIdx === undefined) return false;
   return dispRow >= b.r1 && dispRow <= b.r2 && cIdx >= b.c1 && cIdx <= b.c2;
+}
+
+function getCellRangeEdgeClasses(dispRow: number, col: string) {
+  const b = selectionBounds.value;
+  const cIdx = colOrderIndexMap.value.get(col);
+  const inMulti = Boolean(b && (b.r2 > b.r1 || b.c2 > b.c1) && cIdx !== undefined && isCoordInsideBounds(b, dispRow, cIdx));
+  const inFill = Boolean(
+    fillPreview.value &&
+      cIdx !== undefined &&
+      isCoordInsideBounds(fillPreview.value.targetBounds, dispRow, cIdx),
+  );
+  return {
+    'range-selected-cell': inMulti,
+    'range-edge-top': inMulti && dispRow === b!.r1,
+    'range-edge-bottom': inMulti && dispRow === b!.r2,
+    'range-edge-left': inMulti && cIdx === b!.c1,
+    'range-edge-right': inMulti && cIdx === b!.c2,
+    'fill-preview-cell': inFill,
+  };
+}
+
+function isFillHandleAnchorCell(dispRow: number, col: string): boolean {
+  const res = currentResult.value;
+  if (!res || res.readOnly || isTargetView.value || selectedIsInserted.value) return false;
+  const b = selectionBounds.value;
+  if (!b) return false;
+  const cIdx = colOrderIndexMap.value.get(col);
+  return cIdx !== undefined && dispRow === b.r2 && cIdx === b.c2;
+}
+
+function clearRangeSelection() {
+  rangeAnchor.value = null;
+  rangeEnd.value = null;
+  selectedHeaderCols.value = [];
+  rangeBatchValue.value = '';
+}
+
+function stageCellChanges(changes: GridCellChangeItem[], noticePrefix: string): number {
+  const res = currentResult.value;
+  if (!res) return 0;
+  if (isTargetView.value) {
+    notifyViewReadOnly('修改数据');
+    return 0;
+  }
+  if (res.readOnly) {
+    emit('notify', '当前数据源为只读模式，无法修改结果集', 'warn');
+    return 0;
+  }
+  if (changes.length === 0) return 0;
+  const draft = ensureDraft(res.id);
+  const deletedSet = deletedRowSet.value;
+  let applied = 0;
+  for (const ch of changes) {
+    if (deletedSet.has(ch.origIdx)) continue;
+    const origVal = res.rows[ch.origIdx]?.[ch.col];
+    if (ch.newValue === origVal) {
+      if (draft.modified[ch.origIdx]) {
+        delete draft.modified[ch.origIdx][ch.col];
+        if (Object.keys(draft.modified[ch.origIdx]).length === 0) {
+          delete draft.modified[ch.origIdx];
+        }
+      }
+    } else {
+      if (!draft.modified[ch.origIdx]) draft.modified[ch.origIdx] = {};
+      draft.modified[ch.origIdx][ch.col] = ch.newValue;
+    }
+    applied += 1;
+  }
+  syncValueViewerDraft();
+  if (applied > 0) {
+    emit('notify', `${noticePrefix} ${applied} 个单元格，可点击上方变更栏预览或直接执行 SQL`);
+  }
+  return applied;
+}
+
+function applyUniformValueToRange(rawText: string, setNull: boolean, colTargetOverride?: string) {
+  const res = currentResult.value;
+  const b = selectionBounds.value;
+  if (!res || !b) return;
+  if (isTargetView.value) {
+    notifyViewReadOnly(setNull ? '设为 NULL' : '批量修改区域数据');
+    return;
+  }
+  if (res.readOnly) {
+    emit('notify', '当前数据源为只读模式，无法修改结果集', 'warn');
+    return;
+  }
+  const targetSetting = colTargetOverride ?? rangeBatchTargetCol.value;
+  const cols =
+    targetSetting === '__ALL__'
+      ? selectedRangeColumns.value
+      : selectedRangeColumns.value.includes(targetSetting)
+        ? [targetSetting]
+        : selectedRangeColumns.value;
+  if (cols.length === 0) return;
+
+  const rows = displayedRows.value;
+  const changes: GridCellChangeItem[] = [];
+  for (let r = b.r1; r <= b.r2 && r < rows.length; r += 1) {
+    const origIdx = rows[r].origIdx;
+    for (const col of cols) {
+      const origVal = res.rows[origIdx]?.[col];
+      const nextVal = setNull ? null : coerceInputValue(rawText, origVal);
+      changes.push({ origIdx, col, newValue: nextVal });
+    }
+  }
+  stageCellChanges(changes, setNull ? '已将选区设为 NULL，共' : '已批量修改选区');
+}
+
+function applyFillDown() {
+  const b = selectionBounds.value;
+  if (!b || b.r2 <= b.r1) {
+    emit('notify', '请先框选至少 2 行区域，再使用向下填充 (Ctrl+D)');
+    return;
+  }
+  const changes = computeFillDownChanges(b, orderedDisplayCols.value, displayedRows.value);
+  stageCellChanges(changes, '已按首行向下填充');
+}
+
+function applyFillRight() {
+  const b = selectionBounds.value;
+  if (!b || b.c2 <= b.c1) {
+    emit('notify', '请先框选至少 2 列区域，再使用向右填充 (Ctrl+R)');
+    return;
+  }
+  const changes = computeFillRightChanges(b, orderedDisplayCols.value, displayedRows.value);
+  stageCellChanges(changes, '已按首列向右填充');
+}
+
+function setSelectedRangeNull() {
+  const b = selectionBounds.value;
+  if (!b) return;
+  applyUniformValueToRange('', true, '__ALL__');
+}
+
+// ==================== Column Header Selection & Right-Click Copy ====================
+const headerCtxMenu = reactive<{
+  visible: boolean;
+  x: number;
+  y: number;
+  col: string;
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  col: '',
+});
+
+const headerCtxTargetCols = computed<string[]>(() => {
+  const col = headerCtxMenu.col;
+  if (!col) return [];
+  if (selectedHeaderCols.value.length > 1 && selectedHeaderColsSet.value.has(col)) {
+    return orderedDisplayCols.value.filter((c) => selectedHeaderColsSet.value.has(c));
+  }
+  if (selectedRangeColumns.value.length > 1 && selectedRangeColsSet.value.has(col)) {
+    return selectedRangeColumns.value;
+  }
+  return [col];
+});
+
+function selectWholeColumnRange(col: string) {
+  const cIdx = colOrderIndexMap.value.get(col);
+  const rows = displayedRows.value;
+  if (cIdx === undefined) return;
+  selectedHeaderCols.value = [col];
+  selectedColName.value = col;
+  if (rows.length > 0) {
+    selectedIsInserted.value = false;
+    selectedRowOrigIdx.value = rows[0].origIdx;
+    rangeAnchor.value = { dispRow: 0, colIdx: cIdx };
+    rangeEnd.value = { dispRow: rows.length - 1, colIdx: cIdx };
+    syncValueViewerDraft();
+    emit('notify', `已选中整列 [${col}]（本页 ${rows.length} 行），可直接修改、填充或复制`);
+  }
+}
+
+function onHeaderMouseDown(ev: MouseEvent, col: string) {
+  if (ev.button !== 0) return;
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('button, .col-resize-handle')) return;
+  const cIdx = colOrderIndexMap.value.get(col);
+  if (cIdx === undefined) return;
+  cellCtxMenu.visible = false;
+  headerCtxMenu.visible = false;
+  if (ev.ctrlKey || ev.metaKey) return;
+  isDraggingHeaders.value = true;
+  headerDragAnchorColIdx.value = cIdx;
+  headerDragMoved.value = false;
+}
+
+function onHeaderMouseEnter(col: string) {
+  if (!isDraggingHeaders.value || headerDragAnchorColIdx.value === null) return;
+  const cIdx = colOrderIndexMap.value.get(col);
+  if (cIdx === undefined) return;
+  if (cIdx !== headerDragAnchorColIdx.value) {
+    headerDragMoved.value = true;
+  }
+  if (!headerDragMoved.value) return;
+  const c1 = Math.min(headerDragAnchorColIdx.value, cIdx);
+  const c2 = Math.max(headerDragAnchorColIdx.value, cIdx);
+  const cols = orderedDisplayCols.value.slice(c1, c2 + 1);
+  selectedHeaderCols.value = cols;
+  selectedColName.value = col;
+  if (displayedRows.value.length > 0) {
+    selectedIsInserted.value = false;
+    selectedRowOrigIdx.value = displayedRows.value[0].origIdx;
+    rangeAnchor.value = { dispRow: 0, colIdx: c1 };
+    rangeEnd.value = { dispRow: displayedRows.value.length - 1, colIdx: c2 };
+  }
+}
+
+function onHeaderClick(col: string, ev: MouseEvent) {
+  if (suppressNextHeaderClick.value) {
+    suppressNextHeaderClick.value = false;
+    return;
+  }
+  if (ev.ctrlKey || ev.metaKey) {
+    ev.preventDefault();
+    const cur = [...selectedHeaderCols.value];
+    const idx = cur.indexOf(col);
+    if (idx >= 0) cur.splice(idx, 1);
+    else cur.push(col);
+    selectedHeaderCols.value = cur;
+    selectedColName.value = col;
+    return;
+  }
+  toggleSort(col, ev);
+}
+
+function openHeaderContextMenu(ev: MouseEvent, col: string) {
+  cellCtxMenu.visible = false;
+  showColPicker.value = false;
+  showExportMenu.value = false;
+  selectedColName.value = col;
+  if (
+    !selectedHeaderColsSet.value.has(col) &&
+    !(selectedRangeColumns.value.length > 1 && selectedRangeColsSet.value.has(col))
+  ) {
+    selectedHeaderCols.value = [col];
+  }
+  const menuW = 265;
+  const menuH = 420;
+  const maxX = Math.max(8, window.innerWidth - menuW);
+  const maxY = Math.max(8, window.innerHeight - menuH);
+  headerCtxMenu.x = Math.min(ev.clientX, maxX);
+  headerCtxMenu.y = Math.min(ev.clientY, maxY);
+  headerCtxMenu.col = col;
+  headerCtxMenu.visible = true;
+}
+
+function copyColumnNames(cols: string[], mode: ColumnNameCopyMode) {
+  const res = currentResult.value;
+  const text = formatColumnNamesForCopy(
+    cols,
+    mode,
+    res?.engineKey ?? 'mysql',
+    effectiveTargetTable.value || res?.sourceTable,
+  );
+  if (!text) return;
+  const uniqCount = new Set(cols.filter(Boolean)).size;
+  const label =
+    uniqCount === 1
+      ? `已复制列名：${text}`
+      : `已复制 ${uniqCount} 个列名${mode === 'lines' ? '（逐行）' : mode === 'quoted' ? '（SQL 引号格式）' : mode === 'qualified' ? '（含表名）' : '（逗号分隔）'}`;
+  void copyTextWithNotice(text, label);
 }
 
 const rangeSelectionStats = computed(() => {
@@ -1549,8 +1984,10 @@ function handleGridPaste(ev: ClipboardEvent) {
     return;
   }
   const clipText = ev.clipboardData?.getData('text/plain') ?? '';
-  const matrix = parseSpreadsheetPasteMatrix(clipText);
-  if (matrix.length === 0) return;
+  const rawMatrix = parseSpreadsheetPasteMatrix(clipText);
+  if (rawMatrix.length === 0) return;
+  const expanded = expandPasteMatrixToSelection(rawMatrix, selectionBounds.value);
+  const matrix = expanded.rows;
   const MAX_PASTE_ROWS = 2_000;
   const MAX_PASTE_CELLS = 20_000;
   const totalRawCells = matrix.reduce((acc, row) => acc + row.length, 0);
@@ -1660,6 +2097,8 @@ watch(
   () => {
     rangeAnchor.value = null;
     rangeEnd.value = null;
+    selectedHeaderCols.value = [];
+    headerCtxMenu.visible = false;
     const cols = currentResult.value?.columns ?? [];
     if (!newFilterCol.value || !cols.includes(newFilterCol.value)) {
       newFilterCol.value = cols[0] ?? '';
@@ -2153,10 +2592,26 @@ const cellCtxMenu = reactive<{
   col: '',
 });
 
-function openCellContextMenu(ev: MouseEvent, origIdx: number, col: string) {
-  selectCell(false, origIdx, col);
-  const maxX = Math.max(8, window.innerWidth - 245);
-  const maxY = Math.max(8, window.innerHeight - 420);
+function openCellContextMenu(ev: MouseEvent, origIdx: number, col: string, dispRow?: number) {
+  headerCtxMenu.visible = false;
+  showColPicker.value = false;
+  showExportMenu.value = false;
+  const colIdx = colOrderIndexMap.value.get(col);
+  const keepRange =
+    hasMultiCellRange.value &&
+    dispRow !== undefined &&
+    colIdx !== undefined &&
+    isCoordInsideBounds(selectionBounds.value, dispRow, colIdx);
+  if (keepRange) {
+    selectedIsInserted.value = false;
+    selectedRowOrigIdx.value = origIdx;
+    selectedColName.value = col;
+    syncValueViewerDraft();
+  } else {
+    selectCell(false, origIdx, col, undefined, dispRow);
+  }
+  const maxX = Math.max(8, window.innerWidth - 265);
+  const maxY = Math.max(8, window.innerHeight - 460);
   cellCtxMenu.x = Math.min(ev.clientX, maxX);
   cellCtxMenu.y = Math.min(ev.clientY, maxY);
   cellCtxMenu.origIdx = origIdx;
@@ -2260,6 +2715,7 @@ function headerTitle(col: string): string {
     if (meta.comment) parts.push(`注释: ${meta.comment}`);
   }
   parts.push(t('localSortHint'));
+  parts.push('右键复制列名/选中整列 · 拖拽表头或 Ctrl+点击多选列');
   return parts.join('\n');
 }
 
@@ -2388,6 +2844,46 @@ function handleGridKeydown(ev: KeyboardEvent) {
       }
     }
     return;
+  }
+
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'd' || ev.key === 'D')) {
+    if (hasMultiCellRange.value && selectionBounds.value && selectionBounds.value.r2 > selectionBounds.value.r1) {
+      ev.preventDefault();
+      applyFillDown();
+    }
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'r' || ev.key === 'R')) {
+    if (hasMultiCellRange.value && selectionBounds.value && selectionBounds.value.c2 > selectionBounds.value.c1) {
+      ev.preventDefault();
+      applyFillRight();
+    }
+    return;
+  }
+  if ((ev.key === 'Delete' || ev.key === 'Backspace') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    if (!currentResult.value || !selectionBounds.value) return;
+    if (isTargetView.value) {
+      ev.preventDefault();
+      notifyViewReadOnly('设为 NULL');
+      return;
+    }
+    if (currentResult.value.readOnly) return;
+    ev.preventDefault();
+    setSelectedRangeNull();
+    return;
+  }
+  if (ev.key === 'Escape') {
+    if (headerCtxMenu.visible || cellCtxMenu.visible) {
+      headerCtxMenu.visible = false;
+      cellCtxMenu.visible = false;
+      ev.preventDefault();
+      return;
+    }
+    if (hasMultiCellRange.value || selectedHeaderCols.value.length > 0) {
+      clearRangeSelection();
+      ev.preventDefault();
+      return;
+    }
   }
 
   if (ev.key === 'F2' || (ev.key === 'Enter' && !ev.ctrlKey && !ev.metaKey && !ev.altKey)) {
@@ -2814,8 +3310,17 @@ function onGridScroll() {
   });
 }
 
+function handleWindowKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    if (headerCtxMenu.visible) headerCtxMenu.visible = false;
+    if (cellCtxMenu.visible) cellCtxMenu.visible = false;
+  }
+}
+
 onMounted(() => {
   syncViewportDimensions();
+  window.addEventListener('mouseup', finishGlobalGridDrags);
+  window.addEventListener('keydown', handleWindowKeydown);
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
       syncViewportDimensions();
@@ -2859,6 +3364,8 @@ onBeforeUnmount(() => {
     window.clearTimeout(savedFlashTimer);
     savedFlashTimer = null;
   }
+  window.removeEventListener('mouseup', finishGlobalGridDrags);
+  window.removeEventListener('keydown', handleWindowKeydown);
   activeColResizeCleanup?.();
   resizeObserver?.disconnect();
   resizeObserver = null;
@@ -3418,6 +3925,7 @@ function exportQuickChartSvg() {
     class="services-panel-inner"
     @click="
       cellCtxMenu.visible = false;
+      headerCtxMenu.visible = false;
       showColPicker = false;
       showExportMenu = false;
     "
@@ -4134,12 +4642,142 @@ function exportQuickChartSvg() {
             <button class="btn btn-sm" @click="selectedRowIndices = []">清空选择</button>
           </div>
 
+          <!-- Excel-Style Range Selection Edit & Column Copy Bar -->
+          <div v-if="hasMultiCellRange && rangeSelectionStats" class="grid-range-bar">
+            <span class="pill pill-accent">
+              选区 {{ rangeSelectionStats.rowsCount }} 行 × {{ rangeSelectionStats.colsCount }} 列（{{ rangeSelectionStats.totalCells }} 格）
+            </span>
+            <template v-if="!currentResult.readOnly && !isTargetView">
+              <select
+                v-if="selectedRangeColumns.length > 1"
+                v-model="rangeBatchTargetCol"
+                class="field grid-range-col-select"
+                title="选择要修改选区内的全部列或单个指定列"
+              >
+                <option value="__ALL__">选区全部 {{ selectedRangeColumns.length }} 列</option>
+                <option v-for="col in selectedRangeColumns" :key="`rb-${col}`" :value="col">
+                  仅列: {{ col }}
+                </option>
+              </select>
+              <span v-else class="grid-range-col-tag" :title="selectedRangeColumns[0]">
+                列: {{ selectedRangeColumns[0] }}
+              </span>
+              <input
+                ref="rangeBatchInputRef"
+                v-model="rangeBatchValue"
+                class="field grid-range-input"
+                placeholder="输入新值，Enter 批量写入选区..."
+                @keydown.enter.prevent="!$event.isComposing && applyUniformValueToRange(rangeBatchValue, false)"
+              />
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                title="将输入值写入当前选区（暂存后可预览/直接执行 PK 精确 UPDATE）"
+                @click="applyUniformValueToRange(rangeBatchValue, false)"
+              >
+                填入选区
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                title="将当前选区目标列全部设为 NULL (快捷键 Delete)"
+                @click="applyUniformValueToRange('', true)"
+              >
+                置 NULL
+              </button>
+              <button
+                v-if="rangeSelectionStats.rowsCount > 1"
+                type="button"
+                class="btn btn-sm"
+                title="按选区首行值向下填充其余行 (Ctrl+D)"
+                @click="applyFillDown"
+              >
+                向下填充
+              </button>
+              <button
+                v-if="rangeSelectionStats.colsCount > 1"
+                type="button"
+                class="btn btn-sm"
+                title="按选区首列值向右填充其余列 (Ctrl+R)"
+                @click="applyFillRight"
+              >
+                向右填充
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                title="打开带主键 UPDATE SQL 预览的选区批量修改弹窗"
+                @click="
+                  openBatchColumnEdit({
+                    scope: 'range',
+                    col:
+                      rangeBatchTargetCol === '__ALL__'
+                        ? undefined
+                        : rangeBatchTargetCol,
+                    value: rangeBatchValue,
+                  })
+                "
+              >
+                SQL 预览改值...
+              </button>
+            </template>
+            <button
+              type="button"
+              class="btn btn-sm"
+              title="复制选区数据为 Excel 兼容 TSV (Ctrl+C)"
+              @click="copyGridSelection(false)"
+            >
+              复制选区
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :title="`复制选区列名: ${selectedRangeColumns.join(', ')}`"
+              @click="copyColumnNames(selectedRangeColumns, selectedRangeColumns.length === 1 ? 'plain' : 'comma')"
+            >
+              复制列名{{ selectedRangeColumns.length > 1 ? ` (${selectedRangeColumns.length})` : '' }}
+            </button>
+            <button type="button" class="btn btn-sm" @click="clearRangeSelection">清除选区</button>
+          </div>
+          <div v-else-if="selectedHeaderCols.length > 0" class="grid-range-bar">
+            <span class="pill pill-accent">
+              已选 {{ selectedHeaderCols.length }} 个列名
+            </span>
+            <span class="grid-range-col-tag" :title="selectedHeaderCols.join(', ')">
+              {{ selectedHeaderCols.slice(0, 4).join(', ') }}{{ selectedHeaderCols.length > 4 ? ' ...' : '' }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              @click="copyColumnNames(selectedHeaderCols, selectedHeaderCols.length === 1 ? 'plain' : 'comma')"
+            >
+              复制列名
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              @click="copyColumnNames(selectedHeaderCols, 'quoted')"
+            >
+              复制 SQL 列名
+            </button>
+            <button
+              v-if="selectedHeaderCols.length === 1"
+              type="button"
+              class="btn btn-sm"
+              @click="selectWholeColumnRange(selectedHeaderCols[0])"
+            >
+              选中整列数据
+            </button>
+            <button type="button" class="btn btn-sm" @click="clearRangeSelection">清除</button>
+          </div>
+
           <div class="grid-split">
             <div
               ref="gridScrollRef"
               class="grid-scroll"
+              :class="{ 'is-range-dragging': isDraggingRange || isDraggingFillHandle || isDraggingHeaders }"
               tabindex="0"
-              title="点击选中单元格（F2 / Enter / 双击编辑），Shift+点击框选矩形区域，Ctrl+V/Cmd+V 粘贴矩阵"
+              title="鼠标拖拽或 Shift+点击框选区域，拖拽右下角填充柄快速填充，右键列名可复制完整列名，Ctrl+C/V/D/R 与 Delete 兼容 Excel 操作"
               @scroll.passive="onGridScroll"
               @paste="handleGridPaste"
               @keydown="handleGridKeydown"
@@ -4522,10 +5160,17 @@ function exportQuickChartSvg() {
                       v-for="(pc, pIdx) in pinnedColItems"
                       :key="`ph-${pc.col}`"
                       class="pinned-col"
-                      :class="{ 'pinned-col-last': pIdx === pinnedColItems.length - 1 }"
+                      :class="{
+                        'pinned-col-last': pIdx === pinnedColItems.length - 1,
+                        'col-header-selected': selectedHeaderColsSet.has(pc.col),
+                        'col-header-in-range': hasMultiCellRange && selectedRangeColsSet.has(pc.col),
+                      }"
                       :style="{ left: `${pc.left}px` }"
                       :title="headerTitle(pc.col)"
-                      @click="toggleSort(pc.col, $event)"
+                      @mousedown="onHeaderMouseDown($event, pc.col)"
+                      @mouseenter="onHeaderMouseEnter(pc.col)"
+                      @click="onHeaderClick(pc.col, $event)"
+                      @contextmenu.prevent.stop="openHeaderContextMenu($event, pc.col)"
                     >
                       <span v-if="currentResult.primaryKeys.includes(pc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ pc.col }}</span>
@@ -4568,8 +5213,15 @@ function exportQuickChartSvg() {
                     <th
                       v-for="rc in renderedColumns"
                       :key="rc.col"
+                      :class="{
+                        'col-header-selected': selectedHeaderColsSet.has(rc.col),
+                        'col-header-in-range': hasMultiCellRange && selectedRangeColsSet.has(rc.col),
+                      }"
                       :title="headerTitle(rc.col)"
-                      @click="toggleSort(rc.col, $event)"
+                      @mousedown="onHeaderMouseDown($event, rc.col)"
+                      @mouseenter="onHeaderMouseEnter(rc.col)"
+                      @click="onHeaderClick(rc.col, $event)"
+                      @contextmenu.prevent.stop="openHeaderContextMenu($event, rc.col)"
                     >
                       <span v-if="currentResult.primaryKeys.includes(rc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ rc.col }}</span>
@@ -4670,20 +5322,22 @@ function exportQuickChartSvg() {
                       v-for="(pc, pIdx) in pinnedColItems"
                       :key="`pc-${pc.col}`"
                       class="pinned-col"
-                      :class="{
-                        'pinned-col-last': pIdx === pinnedColItems.length - 1,
-                        'num-cell': isNumeric(item.row[pc.col]),
-                        'selected-cell': !selectedIsInserted && selectedRowOrigIdx === item.origIdx && selectedColName === pc.col,
-                        'range-selected-cell': isCellInRange(rowWindow.start + localIdx, pc.col),
-                        'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${pc.col}`)),
-                        'cell-dirty': isCellModified(item.origIdx, pc.col),
-                        'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${pc.col}`,
-                      }"
+                      :class="[
+                        {
+                          'pinned-col-last': pIdx === pinnedColItems.length - 1,
+                          'num-cell': isNumeric(item.row[pc.col]),
+                          'selected-cell': !selectedIsInserted && selectedRowOrigIdx === item.origIdx && selectedColName === pc.col,
+                          'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${pc.col}`)),
+                          'cell-dirty': isCellModified(item.origIdx, pc.col),
+                          'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${pc.col}`,
+                        },
+                        getCellRangeEdgeClasses(rowWindow.start + localIdx, pc.col),
+                      ]"
                       :style="{ left: `${pc.left}px` }"
-                      @mouseenter="onCellMouseEnter($event, item.origIdx, pc.col)"
-                      @click="selectCell(false, item.origIdx, pc.col, $event, rowWindow.start + localIdx)"
+                      @mousedown="onCellMouseDown($event, item.origIdx, pc.col, rowWindow.start + localIdx)"
+                      @mouseenter="onCellMouseEnter($event, item.origIdx, pc.col, rowWindow.start + localIdx)"
                       @dblclick="startEditCell(false, item.origIdx, pc.col, $event)"
-                      @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, pc.col)"
+                      @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, pc.col, rowWindow.start + localIdx)"
                     >
                       <div class="cell-value-wrap">
                         <span v-if="item.row[pc.col] === null || item.row[pc.col] === undefined" class="null-pill">
@@ -4703,23 +5357,32 @@ function exportQuickChartSvg() {
                           跳转
                         </button>
                       </div>
+                      <span
+                        v-if="isFillHandleAnchorCell(rowWindow.start + localIdx, pc.col)"
+                        class="cell-fill-handle"
+                        title="拖拽填充柄向下或向右快速填充数据"
+                        @mousedown.stop.prevent="startFillHandleMouseDown($event)"
+                        @dblclick.stop
+                      />
                     </td>
                     <td v-if="colWindow.beforeSize > 0" class="virtual-spacer-cell" />
                     <td
                       v-for="rc in renderedColumns"
                       :key="rc.col"
-                      :class="{
-                        'num-cell': isNumeric(item.row[rc.col]),
-                        'selected-cell': !selectedIsInserted && selectedRowOrigIdx === item.origIdx && selectedColName === rc.col,
-                        'range-selected-cell': isCellInRange(rowWindow.start + localIdx, rc.col),
-                        'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${rc.col}`)),
-                        'cell-dirty': isCellModified(item.origIdx, rc.col),
-                        'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${rc.col}`,
-                      }"
-                      @mouseenter="onCellMouseEnter($event, item.origIdx, rc.col)"
-                      @click="selectCell(false, item.origIdx, rc.col, $event, rowWindow.start + localIdx)"
+                      :class="[
+                        {
+                          'num-cell': isNumeric(item.row[rc.col]),
+                          'selected-cell': !selectedIsInserted && selectedRowOrigIdx === item.origIdx && selectedColName === rc.col,
+                          'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${rc.col}`)),
+                          'cell-dirty': isCellModified(item.origIdx, rc.col),
+                          'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${rc.col}`,
+                        },
+                        getCellRangeEdgeClasses(rowWindow.start + localIdx, rc.col),
+                      ]"
+                      @mousedown="onCellMouseDown($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
+                      @mouseenter="onCellMouseEnter($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
                       @dblclick="startEditCell(false, item.origIdx, rc.col, $event)"
-                      @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, rc.col)"
+                      @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
                     >
                       <div class="cell-value-wrap">
                         <span v-if="item.row[rc.col] === null || item.row[rc.col] === undefined" class="null-pill">
@@ -4739,6 +5402,13 @@ function exportQuickChartSvg() {
                           跳转
                         </button>
                       </div>
+                      <span
+                        v-if="isFillHandleAnchorCell(rowWindow.start + localIdx, rc.col)"
+                        class="cell-fill-handle"
+                        title="拖拽填充柄向下或向右快速填充数据"
+                        @mousedown.stop.prevent="startFillHandleMouseDown($event)"
+                        @dblclick.stop
+                      />
                     </td>
                     <td v-if="colWindow.afterSize > 0" class="virtual-spacer-cell" />
                   </tr>
@@ -5027,7 +5697,7 @@ function exportQuickChartSvg() {
                 共 {{ currentResult.totalRowCount.toLocaleString() }} 条
               </span>
             </div>
-            <span v-else style="opacity: 0.78">提示：点击列名排序 · 点击 # 行号多选 · 悬停列名点击「固定」可冻结列到左侧</span>
+            <span v-else style="opacity: 0.78">提示：拖拽单元格框选区域批量修改 · 右键列名可复制完整列名 · 点击列名排序</span>
           </div>
         </template>
       </template>
@@ -5516,14 +6186,319 @@ function exportQuickChartSvg() {
     </div>
     </div>
 
+    <!-- Result Grid Column Header Right-Click Context Menu -->
+    <div
+      v-if="!minimized && headerCtxMenu.visible && currentResult"
+      role="menu"
+      aria-label="列标题操作菜单"
+      class="context-menu"
+      :style="{ left: `${headerCtxMenu.x}px`, top: `${headerCtxMenu.y}px`, zIndex: 98 }"
+      @click.stop
+    >
+      <div class="context-menu-header" :title="headerCtxMenu.col">
+        {{ headerCtxMenu.col }}
+      </div>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          copyColumnNames([headerCtxMenu.col], 'plain');
+        "
+      >
+        <span>复制列名</span>
+      </button>
+      <template v-if="headerCtxTargetCols.length > 1">
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            headerCtxMenu.visible = false;
+            copyColumnNames(headerCtxTargetCols, 'comma');
+          "
+        >
+          <span>复制已选 {{ headerCtxTargetCols.length }} 个列名（逗号分隔）</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            headerCtxMenu.visible = false;
+            copyColumnNames(headerCtxTargetCols, 'lines');
+          "
+        >
+          <span>复制已选 {{ headerCtxTargetCols.length }} 个列名（逐行）</span>
+        </button>
+      </template>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          copyColumnNames(headerCtxTargetCols, 'quoted');
+        "
+      >
+        <span>
+          复制为 SQL 引号列名{{ headerCtxTargetCols.length > 1 ? ` (${headerCtxTargetCols.length})` : '' }}
+        </span>
+      </button>
+      <button
+        v-if="effectiveTargetTable"
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          copyColumnNames(headerCtxTargetCols, 'qualified');
+        "
+      >
+        <span>
+          复制带表名列名 ({{ effectiveTargetTable }}.{{ headerCtxMenu.col }})
+        </span>
+      </button>
+      <div class="dropdown-sep" />
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          selectWholeColumnRange(headerCtxMenu.col);
+        "
+      >
+        <span>选中整列数据（本页 {{ displayedRows.length }} 行）</span>
+      </button>
+      <button
+        v-if="!currentResult.readOnly && !isTargetView && hasEditablePageRows"
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          openBatchColumnEdit({
+            col: headerCtxTargetCols.length > 1 ? undefined : headerCtxMenu.col,
+            scope: hasMultiCellRange && selectedRangeColsSet.has(headerCtxMenu.col) ? 'range' : 'page',
+          });
+        "
+      >
+        <span>
+          {{
+            hasMultiCellRange && selectedRangeColsSet.has(headerCtxMenu.col)
+              ? `批量修改选区列数据 (${rangeSelectionStats?.rowsCount ?? 0} 行)...`
+              : `批量修改列 [${headerCtxMenu.col}] 数据...`
+          }}
+        </span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          selectedColName = headerCtxMenu.col;
+          cellCtxMenu.col = headerCtxMenu.col;
+          doCopyColumnLines();
+        "
+      >
+        <span>复制整列值（逐行）</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          selectedColName = headerCtxMenu.col;
+          doCopyColumnInSql();
+        "
+      >
+        <span>复制整列为 IN (...)</span>
+      </button>
+      <div class="dropdown-sep" />
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          sortCol = headerCtxMenu.col;
+          sortDir = 'asc';
+          headerCtxMenu.visible = false;
+        "
+      >
+        <span>按此列升序排序 (▲)</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          sortCol = headerCtxMenu.col;
+          sortDir = 'desc';
+          headerCtxMenu.visible = false;
+        "
+      >
+        <span>按此列降序排序 (▼)</span>
+      </button>
+      <button
+        v-if="sortCol === headerCtxMenu.col"
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          sortCol = null;
+          headerCtxMenu.visible = false;
+        "
+      >
+        <span>清除当前列排序</span>
+      </button>
+      <div class="dropdown-sep" />
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          togglePinColumn(headerCtxMenu.col);
+        "
+      >
+        <span>
+          {{ pinnedColumnsSet.has(headerCtxMenu.col) ? '取消固定此列' : '固定此列到左侧' }}
+        </span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          hideSpecificColumn(headerCtxMenu.col);
+        "
+      >
+        <span>隐藏此列</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          resetColWidth(headerCtxMenu.col);
+        "
+      >
+        <span>恢复自动列宽</span>
+      </button>
+    </div>
+
     <!-- Result Grid Cell Right-Click Context Menu -->
     <div
       v-if="!minimized && cellCtxMenu.visible && currentResult"
+      role="menu"
+      aria-label="单元格操作菜单"
       class="context-menu"
       :style="{ left: `${cellCtxMenu.x}px`, top: `${cellCtxMenu.y}px`, zIndex: 96 }"
       @click.stop
     >
+      <template v-if="hasMultiCellRange && rangeSelectionStats">
+        <div class="context-menu-header">
+          已选区域：{{ rangeSelectionStats.rowsCount }} 行 × {{ rangeSelectionStats.colsCount }} 列（{{ rangeSelectionStats.totalCells }} 格）
+        </div>
+        <template v-if="!currentResult.readOnly && !isTargetView">
+          <button
+            type="button"
+            role="menuitem"
+            class="dropdown-item"
+            @click="
+              cellCtxMenu.visible = false;
+              openBatchColumnEdit({
+                scope: 'range',
+                value:
+                  getContextCellRaw() === null || getContextCellRaw() === undefined
+                    ? ''
+                    : String(getContextCellRaw()),
+                setNull: getContextCellRaw() === null || getContextCellRaw() === undefined,
+              });
+            "
+          >
+            <span>批量修改选区列数据（{{ rangeSelectionStats.rowsCount }}×{{ rangeSelectionStats.colsCount }}）...</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="dropdown-item"
+            @click="
+              cellCtxMenu.visible = false;
+              setSelectedRangeNull();
+            "
+          >
+            <span>将选区 {{ rangeSelectionStats.totalCells }} 格设为 NULL</span>
+          </button>
+          <button
+            v-if="rangeSelectionStats.rowsCount > 1"
+            type="button"
+            role="menuitem"
+            class="dropdown-item"
+            @click="
+              cellCtxMenu.visible = false;
+              applyFillDown();
+            "
+          >
+            <span>向下填充选区（按首行值 · Ctrl+D）</span>
+          </button>
+          <button
+            v-if="rangeSelectionStats.colsCount > 1"
+            type="button"
+            role="menuitem"
+            class="dropdown-item"
+            @click="
+              cellCtxMenu.visible = false;
+              applyFillRight();
+            "
+          >
+            <span>向右填充选区（按首列值 · Ctrl+R）</span>
+          </button>
+        </template>
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            cellCtxMenu.visible = false;
+            copyGridSelection(false);
+          "
+        >
+          <span>复制选区数据 (TSV)</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            cellCtxMenu.visible = false;
+            copyGridSelection(true);
+          "
+        >
+          <span>复制选区数据（含列名）</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="dropdown-item"
+          @click="
+            cellCtxMenu.visible = false;
+            copyColumnNames(selectedRangeColumns, selectedRangeColumns.length === 1 ? 'plain' : 'comma');
+          "
+        >
+          <span>复制选区列名 ({{ selectedRangeColumns.length }})</span>
+        </button>
+        <div class="dropdown-sep" />
+      </template>
       <button
+        type="button"
+        role="menuitem"
         class="dropdown-item"
         @click="
           cellCtxMenu.visible = false;
@@ -5531,6 +6506,17 @@ function exportQuickChartSvg() {
         "
       >
         <span>复制单元格值</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          cellCtxMenu.visible = false;
+          copyColumnNames([cellCtxMenu.col], 'plain');
+        "
+      >
+        <span>复制列名 [{{ cellCtxMenu.col }}]</span>
       </button>
       <button
         class="dropdown-item"
@@ -5858,9 +6844,11 @@ function exportQuickChartSvg() {
           v-model="editingCell.draftText"
           class="field cell-editor-input"
           :disabled="editingCell.submitting"
-          placeholder="输入新值（Enter 确认，Esc 取消）"
+          :placeholder="hasMultiCellRange ? '输入新值（Enter 改此格，Ctrl+Enter 填入整个选区，Esc 取消）' : '输入新值（Enter 确认，Esc 取消）'"
           @input="editingCell.setNullFlag = false; editingCell.errorMsg = null"
-          @keydown.enter.prevent="!$event.isComposing && confirmEditingCell(false)"
+          @keydown.ctrl.enter.prevent="hasMultiCellRange ? applyFloatingEditToSelectedRange() : confirmEditingCell(false)"
+          @keydown.meta.enter.prevent="hasMultiCellRange ? applyFloatingEditToSelectedRange() : confirmEditingCell(false)"
+          @keydown.enter.exact.prevent="!$event.isComposing && confirmEditingCell(false)"
           @keydown.esc.prevent="cancelInlineEdit"
         />
       </div>
@@ -5918,6 +6906,15 @@ function exportQuickChartSvg() {
             {{ editingCell.setNullFlag ? '已选 NULL ✓' : '设为 NULL' }}
           </button>
           <button
+            v-if="!editingCell.isInserted && hasMultiCellRange && rangeSelectionStats"
+            class="btn btn-sm"
+            :disabled="editingCell.submitting"
+            :title="`将当前值批量填入框选区域全部 ${rangeSelectionStats.totalCells} 个单元格 (Ctrl+Enter)`"
+            @click="applyFloatingEditToSelectedRange"
+          >
+            填入当前选区 ({{ rangeSelectionStats.totalCells }} 格)
+          </button>
+          <button
             v-if="!editingCell.isInserted && displayedRows.length > 1"
             class="btn btn-sm"
             :disabled="editingCell.submitting"
@@ -5957,7 +6954,7 @@ function exportQuickChartSvg() {
       </div>
     </div>
 
-    <!-- Whole-Page Batch Column Edit Modal -->
+    <!-- Whole-Page / Range Batch Column Edit Modal -->
     <BatchColumnEditModal
       v-if="currentResult"
       :visible="batchColModal.visible"
@@ -5970,6 +6967,8 @@ function exportQuickChartSvg() {
       :profile-env="currentResult.profileEnv"
       :page-rows="batchEditablePageRows"
       :selected-row-indices="selectedRowIndices"
+      :range-row-indices="selectedRangeRowIndices"
+      :range-columns="selectedRangeColumns"
       :initial-col="batchColModal.initialCol"
       :initial-value="batchColModal.initialValue"
       :initial-set-null="batchColModal.initialSetNull"

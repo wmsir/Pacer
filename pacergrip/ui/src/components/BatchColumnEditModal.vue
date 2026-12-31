@@ -14,12 +14,16 @@ export interface BatchColumnRowItem {
 
 export interface BatchColumnEditResult {
   targetColumn: string;
+  targetColumns: string[];
   targetRowIndices: number[];
   newValueByRow: Record<number, unknown>;
+  newValuesByRow: Record<number, Record<string, unknown>>;
   openPreviewModal: boolean;
   mergeMode: GridUpdateMergeMode;
   preferredKeyColumns: string[];
 }
+
+const ALL_RANGE_COLS_TOKEN = '__PACER_ALL_RANGE_COLS__';
 
 const props = defineProps<{
   visible: boolean;
@@ -32,10 +36,12 @@ const props = defineProps<{
   profileEnv: EnvLevel;
   pageRows: BatchColumnRowItem[];
   selectedRowIndices: number[];
+  rangeRowIndices?: number[];
+  rangeColumns?: string[];
   initialCol?: string;
   initialValue?: string;
   initialSetNull?: boolean;
-  initialScope?: 'page' | 'selected';
+  initialScope?: 'page' | 'selected' | 'range';
 }>();
 
 const emit = defineEmits<{
@@ -44,7 +50,7 @@ const emit = defineEmits<{
 }>();
 
 const selectedCol = ref('');
-const scope = ref<'page' | 'selected'>('page');
+const scope = ref<'page' | 'selected' | 'range'>('page');
 const valueText = ref('');
 const setNullFlag = ref(false);
 const skipUnchanged = ref(true);
@@ -55,16 +61,35 @@ const valueInputRef = ref<HTMLInputElement | null>(null);
 const pkLowerSet = computed(() => new Set(props.primaryKeys.map((k) => k.toLowerCase())));
 
 const selectedIndicesSet = computed(() => new Set(props.selectedRowIndices));
+const rangeIndicesSet = computed(() => new Set(props.rangeRowIndices ?? []));
+const activeRangeColumns = computed(() =>
+  (props.rangeColumns ?? []).filter((c) => props.columns.includes(c)),
+);
 
 const selectedVisibleRows = computed(() =>
   props.pageRows.filter((item) => selectedIndicesSet.value.has(item.origIdx)),
 );
 
-const targetRows = computed(() =>
-  scope.value === 'selected' && selectedVisibleRows.value.length > 0
-    ? selectedVisibleRows.value
-    : props.pageRows,
+const rangeVisibleRows = computed(() =>
+  props.pageRows.filter((item) => rangeIndicesSet.value.has(item.origIdx)),
 );
+
+const targetRows = computed(() => {
+  if (scope.value === 'range' && rangeVisibleRows.value.length > 0) {
+    return rangeVisibleRows.value;
+  }
+  if (scope.value === 'selected' && selectedVisibleRows.value.length > 0) {
+    return selectedVisibleRows.value;
+  }
+  return props.pageRows;
+});
+
+const effectiveTargetColumns = computed<string[]>(() => {
+  if (selectedCol.value === ALL_RANGE_COLS_TOKEN) {
+    return activeRangeColumns.value;
+  }
+  return selectedCol.value ? [selectedCol.value] : [];
+});
 
 function coerceValueLike(raw: string, sample: unknown): unknown {
   if (typeof sample === 'number') {
@@ -85,14 +110,33 @@ watch(
   () => props.visible,
   async (vis) => {
     if (!vis) return;
-    const defaultCol =
-      (props.initialCol && props.columns.includes(props.initialCol) ? props.initialCol : '') ||
-      props.columns.find((c) => !pkLowerSet.value.has(c.toLowerCase())) ||
-      props.columns[0] ||
-      '';
+    const initScope =
+      props.initialScope === 'range' && rangeVisibleRows.value.length > 0
+        ? 'range'
+        : props.initialScope === 'selected' && selectedVisibleRows.value.length > 0
+          ? 'selected'
+          : 'page';
+    scope.value = initScope;
+
+    let defaultCol =
+      (props.initialCol === ALL_RANGE_COLS_TOKEN && activeRangeColumns.value.length > 1
+        ? ALL_RANGE_COLS_TOKEN
+        : '') ||
+      (props.initialCol && props.columns.includes(props.initialCol) ? props.initialCol : '');
+    if (!defaultCol && initScope === 'range') {
+      if (activeRangeColumns.value.length > 1) {
+        defaultCol = ALL_RANGE_COLS_TOKEN;
+      } else if (activeRangeColumns.value.length === 1) {
+        defaultCol = activeRangeColumns.value[0];
+      }
+    }
+    if (!defaultCol) {
+      defaultCol =
+        props.columns.find((c) => !pkLowerSet.value.has(c.toLowerCase())) ||
+        props.columns[0] ||
+        '';
+    }
     selectedCol.value = defaultCol;
-    scope.value =
-      props.initialScope === 'selected' && selectedVisibleRows.value.length > 0 ? 'selected' : 'page';
     valueText.value = props.initialValue ?? '';
     setNullFlag.value = Boolean(props.initialSetNull);
     skipUnchanged.value = true;
@@ -116,42 +160,59 @@ const hasCompleteAutoKey = computed(() => {
 });
 
 const computedChanges = computed(() => {
-  const col = selectedCol.value;
-  if (!col) {
+  const cols = effectiveTargetColumns.value;
+  if (cols.length === 0) {
     return {
       newValueByRow: {} as Record<number, unknown>,
+      newValuesByRow: {} as Record<number, Record<string, unknown>>,
       modifiedCells: {} as Record<number, Record<string, unknown>>,
       affectedCount: 0,
+      affectedCellCount: 0,
       skippedCount: 0,
       originalRowsMap: [] as Record<string, unknown>[],
       rowIndexList: [] as number[],
     };
   }
   const newValueByRow: Record<number, unknown> = {};
+  const newValuesByRow: Record<number, Record<string, unknown>> = {};
   const modifiedCells: Record<number, Record<string, unknown>> = {};
   const originalRowsMap: Record<string, unknown>[] = [];
   const rowIndexList: number[] = [];
   let affectedCount = 0;
+  let affectedCellCount = 0;
   let skippedCount = 0;
 
   targetRows.value.forEach((item, localIdx) => {
-    const origVal = item.row[col];
-    const nextVal = setNullFlag.value ? null : coerceValueLike(valueText.value, origVal);
-    if (skipUnchanged.value && nextVal === origVal) {
-      skippedCount += 1;
-      return;
+    const rowChanges: Record<string, unknown> = {};
+    for (const col of cols) {
+      const origVal = item.row[col];
+      const nextVal = setNullFlag.value ? null : coerceValueLike(valueText.value, origVal);
+      if (skipUnchanged.value && nextVal === origVal) {
+        skippedCount += 1;
+        continue;
+      }
+      rowChanges[col] = nextVal;
+      affectedCellCount += 1;
     }
-    newValueByRow[item.origIdx] = nextVal;
+    const changedCols = Object.keys(rowChanges);
+    if (changedCols.length === 0) return;
+
+    newValuesByRow[item.origIdx] = rowChanges;
+    if (cols.length === 1) {
+      newValueByRow[item.origIdx] = rowChanges[cols[0]];
+    }
     rowIndexList.push(item.origIdx);
     originalRowsMap[localIdx] = item.row;
-    modifiedCells[localIdx] = { [col]: nextVal };
+    modifiedCells[localIdx] = rowChanges;
     affectedCount += 1;
   });
 
   return {
     newValueByRow,
+    newValuesByRow,
     modifiedCells,
     affectedCount,
+    affectedCellCount,
     skippedCount,
     originalRowsMap,
     rowIndexList,
@@ -160,7 +221,7 @@ const computedChanges = computed(() => {
 
 const previewPlan = computed<GridMutationPlan | null>(() => {
   const { affectedCount, originalRowsMap, modifiedCells } = computedChanges.value;
-  if (affectedCount === 0 || !selectedCol.value) return null;
+  if (affectedCount === 0 || effectiveTargetColumns.value.length === 0) return null;
   return generateGridMutationSql({
     tableName: props.tableName || 'target_table',
     dbName: props.dbName,
@@ -197,12 +258,15 @@ function toggleCustomKeyCol(col: string) {
 }
 
 function submitApply(openPreviewModal: boolean) {
-  const { affectedCount, newValueByRow, rowIndexList } = computedChanges.value;
-  if (affectedCount === 0 || !selectedCol.value) return;
+  const { affectedCount, newValueByRow, newValuesByRow, rowIndexList } = computedChanges.value;
+  const cols = effectiveTargetColumns.value;
+  if (affectedCount === 0 || cols.length === 0) return;
   emit('apply', {
-    targetColumn: selectedCol.value,
+    targetColumn: cols[0],
+    targetColumns: cols,
     targetRowIndices: rowIndexList,
     newValueByRow,
+    newValuesByRow,
     openPreviewModal,
     mergeMode: mergeMode.value,
     preferredKeyColumns: [...customKeyCols.value],
@@ -231,7 +295,7 @@ function handleKeydown(ev: KeyboardEvent) {
     <div class="modal-card batch-edit-modal-card" style="width: min(680px, 94vw)">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 7px">
-          <span>整页批量修改字段值</span>
+          <span>{{ scope === 'range' ? '批量修改框选区域列数据' : '整页批量修改字段值' }}</span>
         </span>
         <button class="icon-btn compact" title="关闭 (Esc)" @click="emit('close')">×</button>
       </div>
@@ -278,15 +342,31 @@ function handleKeydown(ev: KeyboardEvent) {
         <div class="form-field" style="flex: 1; margin-bottom: 10px">
           <label>选择要批量修改的列</label>
           <select v-model="selectedCol" class="field">
-            <option v-for="col in columns" :key="col" :value="col">
-              {{ col }}{{ pkLowerSet.has(col.toLowerCase()) ? ' [PK 主键]' : '' }}
+            <option
+              v-if="activeRangeColumns.length > 1"
+              :value="ALL_RANGE_COLS_TOKEN"
+            >
+              框选区域全部 {{ activeRangeColumns.length }} 列 ({{ activeRangeColumns.slice(0, 3).join(', ') }}{{ activeRangeColumns.length > 3 ? '...' : '' }})
             </option>
+            <optgroup v-if="activeRangeColumns.length > 0" label="框选区域内的列">
+              <option v-for="col in activeRangeColumns" :key="`rc-${col}`" :value="col">
+                {{ col }}{{ pkLowerSet.has(col.toLowerCase()) ? ' [PK 主键]' : '' }}
+              </option>
+            </optgroup>
+            <optgroup label="结果集全部列">
+              <option v-for="col in columns" :key="col" :value="col">
+                {{ col }}{{ pkLowerSet.has(col.toLowerCase()) ? ' [PK 主键]' : '' }}
+              </option>
+            </optgroup>
           </select>
         </div>
 
         <div class="form-field" style="flex: 1; margin-bottom: 10px">
           <label>批量修改范围</label>
           <select v-model="scope" class="field">
+            <option v-if="rangeVisibleRows.length > 0" value="range">
+              仅当前框选区域 ({{ rangeVisibleRows.length }} 行 × {{ activeRangeColumns.length || 1 }} 列)
+            </option>
             <option value="page">当前页全部可见行 ({{ pageRows.length }} 行)</option>
             <option value="selected" :disabled="selectedVisibleRows.length === 0">
               仅当前已勾选的行 ({{ selectedVisibleRows.length }} 行)
@@ -327,8 +407,11 @@ function handleKeydown(ev: KeyboardEvent) {
           </label>
           <span style="font-size: 11.5px; color: var(--text-secondary)">
             预计修改 <strong>{{ computedChanges.affectedCount }}</strong> 行
+            <template v-if="effectiveTargetColumns.length > 1">
+              / <strong>{{ computedChanges.affectedCellCount }}</strong> 格
+            </template>
             <template v-if="computedChanges.skippedCount > 0">
-              （已跳过 {{ computedChanges.skippedCount }} 行原值相同）
+              （已跳过 {{ computedChanges.skippedCount }} 处原值相同）
             </template>
           </span>
         </div>
