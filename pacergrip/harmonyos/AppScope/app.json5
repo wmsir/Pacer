@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "cn.fwpt.pacer",
     "vendor": "fwpt.cn",
-    "versionCode": 1001021,
-    "versionName": "0.10.21",
+    "versionCode": 1001022,
+    "versionName": "0.10.22",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

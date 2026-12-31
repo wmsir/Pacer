@@ -14,8 +14,10 @@ import { useI18n } from '../i18n';
 import CellPreviewDrawer from './CellPreviewDrawer.vue';
 import EditCommitBar from './EditCommitBar.vue';
 import QueryHistoryPanel from './QueryHistoryPanel.vue';
+import ResultCompareModal from './ResultCompareModal.vue';
 import { useGridEditStore } from '../stores/gridEditStore';
 import {
+  executeSql,
   exportRowsXlsx,
   isTauriRuntime,
   pickSaveXlsxPath,
@@ -23,6 +25,7 @@ import {
   type ColumnMeta,
   type EnvLevel,
   type ForeignKeyMeta,
+  type QueryChunk,
   type QueryHistoryEntry,
   type QuerySummary,
   type ScriptAnalysis,
@@ -35,6 +38,7 @@ import BatchColumnEditModal, {
 import { IS_MAC } from '../utils/keymap';
 import {
   appendWhereCondition,
+  buildTablePageQuerySql,
   computeWatchResultDiff,
   decodeBase64Safe,
   decodeHexToUtf8,
@@ -85,6 +89,28 @@ import {
   type GridCellChangeItem,
   type GridSelectionBounds,
 } from '../utils/gridRangeTools';
+import {
+  createGridUndoStack,
+  type GridDraftSnapshot,
+} from '../utils/gridUndoStack';
+import {
+  applyColumnOrder,
+  bytesToBase64String,
+  bytesToHexString,
+  computeDataBarMetric,
+  computeNumericColumnBounds,
+  computePivotSummary,
+  computeRangeSelectionMetrics,
+  detectColumnEditorSpec,
+  formatLocalDateTime,
+  fromDateTimeInputValue,
+  isColumnOrderCustomized,
+  moveColumnInOrder,
+  pivotSummaryToTsv,
+  toDateTimeInputValue,
+  type DataBarMetric,
+  type PivotAggOp,
+} from '../utils/gridPivotTools';
 
 export interface ResultTabItem {
   id: string;
@@ -220,6 +246,7 @@ const emit = defineEmits<{
 const { t } = useI18n();
 
 // ==================== Grid State ====================
+const panelRootRef = ref<HTMLDivElement | null>(null);
 const filterText = ref('');
 const debouncedFilterText = ref('');
 let filterDebounceTimer: number | null = null;
@@ -300,12 +327,31 @@ function triggerSavedFlash(origIdx: number, col: string) {
 const editingCell = ref<FloatingCellEditorState | null>(null);
 const cellEditorInputRef = ref<HTMLInputElement | HTMLTextAreaElement | null>(null);
 
-// Column visibility & drag-width state
+// Column visibility, order & drag-width state
 const hiddenColsByTab = reactive<Record<string, string[]>>({});
 const colWidths = reactive<Record<string, number>>({});
+const tanstackColumnOrder = ref<ColumnOrderState>([]);
 const showColPicker = ref(false);
 const colPickerSearch = ref('');
 const showExportMenu = ref(false);
+const showResultCompare = ref(false);
+const showDataBars = ref(false);
+const pivotMode = ref(false);
+const pivotGroupCol = ref('');
+const pivotValueCol = ref('');
+const pivotAggOp = ref<PivotAggOp>('COUNT');
+const pivotSortField = ref<'key' | 'rowCount' | 'metric'>('metric');
+const pivotSortDir = ref<'asc' | 'desc'>('desc');
+
+// Column drag-to-reorder state
+const reorderingCol = ref<string | null>(null);
+const reorderDropTarget = ref<{ col: string; position: 'before' | 'after' } | null>(null);
+const reorderGhostPos = reactive<{ x: number; y: number }>({ x: 0, y: 0 });
+let reorderMouseMoveCleanup: (() => void) | null = null;
+
+// Per-result-tab undo/redo stack (up to 100 steps)
+const gridUndo = createGridUndoStack(100);
+const undoVersion = ref(0);
 
 interface ColumnFilterRule {
   id: string;
@@ -377,6 +423,79 @@ function clearDraft(tabId: string) {
     overrideTable: draftsByTab[tabId]?.overrideTable ?? '',
   };
   editingCell.value = null;
+  gridUndo.clear(tabId);
+  undoVersion.value += 1;
+}
+
+function captureDraftSnapshot(draft: TabEditDraft): GridDraftSnapshot {
+  return {
+    modified: draft.modified,
+    deleted: draft.deleted,
+    inserted: draft.inserted,
+  };
+}
+
+function applyDraftSnapshot(tabId: string, snapshot: GridDraftSnapshot) {
+  const existing = ensureDraft(tabId);
+  draftsByTab[tabId] = {
+    modified: snapshot.modified,
+    deleted: snapshot.deleted,
+    inserted: snapshot.inserted,
+    overrideTable: existing.overrideTable,
+    preferredKeyColumns: existing.preferredKeyColumns,
+  };
+  editingCell.value = null;
+  syncValueViewerDraft();
+}
+
+function runUndoableDraftMutation(label: string, mutator: (draft: TabEditDraft) => void): boolean {
+  const res = currentResult.value;
+  if (!res) return false;
+  const draft = ensureDraft(res.id);
+  const before = captureDraftSnapshot(draft);
+  mutator(draft);
+  const after = captureDraftSnapshot(draft);
+  const recorded = gridUndo.record(res.id, label, before, after);
+  if (recorded) {
+    undoVersion.value += 1;
+  }
+  return recorded;
+}
+
+const currentUndoStatus = computed(() => {
+  void undoVersion.value;
+  const id = currentResult.value?.id;
+  if (!id) {
+    return {
+      canUndo: false,
+      canRedo: false,
+      undoCount: 0,
+      redoCount: 0,
+      lastUndoLabel: '',
+      lastRedoLabel: '',
+    };
+  }
+  return gridUndo.getStatus(id);
+});
+
+function performGridUndo() {
+  const res = currentResult.value;
+  if (!res) return;
+  const popped = gridUndo.undo(res.id);
+  if (!popped) return;
+  applyDraftSnapshot(res.id, popped.snapshot);
+  undoVersion.value += 1;
+  emit('notify', `已撤销：${popped.label}`);
+}
+
+function performGridRedo() {
+  const res = currentResult.value;
+  if (!res) return;
+  const restored = gridUndo.redo(res.id);
+  if (!restored) return;
+  applyDraftSnapshot(res.id, restored.snapshot);
+  undoVersion.value += 1;
+  emit('notify', `已重做：${restored.label}`);
 }
 
 function pruneTabState(validTabIds: string[]) {
@@ -401,6 +520,8 @@ function pruneTabState(validTabIds: string[]) {
       delete colWidths[key];
     }
   }
+  gridUndo.prune(validTabIds);
+  undoVersion.value += 1;
 }
 
 defineExpose({ clearDraft, pruneTabState });
@@ -424,20 +545,96 @@ const hiddenColsSet = computed(() => {
   return new Set(hiddenColsByTab[res.id] ?? []);
 });
 
+const orderedAllColumns = computed(() => {
+  const res = currentResult.value;
+  if (!res) return [];
+  return applyColumnOrder(res.columns, tanstackColumnOrder.value);
+});
+
+const hasCustomColumnOrder = computed(() => {
+  const res = currentResult.value;
+  if (!res) return false;
+  return isColumnOrderCustomized(res.columns, tanstackColumnOrder.value);
+});
+
 const visibleColumns = computed(() => {
   const res = currentResult.value;
   if (!res) return [];
   const hidden = hiddenColsSet.value;
-  const shown = res.columns.filter((c) => !hidden.has(c));
-  return shown.length > 0 ? shown : res.columns;
+  const ordered = orderedAllColumns.value;
+  const shown = ordered.filter((c) => !hidden.has(c));
+  return shown.length > 0 ? shown : ordered;
 });
 
-const filteredPickerColumns = computed(() => {
+function resetColumnOrder() {
+  if (!currentResult.value) return;
+  tanstackColumnOrder.value = [];
+  emit('notify', '已恢复默认列顺序');
+}
+
+function startColReorderDrag(ev: MouseEvent, col: string) {
+  if (ev.button !== 0 || !currentResult.value) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  headerCtxMenu.visible = false;
+  cellCtxMenu.visible = false;
+  reorderingCol.value = col;
+  reorderDropTarget.value = null;
+  reorderGhostPos.x = ev.clientX + 12;
+  reorderGhostPos.y = ev.clientY + 10;
+
+  reorderMouseMoveCleanup?.();
+  const onMove = (mv: MouseEvent) => {
+    reorderGhostPos.x = mv.clientX + 12;
+    reorderGhostPos.y = mv.clientY + 10;
+  };
+  window.addEventListener('mousemove', onMove);
+  reorderMouseMoveCleanup = () => {
+    window.removeEventListener('mousemove', onMove);
+    reorderMouseMoveCleanup = null;
+  };
+}
+
+function onHeaderReorderMouseMove(ev: MouseEvent, col: string) {
+  if (!reorderingCol.value || reorderingCol.value === col) return;
+  const el = ev.currentTarget as HTMLElement | null;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const position: 'before' | 'after' = ev.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+  reorderDropTarget.value = { col, position };
+}
+
+function finishColReorderDrag() {
+  const fromCol = reorderingCol.value;
+  const target = reorderDropTarget.value;
+  reorderingCol.value = null;
+  reorderDropTarget.value = null;
+  reorderMouseMoveCleanup?.();
+  if (!fromCol || !target || fromCol === target.col) return;
   const res = currentResult.value;
-  if (!res) return [];
+  if (!res) return;
+
+  const currentOrder = orderedAllColumns.value;
+  tanstackColumnOrder.value = moveColumnInOrder(currentOrder, fromCol, target.col, target.position);
+
+  const pinned = pinnedColsByTab[res.id] ?? [];
+  if (pinned.includes(fromCol) && pinned.includes(target.col)) {
+    pinnedColsByTab[res.id] = moveColumnInOrder(pinned, fromCol, target.col, target.position);
+  }
+
+  suppressNextHeaderClick.value = true;
+  window.setTimeout(() => {
+    suppressNextHeaderClick.value = false;
+  }, 0);
+  emit('notify', `已将列 [${fromCol}] 移动至 [${target.col}] ${target.position === 'before' ? '左侧' : '右侧'}`);
+}
+
+const filteredPickerColumns = computed(() => {
+  const cols = orderedAllColumns.value;
+  if (cols.length === 0) return [];
   const q = colPickerSearch.value.trim().toLowerCase();
-  if (!q) return res.columns;
-  return res.columns.filter((c) => c.toLowerCase().includes(q));
+  if (!q) return cols;
+  return cols.filter((c) => c.toLowerCase().includes(q));
 });
 
 function toggleResultColumnVisible(col: string) {
@@ -789,6 +986,9 @@ function startFillHandleMouseDown(ev: MouseEvent) {
 }
 
 function finishGlobalGridDrags() {
+  if (reorderingCol.value) {
+    finishColReorderDrag();
+  }
   if (isDraggingRange.value) {
     isDraggingRange.value = false;
   }
@@ -904,9 +1104,13 @@ async function startEditCell(
 
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const colMeta = res.columnMeta?.find((c) => c.name.toLowerCase() === col.toLowerCase());
+  const colSpec = detectColumnEditorSpec(colMeta?.dataType, currentVal);
+  const colFk = getFkForCol(col);
+  const hasRichControl = colSpec.kind !== 'text' || Boolean(colFk);
   const multiline = draftText.includes('\n') || draftText.length > 80;
-  const popW = Math.min(500, Math.max(400, (anchorRect?.width ?? 160) + 180));
-  const estH = multiline ? 350 : 285;
+  const popW = Math.min(540, Math.max(420, (anchorRect?.width ?? 160) + 200));
+  const estH = (multiline ? 350 : 285) + (hasRichControl ? 95 : 0);
   const rawLeft = anchorRect ? anchorRect.left : Math.round((vw - popW) / 2);
   const left = Math.max(12, Math.min(rawLeft, Math.max(12, vw - popW - 14)));
   let top = anchorRect ? anchorRect.bottom + 6 : Math.round((vh - estH) / 2);
@@ -914,6 +1118,20 @@ async function startEditCell(
     top = Math.max(12, anchorRect.top - estH - 6);
   } else {
     top = Math.max(12, Math.min(top, Math.max(12, vh - estH - 14)));
+  }
+
+  binaryLoadedFileInfo.value = '';
+  showBinaryImportPanel.value = false;
+  fkLookupState.error = null;
+  fkLookupState.filterText = '';
+  if (colFk) {
+    const cacheKey = makeFkCacheKey(res, colFk);
+    const cached = fkLookupCache.get(cacheKey);
+    fkLookupState.loadedKey = cached ? cacheKey : '';
+    fkLookupState.options = cached ? [...cached] : [];
+  } else {
+    fkLookupState.loadedKey = '';
+    fkLookupState.options = [];
   }
 
   editingCell.value = {
@@ -934,6 +1152,297 @@ async function startEditCell(
   await nextTick();
   cellEditorInputRef.value?.focus();
   cellEditorInputRef.value?.select();
+}
+
+// ==================== Type-Aware Inline Cell Editor Helpers ====================
+const binaryFileInputRef = ref<HTMLInputElement | null>(null);
+const binaryEncodeMode = ref<'hex' | 'base64'>('hex');
+const binaryLoadedFileInfo = ref('');
+const showBinaryImportPanel = ref(false);
+
+interface FkLookupOption {
+  value: unknown;
+  valueText: string;
+  previewText: string;
+}
+
+const fkLookupCache = new Map<string, FkLookupOption[]>();
+const fkLookupState = reactive<{
+  loading: boolean;
+  loadedKey: string;
+  error: string | null;
+  filterText: string;
+  options: FkLookupOption[];
+}>({
+  loading: false,
+  loadedKey: '',
+  error: null,
+  filterText: '',
+  options: [],
+});
+
+function makeFkCacheKey(res: ResultTabItem, fk: ForeignKeyMeta): string {
+  return `${res.profileId}:${res.dbName}:${fk.referencedTable}:${fk.referencedColumn}`;
+}
+
+const editingColumnMeta = computed<ColumnMeta | null>(() => {
+  const ed = editingCell.value;
+  const res = currentResult.value;
+  if (!ed || !res?.columnMeta) return null;
+  return res.columnMeta.find((c) => c.name.toLowerCase() === ed.col.toLowerCase()) ?? null;
+});
+
+const editingColumnSpec = computed(() => {
+  const ed = editingCell.value;
+  const res = currentResult.value;
+  if (!ed || !res) return detectColumnEditorSpec(null, null);
+  const sampleVal = ed.isInserted
+    ? activeDraft.value?.inserted[ed.rowIdx]?.[ed.col]
+    : res.rows[ed.rowIdx]?.[ed.col];
+  return detectColumnEditorSpec(editingColumnMeta.value?.dataType, sampleVal);
+});
+
+const editingColumnFk = computed<ForeignKeyMeta | undefined>(() => {
+  const ed = editingCell.value;
+  if (!ed) return undefined;
+  return getFkForCol(ed.col);
+});
+
+const editingDateTimeInputVal = computed(() => {
+  const ed = editingCell.value;
+  if (!ed || ed.setNullFlag) return '';
+  return toDateTimeInputValue(ed.draftText, editingColumnSpec.value.kind === 'date');
+});
+
+function onEditingDateTimePickerInput(ev: Event) {
+  const ed = editingCell.value;
+  if (!ed) return;
+  const val = (ev.target as HTMLInputElement).value;
+  ed.draftText = fromDateTimeInputValue(val, editingColumnSpec.value.kind === 'date');
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+function applyEditingNow() {
+  const ed = editingCell.value;
+  if (!ed) return;
+  ed.draftText = formatLocalDateTime(new Date(), editingColumnSpec.value.kind === 'date');
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+function applyEditingTodayMidnight() {
+  const ed = editingCell.value;
+  if (!ed) return;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  ed.draftText = formatLocalDateTime(today, editingColumnSpec.value.kind === 'date');
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+const editingSetSelectedSet = computed(() => {
+  const ed = editingCell.value;
+  if (!ed || ed.setNullFlag || !ed.draftText.trim()) return new Set<string>();
+  return new Set(
+    ed.draftText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+});
+
+function selectEditingEnumValue(val: string) {
+  const ed = editingCell.value;
+  if (!ed) return;
+  ed.draftText = val;
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+function toggleEditingSetValue(val: string) {
+  const ed = editingCell.value;
+  if (!ed) return;
+  const list = ed.setNullFlag
+    ? []
+    : ed.draftText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const idx = list.indexOf(val);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.push(val);
+  ed.draftText = list.join(',');
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+const editingBoolActive = computed<'true' | 'false' | null>(() => {
+  const ed = editingCell.value;
+  if (!ed || ed.setNullFlag) return null;
+  const low = ed.draftText.trim().toLowerCase();
+  if (low === 'true' || low === '1' || low === 't' || low === 'yes') return 'true';
+  if (low === 'false' || low === '0' || low === 'f' || low === 'no') return 'false';
+  return null;
+});
+
+function setEditingBoolValue(truthy: boolean) {
+  const ed = editingCell.value;
+  if (!ed) return;
+  const numeric = editingColumnSpec.value.boolStyle === 'numeric';
+  ed.draftText = numeric ? (truthy ? '1' : '0') : truthy ? 'true' : 'false';
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+const filteredFkLookupOptions = computed(() => {
+  const q = fkLookupState.filterText.trim().toLowerCase();
+  if (!q) return fkLookupState.options;
+  return fkLookupState.options.filter(
+    (opt) =>
+      opt.valueText.toLowerCase().includes(q) || opt.previewText.toLowerCase().includes(q),
+  );
+});
+
+async function loadFkLookupOptions(forceRefresh = false) {
+  const res = currentResult.value;
+  const fk = editingColumnFk.value;
+  if (!res || !fk || fkLookupState.loading) return;
+
+  const cacheKey = makeFkCacheKey(res, fk);
+  if (!forceRefresh && fkLookupCache.has(cacheKey)) {
+    fkLookupState.loadedKey = cacheKey;
+    fkLookupState.options = [...fkLookupCache.get(cacheKey)!];
+    fkLookupState.error = null;
+    return;
+  }
+
+  fkLookupState.loading = true;
+  fkLookupState.error = null;
+  try {
+    let refDb: string | undefined = res.dbName || undefined;
+    let refTable = fk.referencedTable.trim();
+    if (refTable.includes('.')) {
+      const segs = refTable.split('.');
+      refDb = segs.slice(0, -1).join('.');
+      refTable = segs[segs.length - 1];
+    }
+    const sql = buildTablePageQuerySql({
+      dbName: refDb,
+      tableName: refTable,
+      engineKey: res.engineKey,
+      limit: 100,
+      offset: 0,
+    });
+    const collectedRows: Record<string, unknown>[] = [];
+    let cols: string[] = [];
+    const summary = await executeSql(
+      res.profileId,
+      res.dbName || null,
+      sql,
+      100,
+      (chunk: QueryChunk) => {
+        if (cols.length === 0 && chunk.columns?.length) cols = chunk.columns;
+        if (chunk.rows?.length && collectedRows.length < 100) {
+          const remain = 100 - collectedRows.length;
+          collectedRows.push(...chunk.rows.slice(0, remain));
+        }
+      },
+      undefined,
+      15,
+      true,
+    );
+    if (!summary.success) {
+      fkLookupState.error = summary.errorMessage || '拉取关联表参考数据失败';
+      return;
+    }
+
+    const refColTarget =
+      cols.find((c) => c.toLowerCase() === fk.referencedColumn.toLowerCase()) ??
+      fk.referencedColumn;
+    const descriptiveCols = cols
+      .filter((c) => c.toLowerCase() !== refColTarget.toLowerCase())
+      .sort((a, b) => {
+        const score = (name: string) =>
+          /(name|title|label|code|desc|email|phone|status)/i.test(name) ? 0 : 1;
+        return score(a) - score(b);
+      })
+      .slice(0, 3);
+
+    const seen = new Set<string>();
+    const options: FkLookupOption[] = [];
+    for (const row of collectedRows) {
+      const val = row[refColTarget];
+      if (val === null || val === undefined) continue;
+      const valueText = typeof val === 'object' ? JSON.stringify(val) : String(val);
+      if (seen.has(valueText)) continue;
+      seen.add(valueText);
+      const previewBits = descriptiveCols
+        .map((c) => {
+          const v = row[c];
+          if (v === null || v === undefined || v === '') return '';
+          const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+          return `${c}=${s.length > 26 ? `${s.slice(0, 25)}…` : s}`;
+        })
+        .filter(Boolean);
+      options.push({
+        value: val,
+        valueText,
+        previewText: previewBits.join(' · '),
+      });
+    }
+    fkLookupCache.set(cacheKey, options);
+    fkLookupState.loadedKey = cacheKey;
+    fkLookupState.options = options;
+    if (options.length === 0) {
+      fkLookupState.error = `关联表 ${fk.referencedTable} 暂无可选记录`;
+    }
+  } catch (err) {
+    fkLookupState.error = err instanceof Error ? err.message : String(err);
+  } finally {
+    fkLookupState.loading = false;
+  }
+}
+
+function selectFkLookupOption(opt: FkLookupOption) {
+  const ed = editingCell.value;
+  if (!ed) return;
+  ed.draftText = opt.valueText;
+  ed.setNullFlag = false;
+  ed.errorMsg = null;
+}
+
+function triggerBinaryFilePicker() {
+  binaryFileInputRef.value?.click();
+}
+
+async function onBinaryFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  const ed = editingCell.value;
+  if (!file || !ed) return;
+
+  const MAX_BYTES = 4 * 1024 * 1024;
+  if (file.size > MAX_BYTES) {
+    ed.errorMsg = `文件大小超过 4 MB（当前 ${(file.size / 1024 / 1024).toFixed(2)} MB），请选择较小文件写入单元格`;
+    return;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    ed.draftText =
+      binaryEncodeMode.value === 'hex'
+        ? bytesToHexString(bytes, true)
+        : bytesToBase64String(bytes);
+    ed.setNullFlag = false;
+    ed.errorMsg = null;
+    binaryLoadedFileInfo.value = `${file.name} (${bytes.length.toLocaleString()} B · ${
+      binaryEncodeMode.value === 'hex' ? 'Hex' : 'Base64'
+    })`;
+  } catch (err) {
+    ed.errorMsg = `读取本地文件失败: ${String(err)}`;
+  }
 }
 
 const editingCellLivePreview = computed(() => {
@@ -981,28 +1490,30 @@ function commitInlineEdit(setNull?: boolean) {
   const res = currentResult.value;
   if (!ed || !res) return;
   const useNull = setNull ?? ed.setNullFlag;
-  const draft = ensureDraft(res.id);
+  const label = useNull ? `置 NULL [${ed.col}]` : `编辑单元格 [${ed.col}]`;
 
-  if (ed.isInserted) {
-    const targetRow = draft.inserted[ed.rowIdx];
-    if (targetRow) {
-      targetRow[ed.col] = useNull ? null : ed.draftText;
-    }
-  } else {
-    const origVal = res.rows[ed.rowIdx]?.[ed.col];
-    const nextVal = useNull ? null : coerceInputValue(ed.draftText, origVal);
-    if (nextVal === origVal) {
-      if (draft.modified[ed.rowIdx]) {
-        delete draft.modified[ed.rowIdx][ed.col];
-        if (Object.keys(draft.modified[ed.rowIdx]).length === 0) {
-          delete draft.modified[ed.rowIdx];
-        }
+  runUndoableDraftMutation(label, (draft) => {
+    if (ed.isInserted) {
+      const targetRow = draft.inserted[ed.rowIdx];
+      if (targetRow) {
+        targetRow[ed.col] = useNull ? null : ed.draftText;
       }
     } else {
-      if (!draft.modified[ed.rowIdx]) draft.modified[ed.rowIdx] = {};
-      draft.modified[ed.rowIdx][ed.col] = nextVal;
+      const origVal = res.rows[ed.rowIdx]?.[ed.col];
+      const nextVal = useNull ? null : coerceInputValue(ed.draftText, origVal);
+      if (nextVal === origVal) {
+        if (draft.modified[ed.rowIdx]) {
+          delete draft.modified[ed.rowIdx][ed.col];
+          if (Object.keys(draft.modified[ed.rowIdx]).length === 0) {
+            delete draft.modified[ed.rowIdx];
+          }
+        }
+      } else {
+        if (!draft.modified[ed.rowIdx]) draft.modified[ed.rowIdx] = {};
+        draft.modified[ed.rowIdx][ed.col] = nextVal;
+      }
     }
-  }
+  });
   editingCell.value = null;
   syncValueViewerDraft();
 }
@@ -1107,17 +1618,20 @@ function addNewRow() {
     emit('notify', '当前数据源为只读模式，无法新增行', 'warn');
     return;
   }
-  const draft = ensureDraft(res.id);
-  const blank: Record<string, unknown> = {};
-  for (const col of res.columns) {
-    blank[col] = '';
-  }
-  draft.inserted.push(blank);
+  let newIdx = 0;
+  runUndoableDraftMutation('新增行', (draft) => {
+    const blank: Record<string, unknown> = {};
+    for (const col of res.columns) {
+      blank[col] = '';
+    }
+    draft.inserted.push(blank);
+    newIdx = draft.inserted.length - 1;
+  });
   selectedIsInserted.value = true;
-  selectedRowOrigIdx.value = draft.inserted.length - 1;
+  selectedRowOrigIdx.value = newIdx;
   selectedColName.value = res.columns[0] ?? '';
   if (res.columns[0]) {
-    void startEditCell(true, draft.inserted.length - 1, res.columns[0]);
+    void startEditCell(true, newIdx, res.columns[0]);
   }
 }
 
@@ -1132,23 +1646,26 @@ function toggleDeleteSelectedRow() {
     emit('notify', '当前数据源为只读模式，无法删除行', 'warn');
     return;
   }
-  const draft = ensureDraft(res.id);
   if (selectedIsInserted.value) {
-    if (selectedRowOrigIdx.value >= 0 && selectedRowOrigIdx.value < draft.inserted.length) {
-      draft.inserted.splice(selectedRowOrigIdx.value, 1);
-      selectedIsInserted.value = false;
-      selectedRowOrigIdx.value = 0;
-    }
+    runUndoableDraftMutation('移除新增行', (draft) => {
+      if (selectedRowOrigIdx.value >= 0 && selectedRowOrigIdx.value < draft.inserted.length) {
+        draft.inserted.splice(selectedRowOrigIdx.value, 1);
+      }
+    });
+    selectedIsInserted.value = false;
+    selectedRowOrigIdx.value = 0;
     return;
   }
   const idx = selectedRowOrigIdx.value;
   if (idx < 0 || idx >= res.rows.length) return;
-  const pos = draft.deleted.indexOf(idx);
-  if (pos >= 0) {
-    draft.deleted.splice(pos, 1);
-  } else {
-    draft.deleted.push(idx);
-  }
+  runUndoableDraftMutation('标记/取消删除行', (draft) => {
+    const pos = draft.deleted.indexOf(idx);
+    if (pos >= 0) {
+      draft.deleted.splice(pos, 1);
+    } else {
+      draft.deleted.push(idx);
+    }
+  });
 }
 
 const selectedRowSet = computed(() => new Set(selectedRowIndices.value));
@@ -1211,17 +1728,19 @@ function duplicateRowsByIndices(indices: number[]) {
     emit('notify', '请先选择要复制的数据行');
     return;
   }
-  const draft = ensureDraft(res.id);
-  for (const idx of unique) {
-    const src = res.rows[idx] ?? {};
-    const merged = draft.modified[idx] ? { ...src, ...draft.modified[idx] } : { ...src };
-    const clone: Record<string, unknown> = {};
-    for (const col of res.columns) {
-      clone[col] = merged[col] ?? null;
+  let lastIdx = 0;
+  runUndoableDraftMutation(`克隆新增 ${unique.length} 行`, (draft) => {
+    for (const idx of unique) {
+      const src = res.rows[idx] ?? {};
+      const merged = draft.modified[idx] ? { ...src, ...draft.modified[idx] } : { ...src };
+      const clone: Record<string, unknown> = {};
+      for (const col of res.columns) {
+        clone[col] = merged[col] ?? null;
+      }
+      draft.inserted.push(clone);
     }
-    draft.inserted.push(clone);
-  }
-  const lastIdx = draft.inserted.length - 1;
+    lastIdx = draft.inserted.length - 1;
+  });
   selectedIsInserted.value = true;
   selectedRowOrigIdx.value = lastIdx;
   emit('notify', `已克隆 ${unique.length} 行为待新增记录，可在底部查看或提交`);
@@ -1239,12 +1758,13 @@ function markSelectedRowsDeleted() {
     return;
   }
   if (selectedRowIndices.value.length === 0) return;
-  const draft = ensureDraft(res.id);
-  const delSet = new Set(draft.deleted);
-  for (const idx of selectedRowIndices.value) {
-    delSet.add(idx);
-  }
-  draft.deleted = [...delSet];
+  runUndoableDraftMutation(`标记删除 ${selectedRowIndices.value.length} 行`, (draft) => {
+    const delSet = new Set(draft.deleted);
+    for (const idx of selectedRowIndices.value) {
+      delSet.add(idx);
+    }
+    draft.deleted = [...delSet];
+  });
   emit('notify', `已将选中的 ${selectedRowIndices.value.length} 行标记为删除`);
 }
 
@@ -1456,34 +1976,35 @@ function applyFloatingEditToSelectedRange() {
 function handleApplyBatchColumnEdit(result: BatchColumnEditResult) {
   const res = currentResult.value;
   if (!res) return;
-  const draft = ensureDraft(res.id);
   const cols =
     result.targetColumns && result.targetColumns.length > 0
       ? result.targetColumns
       : [result.targetColumn];
-  if (result.preferredKeyColumns.length > 0) {
-    draft.preferredKeyColumns = [...result.preferredKeyColumns];
-  }
   let changedCells = 0;
-  for (const rowIdx of result.targetRowIndices) {
-    const perRowMap =
-      result.newValuesByRow?.[rowIdx] ?? { [result.targetColumn]: result.newValueByRow[rowIdx] };
-    for (const [col, nextVal] of Object.entries(perRowMap)) {
-      const origVal = res.rows[rowIdx]?.[col];
-      if (nextVal === origVal) {
-        if (draft.modified[rowIdx]) {
-          delete draft.modified[rowIdx][col];
-          if (Object.keys(draft.modified[rowIdx]).length === 0) {
-            delete draft.modified[rowIdx];
+  runUndoableDraftMutation(`批量修改 ${cols.length > 1 ? `${cols.length} 列` : `[${cols[0]}]`}`, (draft) => {
+    if (result.preferredKeyColumns.length > 0) {
+      draft.preferredKeyColumns = [...result.preferredKeyColumns];
+    }
+    for (const rowIdx of result.targetRowIndices) {
+      const perRowMap =
+        result.newValuesByRow?.[rowIdx] ?? { [result.targetColumn]: result.newValueByRow[rowIdx] };
+      for (const [col, nextVal] of Object.entries(perRowMap)) {
+        const origVal = res.rows[rowIdx]?.[col];
+        if (nextVal === origVal) {
+          if (draft.modified[rowIdx]) {
+            delete draft.modified[rowIdx][col];
+            if (Object.keys(draft.modified[rowIdx]).length === 0) {
+              delete draft.modified[rowIdx];
+            }
           }
+        } else {
+          if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
+          draft.modified[rowIdx][col] = nextVal;
+          changedCells += 1;
         }
-      } else {
-        if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
-        draft.modified[rowIdx][col] = nextVal;
-        changedCells += 1;
       }
     }
-  }
+  });
   batchColModal.visible = false;
   syncValueViewerDraft();
 
@@ -1545,8 +2066,14 @@ function copyMutationsSql() {
 
 function revertCurrentDraft() {
   if (!currentResult.value) return;
-  clearDraft(currentResult.value.id);
-  emit('notify', '已撤销当前结果集的全部未提交修改');
+  runUndoableDraftMutation('清空全部未提交修改', (draft) => {
+    draft.modified = {};
+    draft.deleted = [];
+    draft.inserted = [];
+  });
+  editingCell.value = null;
+  syncValueViewerDraft();
+  emit('notify', '已撤销当前结果集的全部未提交修改（按 Ctrl+Z 可恢复）');
 }
 
 // ==================== Selection, Range Stats, Paste, Watch & Decoders ====================
@@ -1654,25 +2181,26 @@ function stageCellChanges(changes: GridCellChangeItem[], noticePrefix: string): 
     return 0;
   }
   if (changes.length === 0) return 0;
-  const draft = ensureDraft(res.id);
   const deletedSet = deletedRowSet.value;
   let applied = 0;
-  for (const ch of changes) {
-    if (deletedSet.has(ch.origIdx)) continue;
-    const origVal = res.rows[ch.origIdx]?.[ch.col];
-    if (ch.newValue === origVal) {
-      if (draft.modified[ch.origIdx]) {
-        delete draft.modified[ch.origIdx][ch.col];
-        if (Object.keys(draft.modified[ch.origIdx]).length === 0) {
-          delete draft.modified[ch.origIdx];
+  runUndoableDraftMutation(noticePrefix, (draft) => {
+    for (const ch of changes) {
+      if (deletedSet.has(ch.origIdx)) continue;
+      const origVal = res.rows[ch.origIdx]?.[ch.col];
+      if (ch.newValue === origVal) {
+        if (draft.modified[ch.origIdx]) {
+          delete draft.modified[ch.origIdx][ch.col];
+          if (Object.keys(draft.modified[ch.origIdx]).length === 0) {
+            delete draft.modified[ch.origIdx];
+          }
         }
+      } else {
+        if (!draft.modified[ch.origIdx]) draft.modified[ch.origIdx] = {};
+        draft.modified[ch.origIdx][ch.col] = ch.newValue;
       }
-    } else {
-      if (!draft.modified[ch.origIdx]) draft.modified[ch.origIdx] = {};
-      draft.modified[ch.origIdx][ch.col] = ch.newValue;
+      applied += 1;
     }
-    applied += 1;
-  }
+  });
   syncValueViewerDraft();
   if (applied > 0) {
     emit('notify', `${noticePrefix} ${applied} 个单元格，可点击上方变更栏预览或直接执行 SQL`);
@@ -1784,7 +2312,11 @@ function selectWholeColumnRange(col: string) {
 function onHeaderMouseDown(ev: MouseEvent, col: string) {
   if (ev.button !== 0) return;
   const target = ev.target as HTMLElement | null;
-  if (target?.closest('button, .col-resize-handle')) return;
+  if (target?.closest('button, .col-resize-handle, .col-drag-handle')) return;
+  if (ev.altKey) {
+    startColReorderDrag(ev, col);
+    return;
+  }
   const cIdx = colOrderIndexMap.value.get(col);
   if (cIdx === undefined) return;
   cellCtxMenu.visible = false;
@@ -1878,49 +2410,8 @@ const rangeSelectionStats = computed(() => {
   if (!b) return null;
   const rowsCount = b.r2 - b.r1 + 1;
   const colsCount = b.c2 - b.c1 + 1;
-  const totalCells = rowsCount * colsCount;
-  if (totalCells <= 1) return null;
-  const maxScanCells = 50_000;
-  const rows = displayedRows.value;
-  const cols = orderedDisplayCols.value;
-  let scanned = 0;
-  let numCount = 0;
-  let sum = 0;
-  let min = Infinity;
-  let max = -Infinity;
-  for (let r = b.r1; r <= b.r2 && r < rows.length; r++) {
-    const rowObj = rows[r].row;
-    for (let c = b.c1; c <= b.c2 && c < cols.length; c++) {
-      scanned += 1;
-      if (scanned > maxScanCells) break;
-      const v = rowObj[cols[c]];
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        numCount += 1;
-        sum += v;
-        if (v < min) min = v;
-        if (v > max) max = v;
-      } else if (typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v.trim()) && v.trim().length <= 15) {
-        const parsed = Number(v.trim());
-        if (Number.isFinite(parsed)) {
-          numCount += 1;
-          sum += parsed;
-          if (parsed < min) min = parsed;
-          if (parsed > max) max = parsed;
-        }
-      }
-    }
-    if (scanned > maxScanCells) break;
-  }
-  return {
-    rowsCount,
-    colsCount,
-    totalCells,
-    numCount,
-    sum: Number(sum.toFixed(4)),
-    avg: numCount > 0 ? Number((sum / numCount).toFixed(4)) : 0,
-    min: numCount > 0 ? min : 0,
-    max: numCount > 0 ? max : 0,
-  };
+  if (rowsCount * colsCount <= 1) return null;
+  return computeRangeSelectionMetrics(displayedRows.value, orderedDisplayCols.value, b);
 });
 
 function selectCell(isInserted: boolean, origIdx: number, col: string, ev?: MouseEvent, dispRow?: number) {
@@ -2005,43 +2496,47 @@ function handleGridPaste(ev: ClipboardEvent) {
   const startColIdx = b?.c1 ?? Math.max(0, colOrderIndexMap.value.get(selectedColName.value) ?? 0);
   const cols = orderedDisplayCols.value;
   const dRows = displayedRows.value;
-  const draft = ensureDraft(res.id);
 
   let updatedCells = 0;
   let appendedRows = 0;
-  for (let r = 0; r < matrix.length; r++) {
-    const line = matrix[r];
-    const targetDispIdx = startDispRow + r;
-    if (targetDispIdx < dRows.length) {
-      const targetRow = dRows[targetDispIdx];
-      for (let c = 0; c < line.length && startColIdx + c < cols.length; c++) {
-        const colName = cols[startColIdx + c];
-        const origVal = res.rows[targetRow.origIdx]?.[colName];
-        const raw = line[c];
-        const nextVal = raw === '<NULL>' || raw.toUpperCase() === 'NULL' ? null : coerceInputValue(raw, origVal);
-        if (nextVal === origVal) {
-          if (draft.modified[targetRow.origIdx]) {
-            delete draft.modified[targetRow.origIdx][colName];
+  runUndoableDraftMutation('粘贴填充矩阵', (draft) => {
+    for (let r = 0; r < matrix.length; r++) {
+      const line = matrix[r];
+      const targetDispIdx = startDispRow + r;
+      if (targetDispIdx < dRows.length) {
+        const targetRow = dRows[targetDispIdx];
+        for (let c = 0; c < line.length && startColIdx + c < cols.length; c++) {
+          const colName = cols[startColIdx + c];
+          const origVal = res.rows[targetRow.origIdx]?.[colName];
+          const raw = line[c];
+          const nextVal = raw === '<NULL>' || raw.toUpperCase() === 'NULL' ? null : coerceInputValue(raw, origVal);
+          if (nextVal === origVal) {
+            if (draft.modified[targetRow.origIdx]) {
+              delete draft.modified[targetRow.origIdx][colName];
+              if (Object.keys(draft.modified[targetRow.origIdx]).length === 0) {
+                delete draft.modified[targetRow.origIdx];
+              }
+            }
+          } else {
+            if (!draft.modified[targetRow.origIdx]) draft.modified[targetRow.origIdx] = {};
+            draft.modified[targetRow.origIdx][colName] = nextVal;
           }
-        } else {
-          if (!draft.modified[targetRow.origIdx]) draft.modified[targetRow.origIdx] = {};
-          draft.modified[targetRow.origIdx][colName] = nextVal;
+          updatedCells += 1;
         }
-        updatedCells += 1;
+      } else {
+        const newObj: Record<string, unknown> = {};
+        for (const colName of res.columns) newObj[colName] = null;
+        for (let c = 0; c < line.length && startColIdx + c < cols.length; c++) {
+          const colName = cols[startColIdx + c];
+          const raw = line[c];
+          newObj[colName] = raw === '<NULL>' || raw.toUpperCase() === 'NULL' ? null : raw;
+          updatedCells += 1;
+        }
+        draft.inserted.push(newObj);
+        appendedRows += 1;
       }
-    } else {
-      const newObj: Record<string, unknown> = {};
-      for (const colName of res.columns) newObj[colName] = null;
-      for (let c = 0; c < line.length && startColIdx + c < cols.length; c++) {
-        const colName = cols[startColIdx + c];
-        const raw = line[c];
-        newObj[colName] = raw === '<NULL>' || raw.toUpperCase() === 'NULL' ? null : raw;
-        updatedCells += 1;
-      }
-      draft.inserted.push(newObj);
-      appendedRows += 1;
     }
-  }
+  });
   syncValueViewerDraft();
   emit(
     'notify',
@@ -2170,8 +2665,10 @@ function applyValueViewerEdit(setNull = false) {
   if (res.readOnly) return;
   const draft = ensureDraft(res.id);
   if (selectedIsInserted.value) {
-    const row = draft.inserted[selectedRowOrigIdx.value];
-    if (row) row[selectedColName.value] = setNull ? null : valueViewerDraft.value;
+    runUndoableDraftMutation(`编辑新增行 [${selectedColName.value}]`, (d) => {
+      const row = d.inserted[selectedRowOrigIdx.value];
+      if (row) row[selectedColName.value] = setNull ? null : valueViewerDraft.value;
+    });
     emit('notify', `已更新新增行单元格 [${selectedColName.value}]，确认后提交`);
     return;
   }
@@ -2238,8 +2735,13 @@ function applyValueViewerEdit(setNull = false) {
     return;
   }
 
-  if (!draft.modified[selectedRowOrigIdx.value]) draft.modified[selectedRowOrigIdx.value] = {};
-  draft.modified[selectedRowOrigIdx.value][selectedColName.value] = nextVal;
+  runUndoableDraftMutation(
+    setNull ? `置 NULL [${selectedColName.value}]` : `编辑单元格 [${selectedColName.value}]`,
+    (d) => {
+      if (!d.modified[selectedRowOrigIdx.value]) d.modified[selectedRowOrigIdx.value] = {};
+      d.modified[selectedRowOrigIdx.value][selectedColName.value] = nextVal;
+    },
+  );
   emit('notify', `已更新单元格 [${selectedColName.value}]，可点击变更栏直接执行`);
 }
 
@@ -2263,6 +2765,7 @@ watch(
       if (visualExplainMode.value) {
         transposeMode.value = false;
         chartMode.value = false;
+        pivotMode.value = false;
       }
       syncValueViewerDraft();
     }
@@ -2715,7 +3218,7 @@ function headerTitle(col: string): string {
     if (meta.comment) parts.push(`注释: ${meta.comment}`);
   }
   parts.push(t('localSortHint'));
-  parts.push('右键复制列名/选中整列 · 拖拽表头或 Ctrl+点击多选列');
+  parts.push('拖拽 ⋮⋮ 或 Alt+拖拽表头可重排列序 · 右键复制列名/选中整列');
   return parts.join('\n');
 }
 
@@ -2770,6 +3273,17 @@ function handleGridKeydown(ev: KeyboardEvent) {
     tgt instanceof HTMLTextAreaElement ||
     tgt instanceof HTMLSelectElement
   ) {
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'z' || ev.key === 'Z')) {
+    ev.preventDefault();
+    if (ev.shiftKey) performGridRedo();
+    else performGridUndo();
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'y' || ev.key === 'Y')) {
+    ev.preventDefault();
+    performGridRedo();
     return;
   }
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'c' || ev.key === 'C')) {
@@ -2961,9 +3475,10 @@ function setContextCellNull() {
     return;
   }
 
-  const draft = ensureDraft(res.id);
-  if (!draft.modified[origIdx]) draft.modified[origIdx] = {};
-  draft.modified[origIdx][col] = null;
+  runUndoableDraftMutation(`置 NULL [${col}]`, (draft) => {
+    if (!draft.modified[origIdx]) draft.modified[origIdx] = {};
+    draft.modified[origIdx][col] = null;
+  });
   emit('notify', `已将 [${col}] 标记为 NULL，可点击变更栏直接执行`);
 }
 
@@ -3314,6 +3829,28 @@ function handleWindowKeydown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     if (headerCtxMenu.visible) headerCtxMenu.visible = false;
     if (cellCtxMenu.visible) cellCtxMenu.visible = false;
+    return;
+  }
+  if (ev.defaultPrevented) return;
+  if (props.minimized || props.activeServiceTab !== 'result') return;
+  if (editingCell.value || batchColModal.visible || showResultCompare.value) return;
+  const tgt = ev.target as HTMLElement | null;
+  if (!tgt || !panelRootRef.value?.contains(tgt)) return;
+  if (
+    tgt instanceof HTMLInputElement ||
+    tgt instanceof HTMLTextAreaElement ||
+    tgt instanceof HTMLSelectElement ||
+    tgt.isContentEditable
+  ) {
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'z' || ev.key === 'Z')) {
+    ev.preventDefault();
+    if (ev.shiftKey) performGridRedo();
+    else performGridUndo();
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === 'y' || ev.key === 'Y')) {
+    ev.preventDefault();
+    performGridRedo();
   }
 }
 
@@ -3366,6 +3903,7 @@ onBeforeUnmount(() => {
   }
   window.removeEventListener('mouseup', finishGlobalGridDrags);
   window.removeEventListener('keydown', handleWindowKeydown);
+  reorderMouseMoveCleanup?.();
   activeColResizeCleanup?.();
   resizeObserver?.disconnect();
   resizeObserver = null;
@@ -3442,7 +3980,7 @@ const scrollableColWidthsPx = computed(() =>
 // ==================== @tanstack/vue-table + @tanstack/vue-virtual Integration ====================
 const tanstackSorting = ref<SortingState>([]);
 const tanstackColumnVisibility = ref<VisibilityState>({});
-const tanstackColumnOrder = ref<ColumnOrderState>([]);
+let isLoadingPersistedLayout = false;
 
 function gridLayoutStorageKey(res: ResultTabItem | null): string | null {
   if (!res) return null;
@@ -3452,8 +3990,10 @@ function gridLayoutStorageKey(res: ResultTabItem | null): string | null {
 
 function loadPersistedGridLayout(res: ResultTabItem | null) {
   const key = gridLayoutStorageKey(res);
-  if (!key || !res) return;
+  isLoadingPersistedLayout = true;
   try {
+    tanstackColumnOrder.value = [];
+    if (!key || !res) return;
     const raw = localStorage.getItem(key);
     if (!raw) return;
     const saved = JSON.parse(raw) as {
@@ -3471,15 +4011,18 @@ function loadPersistedGridLayout(res: ResultTabItem | null) {
     if (Array.isArray(saved.hidden) && saved.hidden.length > 0) {
       hiddenColsByTab[res.id] = saved.hidden.filter((c) => res.columns.includes(c));
     }
-    if (Array.isArray(saved.order)) {
-      tanstackColumnOrder.value = saved.order;
+    if (Array.isArray(saved.order) && saved.order.length > 0) {
+      tanstackColumnOrder.value = saved.order.filter((c) => res.columns.includes(c));
     }
   } catch {
     // ignore malformed persisted layout
+  } finally {
+    isLoadingPersistedLayout = false;
   }
 }
 
 function persistGridLayout(res: ResultTabItem | null) {
+  if (isLoadingPersistedLayout) return;
   const key = gridLayoutStorageKey(res);
   if (!key || !res) return;
   try {
@@ -3904,7 +4447,86 @@ function toggleChartMode() {
   chartMode.value = !chartMode.value;
   if (chartMode.value) {
     transposeMode.value = false;
+    pivotMode.value = false;
   }
+}
+
+// ==================== Pivot / Group-By View & Heatmap Data Bars ====================
+const numericColBoundsMap = computed(() => {
+  if (!showDataBars.value || !currentResult.value) return {};
+  return computeNumericColumnBounds(
+    visibleColumns.value,
+    displayedRows.value.map((r) => r.row),
+  );
+});
+
+function getCellDataBar(col: string, val: unknown): DataBarMetric | null {
+  if (!showDataBars.value) return null;
+  return computeDataBarMetric(val, numericColBoundsMap.value[col]);
+}
+
+watch(
+  () => [pivotMode.value, props.activeResultTabId, currentResult.value?.columns.join('|')],
+  ([enabled]) => {
+    const res = currentResult.value;
+    if (!enabled || !res || res.columns.length === 0) return;
+    if (!pivotGroupCol.value || !res.columns.includes(pivotGroupCol.value)) {
+      pivotGroupCol.value = res.columns[0];
+    }
+    if (!pivotValueCol.value || !res.columns.includes(pivotValueCol.value)) {
+      const det = detectChartColumns(
+        res.columns,
+        displayedRows.value.map((r) => r.row),
+      );
+      pivotValueCol.value = det.defaultValueCol || res.columns[Math.min(1, res.columns.length - 1)];
+    }
+  },
+  { immediate: true },
+);
+
+const pivotSummary = computed(() => {
+  const res = currentResult.value;
+  if (!pivotMode.value || !res) return null;
+  const gCol = pivotGroupCol.value || res.columns[0] || '';
+  const vCol = pivotValueCol.value || gCol;
+  return computePivotSummary(
+    displayedRows.value.map((r) => r.row),
+    gCol,
+    vCol,
+    pivotAggOp.value,
+    { field: pivotSortField.value, dir: pivotSortDir.value },
+  );
+});
+
+function togglePivotMode() {
+  pivotMode.value = !pivotMode.value;
+  if (pivotMode.value) {
+    chartMode.value = false;
+    transposeMode.value = false;
+    visualExplainMode.value = false;
+  }
+}
+
+function togglePivotSort(field: 'key' | 'rowCount' | 'metric') {
+  if (pivotSortField.value === field) {
+    pivotSortDir.value = pivotSortDir.value === 'desc' ? 'asc' : 'desc';
+  } else {
+    pivotSortField.value = field;
+    pivotSortDir.value = field === 'key' ? 'asc' : 'desc';
+  }
+}
+
+function copyPivotSummaryTsv() {
+  if (!pivotSummary.value) return;
+  void copyTextWithNotice(pivotSummaryToTsv(pivotSummary.value), '已复制透视汇总表 (TSV)');
+}
+
+function openResultCompareModal() {
+  if (props.resultTabs.length < 2) {
+    emit('notify', '请先点击结果页标签左侧的「固」固定当前结果页，再执行另一条查询后进行对比', 'warn');
+    return;
+  }
+  showResultCompare.value = true;
 }
 
 function exportQuickChartSvg() {
@@ -3922,6 +4544,7 @@ function exportQuickChartSvg() {
 
 <template>
   <div
+    ref="panelRootRef"
     class="services-panel-inner"
     @click="
       cellCtxMenu.visible = false;
@@ -4208,7 +4831,23 @@ function exportQuickChartSvg() {
               <span v-else class="pill pill-neutral">全字段匹配 WHERE</span>
             </div>
 
-            <div style="display: flex; align-items: center; gap: 6px">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <button
+                class="btn btn-sm"
+                :disabled="!currentUndoStatus.canUndo"
+                :title="currentUndoStatus.canUndo ? `撤销：${currentUndoStatus.lastUndoLabel} (${IS_MAC ? '⌘+Z' : 'Ctrl+Z'})` : `暂无可撤销步骤 (${IS_MAC ? '⌘+Z' : 'Ctrl+Z'})`"
+                @click="performGridUndo"
+              >
+                撤销 ({{ IS_MAC ? '⌘Z' : 'Ctrl+Z' }})
+              </button>
+              <button
+                class="btn btn-sm"
+                :disabled="!currentUndoStatus.canRedo"
+                :title="currentUndoStatus.canRedo ? `重做：${currentUndoStatus.lastRedoLabel} (${IS_MAC ? '⌘+Shift+Z' : 'Ctrl+Y'})` : `暂无可重做步骤 (${IS_MAC ? '⌘+Shift+Z' : 'Ctrl+Y'})`"
+                @click="performGridRedo"
+              >
+                重做 ({{ IS_MAC ? '⌘⇧Z' : 'Ctrl+Y' }})
+              </button>
               <button class="btn btn-sm" @click="copyMutationsSql">
                 {{ t('copyChangesSql') }}
               </button>
@@ -4292,16 +4931,65 @@ function exportQuickChartSvg() {
               </button>
               <button
                 class="icon-btn compact"
+                :disabled="!currentUndoStatus.canUndo"
+                :title="currentUndoStatus.canUndo ? `撤销：${currentUndoStatus.lastUndoLabel} (${IS_MAC ? '⌘+Z' : 'Ctrl+Z'})` : `撤销 (${IS_MAC ? '⌘+Z' : 'Ctrl+Z'})`"
+                @click="performGridUndo"
+              >
+                撤销{{ currentUndoStatus.undoCount > 0 ? ` (${currentUndoStatus.undoCount})` : '' }}
+              </button>
+              <button
+                class="icon-btn compact"
+                :disabled="!currentUndoStatus.canRedo"
+                :title="currentUndoStatus.canRedo ? `重做：${currentUndoStatus.lastRedoLabel} (${IS_MAC ? '⌘+Shift+Z' : 'Ctrl+Y'})` : `重做 (${IS_MAC ? '⌘+Shift+Z' : 'Ctrl+Y'})`"
+                @click="performGridRedo"
+              >
+                重做{{ currentUndoStatus.redoCount > 0 ? ` (${currentUndoStatus.redoCount})` : '' }}
+              </button>
+              <button
+                class="icon-btn compact"
                 :class="{ active: transposeMode }"
                 @click="
                   transposeMode = !transposeMode;
                   if (transposeMode) {
                     chartMode = false;
+                    pivotMode = false;
                     visualExplainMode = false;
                   }
                 "
               >
                 表单/转置
+              </button>
+              <button
+                class="icon-btn compact"
+                :class="{ active: pivotMode }"
+                title="一键切换分组透视 / 聚合汇总视图（COUNT / SUM / AVG / MIN / MAX / DISTINCT）"
+                @click="togglePivotMode"
+              >
+                透视汇总
+              </button>
+              <button
+                class="icon-btn compact"
+                :class="{ active: showDataBars }"
+                title="为数值列开启热力数据条与条件进度背景高亮"
+                @click="showDataBars = !showDataBars"
+              >
+                数据条
+              </button>
+              <button
+                class="icon-btn compact"
+                :class="{ active: showResultCompare }"
+                :title="resultTabs.length >= 2 ? '任选两个已打开的结果页进行并排差异对比' : '打开至少 2 个结果页即可并排对比'"
+                @click="openResultCompareModal"
+              >
+                结果对比
+              </button>
+              <button
+                v-if="hasCustomColumnOrder"
+                class="icon-btn compact active"
+                title="恢复查询结果的原始默认列顺序"
+                @click="resetColumnOrder"
+              >
+                恢复默认列序
               </button>
               <button
                 class="icon-btn compact"
@@ -4338,6 +5026,7 @@ function exportQuickChartSvg() {
                   visualExplainMode = !visualExplainMode;
                   if (visualExplainMode) {
                     chartMode = false;
+                    pivotMode = false;
                     transposeMode = false;
                   }
                 "
@@ -4435,8 +5124,16 @@ function exportQuickChartSvg() {
                       style="padding: 3px 6px; font-size: 11px; margin-bottom: 5px"
                       placeholder="搜索列名..."
                     />
-                    <div style="display: flex; gap: 4px">
+                    <div style="display: flex; gap: 4px; flex-wrap: wrap">
                       <button class="icon-btn compact" @click="resetVisibleColumns">全显</button>
+                      <button
+                        v-if="hasCustomColumnOrder"
+                        class="icon-btn compact"
+                        title="恢复查询原始列顺序"
+                        @click="resetColumnOrder"
+                      >
+                        恢复默认列序
+                      </button>
                       <button
                         v-if="currentResult.columns.length > 10"
                         class="icon-btn compact"
@@ -5029,6 +5726,108 @@ function exportQuickChartSvg() {
                 </div>
               </div>
 
+              <!-- Pivot / Group-By Aggregation Workspace -->
+              <div v-else-if="pivotMode && pivotSummary" class="pivot-workspace">
+                <div class="pivot-toolbar">
+                  <div class="pivot-toolbar-group">
+                    <span class="pivot-label">分组列:</span>
+                    <select v-model="pivotGroupCol" class="field pivot-select">
+                      <option v-for="c in currentResult.columns" :key="`pg-${c}`" :value="c">{{ c }}</option>
+                    </select>
+                    <span class="pivot-label">聚合方式:</span>
+                    <select v-model="pivotAggOp" class="field pivot-select" style="width: 112px">
+                      <option value="COUNT">COUNT (行数)</option>
+                      <option value="SUM">SUM (求和)</option>
+                      <option value="AVG">AVG (均值)</option>
+                      <option value="MIN">MIN (最小)</option>
+                      <option value="MAX">MAX (最大)</option>
+                      <option value="DISTINCT">DISTINCT (去重)</option>
+                    </select>
+                    <template v-if="pivotAggOp !== 'COUNT'">
+                      <span class="pivot-label">指标列:</span>
+                      <select v-model="pivotValueCol" class="field pivot-select">
+                        <option v-for="c in currentResult.columns" :key="`pv-${c}`" :value="c">{{ c }}</option>
+                      </select>
+                    </template>
+                  </div>
+                  <div class="pivot-toolbar-group">
+                    <span class="pivot-meta">
+                      共 {{ pivotSummary.groupCount }} 组 · 样本 {{ pivotSummary.totalRows }} 行 · 总计 {{ pivotSummary.grandTotalDisplay }}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="pivotSummary.rows.length === 0"
+                      @click="copyPivotSummaryTsv"
+                    >
+                      复制汇总 TSV
+                    </button>
+                    <button type="button" class="btn btn-sm" @click="pivotMode = false">返回表格</button>
+                  </div>
+                </div>
+
+                <div v-if="pivotSummary.rows.length === 0" class="pivot-empty">
+                  当前结果集暂无可汇总数据行。
+                </div>
+                <table v-else class="dg-grid pivot-table">
+                  <thead>
+                    <tr>
+                      <th class="pivot-sortable" style="width: 28%" @click="togglePivotSort('key')">
+                        {{ pivotSummary.groupCol }}
+                        <span v-if="pivotSortField === 'key'" class="pivot-sort-ind">
+                          {{ pivotSortDir === 'asc' ? '▲' : '▼' }}
+                        </span>
+                      </th>
+                      <th class="pivot-sortable num-cell" style="width: 12%" @click="togglePivotSort('rowCount')">
+                        行数
+                        <span v-if="pivotSortField === 'rowCount'" class="pivot-sort-ind">
+                          {{ pivotSortDir === 'asc' ? '▲' : '▼' }}
+                        </span>
+                      </th>
+                      <th class="pivot-sortable num-cell" style="width: 18%" @click="togglePivotSort('metric')">
+                        {{
+                          pivotSummary.aggOp === 'COUNT'
+                            ? 'COUNT(*)'
+                            : `${pivotSummary.aggOp}(${pivotSummary.valueCol})`
+                        }}
+                        <span v-if="pivotSortField === 'metric'" class="pivot-sort-ind">
+                          {{ pivotSortDir === 'asc' ? '▲' : '▼' }}
+                        </span>
+                      </th>
+                      <th style="width: 42%">占比与分布</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(item, pIdx) in pivotSummary.rows" :key="`pr-${pIdx}-${item.key}`">
+                      <td>
+                        <span v-if="item.isNullKey" class="null-pill">&lt;NULL&gt;</span>
+                        <span v-else>{{ item.key }}</span>
+                      </td>
+                      <td class="num-cell">{{ item.rowCount }}</td>
+                      <td class="num-cell pivot-metric-cell">{{ item.metricDisplay }}</td>
+                      <td>
+                        <div class="pivot-bar-wrap">
+                          <div class="pivot-bar-track">
+                            <div
+                              class="pivot-bar-fill"
+                              :class="{ 'is-neg': item.metricValue < 0 }"
+                              :style="{ width: `${item.barPct}%` }"
+                            />
+                          </div>
+                          <span class="pivot-share-text">{{ item.sharePct }}%</span>
+                        </div>
+                      </td>
+                    </tr>
+                    <tr class="pivot-total-row">
+                      <td><strong>总计 ({{ pivotSummary.groupCount }} 组)</strong></td>
+                      <td class="num-cell"><strong>{{ pivotSummary.totalRows }}</strong></td>
+                      <td class="num-cell"><strong>{{ pivotSummary.grandTotalDisplay }}</strong></td>
+                      <td><span class="pivot-share-text">100%</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
               <!-- Enhanced Record Form / Transpose View -->
               <div v-else-if="transposeMode && displayedRows[currentTransposeDisplayPos]" class="record-form-wrap">
                 <div class="record-form-nav">
@@ -5164,14 +5963,26 @@ function exportQuickChartSvg() {
                         'pinned-col-last': pIdx === pinnedColItems.length - 1,
                         'col-header-selected': selectedHeaderColsSet.has(pc.col),
                         'col-header-in-range': hasMultiCellRange && selectedRangeColsSet.has(pc.col),
+                        'col-reordering-src': reorderingCol === pc.col,
+                        'col-drop-before': reorderDropTarget?.col === pc.col && reorderDropTarget.position === 'before',
+                        'col-drop-after': reorderDropTarget?.col === pc.col && reorderDropTarget.position === 'after',
                       }"
                       :style="{ left: `${pc.left}px` }"
                       :title="headerTitle(pc.col)"
                       @mousedown="onHeaderMouseDown($event, pc.col)"
                       @mouseenter="onHeaderMouseEnter(pc.col)"
+                      @mousemove="onHeaderReorderMouseMove($event, pc.col)"
                       @click="onHeaderClick(pc.col, $event)"
                       @contextmenu.prevent.stop="openHeaderContextMenu($event, pc.col)"
                     >
+                      <span
+                        class="col-drag-handle"
+                        title="拖拽调整列顺序（也可按住 Alt 拖拽表头）"
+                        @mousedown.stop.prevent="startColReorderDrag($event, pc.col)"
+                        @click.stop
+                      >
+                        ⋮⋮
+                      </span>
                       <span v-if="currentResult.primaryKeys.includes(pc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ pc.col }}</span>
                       <span
@@ -5216,13 +6027,25 @@ function exportQuickChartSvg() {
                       :class="{
                         'col-header-selected': selectedHeaderColsSet.has(rc.col),
                         'col-header-in-range': hasMultiCellRange && selectedRangeColsSet.has(rc.col),
+                        'col-reordering-src': reorderingCol === rc.col,
+                        'col-drop-before': reorderDropTarget?.col === rc.col && reorderDropTarget.position === 'before',
+                        'col-drop-after': reorderDropTarget?.col === rc.col && reorderDropTarget.position === 'after',
                       }"
                       :title="headerTitle(rc.col)"
                       @mousedown="onHeaderMouseDown($event, rc.col)"
                       @mouseenter="onHeaderMouseEnter(rc.col)"
+                      @mousemove="onHeaderReorderMouseMove($event, rc.col)"
                       @click="onHeaderClick(rc.col, $event)"
                       @contextmenu.prevent.stop="openHeaderContextMenu($event, rc.col)"
                     >
+                      <span
+                        class="col-drag-handle"
+                        title="拖拽调整列顺序（也可按住 Alt 拖拽表头）"
+                        @mousedown.stop.prevent="startColReorderDrag($event, rc.col)"
+                        @click.stop
+                      >
+                        ⋮⋮
+                      </span>
                       <span v-if="currentResult.primaryKeys.includes(rc.col)" class="tree-kind-tag pk" style="margin-right: 4px">PK</span>
                       <span>{{ rc.col }}</span>
                       <span
@@ -5330,6 +6153,7 @@ function exportQuickChartSvg() {
                           'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${pc.col}`)),
                           'cell-dirty': isCellModified(item.origIdx, pc.col),
                           'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${pc.col}`,
+                          'cell-has-databar': showDataBars && Boolean(getCellDataBar(pc.col, item.row[pc.col])),
                         },
                         getCellRangeEdgeClasses(rowWindow.start + localIdx, pc.col),
                       ]"
@@ -5339,6 +6163,15 @@ function exportQuickChartSvg() {
                       @dblclick="startEditCell(false, item.origIdx, pc.col, $event)"
                       @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, pc.col, rowWindow.start + localIdx)"
                     >
+                      <span
+                        v-if="showDataBars && getCellDataBar(pc.col, item.row[pc.col])"
+                        class="cell-databar-fill"
+                        :class="{ 'is-neg': getCellDataBar(pc.col, item.row[pc.col])!.isNegative }"
+                        :style="{
+                          width: `${getCellDataBar(pc.col, item.row[pc.col])!.widthPct}%`,
+                          opacity: getCellDataBar(pc.col, item.row[pc.col])!.intensity,
+                        }"
+                      />
                       <div class="cell-value-wrap">
                         <span v-if="item.row[pc.col] === null || item.row[pc.col] === undefined" class="null-pill">
                           &lt;NULL&gt;
@@ -5376,6 +6209,7 @@ function exportQuickChartSvg() {
                           'watch-cell-changed': Boolean(currentWatchDiff?.changedCells.has(`${item.origIdx}:${rc.col}`)),
                           'cell-dirty': isCellModified(item.origIdx, rc.col),
                           'cell-saved-flash': savedFlashCellKey === `${item.origIdx}:${rc.col}`,
+                          'cell-has-databar': showDataBars && Boolean(getCellDataBar(rc.col, item.row[rc.col])),
                         },
                         getCellRangeEdgeClasses(rowWindow.start + localIdx, rc.col),
                       ]"
@@ -5384,6 +6218,15 @@ function exportQuickChartSvg() {
                       @dblclick="startEditCell(false, item.origIdx, rc.col, $event)"
                       @contextmenu.prevent.stop="openCellContextMenu($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
                     >
+                      <span
+                        v-if="showDataBars && getCellDataBar(rc.col, item.row[rc.col])"
+                        class="cell-databar-fill"
+                        :class="{ 'is-neg': getCellDataBar(rc.col, item.row[rc.col])!.isNegative }"
+                        :style="{
+                          width: `${getCellDataBar(rc.col, item.row[rc.col])!.widthPct}%`,
+                          opacity: getCellDataBar(rc.col, item.row[rc.col])!.intensity,
+                        }"
+                      />
                       <div class="cell-value-wrap">
                         <span v-if="item.row[rc.col] === null || item.row[rc.col] === undefined" class="null-pill">
                           &lt;NULL&gt;
@@ -5628,10 +6471,13 @@ function exportQuickChartSvg() {
                 <span class="pill pill-neutral">
                   选区 {{ rangeSelectionStats.rowsCount }}×{{ rangeSelectionStats.colsCount }} ({{ rangeSelectionStats.totalCells }} 格)
                 </span>
+                <span>非空: <strong>{{ rangeSelectionStats.nonNullCount }}</strong></span>
+                <span>去重: <strong>{{ rangeSelectionStats.distinctCount }}</strong></span>
                 <template v-if="rangeSelectionStats.numCount > 0">
                   <span>数值: <strong>{{ rangeSelectionStats.numCount }}</strong></span>
                   <span>SUM: <strong>{{ rangeSelectionStats.sum }}</strong></span>
                   <span>AVG: <strong>{{ rangeSelectionStats.avg }}</strong></span>
+                  <span>MEDIAN: <strong>{{ rangeSelectionStats.median }}</strong></span>
                   <span>MIN: <strong>{{ rangeSelectionStats.min }}</strong></span>
                   <span>MAX: <strong>{{ rangeSelectionStats.max }}</strong></span>
                 </template>
@@ -6391,6 +7237,18 @@ function exportQuickChartSvg() {
       >
         <span>恢复自动列宽</span>
       </button>
+      <button
+        v-if="hasCustomColumnOrder"
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          headerCtxMenu.visible = false;
+          resetColumnOrder();
+        "
+      >
+        <span>恢复默认列顺序</span>
+      </button>
     </div>
 
     <!-- Result Grid Cell Right-Click Context Menu -->
@@ -6760,6 +7618,9 @@ function exportQuickChartSvg() {
           <strong style="font-family: var(--font-mono); font-size: 12.5px; color: var(--text-primary)">
             {{ editingCell.col }}
           </strong>
+          <span v-if="editingColumnMeta?.dataType" class="pill pill-neutral" style="font-family: var(--font-mono); font-size: 10px">
+            {{ editingColumnMeta.dataType }}
+          </span>
           <span style="font-size: 11px; color: var(--text-secondary)">
             {{ editingCell.isInserted ? `新增行 #${editingCell.rowIdx + 1}` : `第 ${editingCell.rowIdx + 1} 行` }}
           </span>
@@ -6825,6 +7686,184 @@ function exportQuickChartSvg() {
       </div>
 
       <div class="cell-editor-body">
+        <!-- Type-Aware Helper: DATE / DATETIME / TIMESTAMP -->
+        <div
+          v-if="editingColumnSpec.kind === 'date' || editingColumnSpec.kind === 'datetime'"
+          class="cell-type-bar"
+        >
+          <input
+            :type="editingColumnSpec.kind === 'date' ? 'date' : 'datetime-local'"
+            :step="editingColumnSpec.kind === 'date' ? undefined : '1'"
+            :value="editingDateTimeInputVal"
+            class="field cell-dt-picker"
+            :disabled="editingCell.submitting"
+            @input="onEditingDateTimePickerInput"
+          />
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="editingCell.submitting"
+            @click="applyEditingNow"
+          >
+            当前时间 NOW()
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="editingCell.submitting"
+            @click="applyEditingTodayMidnight"
+          >
+            今日零点
+          </button>
+        </div>
+
+        <!-- Type-Aware Helper: ENUM(...) -->
+        <div
+          v-else-if="editingColumnSpec.kind === 'enum' && editingColumnSpec.enumValues.length > 0"
+          class="cell-type-bar cell-type-col"
+        >
+          <select
+            :value="editingCell.setNullFlag ? '' : editingCell.draftText"
+            class="field cell-enum-select"
+            :disabled="editingCell.submitting"
+            @change="selectEditingEnumValue(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">请选择枚举值...</option>
+            <option v-for="ev in editingColumnSpec.enumValues" :key="`enum-${ev}`" :value="ev">
+              {{ ev }}
+            </option>
+          </select>
+          <div class="cell-enum-chips">
+            <button
+              v-for="ev in editingColumnSpec.enumValues"
+              :key="`ec-${ev}`"
+              type="button"
+              class="cell-chip-btn"
+              :class="{ active: !editingCell.setNullFlag && editingCell.draftText === ev }"
+              :disabled="editingCell.submitting"
+              @click="selectEditingEnumValue(ev)"
+            >
+              {{ ev }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Type-Aware Helper: SET(...) -->
+        <div
+          v-else-if="editingColumnSpec.kind === 'set' && editingColumnSpec.enumValues.length > 0"
+          class="cell-type-bar cell-type-col"
+        >
+          <div class="cell-enum-chips">
+            <button
+              v-for="sv in editingColumnSpec.enumValues"
+              :key="`sc-${sv}`"
+              type="button"
+              class="cell-chip-btn"
+              :class="{ active: editingSetSelectedSet.has(sv) }"
+              :disabled="editingCell.submitting"
+              @click="toggleEditingSetValue(sv)"
+            >
+              {{ editingSetSelectedSet.has(sv) ? '✓ ' : '' }}{{ sv }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Type-Aware Helper: BOOL / BOOLEAN / TINYINT(1) -->
+        <div v-else-if="editingColumnSpec.kind === 'boolean'" class="cell-type-bar">
+          <div class="cell-bool-group">
+            <button
+              type="button"
+              class="cell-bool-btn"
+              :class="{ active: editingBoolActive === 'true' }"
+              :disabled="editingCell.submitting"
+              @click="setEditingBoolValue(true)"
+            >
+              {{ editingColumnSpec.boolStyle === 'numeric' ? '1 (True / 真)' : 'true (真)' }}
+            </button>
+            <button
+              type="button"
+              class="cell-bool-btn"
+              :class="{ active: editingBoolActive === 'false' }"
+              :disabled="editingCell.submitting"
+              @click="setEditingBoolValue(false)"
+            >
+              {{ editingColumnSpec.boolStyle === 'numeric' ? '0 (False / 假)' : 'false (假)' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Type-Aware Helper: Foreign Key Referenced Table Lookup -->
+        <div v-if="editingColumnFk" class="cell-fk-box">
+          <div class="cell-fk-head">
+            <span class="cell-fk-label">
+              外键关联：<code>{{ editingColumnFk.referencedTable }}.{{ editingColumnFk.referencedColumn }}</code>
+            </span>
+            <div style="display: flex; gap: 4px">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="fkLookupState.loading || editingCell.submitting"
+                @click="loadFkLookupOptions(fkLookupState.options.length > 0)"
+              >
+                {{
+                  fkLookupState.loading
+                    ? '拉取中...'
+                    : fkLookupState.options.length > 0
+                      ? '刷新可选值'
+                      : '拉取关联表可选值'
+                }}
+              </button>
+            </div>
+          </div>
+          <div v-if="fkLookupState.error" class="cell-fk-err">{{ fkLookupState.error }}</div>
+          <template v-if="fkLookupState.options.length > 0">
+            <input
+              v-model="fkLookupState.filterText"
+              class="field cell-fk-filter"
+              placeholder="实时关键字过滤关联值或描述字段..."
+            />
+            <div class="cell-fk-list">
+              <button
+                v-for="opt in filteredFkLookupOptions"
+                :key="`fk-${opt.valueText}`"
+                type="button"
+                class="cell-fk-item"
+                :class="{ active: !editingCell.setNullFlag && editingCell.draftText === opt.valueText }"
+                @click="selectFkLookupOption(opt)"
+              >
+                <strong class="cell-fk-val">{{ opt.valueText }}</strong>
+                <span v-if="opt.previewText" class="cell-fk-preview">{{ opt.previewText }}</span>
+              </button>
+              <div v-if="filteredFkLookupOptions.length === 0" class="cell-fk-empty">
+                无匹配的关联记录
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <!-- Type-Aware Helper: BLOB / Binary File Import -->
+        <div v-if="editingColumnSpec.kind === 'binary' || showBinaryImportPanel" class="cell-binary-bar">
+          <input
+            ref="binaryFileInputRef"
+            type="file"
+            style="display: none"
+            @change="onBinaryFileSelected"
+          />
+          <select v-model="binaryEncodeMode" class="field cell-bin-mode">
+            <option value="hex">十六进制 (0x...)</option>
+            <option value="base64">Base64 编码</option>
+          </select>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="editingCell.submitting"
+            @click="triggerBinaryFilePicker"
+          >
+            从本地文件写入...
+          </button>
+          <span v-if="binaryLoadedFileInfo" class="cell-bin-info">{{ binaryLoadedFileInfo }}</span>
+        </div>
+
         <textarea
           v-if="editingCell.multiline"
           ref="cellEditorInputRef"
@@ -6906,6 +7945,17 @@ function exportQuickChartSvg() {
             {{ editingCell.setNullFlag ? '已选 NULL ✓' : '设为 NULL' }}
           </button>
           <button
+            v-if="editingColumnSpec.kind !== 'binary'"
+            type="button"
+            class="btn btn-sm"
+            :class="{ active: showBinaryImportPanel }"
+            :disabled="editingCell.submitting"
+            title="从本地读取任意文件并转为十六进制或 Base64 写入单元格"
+            @click="showBinaryImportPanel = !showBinaryImportPanel"
+          >
+            文件写入
+          </button>
+          <button
             v-if="!editingCell.isInserted && hasMultiCellRange && rangeSelectionStats"
             class="btn btn-sm"
             :disabled="editingCell.submitting"
@@ -6954,6 +8004,25 @@ function exportQuickChartSvg() {
       </div>
     </div>
 
+    <!-- Floating Column Reorder Drag Ghost -->
+    <div
+      v-if="reorderingCol"
+      class="col-reorder-ghost"
+      :style="{ left: `${reorderGhostPos.x}px`, top: `${reorderGhostPos.y}px` }"
+    >
+      ⋮⋮ {{ reorderingCol }}
+    </div>
+
+    <!-- Side-by-Side Result Tabs Compare Modal -->
+    <ResultCompareModal
+      v-if="currentResult"
+      :visible="showResultCompare"
+      :result-tabs="resultTabs"
+      :active-tab-id="currentResult.id"
+      @close="showResultCompare = false"
+      @notify="(m, l) => emit('notify', m, l)"
+    />
+
     <!-- Whole-Page / Range Batch Column Edit Modal -->
     <BatchColumnEditModal
       v-if="currentResult"
@@ -6978,3 +8047,381 @@ function exportQuickChartSvg() {
     />
   </div>
 </template>
+
+<style scoped>
+.col-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 4px;
+  padding: 0 2px;
+  font-size: 10px;
+  letter-spacing: -1px;
+  color: var(--text-muted);
+  opacity: 0.45;
+  cursor: grab;
+  user-select: none;
+  vertical-align: middle;
+}
+
+th:hover .col-drag-handle {
+  opacity: 0.95;
+  color: var(--accent);
+}
+
+.col-drag-handle:active {
+  cursor: grabbing;
+}
+
+.col-reordering-src {
+  opacity: 0.45;
+}
+
+.col-drop-before {
+  box-shadow: inset 3px 0 0 0 var(--accent) !important;
+}
+
+.col-drop-after {
+  box-shadow: inset -3px 0 0 0 var(--accent) !important;
+}
+
+.col-reorder-ghost {
+  position: fixed;
+  z-index: 150;
+  pointer-events: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: var(--shadow-popup);
+}
+
+.cell-has-databar {
+  position: relative;
+}
+
+.cell-has-databar > .cell-value-wrap {
+  position: relative;
+  z-index: 1;
+}
+
+.cell-databar-fill {
+  position: absolute;
+  left: 1px;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 3px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 0;
+  transition: width 120ms ease;
+}
+
+.cell-databar-fill.is-neg {
+  background: var(--prod);
+}
+
+.pivot-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  min-height: 100%;
+  background: var(--bg-editor);
+}
+
+.pivot-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-chrome);
+}
+
+.pivot-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pivot-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.pivot-select {
+  width: 145px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+}
+
+.pivot-meta {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.pivot-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.pivot-table {
+  width: 100%;
+}
+
+.pivot-sortable {
+  cursor: pointer;
+}
+
+.pivot-sort-ind {
+  margin-left: 4px;
+  color: var(--accent);
+}
+
+.pivot-metric-cell {
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.pivot-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pivot-bar-track {
+  flex: 1;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-control);
+  overflow: hidden;
+}
+
+.pivot-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0.72;
+}
+
+.pivot-bar-fill.is-neg {
+  background: var(--prod);
+}
+
+.pivot-share-text {
+  width: 48px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.pivot-total-row td {
+  background: var(--bg-chrome);
+  border-top: 1px solid var(--border-strong);
+}
+
+.cell-type-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.cell-type-col {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.cell-dt-picker {
+  flex: 1 1 180px;
+  padding: 3px 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.cell-enum-select {
+  width: 100%;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.cell-enum-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.cell-chip-btn {
+  border: 1px solid var(--border-control, var(--border));
+  border-radius: 999px;
+  background: var(--bg-control);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  padding: 2px 9px;
+  cursor: pointer;
+}
+
+.cell-chip-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cell-bool-group {
+  display: inline-flex;
+  width: 100%;
+  gap: 6px;
+}
+
+.cell-bool-btn {
+  flex: 1;
+  border: 1px solid var(--border-control, var(--border));
+  border-radius: 6px;
+  background: var(--bg-control);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  padding: 5px 10px;
+  cursor: pointer;
+}
+
+.cell-bool-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.cell-fk-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-chrome);
+}
+
+.cell-fk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cell-fk-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.cell-fk-label code {
+  font-family: var(--font-mono);
+  color: var(--accent);
+}
+
+.cell-fk-err {
+  font-size: 11px;
+  color: var(--prod);
+}
+
+.cell-fk-filter {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
+.cell-fk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 128px;
+  overflow-y: auto;
+}
+
+.cell-fk-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  padding: 4px 7px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.cell-fk-item:hover {
+  background: var(--bg-hover);
+}
+
+.cell-fk-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.cell-fk-val {
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.cell-fk-preview {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cell-fk-empty {
+  padding: 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cell-binary-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  padding: 5px 7px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-chrome);
+}
+
+.cell-bin-mode {
+  width: 132px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+}
+
+.cell-bin-info {
+  font-size: 11px;
+  color: var(--dev);
+  font-family: var(--font-mono);
+}
+</style>

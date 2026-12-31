@@ -646,6 +646,12 @@ pub fn parse_dbeaver_json(
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         let profile = ConnectionProfile {
@@ -830,6 +836,12 @@ pub fn parse_dbeaver_xml(xml_text: &str) -> CoreResult<Vec<ImportedDbeaverConnec
                         external_driver_class: None,
                         odbc_driver_name: None,
                         odbc_connection_string: None,
+                        ssh_jump_hosts: Vec::new(),
+                        use_ssh_agent: false,
+                        proxy_url: None,
+                        cloud_auth_type: None,
+                        keepalive_secs: None,
+                        color_tag: None,
                     };
                     out.push(ImportedDbeaverConnection {
                         profile: ConnectionProfile {
@@ -1320,6 +1332,8 @@ fn engine_to_dbeaver_driver(engine: &DbEngineType) -> (&'static str, &'static st
         DbEngineType::ClickHouse => ("clickhouse", "clickhouse"),
         DbEngineType::MongoDb => ("mongodb", "mongodb"),
         DbEngineType::Redis => ("redis", "redis"),
+        DbEngineType::DuckDb => ("duckdb", "duckdb_jdbc"),
+        DbEngineType::Elasticsearch => ("generic", "elasticsearch"),
         DbEngineType::Unknown(_) => ("generic", "generic"),
     }
 }
@@ -1378,6 +1392,10 @@ fn extract_dbeaver_ssh(cfg: &Map<String, Value>) -> Option<SshTunnelConfig> {
         enabled,
         password: None,
         passphrase: None,
+        ssh_jump_hosts: Vec::new(),
+        use_ssh_agent: false,
+        proxy_url: None,
+        keepalive_secs: None,
     })
 }
 

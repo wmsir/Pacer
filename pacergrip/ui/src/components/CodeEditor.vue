@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Compartment,
   EditorSelection,
@@ -82,7 +82,22 @@ import {
 import { markdown as markdownLang } from '@codemirror/lang-markdown';
 import { oneDark } from '@codemirror/theme-one-dark';
 
-import type { ColumnMeta, MarkdownSqlBlock } from '../api/ipc';
+import {
+  isNativeRuntime,
+  readLargeFileSlice,
+  type ColumnMeta,
+  type ForeignKeyMeta,
+  type MarkdownSqlBlock,
+} from '../api/ipc';
+import {
+  analyzeSqlDiagnostics,
+  applyRenameSymbol,
+  getSqlIntentionActions,
+  prepareRenameSymbol,
+  type RenameSymbolContext,
+  type SqlDiagnosticItem,
+  type SqlIntentionAction,
+} from '../utils/sqlDiagnostics';
 import { useI18n } from '../i18n';
 import { extractMarkdownSqlBlocksLocal } from '../utils/sqlTools';
 import {
@@ -133,6 +148,24 @@ export interface InsertCursorSummary {
   isPrimaryKey?: boolean;
 }
 
+export interface GotoDefinitionPayload {
+  kind: 'table' | 'column';
+  tableName: string;
+  columnName?: string | null;
+  aliasName?: string | null;
+}
+
+export interface DbObjectDragPayload {
+  kind?: 'table' | 'column' | 'columns' | string;
+  table?: string;
+  tableName?: string;
+  column?: string;
+  columnName?: string;
+  columns?: string[];
+  dbName?: string;
+  engineKey?: string;
+}
+
 export interface EditorCursorTelemetry {
   line: number;
   col: number;
@@ -149,9 +182,18 @@ export interface EditorCursorTelemetry {
     startLine: number;
     endLine: number;
   } | null;
+  diagnosticCounts?: {
+    errors: number;
+    warnings: number;
+    info: number;
+  };
+  bookmarkedLines?: number[];
 }
 
 const recomputeInsertHintsEffect = StateEffect.define<void>();
+const setDiagnosticsEffect = StateEffect.define<SqlDiagnosticItem[]>();
+const toggleBookmarkLineEffect = StateEffect.define<number>();
+const clearBookmarksEffect = StateEffect.define<void>();
 
 const props = defineProps<{
   modelValue: string;
@@ -165,11 +207,16 @@ const props = defineProps<{
   schemaMap?: Record<string, string[]>;
   columnMetaMap?: Record<string, ColumnMeta[]>;
   tableCommentMap?: Record<string, string>;
+  foreignKeyMap?: Record<string, ForeignKeyMeta[]>;
   errorDiagnostic?: SqlErrorDiagnostic | null;
   maxRowsLimit?: number | null;
   runLabel?: string;
   explainLabel?: string;
   copyConsoleLabel?: string;
+  diagnosticsEnabled?: boolean;
+  filePath?: string | null;
+  totalBytes?: number | null;
+  largeFileThresholdBytes?: number;
 }>();
 
 const emit = defineEmits<{
@@ -178,6 +225,7 @@ const emit = defineEmits<{
   (e: 'run-shortcut', all: boolean): void;
   (e: 'run-statement', payload: { sql: string; from: number; to: number }): void;
   (e: 'goto-table', tableName: string): void;
+  (e: 'goto-definition', payload: GotoDefinitionPayload): void;
   (e: 'explain-shortcut'): void;
   (e: 'save-shortcut'): void;
   (e: 'format-shortcut'): void;
@@ -186,18 +234,127 @@ const emit = defineEmits<{
   (e: 'open-md-block-console', block: MarkdownSqlBlock): void;
   (e: 'ensure-schema-loaded'): void;
   (e: 'table-picked', tableName: string): void;
+  (e: 'bookmarks-change', lines: number[]): void;
+  (e: 'diagnostics-change', items: SqlDiagnosticItem[]): void;
+  (
+    e: 'open-ai-assistant',
+    payload: { mode: 'text_to_sql' | 'fix_error' | 'optimize'; sql: string; selectedSql: string },
+  ): void;
+  (e: 'open-local-history'): void;
+  (e: 'open-split-compare'): void;
+  (e: 'object-dropped', payload: { kind: string; text: string }): void;
 }>();
 
 const { t } = useI18n();
 const userKeymap = useKeymap();
 const liveTemplates = useLiveTemplates();
+const shellEl = ref<HTMLDivElement | null>(null);
 const hostEl = ref<HTMLDivElement | null>(null);
 let view: EditorView | null = null;
 let syncingFromProp = false;
 let lastEmittedDoc = props.modelValue;
 let schemaReconfigureTimer: number | null = null;
+let diagnosticsTimer: number | null = null;
 let cachedDocRef: EditorState['doc'] | null = null;
 let cachedDocText = '';
+
+// ==================== IDE Power UI Overlay States ====================
+const SLICE_CHUNK_BYTES = 262_144;
+const largeFileForceFullEdit = ref(false);
+const sliceOffsetBytes = ref(0);
+const sliceNextOffsetBytes = ref(0);
+const sliceTotalBytes = ref(0);
+const sliceEof = ref(true);
+const sliceLoading = ref(false);
+const sliceError = ref<string | null>(null);
+const sliceText = ref<string | null>(null);
+
+const isDbObjectDragging = ref(false);
+let dragDepth = 0;
+
+const intentionMenu = ref<{
+  open: boolean;
+  x: number;
+  y: number;
+  actions: SqlIntentionAction[];
+  activeIdx: number;
+}>({
+  open: false,
+  x: 16,
+  y: 16,
+  actions: [],
+  activeIdx: 0,
+});
+
+const renameBar = ref<{
+  open: boolean;
+  x: number;
+  y: number;
+  context: RenameSymbolContext | null;
+  draft: string;
+  error: string;
+}>({
+  open: false,
+  x: 16,
+  y: 16,
+  context: null,
+  draft: '',
+  error: '',
+});
+const intentionMenuRef = ref<HTMLDivElement | null>(null);
+const renameInputRef = ref<HTMLInputElement | null>(null);
+const quickDocCardRef = ref<HTMLDivElement | null>(null);
+
+interface QuickDocColumnRow {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+  fkTarget: string | null;
+  defaultValue: string | null;
+  comment: string | null;
+}
+
+const quickDoc = ref<{
+  open: boolean;
+  x: number;
+  y: number;
+  tableName: string;
+  aliasName: string | null;
+  tableComment: string;
+  columns: QuickDocColumnRow[];
+  highlightColumn: string | null;
+}>({
+  open: false,
+  x: 16,
+  y: 16,
+  tableName: '',
+  aliasName: null,
+  tableComment: '',
+  columns: [],
+  highlightColumn: null,
+});
+
+const liveDiagnostics = ref<SqlDiagnosticItem[]>([]);
+const bookmarkedLinesRef = ref<number[]>([]);
+
+const largeFileThreshold = computed(() => props.largeFileThresholdBytes ?? 524_288);
+const effectiveTotalBytes = computed(() => {
+  if (typeof props.totalBytes === 'number' && props.totalBytes > 0) {
+    return props.totalBytes;
+  }
+  return props.modelValue ? props.modelValue.length : 0;
+});
+const isLargeFileActive = computed(
+  () => !largeFileForceFullEdit.value && effectiveTotalBytes.value > largeFileThreshold.value,
+);
+const effectiveReadOnly = computed(() => Boolean(props.readOnly) || isLargeFileActive.value);
+
+function formatSizeShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 const MAX_MARKDOWN_SCAN_CHARS = 1_000_000;
 const MAX_FALLBACK_COLUMN_COMPLETIONS = 500;
@@ -679,6 +836,140 @@ class RunGutterSpacerMarker extends GutterMarker {
 
 const runGutterSpacer = new RunGutterSpacerMarker();
 
+const sqlDiagnosticsField = StateField.define<SqlDiagnosticItem[]>({
+  create() {
+    return [];
+  },
+  update(prev, tr) {
+    for (const ef of tr.effects) {
+      if (ef.is(setDiagnosticsEffect)) {
+        return ef.value;
+      }
+    }
+    if (tr.docChanged && prev.length > 0) {
+      // Keep mapped ranges transiently until debounced re-analysis finishes
+      const docLen = tr.state.doc.length;
+      const mapped: SqlDiagnosticItem[] = [];
+      for (const item of prev) {
+        const nextFrom = Math.max(0, Math.min(tr.changes.mapPos(item.from, 1), docLen));
+        const nextTo = Math.max(nextFrom, Math.min(tr.changes.mapPos(item.to, -1), docLen));
+        if (nextTo > nextFrom) {
+          mapped.push({ ...item, from: nextFrom, to: nextTo });
+        }
+      }
+      return mapped;
+    }
+    return prev;
+  },
+});
+
+const bookmarksField = StateField.define<number[]>({
+  create() {
+    return [];
+  },
+  update(prev, tr) {
+    let lines = prev;
+    if (tr.docChanged && lines.length > 0) {
+      const remapped = new Set<number>();
+      for (const ln of lines) {
+        if (ln >= 1 && ln <= tr.startState.doc.lines) {
+          const oldStart = tr.startState.doc.line(ln).from;
+          const mappedPos = Math.max(0, Math.min(tr.changes.mapPos(oldStart, 1), tr.state.doc.length));
+          remapped.add(tr.state.doc.lineAt(mappedPos).number);
+        }
+      }
+      lines = Array.from(remapped).sort((a, b) => a - b);
+    }
+    for (const ef of tr.effects) {
+      if (ef.is(clearBookmarksEffect)) {
+        lines = [];
+      } else if (ef.is(toggleBookmarkLineEffect)) {
+        const target = ef.value;
+        const set = new Set(lines);
+        if (set.has(target)) set.delete(target);
+        else set.add(target);
+        lines = Array.from(set).sort((a, b) => a - b);
+      }
+    }
+    return lines;
+  },
+});
+
+class BookmarkGutterMarker extends GutterMarker {
+  constructor(private readonly lineNumber: number) {
+    super();
+  }
+
+  eq(other: GutterMarker): boolean {
+    return other instanceof BookmarkGutterMarker && other.lineNumber === this.lineNumber;
+  }
+
+  toDOM(editorView: EditorView): HTMLElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-bookmark-marker';
+    btn.textContent = '★';
+    btn.title = `第 ${this.lineNumber} 行书签（点击取消 · F11 切换 · Shift+F11 跳转下一个）`;
+    btn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleBookmarkAtLine(editorView, this.lineNumber);
+    });
+    return btn;
+  }
+}
+
+class BookmarkSpacerMarker extends GutterMarker {
+  toDOM() {
+    const s = document.createElement('span');
+    s.className = 'cm-bookmark-spacer';
+    s.textContent = '★';
+    return s;
+  }
+}
+
+const bookmarkSpacer = new BookmarkSpacerMarker();
+
+function toggleBookmarkAtLine(editorView: EditorView, lineNumber: number) {
+  const clamped = Math.max(1, Math.min(lineNumber, editorView.state.doc.lines));
+  editorView.dispatch({
+    effects: toggleBookmarkLineEffect.of(clamped),
+  });
+  const updated = editorView.state.field(bookmarksField, false) ?? [];
+  bookmarkedLinesRef.value = updated;
+  emit('bookmarks-change', updated);
+}
+
+const bookmarkGutter = gutter({
+  class: 'cm-bookmark-gutter',
+  lineMarker(editorView, line) {
+    const lines = editorView.state.field(bookmarksField, false);
+    if (!lines || lines.length === 0) return null;
+    const ln = editorView.state.doc.lineAt(line.from).number;
+    return lines.includes(ln) ? new BookmarkGutterMarker(ln) : null;
+  },
+  lineMarkerChange(update) {
+    return (
+      update.docChanged ||
+      update.transactions.some((tr) =>
+        tr.effects.some((e) => e.is(toggleBookmarkLineEffect) || e.is(clearBookmarksEffect)),
+      )
+    );
+  },
+  domEventHandlers: {
+    mousedown(editorView, line, ev) {
+      const mouseEv = ev as MouseEvent;
+      if (mouseEv.button !== 0) return false;
+      const ln = editorView.state.doc.lineAt(line.from).number;
+      toggleBookmarkAtLine(editorView, ln);
+      return true;
+    },
+  },
+  initialSpacer() {
+    return bookmarkSpacer;
+  },
+});
+
 const runStatementGutter = gutter({
   class: 'cm-run-gutter',
   lineMarker(editorView, line) {
@@ -766,6 +1057,45 @@ function buildSqlHoverTooltipExtension() {
             },
           };
         }
+      }
+
+      // 1b. Static SQL syntax/semantic diagnostics hover card
+      const staticDiags = state.field(sqlDiagnosticsField, false) ?? [];
+      const hitDiag = staticDiags.find((d) => pos >= d.from && pos <= d.to);
+      if (hitDiag) {
+        return {
+          pos: hitDiag.from,
+          end: Math.min(docLen, Math.max(hitDiag.to, hitDiag.from + 1)),
+          above: true,
+          create() {
+            const dom = document.createElement('div');
+            dom.className = `cm-sql-hover-card is-diag-${hitDiag.severity}`;
+            const head = document.createElement('div');
+            head.className = 'cm-sql-hover-head';
+            const badge = document.createElement('span');
+            badge.className = `cm-sql-hover-badge is-diag-${hitDiag.severity}`;
+            badge.textContent =
+              hitDiag.severity === 'error' ? '语法错误' : hitDiag.severity === 'warning' ? '语义告警' : '重构建议';
+            const title = document.createElement('span');
+            title.className = 'cm-sql-hover-name';
+            title.textContent = hitDiag.message;
+            head.append(badge, title);
+            dom.appendChild(head);
+            if (hitDiag.detail) {
+              const detailEl = document.createElement('div');
+              detailEl.className = 'cm-sql-hover-comment';
+              detailEl.textContent = hitDiag.detail;
+              dom.appendChild(detailEl);
+            }
+            const hint = document.createElement('div');
+            hint.className = 'cm-sql-hover-hint';
+            hint.textContent = hitDiag.quickFixTitle
+              ? `按 Alt+Enter 快速操作：${hitDiag.quickFixTitle}`
+              : '按 Alt+Enter 查看可用意图修复与重构菜单';
+            dom.appendChild(hint);
+            return { dom };
+          },
+        };
       }
 
       if (!isCursorInSqlContext(state, pos)) return null;
@@ -945,17 +1275,73 @@ const ctrlClickGotoTableHandler = EditorView.domEventHandlers({
     const hoverCtx = extractHoverIdentWindowed(editorView.state, pos);
     if (!hoverCtx) return false;
     const { ident, docWindow, relPos } = hoverCtx;
+    const { tables, aliases } = extractReferencedTablesInStatement(docWindow, relPos);
 
-    let resolved = resolveTableInSchema(ident.word);
-    if (!resolved) {
-      const { aliases } = extractReferencedTablesInStatement(docWindow, relPos);
-      resolved = resolveTableInSchema(aliases[ident.word.toLowerCase()]);
+    // 1. Qualified column `alias.col` or `table.col`
+    if (ident.qualifier) {
+      const targetTbl = resolveTableInSchema(
+        aliases[ident.qualifier.toLowerCase()] ?? ident.qualifier,
+      );
+      if (targetTbl) {
+        ev.preventDefault();
+        emit('goto-definition', {
+          kind: 'column',
+          tableName: targetTbl,
+          columnName: ident.word,
+          aliasName: aliases[ident.qualifier.toLowerCase()] ? ident.qualifier : null,
+        });
+        emit('goto-table', targetTbl);
+        return true;
+      }
     }
-    if (!resolved) return false;
 
-    ev.preventDefault();
-    emit('goto-table', resolved);
-    return true;
+    // 2. Direct table name or table alias
+    const directTable = resolveTableInSchema(ident.word);
+    if (directTable && !ident.qualifier) {
+      ev.preventDefault();
+      emit('goto-definition', {
+        kind: 'table',
+        tableName: directTable,
+        columnName: null,
+        aliasName: null,
+      });
+      emit('goto-table', directTable);
+      return true;
+    }
+
+    const aliasTarget = resolveTableInSchema(aliases[ident.word.toLowerCase()]);
+    if (aliasTarget) {
+      ev.preventDefault();
+      emit('goto-definition', {
+        kind: 'table',
+        tableName: aliasTarget,
+        columnName: null,
+        aliasName: ident.word,
+      });
+      emit('goto-table', aliasTarget);
+      return true;
+    }
+
+    // 3. Bare column belonging to one of the referenced tables
+    for (const tbl of tables) {
+      const resolvedTbl = resolveTableInSchema(tbl);
+      if (!resolvedTbl) continue;
+      const cols = metadataIndex.value.columnsByTable.get(resolvedTbl) ?? [];
+      const matchedCol = cols.find((c) => c.toLowerCase() === ident.word.toLowerCase());
+      if (matchedCol) {
+        ev.preventDefault();
+        emit('goto-definition', {
+          kind: 'column',
+          tableName: resolvedTbl,
+          columnName: matchedCol,
+          aliasName: null,
+        });
+        emit('goto-table', resolvedTbl);
+        return true;
+      }
+    }
+
+    return false;
   },
 });
 
@@ -1089,6 +1475,34 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
         deco: Decoration.mark({ class: 'cm-sql-error-mark' }),
       });
     }
+  }
+
+  // 0c. Inline real-time diagnostics squiggles (errors / warnings / info hints)
+  const staticDiags = state.field(sqlDiagnosticsField, false) ?? [];
+  for (const d of staticDiags) {
+    const mFrom = Math.max(0, Math.min(d.from, docLen));
+    const mTo = Math.max(mFrom, Math.min(d.to, docLen));
+    if (mTo <= mFrom) continue;
+    let inVis = false;
+    for (const vr of visible) {
+      if (mTo >= vr.from && mFrom <= vr.to) {
+        inVis = true;
+        break;
+      }
+    }
+    if (!inVis) continue;
+    const cls =
+      d.severity === 'error'
+        ? 'cm-sql-diag-error'
+        : d.severity === 'warning'
+          ? 'cm-sql-diag-warning'
+          : 'cm-sql-diag-info';
+    entries.push({
+      from: mFrom,
+      to: mTo,
+      side: 1,
+      deco: Decoration.mark({ class: cls }),
+    });
   }
 
   // 1. Inline column-name pills before each value inside visible viewport ranges
@@ -1306,7 +1720,7 @@ const insertHintsDecorationsPlugin = ViewPlugin.fromClass(
 
     update(update: ViewUpdate) {
       const forced = update.transactions.some((tr) =>
-        tr.effects.some((e) => e.is(recomputeInsertHintsEffect)),
+        tr.effects.some((e) => e.is(recomputeInsertHintsEffect) || e.is(setDiagnosticsEffect)),
       );
       if (update.docChanged || update.viewportChanged || update.selectionSet || forced) {
         this.decorations = buildInsertDecorations(update.view);
@@ -1636,6 +2050,17 @@ function emitCursorTelemetry(state: EditorState) {
   const activeInsertPair = stmts ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
   const activeStmt = state.field(sqlStatementsField, false)?.activeStmt ?? null;
 
+  const diags = state.field(sqlDiagnosticsField, false) ?? [];
+  let errors = 0;
+  let warnings = 0;
+  let info = 0;
+  for (const d of diags) {
+    if (d.severity === 'error') errors += 1;
+    else if (d.severity === 'warning') warnings += 1;
+    else info += 1;
+  }
+  const bookmarks = state.field(bookmarksField, false) ?? [];
+
   emit('cursor-change', {
     line: lineInfo.number,
     col: sel.head - lineInfo.from + 1,
@@ -1654,6 +2079,8 @@ function emitCursorTelemetry(state: EditorState) {
           endLine: activeStmt.endLine,
         }
       : null,
+    diagnosticCounts: { errors, warnings, info },
+    bookmarkedLines: bookmarks,
   });
 }
 
@@ -2156,20 +2583,528 @@ function tryHandleEditorShiftTab(v: EditorView): boolean {
   return false;
 }
 
+function computePopupCoords(pos: number, estWidth = 340, estHeight = 240): { x: number; y: number } {
+  const shell = shellEl.value;
+  if (!view || !shell) return { x: 24, y: 24 };
+  const shellRect = shell.getBoundingClientRect();
+  const coords = view.coordsAtPos(Math.max(0, Math.min(pos, view.state.doc.length)));
+  if (!coords) return { x: 24, y: 24 };
+  const rawX = coords.left - shellRect.left;
+  const rawY = coords.bottom - shellRect.top + 6;
+  const maxX = Math.max(12, shellRect.width - estWidth - 12);
+  const maxY = Math.max(12, shellRect.height - estHeight - 12);
+  return {
+    x: Math.max(12, Math.min(rawX, maxX)),
+    y: Math.max(12, Math.min(rawY, maxY)),
+  };
+}
+
+function closeAllPopups() {
+  intentionMenu.value.open = false;
+  renameBar.value.open = false;
+  quickDoc.value.open = false;
+}
+
+function scheduleDiagnosticsRun(immediate = false) {
+  if (diagnosticsTimer !== null) {
+    window.clearTimeout(diagnosticsTimer);
+    diagnosticsTimer = null;
+  }
+  const exec = () => {
+    diagnosticsTimer = null;
+    if (!view) return;
+    if (
+      props.diagnosticsEnabled === false ||
+      isLargeFileActive.value ||
+      props.fileKind === 'markdown' ||
+      view.state.doc.length > MAX_FULL_PARSE_CHARS
+    ) {
+      if (liveDiagnostics.value.length > 0) {
+        liveDiagnostics.value = [];
+        view.dispatch({ effects: setDiagnosticsEffect.of([]) });
+        emit('diagnostics-change', []);
+      }
+      return;
+    }
+    const text = getDocString(view.state.doc);
+    const items = analyzeSqlDiagnostics(text, {
+      engineKey: props.engineKey,
+      schemaColumns: props.schemaMap,
+    });
+    liveDiagnostics.value = items;
+    view.dispatch({ effects: setDiagnosticsEffect.of(items) });
+    emit('diagnostics-change', items);
+    emitCursorTelemetry(view.state);
+  };
+
+  if (immediate) {
+    exec();
+  } else {
+    diagnosticsTimer = window.setTimeout(exec, 180);
+  }
+}
+
+function openIntentionsMenu(): boolean {
+  if (!view || effectiveReadOnly.value) return false;
+  const text = getDocString(view.state.doc);
+  const head = view.state.selection.main.head;
+  const actions = getSqlIntentionActions(text, head, {
+    engineKey: props.engineKey,
+    schemaColumns: props.schemaMap,
+  });
+  quickDoc.value.open = false;
+  renameBar.value.open = false;
+  const pt = computePopupCoords(head, 360, 260);
+  intentionMenu.value = {
+    open: true,
+    x: pt.x,
+    y: pt.y,
+    actions,
+    activeIdx: 0,
+  };
+  void nextTick(() => {
+    intentionMenuRef.value?.focus();
+  });
+  return true;
+}
+
+function executeIntentionAction(action: SqlIntentionAction) {
+  if (!view) return;
+  intentionMenu.value.open = false;
+
+  if (action.kind === 'rename-symbol' && action.renameContext) {
+    openRenameBarWithContext(action.renameContext);
+    return;
+  }
+
+  if (action.edits && action.edits.length > 0) {
+    const docLen = view.state.doc.length;
+    const changes = [...action.edits]
+      .sort((a, b) => a.from - b.from)
+      .map((e) => ({
+        from: Math.max(0, Math.min(e.from, docLen)),
+        to: Math.max(0, Math.min(e.to, docLen)),
+        insert: e.insert,
+      }));
+    view.dispatch({ changes });
+    view.focus();
+  }
+}
+
+function handleIntentionKeydown(ev: KeyboardEvent) {
+  if (!intentionMenu.value.open) return;
+  const total = intentionMenu.value.actions.length;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    intentionMenu.value.open = false;
+    view?.focus();
+    return;
+  }
+  if (total === 0) return;
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    intentionMenu.value.activeIdx = (intentionMenu.value.activeIdx + 1) % total;
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    intentionMenu.value.activeIdx = (intentionMenu.value.activeIdx - 1 + total) % total;
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    const chosen = intentionMenu.value.actions[intentionMenu.value.activeIdx];
+    if (chosen) executeIntentionAction(chosen);
+  }
+}
+
+async function openRenameBarWithContext(ctx: RenameSymbolContext) {
+  if (!view) return;
+  const pt = computePopupCoords(view.state.selection.main.head, 320, 110);
+  intentionMenu.value.open = false;
+  quickDoc.value.open = false;
+  renameBar.value = {
+    open: true,
+    x: pt.x,
+    y: pt.y,
+    context: ctx,
+    draft: ctx.currentName,
+    error: '',
+  };
+  await nextTick();
+  renameInputRef.value?.focus();
+  renameInputRef.value?.select();
+}
+
+function openRenameSymbol(): boolean {
+  if (!view || effectiveReadOnly.value) return false;
+  const text = getDocString(view.state.doc);
+  const head = view.state.selection.main.head;
+  const ctx = prepareRenameSymbol(text, head, props.engineKey);
+  if (!ctx) return false;
+  void openRenameBarWithContext(ctx);
+  return true;
+}
+
+function confirmRenameSymbol() {
+  if (!view || !renameBar.value.context) return;
+  const nextName = renameBar.value.draft.trim();
+  if (!nextName || /\s/.test(nextName)) {
+    renameBar.value.error = '请输入合法的标识符名称（不能包含空格）';
+    return;
+  }
+  const text = getDocString(view.state.doc);
+  const anchorPos = renameBar.value.context.occurrences[0]?.from ?? view.state.selection.main.head;
+  const applied = applyRenameSymbol(text, anchorPos, nextName, props.engineKey);
+  if (!applied) {
+    renameBar.value.error = '重命名失败，请重新定位光标到别名或 CTE 名称处';
+    return;
+  }
+  const docLen = view.state.doc.length;
+  const changes = [...applied.edits]
+    .sort((a, b) => a.from - b.from)
+    .map((e) => ({
+      from: Math.max(0, Math.min(e.from, docLen)),
+      to: Math.max(0, Math.min(e.to, docLen)),
+      insert: e.insert,
+    }));
+  view.dispatch({ changes });
+  renameBar.value.open = false;
+  view.focus();
+}
+
+function lookupForeignKeysForTable(tableName: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const fkMap = props.foreignKeyMap;
+  if (!fkMap) return map;
+  const targetLow = tableName.toLowerCase();
+  for (const [k, fks] of Object.entries(fkMap)) {
+    if (k.toLowerCase() === targetLow || k.toLowerCase().endsWith(`.${targetLow}`)) {
+      for (const fk of fks) {
+        map.set(fk.columnName.toLowerCase(), `${fk.referencedTable}.${fk.referencedColumn}`);
+      }
+    }
+  }
+  return map;
+}
+
+function showQuickDoc(): boolean {
+  if (!view) return false;
+  const state = view.state;
+  const pos = state.selection.main.head;
+  if (!isCursorInSqlContext(state, pos)) return false;
+
+  const hoverCtx = extractHoverIdentWindowed(state, pos);
+  if (!hoverCtx) return false;
+  const { ident, docWindow, relPos } = hoverCtx;
+  const { tables, aliases } = extractReferencedTablesInStatement(docWindow, relPos);
+
+  let resolvedTable: string | null = null;
+  let aliasName: string | null = null;
+  let highlightColumn: string | null = null;
+
+  if (ident.qualifier) {
+    const mapped = aliases[ident.qualifier.toLowerCase()];
+    resolvedTable = resolveTableInSchema(mapped ?? ident.qualifier);
+    if (mapped) aliasName = ident.qualifier;
+    highlightColumn = ident.word;
+  } else {
+    resolvedTable = resolveTableInSchema(ident.word);
+    if (!resolvedTable) {
+      const mapped = aliases[ident.word.toLowerCase()];
+      if (mapped) {
+        resolvedTable = resolveTableInSchema(mapped);
+        aliasName = ident.word;
+      }
+    }
+    if (!resolvedTable) {
+      for (const tbl of tables) {
+        const canon = resolveTableInSchema(tbl);
+        if (!canon) continue;
+        const cols = metadataIndex.value.columnsByTable.get(canon) ?? [];
+        if (cols.some((c) => c.toLowerCase() === ident.word.toLowerCase())) {
+          resolvedTable = canon;
+          highlightColumn = ident.word;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!resolvedTable) return false;
+
+  const fkLookup = lookupForeignKeysForTable(resolvedTable);
+  const colNames = metadataIndex.value.columnsByTable.get(resolvedTable) ?? [];
+  const metaRows = props.columnMetaMap?.[resolvedTable] ?? [];
+  const metaByLow = new Map<string, ColumnMeta>();
+  for (const m of metaRows) metaByLow.set(m.name.toLowerCase(), m);
+
+  const orderedNames = metaRows.length > 0 ? metaRows.map((m) => m.name) : colNames;
+  const columns: QuickDocColumnRow[] = orderedNames.map((name) => {
+    const m = metaByLow.get(name.toLowerCase());
+    return {
+      name,
+      dataType: m?.dataType ?? '',
+      nullable: m?.nullable ?? true,
+      isPrimaryKey: m?.isPrimaryKey ?? false,
+      fkTarget: fkLookup.get(name.toLowerCase()) ?? null,
+      defaultValue: m?.defaultValue ?? null,
+      comment: m?.comment ?? null,
+    };
+  });
+
+  const pt = computePopupCoords(pos, 460, 320);
+  intentionMenu.value.open = false;
+  renameBar.value.open = false;
+  quickDoc.value = {
+    open: true,
+    x: pt.x,
+    y: pt.y,
+    tableName: resolvedTable,
+    aliasName,
+    tableComment: props.tableCommentMap?.[resolvedTable]?.trim() ?? '',
+    columns,
+    highlightColumn,
+  };
+  void nextTick(() => {
+    quickDocCardRef.value?.focus();
+  });
+  return true;
+}
+
+function insertQuickDocColumns() {
+  if (!quickDoc.value.open || quickDoc.value.columns.length === 0) return;
+  const prefix = quickDoc.value.aliasName ? `${quickDoc.value.aliasName}.` : '';
+  const text = quickDoc.value.columns
+    .map((c) => `${prefix}${formatCompletionIdentifier(c.name, props.engineKey, false)}`)
+    .join(', ');
+  insertText(text);
+  quickDoc.value.open = false;
+}
+
+function toggleBookmark(): boolean {
+  if (!view) return false;
+  const ln = view.state.doc.lineAt(view.state.selection.main.head).number;
+  toggleBookmarkAtLine(view, ln);
+  return true;
+}
+
+function jumpNextBookmark(): boolean {
+  if (!view) return false;
+  const lines = view.state.field(bookmarksField, false) ?? [];
+  if (lines.length === 0) return false;
+  const curLine = view.state.doc.lineAt(view.state.selection.main.head).number;
+  const next = lines.find((ln) => ln > curLine) ?? lines[0];
+  jumpToLine(next);
+  return true;
+}
+
+function jumpPrevBookmark(): boolean {
+  if (!view) return false;
+  const lines = view.state.field(bookmarksField, false) ?? [];
+  if (lines.length === 0) return false;
+  const curLine = view.state.doc.lineAt(view.state.selection.main.head).number;
+  const prev = [...lines].reverse().find((ln) => ln < curLine) ?? lines[lines.length - 1];
+  jumpToLine(prev);
+  return true;
+}
+
+function getBookmarks(): number[] {
+  if (!view) return [];
+  return [...(view.state.field(bookmarksField, false) ?? [])];
+}
+
+function getDiagnostics(): SqlDiagnosticItem[] {
+  return [...liveDiagnostics.value];
+}
+
+// ==================== Drag & Drop DB Object Receiver ====================
+function isDbObjectTransfer(dt: DataTransfer | null): boolean {
+  if (!dt) return false;
+  return Array.from(dt.types ?? []).includes('application/x-pacer-db-object');
+}
+
+function handleShellDragEnter(ev: DragEvent) {
+  if (!isDbObjectTransfer(ev.dataTransfer)) return;
+  dragDepth += 1;
+  isDbObjectDragging.value = true;
+}
+
+function handleShellDragOver(ev: DragEvent) {
+  if (!isDbObjectTransfer(ev.dataTransfer)) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = 'copy';
+  }
+  isDbObjectDragging.value = true;
+}
+
+function handleShellDragLeave(ev: DragEvent) {
+  if (!isDbObjectTransfer(ev.dataTransfer)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    isDbObjectDragging.value = false;
+  }
+}
+
+function handleShellDrop(ev: DragEvent) {
+  dragDepth = 0;
+  isDbObjectDragging.value = false;
+  if (!view || effectiveReadOnly.value) return;
+  const dt = ev.dataTransfer;
+  if (!dt || !isDbObjectTransfer(dt)) return;
+
+  ev.preventDefault();
+  ev.stopPropagation();
+
+  const rawJson = dt.getData('application/x-pacer-db-object');
+  if (!rawJson) return;
+
+  let payload: DbObjectDragPayload | null = null;
+  try {
+    payload = JSON.parse(rawJson) as DbObjectDragPayload;
+  } catch {
+    return;
+  }
+  if (!payload) return;
+
+  const targetEngine = payload.engineKey || props.engineKey;
+  const tableName = (payload.table || payload.tableName || '').trim();
+  const singleCol = (payload.column || payload.columnName || '').trim();
+  const multiCols = Array.isArray(payload.columns)
+    ? payload.columns.map((c) => String(c).trim()).filter(Boolean)
+    : [];
+
+  let snippetText = '';
+  let droppedKind = payload.kind || 'table';
+
+  if (multiCols.length > 0) {
+    droppedKind = 'columns';
+    snippetText = multiCols
+      .map((c) => formatCompletionIdentifier(c, targetEngine, false))
+      .join(', ');
+  } else if (payload.kind === 'column' && singleCol) {
+    const colFmt = formatCompletionIdentifier(singleCol, targetEngine, false);
+    if (ev.shiftKey && tableName) {
+      snippetText = `${formatCompletionIdentifier(tableName, targetEngine, false)}.${colFmt}`;
+    } else {
+      snippetText = colFmt;
+    }
+  } else if (tableName) {
+    droppedKind = 'table';
+    const tblFmt = formatCompletionIdentifier(tableName, targetEngine, false);
+    if (ev.shiftKey) {
+      const limitClause = buildLimitClauseForEngine(targetEngine, props.maxRowsLimit ?? 100);
+      snippetText = `SELECT * FROM ${tblFmt}${limitClause};`;
+    } else {
+      snippetText = tblFmt;
+    }
+  } else {
+    const fallback = dt.getData('text/plain').trim();
+    if (!fallback) return;
+    snippetText = fallback;
+  }
+
+  const dropPos = view.posAtCoords({ x: ev.clientX, y: ev.clientY });
+  const insertAt = dropPos !== null ? dropPos : view.state.selection.main.from;
+  const replaceTo = dropPos !== null ? dropPos : view.state.selection.main.to;
+
+  view.dispatch({
+    changes: { from: insertAt, to: replaceTo, insert: snippetText },
+    selection: { anchor: insertAt + snippetText.length },
+  });
+  view.focus();
+  emit('object-dropped', { kind: droppedKind, text: snippetText });
+}
+
+// ==================== Large File Slice Loader ====================
+function applySliceContentToView(content: string) {
+  if (!view) return;
+  const current = getDocString(view.state.doc);
+  if (current === content) return;
+  syncingFromProp = true;
+  view.dispatch({
+    changes: { from: 0, to: current.length, insert: content },
+  });
+  syncingFromProp = false;
+  emitCursorTelemetry(view.state);
+}
+
+async function loadLargeFileSliceAt(offset: number) {
+  const safeOffset = Math.max(0, offset);
+  sliceLoading.value = true;
+  sliceError.value = null;
+
+  try {
+    if (props.filePath && isNativeRuntime()) {
+      const dto = await readLargeFileSlice(props.filePath, safeOffset, SLICE_CHUNK_BYTES);
+      sliceOffsetBytes.value = dto.offsetBytes;
+      sliceNextOffsetBytes.value = dto.nextOffsetBytes;
+      sliceTotalBytes.value = dto.totalBytes;
+      sliceEof.value = dto.eof;
+      sliceText.value = dto.content;
+      applySliceContentToView(dto.content);
+      return;
+    }
+    // Pure in-memory slicing fallback
+    const full = props.modelValue || '';
+    const total = full.length;
+    const end = Math.min(total, safeOffset + SLICE_CHUNK_BYTES);
+    const chunk = full.slice(safeOffset, end);
+    sliceOffsetBytes.value = safeOffset;
+    sliceNextOffsetBytes.value = end;
+    sliceTotalBytes.value = total;
+    sliceEof.value = end >= total;
+    sliceText.value = chunk;
+    applySliceContentToView(chunk);
+  } catch (err) {
+    sliceError.value = err instanceof Error ? err.message : String(err);
+    // Fallback to in-memory slice if native slice read fails
+    const full = props.modelValue || '';
+    const end = Math.min(full.length, safeOffset + SLICE_CHUNK_BYTES);
+    sliceOffsetBytes.value = safeOffset;
+    sliceNextOffsetBytes.value = end;
+    sliceTotalBytes.value = full.length;
+    sliceEof.value = end >= full.length;
+    sliceText.value = full.slice(safeOffset, end);
+    applySliceContentToView(sliceText.value);
+  } finally {
+    sliceLoading.value = false;
+  }
+}
+
+function switchToFullEditMode() {
+  largeFileForceFullEdit.value = true;
+  sliceText.value = null;
+  if (view) {
+    applySliceContentToView(props.modelValue);
+    view.dispatch({
+      effects: readOnlyCompartment.reconfigure(EditorState.readOnly.of(Boolean(props.readOnly))),
+    });
+  }
+}
+
 onMounted(() => {
   if (!hostEl.value) return;
 
+  const initialDoc = isLargeFileActive.value
+    ? props.modelValue.slice(0, SLICE_CHUNK_BYTES)
+    : props.modelValue;
+
   const state = EditorState.create({
-    doc: props.modelValue,
+    doc: initialDoc,
     extensions: [
       keymapCompartment.of(buildCustomKeymapExtension()),
       Prec.high(
         keymap.of([
           { key: 'Tab', run: tryHandleEditorTab },
           { key: 'Shift-Tab', run: tryHandleEditorShiftTab },
+          { key: 'Alt-Enter', run: () => openIntentionsMenu() },
+          { key: 'Shift-F6', run: () => openRenameSymbol() },
+          { key: 'Ctrl-q', run: () => showQuickDoc() },
+          { key: 'F11', run: () => toggleBookmark() },
+          { key: 'Shift-F11', run: () => jumpNextBookmark() },
+          { key: 'Alt-F11', run: () => jumpPrevBookmark() },
         ]),
       ),
       lineNumbers(),
+      bookmarkGutter,
       runStatementGutter,
       highlightActiveLineGutter(),
       highlightSpecialChars(),
@@ -2198,7 +3133,7 @@ onMounted(() => {
       ]),
       langCompartment.of(buildLanguageExtension()),
       themeCompartment.of(buildThemeExtension()),
-      readOnlyCompartment.of(EditorState.readOnly.of(Boolean(props.readOnly))),
+      readOnlyCompartment.of(EditorState.readOnly.of(effectiveReadOnly.value)),
       markdownBlocksField,
       lensCompartment.of(buildMarkdownLensExtension()),
       fontCompartment.of(buildFontExtension()),
@@ -2206,15 +3141,18 @@ onMounted(() => {
       insertStatementsField,
       sqlStatementsField,
       updateStatementsField,
+      sqlDiagnosticsField,
+      bookmarksField,
       insertHintsDecorationsPlugin,
       insertTooltipField,
       buildSqlHoverTooltipExtension(),
       ctrlClickGotoTableHandler,
       EditorView.updateListener.of((update) => {
-        if (update.docChanged && !syncingFromProp) {
+        if (update.docChanged && !syncingFromProp && !isLargeFileActive.value) {
           const nextText = getDocString(update.state.doc);
           lastEmittedDoc = nextText;
           emit('update:modelValue', nextText);
+          scheduleDiagnosticsRun(false);
         }
         if (update.docChanged || update.selectionSet) {
           emitCursorTelemetry(update.state);
@@ -2229,12 +3167,23 @@ onMounted(() => {
     parent: hostEl.value,
   });
   emitCursorTelemetry(state);
+  if (isLargeFileActive.value) {
+    void loadLargeFileSliceAt(0);
+  } else {
+    scheduleDiagnosticsRun(true);
+  }
 });
 
 watch(
   () => props.modelValue,
   (next) => {
     if (!view) return;
+    if (isLargeFileActive.value) {
+      if (sliceText.value === null) {
+        void loadLargeFileSliceAt(0);
+      }
+      return;
+    }
     if (next === lastEmittedDoc) return;
     const current = getDocString(view.state.doc);
     lastEmittedDoc = next;
@@ -2245,6 +3194,17 @@ watch(
       });
       syncingFromProp = false;
       emitCursorTelemetry(view.state);
+      scheduleDiagnosticsRun(false);
+    }
+  },
+);
+
+watch(
+  [() => props.filePath, () => props.totalBytes],
+  () => {
+    largeFileForceFullEdit.value = false;
+    if (isLargeFileActive.value && view) {
+      void loadLargeFileSliceAt(0);
     }
   },
 );
@@ -2265,6 +3225,7 @@ watch(
           recomputeInsertHintsEffect.of(undefined),
         ],
       });
+      scheduleDiagnosticsRun(true);
       emitCursorTelemetry(view.state);
       if (view.hasFocus && !view.state.selection.main.empty) {
         const selected = view.state
@@ -2291,6 +3252,13 @@ watch(
 );
 
 watch(
+  () => props.diagnosticsEnabled,
+  () => {
+    scheduleDiagnosticsRun(true);
+  },
+);
+
+watch(
   () => props.theme,
   () => {
     if (!view) return;
@@ -2301,7 +3269,7 @@ watch(
 );
 
 watch(
-  () => props.readOnly,
+  effectiveReadOnly,
   (ro) => {
     if (!view) return;
     view.dispatch({
@@ -2409,12 +3377,57 @@ function getStatements(): SqlStatementRange[] {
   return view.state.field(sqlStatementsField, false)?.statements ?? [];
 }
 
-defineExpose({ jumpToLine, jumpToRange, insertText, focus, replaceSelection, expandTemplate, getStatements });
+function getSelectedText(): string {
+  if (!view) return '';
+  const sel = view.state.selection.main;
+  return sel.empty ? '' : view.state.sliceDoc(sel.from, sel.to);
+}
+
+function replaceAll(text: string) {
+  if (!view) return;
+  const docLen = view.state.doc.length;
+  view.dispatch({
+    changes: { from: 0, to: docLen, insert: text },
+    selection: { anchor: 0 },
+  });
+  view.focus();
+}
+
+function triggerAiAssistant(mode: 'text_to_sql' | 'fix_error' | 'optimize' = 'text_to_sql') {
+  const sql = view ? getDocString(view.state.doc) : props.modelValue;
+  emit('open-ai-assistant', { mode, sql, selectedSql: getSelectedText() });
+}
+
+defineExpose({
+  jumpToLine,
+  jumpToRange,
+  insertText,
+  focus,
+  replaceSelection,
+  replaceAll,
+  expandTemplate,
+  getStatements,
+  openIntentionsMenu,
+  openRenameSymbol,
+  showQuickDoc,
+  toggleBookmark,
+  jumpNextBookmark,
+  jumpPrevBookmark,
+  getBookmarks,
+  getDiagnostics,
+  getSelectedText,
+  triggerAiAssistant,
+  closeAllPopups,
+});
 
 onBeforeUnmount(() => {
   if (schemaReconfigureTimer !== null) {
     window.clearTimeout(schemaReconfigureTimer);
     schemaReconfigureTimer = null;
+  }
+  if (diagnosticsTimer !== null) {
+    window.clearTimeout(diagnosticsTimer);
+    diagnosticsTimer = null;
   }
   cachedDocRef = null;
   cachedDocText = '';
@@ -2424,5 +3437,689 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="hostEl" class="cm-host" />
+  <div
+    ref="shellEl"
+    class="cm-editor-shell"
+    :class="{ 'is-drop-active': isDbObjectDragging }"
+    @dragenter="handleShellDragEnter"
+    @dragover="handleShellDragOver"
+    @dragleave="handleShellDragLeave"
+    @drop="handleShellDrop"
+    @mousedown="
+      if (
+        intentionMenu.open &&
+        !($event.target as HTMLElement)?.closest?.('.ce-intention-menu')
+      ) {
+        intentionMenu.open = false;
+      }
+      if (
+        quickDoc.open &&
+        !($event.target as HTMLElement)?.closest?.('.ce-quickdoc-card')
+      ) {
+        quickDoc.open = false;
+      }
+    "
+  >
+    <!-- Large File Read-Only Slice Viewer Banner -->
+    <div v-if="isLargeFileActive" class="ce-large-slice-bar" role="status">
+      <div class="ce-slice-info">
+        <span class="ce-slice-badge">大文件分片只读模式</span>
+        <span class="ce-slice-range">
+          当前片段：{{ formatSizeShort(sliceOffsetBytes) }} – {{ formatSizeShort(sliceNextOffsetBytes) }}
+          / 共 {{ formatSizeShort(sliceTotalBytes || effectiveTotalBytes) }}
+        </span>
+        <span v-if="sliceError" class="ce-slice-err">{{ sliceError }}</span>
+      </div>
+      <div class="ce-slice-actions">
+        <button
+          type="button"
+          class="ce-slice-btn"
+          :disabled="sliceLoading || sliceOffsetBytes <= 0"
+          @click="loadLargeFileSliceAt(Math.max(0, sliceOffsetBytes - SLICE_CHUNK_BYTES))"
+        >
+          上一片
+        </button>
+        <button
+          type="button"
+          class="ce-slice-btn"
+          :disabled="sliceLoading || sliceEof"
+          @click="loadLargeFileSliceAt(sliceNextOffsetBytes)"
+        >
+          下一片
+        </button>
+        <button
+          type="button"
+          class="ce-slice-btn is-accent"
+          title="加载完整内容进入编辑模式（超大脚本可能影响流畅度）"
+          @click="switchToFullEditMode"
+        >
+          切换完整编辑
+        </button>
+      </div>
+    </div>
+
+    <!-- Primary Editor Mount Host -->
+    <div ref="hostEl" class="cm-host" />
+
+    <!-- Drag-and-Drop DB Object Overlay Hint -->
+    <div v-if="isDbObjectDragging" class="ce-drop-banner">
+      释放以插入数据库对象 · 按住 Shift 拖入表名自动生成 SELECT 语句
+    </div>
+
+    <!-- Alt+Enter Intention Actions Floating Menu -->
+    <div
+      v-if="intentionMenu.open"
+      ref="intentionMenuRef"
+      class="ce-intention-menu"
+      :style="{ left: `${intentionMenu.x}px`, top: `${intentionMenu.y}px` }"
+      tabindex="-1"
+      role="menu"
+      aria-label="SQL 意图修复与重构菜单"
+      @keydown="handleIntentionKeydown"
+    >
+      <div class="ce-popup-head">
+        <span>意图修复与快速重构</span>
+        <span class="ce-kbd">Alt+Enter</span>
+      </div>
+      <div v-if="intentionMenu.actions.length === 0" class="ce-popup-empty">
+        当前光标位置暂无可执行的自动修复或重构建议
+      </div>
+      <button
+        v-for="(act, idx) in intentionMenu.actions"
+        :key="act.id"
+        type="button"
+        role="menuitem"
+        class="ce-intention-item"
+        :class="{ active: idx === intentionMenu.activeIdx }"
+        @mouseenter="intentionMenu.activeIdx = idx"
+        @click="executeIntentionAction(act)"
+      >
+        <div class="ce-intention-row">
+          <span class="ce-intention-title">{{ act.title }}</span>
+          <span v-if="act.badge" class="ce-intention-badge">{{ act.badge }}</span>
+        </div>
+        <div class="ce-intention-desc">{{ act.description }}</div>
+      </button>
+    </div>
+
+    <!-- Shift+F6 Inline Rename Symbol Floating Bar -->
+    <div
+      v-if="renameBar.open && renameBar.context"
+      class="ce-rename-bar"
+      :style="{ left: `${renameBar.x}px`, top: `${renameBar.y}px` }"
+      role="dialog"
+      aria-label="重构重命名"
+    >
+      <div class="ce-popup-head">
+        <span>
+          重命名{{ renameBar.context.kind === 'cte' ? ' CTE' : '表别名' }}
+          （{{ renameBar.context.occurrences.length }} 处同步修改）
+        </span>
+        <span class="ce-kbd">Shift+F6</span>
+      </div>
+      <div class="ce-rename-row">
+        <input
+          ref="renameInputRef"
+          v-model="renameBar.draft"
+          class="ce-rename-input"
+          placeholder="输入新名称..."
+          @input="renameBar.error = ''"
+          @keydown.enter.prevent="confirmRenameSymbol"
+          @keydown.esc.prevent="renameBar.open = false; view?.focus()"
+        />
+        <button type="button" class="ce-mini-btn primary" @click="confirmRenameSymbol">应用</button>
+        <button type="button" class="ce-mini-btn" @click="renameBar.open = false; view?.focus()">
+          取消
+        </button>
+      </div>
+      <div v-if="renameBar.error" class="ce-rename-err">{{ renameBar.error }}</div>
+    </div>
+
+    <!-- Ctrl+Q Quick Documentation Floating Card -->
+    <div
+      v-if="quickDoc.open"
+      ref="quickDocCardRef"
+      tabindex="-1"
+      class="ce-quickdoc-card"
+      :style="{ left: `${quickDoc.x}px`, top: `${quickDoc.y}px` }"
+      role="dialog"
+      aria-label="数据表快速文档"
+      @keydown.esc.prevent="quickDoc.open = false; view?.focus()"
+    >
+      <div class="ce-qd-header">
+        <div class="ce-qd-title-group">
+          <span class="ce-qd-badge">表结构</span>
+          <span class="ce-qd-name">{{ quickDoc.tableName }}</span>
+          <span v-if="quickDoc.aliasName" class="ce-qd-alias">AS {{ quickDoc.aliasName }}</span>
+          <span class="ce-qd-count">{{ quickDoc.columns.length }} 列</span>
+        </div>
+        <button
+          type="button"
+          class="ce-qd-close"
+          aria-label="关闭文档卡"
+          @click="quickDoc.open = false; view?.focus()"
+        >
+          ×
+        </button>
+      </div>
+      <div v-if="quickDoc.tableComment" class="ce-qd-comment">{{ quickDoc.tableComment }}</div>
+      <div class="ce-qd-cols">
+        <table class="ce-qd-table">
+          <thead>
+            <tr>
+              <th>字段名</th>
+              <th>类型</th>
+              <th>键 / 约束</th>
+              <th>注释</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="col in quickDoc.columns"
+              :key="col.name"
+              :class="{
+                'is-highlight':
+                  quickDoc.highlightColumn &&
+                  col.name.toLowerCase() === quickDoc.highlightColumn.toLowerCase(),
+              }"
+            >
+              <td class="ce-qd-col-name">{{ col.name }}</td>
+              <td class="ce-qd-col-type">{{ col.dataType || '-' }}</td>
+              <td class="ce-qd-col-keys">
+                <span v-if="col.isPrimaryKey" class="ce-key-pill pk">PK</span>
+                <span v-if="col.fkTarget" class="ce-key-pill fk" :title="`外键引用 ${col.fkTarget}`">
+                  FK → {{ col.fkTarget }}
+                </span>
+                <span v-if="!col.nullable" class="ce-key-pill nn">NOT NULL</span>
+              </td>
+              <td class="ce-qd-col-cmt" :title="col.comment || ''">{{ col.comment || '' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="ce-qd-footer">
+        <span class="ce-qd-tip">Ctrl+Q 快捷文档 · Esc 关闭</span>
+        <div class="ce-qd-actions">
+          <button type="button" class="ce-mini-btn" @click="insertQuickDocColumns">
+            插入全字段
+          </button>
+          <button
+            type="button"
+            class="ce-mini-btn primary"
+            @click="
+              emit('goto-definition', {
+                kind: 'table',
+                tableName: quickDoc.tableName,
+                aliasName: quickDoc.aliasName,
+              });
+              emit('goto-table', quickDoc.tableName);
+              quickDoc.open = false;
+            "
+          >
+            定位表结构
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
 </template>
+
+<style scoped>
+.cm-editor-shell {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cm-editor-shell.is-drop-active {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ce-large-slice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--test-bg);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.ce-slice-info,
+.ce-slice-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ce-slice-badge {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: var(--test);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.ce-slice-range {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.ce-slice-err {
+  color: var(--prod);
+}
+
+.ce-slice-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-popup, var(--bg-island));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.ce-slice-btn.is-accent {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ce-slice-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ce-drop-banner {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--shadow-popup);
+  pointer-events: none;
+}
+
+.ce-intention-menu,
+.ce-rename-bar,
+.ce-quickdoc-card {
+  position: absolute;
+  z-index: 55;
+  border-radius: 8px;
+  background: var(--bg-popup, var(--bg-island));
+  border: 1px solid var(--border-popup, var(--border));
+  box-shadow: var(--shadow-popup);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.ce-intention-menu {
+  width: min(390px, calc(100% - 24px));
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.ce-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--bg-raised, var(--bg-chrome));
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ce-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-control);
+  color: var(--text-secondary);
+}
+
+.ce-popup-empty {
+  padding: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ce-intention-item {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: transparent;
+  padding: 7px 10px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-primary);
+}
+
+.ce-intention-item:last-child {
+  border-bottom: none;
+}
+
+.ce-intention-item.active,
+.ce-intention-item:hover {
+  background: var(--accent-soft);
+}
+
+.ce-intention-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ce-intention-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ce-intention-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-control);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ce-intention-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ce-rename-bar {
+  width: min(340px, calc(100% - 24px));
+}
+
+.ce-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.ce-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--accent);
+  background: var(--bg-editor);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.ce-rename-err {
+  padding: 0 10px 8px;
+  font-size: 11px;
+  color: var(--prod);
+}
+
+.ce-mini-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-surface, var(--bg-island));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.ce-mini-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.ce-quickdoc-card {
+  width: min(520px, calc(100% - 24px));
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ce-qd-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  background: var(--bg-raised, var(--bg-chrome));
+  border-bottom: 1px solid var(--border);
+}
+
+.ce-qd-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ce-qd-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ce-qd-name {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.ce-qd-alias {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ce-qd-count {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ce-qd-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.ce-qd-comment {
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+
+.ce-qd-cols {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.ce-qd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.ce-qd-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-raised);
+  text-align: left;
+  padding: 4px 8px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border);
+}
+
+.ce-qd-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  vertical-align: top;
+}
+
+.ce-qd-table tr.is-highlight {
+  background: var(--accent-soft);
+}
+
+.ce-qd-col-name,
+.ce-qd-col-type {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.ce-qd-col-type {
+  color: var(--text-secondary);
+}
+
+.ce-qd-col-keys {
+  white-space: nowrap;
+}
+
+.ce-key-pill {
+  display: inline-block;
+  margin-right: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+
+.ce-key-pill.pk {
+  background: var(--test-bg);
+  color: var(--test);
+}
+
+.ce-key-pill.fk {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ce-key-pill.nn {
+  background: var(--bg-control);
+  color: var(--text-secondary);
+}
+
+.ce-qd-col-cmt {
+  color: var(--text-secondary);
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ce-qd-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised);
+}
+
+.ce-qd-tip {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ce-qd-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* Inline Diagnostic Squiggles & Bookmark Gutter Decorations */
+:deep(.cm-sql-diag-error) {
+  text-decoration: underline wavy var(--prod, #e66c75);
+  text-underline-offset: 2px;
+  background: color-mix(in srgb, var(--prod, #e66c75) 12%, transparent);
+  border-radius: 2px;
+}
+
+:deep(.cm-sql-diag-warning) {
+  text-decoration: underline wavy var(--test, #e5a93c);
+  text-underline-offset: 2px;
+  background: color-mix(in srgb, var(--test, #e5a93c) 10%, transparent);
+  border-radius: 2px;
+}
+
+:deep(.cm-sql-diag-info) {
+  text-decoration: underline dotted var(--accent, #3871e1);
+  text-underline-offset: 3px;
+}
+
+:deep(.cm-bookmark-gutter) {
+  width: 15px;
+  cursor: pointer;
+  text-align: center;
+}
+
+:deep(.cm-bookmark-spacer) {
+  visibility: hidden;
+  font-size: 10px;
+}
+
+:deep(.cm-bookmark-marker) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--test, #e5a93c);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+:deep(.cm-sql-hover-badge.is-diag-error) {
+  background: var(--prod-bg);
+  color: var(--prod);
+}
+
+:deep(.cm-sql-hover-badge.is-diag-warning) {
+  background: var(--test-bg);
+  color: var(--test);
+}
+
+:deep(.cm-sql-hover-badge.is-diag-info) {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+</style>

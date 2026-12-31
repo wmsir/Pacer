@@ -1619,6 +1619,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         assert!(matches!(
@@ -1653,6 +1659,10 @@ mod tests {
                 enabled: true,
                 password: None,
                 passphrase: None,
+                ssh_jump_hosts: Vec::new(),
+                use_ssh_agent: false,
+                proxy_url: None,
+                keepalive_secs: None,
             });
             c
         };

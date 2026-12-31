@@ -1,6 +1,9 @@
 pub mod clickhouse;
+pub mod duckdb;
+pub mod elasticsearch;
 pub mod jdbc_bridge;
 pub mod local_driver_registry;
+pub mod mongodb;
 pub mod mysql;
 pub mod odbc_bridge;
 pub mod postgres;
@@ -18,12 +21,20 @@ use pacer_core::{
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
 pub use clickhouse::ClickHouseBackend;
+pub use duckdb::{
+    duckdb_query_local_file_standalone, is_duckdb_cli_available, query_rows_in_memory_sqlite,
+    sanitize_table_alias, try_query_local_file_via_duckdb_cli, DuckDbBackend, DuckDbQueryOutput,
+};
+pub use elasticsearch::{ElasticsearchBackend, EsEndpointResponse};
 pub use jdbc_bridge::{test_local_jdbc_driver, JdbcBridgeBackend};
 pub use local_driver_registry::{
     normalize_local_db_type, validate_driver_class_name, validate_safe_jar_file_name,
     LocalDetectedJdbcDriverDto, LocalDriverEngineBindingDto, LocalDriverEnvDto, LocalDriverJarDto,
     LocalDriverOverviewDto, LocalDriverRegistry, LocalDriverTestResultDto,
     LocalEngineDriverBinding, LocalOdbcDriverDto, LocalOdbcDsnDto,
+};
+pub use mongodb::{
+    MongoBackend, MongoCollectionInfo, MongoFindOutput, MongoIndexInfo, MongoMutateOutput,
 };
 pub use mysql::MySqlBackend;
 pub use odbc_bridge::{
@@ -34,7 +45,9 @@ pub use postgres::PostgresBackend;
 pub use redis::RedisBackend;
 pub use sqlite::{create_demo_sqlite_db, SqliteBackend};
 pub use sqlserver::SqlServerBackend;
-pub use ssh_tunnel::SshTunnelHandle;
+pub use ssh_tunnel::{
+    detect_ssh_agent_available, parse_local_ssh_config, parse_ssh_config_str, SshTunnelHandle,
+};
 
 /// Installs the default rustls crypto provider (`ring`) once when `tls-rustls` is active.
 pub fn ensure_tls_provider() {
@@ -347,6 +360,11 @@ pub async fn connect_direct(
             Ok(Arc::new(SqlServerBackend::connect(config, password).await?))
         }
         DbEngineType::Redis => Ok(Arc::new(RedisBackend::connect(config, password).await?)),
+        DbEngineType::MongoDb => Ok(Arc::new(MongoBackend::connect(config, password).await?)),
+        DbEngineType::Elasticsearch => Ok(Arc::new(
+            ElasticsearchBackend::connect(config, password).await?,
+        )),
+        DbEngineType::DuckDb => Ok(Arc::new(DuckDbBackend::connect(config).await?)),
         other => Err(CoreError::Unsupported(format!(
             "客户端暂未内置 {:?} 原生直连驱动；可在「本地驱动目录」放入官方 JDBC (.jar) 或配置系统 ODBC 驱动直连，或切换至「Pacer 服务端纳管代理」通道。",
             other
@@ -546,6 +564,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         }
     }
 
@@ -821,6 +845,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
         let err = match connect_direct(&cfg, Some("tiger")).await {
             Ok(_) => panic!("expected Unsupported error for Oracle"),
@@ -1126,6 +1156,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         let backend = connect_direct(&make_cfg(false), Some("secret_pass"))
@@ -1835,6 +1871,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
         let backend = RedisBackend::connect(&cfg, None).await.unwrap();
 

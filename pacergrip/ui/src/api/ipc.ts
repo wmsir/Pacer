@@ -55,6 +55,13 @@ export interface CapabilityFlags {
   canRelease: boolean;
 }
 
+export interface SshJumpHop {
+  host: string;
+  port: number;
+  username: string;
+  keyFile?: string | null;
+}
+
 export interface SshTunnelConfig {
   id?: string | null;
   configName?: string | null;
@@ -67,6 +74,10 @@ export interface SshTunnelConfig {
   enabled: boolean;
   password?: string | null;
   passphrase?: string | null;
+  sshJumpHosts?: SshJumpHop[];
+  useSshAgent?: boolean;
+  proxyUrl?: string | null;
+  keepaliveSecs?: number | null;
 }
 
 export interface SslConfig {
@@ -123,6 +134,9 @@ export interface DirectConfig {
   externalDriverClass?: string | null;
   odbcDriverName?: string | null;
   odbcConnectionString?: string | null;
+  proxyUrl?: string | null;
+  cloudAuthType?: string | null;
+  colorTag?: string | null;
 }
 
 export interface ConnectionFingerprint {
@@ -200,6 +214,9 @@ export interface ConnectionDraft {
   externalDriverClass?: string | null;
   odbcDriverName?: string | null;
   odbcConnectionString?: string | null;
+  proxyUrl?: string | null;
+  cloudAuthType?: string | null;
+  colorTag?: string | null;
 }
 
 export interface DbeaverDiscoveryItem {
@@ -3981,4 +3998,544 @@ export async function toggleWindowFullscreen(): Promise<boolean> {
     return Boolean(document.fullscreenElement);
   }
   return false;
+}
+
+// ==================== v0.10.22 Competitive Parity Power Studio IPC Contract ====================
+
+export interface FindInDatabaseRequest {
+  profileId: string;
+  dbName: string;
+  keyword: string;
+  matchMode: 'contains' | 'exact' | 'starts_with';
+  tables?: string[];
+  maxMatchesPerTable?: number;
+  maxTotalMatches?: number;
+}
+
+export interface FindInDatabaseMatchDto {
+  tableName: string;
+  columnName: string;
+  matchedValue: string;
+  rowPreview: Record<string, unknown>;
+  primaryKeyWhere?: string | null;
+}
+
+export interface FindInDatabaseResultDto {
+  scannedTables: number;
+  scannedColumns: number;
+  durationMs: number;
+  truncated: boolean;
+  matches: FindInDatabaseMatchDto[];
+}
+
+export interface WholeDbSchemaDiffRequest {
+  sourceProfileId: string;
+  sourceDb: string;
+  targetProfileId: string;
+  targetDb: string;
+  tables?: string[];
+  includeIndexes?: boolean;
+  includeForeignKeys?: boolean;
+}
+
+export interface TableSchemaDiffSummaryDto {
+  tableName: string;
+  status: 'only_source' | 'only_target' | 'different' | 'identical';
+  addedColumns: string[];
+  removedColumns: string[];
+  modifiedColumns: string[];
+  indexChanges: string[];
+  fkChanges: string[];
+  syncStatements: string[];
+}
+
+export interface WholeDbSchemaDiffResultDto {
+  sourceDb: string;
+  targetDb: string;
+  totalTables: number;
+  onlySourceCount: number;
+  onlyTargetCount: number;
+  differentCount: number;
+  identicalCount: number;
+  tables: TableSchemaDiffSummaryDto[];
+  orderedSyncStatements: string[];
+  warnings: string[];
+}
+
+export interface StreamingDataDiffRequest {
+  sourceProfileId: string;
+  sourceDb: string;
+  sourceTable: string;
+  targetProfileId: string;
+  targetDb: string;
+  targetTable: string;
+  keyColumns?: string[];
+  chunkSize?: number;
+  maxRows?: number;
+}
+
+export interface StreamingDataDiffRowDto {
+  kind: 'insert' | 'update' | 'delete';
+  keyLabel: string;
+  changedColumns: string[];
+  sourceRow?: Record<string, unknown> | null;
+  targetRow?: Record<string, unknown> | null;
+}
+
+export interface StreamingDataDiffResultDto {
+  comparedSourceRows: number;
+  comparedTargetRows: number;
+  insertCount: number;
+  updateCount: number;
+  deleteCount: number;
+  identicalCount: number;
+  truncated: boolean;
+  durationMs: number;
+  sampleDiffs: StreamingDataDiffRowDto[];
+  syncStatements: string[];
+  rollbackStatements: string[];
+  warnings: string[];
+}
+
+export interface MockDataColumnRuleDto {
+  columnName: string;
+  generator:
+    | 'auto'
+    | 'chinese_name'
+    | 'phone_cn'
+    | 'email'
+    | 'id_card_cn'
+    | 'uuid'
+    | 'int_range'
+    | 'decimal_range'
+    | 'date_range'
+    | 'datetime_range'
+    | 'enum_list'
+    | 'fixed'
+    | 'null'
+    | 'sequence'
+    | 'regex_simple'
+    | 'fk_sample';
+  min?: number | null;
+  max?: number | null;
+  options?: string[];
+  pattern?: string | null;
+  nullRate?: number;
+  fkTable?: string | null;
+  fkColumn?: string | null;
+}
+
+export interface MockDataInsertRequest {
+  profileId: string;
+  dbName: string;
+  tableName: string;
+  rowCount: number;
+  batchSize?: number;
+  rules: MockDataColumnRuleDto[];
+  previewOnly?: boolean;
+}
+
+export interface MockDataInsertResultDto {
+  insertedRows: number;
+  failedBatches: number;
+  durationMs: number;
+  previewRows: Record<string, unknown>[];
+  sampleSql: string[];
+  warnings: string[];
+}
+
+export interface DbUserPrivilegeDto {
+  username: string;
+  host?: string | null;
+  roles: string[];
+  isSuperuser: boolean;
+  locked: boolean;
+  grants: string[];
+}
+
+export interface DbExtraObjectsDto {
+  triggers: Array<{ name: string; tableName: string; timing: string; event: string; definition?: string | null }>;
+  events: Array<{ name: string; schedule: string; status: string; definition?: string | null }>;
+  sequences: Array<{ name: string; currentValue?: string | null; incrementBy?: string | null }>;
+  partitions: Array<{ tableName: string; partitionName: string; method?: string | null; tableRows?: number | null }>;
+  tableStats: Record<string, { approxRows?: number | null; dataBytes?: number | null; comment?: string | null }>;
+}
+
+export interface GitWorkspaceFileDto {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+export interface GitWorkspaceStatusDto {
+  isGitRepo: boolean;
+  branch: string;
+  ahead: number;
+  behind: number;
+  files: GitWorkspaceFileDto[];
+}
+
+export interface AutomationTaskDto {
+  id: string;
+  name: string;
+  kind: 'query_export' | 'sql_backup' | 'schema_diff' | 'data_transfer' | 'sql_script';
+  profileId: string;
+  dbName?: string | null;
+  enabled: boolean;
+  scheduleCron: string;
+  configJson: string;
+  lastRunAt?: string | null;
+  lastStatus?: 'ok' | 'error' | 'never' | string;
+  lastMessage?: string | null;
+}
+
+export interface AutomationRunLogDto {
+  taskId: string;
+  startedAt: string;
+  durationMs: number;
+  success: boolean;
+  summary: string;
+  outputPath?: string | null;
+}
+
+export interface EnhancedSqlDumpRequest {
+  profileId: string;
+  dbName: string;
+  outputPath: string;
+  tables?: string[];
+  mode: 'both' | 'schema_only' | 'data_only';
+  batchInsertSize?: number;
+  gzip?: boolean;
+  includeDropTable?: boolean;
+  includeRoutines?: boolean;
+}
+
+export interface EnhancedSqlDumpResultDto {
+  outputPath: string;
+  tableCount: number;
+  rowCount: number;
+  bytesWritten: number;
+  compressed: boolean;
+  durationMs: number;
+}
+
+export interface EnhancedSqlRestoreRequest {
+  profileId: string;
+  dbName: string;
+  filePath: string;
+  continueOnError?: boolean;
+  useTransaction?: boolean;
+}
+
+export interface EnhancedSqlRestoreResultDto {
+  executedStatements: number;
+  failedStatements: number;
+  durationMs: number;
+  errors: Array<{ statementIndex: number; snippet: string; message: string }>;
+}
+
+export interface ServerLockWaitDto {
+  blockedSessionId: string;
+  blockingSessionId: string;
+  blockedUser?: string | null;
+  blockingUser?: string | null;
+  waitSeconds: number;
+  lockedObject?: string | null;
+  blockedQuery: string;
+  blockingQuery: string;
+}
+
+export interface ServerVariableDto {
+  name: string;
+  value: string;
+  category?: string | null;
+}
+
+export interface ServerMonitorSnapshotDto {
+  capturedAtMs: number;
+  engineKey: string;
+  uptimeSeconds: number;
+  activeConnections: number;
+  maxConnections: number;
+  qps: number;
+  tps: number;
+  bufferPoolHitRate?: number | null;
+  bytesReceivedPerSec?: number | null;
+  bytesSentPerSec?: number | null;
+  locks: ServerLockWaitDto[];
+  variables: ServerVariableDto[];
+}
+
+export interface MongoCollectionInfoDto {
+  name: string;
+  approxCount?: number | null;
+  capped?: boolean;
+}
+
+export interface MongoFindRequest {
+  profileId: string;
+  dbName: string;
+  collection: string;
+  filterJson?: string;
+  sortJson?: string;
+  projectionJson?: string;
+  skip?: number;
+  limit?: number;
+}
+
+export interface MongoFindResultDto {
+  documents: Record<string, unknown>[];
+  totalEstimated: number;
+  durationMs: number;
+}
+
+export interface MongoMutateRequest {
+  profileId: string;
+  dbName: string;
+  collection: string;
+  action: 'insert_one' | 'update_one' | 'delete_one' | 'create_index' | 'drop_index';
+  filterJson?: string;
+  documentJson?: string;
+  indexSpecJson?: string;
+  indexName?: string;
+}
+
+export interface SshConfigHostEntryDto {
+  alias: string;
+  hostName: string;
+  port: number;
+  user?: string | null;
+  identityFile?: string | null;
+  proxyJump?: string | null;
+}
+
+export interface LargeFileSliceDto {
+  path: string;
+  totalBytes: number;
+  offsetBytes: number;
+  nextOffsetBytes: number;
+  eof: boolean;
+  content: string;
+}
+
+export interface AiSqlAssistRequest {
+  mode: 'text_to_sql' | 'fix_error' | 'optimize';
+  prompt: string;
+  dialect: string;
+  schemaDdlContext: string;
+  currentSql?: string;
+  errorMessage?: string;
+  endpointUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+export interface AiSqlAssistResultDto {
+  sql: string;
+  explanation: string;
+  suggestions: string[];
+  usedOfflineHeuristic: boolean;
+}
+
+export async function findInDatabase(request: FindInDatabaseRequest): Promise<FindInDatabaseResultDto> {
+  assertTauri();
+  return invoke('find_in_database_cmd', { request });
+}
+
+export async function wholeDbSchemaDiff(
+  request: WholeDbSchemaDiffRequest,
+): Promise<WholeDbSchemaDiffResultDto> {
+  assertTauri();
+  return invoke('whole_db_schema_diff_cmd', { request });
+}
+
+export async function streamingDataDiff(
+  request: StreamingDataDiffRequest,
+): Promise<StreamingDataDiffResultDto> {
+  assertTauri();
+  return invoke('streaming_data_diff_cmd', { request });
+}
+
+export async function mockDataInsert(
+  request: MockDataInsertRequest,
+): Promise<MockDataInsertResultDto> {
+  assertTauri();
+  return invoke('mock_data_insert_cmd', { request });
+}
+
+export async function listDbUsers(profileId: string): Promise<DbUserPrivilegeDto[]> {
+  assertTauri();
+  return invoke('list_db_users_cmd', { profileId });
+}
+
+export async function executeDbPrivilegeSql(
+  profileId: string,
+  statements: string[],
+): Promise<{ executed: number; message: string }> {
+  assertTauri();
+  return invoke('execute_db_privilege_sql_cmd', { profileId, statements });
+}
+
+export async function listDbObjectsExtra(
+  profileId: string,
+  dbName: string,
+): Promise<DbExtraObjectsDto> {
+  assertTauri();
+  return invoke('list_db_objects_extra_cmd', { profileId, dbName });
+}
+
+export async function gitWorkspaceStatus(dirPath: string): Promise<GitWorkspaceStatusDto> {
+  if (!isTauriRuntime()) {
+    return { isGitRepo: false, branch: '', ahead: 0, behind: 0, files: [] };
+  }
+  return invoke('git_workspace_status_cmd', { dirPath });
+}
+
+export async function gitWorkspaceDiff(dirPath: string, filePath?: string | null): Promise<string> {
+  assertTauri();
+  return invoke('git_workspace_diff_cmd', { dirPath, filePath: filePath || null });
+}
+
+export async function gitWorkspaceCommit(
+  dirPath: string,
+  message: string,
+  files?: string[],
+): Promise<string> {
+  assertTauri();
+  return invoke('git_workspace_commit_cmd', { dirPath, message, files: files ?? null });
+}
+
+export async function automationListTasks(): Promise<AutomationTaskDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke('automation_list_tasks_cmd');
+}
+
+export async function automationSaveTask(task: AutomationTaskDto): Promise<AutomationTaskDto[]> {
+  assertTauri();
+  return invoke('automation_save_task_cmd', { task });
+}
+
+export async function automationDeleteTask(taskId: string): Promise<AutomationTaskDto[]> {
+  assertTauri();
+  return invoke('automation_delete_task_cmd', { taskId });
+}
+
+export async function automationRunTask(taskId: string): Promise<AutomationRunLogDto> {
+  assertTauri();
+  return invoke('automation_run_task_cmd', { taskId });
+}
+
+export async function enhancedSqlDump(
+  request: EnhancedSqlDumpRequest,
+): Promise<EnhancedSqlDumpResultDto> {
+  assertTauri();
+  const res = await invoke<EnhancedSqlDumpResultDto>('enhanced_sql_dump_cmd', { request });
+  await commitOhosSavedFileIfNeeded(request.outputPath);
+  return res;
+}
+
+export async function enhancedSqlRestore(
+  request: EnhancedSqlRestoreRequest,
+): Promise<EnhancedSqlRestoreResultDto> {
+  assertTauri();
+  return invoke('enhanced_sql_restore_cmd', { request });
+}
+
+export async function serverMonitorSnapshot(profileId: string): Promise<ServerMonitorSnapshotDto> {
+  assertTauri();
+  return invoke('server_monitor_snapshot_cmd', { profileId });
+}
+
+export async function mongoListCollections(
+  profileId: string,
+  dbName: string,
+): Promise<MongoCollectionInfoDto[]> {
+  assertTauri();
+  return invoke('mongo_list_collections_cmd', { profileId, dbName });
+}
+
+export async function mongoFindDocuments(request: MongoFindRequest): Promise<MongoFindResultDto> {
+  assertTauri();
+  return invoke('mongo_find_documents_cmd', { request });
+}
+
+export async function mongoMutateDocument(
+  request: MongoMutateRequest,
+): Promise<{ ok: boolean; affected: number; message: string }> {
+  assertTauri();
+  return invoke('mongo_mutate_document_cmd', { request });
+}
+
+export async function mongoAggregate(
+  profileId: string,
+  dbName: string,
+  collection: string,
+  pipelineJson: string,
+): Promise<MongoFindResultDto> {
+  assertTauri();
+  return invoke('mongo_aggregate_cmd', { profileId, dbName, collection, pipelineJson });
+}
+
+export async function mongoListIndexes(
+  profileId: string,
+  dbName: string,
+  collection: string,
+): Promise<Array<{ name: string; key: Record<string, unknown>; unique: boolean }>> {
+  assertTauri();
+  return invoke('mongo_list_indexes_cmd', { profileId, dbName, collection });
+}
+
+export async function duckdbQueryLocalFile(
+  filePath: string,
+  sql: string,
+  limit = 500,
+): Promise<{ columns: string[]; rows: Record<string, unknown>[]; durationMs: number; engineUsed: string }> {
+  assertTauri();
+  return invoke('duckdb_query_local_file_cmd', { filePath, sql, limit });
+}
+
+export async function esQueryEndpoint(
+  profileId: string,
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+  path: string,
+  bodyJson?: string | null,
+): Promise<{ status: number; durationMs: number; bodyText: string }> {
+  assertTauri();
+  return invoke('es_query_endpoint_cmd', { profileId, method, path, bodyJson: bodyJson || null });
+}
+
+export async function parseLocalSshConfig(): Promise<SshConfigHostEntryDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke('parse_local_ssh_config_cmd');
+}
+
+export async function readLargeFileSlice(
+  path: string,
+  offsetBytes: number,
+  maxBytes = 262_144,
+): Promise<LargeFileSliceDto> {
+  assertTauri();
+  return invoke('read_large_file_slice_cmd', { path, offsetBytes, maxBytes });
+}
+
+export async function aiSqlAssist(request: AiSqlAssistRequest): Promise<AiSqlAssistResultDto> {
+  assertTauri();
+  return invoke('ai_sql_assist_cmd', { request });
+}
+
+export async function openDetachedEditorWindow(
+  windowLabel: string,
+  title: string,
+  queryString: string,
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    try {
+      const base = window.location.href.split('?')[0];
+      const opened = window.open(`${base}?${queryString}`, windowLabel, 'width=1180,height=780');
+      return Boolean(opened);
+    } catch {
+      return false;
+    }
+  }
+  return invoke('open_detached_editor_window_cmd', { windowLabel, title, queryString });
 }

@@ -1,12 +1,21 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
-import type { WorkspaceFileEntry, WorkspaceProject } from '../api/ipc';
+import {
+  gitWorkspaceCommit,
+  gitWorkspaceDiff,
+  gitWorkspaceStatus,
+  type GitWorkspaceFileDto,
+  type GitWorkspaceStatusDto,
+  type WorkspaceFileEntry,
+  type WorkspaceProject,
+} from '../api/ipc';
 import { FILE_MANAGER_LABEL } from '../utils/keymap';
 import {
   buildStarterFileContent,
   ensureExtensionIfMissing,
   getPathBaseName,
+  normalizeFsPath,
   pathsEqual,
   suggestNextEntryName,
   validateScriptEntryName,
@@ -68,6 +77,187 @@ const selectedDirPath = ref<string>('');
 const optionsMenuOpen = ref(false);
 const optionsBtnRef = ref<HTMLButtonElement | null>(null);
 
+// ==================== Workspace Git Integration State ====================
+const gitStatus = ref<GitWorkspaceStatusDto>({
+  isGitRepo: false,
+  branch: '',
+  ahead: 0,
+  behind: 0,
+  files: [],
+});
+const gitLoading = ref(false);
+const gitChangesExpanded = ref(true);
+const gitModalOpen = ref(false);
+const gitDiffTargetFile = ref<string | null>(null);
+const gitDiffText = ref('');
+const gitDiffLoading = ref(false);
+const gitSelectedFiles = ref<Record<string, boolean>>({});
+const gitCommitMessage = ref('');
+const gitCommitting = ref(false);
+const gitFeedback = ref<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+function normalizeGitBadge(rawStatus: string): 'M' | 'A' | '?' | 'D' | 'R' {
+  const s = (rawStatus || '').trim();
+  if (s.includes('?')) return '?';
+  if (s.includes('A')) return 'A';
+  if (s.includes('D')) return 'D';
+  if (s.includes('R')) return 'R';
+  return 'M';
+}
+
+function joinMountedAndRel(rootDir: string, relPath: string): string {
+  const root = normalizeFsPath(rootDir);
+  const rel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!root) return rel;
+  if (rel.toLowerCase().startsWith(root.toLowerCase())) return normalizeFsPath(rel);
+  return `${root}/${rel}`;
+}
+
+const gitStatusByAbsPath = computed<Map<string, { badge: string; file: GitWorkspaceFileDto }>>(() => {
+  const map = new Map<string, { badge: string; file: GitWorkspaceFileDto }>();
+  if (!gitStatus.value.isGitRepo || !props.mountedDir) return map;
+  for (const f of gitStatus.value.files) {
+    const abs = joinMountedAndRel(props.mountedDir, f.path).toLowerCase();
+    map.set(abs, { badge: normalizeGitBadge(f.status), file: f });
+  }
+  return map;
+});
+
+function syncGitTreeBadges() {
+  if (!bodyEl.value) return;
+  const lookup = gitStatusByAbsPath.value;
+  const rows = bodyEl.value.querySelectorAll<HTMLElement>('[data-file-path]');
+  for (const row of rows) {
+    const rawPath = row.dataset.filePath ?? '';
+    const norm = normalizeFsPath(rawPath).toLowerCase();
+    const hit = lookup.get(norm);
+    if (hit) {
+      row.setAttribute('data-git-status', hit.badge);
+    } else {
+      row.removeAttribute('data-git-status');
+    }
+  }
+}
+
+async function refreshGitStatus() {
+  const dir = props.mountedDir?.trim();
+  if (!dir) {
+    gitStatus.value = { isGitRepo: false, branch: '', ahead: 0, behind: 0, files: [] };
+    await nextTick();
+    syncGitTreeBadges();
+    return;
+  }
+  gitLoading.value = true;
+  try {
+    const res = await gitWorkspaceStatus(dir);
+    gitStatus.value = res ?? { isGitRepo: false, branch: '', ahead: 0, behind: 0, files: [] };
+    const nextSel: Record<string, boolean> = {};
+    for (const f of gitStatus.value.files) {
+      nextSel[f.path] = gitSelectedFiles.value[f.path] ?? true;
+    }
+    gitSelectedFiles.value = nextSel;
+  } catch {
+    gitStatus.value = { isGitRepo: false, branch: '', ahead: 0, behind: 0, files: [] };
+  } finally {
+    gitLoading.value = false;
+    await nextTick();
+    syncGitTreeBadges();
+  }
+}
+
+async function loadGitDiff(filePath: string | null) {
+  if (!props.mountedDir) return;
+  gitDiffTargetFile.value = filePath;
+  gitDiffLoading.value = true;
+  gitFeedback.value = null;
+  try {
+    const diff = await gitWorkspaceDiff(props.mountedDir, filePath);
+    gitDiffText.value = diff || '';
+  } catch (err) {
+    gitDiffText.value = '';
+    gitFeedback.value = {
+      kind: 'err',
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    gitDiffLoading.value = false;
+  }
+}
+
+async function openGitDiffModal(filePath: string | null = null) {
+  gitModalOpen.value = true;
+  gitFeedback.value = null;
+  if (!gitStatus.value.isGitRepo) {
+    await refreshGitStatus();
+  }
+  await loadGitDiff(filePath);
+}
+
+const gitDiffLines = computed(() => {
+  if (!gitDiffText.value) return [];
+  return gitDiffText.value.split(/\r?\n/).map((line, idx) => {
+    let kind: 'meta' | 'hunk' | 'add' | 'del' | 'ctx' = 'ctx';
+    if (line.startsWith('diff --git') || line.startsWith('---') || line.startsWith('+++') || line.startsWith('index ')) {
+      kind = 'meta';
+    } else if (line.startsWith('@@')) {
+      kind = 'hunk';
+    } else if (line.startsWith('+')) {
+      kind = 'add';
+    } else if (line.startsWith('-')) {
+      kind = 'del';
+    }
+    return { idx, kind, text: line };
+  });
+});
+
+const selectedGitFilePaths = computed(() =>
+  gitStatus.value.files.filter((f) => gitSelectedFiles.value[f.path]).map((f) => f.path),
+);
+
+async function submitGitCommit() {
+  if (!props.mountedDir || gitCommitting.value) return;
+  const msg = gitCommitMessage.value.trim();
+  if (!msg) {
+    gitFeedback.value = { kind: 'err', text: '请输入提交说明（Commit Message）' };
+    return;
+  }
+  const filesToCommit = selectedGitFilePaths.value;
+  if (gitStatus.value.files.length > 0 && filesToCommit.length === 0) {
+    gitFeedback.value = { kind: 'err', text: '请至少勾选一个待提交文件' };
+    return;
+  }
+  gitCommitting.value = true;
+  gitFeedback.value = null;
+  try {
+    const out = await gitWorkspaceCommit(
+      props.mountedDir,
+      msg,
+      filesToCommit.length > 0 ? filesToCommit : undefined,
+    );
+    gitCommitMessage.value = '';
+    gitFeedback.value = { kind: 'ok', text: out?.trim() || 'Git 提交成功' };
+    await refreshGitStatus();
+    await loadGitDiff(null);
+  } catch (err) {
+    gitFeedback.value = {
+      kind: 'err',
+      text: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    gitCommitting.value = false;
+  }
+}
+
+function handleRefreshAll() {
+  emit('refresh-dir');
+  void refreshGitStatus();
+}
+
+function openGitFileInEditor(relPath: string) {
+  if (!props.mountedDir) return;
+  emit('open-file', joinMountedAndRel(props.mountedDir, relPath));
+}
+
 interface InlineEditorState {
   mode: 'create-sql' | 'create-md' | 'create-dir' | 'rename';
   parentDir: string;
@@ -118,8 +308,18 @@ watch(
     inlineEditor.value = null;
     pendingDelete.value = null;
     closeContextMenu();
+    void refreshGitStatus();
   },
   { immediate: true },
+);
+
+watch(
+  [() => props.rootEntries, () => props.childrenByDir, () => props.expandedDirs, filterText],
+  async () => {
+    await nextTick();
+    syncGitTreeBadges();
+  },
+  { deep: true },
 );
 
 const filteredRootEntries = computed(() => {
@@ -524,7 +724,7 @@ const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
     return items;
   }
 
-  return [
+  const fileItems: ActionMenuEntry[] = [
     {
       id: 'ctx-open-file',
       label: '打开编辑',
@@ -543,6 +743,18 @@ const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
       icon: 'copy',
       run: () => emit('duplicate-file', entry.path),
     },
+  ];
+  if (gitStatus.value.isGitRepo) {
+    const absLow = normalizeFsPath(entry.path).toLowerCase();
+    const hit = gitStatusByAbsPath.value.get(absLow);
+    fileItems.push({
+      id: 'ctx-git-diff',
+      label: hit ? `查看 Git Diff (${hit.badge})` : '查看 Git Diff',
+      icon: 'split',
+      run: () => void openGitDiffModal(hit?.file.path ?? entry.path),
+    });
+  }
+  fileItems.push(
     { kind: 'separator' },
     {
       id: 'ctx-copy-file-path',
@@ -563,7 +775,8 @@ const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
       danger: true,
       run: () => requestDeleteEntry(entry),
     },
-  ];
+  );
+  return fileItems;
 });
 
 async function scrollToActiveFile(targetPath: string) {
@@ -578,7 +791,7 @@ async function scrollToActiveFile(targetPath: string) {
   }
 }
 
-defineExpose({ scrollToActiveFile });
+defineExpose({ scrollToActiveFile, refreshGitStatus, openGitDiffModal });
 </script>
 
 <template>
@@ -631,7 +844,7 @@ defineExpose({ scrollToActiveFile });
           class="oi-icon-btn"
           :title="t('btnRefresh')"
           aria-label="刷新目录"
-          @click="emit('refresh-dir')"
+          @click="handleRefreshAll"
         >
           <IdeIcon name="refresh" :size="15" />
         </button>
@@ -696,6 +909,81 @@ defineExpose({ scrollToActiveFile });
         >
           {{ projectRootDir ? '换目录' : '绑定目录' }}
         </button>
+      </div>
+    </div>
+
+    <!-- Git Workspace Branch & Changes Bar -->
+    <div v-if="mountedDir && gitStatus.isGitRepo" class="git-ws-bar">
+      <div class="git-ws-left">
+        <span class="git-branch-pill" :title="`当前 Git 分支：${gitStatus.branch || 'HEAD'}`">
+          ⎇ {{ gitStatus.branch || 'HEAD' }}
+        </span>
+        <span v-if="gitStatus.ahead > 0 || gitStatus.behind > 0" class="git-sync-pill">
+          <template v-if="gitStatus.ahead > 0">↑{{ gitStatus.ahead }}</template>
+          <template v-if="gitStatus.behind > 0">↓{{ gitStatus.behind }}</template>
+        </span>
+        <span
+          class="git-dirty-pill"
+          :class="{ clean: gitStatus.files.length === 0 }"
+          :title="gitStatus.files.length > 0 ? `${gitStatus.files.length} 个文件有未提交改动` : '工作区干净'"
+        >
+          {{ gitStatus.files.length > 0 ? `${gitStatus.files.length} 改动` : '干净' }}
+        </span>
+      </div>
+      <div class="git-ws-actions">
+        <button
+          type="button"
+          class="oi-chip-btn"
+          :disabled="gitLoading"
+          title="刷新 Git 状态"
+          @click="refreshGitStatus"
+        >
+          {{ gitLoading ? '刷新中' : '同步' }}
+        </button>
+        <button
+          type="button"
+          class="oi-chip-btn is-accent"
+          title="查看统一 Diff 并提交变更"
+          @click="openGitDiffModal(null)"
+        >
+          Diff / 提交
+        </button>
+      </div>
+    </div>
+
+    <!-- Collapsible Git Changed Files Quick List -->
+    <div v-if="mountedDir && gitStatus.isGitRepo && gitStatus.files.length > 0" class="git-changes-panel">
+      <div class="git-changes-head" @click="gitChangesExpanded = !gitChangesExpanded">
+        <span>{{ gitChangesExpanded ? '▾' : '›' }} 未提交变更 ({{ gitStatus.files.length }})</span>
+        <button
+          type="button"
+          class="git-mini-link"
+          @click.stop="openGitDiffModal(null)"
+        >
+          全部 Diff
+        </button>
+      </div>
+      <div v-if="gitChangesExpanded" class="git-changes-list">
+        <div
+          v-for="gf in gitStatus.files"
+          :key="gf.path"
+          class="git-change-row"
+          :title="`${gf.path} (${gf.status})`"
+          @click="openGitDiffModal(gf.path)"
+        >
+          <span class="git-status-badge" :class="`is-${normalizeGitBadge(gf.status) === '?' ? 'U' : normalizeGitBadge(gf.status)}`">
+            {{ normalizeGitBadge(gf.status) }}
+          </span>
+          <span class="git-change-path">{{ gf.path }}</span>
+          <button
+            type="button"
+            class="git-row-open-btn"
+            title="在编辑器中打开"
+            @click.stop="openGitFileInEditor(gf.path)"
+          >
+            打开
+          </button>
+        </div>
       </div>
     </div>
 
@@ -921,5 +1209,585 @@ defineExpose({ scrollToActiveFile });
       :min-width="208"
       @close="closeContextMenu"
     />
+
+    <!-- Unified Git Diff & Commit Modal -->
+    <div
+      v-if="gitModalOpen"
+      class="git-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Git 变更对比与提交"
+      @keydown.esc.prevent="gitModalOpen = false"
+      @mousedown.self="gitModalOpen = false"
+    >
+      <div class="git-modal">
+        <header class="git-modal-header">
+          <div class="git-modal-title-group">
+            <span class="git-modal-title">Git 变更对比与提交</span>
+            <span class="git-branch-pill">⎇ {{ gitStatus.branch || 'HEAD' }}</span>
+            <span class="git-modal-count">{{ gitStatus.files.length }} 个变更文件</span>
+          </div>
+          <div class="git-modal-head-ops">
+            <button type="button" class="git-m-btn" @click="refreshGitStatus(); loadGitDiff(gitDiffTargetFile)">
+              刷新
+            </button>
+            <button type="button" class="git-m-close" aria-label="关闭" @click="gitModalOpen = false">
+              ×
+            </button>
+          </div>
+        </header>
+
+        <div class="git-modal-body">
+          <aside class="git-file-sidebar">
+            <button
+              type="button"
+              class="git-side-item"
+              :class="{ active: gitDiffTargetFile === null }"
+              @click="loadGitDiff(null)"
+            >
+              <span>全部变更文件</span>
+              <span class="git-side-count">{{ gitStatus.files.length }}</span>
+            </button>
+            <div v-if="gitStatus.files.length === 0" class="git-side-empty">
+              当前工作区无未提交修改
+            </div>
+            <div
+              v-for="gf in gitStatus.files"
+              :key="gf.path"
+              class="git-side-file-row"
+              :class="{ active: gitDiffTargetFile === gf.path }"
+              @click="loadGitDiff(gf.path)"
+            >
+              <input
+                v-model="gitSelectedFiles[gf.path]"
+                type="checkbox"
+                @click.stop
+              />
+              <span
+                class="git-status-badge"
+                :class="`is-${normalizeGitBadge(gf.status) === '?' ? 'U' : normalizeGitBadge(gf.status)}`"
+              >
+                {{ normalizeGitBadge(gf.status) }}
+              </span>
+              <span class="git-side-path" :title="gf.path">{{ gf.path }}</span>
+            </div>
+          </aside>
+
+          <section class="git-diff-viewer">
+            <div class="git-diff-bar">
+              <span>{{ gitDiffTargetFile ? `Diff: ${gitDiffTargetFile}` : '统一 Diff 视图（全部变更）' }}</span>
+            </div>
+            <div v-if="gitDiffLoading" class="git-diff-empty">正在读取 Git Diff...</div>
+            <div v-else-if="gitDiffLines.length === 0" class="git-diff-empty">
+              暂无差异内容（新建未跟踪文件提交后将自动纳入版本记录）
+            </div>
+            <div v-else class="git-diff-scroll">
+              <div
+                v-for="dl in gitDiffLines"
+                :key="dl.idx"
+                class="git-diff-line"
+                :class="`is-${dl.kind}`"
+              >
+                {{ dl.text || ' ' }}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <footer class="git-modal-footer">
+          <div v-if="gitFeedback" class="git-feedback" :class="`is-${gitFeedback.kind}`">
+            {{ gitFeedback.text }}
+          </div>
+          <div class="git-commit-row">
+            <input
+              v-model="gitCommitMessage"
+              class="git-commit-input"
+              placeholder="输入 Commit Message，例如：feat: 新增月度对账报表 SQL 脚本"
+              @keydown.ctrl.enter.prevent="submitGitCommit"
+              @keydown.meta.enter.prevent="submitGitCommit"
+            />
+            <button
+              type="button"
+              class="git-m-btn primary"
+              :disabled="gitCommitting || !gitCommitMessage.trim()"
+              @click="submitGitCommit"
+            >
+              {{ gitCommitting ? '提交中...' : `一键提交 (${selectedGitFilePaths.length})` }}
+            </button>
+          </div>
+        </footer>
+      </div>
+    </div>
   </div>
 </template>
+
+<style scoped>
+.git-ws-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised, var(--bg-chrome));
+  font-size: 11px;
+}
+
+.git-ws-left,
+.git-ws-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.git-branch-pill {
+  max-width: 115px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.git-sync-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.git-dirty-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--test-bg);
+  color: var(--test);
+  font-weight: 600;
+  font-size: 10.5px;
+}
+
+.git-dirty-pill.clean {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.git-changes-panel {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface, var(--bg-island));
+}
+
+.git-changes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.git-mini-link {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.git-changes-list {
+  max-height: 116px;
+  overflow-y: auto;
+  padding: 0 4px 4px;
+}
+
+.git-change-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 11.5px;
+}
+
+.git-change-row:hover {
+  background: var(--bg-hover);
+}
+
+.git-change-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.git-row-open-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.git-change-row:hover .git-row-open-btn {
+  opacity: 1;
+}
+
+.git-row-open-btn:hover {
+  color: var(--accent);
+}
+
+.git-status-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.git-status-badge.is-M,
+.git-status-badge.is-R {
+  background: var(--test-bg);
+  color: var(--test);
+}
+
+.git-status-badge.is-A,
+.git-status-badge.is-U {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.git-status-badge.is-D {
+  background: var(--prod-bg);
+  color: var(--prod);
+}
+
+/* Inline Git status markers injected onto FileTreeNode rows via data-git-status */
+:deep(.tree-row[data-git-status='M'] .tree-label) {
+  color: var(--test);
+}
+
+:deep(.tree-row[data-git-status='A'] .tree-label),
+:deep(.tree-row[data-git-status='?'] .tree-label) {
+  color: var(--dev);
+}
+
+:deep(.tree-row[data-git-status='D'] .tree-label) {
+  color: var(--prod);
+  text-decoration: line-through;
+}
+
+:deep(.tree-row[data-git-status])::after {
+  content: attr(data-git-status);
+  margin-left: auto;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--bg-control);
+  color: var(--text-secondary);
+}
+
+:deep(.tree-row[data-git-status='M'])::after {
+  background: var(--test-bg);
+  color: var(--test);
+}
+
+:deep(.tree-row[data-git-status='A'])::after,
+:deep(.tree-row[data-git-status='?'])::after {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+:deep(.tree-row[data-git-status='D'])::after {
+  background: var(--prod-bg);
+  color: var(--prod);
+}
+
+/* Unified Git Diff & Commit Modal */
+.git-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 125;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 14, 22, 0.5);
+  padding: 18px;
+}
+
+.git-modal {
+  width: min(980px, 94vw);
+  height: min(680px, 86vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--bg-popup, var(--bg-island));
+  border: 1px solid var(--border-popup, var(--border));
+  box-shadow: var(--shadow-sheet);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.git-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised, var(--bg-chrome));
+}
+
+.git-modal-title-group,
+.git-modal-head-ops {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.git-modal-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.git-modal-count {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.git-m-close {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 17px;
+  cursor: pointer;
+}
+
+.git-m-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.git-modal-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+}
+
+.git-file-sidebar {
+  border-right: 1px solid var(--border);
+  background: var(--bg-raised);
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.git-side-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.git-side-item.active,
+.git-side-file-row.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.git-side-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.git-side-empty {
+  padding: 14px 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.git-side-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.git-side-file-row:hover {
+  background: var(--bg-hover);
+}
+
+.git-side-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.git-diff-viewer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-editor);
+}
+
+.git-diff-bar {
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.git-diff-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.git-diff-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.git-diff-line {
+  padding: 0 12px;
+  white-space: pre;
+}
+
+.git-diff-line.is-meta {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.git-diff-line.is-hunk {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.git-diff-line.is-add {
+  background: color-mix(in srgb, var(--dev) 14%, transparent);
+  color: var(--dev);
+}
+
+.git-diff-line.is-del {
+  background: color-mix(in srgb, var(--prod) 14%, transparent);
+  color: var(--prod);
+}
+
+.git-modal-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-raised, var(--bg-chrome));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-feedback {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.git-feedback.is-ok {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.git-feedback.is-err {
+  background: var(--prod-bg);
+  color: var(--prod);
+}
+
+.git-commit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.git-commit-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-input, var(--bg-editor));
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.git-commit-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.git-m-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-surface, var(--bg-island));
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.git-m-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.git-m-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+</style>

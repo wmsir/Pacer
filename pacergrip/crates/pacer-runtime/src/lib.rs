@@ -9,6 +9,7 @@ pub mod mcp_server;
 #[cfg(feature = "pacer-extension")]
 pub mod pacer_server;
 pub mod studio_features;
+pub mod studio_power;
 pub mod updater;
 
 pub use approval::{
@@ -23,4 +24,13 @@ pub use commands::{AppState, EventSink};
 pub use pacer_drivers::ensure_tls_provider;
 pub use studio_features::{
     CellEditDelta, CommitConflict, CommitOutcome, ResultBatch, VaultLockResult, IO_PROGRESS_EVENT,
+};
+pub use studio_power::{
+    ai_sql_assist, automation_delete_task, automation_list_tasks, automation_run_task,
+    automation_save_task, duckdb_query_local_file, enhanced_sql_dump, enhanced_sql_restore,
+    es_query_endpoint, execute_db_privilege_sql, find_in_database, git_workspace_commit,
+    git_workspace_diff, git_workspace_status, list_db_objects_extra, list_db_users,
+    mock_data_insert, mongo_aggregate, mongo_find_documents, mongo_list_collections,
+    mongo_list_indexes, mongo_mutate_document, parse_local_ssh_config, read_large_file_slice,
+    server_monitor_snapshot, streaming_data_diff, whole_db_schema_diff,
 };

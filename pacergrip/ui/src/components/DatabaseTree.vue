@@ -1,15 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import {
   getLocalDriverBadgeInfo,
   isHybridServerProxyProfile,
+  isNativeRuntime,
   isPacerManagedProfile,
   isServerProxiedProfile,
+  listDbObjectsExtra,
+  listRoutines,
   normalizeLocalDbType,
   type ColumnMeta,
   type ConnectionProfile,
   type DatabaseMeta,
+  type DbExtraObjectsDto,
   type ForeignKeyMeta,
   type IndexMeta,
   type RoutineMeta,
@@ -18,6 +22,12 @@ import {
 } from '../api/ipc';
 import { buildRedisNamespaceTree, type RedisNamespaceNode } from '../utils/commercialTools';
 import { isViewTableType } from '../utils/sqlTools';
+import {
+  buildDbObjectDragPayload,
+  buildRoutineCallTemplate,
+  formatApproxRowCount,
+  resolveProfileColorTag,
+} from '../utils/erdForwardDdl';
 import IdeIcon from './IdeIcon.vue';
 import ActionMenu, { type ActionMenuEntry } from './ActionMenu.vue';
 
@@ -48,6 +58,7 @@ const props = defineProps<{
   indexesByKey: Record<string, IndexMeta[]>;
   foreignKeysByKey?: Record<string, ForeignKeyMeta[]>;
   routinesByKey?: Record<string, RoutineMeta[]>;
+  extraObjectsByKey?: Record<string, DbExtraObjectsDto>;
   expandedProfiles: Record<string, boolean>;
   expandedDatabases: Record<string, boolean>;
   expandedTables: Record<string, boolean>;
@@ -111,7 +122,24 @@ const emit = defineEmits<{
   (e: 'open-data-diff', profile: ConnectionProfile, dbName: string, tableName: string): void;
   (e: 'open-data-transfer', profile: ConnectionProfile, dbName: string, tableName?: string): void;
   (e: 'open-data-dict', profile: ConnectionProfile, dbName: string, tableName?: string): void;
+  (e: 'open-find-in-db', profile: ConnectionProfile, dbName: string): void;
+  (e: 'open-whole-db-diff', profile: ConnectionProfile, dbName?: string): void;
+  (e: 'open-user-privileges', profile: ConnectionProfile, dbName?: string): void;
+  (e: 'open-backup-restore', profile: ConnectionProfile, dbName: string): void;
+  (e: 'open-mock-data', profile: ConnectionProfile, dbName: string, tableName?: string): void;
   (e: 'inspect-routine', profile: ConnectionProfile, dbName: string, routine: RoutineMeta): void;
+  (e: 'call-routine', profile: ConnectionProfile, dbName: string, routine: RoutineMeta, sql: string): void;
+  (
+    e: 'inspect-extra-object',
+    payload: {
+      profile: ConnectionProfile;
+      dbName: string;
+      kind: 'trigger' | 'event' | 'sequence' | 'partition';
+      name: string;
+      definition?: string | null;
+      tableName?: string;
+    },
+  ): void;
   (e: 'dump-sql', profile: ConnectionProfile, dbName: string, tableNames: string[] | null, includeData: boolean): void;
   (e: 'run-sql-file', profile: ConnectionProfile, dbName: string): void;
   (e: 'open-redis-new-key', profile: ConnectionProfile, dbName: string): void;
@@ -175,12 +203,212 @@ const visibleTableLimitByDb = ref<Record<string, number>>({});
 const expandedTablesGroup = ref<Record<string, boolean>>({});
 const expandedViewsGroup = ref<Record<string, boolean>>({});
 const expandedRoutinesGroup = ref<Record<string, boolean>>({});
+const expandedTriggersGroup = ref<Record<string, boolean>>({});
+const expandedEventsGroup = ref<Record<string, boolean>>({});
+const expandedSequencesGroup = ref<Record<string, boolean>>({});
+const expandedPartitionsGroup = ref<Record<string, boolean>>({});
 const expandedRedisFolders = ref<Record<string, boolean>>({});
+const localExtraObjectsByKey = reactive<Record<string, DbExtraObjectsDto>>({});
+const localRoutinesByKey = reactive<Record<string, RoutineMeta[]>>({});
+const extraFetchInFlight = new Set<string>();
 const redisTreeMode = ref(true);
 const redisDelimiter = ref(':');
 const selectedNodeKey = ref('');
 const favoritesCollapsed = ref(false);
 const moreMenuOpen = ref(false);
+
+function profileEngineKey(profile: ConnectionProfile): string {
+  if (typeof profile.dbType === 'string') return profile.dbType;
+  return Object.values(profile.dbType)[0] ?? 'mysql';
+}
+
+function profileColorTag(profile: ConnectionProfile): string | null {
+  return resolveProfileColorTag(
+    profile as ConnectionProfile & { colorTag?: string | null },
+  );
+}
+
+async function ensureDbExtraLoaded(profileId: string, dbName: string, force = false) {
+  const key = `${profileId}:${dbName}`;
+  const prof = profileByIdMap.value.get(profileId);
+  if (!prof || isRedisProfile(prof) || !isNativeRuntime()) return;
+  if (!force && (props.extraObjectsByKey?.[key] || localExtraObjectsByKey[key])) return;
+  if (extraFetchInFlight.has(key)) return;
+  extraFetchInFlight.add(key);
+  try {
+    const [extra, routines] = await Promise.all([
+      listDbObjectsExtra(profileId, dbName).catch(() => null),
+      !(props.routinesByKey?.[key]?.length)
+        ? listRoutines(profileId, dbName).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    if (extra) localExtraObjectsByKey[key] = extra;
+    if (routines) localRoutinesByKey[key] = routines;
+  } finally {
+    extraFetchInFlight.delete(key);
+  }
+}
+
+watch(
+  () => Object.keys(props.expandedDatabases).filter((k) => props.expandedDatabases[k]),
+  (expandedKeys) => {
+    for (const key of expandedKeys) {
+      const sep = key.indexOf(':');
+      if (sep < 0) continue;
+      const profileId = key.slice(0, sep);
+      const dbName = key.slice(sep + 1);
+      void ensureDbExtraLoaded(profileId, dbName, false);
+    }
+  },
+  { immediate: true },
+);
+
+function extraObjectsForDb(profileId: string, dbName: string): DbExtraObjectsDto | null {
+  const key = `${profileId}:${dbName}`;
+  return props.extraObjectsByKey?.[key] ?? localExtraObjectsByKey[key] ?? null;
+}
+
+function tableStatsFor(profileId: string, dbName: string, tableName: string) {
+  const extra = extraObjectsForDb(profileId, dbName);
+  if (!extra?.tableStats) return null;
+  return extra.tableStats[tableName] ?? extra.tableStats[tableName.toLowerCase()] ?? null;
+}
+
+function tableDisplayComment(profileId: string, dbName: string, tbl: TableMeta): string {
+  return tbl.comment || tableStatsFor(profileId, dbName, tbl.name)?.comment || '';
+}
+
+function tableDisplayRows(profileId: string, dbName: string, tbl: TableMeta): string {
+  const rows = tbl.estimatedRows ?? tableStatsFor(profileId, dbName, tbl.name)?.approxRows ?? null;
+  return formatApproxRowCount(rows);
+}
+
+function routinesOnlyForDb(profileId: string, dbName: string): RoutineMeta[] {
+  const key = `${profileId}:${dbName}`;
+  const raw = props.routinesByKey?.[key] ?? localRoutinesByKey[key] ?? [];
+  const q = debouncedSearch.value.trim().toLowerCase();
+  return raw.filter((r) => {
+    if (r.kind.toUpperCase().includes('TRIGGER')) return false;
+    if (q && !r.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+interface TreeTriggerItem {
+  name: string;
+  tableName: string;
+  timing: string;
+  event: string;
+  definition?: string | null;
+}
+
+function triggersForDb(profileId: string, dbName: string): TreeTriggerItem[] {
+  const key = `${profileId}:${dbName}`;
+  const extra = extraObjectsForDb(profileId, dbName);
+  const out: TreeTriggerItem[] = [];
+  const seen = new Set<string>();
+  const q = debouncedSearch.value.trim().toLowerCase();
+
+  for (const tr of extra?.triggers ?? []) {
+    const low = tr.name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (q && !low.includes(q) && !tr.tableName.toLowerCase().includes(q)) continue;
+    out.push(tr);
+  }
+  const routines = props.routinesByKey?.[key] ?? localRoutinesByKey[key] ?? [];
+  for (const rt of routines) {
+    if (!rt.kind.toUpperCase().includes('TRIGGER')) continue;
+    const low = rt.name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (q && !low.includes(q)) continue;
+    out.push({
+      name: rt.name,
+      tableName: '',
+      timing: 'TRIGGER',
+      event: '',
+      definition: rt.definition,
+    });
+  }
+  return out;
+}
+
+function eventsForDb(profileId: string, dbName: string) {
+  const extra = extraObjectsForDb(profileId, dbName);
+  const q = debouncedSearch.value.trim().toLowerCase();
+  return (extra?.events ?? []).filter((e) => !q || e.name.toLowerCase().includes(q));
+}
+
+function sequencesForDb(profileId: string, dbName: string) {
+  const extra = extraObjectsForDb(profileId, dbName);
+  const q = debouncedSearch.value.trim().toLowerCase();
+  return (extra?.sequences ?? []).filter((s) => !q || s.name.toLowerCase().includes(q));
+}
+
+function partitionsForDb(profileId: string, dbName: string) {
+  const extra = extraObjectsForDb(profileId, dbName);
+  const q = debouncedSearch.value.trim().toLowerCase();
+  return (extra?.partitions ?? []).filter(
+    (pt) =>
+      !q ||
+      pt.partitionName.toLowerCase().includes(q) ||
+      pt.tableName.toLowerCase().includes(q),
+  );
+}
+
+function onDragTableStart(
+  ev: DragEvent,
+  profile: ConnectionProfile,
+  dbName: string,
+  tableName: string,
+) {
+  if (!ev.dataTransfer) return;
+  const payload = buildDbObjectDragPayload({
+    kind: 'table',
+    table: tableName,
+    dbName,
+    engineKey: profileEngineKey(profile),
+  });
+  ev.dataTransfer.setData(payload.mime, payload.json);
+  ev.dataTransfer.setData('text/plain', payload.plainText);
+  ev.dataTransfer.effectAllowed = 'copy';
+}
+
+function onDragColumnStart(
+  ev: DragEvent,
+  profile: ConnectionProfile,
+  dbName: string,
+  tableName: string,
+  columnName: string,
+) {
+  if (!ev.dataTransfer) return;
+  const payload = buildDbObjectDragPayload({
+    kind: 'column',
+    table: tableName,
+    column: columnName,
+    dbName,
+    engineKey: profileEngineKey(profile),
+  });
+  ev.dataTransfer.setData(payload.mime, payload.json);
+  ev.dataTransfer.setData('text/plain', payload.plainText);
+  ev.dataTransfer.effectAllowed = 'copy';
+}
+
+function emitCallRoutineTemplate(
+  profile: ConnectionProfile,
+  dbName: string,
+  routine: RoutineMeta,
+) {
+  const sql = buildRoutineCallTemplate({
+    name: routine.name,
+    kind: routine.kind,
+    dbName,
+    engineKey: profileEngineKey(profile),
+    definition: routine.definition,
+  });
+  emit('call-routine', profile, dbName, routine, sql);
+}
 
 function tableLimitForDb(dbKey: string): number {
   return visibleTableLimitByDb.value[dbKey] ?? TABLE_PAGE_STEP;
@@ -278,13 +506,29 @@ const ctxMenu = ref<{
   visible: boolean;
   x: number;
   y: number;
-  kind: 'project' | 'profile' | 'database' | 'tables-group' | 'views-group' | 'table' | 'redis-folder';
+  kind:
+    | 'project'
+    | 'profile'
+    | 'database'
+    | 'tables-group'
+    | 'views-group'
+    | 'table'
+    | 'redis-folder'
+    | 'routine'
+    | 'extra-object';
   project?: WorkspaceProject;
   profile?: ConnectionProfile;
   dbName?: string;
   tableName?: string;
   isView?: boolean;
   redisPrefix?: string;
+  routine?: RoutineMeta;
+  extraObj?: {
+    kind: 'trigger' | 'event' | 'sequence' | 'partition';
+    name: string;
+    definition?: string | null;
+    tableName?: string;
+  };
 }>({
   visible: false,
   x: 0,
@@ -438,8 +682,20 @@ function filterViewTables(profileId: string, dbName: string): TableMeta[] {
 
 function visibleBaseTables(profileId: string, dbName: string): TableMeta[] {
   const list = filterBaseTables(profileId, dbName);
+  // Pin favorited tables at the top while keeping relative order within each bucket
+  const pinned: TableMeta[] = [];
+  const rest: TableMeta[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const tbl = list[i];
+    if (isFavorited(profileId, dbName, tbl.name)) {
+      pinned.push(tbl);
+    } else {
+      rest.push(tbl);
+    }
+  }
+  const ordered = pinned.length > 0 ? [...pinned, ...rest] : list;
   const limit = tableLimitForDb(`${profileId}:${dbName}`);
-  return list.length > limit ? list.slice(0, limit) : list;
+  return ordered.length > limit ? ordered.slice(0, limit) : ordered;
 }
 
 function isSqliteProfile(profile?: ConnectionProfile | null): boolean {
@@ -559,6 +815,49 @@ function openRedisFolderContext(
     profile,
     dbName,
     redisPrefix: prefix,
+  };
+}
+
+function openRoutineContext(
+  ev: MouseEvent,
+  profile: ConnectionProfile,
+  dbName: string,
+  routine: RoutineMeta,
+) {
+  ev.preventDefault();
+  const pos = clampContextPos(ev, 180);
+  ctxMenu.value = {
+    visible: true,
+    x: pos.x,
+    y: pos.y,
+    kind: 'routine',
+    profile,
+    dbName,
+    routine,
+  };
+}
+
+function openExtraObjectContext(
+  ev: MouseEvent,
+  profile: ConnectionProfile,
+  dbName: string,
+  extraObj: {
+    kind: 'trigger' | 'event' | 'sequence' | 'partition';
+    name: string;
+    definition?: string | null;
+    tableName?: string;
+  },
+) {
+  ev.preventDefault();
+  const pos = clampContextPos(ev, 160);
+  ctxMenu.value = {
+    visible: true,
+    x: pos.x,
+    y: pos.y,
+    kind: 'extra-object',
+    profile,
+    dbName,
+    extraObj,
   };
 }
 
@@ -889,6 +1188,12 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
             >
               <span class="tree-chevron">{{ expandedProfiles[p.id] ? '▾' : '›' }}</span>
               <span
+                v-if="profileColorTag(p)"
+                class="profile-color-tag-dot"
+                :style="{ background: profileColorTag(p) ?? undefined }"
+                :title="`自定义色标: ${profileColorTag(p)}`"
+              />
+              <span
                 class="conn-status-dot"
                 :class="connStatusClass(p.id)"
                 :title="connStatusTitle(p)"
@@ -999,8 +1304,11 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                   <span class="tree-hover-actions" @click.stop>
                     <button
                       class="icon-btn compact"
-                      title="刷新此库表列表"
-                      @click="emit('refresh-database', p, db.name)"
+                      title="刷新此库表与对象列表"
+                      @click="
+                        emit('refresh-database', p, db.name);
+                        ensureDbExtraLoaded(p.id, db.name, true);
+                      "
                     >
                       刷新
                     </button>
@@ -1127,8 +1435,22 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                           <div
                             class="tree-row"
                             style="padding-left: 58px"
-                            :class="{ selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}` }"
-                            :title="tbl.comment ? `${tbl.name} — ${tbl.comment}` : tbl.name"
+                            :class="{
+                              selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}`,
+                              'tree-row-pinned': isFavorited(p.id, db.name, tbl.name),
+                            }"
+                            :draggable="!isRedisProfile(p)"
+                            :title="
+                              [
+                                tbl.name,
+                                tableDisplayComment(p.id, db.name, tbl),
+                                tableDisplayRows(p.id, db.name, tbl) ? `估算行数: ${tableDisplayRows(p.id, db.name, tbl)}` : '',
+                                !isRedisProfile(p) ? '可拖拽到 SQL 编辑器插入表名（按住 Shift 插入 SELECT *）' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')
+                            "
+                            @dragstart="!isRedisProfile(p) && onDragTableStart($event, p, db.name, tbl.name)"
                             @click="
                               selectedNodeKey = `t:${p.id}:${db.name}:${tbl.name}`;
                               emit('select-table', p, db.name, tbl.name);
@@ -1140,13 +1462,27 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                             <span class="tree-chevron">
                               {{ expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? '▾' : '›' }}
                             </span>
+                            <button
+                              type="button"
+                              class="tree-star-btn"
+                              :class="{ active: isFavorited(p.id, db.name, tbl.name) }"
+                              :title="isFavorited(p.id, db.name, tbl.name) ? '取消置顶收藏' : '星标置顶收藏'"
+                              @click.stop="emit('toggle-favorite', p, db.name, tbl.name)"
+                            >
+                              {{ isFavorited(p.id, db.name, tbl.name) ? '★' : '☆' }}
+                            </button>
                             <span class="tree-label">{{ tbl.name }}</span>
-                            <span v-if="tbl.comment && !isRedisProfile(p)" class="tree-col-comment">{{ tbl.comment }}</span>
+                            <span
+                              v-if="tableDisplayComment(p.id, db.name, tbl) && !isRedisProfile(p)"
+                              class="tree-col-comment"
+                            >
+                              {{ tableDisplayComment(p.id, db.name, tbl) }}
+                            </span>
                             <span class="tree-meta">
                               {{
                                 isRedisProfile(p)
                                   ? [tbl.tableType, tbl.engine].filter(Boolean).join(' · ')
-                                  : (tbl.estimatedRows ?? '')
+                                  : tableDisplayRows(p.id, db.name, tbl)
                               }}
                             </span>
                             <span class="tree-hover-actions" @click.stop>
@@ -1174,7 +1510,9 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                               :key="col.name"
                               class="tree-row"
                               style="padding-left: 76px"
-                              :title="[col.name, col.dataType, col.isPrimaryKey ? 'PK' : '', col.nullable ? 'NULL' : 'NOT NULL', col.comment ? `注释: ${col.comment}` : '', '双击复制字段名'].filter(Boolean).join('\n')"
+                              :draggable="!isRedisProfile(p)"
+                              :title="[col.name, col.dataType, col.isPrimaryKey ? 'PK' : '', col.nullable ? 'NULL' : 'NOT NULL', col.comment ? `注释: ${col.comment}` : '', '双击复制 · 拖拽插入到 SQL 编辑器'].filter(Boolean).join('\n')"
+                              @dragstart="!isRedisProfile(p) && onDragColumnStart($event, p, db.name, tbl.name, col.name)"
                               @dblclick="emit('copy-text', col.name)"
                             >
                               <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
@@ -1265,7 +1603,9 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                             class="tree-row tree-row-view"
                             style="padding-left: 58px"
                             :class="{ selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}` }"
-                            :title="`${tbl.name}（${isMaterializedView(tbl) ? '物化视图' : '视图'} · 只读不可修改数据）${tbl.comment ? ` — ${tbl.comment}` : ''}`"
+                            draggable="true"
+                            :title="`${tbl.name}（${isMaterializedView(tbl) ? '物化视图' : '视图'} · 只读 · 可拖拽到编辑器）${tbl.comment ? ` — ${tbl.comment}` : ''}`"
+                            @dragstart="onDragTableStart($event, p, db.name, tbl.name)"
                             @click="
                               selectedNodeKey = `t:${p.id}:${db.name}:${tbl.name}`;
                               emit('select-table', p, db.name, tbl.name);
@@ -1306,6 +1646,9 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                               :key="col.name"
                               class="tree-row"
                               style="padding-left: 76px"
+                              draggable="true"
+                              title="双击复制 · 拖拽插入到 SQL 编辑器"
+                              @dragstart="onDragColumnStart($event, p, db.name, tbl.name, col.name)"
                               @dblclick="emit('copy-text', col.name)"
                             >
                               <span class="tree-label">{{ col.name }}</span>
@@ -1317,11 +1660,11 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                     </div>
                   </template>
 
-                  <!-- Routines / Functions / Triggers Group -->
+                  <!-- Stored Procedures & Functions Group -->
                   <div
                     v-if="
                       !isRedisProfile(p) &&
-                      (routinesByKey?.[`${p.id}:${db.name}`]?.length ?? 0) > 0
+                      routinesOnlyForDb(p.id, db.name).length > 0
                     "
                   >
                     <div
@@ -1333,21 +1676,221 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                         {{ expandedRoutinesGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
                       </span>
                       <span class="tree-label">
-                        过程 / 函数 / 触发器 ({{ routinesByKey?.[`${p.id}:${db.name}`]?.length ?? 0 }})
+                        存储过程 &amp; 函数 ({{ routinesOnlyForDb(p.id, db.name).length }})
                       </span>
                     </div>
                     <div v-if="expandedRoutinesGroup[`${p.id}:${db.name}`]">
                       <div
-                        v-for="rt in routinesByKey?.[`${p.id}:${db.name}`] ?? []"
+                        v-for="rt in routinesOnlyForDb(p.id, db.name)"
                         :key="`rt-${rt.kind}-${rt.name}`"
                         class="tree-row"
                         style="padding-left: 66px"
-                        :title="`${rt.kind}: ${rt.name}${rt.comment ? ` — ${rt.comment}` : ''}`"
+                        :title="`${rt.kind}: ${rt.name}${rt.comment ? ` — ${rt.comment}` : ''}（右键可直接生成调用/填参执行模板）`"
                         @click="emit('inspect-routine', p, db.name, rt)"
+                        @contextmenu="openRoutineContext($event, p, db.name, rt)"
                       >
                         <span class="tree-routine-tag">{{ rt.kind.slice(0, 4) }}</span>
                         <span class="tree-label">{{ rt.name }}</span>
                         <span class="tree-meta">{{ rt.returnType || '' }}</span>
+                        <span class="tree-hover-actions" @click.stop>
+                          <button
+                            class="icon-btn compact"
+                            title="生成调用 / 填参执行模板"
+                            @click="emitCallRoutineTemplate(p, db.name, rt)"
+                          >
+                            调用
+                          </button>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Triggers Group -->
+                  <div
+                    v-if="!isRedisProfile(p) && triggersForDb(p.id, db.name).length > 0"
+                  >
+                    <div
+                      class="tree-row tree-group-row"
+                      style="padding-left: 46px"
+                      @click="expandedTriggersGroup[`${p.id}:${db.name}`] = !expandedTriggersGroup[`${p.id}:${db.name}`]"
+                    >
+                      <span class="tree-chevron">
+                        {{ expandedTriggersGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
+                      </span>
+                      <span class="tree-label">
+                        触发器 ({{ triggersForDb(p.id, db.name).length }})
+                      </span>
+                    </div>
+                    <div v-if="expandedTriggersGroup[`${p.id}:${db.name}`]">
+                      <div
+                        v-for="tr in triggersForDb(p.id, db.name)"
+                        :key="`tr-${tr.name}`"
+                        class="tree-row"
+                        style="padding-left: 66px"
+                        :title="`触发器 ${tr.name} (${tr.timing} ${tr.event}${tr.tableName ? ` ON ${tr.tableName}` : ''})`"
+                        @click="
+                          emit('inspect-extra-object', {
+                            profile: p,
+                            dbName: db.name,
+                            kind: 'trigger',
+                            name: tr.name,
+                            definition: tr.definition,
+                            tableName: tr.tableName,
+                          })
+                        "
+                        @contextmenu="
+                          openExtraObjectContext($event, p, db.name, {
+                            kind: 'trigger',
+                            name: tr.name,
+                            definition: tr.definition,
+                            tableName: tr.tableName,
+                          })
+                        "
+                      >
+                        <span class="tree-extra-tag trg">TRG</span>
+                        <span class="tree-label">{{ tr.name }}</span>
+                        <span class="tree-meta">{{ tr.tableName || `${tr.timing} ${tr.event}`.trim() }}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Scheduled Events Group -->
+                  <div
+                    v-if="!isRedisProfile(p) && eventsForDb(p.id, db.name).length > 0"
+                  >
+                    <div
+                      class="tree-row tree-group-row"
+                      style="padding-left: 46px"
+                      @click="expandedEventsGroup[`${p.id}:${db.name}`] = !expandedEventsGroup[`${p.id}:${db.name}`]"
+                    >
+                      <span class="tree-chevron">
+                        {{ expandedEventsGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
+                      </span>
+                      <span class="tree-label">
+                        定时事件 ({{ eventsForDb(p.id, db.name).length }})
+                      </span>
+                    </div>
+                    <div v-if="expandedEventsGroup[`${p.id}:${db.name}`]">
+                      <div
+                        v-for="ev in eventsForDb(p.id, db.name)"
+                        :key="`ev-${ev.name}`"
+                        class="tree-row"
+                        style="padding-left: 66px"
+                        :title="`定时事件 ${ev.name} · 计划: ${ev.schedule} · 状态: ${ev.status}`"
+                        @click="
+                          emit('inspect-extra-object', {
+                            profile: p,
+                            dbName: db.name,
+                            kind: 'event',
+                            name: ev.name,
+                            definition: ev.definition,
+                          })
+                        "
+                        @contextmenu="
+                          openExtraObjectContext($event, p, db.name, {
+                            kind: 'event',
+                            name: ev.name,
+                            definition: ev.definition,
+                          })
+                        "
+                      >
+                        <span class="tree-extra-tag evt">EVT</span>
+                        <span class="tree-label">{{ ev.name }}</span>
+                        <span class="tree-meta">{{ ev.schedule || ev.status }}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Sequences Group -->
+                  <div
+                    v-if="!isRedisProfile(p) && sequencesForDb(p.id, db.name).length > 0"
+                  >
+                    <div
+                      class="tree-row tree-group-row"
+                      style="padding-left: 46px"
+                      @click="expandedSequencesGroup[`${p.id}:${db.name}`] = !expandedSequencesGroup[`${p.id}:${db.name}`]"
+                    >
+                      <span class="tree-chevron">
+                        {{ expandedSequencesGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
+                      </span>
+                      <span class="tree-label">
+                        序列 ({{ sequencesForDb(p.id, db.name).length }})
+                      </span>
+                    </div>
+                    <div v-if="expandedSequencesGroup[`${p.id}:${db.name}`]">
+                      <div
+                        v-for="sq in sequencesForDb(p.id, db.name)"
+                        :key="`seq-${sq.name}`"
+                        class="tree-row"
+                        style="padding-left: 66px"
+                        :title="`序列 ${sq.name}${sq.currentValue ? ` · 当前值: ${sq.currentValue}` : ''}${sq.incrementBy ? ` · 步长: ${sq.incrementBy}` : ''}`"
+                        @click="
+                          emit('inspect-extra-object', {
+                            profile: p,
+                            dbName: db.name,
+                            kind: 'sequence',
+                            name: sq.name,
+                          })
+                        "
+                        @contextmenu="
+                          openExtraObjectContext($event, p, db.name, {
+                            kind: 'sequence',
+                            name: sq.name,
+                          })
+                        "
+                      >
+                        <span class="tree-extra-tag seq">SEQ</span>
+                        <span class="tree-label">{{ sq.name }}</span>
+                        <span class="tree-meta">{{ sq.currentValue ?? '' }}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Table Partitions Group -->
+                  <div
+                    v-if="!isRedisProfile(p) && partitionsForDb(p.id, db.name).length > 0"
+                  >
+                    <div
+                      class="tree-row tree-group-row"
+                      style="padding-left: 46px"
+                      @click="expandedPartitionsGroup[`${p.id}:${db.name}`] = !expandedPartitionsGroup[`${p.id}:${db.name}`]"
+                    >
+                      <span class="tree-chevron">
+                        {{ expandedPartitionsGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
+                      </span>
+                      <span class="tree-label">
+                        表分区 ({{ partitionsForDb(p.id, db.name).length }})
+                      </span>
+                    </div>
+                    <div v-if="expandedPartitionsGroup[`${p.id}:${db.name}`]">
+                      <div
+                        v-for="pt in partitionsForDb(p.id, db.name)"
+                        :key="`pt-${pt.tableName}-${pt.partitionName}`"
+                        class="tree-row"
+                        style="padding-left: 66px"
+                        :title="`表分区 ${pt.tableName}.${pt.partitionName}${pt.method ? ` (${pt.method})` : ''}`"
+                        @click="
+                          emit('inspect-extra-object', {
+                            profile: p,
+                            dbName: db.name,
+                            kind: 'partition',
+                            name: pt.partitionName,
+                            tableName: pt.tableName,
+                          })
+                        "
+                        @contextmenu="
+                          openExtraObjectContext($event, p, db.name, {
+                            kind: 'partition',
+                            name: pt.partitionName,
+                            tableName: pt.tableName,
+                          })
+                        "
+                      >
+                        <span class="tree-extra-tag part">PRT</span>
+                        <span class="tree-label">{{ pt.tableName }}.{{ pt.partitionName }}</span>
+                        <span class="tree-meta">
+                          {{ [pt.method, formatApproxRowCount(pt.tableRows)].filter(Boolean).join(' · ') }}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1485,6 +2028,14 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         <button class="dropdown-item" @click="emit('open-server-monitor', ctxMenu.profile)">
           <span>服务器监控与活跃会话管理...</span>
         </button>
+        <template v-if="!isRedisProfile(ctxMenu.profile)">
+          <button class="dropdown-item" @click="emit('open-whole-db-diff', ctxMenu.profile)">
+            <span>整库结构对比与同步...</span>
+          </button>
+          <button class="dropdown-item" @click="emit('open-user-privileges', ctxMenu.profile)">
+            <span>可视化用户与权限管理...</span>
+          </button>
+        </template>
         <button class="dropdown-item" @click="emit('edit-profile', ctxMenu.profile)">
           <span>{{ t('btnEdit') }}</span>
         </button>
@@ -1534,6 +2085,13 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         <button class="dropdown-item" @click="emit('open-object-search', ctxMenu.profile, ctxMenu.dbName)">
           <span>{{ isRedisProfile(ctxMenu.profile) ? '按模式检索 Key...' : '在此库中查找表/字段...' }}</span>
         </button>
+        <button
+          v-if="!isRedisProfile(ctxMenu.profile)"
+          class="dropdown-item"
+          @click="emit('open-find-in-db', ctxMenu.profile, ctxMenu.dbName)"
+        >
+          <span>全库按内容查数据（跨表找值）...</span>
+        </button>
         <template v-if="isRedisProfile(ctxMenu.profile)">
           <button class="dropdown-item" @click="emit('open-redis-new-key', ctxMenu.profile, ctxMenu.dbName)">
             <span>可视化新建 Redis Key...</span>
@@ -1554,7 +2112,19 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
             <span>在此实例新建数据库 / Schema...</span>
           </button>
           <button class="dropdown-item" @click="emit('open-er-diagram', ctxMenu.profile, ctxMenu.dbName)">
-            <span>查看数据库 ER 关系图...</span>
+            <span>查看 / 正向建模 ER 关系图...</span>
+          </button>
+          <button class="dropdown-item" @click="emit('open-whole-db-diff', ctxMenu.profile, ctxMenu.dbName)">
+            <span>整库结构对比与同步...</span>
+          </button>
+          <button class="dropdown-item" @click="emit('open-user-privileges', ctxMenu.profile, ctxMenu.dbName)">
+            <span>可视化用户与权限管理...</span>
+          </button>
+          <button class="dropdown-item" @click="emit('open-backup-restore', ctxMenu.profile, ctxMenu.dbName)">
+            <span>可视化备份与还原向导...</span>
+          </button>
+          <button class="dropdown-item" @click="emit('open-mock-data', ctxMenu.profile, ctxMenu.dbName)">
+            <span>批量仿真造数向导...</span>
           </button>
           <button class="dropdown-item" @click="emit('open-data-dict', ctxMenu.profile, ctxMenu.dbName)">
             <span>生成并导出数据字典 (.md / .html)...</span>
@@ -1718,9 +2288,23 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
           <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
+            @click="emit('open-mock-data', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
+          >
+            <span>批量仿真造数向导...</span>
+          </button>
+          <button
+            v-if="!ctxMenu.isView"
+            class="dropdown-item"
+            @click="emit('open-backup-restore', ctxMenu.profile, ctxMenu.dbName)"
+          >
+            <span>备份与还原向导...</span>
+          </button>
+          <button
+            v-if="!ctxMenu.isView"
+            class="dropdown-item"
             @click="emit('gen-mock-data', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>生成 10 行 Mock 测试数据</span>
+            <span>快速生成 10 行测试 INSERT</span>
           </button>
         </template>
         <div class="dropdown-sep" />
@@ -1787,6 +2371,48 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         </button>
       </template>
 
+      <template v-else-if="ctxMenu.kind === 'routine' && ctxMenu.profile && ctxMenu.dbName && ctxMenu.routine">
+        <button
+          class="dropdown-item"
+          @click="emitCallRoutineTemplate(ctxMenu.profile, ctxMenu.dbName, ctxMenu.routine)"
+        >
+          <span>生成调用 / 填参执行模板</span>
+        </button>
+        <button
+          class="dropdown-item"
+          @click="emit('inspect-routine', ctxMenu.profile, ctxMenu.dbName, ctxMenu.routine)"
+        >
+          <span>查看定义源码 (DDL)</span>
+        </button>
+        <button
+          class="dropdown-item"
+          @click="emit('copy-text', ctxMenu.routine.name)"
+        >
+          <span>复制名称 ({{ ctxMenu.routine.name }})</span>
+        </button>
+      </template>
+
+      <template v-else-if="ctxMenu.kind === 'extra-object' && ctxMenu.profile && ctxMenu.dbName && ctxMenu.extraObj">
+        <button
+          class="dropdown-item"
+          @click="
+            emit('inspect-extra-object', {
+              profile: ctxMenu.profile,
+              dbName: ctxMenu.dbName,
+              ...ctxMenu.extraObj,
+            })
+          "
+        >
+          <span>查看对象详情 / 定义</span>
+        </button>
+        <button
+          class="dropdown-item"
+          @click="emit('copy-text', ctxMenu.extraObj.name)"
+        >
+          <span>复制对象名称 ({{ ctxMenu.extraObj.name }})</span>
+        </button>
+      </template>
+
       <template v-else-if="ctxMenu.kind === 'redis-folder' && ctxMenu.profile && ctxMenu.dbName && ctxMenu.redisPrefix">
         <button
           class="dropdown-item"
@@ -1827,3 +2453,69 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.profile-color-tag-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.16);
+}
+
+.tree-star-btn {
+  background: transparent;
+  border: none;
+  padding: 0 2px;
+  margin-right: 1px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-faint);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, color 0.12s ease;
+  flex-shrink: 0;
+}
+
+.tree-row:hover .tree-star-btn,
+.tree-star-btn.active {
+  opacity: 1;
+}
+
+.tree-star-btn.active {
+  color: var(--test);
+}
+
+.tree-row-pinned {
+  font-weight: 500;
+}
+
+.tree-extra-tag {
+  font-size: 9px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.tree-extra-tag.trg {
+  background: var(--test-bg);
+  color: var(--test);
+}
+
+.tree-extra-tag.evt {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tree-extra-tag.seq {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.tree-extra-tag.part {
+  background: var(--bg-control);
+  color: var(--text-secondary);
+}
+</style>

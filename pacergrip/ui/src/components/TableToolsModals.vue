@@ -14,14 +14,26 @@ import {
   buildCreateViewSql,
   buildRenameTableSql,
   downloadTextFile,
-  generateCreateTableDdl,
   generateEntityCode,
   getEngineDisplayName,
   parseImportData,
-  type CreateTableColumnDraft,
-  type CreateTableIndexDraft,
   type EntityCodeLang,
 } from '../utils/sqlTools';
+import {
+  buildFullCreateTableDdl,
+  splitDdlStatements,
+  type DesignerCheckSpec,
+  type DesignerColumnSpec,
+  type DesignerForeignKeySpec,
+  type DesignerIndexKind,
+  type DesignerIndexMethod,
+  type DesignerIndexSpec,
+  type DesignerPartitionMethod,
+  type DesignerPartitionSpec,
+  type DesignerTableOptions,
+  type DesignerTriggerSpec,
+  type FkCascadeAction,
+} from '../utils/erdForwardDdl';
 
 export type ActiveToolModalKind =
   | 'none'
@@ -49,6 +61,7 @@ export interface DbToolContext {
   engineKey: string;
   dbName: string;
   availableDatabases?: string[];
+  availableTables?: string[];
 }
 
 const props = defineProps<{
@@ -323,12 +336,39 @@ function downloadGeneratedCode() {
   emit('notify', `已导出 ${generatedEntity.value.filename}`);
 }
 
-// ==================== 3. Visual Create Table Designer ====================
+// ==================== 3. Visual Create Table Full Designer (7 Tabs) ====================
+type CreateDesignerTab =
+  | 'columns'
+  | 'indexes'
+  | 'foreign-keys'
+  | 'checks'
+  | 'triggers'
+  | 'partitions'
+  | 'options';
+
+const createDesignerTab = ref<CreateDesignerTab>('columns');
 const designerDbName = ref('');
 const designerTableName = ref('new_table');
 const designerComment = ref('');
-const designerColumns = ref<CreateTableColumnDraft[]>([]);
-const designerIndexes = ref<CreateTableIndexDraft[]>([]);
+const designerColumns = ref<DesignerColumnSpec[]>([]);
+const designerIndexes = ref<DesignerIndexSpec[]>([]);
+const designerForeignKeys = ref<DesignerForeignKeySpec[]>([]);
+const designerChecks = ref<DesignerCheckSpec[]>([]);
+const designerTriggers = ref<DesignerTriggerSpec[]>([]);
+const designerPartition = ref<DesignerPartitionSpec>({
+  enabled: false,
+  method: 'RANGE',
+  expression: 'YEAR(created_at)',
+  hashCount: 4,
+  definitions: [],
+});
+const designerOptions = ref<DesignerTableOptions>({
+  engine: 'InnoDB',
+  charset: 'utf8mb4',
+  collation: 'utf8mb4_unicode_ci',
+  autoIncrementStart: '',
+  comment: '',
+});
 
 const COMMON_COLUMN_TYPES = [
   'BIGINT',
@@ -346,6 +386,7 @@ const COMMON_COLUMN_TYPES = [
 ];
 
 function resetTableDesigner() {
+  createDesignerTab.value = 'columns';
   designerTableName.value = 'biz_record';
   designerComment.value = '';
   designerColumns.value = [
@@ -356,6 +397,7 @@ function resetTableDesigner() {
       nullable: false,
       primaryKey: true,
       autoIncrement: true,
+      unsigned: false,
       defaultValue: '',
       comment: '主键ID',
     },
@@ -366,6 +408,7 @@ function resetTableDesigner() {
       nullable: false,
       primaryKey: false,
       autoIncrement: false,
+      unsigned: false,
       defaultValue: '',
       comment: '名称',
     },
@@ -376,6 +419,7 @@ function resetTableDesigner() {
       nullable: false,
       primaryKey: false,
       autoIncrement: false,
+      unsigned: false,
       defaultValue: '1',
       comment: '状态',
     },
@@ -386,11 +430,32 @@ function resetTableDesigner() {
       nullable: false,
       primaryKey: false,
       autoIncrement: false,
+      unsigned: false,
       defaultValue: 'CURRENT_TIMESTAMP',
       comment: '创建时间',
     },
   ];
   designerIndexes.value = [];
+  designerForeignKeys.value = [];
+  designerChecks.value = [];
+  designerTriggers.value = [];
+  designerPartition.value = {
+    enabled: false,
+    method: 'RANGE',
+    expression: 'YEAR(created_at)',
+    hashCount: 4,
+    definitions: [
+      { name: 'p2025', valuesExpr: '2026' },
+      { name: 'pmax', valuesExpr: 'MAXVALUE' },
+    ],
+  };
+  designerOptions.value = {
+    engine: 'InnoDB',
+    charset: 'utf8mb4',
+    collation: 'utf8mb4_unicode_ci',
+    autoIncrementStart: '',
+    comment: '',
+  };
 }
 
 watch(
@@ -418,6 +483,7 @@ function addDesignerColumn() {
     nullable: true,
     primaryKey: false,
     autoIncrement: false,
+    unsigned: false,
     defaultValue: '',
     comment: '',
   });
@@ -434,8 +500,49 @@ function addDesignerIndex() {
   const firstCol = designerColumns.value[0]?.name || 'id';
   designerIndexes.value.push({
     name: `idx_${designerTableName.value.trim() || 'tbl'}_${designerIndexes.value.length + 1}`,
+    indexKind: 'NORMAL' as DesignerIndexKind,
     columns: firstCol,
-    unique: false,
+    method: '' as DesignerIndexMethod,
+    comment: '',
+  });
+}
+
+function addDesignerForeignKey() {
+  const fkCol =
+    designerColumns.value.find((c) => c.name.toLowerCase().endsWith('_id'))?.name ||
+    designerColumns.value[0]?.name ||
+    'parent_id';
+  designerForeignKeys.value.push({
+    name: `fk_${designerTableName.value.trim() || 'tbl'}_${designerForeignKeys.value.length + 1}`,
+    columns: fkCol,
+    refTable: props.dbContext?.availableTables?.[0] || 'parent_table',
+    refColumns: 'id',
+    onDelete: 'RESTRICT' as FkCascadeAction,
+    onUpdate: 'CASCADE' as FkCascadeAction,
+  });
+}
+
+function addDesignerCheck() {
+  designerChecks.value.push({
+    name: `chk_${designerTableName.value.trim() || 'tbl'}_${designerChecks.value.length + 1}`,
+    expression: 'status >= 0',
+    enforced: true,
+  });
+}
+
+function addDesignerTrigger() {
+  designerTriggers.value.push({
+    name: `trg_${designerTableName.value.trim() || 'tbl'}_bi_${designerTriggers.value.length + 1}`,
+    timing: 'BEFORE',
+    event: 'INSERT',
+    body: 'SET NEW.created_at = COALESCE(NEW.created_at, CURRENT_TIMESTAMP);',
+  });
+}
+
+function addDesignerPartitionDef() {
+  designerPartition.value.definitions.push({
+    name: `p_${designerPartition.value.definitions.length + 1}`,
+    valuesExpr: designerPartition.value.method === 'LIST' ? '1, 2' : '2027',
   });
 }
 
@@ -446,13 +553,20 @@ const effectiveDesignerDb = computed(
 const generatedCreateDdl = computed(() => {
   const ctx = props.dbContext;
   if (!ctx) return '';
-  return generateCreateTableDdl(
+  return buildFullCreateTableDdl(
     {
       dbName: effectiveDesignerDb.value,
       tableName: designerTableName.value,
-      comment: designerComment.value,
       columns: designerColumns.value,
       indexes: designerIndexes.value,
+      foreignKeys: designerForeignKeys.value,
+      checks: designerChecks.value,
+      triggers: designerTriggers.value,
+      partition: designerPartition.value,
+      options: {
+        ...designerOptions.value,
+        comment: designerComment.value || designerOptions.value.comment,
+      },
     },
     ctx.engineKey,
   );
@@ -461,7 +575,7 @@ const generatedCreateDdl = computed(() => {
 async function copyCreateDdl() {
   try {
     await navigator.clipboard.writeText(generatedCreateDdl.value);
-    emit('notify', '已复制 CREATE TABLE DDL');
+    emit('notify', '已复制完整建表 DDL');
   } catch {
     emit('notify', '复制 DDL 失败');
   }
@@ -486,10 +600,7 @@ function executeCreateDdl() {
     emit('notify', '请填写新表名');
     return;
   }
-  const stmts = generatedCreateDdl.value
-    .split(';')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const stmts = splitDdlStatements(generatedCreateDdl.value);
   if (stmts.length === 0) return;
   emit(
     'run-statements',
@@ -985,16 +1096,16 @@ function executeRenameTable() {
     </div>
   </div>
 
-  <!-- 3. Visual Create Table Designer -->
+  <!-- 3. Visual Create Table Full Designer (7 Tabs) -->
   <div
     v-else-if="activeToolModal === 'create-table' && dbContext"
     class="modal-backdrop"
     @click.self="emit('close')"
   >
-    <div class="modal-card" style="width: min(920px, 96vw)">
+    <div class="modal-card" style="width: min(1040px, 96vw)">
       <div class="modal-header">
         <span>
-          可视化建表设计器 ·
+          可视化建表完整设计器 ·
           <span style="font-family: var(--font-mono)">{{ effectiveDesignerDb }}</span>
           <span class="pill pill-neutral" style="margin-left: 6px">
             {{ getEngineDisplayName(dbContext.engineKey) }}
@@ -1011,7 +1122,7 @@ function executeRenameTable() {
               ? '180px 1fr 1fr'
               : '1fr 1fr',
           gap: '10px',
-          marginBottom: '10px',
+          marginBottom: '8px',
         }"
       >
         <div
@@ -1040,115 +1151,473 @@ function executeRenameTable() {
         </div>
       </div>
 
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
-        <span style="font-size: 12px; font-weight: 600">字段结构设计 ({{ designerColumns.length }})</span>
-        <button class="btn btn-sm" @click="addDesignerColumn">
-          + 添加字段
-        </button>
+      <!-- 7-Tab Designer Switcher -->
+      <div class="conn-tabs-bar" style="margin: 0 0 8px; padding-bottom: 6px">
+        <div class="conn-tab-list">
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'columns' }"
+            @click="createDesignerTab = 'columns'"
+          >
+            字段 ({{ designerColumns.length }})
+          </button>
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'indexes' }"
+            @click="createDesignerTab = 'indexes'"
+          >
+            索引 ({{ designerIndexes.length }})
+          </button>
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'foreign-keys' }"
+            @click="createDesignerTab = 'foreign-keys'"
+          >
+            外键 ({{ designerForeignKeys.length }})
+          </button>
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'checks' }"
+            @click="createDesignerTab = 'checks'"
+          >
+            检查约束 ({{ designerChecks.length }})
+          </button>
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'triggers' }"
+            @click="createDesignerTab = 'triggers'"
+          >
+            触发器 ({{ designerTriggers.length }})
+          </button>
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'partitions' }"
+            @click="createDesignerTab = 'partitions'"
+          >
+            分区 {{ designerPartition.enabled ? '●' : '' }}
+          </button>
+          <button
+            type="button"
+            class="conn-tab"
+            :class="{ active: createDesignerTab === 'options' }"
+            @click="createDesignerTab = 'options'"
+          >
+            表选项
+          </button>
+        </div>
       </div>
 
-      <div class="designer-scroll" style="max-height: 215px; margin-bottom: 10px">
-        <table class="designer-table">
-          <thead>
-            <tr>
-              <th>字段名</th>
-              <th>类型</th>
-              <th style="width: 70px">长度</th>
-              <th style="width: 34px" title="主键">PK</th>
-              <th style="width: 34px" title="自增">AI</th>
-              <th style="width: 44px">非空</th>
-              <th>默认值</th>
-              <th>注释</th>
-              <th style="width: 76px">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(col, idx) in designerColumns" :key="idx">
-              <td>
-                <input v-model="col.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" />
-              </td>
-              <td>
-                <input
-                  v-model="col.dataType"
-                  list="pacer-col-types"
-                  class="field"
-                  style="font-family: var(--font-mono); padding: 2px 5px"
-                />
-              </td>
-              <td>
-                <input v-model="col.length" class="field" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="如 128" />
-              </td>
-              <td style="text-align: center">
-                <input v-model="col.primaryKey" type="checkbox" />
-              </td>
-              <td style="text-align: center">
-                <input v-model="col.autoIncrement" type="checkbox" />
-              </td>
-              <td style="text-align: center">
-                <input type="checkbox" :checked="!col.nullable" @change="col.nullable = !col.nullable" />
-              </td>
-              <td>
-                <input v-model="col.defaultValue" class="field" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="可选" />
-              </td>
-              <td>
-                <input v-model="col.comment" class="field" style="padding: 2px 5px" placeholder="注释" />
-              </td>
-              <td>
-                <div style="display: flex; gap: 2px">
-                  <button class="icon-btn compact" title="上移" @click="moveDesignerColumn(idx, -1)">↑</button>
-                  <button class="icon-btn compact" title="下移" @click="moveDesignerColumn(idx, 1)">↓</button>
-                  <button
-                    class="icon-btn compact"
-                    title="删除字段"
-                    :disabled="designerColumns.length <= 1"
-                    @click="designerColumns.splice(idx, 1)"
-                  >
-                    ×
-                  </button>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <datalist id="pacer-col-types">
-          <option v-for="tOpt in COMMON_COLUMN_TYPES" :key="tOpt" :value="tOpt" />
-        </datalist>
+      <!-- Tab 1: Columns -->
+      <div v-if="createDesignerTab === 'columns'" class="designer-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
+          <span style="font-size: 12px; font-weight: 600">字段结构设计 ({{ designerColumns.length }})</span>
+          <button type="button" class="btn btn-sm" @click="addDesignerColumn">
+            + 添加字段
+          </button>
+        </div>
+        <div class="designer-scroll" style="max-height: 235px">
+          <table class="designer-table">
+            <thead>
+              <tr>
+                <th>字段名</th>
+                <th>类型</th>
+                <th style="width: 68px">长度</th>
+                <th style="width: 34px" title="主键">PK</th>
+                <th style="width: 34px" title="自增">AI</th>
+                <th style="width: 44px">非空</th>
+                <th style="width: 48px" title="无符号">无符号</th>
+                <th>默认值</th>
+                <th>注释</th>
+                <th style="width: 76px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(col, idx) in designerColumns" :key="idx">
+                <td>
+                  <input v-model="col.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" />
+                </td>
+                <td>
+                  <input
+                    v-model="col.dataType"
+                    list="pacer-col-types"
+                    class="field"
+                    style="font-family: var(--font-mono); padding: 2px 5px"
+                  />
+                </td>
+                <td>
+                  <input v-model="col.length" class="field" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="如 128" />
+                </td>
+                <td style="text-align: center">
+                  <input v-model="col.primaryKey" type="checkbox" />
+                </td>
+                <td style="text-align: center">
+                  <input v-model="col.autoIncrement" type="checkbox" />
+                </td>
+                <td style="text-align: center">
+                  <input type="checkbox" :checked="!col.nullable" @change="col.nullable = !col.nullable" />
+                </td>
+                <td style="text-align: center">
+                  <input v-model="col.unsigned" type="checkbox" />
+                </td>
+                <td>
+                  <input v-model="col.defaultValue" class="field" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="可选" />
+                </td>
+                <td>
+                  <input v-model="col.comment" class="field" style="padding: 2px 5px" placeholder="注释" />
+                </td>
+                <td>
+                  <div style="display: flex; gap: 2px">
+                    <button type="button" class="icon-btn compact" title="上移" @click="moveDesignerColumn(idx, -1)">↑</button>
+                    <button type="button" class="icon-btn compact" title="下移" @click="moveDesignerColumn(idx, 1)">↓</button>
+                    <button
+                      type="button"
+                      class="icon-btn compact"
+                      title="删除字段"
+                      :disabled="designerColumns.length <= 1"
+                      @click="designerColumns.splice(idx, 1)"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <datalist id="pacer-col-types">
+            <option v-for="tOpt in COMMON_COLUMN_TYPES" :key="tOpt" :value="tOpt" />
+          </datalist>
+        </div>
       </div>
 
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
-        <span style="font-size: 12px; font-weight: 600">普通 / 唯一索引 ({{ designerIndexes.length }})</span>
-        <button class="btn btn-sm" @click="addDesignerIndex">
-          + 添加索引
-        </button>
+      <!-- Tab 2: Indexes (NORMAL / UNIQUE / FULLTEXT + multi-column & prefix length) -->
+      <div v-else-if="createDesignerTab === 'indexes'" class="designer-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
+          <span style="font-size: 12px; font-weight: 600">
+            索引设计（支持普通/唯一/全文、多列联合及前缀长度如 <code>title(64), status</code>）
+          </span>
+          <button type="button" class="btn btn-sm" @click="addDesignerIndex">+ 添加索引</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 235px">
+          <div v-if="designerIndexes.length === 0" class="designer-empty-tip">
+            暂无索引，点击右上角「+ 添加索引」创建普通、唯一或全文索引。
+          </div>
+          <table v-else class="designer-table">
+            <thead>
+              <tr>
+                <th>索引名</th>
+                <th style="width: 110px">类型</th>
+                <th>索引列与前缀长度</th>
+                <th style="width: 96px">方法</th>
+                <th>注释</th>
+                <th style="width: 44px"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(idxItem, i) in designerIndexes" :key="i">
+                <td>
+                  <input v-model="idxItem.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" />
+                </td>
+                <td>
+                  <select v-model="idxItem.indexKind" class="field" style="padding: 2px 4px">
+                    <option value="NORMAL">普通 (NORMAL)</option>
+                    <option value="UNIQUE">唯一 (UNIQUE)</option>
+                    <option value="FULLTEXT">全文 (FULLTEXT)</option>
+                  </select>
+                </td>
+                <td>
+                  <input
+                    v-model="idxItem.columns"
+                    class="field"
+                    style="font-family: var(--font-mono); padding: 2px 5px"
+                    placeholder="如 title(64), status"
+                  />
+                </td>
+                <td>
+                  <select v-model="idxItem.method" class="field" style="padding: 2px 4px">
+                    <option value="">默认</option>
+                    <option value="BTREE">BTREE</option>
+                    <option value="HASH">HASH</option>
+                  </select>
+                </td>
+                <td>
+                  <input v-model="idxItem.comment" class="field" style="padding: 2px 5px" placeholder="可选" />
+                </td>
+                <td style="text-align: center">
+                  <button type="button" class="icon-btn compact" @click="designerIndexes.splice(i, 1)">×</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      <div v-if="designerIndexes.length > 0" class="designer-scroll" style="max-height: 110px; margin-bottom: 10px">
-        <table class="designer-table">
-          <tbody>
-            <tr v-for="(idxItem, i) in designerIndexes" :key="i">
-              <td>
-                <input v-model="idxItem.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="索引名" />
-              </td>
-              <td style="width: 72px">
-                <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 11px; cursor: pointer">
-                  <input v-model="idxItem.unique" type="checkbox" /> 唯一
-                </label>
-              </td>
-              <td>
-                <input v-model="idxItem.columns" class="field" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="索引列，多列以逗号分隔" />
-              </td>
-              <td style="width: 34px; text-align: center">
-                <button class="icon-btn compact" @click="designerIndexes.splice(i, 1)">×</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <!-- Tab 3: Foreign Keys -->
+      <div v-else-if="createDesignerTab === 'foreign-keys'" class="designer-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
+          <span style="font-size: 12px; font-weight: 600">外键约束与级联规则</span>
+          <button type="button" class="btn btn-sm" @click="addDesignerForeignKey">+ 添加外键</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 235px">
+          <div v-if="designerForeignKeys.length === 0" class="designer-empty-tip">
+            暂无外键约束，点击「+ 添加外键」关联父表主键或唯一列。
+          </div>
+          <table v-else class="designer-table">
+            <thead>
+              <tr>
+                <th>外键名</th>
+                <th>本表列</th>
+                <th>引用表</th>
+                <th>引用列</th>
+                <th style="width: 112px">ON DELETE</th>
+                <th style="width: 112px">ON UPDATE</th>
+                <th style="width: 44px"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(fk, i) in designerForeignKeys" :key="i">
+                <td><input v-model="fk.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="fk.columns" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td>
+                  <input
+                    v-model="fk.refTable"
+                    list="pacer-create-fk-tables"
+                    class="field"
+                    style="font-family: var(--font-mono); padding: 2px 5px"
+                  />
+                </td>
+                <td><input v-model="fk.refColumns" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td>
+                  <select v-model="fk.onDelete" class="field" style="padding: 2px 4px">
+                    <option value="RESTRICT">RESTRICT</option>
+                    <option value="CASCADE">CASCADE</option>
+                    <option value="SET NULL">SET NULL</option>
+                    <option value="NO ACTION">NO ACTION</option>
+                  </select>
+                </td>
+                <td>
+                  <select v-model="fk.onUpdate" class="field" style="padding: 2px 4px">
+                    <option value="CASCADE">CASCADE</option>
+                    <option value="RESTRICT">RESTRICT</option>
+                    <option value="SET NULL">SET NULL</option>
+                    <option value="NO ACTION">NO ACTION</option>
+                  </select>
+                </td>
+                <td style="text-align: center">
+                  <button type="button" class="icon-btn compact" @click="designerForeignKeys.splice(i, 1)">×</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <datalist id="pacer-create-fk-tables">
+            <option v-for="t in dbContext.availableTables ?? []" :key="t" :value="t" />
+          </datalist>
+        </div>
       </div>
 
-      <div style="font-size: 11.5px; font-weight: 600; margin-bottom: 4px">
-        实时生成 DDL 预览（{{ getEngineDisplayName(dbContext.engineKey) }} 方言）
+      <!-- Tab 4: CHECK Constraints -->
+      <div v-else-if="createDesignerTab === 'checks'" class="designer-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
+          <span style="font-size: 12px; font-weight: 600">检查约束 (CHECK)</span>
+          <button type="button" class="btn btn-sm" @click="addDesignerCheck">+ 添加检查约束</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 235px">
+          <div v-if="designerChecks.length === 0" class="designer-empty-tip">
+            暂无检查约束（例如：<code>amount &gt;= 0 AND status IN (0, 1, 2)</code>）。
+          </div>
+          <table v-else class="designer-table">
+            <thead>
+              <tr>
+                <th style="width: 190px">约束名称</th>
+                <th>检查条件表达式</th>
+                <th style="width: 68px; text-align: center">强制执行</th>
+                <th style="width: 44px"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(chk, i) in designerChecks" :key="i">
+                <td><input v-model="chk.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td>
+                  <input
+                    v-model="chk.expression"
+                    class="field"
+                    style="font-family: var(--font-mono); padding: 2px 5px"
+                    placeholder="如 status IN (0, 1, 2)"
+                  />
+                </td>
+                <td style="text-align: center">
+                  <input v-model="chk.enforced" type="checkbox" />
+                </td>
+                <td style="text-align: center">
+                  <button type="button" class="icon-btn compact" @click="designerChecks.splice(i, 1)">×</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <pre class="code-viewer" style="max-height: 165px">{{ generatedCreateDdl }}</pre>
+
+      <!-- Tab 5: Triggers -->
+      <div v-else-if="createDesignerTab === 'triggers'" class="designer-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
+          <span style="font-size: 12px; font-weight: 600">行级触发器 (Triggers)</span>
+          <button type="button" class="btn btn-sm" @click="addDesignerTrigger">+ 添加触发器</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 235px; padding: 6px">
+          <div v-if="designerTriggers.length === 0" class="designer-empty-tip">
+            暂无触发器，点击「+ 添加触发器」在建表后同步创建 BEFORE / AFTER 触发器。
+          </div>
+          <div v-for="(trg, i) in designerTriggers" :key="i" class="designer-trigger-card">
+            <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 5px">
+              <input v-model="trg.name" class="field" style="flex: 1; font-family: var(--font-mono); padding: 2px 6px" placeholder="触发器名" />
+              <select v-model="trg.timing" class="field" style="width: 96px; padding: 2px 4px">
+                <option value="BEFORE">BEFORE</option>
+                <option value="AFTER">AFTER</option>
+              </select>
+              <select v-model="trg.event" class="field" style="width: 100px; padding: 2px 4px">
+                <option value="INSERT">INSERT</option>
+                <option value="UPDATE">UPDATE</option>
+                <option value="DELETE">DELETE</option>
+              </select>
+              <button type="button" class="icon-btn compact" @click="designerTriggers.splice(i, 1)">×</button>
+            </div>
+            <textarea
+              v-model="trg.body"
+              class="field"
+              rows="2"
+              style="width: 100%; font-family: var(--font-mono); font-size: 11.5px"
+              placeholder="触发器 SQL 体..."
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 6: Partitions -->
+      <div v-else-if="createDesignerTab === 'partitions'" class="designer-tab-panel">
+        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px">
+          <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; cursor: pointer">
+            <input v-model="designerPartition.enabled" type="checkbox" /> 启用表分区 (PARTITION BY)
+          </label>
+          <select
+            v-model="designerPartition.method"
+            class="field"
+            style="width: 130px"
+            :disabled="!designerPartition.enabled"
+          >
+            <option value="RANGE">RANGE 范围分区</option>
+            <option value="HASH">HASH 哈希分区</option>
+            <option value="LIST">LIST 列表分区</option>
+          </select>
+          <input
+            v-model="designerPartition.expression"
+            class="field"
+            style="flex: 1; font-family: var(--font-mono)"
+            :disabled="!designerPartition.enabled"
+            placeholder="分区表达式（如 YEAR(created_at) 或 id）"
+          />
+          <input
+            v-if="designerPartition.method === 'HASH'"
+            v-model.number="designerPartition.hashCount"
+            type="number"
+            min="1"
+            max="1024"
+            class="field"
+            style="width: 110px"
+            :disabled="!designerPartition.enabled"
+            placeholder="分区数"
+          />
+          <button
+            v-else
+            type="button"
+            class="btn btn-sm"
+            :disabled="!designerPartition.enabled"
+            @click="addDesignerPartitionDef"
+          >
+            + 添加分区项
+          </button>
+        </div>
+
+        <div v-if="designerPartition.enabled && designerPartition.method !== 'HASH'" class="designer-scroll" style="max-height: 175px">
+          <table class="designer-table">
+            <thead>
+              <tr>
+                <th style="width: 180px">分区名称</th>
+                <th>
+                  {{
+                    designerPartition.method === 'RANGE'
+                      ? '范围上限值 (VALUES LESS THAN ... / MAXVALUE)'
+                      : '离散值列表 (VALUES IN ...)'
+                  }}
+                </th>
+                <th style="width: 44px"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(pd, i) in designerPartition.definitions" :key="i">
+                <td><input v-model="pd.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="pd.valuesExpr" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td style="text-align: center">
+                  <button type="button" class="icon-btn compact" @click="designerPartition.definitions.splice(i, 1)">×</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 7: Table Options -->
+      <div v-else class="designer-tab-panel">
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+          <div class="form-field">
+            <label>存储引擎 (Storage Engine)</label>
+            <select v-model="designerOptions.engine" class="field" style="font-family: var(--font-mono)">
+              <option value="InnoDB">InnoDB (推荐，支持事务与外键)</option>
+              <option value="MyISAM">MyISAM</option>
+              <option value="MEMORY">MEMORY</option>
+              <option value="ARCHIVE">ARCHIVE</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>自增起始值 (AUTO_INCREMENT)</label>
+            <input
+              v-model="designerOptions.autoIncrementStart"
+              class="field"
+              style="font-family: var(--font-mono)"
+              placeholder="默认留空，例如 10001"
+            />
+          </div>
+          <div class="form-field">
+            <label>字符集 (Character Set)</label>
+            <select v-model="designerOptions.charset" class="field" style="font-family: var(--font-mono)">
+              <option value="utf8mb4">utf8mb4</option>
+              <option value="utf8">utf8</option>
+              <option value="latin1">latin1</option>
+              <option value="gbk">gbk</option>
+              <option value="">默认</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>排序规则 (Collation)</label>
+            <select v-model="designerOptions.collation" class="field" style="font-family: var(--font-mono)">
+              <option value="utf8mb4_unicode_ci">utf8mb4_unicode_ci</option>
+              <option value="utf8mb4_0900_ai_ci">utf8mb4_0900_ai_ci</option>
+              <option value="utf8mb4_general_ci">utf8mb4_general_ci</option>
+              <option value="utf8mb4_bin">utf8mb4_bin</option>
+              <option value="">默认</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size: 11.5px; font-weight: 600; margin: 8px 0 4px">
+        实时生成完整 DDL 预览（{{ getEngineDisplayName(dbContext.engineKey) }} 方言）
+      </div>
+      <pre class="code-viewer" style="max-height: 175px">{{ generatedCreateDdl }}</pre>
 
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px">
         <button class="btn" @click="emit('close')">取消</button>
@@ -1394,3 +1863,25 @@ function executeRenameTable() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.designer-tab-panel {
+  min-height: 185px;
+  margin-bottom: 6px;
+}
+
+.designer-empty-tip {
+  padding: 24px 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.designer-trigger-card {
+  padding: 7px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-raised);
+  margin-bottom: 6px;
+}
+</style>

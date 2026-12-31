@@ -77,6 +77,7 @@ import {
   listWorkspaceFiles,
   mcpGetStatus,
   normalizeLocalDbType,
+  openDetachedEditorWindow,
   openExternalUrl,
   openTextFile,
   pacerAuditCheck,
@@ -256,6 +257,18 @@ import SqlToDocModal, {
   type SqlToDocSubmitPayload,
 } from './components/SqlToDocModal.vue';
 import RedisWorkspace from './components/RedisWorkspace.vue';
+import MongoWorkspace from './components/MongoWorkspace.vue';
+import SqlParamPromptModal from './components/SqlParamPromptModal.vue';
+import LocalHistoryModal, { recordLocalHistorySnapshot } from './components/LocalHistoryModal.vue';
+import AiSqlAssistantDrawer, { type AiAssistMode } from './components/AiSqlAssistantDrawer.vue';
+import WholeDbSchemaDiffModal from './components/WholeDbSchemaDiffModal.vue';
+import FindInDatabaseModal from './components/FindInDatabaseModal.vue';
+import UserPrivilegeModal from './components/UserPrivilegeModal.vue';
+import MockDataModal from './components/MockDataModal.vue';
+import BackupRestoreModal from './components/BackupRestoreModal.vue';
+import AutomationTasksModal from './components/AutomationTasksModal.vue';
+import CommandPaletteModal, { type CommandPaletteAction } from './components/CommandPaletteModal.vue';
+import { parseSqlParameters } from './utils/sqlParams';
 import {
   detectDocFormat,
   extractFileName,
@@ -722,6 +735,22 @@ const tabMoreMenuItems = computed<ActionMenuEntry[]>(() => [
     run: () => toggleSplitEditor(),
   },
   {
+    id: 'tab-detach-window',
+    label: '在独立窗口打开当前标签 (多屏对比)',
+    icon: 'external',
+    disabled: !activeTab.value,
+    run: () => {
+      if (activeTab.value) void handleDetachTabToWindow(activeTab.value);
+    },
+  },
+  {
+    id: 'tab-local-history',
+    label: '本地版本历史与 Diff 恢复...',
+    icon: 'history',
+    disabled: !activeTab.value,
+    run: () => openLocalHistoryForActiveTab(),
+  },
+  {
     id: 'tab-demo-md',
     label: t('openDemoMd'),
     icon: 'file-md',
@@ -762,6 +791,28 @@ const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() => {
       icon: 'split',
       checked: Boolean(splitTab.value),
       run: () => toggleSplitEditor(),
+    },
+    {
+      id: 'subbar-local-history',
+      label: '本地版本历史与快照对比...',
+      icon: 'history',
+      disabled: !tab,
+      run: () => openLocalHistoryForActiveTab(),
+    },
+    {
+      id: 'subbar-ai-assist',
+      label: 'AI SQL 智能助手 (生成 / 诊断 / 调优)...',
+      icon: 'sparkle',
+      run: () => openAiSqlAssistant('text_to_sql'),
+    },
+    {
+      id: 'subbar-detach-window',
+      label: '在独立窗口中弹出当前标签...',
+      icon: 'external',
+      disabled: !tab,
+      run: () => {
+        if (tab) void handleDetachTabToWindow(tab);
+      },
     },
   ];
   if (tab && (tab.path || consoleScratchPaths[tab.id])) {
@@ -2514,6 +2565,50 @@ const activeColumnMetaMap = computed<Record<string, ColumnMeta[]>>(() => {
   return map;
 });
 
+const activeForeignKeyMap = computed<Record<string, ForeignKeyMeta[]>>(() => {
+  const tab = activeTab.value;
+  const profileId = activeProfile.value?.id || '';
+  const dbName = tab?.dbName || selectedDbName.value;
+  if (!profileId || !dbName) return {};
+  const tKey = `${profileId}:${dbName}`;
+  const tables = tablesByKey[tKey] ?? [];
+  const map: Record<string, ForeignKeyMeta[]> = {};
+  for (const tbl of tables) {
+    const fKey = `${profileId}:${dbName}:${tbl.name}`;
+    const fks = foreignKeysByKey[fKey];
+    if (fks && fks.length > 0) {
+      map[tbl.name] = fks;
+    }
+  }
+  return map;
+});
+
+const activeSchemaDdlContext = computed<string>(() => {
+  const tab = activeTab.value;
+  const profileId = activeProfile.value?.id || '';
+  const dbName = tab?.dbName || selectedDbName.value;
+  if (!profileId || !dbName) return '';
+  const tables = (tablesByKey[`${profileId}:${dbName}`] ?? []).slice(0, 40);
+  if (tables.length === 0) return '';
+  const lines: string[] = [`-- Schema: ${dbName} (${getEngineDisplayName(activeEngineKey.value)})`];
+  for (const tbl of tables) {
+    const cols = columnsByKey[`${profileId}:${dbName}:${tbl.name}`] ?? [];
+    if (cols.length > 0) {
+      const colDefs = cols
+        .slice(0, 32)
+        .map(
+          (c) =>
+            `  ${c.name} ${c.dataType}${c.isPrimaryKey ? ' PRIMARY KEY' : ''}${c.nullable ? '' : ' NOT NULL'}${c.comment ? ` -- ${c.comment}` : ''}`,
+        )
+        .join(',\n');
+      lines.push(`CREATE TABLE ${tbl.name} (\n${colDefs}\n);`);
+    } else {
+      lines.push(`-- TABLE ${tbl.name}${tbl.comment ? ` (${tbl.comment})` : ''}`);
+    }
+  }
+  return lines.join('\n');
+});
+
 const isMarkdownTab = computed(() => activeTab.value?.fileKind === 'markdown');
 const debouncedMdContent = ref('');
 let mdDebounceTimer: number | null = null;
@@ -2871,6 +2966,598 @@ const isRedisVisualActive = computed(() =>
       !isMarkdownTab.value,
   ),
 );
+
+// ==================== v0.10.22 Competitive Parity Modals, Multi-Engine & IDE Power State ====================
+type MultiEngineStudioMode = 'mongodb' | 'duckdb' | 'elasticsearch';
+
+function getMultiEngineModeForProfile(
+  profile: ConnectionProfile | null | undefined,
+): MultiEngineStudioMode | null {
+  if (!profile) return null;
+  const eng = engineKeyOf(profile).toLowerCase();
+  if (eng.includes('mongo')) return 'mongodb';
+  if (eng.includes('duck')) return 'duckdb';
+  if (eng.includes('elastic') || eng.includes('opensearch')) return 'elasticsearch';
+  return null;
+}
+
+const multiEngineWorkspaceMode = ref<'visual' | 'console'>('visual');
+const adhocMultiEngineMode = ref<MultiEngineStudioMode | null>(null);
+const activeMultiEngineMode = computed<MultiEngineStudioMode | null>(() => {
+  if (adhocMultiEngineMode.value) return adhocMultiEngineMode.value;
+  return getMultiEngineModeForProfile(activeProfile.value);
+});
+const isMultiEngineVisualActive = computed(() => {
+  if (isRedisVisualActive.value) return false;
+  if (adhocMultiEngineMode.value !== null) return true;
+  return Boolean(
+    activeProfile.value &&
+      getMultiEngineModeForProfile(activeProfile.value) !== null &&
+      multiEngineWorkspaceMode.value === 'visual' &&
+      !isMarkdownTab.value,
+  );
+});
+
+function openMultiEngineStudio(mode: MultiEngineStudioMode) {
+  adhocMultiEngineMode.value = mode;
+  multiEngineWorkspaceMode.value = 'visual';
+  const labelMap: Record<MultiEngineStudioMode, string> = {
+    mongodb: 'MongoDB 文档与聚合工作台',
+    duckdb: 'DuckDB 本地文件 SQL 分析工作台',
+    elasticsearch: 'Elasticsearch REST 调试工作台',
+  };
+  setStatus(`已切换至 ${labelMap[mode]}`);
+}
+
+function exitMultiEngineStudioToConsole() {
+  adhocMultiEngineMode.value = null;
+  multiEngineWorkspaceMode.value = 'console';
+}
+
+const sqlParamModalOpen = ref(false);
+const sqlParamModalSql = ref('');
+const sqlParamModalTitle = ref('SQL 参数绑定');
+const sqlParamModalMeta = ref<{
+  label: string;
+  profile: ConnectionProfile;
+  dbName: string;
+  sourceTrack?: StatementSourceTrack;
+} | null>(null);
+
+const localHistoryVisible = ref(false);
+const aiAssistantVisible = ref(false);
+const aiAssistantMode = ref<AiAssistMode>('text_to_sql');
+const lastSqlErrorMessage = ref<string | null>(null);
+
+const wholeDbDiffVisible = ref(false);
+const wholeDbDiffInitialSourceProfileId = ref('');
+const wholeDbDiffInitialSourceDb = ref('');
+
+const findInDbVisible = ref(false);
+const findInDbInitialProfileId = ref('');
+const findInDbInitialDb = ref('');
+
+const userPrivilegeVisible = ref(false);
+const userPrivilegeInitialProfileId = ref('');
+const userPrivilegeInitialDb = ref('');
+
+const mockDataVisible = ref(false);
+const mockDataInitialProfileId = ref('');
+const mockDataInitialDb = ref('');
+const mockDataInitialTable = ref('');
+
+const backupRestoreVisible = ref(false);
+const backupRestoreInitialProfileId = ref('');
+const backupRestoreInitialDb = ref('');
+const backupRestoreInitialTab = ref<'backup' | 'restore'>('backup');
+
+const automationTasksVisible = ref(false);
+const commandPaletteVisible = ref(false);
+
+function getTabHistoryDocKey(tab: EditorTab | null | undefined): string {
+  if (!tab) return 'console:default';
+  return tab.path ? `file:${normalizeSlashPath(tab.path)}` : `console:${tab.title}`;
+}
+
+function recordActiveTabHistorySnapshot(
+  tab: EditorTab | null | undefined,
+  source: 'auto' | 'save' | 'manual' | 'run',
+) {
+  if (!tab || !tab.content.trim()) return;
+  recordLocalHistorySnapshot(getTabHistoryDocKey(tab), tab.content, {
+    docTitle: tab.title,
+    source,
+  });
+}
+
+function openLocalHistoryForActiveTab() {
+  if (!activeTab.value) {
+    setStatus('请先打开至少一个 SQL 控制台或脚本文件后再查看本地版本历史', true);
+    return;
+  }
+  localHistoryVisible.value = true;
+}
+
+function handleRestoreLocalHistory(content: string) {
+  const tab = activeTab.value;
+  if (!tab) return;
+  if (tab.readOnly) {
+    setStatus('当前标签处于只读模式，无法恢复历史版本', true);
+    return;
+  }
+  recordActiveTabHistorySnapshot(tab, 'auto');
+  tab.content = content;
+  editorRef.value?.replaceAll(content);
+  localHistoryVisible.value = false;
+  setStatus(`已恢复「${tab.title}」的本地历史快照`);
+}
+
+function openAiSqlAssistant(
+  mode: AiAssistMode = 'text_to_sql',
+  _payload?: { sql?: string; selectedSql?: string },
+) {
+  aiAssistantMode.value = mode;
+  aiAssistantVisible.value = true;
+}
+
+function handleAiInsertSql(sql: string) {
+  if (!activeTab.value) {
+    createNewConsoleTab(sql);
+  } else {
+    editorRef.value?.insertText(`${sql}\n`);
+  }
+  setStatus('已将 AI 生成的 SQL 插入编辑器');
+}
+
+function handleAiReplaceSelection(sql: string) {
+  if (!activeTab.value) {
+    createNewConsoleTab(sql);
+  } else {
+    editorRef.value?.replaceSelection(sql);
+  }
+  setStatus('已用 AI 建议 SQL 替换当前选中内容');
+}
+
+function handleAiReplaceAll(sql: string) {
+  if (!activeTab.value) {
+    createNewConsoleTab(sql);
+  } else {
+    recordActiveTabHistorySnapshot(activeTab.value, 'auto');
+    activeTab.value.content = sql;
+    editorRef.value?.replaceAll(sql);
+  }
+  setStatus('已用 AI 优化 SQL 更新当前控制台');
+}
+
+function openWholeDbDiffModal(profile?: ConnectionProfile, dbName?: string) {
+  const target = resolveActiveDbTarget(profile, dbName);
+  wholeDbDiffInitialSourceProfileId.value = target?.profile.id ?? '';
+  wholeDbDiffInitialSourceDb.value = target?.dbName ?? '';
+  wholeDbDiffVisible.value = true;
+}
+
+function openFindInDbModal(profile?: ConnectionProfile, dbName?: string) {
+  const target = resolveActiveDbTarget(profile, dbName);
+  findInDbInitialProfileId.value = target?.profile.id ?? '';
+  findInDbInitialDb.value = target?.dbName ?? '';
+  findInDbVisible.value = true;
+}
+
+function openUserPrivilegeModal(profile?: ConnectionProfile, dbName?: string) {
+  const target = resolveActiveDbTarget(profile, dbName);
+  userPrivilegeInitialProfileId.value = target?.profile.id ?? '';
+  userPrivilegeInitialDb.value = target?.dbName ?? '';
+  userPrivilegeVisible.value = true;
+}
+
+function openMockDataModal(profile?: ConnectionProfile, dbName?: string, tableName?: string) {
+  const target = resolveActiveDbTarget(profile, dbName);
+  mockDataInitialProfileId.value = target?.profile.id ?? '';
+  mockDataInitialDb.value = target?.dbName ?? '';
+  mockDataInitialTable.value = tableName ?? inspectedTable.value?.tableName ?? '';
+  mockDataVisible.value = true;
+}
+
+function openBackupRestoreModal(
+  profile?: ConnectionProfile,
+  dbName?: string,
+  initialTab: 'backup' | 'restore' = 'backup',
+) {
+  const target = resolveActiveDbTarget(profile, dbName);
+  backupRestoreInitialProfileId.value = target?.profile.id ?? '';
+  backupRestoreInitialDb.value = target?.dbName ?? '';
+  backupRestoreInitialTab.value = initialTab;
+  backupRestoreVisible.value = true;
+}
+
+function openAutomationTasksModal() {
+  automationTasksVisible.value = true;
+}
+
+async function handleFindInDbLocateRow(payload: {
+  profileId: string;
+  dbName: string;
+  tableName: string;
+  sql: string;
+  whereClause: string;
+}) {
+  findInDbVisible.value = false;
+  const prof = connections.value.find((c) => c.id === payload.profileId);
+  if (!prof) {
+    setStatus('未找到目标数据源连接', true);
+    return;
+  }
+  await executeStatementsBatch(
+    [payload.sql],
+    `定位: ${payload.tableName}`,
+    prof,
+    payload.dbName,
+    payload.tableName,
+  );
+}
+
+async function handleRunWholeDbOrErdStatements(
+  statements: string[],
+  label: string,
+  profileId: string,
+  dbName: string,
+  refreshDb = false,
+) {
+  wholeDbDiffVisible.value = false;
+  erDiagramVisible.value = false;
+  const prof = connections.value.find((c) => c.id === profileId);
+  if (!prof) {
+    setStatus('未找到目标数据源连接', true);
+    return;
+  }
+  await runStatementsWithGuard(statements, label, prof, dbName, true);
+  if (refreshDb && dbName) {
+    await loadTablesForDb(prof, dbName);
+  }
+}
+
+function handleCallRoutineFromTree(
+  profile: ConnectionProfile,
+  dbName: string,
+  routine: RoutineMeta,
+  sql: string,
+) {
+  syncActiveProjectForProfile(profile);
+  createNewConsoleTab(`-- 调用 ${routine.kind}: ${dbName}.${routine.name}\n${sql}\n`, profile.id, dbName);
+  setStatus(`已在控制台生成 ${routine.name} 调用模板，可直接填入参数执行`);
+}
+
+function handleInspectExtraObject(payload: {
+  profile: ConnectionProfile;
+  dbName: string;
+  kind: 'trigger' | 'event' | 'sequence' | 'partition';
+  name: string;
+  definition?: string | null;
+  tableName?: string;
+}) {
+  const kindLabels: Record<string, string> = {
+    trigger: '触发器',
+    event: '定时事件',
+    sequence: '序列',
+    partition: '表分区',
+  };
+  const kLabel = kindLabels[payload.kind] || payload.kind;
+  ddlTitle.value = `${payload.profile.name} · ${payload.dbName}.${payload.name} (${kLabel})`;
+  ddlText.value = payload.definition?.trim()
+    ? `-- ${kLabel}: ${payload.dbName}.${payload.name}${payload.tableName ? ` (所属表: ${payload.tableName})` : ''}\n\n${payload.definition}`
+    : `-- ${kLabel}: ${payload.dbName}.${payload.name}${payload.tableName ? ` (所属表: ${payload.tableName})` : ''}\n-- 当前数据库对象暂无源码定义。`;
+  openServiceTab('ddl');
+}
+
+async function handleGotoDefinitionFromEditor(payload: {
+  kind: 'table' | 'column';
+  tableName: string;
+  columnName?: string | null;
+  aliasName?: string | null;
+}) {
+  const prof = activeProfile.value;
+  const db = activeTab.value?.dbName || selectedDbName.value;
+  if (!prof || !db || !payload.tableName) {
+    setStatus('请先选择目标数据源与数据库后再跳转定义', true);
+    return;
+  }
+  leftTool.value = 'database';
+  await selectTableNode(prof, db, payload.tableName);
+  rightTool.value = 'structure';
+  if (payload.kind === 'column' && payload.columnName) {
+    setStatus(`已定位到字段定义: ${db}.${payload.tableName}.${payload.columnName}`);
+  } else {
+    setStatus(`已定位到表定义: ${db}.${payload.tableName}`);
+  }
+}
+
+async function handleDetachTabToWindow(tab: EditorTab) {
+  const detachKey = `detached-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  try {
+    localStorage.setItem(
+      `pacer.detachedTab.${detachKey}`,
+      JSON.stringify({
+        title: tab.title,
+        path: tab.path,
+        fileKind: tab.fileKind,
+        content: tab.content,
+        profileId: tab.profileId,
+        dbName: tab.dbName,
+        createdAt: Date.now(),
+      }),
+    );
+  } catch {
+    // non-fatal storage quota
+  }
+  try {
+    const ok = await openDetachedEditorWindow(
+      detachKey,
+      `Pacer Studio - ${tab.title}`,
+      `detached=${encodeURIComponent(detachKey)}`,
+    );
+    if (ok) {
+      setStatus(`已在独立窗口打开「${tab.title}」，可自由拖至副屏对比查看`);
+    } else {
+      toggleSplitEditor();
+      setStatus('当前环境拦截弹窗，已自动切换为右侧分屏对比模式');
+    }
+  } catch (err) {
+    toggleSplitEditor();
+    setStatus(`打开独立窗口失败，已切至右侧分屏对比: ${String(err)}`, true);
+  }
+}
+
+// Long-Transaction Hold Countdown & Lock-Wait Guard
+const txStartedAtByProfile = reactive<Record<string, number>>({});
+const txWarned120sByProfile = reactive<Record<string, boolean>>({});
+const txNowMs = ref<number>(Date.now());
+let txClockTimer: number | null = null;
+
+function syncTxHoldClock(profileId: string, st: TransactionStatus | undefined) {
+  if (st?.inTransaction) {
+    if (!txStartedAtByProfile[profileId]) {
+      txStartedAtByProfile[profileId] = Date.now();
+      txWarned120sByProfile[profileId] = false;
+    }
+    if (txClockTimer === null) {
+      txNowMs.value = Date.now();
+      txClockTimer = window.setInterval(() => {
+        txNowMs.value = Date.now();
+        const activeEntries = Object.entries(txStartedAtByProfile);
+        if (activeEntries.length === 0) {
+          if (txClockTimer !== null) {
+            window.clearInterval(txClockTimer);
+            txClockTimer = null;
+          }
+          return;
+        }
+        for (const [pid, startedAt] of activeEntries) {
+          if (!txWarned120sByProfile[pid] && Date.now() - startedAt >= 120_000) {
+            txWarned120sByProfile[pid] = true;
+            const prof = connections.value.find((c) => c.id === pid);
+            showToast(
+              `长事务锁表提醒：「${prof?.name || pid}」已有未提交事务持续超过 2 分钟，请及时 Commit 或 Rollback 避免锁等待！`,
+              'warn',
+              9000,
+            );
+          }
+        }
+      }, 1000);
+    }
+  } else {
+    delete txStartedAtByProfile[profileId];
+    delete txWarned120sByProfile[profileId];
+    if (Object.keys(txStartedAtByProfile).length === 0 && txClockTimer !== null) {
+      window.clearInterval(txClockTimer);
+      txClockTimer = null;
+    }
+  }
+}
+
+const activeTxElapsedSec = computed<number>(() => {
+  const pid = activeProfile.value?.id;
+  if (!pid || !activeTxStatus.value.inTransaction) return 0;
+  const startedAt = txStartedAtByProfile[pid];
+  if (!startedAt) return 0;
+  return Math.max(0, Math.floor((txNowMs.value - startedAt) / 1000));
+});
+
+function formatTxElapsed(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+function looksLikeTransientIdleDisconnect(msg: string): boolean {
+  const low = msg.toLowerCase();
+  return (
+    low.includes('broken pipe') ||
+    low.includes('connection reset') ||
+    low.includes('server has gone away') ||
+    low.includes('lost connection') ||
+    low.includes('closed by remote') ||
+    low.includes('connection closed') ||
+    low.includes('unexpected eof') ||
+    low.includes('terminating connection due to administrator command') ||
+    low.includes('pool timed out')
+  );
+}
+
+const commandPaletteActions = computed<CommandPaletteAction[]>(() => {
+  const hasTab = Boolean(activeTab.value);
+  const hasProfile = Boolean(activeProfile.value);
+  return [
+    { id: 'new-console', label: '新建 SQL 查询控制台', group: '编辑器', shortcut: keymap.getDisplay('newConsole'), keywords: ['console', 'sql', 'new', 'xinjian'] },
+    { id: 'run-current', label: '执行当前 SQL / 选中语句', group: '编辑器', shortcut: keymap.getDisplay('runCurrent'), disabled: !hasTab || !hasProfile, keywords: ['run', 'exec', 'zhixing'] },
+    { id: 'run-all', label: '执行整个脚本 (全部语句)', group: '编辑器', shortcut: keymap.getDisplay('runAll'), disabled: !hasTab || !hasProfile, keywords: ['run all', 'script'] },
+    { id: 'explain-plan', label: '生成执行计划 (EXPLAIN)', group: '编辑器', shortcut: keymap.getDisplay('explainSql'), disabled: !hasTab, keywords: ['explain', 'plan', 'jihua'] },
+    { id: 'format-sql', label: '格式化 SQL 代码', group: '编辑器', shortcut: keymap.getDisplay('formatSql'), disabled: !hasTab, keywords: ['format', 'beautify', 'geshihua'] },
+    { id: 'ai-sql-assist', label: 'AI SQL 智能助手 (自然语言生成 / 报错修复 / 调优)', group: '智能辅助', badge: 'AI', keywords: ['ai', 'text to sql', 'fix', 'optimize', 'zhushou'] },
+    { id: 'local-history', label: '查看本地版本历史与行级 Diff 恢复', group: '编辑器', disabled: !hasTab, keywords: ['history', 'snapshot', 'diff', 'lishi'] },
+    { id: 'split-editor', label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比编辑器', group: '视图布局', keywords: ['split', 'fenping', 'compare'] },
+    { id: 'detach-window', label: '独立窗口弹出当前标签 (多屏对比)', group: '视图布局', disabled: !hasTab, keywords: ['detach', 'popout', 'window', 'duoping'] },
+    { id: 'find-in-db', label: '全库按内容查数据 (Find in Database)', group: '数据检索与对比', badge: '全库搜索', keywords: ['find', 'search', 'data', 'quanku', 'sou'] },
+    { id: 'object-search', label: '全局搜索库表与字段对象', group: '数据检索与对比', keywords: ['object', 'table', 'column', 'duixiang'] },
+    { id: 'whole-db-diff', label: '整库结构对比与一键同步 DDL', group: '建模与同步', badge: '整库同步', keywords: ['schema', 'diff', 'sync', 'zhengku', 'jiegou'] },
+    { id: 'table-schema-diff', label: '单表结构差异对比与同步 DDL', group: '建模与同步', keywords: ['table', 'schema', 'diff'] },
+    { id: 'data-diff', label: '表数据对比与流式增量同步 SQL', group: '数据检索与对比', keywords: ['data diff', 'shuju', 'duibi'] },
+    { id: 'data-transfer', label: '跨库 / 跨引擎数据迁移向导', group: '运维与导入导出', keywords: ['transfer', 'migrate', 'qianyi'] },
+    { id: 'data-dict', label: '导出数据库数据字典 (Word / Excel / PDF / MD)', group: '建模与同步', badge: 'Word/Excel/PDF', keywords: ['dict', 'docx', 'xlsx', 'pdf', 'zidian'] },
+    { id: 'er-diagram', label: 'ER 关系图与正向可视化建模', group: '建模与同步', badge: '正向建模', keywords: ['er', 'erd', 'diagram', 'mermaid', 'plantuml', 'jianmo'] },
+    { id: 'create-table', label: '可视化新建数据表 (7 页签完整设计器)', group: '建模与同步', keywords: ['create table', 'designer', 'jianbiao'] },
+    { id: 'mock-data', label: '仿真测试数据批量生成器 (10 万行级)', group: '运维与导入导出', badge: '造数', keywords: ['mock', 'fake', 'zaoshu', 'ceshi'] },
+    { id: 'backup-wizard', label: '可视化数据库备份 (分表/压缩 .sql.gz)', group: '运维与导入导出', keywords: ['backup', 'dump', 'beifen'] },
+    { id: 'restore-wizard', label: '可视化 SQL 还原与错误明细导入', group: '运维与导入导出', keywords: ['restore', 'import', 'huanyuan'] },
+    { id: 'streaming-import', label: '流式数据导入向导 (CSV / XLSX / JSON / Parquet)', group: '运维与导入导出', keywords: ['csv', 'xlsx', 'parquet', 'json', 'daoru'] },
+    { id: 'automation-tasks', label: '本地批处理与定时自动化任务调度', group: '运维与导入导出', badge: 'Cron', keywords: ['automation', 'cron', 'schedule', 'dingshi', 'renwu'] },
+    { id: 'user-privileges', label: '可视化数据库用户与权限矩阵管理', group: '安全与治理', keywords: ['user', 'grant', 'revoke', 'role', 'quanxian', 'yonghu'] },
+    { id: 'server-monitor', label: '服务器实时监控、锁等待阻塞链与参数变量', group: '运维与导入导出', badge: '监控/锁链', keywords: ['monitor', 'lock', 'qps', 'tps', 'session', 'jiankong'] },
+    { id: 'mongo-studio', label: '打开 MongoDB 文档与聚合管道工作台', group: '多引擎工作台', keywords: ['mongodb', 'nosql', 'aggregate', 'document'] },
+    { id: 'duckdb-studio', label: '打开 DuckDB 本地文件 (Parquet/CSV/JSON) SQL 分析', group: '多引擎工作台', badge: '免建库', keywords: ['duckdb', 'parquet', 'csv', 'local file', 'fenxi'] },
+    { id: 'es-studio', label: '打开 Elasticsearch 索引与 REST 调试工作台', group: '多引擎工作台', keywords: ['elasticsearch', 'es', 'rest', 'index'] },
+    { id: 'new-connection', label: '新建数据库连接 (支持多跳 SSH / 代理 / 云鉴权)', group: '数据源连接', keywords: ['connection', 'ssh', 'proxy', 'lianjie'] },
+    { id: 'data-sources', label: '管理全部数据源与连接配置', group: '数据源连接', shortcut: keymap.getDisplay('openDataSources'), keywords: ['datasource', 'shujuyuan'] },
+    { id: 'import-export-conn', label: '跨电脑导出 / 导入连接包 (.pacer-conn / DBeaver)', group: '数据源连接', keywords: ['pacer-conn', 'dbeaver', 'export', 'import'] },
+    { id: 'cloud-backup', label: '官方账号云端连接备份与多机同步', group: '数据源连接', keywords: ['cloud', 'backup', 'sync', 'yunduan'] },
+    { id: 'mcp-server', label: 'AI MCP 本地服务与安全策略配置', group: '安全与治理', badge: mcpStatus.value?.running ? '运行中' : undefined, keywords: ['mcp', 'agent', 'policy'] },
+    { id: 'local-drivers', label: '本地外置驱动目录管理 (JDBC / ODBC)', group: '安全与治理', keywords: ['driver', 'jdbc', 'odbc', 'qudong'] },
+    { id: 'keymap-config', label: '快捷键方案配置 (DataGrip / IDEA)', group: '视图布局', shortcut: keymap.getDisplay('openKeymap'), keywords: ['keymap', 'shortcut', 'kuaijiejian'] },
+    { id: 'toggle-fullscreen', label: isWindowFullscreen.value ? '退出窗口全屏模式' : '切换窗口全屏模式', group: '视图布局', shortcut: keymap.getDisplay('toggleFullscreen'), keywords: ['fullscreen', 'quanping'] },
+    { id: 'maximize-editor', label: '隐藏全部工具窗口 / 最大化编辑器', group: '视图布局', shortcut: keymap.getDisplay('maximizeEditor'), keywords: ['maximize', 'zen', 'zuidahua'] },
+    { id: 'theme-light', label: '切换外观主题：明亮浅色', group: '视图布局', keywords: ['theme', 'light', 'qianse'] },
+    { id: 'theme-dark', label: '切换外观主题：深邃暗黑', group: '视图布局', keywords: ['theme', 'dark', 'anhei'] },
+    { id: 'theme-eyecare', label: '切换外观主题：清新护眼', group: '视图布局', keywords: ['theme', 'eyecare', 'huyan'] },
+  ];
+});
+
+function handleExecuteCommandPaletteAction(actionId: string) {
+  commandPaletteVisible.value = false;
+  switch (actionId) {
+    case 'new-console':
+      createNewConsoleTab('');
+      break;
+    case 'run-current':
+      void runActiveEditor(false);
+      break;
+    case 'run-all':
+      void runActiveEditor(true);
+      break;
+    case 'explain-plan':
+      handleGenerateExplainPlan('standard', 'new-console');
+      break;
+    case 'format-sql':
+      void formatActiveSql();
+      break;
+    case 'ai-sql-assist':
+      openAiSqlAssistant(lastSqlErrorMessage.value ? 'fix_error' : 'text_to_sql');
+      break;
+    case 'local-history':
+      openLocalHistoryForActiveTab();
+      break;
+    case 'split-editor':
+      toggleSplitEditor();
+      break;
+    case 'detach-window':
+      if (activeTab.value) void handleDetachTabToWindow(activeTab.value);
+      break;
+    case 'find-in-db':
+      openFindInDbModal();
+      break;
+    case 'object-search':
+      handleOpenObjectSearch();
+      break;
+    case 'whole-db-diff':
+      openWholeDbDiffModal();
+      break;
+    case 'table-schema-diff':
+      handleOpenSchemaDiff();
+      break;
+    case 'data-diff':
+      handleOpenCommercialTool('data-diff');
+      break;
+    case 'data-transfer':
+      handleOpenCommercialTool('data-transfer');
+      break;
+    case 'data-dict':
+      handleOpenCommercialTool('data-dict');
+      break;
+    case 'er-diagram':
+      void handleOpenErDiagram();
+      break;
+    case 'create-table':
+      openCreateTableFromToolbar();
+      break;
+    case 'mock-data':
+      openMockDataModal();
+      break;
+    case 'backup-wizard':
+      openBackupRestoreModal(undefined, undefined, 'backup');
+      break;
+    case 'restore-wizard':
+      openBackupRestoreModal(undefined, undefined, 'restore');
+      break;
+    case 'streaming-import':
+      openStreamingImportWizard();
+      break;
+    case 'automation-tasks':
+      openAutomationTasksModal();
+      break;
+    case 'user-privileges':
+      openUserPrivilegeModal();
+      break;
+    case 'server-monitor':
+      handleOpenServerMonitor();
+      break;
+    case 'mongo-studio':
+      openMultiEngineStudio('mongodb');
+      break;
+    case 'duckdb-studio':
+      openMultiEngineStudio('duckdb');
+      break;
+    case 'es-studio':
+      openMultiEngineStudio('elasticsearch');
+      break;
+    case 'new-connection':
+      openConnectionModal(null);
+      break;
+    case 'data-sources':
+      openDataSourcesDialog(false);
+      break;
+    case 'import-export-conn':
+      activeModal.value = 'import';
+      break;
+    case 'cloud-backup':
+      openPacerServerModal(null, null, 'overview');
+      break;
+    case 'mcp-server':
+      openMcpServerModal();
+      break;
+    case 'local-drivers':
+      openLocalDriversModal(null);
+      break;
+    case 'keymap-config':
+      openShortcutsModal('keymap');
+      break;
+    case 'toggle-fullscreen':
+      void handleToggleFullscreen();
+      break;
+    case 'maximize-editor':
+      handleToggleMaximizeEditor();
+      break;
+    case 'theme-light':
+      applyTheme('light');
+      break;
+    case 'theme-dark':
+      applyTheme('dark');
+      break;
+    case 'theme-eyecare':
+      applyTheme('eyecare');
+      break;
+    default:
+      break;
+  }
+}
 
 function openRedisKeyInVisual(profile: ConnectionProfile, dbName: string, keyName: string) {
   syncActiveProjectForProfile(profile);
@@ -3786,7 +4473,9 @@ async function refreshTransactionStatus(profileId: string) {
   const prof = connections.value.find((c) => c.id === profileId);
   if (!prof || isRedisProfile(prof) || !isTauriRuntime()) return;
   try {
-    txStatusByProfile[profileId] = await getTransactionStatus(profileId);
+    const st = await getTransactionStatus(profileId);
+    txStatusByProfile[profileId] = st;
+    syncTxHoldClock(profileId, st);
   } catch {
     // non-fatal
   }
@@ -5205,6 +5894,7 @@ async function runActiveEditor(runAll: boolean) {
     setStatus('请先在顶部工具栏选择一个目标数据源', true);
     return;
   }
+  recordActiveTabHistorySnapshot(tab, 'run');
   await executeEditorTabSource(tab, prof, runAll);
 }
 
@@ -5411,16 +6101,12 @@ async function runStatementsWithGuard(
 
   // Redis keys naturally contain colons (`user:1001`); never trigger SQL named-parameter prompt for Redis.
   if (!skipParams && !isRedis) {
-    const params = extractSqlParameters(joined);
-    if (params.length > 0) {
-      paramContext.value = {
-        profileName: profile.name,
-        dbName,
-        statements,
-        params,
-      };
-      pendingParamExec.value = { label, profile, dbName, sourceTrack };
-      activeModal.value = 'params';
+    const detectedParams = parseSqlParameters(joined, { engineKey: engineKeyOf(profile) });
+    if (detectedParams.length > 0) {
+      sqlParamModalSql.value = joined;
+      sqlParamModalTitle.value = `SQL 参数绑定 · ${profile.name}${dbName ? ` / ${dbName}` : ''}`;
+      sqlParamModalMeta.value = { label, profile, dbName, sourceTrack };
+      sqlParamModalOpen.value = true;
       return;
     }
   }
@@ -5575,6 +6261,27 @@ async function handleRunParamsRaw(rawStatements: string[]) {
   if (!meta) return;
   await runStatementsWithGuard(
     rawStatements,
+    meta.label,
+    meta.profile,
+    meta.dbName,
+    true,
+    meta.sourceTrack,
+  );
+}
+
+async function handleSqlParamPromptExecute(payload: { sql: string }) {
+  sqlParamModalOpen.value = false;
+  const meta = sqlParamModalMeta.value;
+  sqlParamModalMeta.value = null;
+  if (!meta) return;
+  const splitRanges = splitSqlStatementsWithRanges(payload.sql);
+  const stmts =
+    splitRanges.length > 0
+      ? splitRanges.map((r) => r.sql.trim()).filter(Boolean)
+      : [payload.sql.trim()].filter(Boolean);
+  if (stmts.length === 0) return;
+  await runStatementsWithGuard(
+    stmts,
     meta.label,
     meta.profile,
     meta.dbName,
@@ -5834,7 +6541,7 @@ async function executeStatementsBatch(
         detail: sql,
       });
 
-      const summary = await executeSql(
+      let summary = await executeSql(
         profile.id,
         effectiveDb || null,
         sql,
@@ -5850,6 +6557,44 @@ async function executeStatementsBatch(
         queryId,
         queryTimeoutSec.value > 0 ? queryTimeoutSec.value : undefined,
       );
+
+      // Silent idle-disconnect auto-reconnect (safe read-only queries only, outside active transactions)
+      if (
+        !summary.success &&
+        summary.errorMessage &&
+        !isWriteOrDdlStatement(sql) &&
+        !txStatusByProfile[profile.id]?.inTransaction &&
+        looksLikeTransientIdleDisconnect(summary.errorMessage)
+      ) {
+        pushProjectLog({
+          projectId: targetProjectId,
+          profileId: profile.id,
+          profileName: profile.name,
+          dbName: effectiveDb || undefined,
+          level: 'warn',
+          summary: '检测到空闲连接断开，正在静默重连并自动重试查询...',
+          detail: summary.errorMessage,
+        });
+        await disconnectConnection(profile.id).catch(() => {});
+        rawColumns.length = 0;
+        rawRows.length = 0;
+        summary = await executeSql(
+          profile.id,
+          effectiveDb || null,
+          sql,
+          maxRowsLimit.value,
+          (chunk) => {
+            if (rawColumns.length === 0 && chunk.columns.length > 0) {
+              rawColumns.push(...chunk.columns);
+            }
+            if (chunk.rows.length > 0) {
+              rawRows.push(...chunk.rows);
+            }
+          },
+          queryId,
+          queryTimeoutSec.value > 0 ? queryTimeoutSec.value : undefined,
+        );
+      }
 
       let finalCols = rawColumns;
       if (
@@ -6041,10 +6786,12 @@ async function executeStatementsBatch(
     }
 
     if (lastError) {
+      lastSqlErrorMessage.value = lastError;
       const where = statements.length > 1 && firstFailedIndex >= 0 ? `第 ${firstFailedIndex + 1} 条` : '';
       const skipNote = skippedCount > 0 ? `，已停止并跳过后续 ${skippedCount} 条` : '';
       setStatus(`执行异常${where ? `（${where}）` : ''}${skipNote}: ${lastError}`, true);
     } else {
+      lastSqlErrorMessage.value = null;
       setStatus(
         `执行成功 · ${newTabs.length} 条${isRedis ? '命令' : '语句'} · ${totalRowsAll} 行 · ${totalMsAll} ms (${profile.name})`,
       );
@@ -6275,6 +7022,7 @@ async function handleToggleTransactionMode() {
   try {
     const st = await setTransactionMode(prof.id, nextManual);
     txStatusByProfile[prof.id] = st;
+    syncTxHoldClock(prof.id, st);
     setStatus(
       nextManual
         ? `已为「${prof.name}」开启手动事务模式 (Manual Tx)`
@@ -6294,6 +7042,7 @@ async function handleCommitTransaction() {
   try {
     const st = await commitTransaction(prof.id);
     txStatusByProfile[prof.id] = st;
+    syncTxHoldClock(prof.id, st);
     setStatus(`事务已提交 (COMMIT) · ${prof.name}`);
     pushProjectLog({
       projectId: prof.projectId || activeProjectId.value,
@@ -6316,6 +7065,7 @@ async function handleRollbackTransaction() {
   try {
     const st = await rollbackTransaction(prof.id);
     txStatusByProfile[prof.id] = st;
+    syncTxHoldClock(prof.id, st);
     setStatus(`事务已回滚 (ROLLBACK) · ${prof.name}`);
     pushProjectLog({
       projectId: prof.projectId || activeProjectId.value,
@@ -7780,6 +8530,7 @@ async function saveActiveTab(forceSaveAs = false) {
       tab.fileKind = 'markdown';
     }
     recordRecentFile(stats.path);
+    recordActiveTabHistorySnapshot(tab, 'save');
     if (tab.profileId) {
       saveFileDbBinding(stats.path, tab.profileId, tab.dbName || '', activeProjectId.value);
     }
@@ -8691,9 +9442,16 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return;
   }
 
+  // DataGrip / IDEA Find Action Command Palette (Ctrl+Shift+A / Cmd+Shift+A)
+  if (mod && e.shiftKey && !e.altKey && keyLow === 'a') {
+    e.preventDefault();
+    e.stopPropagation();
+    commandPaletteVisible.value = !commandPaletteVisible.value;
+    return;
+  }
+
   if (
     matchesCombo(e, keymap.getCombo('searchEverywhere')) ||
-    (mod && e.shiftKey && keyLow === 'a') ||
     (mod && !e.altKey && !e.shiftKey && (keyLow === 'n' || keyLow === 'e') && keymap.activePreset.value === 'idea')
   ) {
     e.preventDefault();
@@ -8858,7 +9616,27 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     openMenu.value = null;
     tabCtxMenu.visible = false;
-    if (mcpServerModalOpen.value) {
+    if (commandPaletteVisible.value) {
+      commandPaletteVisible.value = false;
+    } else if (sqlParamModalOpen.value) {
+      sqlParamModalOpen.value = false;
+    } else if (aiAssistantVisible.value) {
+      aiAssistantVisible.value = false;
+    } else if (localHistoryVisible.value) {
+      localHistoryVisible.value = false;
+    } else if (wholeDbDiffVisible.value) {
+      wholeDbDiffVisible.value = false;
+    } else if (findInDbVisible.value) {
+      findInDbVisible.value = false;
+    } else if (userPrivilegeVisible.value) {
+      userPrivilegeVisible.value = false;
+    } else if (mockDataVisible.value) {
+      mockDataVisible.value = false;
+    } else if (backupRestoreVisible.value) {
+      backupRestoreVisible.value = false;
+    } else if (automationTasksVisible.value) {
+      automationTasksVisible.value = false;
+    } else if (mcpServerModalOpen.value) {
       mcpServerModalOpen.value = false;
     } else if (localDriversModalOpen.value) {
       localDriversModalOpen.value = false;
@@ -9393,6 +10171,30 @@ onMounted(async () => {
   if (isOhosEnv) {
     await handleIncomingOhosFile();
   }
+  // Hydrate detached multi-screen tab when launched with `?detached=<key>`
+  try {
+    const detachedKey = new URLSearchParams(window.location.search).get('detached');
+    if (detachedKey) {
+      const rawDetached = localStorage.getItem(`pacer.detachedTab.${detachedKey}`);
+      if (rawDetached) {
+        const snap = JSON.parse(rawDetached) as {
+          title?: string;
+          path?: string | null;
+          fileKind?: string;
+          content?: string;
+          profileId?: string;
+          dbName?: string;
+        };
+        createNewConsoleTab(snap.content || '', snap.profileId || '', snap.dbName || '');
+        if (activeTab.value && snap.title) {
+          activeTab.value.title = snap.title;
+        }
+        setStatus(`已载入独立副屏标签「${snap.title || '控制台'}」`);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
   scheduleAstInspect();
   if (autoCheckUpdate.value && isTauriRuntime()) {
     startupUpdateTimer = window.setTimeout(() => {
@@ -9425,6 +10227,10 @@ onBeforeUnmount(() => {
   }
   stopQueryTimer();
   stopPacerPoller();
+  if (txClockTimer !== null) {
+    window.clearInterval(txClockTimer);
+    txClockTimer = null;
+  }
   if (startupUpdateTimer !== null) {
     window.clearTimeout(startupUpdateTimer);
     startupUpdateTimer = null;
@@ -9745,17 +10551,57 @@ onBeforeUnmount(() => {
               <button class="dropdown-item" @click="openMenu = null; handleOpenObjectSearch()">
                 <span>在数据库中全局查找表/字段/Key...</span>
               </button>
+              <button class="dropdown-item" @click="openMenu = null; openFindInDbModal()">
+                <span>全库按内容查数据 (Find in Database)...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openWholeDbDiffModal()">
+                <span>整库结构对比与一键同步 DDL...</span>
+              </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenSchemaDiff()">
-                <span>表结构对比与同步 DDL...</span>
+                <span>单表结构对比与同步 DDL...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenCommercialTool('data-diff')">
-                <span>表数据内容对比与同步 SQL...</span>
+                <span>表数据内容对比与流式增量同步 SQL...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenCommercialTool('data-transfer')">
                 <span>跨库 / 跨引擎数据迁移向导...</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; handleOpenCommercialTool('data-dict')">
-                <span>生成并导出数据库数据字典 (.md / .html)...</span>
+                <span>生成并导出数据库数据字典 (Word / Excel / PDF / MD)...</span>
+              </button>
+              <div class="dropdown-sep" />
+              <button class="dropdown-item" @click="openMenu = null; openMockDataModal()">
+                <span>仿真测试数据批量生成器...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openBackupRestoreModal(undefined, undefined, 'backup')">
+                <span>可视化备份与还原向导 (.sql / .sql.gz)...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openAutomationTasksModal()">
+                <span>本地批处理与定时自动化任务...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openUserPrivilegeModal()">
+                <span>可视化数据库用户与权限管理...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openAiSqlAssistant('text_to_sql')">
+                <span>AI SQL 智能助手 (生成 / 诊断 / 调优)...</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openLocalHistoryForActiveTab()">
+                <span>本地版本历史与快照 Diff 恢复...</span>
+              </button>
+              <div class="dropdown-sep" />
+              <button class="dropdown-item" @click="openMenu = null; openMultiEngineStudio('mongodb')">
+                <span>MongoDB 文档与聚合管道工作台</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openMultiEngineStudio('duckdb')">
+                <span>DuckDB 本地文件 (Parquet / CSV / JSON) SQL 分析</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openMultiEngineStudio('elasticsearch')">
+                <span>Elasticsearch 索引与 REST 调试工作台</span>
+              </button>
+              <div class="dropdown-sep" />
+              <button class="dropdown-item" @click="openMenu = null; commandPaletteVisible = true">
+                <span>全局命令面板 (Find Action)...</span>
+                <span class="shortcut-hint">{{ IS_MAC ? '⌘⇧A' : 'Ctrl+Shift+A' }}</span>
               </button>
               <button class="dropdown-item" @click="openMenu = null; toggleSplitEditor()">
                 <span>{{ splitTab ? '关闭分屏对比编辑器' : '开启分屏对比编辑器' }}</span>
@@ -10359,7 +11205,14 @@ onBeforeUnmount(() => {
           @open-data-diff="(p, d, tName) => handleOpenCommercialTool('data-diff', p, d, tName)"
           @open-data-transfer="(p, d, tName) => handleOpenCommercialTool('data-transfer', p, d, tName)"
           @open-data-dict="(p, d, tName) => handleOpenCommercialTool('data-dict', p, d, tName)"
+          @open-find-in-db="(p, d) => openFindInDbModal(p, d)"
+          @open-whole-db-diff="(p, d) => openWholeDbDiffModal(p, d)"
+          @open-user-privileges="(p, d) => openUserPrivilegeModal(p, d)"
+          @open-backup-restore="(p, d) => openBackupRestoreModal(p, d, 'backup')"
+          @open-mock-data="(p, d, tName) => openMockDataModal(p, d, tName)"
           @inspect-routine="handleInspectRoutine"
+          @call-routine="handleCallRoutineFromTree"
+          @inspect-extra-object="handleInspectExtraObject"
           @dump-sql="handleDumpSql"
           @run-sql-file="handleRunLocalSqlFile"
           @open-redis-new-key="handleOpenRedisNewKey"
@@ -10616,6 +11469,18 @@ onBeforeUnmount(() => {
           @keys-changed="handleRedisWorkspaceKeysChanged"
           @copy-text="copyText"
         />
+        <MongoWorkspace
+          v-else-if="isMultiEngineVisualActive && activeMultiEngineMode"
+          class="oi-island"
+          :profile="activeProfile"
+          :db-name="activeTab?.dbName || selectedDbName || ''"
+          :databases="activeProfile ? (databasesByProfile[activeProfile.id] ?? []) : []"
+          :initial-mode="activeMultiEngineMode"
+          @update:db-name="handleRedisWorkspaceDbChange"
+          @switch-to-console="exitMultiEngineStudioToConsole"
+          @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+          @copy-text="copyText"
+        />
         <template v-else>
         <!-- Editor Island -->
         <div class="editor-island oi-island" :class="{ collapsed: editorCollapsed }">
@@ -10673,6 +11538,17 @@ onBeforeUnmount(() => {
               @click="redisWorkspaceMode = 'visual'"
             >
               Redis 可视化
+            </button>
+            <button
+              v-else-if="activeProfile && getMultiEngineModeForProfile(activeProfile)"
+              class="btn btn-sm btn-primary"
+              title="返回多引擎可视化工作台（MongoDB 文档聚合 / DuckDB 文件分析 / Elasticsearch 调试）"
+              @click="
+                adhocMultiEngineMode = null;
+                multiEngineWorkspaceMode = 'visual';
+              "
+            >
+              可视化工作台
             </button>
             <button
               type="button"
@@ -10828,6 +11704,18 @@ onBeforeUnmount(() => {
             <button
               v-if="!isMarkdownTab"
               type="button"
+              class="ai-assist-trigger-btn"
+              :class="{ active: aiAssistantVisible }"
+              title="AI SQL 智能助手（仅发送表结构 DDL，自然语言生成 / 报错修复 / 性能调优）"
+              @click="openAiSqlAssistant(lastSqlErrorMessage ? 'fix_error' : 'text_to_sql')"
+            >
+              <IdeIcon name="sparkle" :size="13" />
+              <span>AI 助手</span>
+            </button>
+
+            <button
+              v-if="!isMarkdownTab"
+              type="button"
               class="oi-icon-btn"
               :disabled="busy || !activeTab"
               :title="`${t('formatSql')} (${keymap.getDisplay('formatSql')})`"
@@ -10966,6 +11854,17 @@ onBeforeUnmount(() => {
                 <span v-if="activeTxStatus.inTransaction" class="pill pill-test">
                   未提交 {{ activeTxStatus.pendingStatements }}
                 </span>
+                <span
+                  v-if="activeTxStatus.inTransaction && activeTxElapsedSec > 0"
+                  class="tx-lock-timer"
+                  :class="{
+                    'is-warn': activeTxElapsedSec >= 60 && activeTxElapsedSec < 180,
+                    'is-danger': activeTxElapsedSec >= 180,
+                  }"
+                  title="当前手动事务已持续时间，长事务持锁可能导致业务阻塞，请及时 Commit 或 Rollback"
+                >
+                  持锁 {{ formatTxElapsed(activeTxElapsedSec) }}
+                </span>
                 <button
                   class="icon-btn compact"
                   style="color: var(--run-green-bright)"
@@ -11054,6 +11953,9 @@ onBeforeUnmount(() => {
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
               :table-comment-map="activeTableCommentMap"
+              :foreign-key-map="activeForeignKeyMap"
+              :file-path="activeTab.path"
+              :total-bytes="activeTab.byteSize"
               :error-diagnostic="errorDiagnosticByTab[activeTab.id] ?? null"
               :max-rows-limit="maxRowsLimit"
               @update:model-value="updateTabContent"
@@ -11061,6 +11963,10 @@ onBeforeUnmount(() => {
               @run-shortcut="runActiveEditor"
               @run-statement="handleRunGutterStatement(activeTab, $event)"
               @goto-table="handleGotoTableFromEditor"
+              @goto-definition="handleGotoDefinitionFromEditor"
+              @open-ai-assistant="(p) => openAiSqlAssistant(p.mode, p)"
+              @open-local-history="openLocalHistoryForActiveTab"
+              @open-split-compare="toggleSplitEditor"
               @explain-shortcut="runExplainActive"
               @save-shortcut="saveActiveTab(false)"
               @format-shortcut="formatActiveSql"
@@ -12342,7 +13248,147 @@ onBeforeUnmount(() => {
           handleQueryTop100(prof, db, tbl);
         }
       "
+      @send-sql-to-editor="(sql, pid, db) => { erDiagramVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @run-statements="handleRunWholeDbOrErdStatements"
       @notify="setStatus($event)"
+    />
+
+    <!-- ==================== v0.10.22 Competitive Parity Modals & Drawers ==================== -->
+    <SqlParamPromptModal
+      :visible="sqlParamModalOpen"
+      :sql="sqlParamModalSql"
+      :engine-key="sqlParamModalMeta ? engineKeyOf(sqlParamModalMeta.profile) : activeEngineKey"
+      :title="sqlParamModalTitle"
+      @close="
+        sqlParamModalOpen = false;
+        sqlParamModalMeta = null;
+      "
+      @execute="handleSqlParamPromptExecute"
+      @copy="copyText"
+    />
+
+    <LocalHistoryModal
+      :visible="localHistoryVisible"
+      :doc-key="getTabHistoryDocKey(activeTab)"
+      :doc-title="activeTab?.title ?? ''"
+      :current-content="activeTab?.content ?? ''"
+      @close="localHistoryVisible = false"
+      @restore="handleRestoreLocalHistory"
+      @copy="copyText"
+    />
+
+    <AiSqlAssistantDrawer
+      :visible="aiAssistantVisible"
+      :dialect="activeEngineKey"
+      :schema-ddl-context="activeSchemaDdlContext"
+      :schema-map="activeSchemaMap"
+      :column-meta-map="activeColumnMetaMap"
+      :current-sql="activeTab?.content ?? ''"
+      :selected-sql="activeTab?.cursor.selectedText ?? ''"
+      :last-error-message="lastSqlErrorMessage"
+      :initial-mode="aiAssistantMode"
+      @close="aiAssistantVisible = false"
+      @insert-sql="handleAiInsertSql"
+      @replace-selection="handleAiReplaceSelection"
+      @replace-all="handleAiReplaceAll"
+      @notify="setStatus($event)"
+    />
+
+    <WholeDbSchemaDiffModal
+      :visible="wholeDbDiffVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :columns-by-key="columnsByKey"
+      :indexes-by-key="indexesByKey"
+      :foreign-keys-by-key="foreignKeysByKey"
+      :initial-source-profile-id="wholeDbDiffInitialSourceProfileId"
+      :initial-source-db="wholeDbDiffInitialSourceDb"
+      :busy="busy"
+      @close="wholeDbDiffVisible = false"
+      @send-sql-to-editor="(sql, pid, db) => { wholeDbDiffVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @run-statements="handleRunWholeDbOrErdStatements"
+      @notify="setStatus($event)"
+    />
+
+    <FindInDatabaseModal
+      :visible="findInDbVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :initial-profile-id="findInDbInitialProfileId"
+      :initial-db-name="findInDbInitialDb"
+      @close="findInDbVisible = false"
+      @locate-row="handleFindInDbLocateRow"
+      @send-sql-to-editor="(sql, pid, db) => { findInDbVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @notify="setStatus($event)"
+    />
+
+    <UserPrivilegeModal
+      :visible="userPrivilegeVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :initial-profile-id="userPrivilegeInitialProfileId"
+      :initial-db-name="userPrivilegeInitialDb"
+      :busy="busy"
+      @close="userPrivilegeVisible = false"
+      @send-sql-to-editor="(sql, pid, db) => { userPrivilegeVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @notify="setStatus($event)"
+    />
+
+    <MockDataModal
+      :visible="mockDataVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :columns-by-key="columnsByKey"
+      :foreign-keys-by-key="foreignKeysByKey"
+      :initial-profile-id="mockDataInitialProfileId"
+      :initial-db-name="mockDataInitialDb"
+      :initial-table-name="mockDataInitialTable"
+      :busy="busy"
+      @close="mockDataVisible = false"
+      @send-sql-to-editor="(sql, pid, db) => { mockDataVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
+      @data-inserted="(pid, db, tbl, cnt) => setStatus(`已向 ${db}.${tbl} 成功写入 ${cnt} 行仿真测试数据`)"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+    />
+
+    <BackupRestoreModal
+      :visible="backupRestoreVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :routines-by-key="routinesByKey"
+      :initial-profile-id="backupRestoreInitialProfileId"
+      :initial-db-name="backupRestoreInitialDb"
+      :initial-tab="backupRestoreInitialTab"
+      :busy="busy"
+      @close="backupRestoreVisible = false"
+      @restored="
+        (pid, db) => {
+          const prof = connections.find((c) => c.id === pid);
+          if (prof && db) void loadTablesForDb(prof, db);
+        }
+      "
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+    />
+
+    <AutomationTasksModal
+      :visible="automationTasksVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :initial-profile-id="activeProfile?.id ?? ''"
+      :initial-db-name="activeTab?.dbName || selectedDbName || ''"
+      @close="automationTasksVisible = false"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+    />
+
+    <CommandPaletteModal
+      :visible="commandPaletteVisible"
+      :actions="commandPaletteActions"
+      @close="commandPaletteVisible = false"
+      @execute="handleExecuteCommandPaletteAction"
     />
 
     <CommercialToolsModals
@@ -12771,6 +13817,25 @@ onBeforeUnmount(() => {
         "
       >
         <span>关闭未修改的标签页</span>
+      </button>
+      <button
+        class="dropdown-item"
+        @click="
+          tabCtxMenu.visible = false;
+          void handleDetachTabToWindow(tabCtxTab);
+        "
+      >
+        <span>在独立窗口打开 (多屏对比)</span>
+      </button>
+      <button
+        class="dropdown-item"
+        @click="
+          tabCtxMenu.visible = false;
+          activeTabId = tabCtxTab.id;
+          openLocalHistoryForActiveTab();
+        "
+      >
+        <span>查看本地版本历史...</span>
       </button>
       <div class="dropdown-sep" />
       <button

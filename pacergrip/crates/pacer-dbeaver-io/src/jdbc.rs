@@ -476,6 +476,8 @@ pub fn build_jdbc_url(
         DbEngineType::OceanBase => format!("jdbc:oceanbase://{h}{port_part}{db_slash}"),
         DbEngineType::ClickHouse => format!("jdbc:clickhouse://{h}{port_part}{db_slash}"),
         DbEngineType::MongoDb => format!("mongodb://{h}{port_part}{db_slash}"),
+        DbEngineType::DuckDb => format!("jdbc:duckdb:{db}"),
+        DbEngineType::Elasticsearch => format!("http://{h}{port_part}{db_slash}"),
         DbEngineType::Redis => {
             let scheme = if redis_ssl { "rediss" } else { "redis" };
             format!("{scheme}://{h}{port_part}{db_slash}")

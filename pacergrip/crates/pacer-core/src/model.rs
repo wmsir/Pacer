@@ -20,6 +20,10 @@ pub enum DbEngineType {
     ClickHouse,
     MongoDb,
     Redis,
+    #[serde(alias = "duckdb", alias = "duck_db")]
+    DuckDb,
+    #[serde(alias = "es", alias = "opensearch", alias = "openSearch")]
+    Elasticsearch,
     Unknown(String),
 }
 
@@ -58,6 +62,10 @@ impl DbEngineType {
             Self::MongoDb
         } else if norm.contains("redis") {
             Self::Redis
+        } else if norm.contains("duckdb") || norm == "duck" {
+            Self::DuckDb
+        } else if norm.contains("elasticsearch") || norm.contains("opensearch") || norm == "es" {
+            Self::Elasticsearch
         } else {
             Self::Unknown(raw.trim().to_string())
         }
@@ -80,6 +88,8 @@ impl DbEngineType {
             Self::ClickHouse => "clickhouse",
             Self::MongoDb => "mongodb",
             Self::Redis => "redis",
+            Self::DuckDb => "duckdb",
+            Self::Elasticsearch => "elasticsearch",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -99,6 +109,9 @@ impl DbEngineType {
                 | Self::ClickHouse
                 | Self::SqlServer
                 | Self::Redis
+                | Self::MongoDb
+                | Self::DuckDb
+                | Self::Elasticsearch
         )
     }
 
@@ -116,7 +129,8 @@ impl DbEngineType {
             Self::ClickHouse => Some(8123),
             Self::MongoDb => Some(27017),
             Self::Redis => Some(6379),
-            Self::Sqlite | Self::Unknown(_) => None,
+            Self::Elasticsearch => Some(9200),
+            Self::Sqlite | Self::DuckDb | Self::Unknown(_) => None,
         }
     }
 
@@ -215,6 +229,41 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ssh_port() -> u16 {
+    22
+}
+
+/// Single jump-host hop for multi-hop SSH `ProxyJump` tunneling.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshJumpHop {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub auth_type: Option<String>,
+    #[serde(default)]
+    pub key_file: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub passphrase: Option<String>,
+}
+
+/// Parsed host entry from local `~/.ssh/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigHostEntryDto {
+    pub alias: String,
+    pub host_name: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
 /// SSH jump-host tunnel configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,6 +283,18 @@ pub struct SshTunnelConfig {
     pub password: Option<String>,
     #[serde(default, skip_serializing)]
     pub passphrase: Option<String>,
+    /// Optional intermediate ProxyJump hops traversed before the primary SSH bastion.
+    #[serde(default)]
+    pub ssh_jump_hosts: Vec<SshJumpHop>,
+    /// When true, prefer system SSH agent (`SSH_AUTH_SOCK` / OpenSSH Authentication Agent).
+    #[serde(default)]
+    pub use_ssh_agent: bool,
+    /// Optional SOCKS5 or HTTP CONNECT proxy URL (`socks5://...` / `http://...`).
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Optional SSH keepalive heartbeat interval in seconds (clamped 5..=300, default 30).
+    #[serde(default)]
+    pub keepalive_secs: Option<u64>,
 }
 
 /// TLS/SSL transport configuration.
@@ -353,6 +414,24 @@ pub struct DirectConfig {
     /// Optional custom ODBC connection string template for local ODBC connections.
     #[serde(default)]
     pub odbc_connection_string: Option<String>,
+    /// Optional multi-hop SSH ProxyJump hosts (mirrors `ssh.ssh_jump_hosts` when configured directly).
+    #[serde(default)]
+    pub ssh_jump_hosts: Vec<SshJumpHop>,
+    /// Optional SSH agent toggle at connection level.
+    #[serde(default)]
+    pub use_ssh_agent: bool,
+    /// Optional SOCKS5 / HTTP proxy URL (`socks5://...` or `http://...`).
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    /// Optional cloud/enterprise auth mechanism (`aws_iam` / `azure_ad` / `kerberos` / `aliyun_ram`).
+    #[serde(default)]
+    pub cloud_auth_type: Option<String>,
+    /// Optional transport/tunnel keepalive interval in seconds.
+    #[serde(default)]
+    pub keepalive_secs: Option<u64>,
+    /// Optional custom UI color tag (`#hex` or preset token) for the Database Explorer tree.
+    #[serde(default)]
+    pub color_tag: Option<String>,
 }
 
 /// Execution mode governing whether queries run locally or through Pacer governance proxy.
@@ -1048,7 +1127,13 @@ mod tests {
         assert_eq!(DbEngineType::from_str_loose("mongo"), DbEngineType::MongoDb);
         assert_eq!(DbEngineType::MongoDb.as_pacer_db_type(), "mongodb");
         assert_eq!(DbEngineType::MongoDb.default_port(), Some(27017));
-        assert!(!DbEngineType::MongoDb.has_native_direct_driver());
+        assert!(DbEngineType::MongoDb.has_native_direct_driver());
+        assert!(DbEngineType::DuckDb.has_native_direct_driver());
+        assert!(DbEngineType::Elasticsearch.has_native_direct_driver());
+        assert_eq!(DbEngineType::from_str_loose("duckdb"), DbEngineType::DuckDb);
+        assert_eq!(DbEngineType::from_str_loose("opensearch"), DbEngineType::Elasticsearch);
+        assert_eq!(DbEngineType::Elasticsearch.default_port(), Some(9200));
+        assert_eq!(DbEngineType::DuckDb.default_port(), None);
         assert!(!DbEngineType::Oracle.has_native_direct_driver());
         assert!(!DbEngineType::Dameng.has_native_direct_driver());
         assert!(DbEngineType::MySql.has_native_direct_driver());

@@ -3145,6 +3145,12 @@ fn resolve_direct_from_draft(
         external_driver_class,
         odbc_driver_name,
         odbc_connection_string,
+        ssh_jump_hosts: Vec::new(),
+        use_ssh_agent: false,
+        proxy_url: None,
+        cloud_auth_type: None,
+        keepalive_secs: None,
+        color_tag: None,
     };
 
     (db_type, direct, url_password)
@@ -4102,6 +4108,12 @@ pub async fn create_demo_sqlite_connection(
         external_driver_class: None,
         odbc_driver_name: None,
         odbc_connection_string: None,
+        ssh_jump_hosts: Vec::new(),
+        use_ssh_agent: false,
+        proxy_url: None,
+        cloud_auth_type: None,
+        keepalive_secs: None,
+        color_tag: None,
     };
 
     let profile = ConnectionProfile {
@@ -7179,6 +7191,10 @@ mod tests {
                 enabled: true,
                 password: None,
                 passphrase: None,
+                ssh_jump_hosts: Vec::new(),
+                use_ssh_agent: false,
+                proxy_url: None,
+                keepalive_secs: None,
             }),
             ssl: Some(SslConfig {
                 enabled: true,
@@ -7199,6 +7215,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
         let profile = ConnectionProfile {
             id: "prod-1".to_string(),
@@ -7305,6 +7327,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         // Protected vault file as SQLite DB or SSL key MUST be rejected.
@@ -7420,6 +7448,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
         let profile = ConnectionProfile {
             id: "rc4-mysql".to_string(),
@@ -7470,6 +7504,10 @@ mod tests {
             enabled: true,
             password: Some("attacker_ssh_pwd".to_string()),
             passphrase: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            keepalive_secs: None,
         });
         assert!(resolve_draft_password(&state, Some("rc4-mysql"), &injected_ssh, None).is_err());
 
@@ -7506,6 +7544,10 @@ mod tests {
             enabled: true,
             password: None,
             passphrase: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            keepalive_secs: None,
         });
         let mut altered_key = saved_with_ssh.clone();
         altered_key.ssh.as_mut().unwrap().key_file = Some("~/.ssh/other_key".to_string());
@@ -7542,6 +7584,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
         let mut downgraded_redis = saved_redis.clone();
         downgraded_redis.jdbc_url = "redis://redis.internal:6380/0".to_string();
@@ -7573,6 +7621,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
         let mut downgraded_ch = saved_ch.clone();
         downgraded_ch.jdbc_url = "jdbc:clickhouse://ch.internal:8123/default".to_string();
@@ -7653,6 +7707,10 @@ mod tests {
                     enabled: true,
                     password: None,
                     passphrase: None,
+                    ssh_jump_hosts: Vec::new(),
+                    use_ssh_agent: false,
+                    proxy_url: None,
+                    keepalive_secs: None,
                 }),
                 ssl: ca.map(|c| SslConfig {
                     enabled: true,
@@ -7675,6 +7733,12 @@ mod tests {
                 external_driver_class: None,
                 odbc_driver_name: None,
                 odbc_connection_string: None,
+                ssh_jump_hosts: Vec::new(),
+                use_ssh_agent: false,
+                proxy_url: None,
+                cloud_auth_type: None,
+                keepalive_secs: None,
+                color_tag: None,
             };
             ImportedDbeaverConnection {
                 profile: ConnectionProfile {
@@ -7906,6 +7970,12 @@ mod tests {
                 external_driver_class: None,
                 odbc_driver_name: None,
                 odbc_connection_string: None,
+                ssh_jump_hosts: Vec::new(),
+                use_ssh_agent: false,
+                proxy_url: None,
+                cloud_auth_type: None,
+                keepalive_secs: None,
+                color_tag: None,
             },
             None,
         )

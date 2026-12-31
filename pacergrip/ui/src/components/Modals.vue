@@ -13,6 +13,7 @@ import {
   listDatabasesDraft,
   localDriversOverview,
   normalizeLocalDbType,
+  parseLocalSshConfig,
   parsePacerError,
   pickCertificateOrKeyFile,
   pickDbeaverFolder,
@@ -34,6 +35,8 @@ import {
   type PortableBundleInspectDto,
   type ProjectDraft,
   type RiskLevel,
+  type SshConfigHostEntryDto,
+  type SshJumpHop,
   type SshTunnelConfig,
   type SslConfig,
   type WorkspaceProject,
@@ -215,7 +218,9 @@ const ENGINE_OPTIONS = [
   { value: 'openGauss', label: 'openGauss', badge: 'OG', defaultPort: 5432, scheme: 'jdbc:opengauss' },
   { value: 'oracle', label: 'Oracle（推荐服务端代理）', badge: 'ORA', defaultPort: 1521, scheme: 'jdbc:oracle:thin:@/' },
   { value: 'dameng', label: '达梦 Dameng DM8（推荐服务端代理）', badge: 'DM8', defaultPort: 5236, scheme: 'jdbc:dm' },
-  { value: 'mongoDb', label: 'MongoDB（推荐服务端代理）', badge: 'Mongo', defaultPort: 27017, scheme: 'mongodb' },
+  { value: 'mongoDb', label: 'MongoDB (原生直连 / 服务端代理)', badge: 'Mongo', defaultPort: 27017, scheme: 'mongodb' },
+  { value: 'duckDb', label: 'DuckDB (本地 Parquet/CSV/JSON 分析)', badge: 'DuckDB', defaultPort: null, scheme: 'duckdb' },
+  { value: 'elasticsearch', label: 'Elasticsearch / OpenSearch', badge: 'ES', defaultPort: 9200, scheme: 'http' },
   { value: 'sqlServer', label: 'SQL Server', badge: 'MSSQL', defaultPort: 1433, scheme: 'jdbc:sqlserver' },
   { value: 'clickHouse', label: 'ClickHouse', badge: 'CH', defaultPort: 8123, scheme: 'jdbc:clickhouse' },
 ];
@@ -227,6 +232,8 @@ const COLOR_OPTIONS = [
   { value: '#EF4444', label: '红色 · PROD 生产', env: 'PROD' as EnvLevel },
   { value: '#3B82F6', label: '蓝色 · 默认', env: null as EnvLevel | null },
   { value: '#A855F7', label: '紫色 · 备库/只读', env: null as EnvLevel | null },
+  { value: '#06B6D4', label: '青色 · 数据分析/数仓', env: null as EnvLevel | null },
+  { value: '#EC4899', label: '玫瑰红 · 核心业务线', env: null as EnvLevel | null },
 ];
 
 const ENCODING_OPTIONS = [
@@ -281,6 +288,8 @@ function loadSavedSshProfiles(): SavedSshConfigProfile[] {
 }
 
 const savedSshProfiles = ref<SavedSshConfigProfile[]>(loadSavedSshProfiles());
+const localSshConfigHosts = ref<SshConfigHostEntryDto[]>([]);
+const loadingSshConfig = ref(false);
 
 function loadTemplates(): SavedConnTemplate[] {
   try {
@@ -335,6 +344,11 @@ const connForm = reactive<{
   sshPassword: string;
   sshPassphrase: string;
   sshLocalPort: string;
+  sshJumpHosts: SshJumpHop[];
+  useSshAgent: boolean;
+  sshKeepaliveSecs: string;
+  proxyUrl: string;
+  cloudAuthType: string;
   // SSL
   sslEnabled: boolean;
   sslMode: string;
@@ -400,6 +414,11 @@ const connForm = reactive<{
   sshPassword: '',
   sshPassphrase: '',
   sshLocalPort: '',
+  sshJumpHosts: [],
+  useSshAgent: false,
+  sshKeepaliveSecs: '30',
+  proxyUrl: '',
+  cloudAuthType: '',
   sslEnabled: false,
   sslMode: 'verify_identity',
   sslCaCert: '',
@@ -421,11 +440,11 @@ const connForm = reactive<{
   odbcConnectionString: '',
 });
 
-const isSqliteEngine = computed(() => connForm.dbType === 'sqlite');
+const isSqliteEngine = computed(() => connForm.dbType === 'sqlite' || connForm.dbType === 'duckDb');
 const isRedisEngine = computed(() => connForm.dbType === 'redis');
 const isPacerConnected = computed(() => Boolean(props.pacerSession?.connected));
 const isServerRecommendedEngine = computed(() =>
-  ['oracle', 'dameng', 'mongoDb'].includes(connForm.dbType),
+  ['oracle', 'dameng'].includes(connForm.dbType),
 );
 const supportsLocalExternalDriver = computed(
   () => !isSqliteEngine.value && !isRedisEngine.value && connForm.dbType !== 'mongoDb',
@@ -695,6 +714,11 @@ function buildUrlFromFields(): string {
     base = `jdbc:clickhouse://${h}${portPart}${dbPart}`;
   } else if (connForm.dbType === 'mongoDb') {
     base = `mongodb://${h}${portPart}${dbPart}`;
+  } else if (connForm.dbType === 'duckDb') {
+    base = `duckdb:${db || ':memory:'}`;
+  } else if (connForm.dbType === 'elasticsearch') {
+    const scheme = connForm.sslEnabled ? 'https' : 'http';
+    base = `${scheme}://${h}${portPart}${dbPart}`;
   } else if (connForm.dbType === 'redis') {
     const scheme = connForm.sslEnabled ? 'rediss' : 'redis';
     base = `${scheme}://${h}${portPart}${dbPart}`;
@@ -729,13 +753,13 @@ function onEngineChange() {
   if (opt && opt.defaultPort) {
     connForm.port = String(opt.defaultPort);
   }
-  if (connForm.dbType === 'sqlite') {
+  if (connForm.dbType === 'sqlite' || connForm.dbType === 'duckDb') {
     connForm.host = '';
     connForm.port = '';
     connForm.username = '';
     connForm.authType = 'noAuth';
     if (!connForm.database) {
-      connForm.database = 'C:/data/sample.db';
+      connForm.database = connForm.dbType === 'duckDb' ? ':memory:' : 'C:/data/sample.db';
     }
   } else if (connForm.dbType === 'redis') {
     if (!connForm.host) connForm.host = '127.0.0.1';
@@ -965,6 +989,17 @@ function buildDraftPayload(): ConnectionDraft {
           localPort: connForm.sshLocalPort.trim() ? Number(connForm.sshLocalPort) || null : null,
           password: connForm.sshPassword.trim() ? connForm.sshPassword : null,
           passphrase: connForm.sshPassphrase.trim() ? connForm.sshPassphrase : null,
+          sshJumpHosts: connForm.sshJumpHosts
+            .filter((h) => h.host.trim())
+            .map((h) => ({
+              host: h.host.trim(),
+              port: Number(h.port) || 22,
+              username: h.username.trim() || connForm.sshUser.trim(),
+              keyFile: h.keyFile?.trim() || null,
+            })),
+          useSshAgent: connForm.sshAuthType === 'AGENT' || connForm.useSshAgent,
+          proxyUrl: connForm.proxyUrl.trim() || null,
+          keepaliveSecs: Number(connForm.sshKeepaliveSecs) > 0 ? Number(connForm.sshKeepaliveSecs) : 30,
         }
       : null;
 
@@ -1026,6 +1061,9 @@ function buildDraftPayload(): ConnectionDraft {
       connForm.driverOverrideMode === 'odbc'
         ? connForm.odbcConnectionString.trim() || null
         : null,
+    proxyUrl: connForm.proxyUrl.trim() || null,
+    cloudAuthType: connForm.cloudAuthType.trim() || null,
+    colorTag: connForm.color || null,
   };
 }
 
@@ -1076,6 +1114,63 @@ function duplicateSshProfile() {
   const base = (connForm.sshConfigName.trim() || connForm.sshHost.trim() || 'ssh-profile').replace(/\s+\(副本\)$/, '');
   connForm.sshConfigName = `${base} (副本)`;
   saveCurrentSshProfile();
+}
+
+function addSshJumpHop() {
+  connForm.sshJumpHosts.push({ host: '', port: 22, username: connForm.sshUser || 'ops', keyFile: '' });
+}
+
+function removeSshJumpHop(idx: number) {
+  connForm.sshJumpHosts.splice(idx, 1);
+}
+
+async function importFromLocalSshConfig() {
+  loadingSshConfig.value = true;
+  try {
+    const entries = await parseLocalSshConfig();
+    localSshConfigHosts.value = entries;
+    if (entries.length === 0) {
+      emit('notify', '未在本机 ~/.ssh/config 中发现可用主机条目');
+    } else {
+      emit('notify', `已从 ~/.ssh/config 解析 ${entries.length} 个主机，可在下拉框中选择套用`);
+    }
+  } catch (err) {
+    emit('notify', `读取 ~/.ssh/config 失败：${String(err)}`);
+  } finally {
+    loadingSshConfig.value = false;
+  }
+}
+
+function applySshConfigHost(alias: string) {
+  const entry = localSshConfigHosts.value.find((e) => e.alias === alias);
+  if (!entry) return;
+  connForm.sshEnabled = true;
+  connForm.sshConfigName = entry.alias;
+  connForm.sshHost = entry.hostName || entry.alias;
+  connForm.sshPort = String(entry.port || 22);
+  if (entry.user) connForm.sshUser = entry.user;
+  if (entry.identityFile) {
+    connForm.sshAuthType = 'KEY_PAIR';
+    connForm.sshKeyFile = entry.identityFile;
+  }
+  if (entry.proxyJump) {
+    const hops = entry.proxyJump
+      .split(',')
+      .map((raw) => raw.trim())
+      .filter(Boolean)
+      .map((raw) => {
+        const [uPart, hpPart] = raw.includes('@') ? raw.split('@', 2) : ['', raw];
+        const [h, p] = hpPart.split(':');
+        return {
+          host: h || hpPart,
+          port: Number(p) || 22,
+          username: uPart || entry.user || connForm.sshUser || 'ops',
+          keyFile: entry.identityFile || '',
+        };
+      });
+    connForm.sshJumpHosts = hops;
+  }
+  emit('notify', `已套用 ~/.ssh/config 主机「${entry.alias}」`);
 }
 
 async function copyGeneratedSshCommand() {
@@ -1416,6 +1511,16 @@ function applyEditingProfileToForm(
       connForm.sshPassword = '';
       connForm.sshPassphrase = '';
       connForm.sshLocalPort = cfg.ssh?.localPort ? String(cfg.ssh.localPort) : '';
+      connForm.sshJumpHosts = (cfg.ssh?.sshJumpHosts ?? []).map((h) => ({
+        host: h.host,
+        port: h.port || 22,
+        username: h.username || '',
+        keyFile: h.keyFile ?? '',
+      }));
+      connForm.useSshAgent = Boolean(cfg.ssh?.useSshAgent);
+      connForm.sshKeepaliveSecs = cfg.ssh?.keepaliveSecs ? String(cfg.ssh.keepaliveSecs) : '30';
+      connForm.proxyUrl = cfg.proxyUrl ?? cfg.ssh?.proxyUrl ?? '';
+      connForm.cloudAuthType = cfg.cloudAuthType ?? '';
       // SSL
       connForm.sslEnabled = Boolean(cfg.ssl?.enabled);
       connForm.sslMode = cfg.ssl?.mode ?? (cfg.ssl && !cfg.ssl.enabled ? 'disabled' : 'verify_identity');
@@ -1492,6 +1597,11 @@ function applyEditingProfileToForm(
       connForm.sshPassword = '';
       connForm.sshPassphrase = '';
       connForm.sshLocalPort = '';
+      connForm.sshJumpHosts = [];
+      connForm.useSshAgent = false;
+      connForm.sshKeepaliveSecs = '30';
+      connForm.proxyUrl = '';
+      connForm.cloudAuthType = '';
       connForm.sslEnabled = false;
       connForm.sslMode = 'verify_identity';
       connForm.sslCaCert = '';
@@ -3097,13 +3207,21 @@ function runImportLiveTemplates() {
 
             <div class="conn-row">
               <label class="conn-row-label">本地映射端口:</label>
-              <div style="display: flex; align-items: center; gap: 10px">
+              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
                 <input
                   v-model="connForm.sshLocalPort"
                   class="field"
-                  style="max-width: 160px"
+                  style="max-width: 140px"
                   :disabled="!connForm.sshEnabled"
                   placeholder="<Dynamic>"
+                />
+                <label class="conn-row-label" style="min-width: auto">保活(秒):</label>
+                <input
+                  v-model="connForm.sshKeepaliveSecs"
+                  class="field"
+                  style="max-width: 72px"
+                  :disabled="!connForm.sshEnabled"
+                  placeholder="30"
                 />
                 <button
                   class="conn-link-btn"
@@ -3114,8 +3232,93 @@ function runImportLiveTemplates() {
                 >
                   复制 ssh -L 命令
                 </button>
+                <button
+                  class="btn btn-sm"
+                  type="button"
+                  :disabled="loadingSshConfig"
+                  title="扫描并导入本机 ~/.ssh/config 主机与 ProxyJump 配置"
+                  @click="importFromLocalSshConfig"
+                >
+                  {{ loadingSshConfig ? '读取中...' : '从 ~/.ssh/config 导入' }}
+                </button>
               </div>
             </div>
+
+            <div v-if="localSshConfigHosts.length > 0" class="conn-row">
+              <label class="conn-row-label">~/.ssh/config 主机:</label>
+              <select
+                class="field"
+                @change="applySshConfigHost(($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">选择要套用的本机 SSH 主机...</option>
+                <option v-for="entry in localSshConfigHosts" :key="entry.alias" :value="entry.alias">
+                  {{ entry.alias }} ({{ entry.user ? `${entry.user}@` : '' }}{{ entry.hostName }}:{{ entry.port }}{{ entry.proxyJump ? ` via ${entry.proxyJump}` : '' }})
+                </option>
+              </select>
+            </div>
+
+            <div class="conn-row">
+              <label class="conn-row-label">多跳跳板机 (ProxyJump):</label>
+              <div style="display: flex; flex-direction: column; gap: 6px; width: 100%">
+                <div
+                  v-for="(hop, hIdx) in connForm.sshJumpHosts"
+                  :key="hIdx"
+                  style="display: grid; grid-template-columns: 1.4fr 70px 1fr 1.2fr auto; gap: 5px; align-items: center"
+                >
+                  <input v-model="hop.host" class="field" :disabled="!connForm.sshEnabled" placeholder="跳板主机" />
+                  <input v-model.number="hop.port" class="field" :disabled="!connForm.sshEnabled" placeholder="22" />
+                  <input v-model="hop.username" class="field" :disabled="!connForm.sshEnabled" placeholder="用户" />
+                  <input v-model="hop.keyFile" class="field" :disabled="!connForm.sshEnabled" placeholder="私钥路径(可选)" />
+                  <button
+                    class="icon-btn compact"
+                    type="button"
+                    :disabled="!connForm.sshEnabled"
+                    title="移除此跳板机"
+                    @click="removeSshJumpHop(hIdx)"
+                  >
+                    ×
+                  </button>
+                </div>
+                <div style="display: flex; align-items: center; gap: 10px">
+                  <button
+                    class="btn btn-sm"
+                    type="button"
+                    :disabled="!connForm.sshEnabled"
+                    @click="addSshJumpHop"
+                  >
+                    + 添加中转跳板机
+                  </button>
+                  <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer">
+                    <input v-model="connForm.useSshAgent" type="checkbox" :disabled="!connForm.sshEnabled" />
+                    <span>优先尝试本机 SSH Agent</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="conn-section-divider">
+            <span>网络代理与云数据库短期免密鉴权</span>
+          </div>
+
+          <div class="conn-row">
+            <label class="conn-row-label">SOCKS5 / HTTP 代理:</label>
+            <input
+              v-model="connForm.proxyUrl"
+              class="field"
+              placeholder="可选，如 socks5://127.0.0.1:1080 或 http://proxy.corp:8080"
+            />
+          </div>
+
+          <div class="conn-row">
+            <label class="conn-row-label">云短期鉴权模式:</label>
+            <select v-model="connForm.cloudAuthType" class="field">
+              <option value="">标准账号密码 / 证书</option>
+              <option value="aws_iam">AWS RDS IAM 短期令牌</option>
+              <option value="aliyun_ram">阿里云 RDS RAM 鉴权</option>
+              <option value="azure_ad">Azure AD / Entra ID 令牌</option>
+              <option value="kerberos">企业内网 Kerberos (GSSAPI)</option>
+            </select>
           </div>
 
           <div class="conn-section-divider">

@@ -1,30 +1,45 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import {
+  isNativeRuntime,
   listColumns,
   listDatabases,
+  listDbObjectsExtra,
+  listForeignKeys,
   listIndexes,
   listTables,
   searchObjects,
   type ColumnMeta,
   type ConnectionProfile,
   type DatabaseMeta,
+  type ForeignKeyMeta,
   type IndexMeta,
   type ObjectSearchHit,
   type TableMeta,
 } from '../api/ipc';
 import {
-  buildAlterTableDdl,
   buildRedisSaveCommands,
   computeTableSchemaDiff,
   getEngineDisplayName,
   isConnectionProfileReadOnly,
   isRedisEngineKey,
   quoteIdentifier,
-  type AlterColumnDraft,
-  type AlterIndexDraft,
   type RedisEditableType,
 } from '../utils/sqlTools';
+import {
+  buildFullAlterTableDdl,
+  splitDdlStatements,
+  type DesignerCheckSpec,
+  type DesignerColumnSpec,
+  type DesignerForeignKeySpec,
+  type DesignerIndexKind,
+  type DesignerIndexMethod,
+  type DesignerIndexSpec,
+  type DesignerPartitionSpec,
+  type DesignerTableOptions,
+  type DesignerTriggerSpec,
+  type FkCascadeAction,
+} from '../utils/erdForwardDdl';
 
 export type AdvancedModalKind =
   | 'none'
@@ -366,34 +381,83 @@ function executeSchemaSync() {
   );
 }
 
-// ==================== 3. Visual Alter Table Designer ====================
+// ==================== 3. Visual Alter Table Full Designer (7 Tabs) ====================
+type AlterDesignerTab =
+  | 'columns'
+  | 'indexes'
+  | 'foreign-keys'
+  | 'checks'
+  | 'triggers'
+  | 'partitions'
+  | 'options';
+
+const alterTab = ref<AlterDesignerTab>('columns');
 const alterProfile = computed(
   () => props.connections.find((c) => c.id === props.initialProfileId) ?? null,
 );
 const alterEngineKey = computed(() => engineKeyOfProfile(alterProfile.value));
 const alterOrigCols = ref<ColumnMeta[]>([]);
 const alterOrigIndexes = ref<IndexMeta[]>([]);
-const alterDraftCols = ref<AlterColumnDraft[]>([]);
-const alterDraftIndexes = ref<AlterIndexDraft[]>([]);
+const alterOrigFks = ref<ForeignKeyMeta[]>([]);
+const alterDraftCols = ref<DesignerColumnSpec[]>([]);
+const alterDraftIndexes = ref<DesignerIndexSpec[]>([]);
+const alterDraftFks = ref<DesignerForeignKeySpec[]>([]);
+const alterDraftChecks = ref<DesignerCheckSpec[]>([]);
+const alterDraftTriggers = ref<DesignerTriggerSpec[]>([]);
+const alterPartition = ref<DesignerPartitionSpec>({
+  enabled: false,
+  method: 'RANGE',
+  expression: '',
+  hashCount: 4,
+  definitions: [],
+});
+const alterOrigOptions = ref<DesignerTableOptions>({
+  engine: 'InnoDB',
+  charset: 'utf8mb4',
+  collation: 'utf8mb4_unicode_ci',
+  autoIncrementStart: '',
+  comment: '',
+});
+const alterDraftOptions = ref<DesignerTableOptions>({
+  engine: 'InnoDB',
+  charset: 'utf8mb4',
+  collation: 'utf8mb4_unicode_ci',
+  autoIncrementStart: '',
+  comment: '',
+});
 const alterLoading = ref(false);
 const alterError = ref('');
+
+const alterDbTablesList = computed(() => {
+  const k = `${props.initialProfileId}:${props.initialDbName}`;
+  return (props.tablesByKey[k] ?? localTables[k] ?? []).map((t) => t.name);
+});
 
 async function loadAlterMetadata() {
   if (!props.initialProfileId || !props.initialDbName || !props.initialTableName) return;
   alterLoading.value = true;
   alterError.value = '';
+  alterTab.value = 'columns';
   try {
-    const [cols, idxs] = await Promise.all([
+    const [cols, idxs, fks] = await Promise.all([
       fetchColsCached(props.initialProfileId, props.initialDbName, props.initialTableName),
       fetchIndexesCached(props.initialProfileId, props.initialDbName, props.initialTableName),
+      isNativeRuntime()
+        ? listForeignKeys(props.initialProfileId, props.initialDbName, props.initialTableName).catch(() => [])
+        : Promise.resolve([] as ForeignKeyMeta[]),
     ]);
     alterOrigCols.value = cols;
     alterOrigIndexes.value = idxs;
+    alterOrigFks.value = fks;
     alterDraftCols.value = cols.map((c) => ({
       originalName: c.name,
       name: c.name,
       dataType: c.dataType,
+      length: '',
       nullable: c.nullable,
+      primaryKey: c.isPrimaryKey,
+      autoIncrement: false,
+      unsigned: /\bunsigned\b/i.test(c.dataType),
       defaultValue: c.defaultValue ?? '',
       comment: c.comment ?? '',
       isNew: false,
@@ -404,11 +468,77 @@ async function loadAlterMetadata() {
       .map((i) => ({
         originalName: i.name,
         name: i.name,
-        unique: i.unique,
+        indexKind: (i.unique
+          ? 'UNIQUE'
+          : (i.indexType ?? '').toUpperCase().includes('FULLTEXT')
+            ? 'FULLTEXT'
+            : 'NORMAL') as DesignerIndexKind,
         columns: i.columns.join(', '),
+        method: '' as DesignerIndexMethod,
+        comment: '',
         isNew: false,
         deleted: false,
       }));
+    alterDraftFks.value = fks.map((fk) => ({
+      originalName: fk.name,
+      name: fk.name,
+      columns: fk.columnName,
+      refTable: fk.referencedTable,
+      refColumns: fk.referencedColumn,
+      onDelete: ((fk.onDelete ?? 'RESTRICT').toUpperCase() as FkCascadeAction) || 'RESTRICT',
+      onUpdate: ((fk.onUpdate ?? 'RESTRICT').toUpperCase() as FkCascadeAction) || 'RESTRICT',
+      isNew: false,
+      deleted: false,
+    }));
+    alterDraftChecks.value = [];
+
+    // Load existing table triggers & table options metadata when available
+    let loadedTriggers: DesignerTriggerSpec[] = [];
+    if (isNativeRuntime()) {
+      try {
+        const extra = await listDbObjectsExtra(props.initialProfileId, props.initialDbName);
+        loadedTriggers = extra.triggers
+          .filter((tr) => tr.tableName.toLowerCase() === props.initialTableName.toLowerCase())
+          .map((tr) => ({
+            originalName: tr.name,
+            name: tr.name,
+            timing: tr.timing.toUpperCase() === 'AFTER' ? 'AFTER' : 'BEFORE',
+            event:
+              tr.event.toUpperCase() === 'UPDATE'
+                ? 'UPDATE'
+                : tr.event.toUpperCase() === 'DELETE'
+                  ? 'DELETE'
+                  : 'INSERT',
+            body: tr.definition ?? '',
+            isNew: false,
+            deleted: false,
+          }));
+      } catch {
+        // Non-fatal
+      }
+    }
+    alterDraftTriggers.value = loadedTriggers;
+    alterPartition.value = {
+      enabled: false,
+      method: 'RANGE',
+      expression: '',
+      hashCount: 4,
+      definitions: [],
+    };
+
+    const k = `${props.initialProfileId}:${props.initialDbName}`;
+    const tblMeta = (props.tablesByKey[k] ?? localTables[k] ?? []).find(
+      (t) => t.name === props.initialTableName,
+    );
+    const baseOpts: DesignerTableOptions = {
+      engine: tblMeta?.engine || 'InnoDB',
+      charset: 'utf8mb4',
+      collation: 'utf8mb4_unicode_ci',
+      autoIncrementStart: '',
+      comment: tblMeta?.comment ?? '',
+    };
+    alterOrigOptions.value = { ...baseOpts };
+    alterDraftOptions.value = { ...baseOpts };
   } catch (err) {
     alterError.value = String(err);
   } finally {
@@ -420,7 +550,11 @@ function addAlterColumn() {
   alterDraftCols.value.push({
     name: `col_${alterDraftCols.value.length + 1}`,
     dataType: 'VARCHAR(128)',
+    length: '',
     nullable: true,
+    primaryKey: false,
+    autoIncrement: false,
+    unsigned: false,
     defaultValue: '',
     comment: '',
     isNew: true,
@@ -431,29 +565,87 @@ function addAlterColumn() {
 function addAlterIndex() {
   alterDraftIndexes.value.push({
     name: `idx_${props.initialTableName}_${alterDraftIndexes.value.length + 1}`,
-    unique: false,
+    indexKind: 'NORMAL',
     columns: alterDraftCols.value.find((c) => !c.deleted)?.name ?? 'id',
+    method: '',
+    comment: '',
     isNew: true,
     deleted: false,
   });
 }
 
+function addAlterFk() {
+  const fkCol =
+    alterDraftCols.value.find((c) => !c.deleted && c.name.toLowerCase().endsWith('_id'))?.name ??
+    alterDraftCols.value.find((c) => !c.deleted)?.name ??
+    'parent_id';
+  alterDraftFks.value.push({
+    name: `fk_${props.initialTableName}_${alterDraftFks.value.length + 1}`,
+    columns: fkCol,
+    refTable: alterDbTablesList.value.find((t) => t !== props.initialTableName) ?? 'parent_table',
+    refColumns: 'id',
+    onDelete: 'RESTRICT',
+    onUpdate: 'CASCADE',
+    isNew: true,
+    deleted: false,
+  });
+}
+
+function addAlterCheck() {
+  alterDraftChecks.value.push({
+    name: `chk_${props.initialTableName}_${alterDraftChecks.value.length + 1}`,
+    expression: '1 = 1',
+    enforced: true,
+    isNew: true,
+    deleted: false,
+  });
+}
+
+function addAlterTrigger() {
+  alterDraftTriggers.value.push({
+    name: `trg_${props.initialTableName}_au_${alterDraftTriggers.value.length + 1}`,
+    timing: 'AFTER',
+    event: 'UPDATE',
+    body: '-- 在此编写触发器逻辑',
+    isNew: true,
+    deleted: false,
+  });
+}
+
+function addAlterPartitionDef() {
+  alterPartition.value.definitions.push({
+    name: `p_${alterPartition.value.definitions.length + 1}`,
+    valuesExpr: alterPartition.value.method === 'LIST' ? '1, 2' : '2027',
+  });
+}
+
 const alterDdlResult = computed(() =>
-  buildAlterTableDdl({
-    dbName: props.initialDbName,
-    tableName: props.initialTableName,
-    originalColumns: alterOrigCols.value,
-    draftColumns: alterDraftCols.value,
-    originalIndexes: alterOrigIndexes.value,
-    draftIndexes: alterDraftIndexes.value,
-    engineKey: alterEngineKey.value,
-  }),
+  buildFullAlterTableDdl(
+    {
+      dbName: props.initialDbName,
+      tableName: props.initialTableName,
+      originalColumns: alterOrigCols.value,
+      draftColumns: alterDraftCols.value,
+      originalIndexes: alterOrigIndexes.value,
+      draftIndexes: alterDraftIndexes.value,
+      originalForeignKeys: alterOrigFks.value,
+      draftForeignKeys: alterDraftFks.value,
+      draftChecks: alterDraftChecks.value,
+      draftTriggers: alterDraftTriggers.value,
+      partition: alterPartition.value,
+      originalOptions: alterOrigOptions.value,
+      draftOptions: alterDraftOptions.value,
+    },
+    alterEngineKey.value,
+  ),
 );
 
 function executeAlterTable() {
-  const stmts = alterDdlResult.value.statements;
+  const stmts = alterDdlResult.value.statements
+    .flatMap((s) => splitDdlStatements(s))
+    .filter((s) => s.replace(/--[^\n]*/g, '').trim().length > 0);
   if (stmts.length === 0) {
-    emit('notify', '当前未检测到表结构变更');
+    emit('notify', '当前未检测到可执行的表结构变更');
     return;
   }
   if (isProfileReadOnly(alterProfile.value)) {
@@ -928,17 +1120,20 @@ watch(
     </div>
   </div>
 
-  <!-- 3. Visual Alter Table Designer Modal -->
+  <!-- 3. Visual Alter Table Full Designer Modal (7 Tabs) -->
   <div
     v-else-if="modalKind === 'alter-table'"
     class="modal-backdrop"
     @click.self="emit('close')"
   >
-    <div class="modal-card" style="width: min(920px, 95vw)">
+    <div class="modal-card" style="width: min(1040px, 96vw)">
       <div class="modal-header">
         <span>
-          可视化修改表结构 ·
+          可视化修改表完整设计器 ·
           <span style="font-family: var(--font-mono)">{{ initialDbName }}.{{ initialTableName }}</span>
+          <span class="pill pill-neutral" style="margin-left: 6px">
+            {{ getEngineDisplayName(alterEngineKey) }}
+          </span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
@@ -947,130 +1142,415 @@ watch(
         {{ alterError }}
       </div>
 
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
-        <span style="font-size: 12px; font-weight: 600">
-          字段列表 ({{ alterDraftCols.filter((c) => !c.deleted).length }})
-          <span v-if="alterLoading" style="color: var(--text-secondary); font-weight: 400"> · 加载中...</span>
-        </span>
-        <button class="btn btn-sm" @click="addAlterColumn">
-          + 新增字段
-        </button>
+      <!-- 7-Tab Alter Designer Switcher -->
+      <div class="conn-tabs-bar" style="margin: 0 0 8px; padding-bottom: 6px">
+        <div class="conn-tab-list">
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'columns' }" @click="alterTab = 'columns'">
+            字段 ({{ alterDraftCols.filter((c) => !c.deleted).length }})
+          </button>
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'indexes' }" @click="alterTab = 'indexes'">
+            索引 ({{ alterDraftIndexes.filter((i) => !i.deleted).length }})
+          </button>
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'foreign-keys' }" @click="alterTab = 'foreign-keys'">
+            外键 ({{ alterDraftFks.filter((f) => !f.deleted).length }})
+          </button>
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'checks' }" @click="alterTab = 'checks'">
+            检查约束 ({{ alterDraftChecks.filter((c) => !c.deleted).length }})
+          </button>
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'triggers' }" @click="alterTab = 'triggers'">
+            触发器 ({{ alterDraftTriggers.filter((t) => !t.deleted).length }})
+          </button>
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'partitions' }" @click="alterTab = 'partitions'">
+            分区 {{ alterPartition.enabled ? '●' : '' }}
+          </button>
+          <button type="button" class="conn-tab" :class="{ active: alterTab === 'options' }" @click="alterTab = 'options'">
+            表选项
+          </button>
+        </div>
+        <span v-if="alterLoading" style="font-size: 11px; color: var(--text-secondary)">加载元数据中...</span>
       </div>
 
-      <div class="designer-scroll" style="max-height: 230px">
-        <table class="designer-table">
-          <thead>
-            <tr>
-              <th>字段名</th>
-              <th>数据类型</th>
-              <th style="width: 54px; text-align: center">可空</th>
-              <th>默认值</th>
-              <th>注释</th>
-              <th style="width: 68px; text-align: center">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="(col, idx) in alterDraftCols"
-              :key="idx"
-              :class="{ 'diff-row-removed': col.deleted, 'diff-row-added': col.isNew && !col.deleted }"
-            >
-              <td>
-                <input
-                  v-model="col.name"
-                  class="field"
-                  :disabled="col.deleted"
-                  style="font-family: var(--font-mono); padding: 2px 5px"
-                />
-              </td>
-              <td>
-                <input
-                  v-model="col.dataType"
-                  list="pacer-alter-col-types"
-                  class="field"
-                  :disabled="col.deleted"
-                  style="font-family: var(--font-mono); padding: 2px 5px"
-                />
-              </td>
-              <td style="text-align: center">
-                <input v-model="col.nullable" type="checkbox" :disabled="col.deleted" />
-              </td>
-              <td>
-                <input v-model="col.defaultValue" class="field" :disabled="col.deleted" style="padding: 2px 5px" />
-              </td>
-              <td>
-                <input v-model="col.comment" class="field" :disabled="col.deleted" style="padding: 2px 5px" />
-              </td>
-              <td style="text-align: center">
-                <button
-                  v-if="col.isNew"
-                  class="cell-inline-btn"
-                  @click="alterDraftCols.splice(idx, 1)"
-                >
-                  移除
-                </button>
-                <button
-                  v-else
-                  class="cell-inline-btn"
-                  @click="col.deleted = !col.deleted"
-                >
-                  {{ col.deleted ? '恢复' : '删除' }}
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <datalist id="pacer-alter-col-types">
-          <option v-for="tOpt in COMMON_ALTER_TYPES" :key="tOpt" :value="tOpt" />
-        </datalist>
+      <!-- Tab 1: Columns -->
+      <div v-if="alterTab === 'columns'" class="alter-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
+          <span style="font-size: 12px; font-weight: 600">
+            字段列表 ({{ alterDraftCols.filter((c) => !c.deleted).length }})
+          </span>
+          <button type="button" class="btn btn-sm" @click="addAlterColumn">+ 新增字段</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 245px">
+          <table class="designer-table">
+            <thead>
+              <tr>
+                <th>字段名</th>
+                <th>数据类型</th>
+                <th style="width: 54px; text-align: center">可空</th>
+                <th style="width: 54px; text-align: center">无符号</th>
+                <th>默认值</th>
+                <th>注释</th>
+                <th style="width: 68px; text-align: center">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(col, idx) in alterDraftCols"
+                :key="idx"
+                :class="{ 'diff-row-removed': col.deleted, 'diff-row-added': col.isNew && !col.deleted }"
+              >
+                <td>
+                  <input
+                    v-model="col.name"
+                    class="field"
+                    :disabled="col.deleted"
+                    style="font-family: var(--font-mono); padding: 2px 5px"
+                  />
+                </td>
+                <td>
+                  <input
+                    v-model="col.dataType"
+                    list="pacer-alter-col-types"
+                    class="field"
+                    :disabled="col.deleted"
+                    style="font-family: var(--font-mono); padding: 2px 5px"
+                  />
+                </td>
+                <td style="text-align: center">
+                  <input v-model="col.nullable" type="checkbox" :disabled="col.deleted" />
+                </td>
+                <td style="text-align: center">
+                  <input v-model="col.unsigned" type="checkbox" :disabled="col.deleted" />
+                </td>
+                <td>
+                  <input v-model="col.defaultValue" class="field" :disabled="col.deleted" style="padding: 2px 5px" />
+                </td>
+                <td>
+                  <input v-model="col.comment" class="field" :disabled="col.deleted" style="padding: 2px 5px" />
+                </td>
+                <td style="text-align: center">
+                  <button v-if="col.isNew" type="button" class="cell-inline-btn" @click="alterDraftCols.splice(idx, 1)">
+                    移除
+                  </button>
+                  <button v-else type="button" class="cell-inline-btn" @click="col.deleted = !col.deleted">
+                    {{ col.deleted ? '恢复' : '删除' }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <datalist id="pacer-alter-col-types">
+            <option v-for="tOpt in COMMON_ALTER_TYPES" :key="tOpt" :value="tOpt" />
+          </datalist>
+        </div>
       </div>
 
-      <div style="display: flex; align-items: center; justify-content: space-between; margin: 6px 0">
-        <span style="font-size: 12px; font-weight: 600">普通 / 唯一索引</span>
-        <button class="btn btn-sm" @click="addAlterIndex">
-          + 新增索引
-        </button>
+      <!-- Tab 2: Indexes -->
+      <div v-else-if="alterTab === 'indexes'" class="alter-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
+          <span style="font-size: 12px; font-weight: 600">
+            普通 / 唯一 / 全文索引（支持联合多列与前缀长度如 <code>title(64), status</code>）
+          </span>
+          <button type="button" class="btn btn-sm" @click="addAlterIndex">+ 新增索引</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 245px">
+          <div v-if="alterDraftIndexes.length === 0" class="alter-empty-tip">暂无非主键索引</div>
+          <table v-else class="designer-table">
+            <thead>
+              <tr>
+                <th>索引名</th>
+                <th style="width: 112px">索引类型</th>
+                <th>索引列与前缀</th>
+                <th style="width: 90px">方法</th>
+                <th>注释</th>
+                <th style="width: 68px; text-align: center">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(ix, i) in alterDraftIndexes"
+                :key="i"
+                :class="{ 'diff-row-removed': ix.deleted, 'diff-row-added': ix.isNew && !ix.deleted }"
+              >
+                <td>
+                  <input v-model="ix.name" class="field" :disabled="!ix.isNew || ix.deleted" style="font-family: var(--font-mono); padding: 2px 5px" />
+                </td>
+                <td>
+                  <select v-model="ix.indexKind" class="field" :disabled="!ix.isNew || ix.deleted" style="padding: 2px 4px">
+                    <option value="NORMAL">普通</option>
+                    <option value="UNIQUE">唯一</option>
+                    <option value="FULLTEXT">全文</option>
+                  </select>
+                </td>
+                <td>
+                  <input v-model="ix.columns" class="field" :disabled="!ix.isNew || ix.deleted" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="逗号分隔，支持 col(32)" />
+                </td>
+                <td>
+                  <select v-model="ix.method" class="field" :disabled="!ix.isNew || ix.deleted" style="padding: 2px 4px">
+                    <option value="">默认</option>
+                    <option value="BTREE">BTREE</option>
+                    <option value="HASH">HASH</option>
+                  </select>
+                </td>
+                <td>
+                  <input v-model="ix.comment" class="field" :disabled="!ix.isNew || ix.deleted" style="padding: 2px 5px" />
+                </td>
+                <td style="text-align: center">
+                  <button v-if="ix.isNew" type="button" class="cell-inline-btn" @click="alterDraftIndexes.splice(i, 1)">移除</button>
+                  <button v-else type="button" class="cell-inline-btn" @click="ix.deleted = !ix.deleted">{{ ix.deleted ? '恢复' : '删除' }}</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
-      <div v-if="alterDraftIndexes.length > 0" class="designer-scroll" style="max-height: 110px">
-        <table class="designer-table">
-          <tbody>
-            <tr
-              v-for="(ix, i) in alterDraftIndexes"
-              :key="i"
-              :class="{ 'diff-row-removed': ix.deleted, 'diff-row-added': ix.isNew && !ix.deleted }"
-            >
-              <td>
-                <input v-model="ix.name" class="field" :disabled="!ix.isNew || ix.deleted" style="font-family: var(--font-mono); padding: 2px 5px" />
-              </td>
-              <td style="width: 72px">
-                <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 11px">
-                  <input v-model="ix.unique" type="checkbox" :disabled="!ix.isNew || ix.deleted" /> 唯一
-                </label>
-              </td>
-              <td>
-                <input v-model="ix.columns" class="field" :disabled="!ix.isNew || ix.deleted" style="font-family: var(--font-mono); padding: 2px 5px" placeholder="逗号分隔列名" />
-              </td>
-              <td style="width: 68px; text-align: center">
-                <button v-if="ix.isNew" class="cell-inline-btn" @click="alterDraftIndexes.splice(i, 1)">移除</button>
-                <button v-else class="cell-inline-btn" @click="ix.deleted = !ix.deleted">{{ ix.deleted ? '恢复' : '删除' }}</button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+      <!-- Tab 3: Foreign Keys -->
+      <div v-else-if="alterTab === 'foreign-keys'" class="alter-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
+          <span style="font-size: 12px; font-weight: 600">外键约束与级联规则</span>
+          <button type="button" class="btn btn-sm" @click="addAlterFk">+ 新增外键</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 245px">
+          <div v-if="alterDraftFks.length === 0" class="alter-empty-tip">暂无外键约束</div>
+          <table v-else class="designer-table">
+            <thead>
+              <tr>
+                <th>外键名</th>
+                <th>本表列</th>
+                <th>引用表</th>
+                <th>引用列</th>
+                <th style="width: 108px">ON DELETE</th>
+                <th style="width: 108px">ON UPDATE</th>
+                <th style="width: 68px; text-align: center">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(fk, i) in alterDraftFks"
+                :key="i"
+                :class="{ 'diff-row-removed': fk.deleted, 'diff-row-added': fk.isNew && !fk.deleted }"
+              >
+                <td><input v-model="fk.name" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="fk.columns" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td>
+                  <input v-model="fk.refTable" list="pacer-alter-fk-tables" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" />
+                </td>
+                <td><input v-model="fk.refColumns" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td>
+                  <select v-model="fk.onDelete" class="field" :disabled="!fk.isNew || fk.deleted" style="padding: 2px 4px">
+                    <option value="RESTRICT">RESTRICT</option>
+                    <option value="CASCADE">CASCADE</option>
+                    <option value="SET NULL">SET NULL</option>
+                    <option value="NO ACTION">NO ACTION</option>
+                  </select>
+                </td>
+                <td>
+                  <select v-model="fk.onUpdate" class="field" :disabled="!fk.isNew || fk.deleted" style="padding: 2px 4px">
+                    <option value="CASCADE">CASCADE</option>
+                    <option value="RESTRICT">RESTRICT</option>
+                    <option value="SET NULL">SET NULL</option>
+                    <option value="NO ACTION">NO ACTION</option>
+                  </select>
+                </td>
+                <td style="text-align: center">
+                  <button v-if="fk.isNew" type="button" class="cell-inline-btn" @click="alterDraftFks.splice(i, 1)">移除</button>
+                  <button v-else type="button" class="cell-inline-btn" @click="fk.deleted = !fk.deleted">{{ fk.deleted ? '恢复' : '删除' }}</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <datalist id="pacer-alter-fk-tables">
+            <option v-for="tn in alterDbTablesList" :key="tn" :value="tn" />
+          </datalist>
+        </div>
       </div>
 
-      <div v-if="alterDdlResult.warnings.length > 0" class="diff-warning-box">
+      <!-- Tab 4: CHECK Constraints -->
+      <div v-else-if="alterTab === 'checks'" class="alter-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
+          <span style="font-size: 12px; font-weight: 600">检查约束 (CHECK)</span>
+          <button type="button" class="btn btn-sm" @click="addAlterCheck">+ 新增检查约束</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 245px">
+          <div v-if="alterDraftChecks.length === 0" class="alter-empty-tip">暂无新增检查约束</div>
+          <table v-else class="designer-table">
+            <thead>
+              <tr>
+                <th style="width: 190px">约束名称</th>
+                <th>表达式</th>
+                <th style="width: 68px; text-align: center">强制</th>
+                <th style="width: 68px; text-align: center">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(chk, i) in alterDraftChecks"
+                :key="i"
+                :class="{ 'diff-row-removed': chk.deleted, 'diff-row-added': chk.isNew && !chk.deleted }"
+              >
+                <td><input v-model="chk.name" class="field" :disabled="chk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="chk.expression" class="field" :disabled="chk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td style="text-align: center"><input v-model="chk.enforced" type="checkbox" :disabled="chk.deleted" /></td>
+                <td style="text-align: center">
+                  <button v-if="chk.isNew" type="button" class="cell-inline-btn" @click="alterDraftChecks.splice(i, 1)">移除</button>
+                  <button v-else type="button" class="cell-inline-btn" @click="chk.deleted = !chk.deleted">{{ chk.deleted ? '恢复' : '删除' }}</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 5: Triggers -->
+      <div v-else-if="alterTab === 'triggers'" class="alter-tab-panel">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
+          <span style="font-size: 12px; font-weight: 600">触发器管理 (Triggers)</span>
+          <button type="button" class="btn btn-sm" @click="addAlterTrigger">+ 新增触发器</button>
+        </div>
+        <div class="designer-scroll" style="max-height: 245px; padding: 6px">
+          <div v-if="alterDraftTriggers.length === 0" class="alter-empty-tip">当前表暂无触发器</div>
+          <div
+            v-for="(trg, i) in alterDraftTriggers"
+            :key="i"
+            class="alter-trigger-card"
+            :class="{ 'diff-row-removed': trg.deleted, 'diff-row-added': trg.isNew && !trg.deleted }"
+          >
+            <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 5px">
+              <input v-model="trg.name" class="field" :disabled="!trg.isNew || trg.deleted" style="flex: 1; font-family: var(--font-mono); padding: 2px 6px" />
+              <select v-model="trg.timing" class="field" :disabled="!trg.isNew || trg.deleted" style="width: 96px; padding: 2px 4px">
+                <option value="BEFORE">BEFORE</option>
+                <option value="AFTER">AFTER</option>
+              </select>
+              <select v-model="trg.event" class="field" :disabled="!trg.isNew || trg.deleted" style="width: 100px; padding: 2px 4px">
+                <option value="INSERT">INSERT</option>
+                <option value="UPDATE">UPDATE</option>
+                <option value="DELETE">DELETE</option>
+              </select>
+              <button v-if="trg.isNew" type="button" class="cell-inline-btn" @click="alterDraftTriggers.splice(i, 1)">移除</button>
+              <button v-else type="button" class="cell-inline-btn" @click="trg.deleted = !trg.deleted">{{ trg.deleted ? '恢复' : '删除' }}</button>
+            </div>
+            <textarea
+              v-model="trg.body"
+              class="field"
+              rows="2"
+              :disabled="!trg.isNew || trg.deleted"
+              style="width: 100%; font-family: var(--font-mono); font-size: 11.5px"
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 6: Partitions -->
+      <div v-else-if="alterTab === 'partitions'" class="alter-tab-panel">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px">
+          <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; cursor: pointer">
+            <input v-model="alterPartition.enabled" type="checkbox" /> 重新配置分区 (ALTER TABLE ... PARTITION BY)
+          </label>
+          <select v-model="alterPartition.method" class="field" style="width: 130px" :disabled="!alterPartition.enabled">
+            <option value="RANGE">RANGE 范围分区</option>
+            <option value="HASH">HASH 哈希分区</option>
+            <option value="LIST">LIST 列表分区</option>
+          </select>
+          <input
+            v-model="alterPartition.expression"
+            class="field"
+            style="flex: 1; font-family: var(--font-mono)"
+            :disabled="!alterPartition.enabled"
+            placeholder="分区表达式（如 YEAR(created_at) 或 id）"
+          />
+          <input
+            v-if="alterPartition.method === 'HASH'"
+            v-model.number="alterPartition.hashCount"
+            type="number"
+            min="1"
+            max="1024"
+            class="field"
+            style="width: 100px"
+            :disabled="!alterPartition.enabled"
+          />
+          <button
+            v-else
+            type="button"
+            class="btn btn-sm"
+            :disabled="!alterPartition.enabled"
+            @click="addAlterPartitionDef"
+          >
+            + 添加分区
+          </button>
+        </div>
+        <div v-if="alterPartition.enabled && alterPartition.method !== 'HASH'" class="designer-scroll" style="max-height: 175px">
+          <table class="designer-table">
+            <thead>
+              <tr>
+                <th style="width: 180px">分区名称</th>
+                <th>分区值定义</th>
+                <th style="width: 44px"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(pd, i) in alterPartition.definitions" :key="i">
+                <td><input v-model="pd.name" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="pd.valuesExpr" class="field" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td style="text-align: center">
+                  <button type="button" class="icon-btn compact" @click="alterPartition.definitions.splice(i, 1)">×</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 7: Table Options -->
+      <div v-else class="alter-tab-panel">
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+          <div class="form-field">
+            <label>存储引擎</label>
+            <select v-model="alterDraftOptions.engine" class="field" style="font-family: var(--font-mono)">
+              <option value="InnoDB">InnoDB</option>
+              <option value="MyISAM">MyISAM</option>
+              <option value="MEMORY">MEMORY</option>
+              <option value="ARCHIVE">ARCHIVE</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>自增起始值 (AUTO_INCREMENT)</label>
+            <input v-model="alterDraftOptions.autoIncrementStart" class="field" style="font-family: var(--font-mono)" placeholder="留空表示不变更" />
+          </div>
+          <div class="form-field">
+            <label>字符集</label>
+            <select v-model="alterDraftOptions.charset" class="field" style="font-family: var(--font-mono)">
+              <option value="utf8mb4">utf8mb4</option>
+              <option value="utf8">utf8</option>
+              <option value="latin1">latin1</option>
+              <option value="gbk">gbk</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>排序规则</label>
+            <select v-model="alterDraftOptions.collation" class="field" style="font-family: var(--font-mono)">
+              <option value="utf8mb4_unicode_ci">utf8mb4_unicode_ci</option>
+              <option value="utf8mb4_0900_ai_ci">utf8mb4_0900_ai_ci</option>
+              <option value="utf8mb4_general_ci">utf8mb4_general_ci</option>
+              <option value="utf8mb4_bin">utf8mb4_bin</option>
+            </select>
+          </div>
+          <div class="form-field" style="grid-column: span 2">
+            <label>表注释 (Table Comment)</label>
+            <input v-model="alterDraftOptions.comment" class="field" placeholder="表注释说明" />
+          </div>
+        </div>
+      </div>
+
+      <div v-if="alterDdlResult.warnings.length > 0" class="diff-warning-box" style="margin-top: 6px">
         <div v-for="(w, wi) in alterDdlResult.warnings" :key="wi">{{ w }}</div>
       </div>
 
-      <div style="font-size: 11.5px; font-weight: 600; margin-bottom: 4px">
-        ALTER DDL 预览（{{ getEngineDisplayName(alterEngineKey) }} 方言）
+      <div style="font-size: 11.5px; font-weight: 600; margin: 6px 0 4px">
+        增量 ALTER DDL 预览（{{ getEngineDisplayName(alterEngineKey) }} 方言）
       </div>
-      <pre class="code-viewer" style="max-height: 140px">{{
+      <pre class="code-viewer" style="max-height: 155px">{{
         alterDdlResult.statements.length > 0
           ? alterDdlResult.statements.join('\n')
-          : '-- 暂无表结构改动，请调整上方字段或索引后查看预览。'
+          : '-- 暂无表结构改动，请调整上方各标签页配置后查看增量 DDL 预览。'
       }}</pre>
 
       <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px">
@@ -1297,3 +1777,25 @@ watch(
     </div>
   </div>
 </template>
+
+<style scoped>
+.alter-tab-panel {
+  min-height: 190px;
+  margin-bottom: 6px;
+}
+
+.alter-empty-tip {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.alter-trigger-card {
+  padding: 7px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-raised);
+  margin-bottom: 6px;
+}
+</style>

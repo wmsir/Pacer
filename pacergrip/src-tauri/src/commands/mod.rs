@@ -1531,3 +1531,297 @@ pub async fn pacer_cloud_backup_restore_cmd(
 pub async fn pacer_cloud_backup_delete_cmd(state: State<'_, AppState>) -> Result<bool, String> {
     pacer_runtime::cloud_backup::pacer_cloud_backup_delete_cmd(&state).await
 }
+
+// ============================================================================
+// v0.10.22 Competitive Parity Power Studio Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn find_in_database_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::FindInDatabaseRequest,
+) -> Result<pacer_runtime::studio_power::FindInDatabaseResultDto, String> {
+    pacer_runtime::studio_power::find_in_database(&state, request).await
+}
+
+#[tauri::command]
+pub async fn whole_db_schema_diff_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::WholeDbSchemaDiffRequest,
+) -> Result<pacer_runtime::studio_power::WholeDbSchemaDiffResultDto, String> {
+    pacer_runtime::studio_power::whole_db_schema_diff(&state, request).await
+}
+
+#[tauri::command]
+pub async fn streaming_data_diff_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::StreamingDataDiffRequest,
+) -> Result<pacer_runtime::studio_power::StreamingDataDiffResultDto, String> {
+    pacer_runtime::studio_power::streaming_data_diff(&state, request).await
+}
+
+#[tauri::command]
+pub async fn mock_data_insert_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::MockDataInsertRequest,
+) -> Result<pacer_runtime::studio_power::MockDataInsertResultDto, String> {
+    pacer_runtime::studio_power::mock_data_insert(&state, request).await
+}
+
+#[tauri::command]
+pub async fn list_db_users_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Vec<pacer_runtime::studio_power::DbUserPrivilegeDto>, String> {
+    pacer_runtime::studio_power::list_db_users(&state, profile_id).await
+}
+
+#[tauri::command]
+pub async fn execute_db_privilege_sql_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    statements: Vec<String>,
+) -> Result<pacer_runtime::studio_power::ExecuteDbPrivilegeSqlResultDto, String> {
+    pacer_runtime::studio_power::execute_db_privilege_sql(&state, profile_id, statements).await
+}
+
+#[tauri::command]
+pub async fn list_db_objects_extra_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+) -> Result<pacer_runtime::studio_power::DbExtraObjectsDto, String> {
+    pacer_runtime::studio_power::list_db_objects_extra(&state, profile_id, db_name).await
+}
+
+#[tauri::command]
+pub async fn git_workspace_status_cmd(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> Result<pacer_runtime::studio_power::GitWorkspaceStatusDto, String> {
+    pacer_runtime::studio_power::git_workspace_status(&state, dir_path).await
+}
+
+#[tauri::command]
+pub async fn git_workspace_diff_cmd(
+    state: State<'_, AppState>,
+    dir_path: String,
+    file_path: Option<String>,
+) -> Result<String, String> {
+    pacer_runtime::studio_power::git_workspace_diff(&state, dir_path, file_path).await
+}
+
+#[tauri::command]
+pub async fn git_workspace_commit_cmd(
+    state: State<'_, AppState>,
+    dir_path: String,
+    message: String,
+    files: Option<Vec<String>>,
+) -> Result<String, String> {
+    pacer_runtime::studio_power::git_workspace_commit(&state, dir_path, message, files).await
+}
+
+#[tauri::command]
+pub async fn automation_list_tasks_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<pacer_runtime::studio_power::AutomationTaskDto>, String> {
+    pacer_runtime::studio_power::automation_list_tasks(&state).await
+}
+
+#[tauri::command]
+pub async fn automation_save_task_cmd(
+    state: State<'_, AppState>,
+    task: pacer_runtime::studio_power::AutomationTaskDto,
+) -> Result<Vec<pacer_runtime::studio_power::AutomationTaskDto>, String> {
+    pacer_runtime::studio_power::automation_save_task(&state, task).await
+}
+
+#[tauri::command]
+pub async fn automation_delete_task_cmd(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Vec<pacer_runtime::studio_power::AutomationTaskDto>, String> {
+    pacer_runtime::studio_power::automation_delete_task(&state, task_id).await
+}
+
+#[tauri::command]
+pub async fn automation_run_task_cmd(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<pacer_runtime::studio_power::AutomationRunLogDto, String> {
+    pacer_runtime::studio_power::automation_run_task(&state, task_id).await
+}
+
+#[tauri::command]
+pub async fn enhanced_sql_dump_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::EnhancedSqlDumpRequest,
+) -> Result<pacer_runtime::studio_power::EnhancedSqlDumpResultDto, String> {
+    pacer_runtime::studio_power::enhanced_sql_dump(&state, request).await
+}
+
+#[tauri::command]
+pub async fn enhanced_sql_restore_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::EnhancedSqlRestoreRequest,
+) -> Result<pacer_runtime::studio_power::EnhancedSqlRestoreResultDto, String> {
+    pacer_runtime::studio_power::enhanced_sql_restore(&state, request).await
+}
+
+#[tauri::command]
+pub async fn server_monitor_snapshot_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<pacer_runtime::studio_power::ServerMonitorSnapshotDto, String> {
+    pacer_runtime::studio_power::server_monitor_snapshot(&state, profile_id).await
+}
+
+#[tauri::command]
+pub async fn mongo_list_collections_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+) -> Result<Vec<pacer_runtime::studio_power::MongoCollectionInfo>, String> {
+    pacer_runtime::studio_power::mongo_list_collections(&state, profile_id, db_name).await
+}
+
+#[tauri::command]
+pub async fn mongo_find_documents_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::MongoFindRequest,
+) -> Result<pacer_runtime::studio_power::MongoFindOutput, String> {
+    pacer_runtime::studio_power::mongo_find_documents(&state, request).await
+}
+
+#[tauri::command]
+pub async fn mongo_mutate_document_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::studio_power::MongoMutateRequest,
+) -> Result<pacer_runtime::studio_power::MongoMutateOutput, String> {
+    pacer_runtime::studio_power::mongo_mutate_document(&state, request).await
+}
+
+#[tauri::command]
+pub async fn mongo_aggregate_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    collection: String,
+    pipeline_json: String,
+) -> Result<pacer_runtime::studio_power::MongoFindOutput, String> {
+    pacer_runtime::studio_power::mongo_aggregate(
+        &state,
+        profile_id,
+        db_name,
+        collection,
+        pipeline_json,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mongo_list_indexes_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    collection: String,
+) -> Result<Vec<pacer_runtime::studio_power::MongoIndexInfo>, String> {
+    pacer_runtime::studio_power::mongo_list_indexes(&state, profile_id, db_name, collection).await
+}
+
+#[tauri::command]
+pub async fn duckdb_query_local_file_cmd(
+    state: State<'_, AppState>,
+    file_path: String,
+    sql: String,
+    limit: Option<usize>,
+) -> Result<pacer_runtime::studio_power::DuckDbQueryOutput, String> {
+    pacer_runtime::studio_power::duckdb_query_local_file(&state, file_path, sql, limit).await
+}
+
+#[tauri::command]
+pub async fn es_query_endpoint_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    method: String,
+    path: String,
+    body_json: Option<String>,
+) -> Result<pacer_runtime::studio_power::EsEndpointResponse, String> {
+    pacer_runtime::studio_power::es_query_endpoint(&state, profile_id, method, path, body_json)
+        .await
+}
+
+#[tauri::command]
+pub async fn parse_local_ssh_config_cmd() -> Result<Vec<pacer_core::SshConfigHostEntryDto>, String> {
+    pacer_runtime::studio_power::parse_local_ssh_config().await
+}
+
+#[tauri::command]
+pub async fn read_large_file_slice_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    offset_bytes: u64,
+    max_bytes: Option<usize>,
+) -> Result<pacer_runtime::studio_power::LargeFileSliceDto, String> {
+    pacer_runtime::studio_power::read_large_file_slice(&state, path, offset_bytes, max_bytes).await
+}
+
+#[tauri::command]
+pub async fn ai_sql_assist_cmd(
+    request: pacer_runtime::studio_power::AiSqlAssistRequest,
+) -> Result<pacer_runtime::studio_power::AiSqlAssistResultDto, String> {
+    pacer_runtime::studio_power::ai_sql_assist(request).await
+}
+
+#[tauri::command]
+pub async fn open_detached_editor_window_cmd(
+    app: tauri::AppHandle,
+    window_label: String,
+    title: String,
+    query_string: String,
+) -> Result<bool, String> {
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+    let clean_label: String = window_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let final_label = if clean_label.starts_with("detached-") {
+        clean_label
+    } else {
+        format!("detached-{clean_label}")
+    };
+
+    if let Some(existing) = app.get_webview_window(&final_label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(true);
+    }
+
+    let safe_query: String = query_string
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '=' | '&' | '-' | '_' | '.' | '%'))
+        .take(256)
+        .collect();
+    let rel_url = if safe_query.is_empty() {
+        "index.html".to_string()
+    } else {
+        format!("index.html?{safe_query}")
+    };
+    let safe_title = if title.trim().is_empty() {
+        "Pacer Studio".to_string()
+    } else {
+        title.trim().chars().take(120).collect()
+    };
+
+    WebviewWindowBuilder::new(&app, &final_label, WebviewUrl::App(rel_url.into()))
+        .title(&safe_title)
+        .inner_size(1240.0, 820.0)
+        .min_inner_size(800.0, 560.0)
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("创建独立副屏窗口失败: {e}"))?;
+
+    Ok(true)
+}

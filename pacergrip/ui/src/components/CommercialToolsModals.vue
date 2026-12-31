@@ -2,7 +2,8 @@
 import { computed, reactive, ref, watch } from 'vue';
 import {
   executeSql,
-  isTauriRuntime,
+  exportRowsXlsx,
+  isNativeRuntime,
   listColumns,
   listDatabases,
   listForeignKeys,
@@ -10,15 +11,27 @@ import {
   listRoutines,
   listTables,
   pickSaveDocPath,
+  pickSaveXlsxPath,
   saveTextFile,
+  streamingDataDiff,
   type ColumnMeta,
   type ConnectionProfile,
   type DatabaseMeta,
   type ForeignKeyMeta,
   type IndexMeta,
   type RoutineMeta,
+  type StreamingDataDiffResultDto,
   type TableMeta,
 } from '../api/ipc';
+import {
+  buildDataDictionaryFlatRows,
+  downloadBinaryFile,
+  generateDataDictionaryDocxBytes,
+  generateDataDictionaryPrintHtml,
+  generateDataDictionaryXlsxBytes,
+  triggerPrintPdfDocument,
+  type DocDictionaryInput,
+} from '../utils/docExport';
 import {
   buildTablePageQuerySql,
   buildTransferCreateTableSql,
@@ -225,9 +238,15 @@ const diffTgtTables = ref<TableMeta[]>([]);
 const diffCandidateCols = ref<string[]>([]);
 const diffKeyCols = ref<string[]>([]);
 const diffSampleLimit = ref(1000);
+const diffStreamingMode = ref(false);
+const diffChunkSize = ref(1000);
+const diffStreamMaxRows = ref(50000);
 const diffRunning = ref(false);
 const diffError = ref('');
 const diffResult = ref<DataDiffSummary | null>(null);
+const diffStreamResult = ref<StreamingDataDiffResultDto | null>(null);
+const diffStreamFilterKind = ref<'all' | 'insert' | 'update' | 'delete'>('all');
+const diffStreamSqlTab = ref<'sync' | 'rollback'>('sync');
 const diffFilterKind = ref<'diff-only' | 'all' | DataDiffKind>('diff-only');
 const diffIncludeInserts = ref(true);
 const diffIncludeUpdates = ref(true);
@@ -263,6 +282,19 @@ const diffSyncStatements = computed<string[]>(() => {
   });
 });
 
+const filteredStreamDiffs = computed(() => {
+  const res = diffStreamResult.value;
+  if (!res) return [];
+  if (diffStreamFilterKind.value === 'all') return res.sampleDiffs;
+  return res.sampleDiffs.filter((item) => item.kind === diffStreamFilterKind.value);
+});
+
+const activeStreamStatements = computed<string[]>(() => {
+  const res = diffStreamResult.value;
+  if (!res) return [];
+  return diffStreamSqlTab.value === 'rollback' ? res.rollbackStatements : res.syncStatements;
+});
+
 async function loadDiffKeyColumns() {
   diffCandidateCols.value = [];
   diffKeyCols.value = [];
@@ -294,6 +326,7 @@ async function loadDiffKeyColumns() {
 
 async function onDiffSideChange(side: 'src' | 'tgt', level: 'profile' | 'db' | 'table') {
   diffResult.value = null;
+  diffStreamResult.value = null;
   diffError.value = '';
   diffConfirmProd.value = false;
   if (side === 'src') {
@@ -356,8 +389,26 @@ async function runDataDiffCompare() {
   diffRunning.value = true;
   diffError.value = '';
   diffResult.value = null;
+  diffStreamResult.value = null;
   diffConfirmProd.value = false;
   try {
+    if (diffStreamingMode.value) {
+      diffStreamResult.value = await streamingDataDiff({
+        sourceProfileId: diffSrcProfileId.value,
+        sourceDb: diffSrcDb.value,
+        sourceTable: diffSrcTable.value,
+        targetProfileId: diffTgtProfileId.value,
+        targetDb: diffTgtDb.value,
+        targetTable: diffTgtTable.value,
+        keyColumns: diffKeyCols.value.length > 0 ? diffKeyCols.value : undefined,
+        chunkSize: diffChunkSize.value,
+        maxRows: diffStreamMaxRows.value,
+      });
+      diffStreamFilterKind.value = 'all';
+      diffStreamSqlTab.value = 'sync';
+      return;
+    }
+
     const srcEngine = engineKeyOfProfile(diffSrcProfile.value);
     const tgtEngine = engineKeyOfProfile(diffTgtProfile.value);
     const keyCols = diffKeyCols.value;
@@ -455,6 +506,45 @@ function executeDiffSyncSql() {
     'run-statements',
     diffSyncStatements.value,
     `数据同步 ${diffTgtTable.value}`,
+    diffTgtProfileId.value,
+    diffTgtDb.value,
+    true,
+  );
+  emit('close');
+}
+
+function sendStreamSqlToEditor(kind: 'sync' | 'rollback') {
+  const res = diffStreamResult.value;
+  if (!res) return;
+  const stmts = kind === 'rollback' ? res.rollbackStatements : res.syncStatements;
+  if (stmts.length === 0) return;
+  const title =
+    kind === 'rollback'
+      ? `-- Rollback Script (${diffTgtTable.value})\n`
+      : `-- Streaming Data Sync Script (${diffSrcTable.value} -> ${diffTgtTable.value})\n`;
+  emit('send-sql-to-editor', title + stmts.join('\n'), diffTgtProfileId.value, diffTgtDb.value);
+  emit('close');
+}
+
+function executeStreamStatements(kind: 'sync' | 'rollback') {
+  const res = diffStreamResult.value;
+  if (!res) return;
+  const stmts = kind === 'rollback' ? res.rollbackStatements : res.syncStatements;
+  if (stmts.length === 0) return;
+  const tgt = diffTgtProfile.value;
+  if (!tgt) return;
+  if (isConnectionProfileReadOnly(tgt)) {
+    emit('notify', `目标连接「${tgt.name}」为只读模式，已禁止执行写入`);
+    return;
+  }
+  if (tgt.env === 'PROD' && !diffConfirmProd.value) {
+    emit('notify', '目标为 PROD 生产环境，请先勾选下方生产确认选项');
+    return;
+  }
+  emit(
+    'run-statements',
+    stmts,
+    kind === 'rollback' ? `一键回滚 ${diffTgtTable.value}` : `流式同步 ${diffTgtTable.value}`,
     diffTgtProfileId.value,
     diffTgtDb.value,
     true,
@@ -755,6 +845,8 @@ async function runDataTransfer() {
 }
 
 // ==================== 3. Data Dictionary Export ====================
+type DictExportFormat = 'md' | 'html' | 'docx' | 'xlsx' | 'pdf';
+
 const dictProfileId = ref('');
 const dictDbName = ref('');
 const dictDbs = ref<DatabaseMeta[]>([]);
@@ -763,17 +855,75 @@ const dictSelectedTables = ref<string[]>([]);
 const dictIncludeIndexes = ref(true);
 const dictIncludeFks = ref(true);
 const dictIncludeRoutines = ref(true);
-const dictFormat = ref<'md' | 'html'>('md');
+const dictFormat = ref<DictExportFormat>('md');
 const dictGenerating = ref(false);
 const dictProgressText = ref('');
 const dictPreviewContent = ref('');
+const dictLastPayload = ref<DocDictionaryInput | null>(null);
 
 const dictProfile = computed(
   () => sqlConnections.value.find((c) => c.id === dictProfileId.value) ?? null,
 );
 
+function renderDictPreviewFromPayload(payload: DocDictionaryInput, format: DictExportFormat): string {
+  if (format === 'md') {
+    return generateDataDictionaryMarkdown(payload);
+  }
+  if (format === 'html') {
+    return generateDataDictionaryHtml(payload);
+  }
+  if (format === 'docx') {
+    const bytes = generateDataDictionaryDocxBytes(payload);
+    const totalCols = payload.tables.reduce((a, t) => a + t.columns.length, 0);
+    return [
+      `[Word 文档 (.docx) 已就绪 — 标准 OOXML 打包格式]`,
+      `数据库：${payload.dbName} (${payload.profileName} · ${payload.engineDisplayName || payload.engineKey})`,
+      `包含对象：${payload.tables.length} 张表/视图 · ${totalCols} 个字段 · ${payload.routines?.length ?? 0} 个例程`,
+      `生成文件体积：${(bytes.byteLength / 1024).toFixed(1)} KB`,
+      '',
+      '目录摘要：',
+      ...payload.tables.map(
+        (t, idx) =>
+          `  ${idx + 1}. ${t.meta.name} (${t.columns.length} 列)${t.meta.comment ? ` — ${t.meta.comment}` : ''}`,
+      ),
+    ].join('\n');
+  }
+  if (format === 'xlsx') {
+    const bytes = generateDataDictionaryXlsxBytes(payload);
+    const totalCols = payload.tables.reduce((a, t) => a + t.columns.length, 0);
+    const sheetNames = ['目录总览', '字段明细', '索引与外键'];
+    if (payload.routines && payload.routines.length > 0) sheetNames.push('函数与存储过程');
+    return [
+      `[Excel 工作簿 (.xlsx) 已就绪 — 多工作表标准格式]`,
+      `包含工作表 (${sheetNames.length})：${sheetNames.join(' / ')}`,
+      `数据规模：${payload.tables.length} 张表/视图 · ${totalCols} 行字段明细`,
+      `生成文件体积：${(bytes.byteLength / 1024).toFixed(1)} KB`,
+      '',
+      '表结构预览：',
+      ...payload.tables.map(
+        (t, idx) =>
+          `  ${idx + 1}. ${t.meta.name} — 字段 ${t.columns.length} / 索引 ${t.indexes.length} / 外键 ${t.foreignKeys.length}`,
+      ),
+    ].join('\n');
+  }
+  const html = generateDataDictionaryPrintHtml(payload);
+  return [
+    `[打印级 PDF 排版文档已就绪 — A4 分页防截断样式]`,
+    `数据库：${payload.dbName} · ${payload.tables.length} 张表/视图`,
+    `排版源码长度：${(html.length / 1024).toFixed(1)} KB`,
+    '点击右下角「打印 / 导出 PDF」将直接唤起系统打印对话框并可另存为高质量矢量 PDF。',
+  ].join('\n');
+}
+
+watch(dictFormat, (fmt) => {
+  if (dictLastPayload.value) {
+    dictPreviewContent.value = renderDictPreviewFromPayload(dictLastPayload.value, fmt);
+  }
+});
+
 async function onDictSelectionChange(level: 'profile' | 'db') {
   dictPreviewContent.value = '';
+  dictLastPayload.value = null;
   if (level === 'profile') {
     dictDbs.value = await fetchDbsCached(dictProfileId.value).catch(() => []);
     if (!dictDbs.value.some((d) => d.name === dictDbName.value)) {
@@ -841,18 +991,18 @@ async function generateDictionaryPreview() {
       ? await fetchRoutinesCached(dictProfileId.value, dictDbName.value)
       : [];
 
-    const payload = {
+    const engineKey = engineKeyOfProfile(dictProfile.value);
+    const payload: DocDictionaryInput = {
       profileName: dictProfile.value.name,
-      engineKey: engineKeyOfProfile(dictProfile.value),
+      engineKey,
+      engineDisplayName: getEngineDisplayName(engineKey),
       dbName: dictDbName.value,
       generatedAt: new Date().toLocaleString(),
       tables: entries,
       routines,
     };
-    dictPreviewContent.value =
-      dictFormat.value === 'html'
-        ? generateDataDictionaryHtml(payload)
-        : generateDataDictionaryMarkdown(payload);
+    dictLastPayload.value = payload;
+    dictPreviewContent.value = renderDictPreviewFromPayload(payload, dictFormat.value);
     dictProgressText.value = `已生成 ${entries.length} 张表的数据字典 (${dictFormat.value.toUpperCase()})`;
   } catch (err) {
     emit('notify', `生成数据字典失败: ${String(err)}`);
@@ -862,23 +1012,71 @@ async function generateDictionaryPreview() {
 }
 
 async function saveDictionaryFile() {
-  if (!dictPreviewContent.value) {
+  if (!dictLastPayload.value) {
     await generateDictionaryPreview();
   }
-  if (!dictPreviewContent.value) return;
+  const payload = dictLastPayload.value;
+  if (!payload) return;
+
   const ext = dictFormat.value;
   const safeDb = (dictDbName.value || 'database').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
   const defaultFileName = `${safeDb}-data-dictionary.${ext}`;
   try {
-    if (isTauriRuntime()) {
+    if (ext === 'docx') {
+      const bytes = generateDataDictionaryDocxBytes(payload);
+      downloadBinaryFile(
+        defaultFileName,
+        bytes,
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      );
+      emit('notify', `已生成并导出 Word 数据字典：${defaultFileName}`);
+      return;
+    }
+
+    if (ext === 'xlsx') {
+      if (isNativeRuntime()) {
+        const targetPath = await pickSaveXlsxPath(defaultFileName);
+        if (!targetPath) return;
+        const flat = buildDataDictionaryFlatRows(payload);
+        await exportRowsXlsx(targetPath, `${safeDb.slice(0, 28)}_字典`, flat.columns, flat.rows);
+        emit('notify', `Excel 数据字典已保存 -> ${targetPath}`);
+      } else {
+        const bytes = generateDataDictionaryXlsxBytes(payload);
+        downloadBinaryFile(
+          defaultFileName,
+          bytes,
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        );
+        emit('notify', `已下载多工作表 Excel 数据字典：${defaultFileName}`);
+      }
+      return;
+    }
+
+    if (ext === 'pdf') {
+      const printHtml = generateDataDictionaryPrintHtml(payload);
+      const printed = triggerPrintPdfDocument(printHtml);
+      if (printed) {
+        emit('notify', '已打开打印级 PDF 预览对话框，请选择「另存为 PDF」保存');
+      } else {
+        downloadTextFile(`${safeDb}-data-dictionary-print.html`, printHtml, 'text/html;charset=utf-8');
+        emit('notify', '当前环境禁止直接打印，已下载可打印版 HTML（在浏览器中打开即可另存 PDF）');
+      }
+      return;
+    }
+
+    const textContent =
+      ext === 'html'
+        ? generateDataDictionaryHtml(payload)
+        : generateDataDictionaryMarkdown(payload);
+    if (isNativeRuntime()) {
       const targetPath = await pickSaveDocPath(defaultFileName, ext);
       if (!targetPath) return;
-      await saveTextFile(targetPath, dictPreviewContent.value, 'UTF-8', 'LF', false);
+      await saveTextFile(targetPath, textContent, 'UTF-8', 'LF', false);
       emit('notify', `数据字典已保存 -> ${targetPath}`);
     } else {
       downloadTextFile(
         defaultFileName,
-        dictPreviewContent.value,
+        textContent,
         ext === 'html' ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8',
       );
       emit('notify', `已下载 ${defaultFileName}`);
@@ -886,6 +1084,18 @@ async function saveDictionaryFile() {
   } catch (err) {
     emit('notify', `导出数据字典失败: ${String(err)}`);
   }
+}
+
+function downloadMultiSheetXlsxDirect() {
+  if (!dictLastPayload.value) return;
+  const safeDb = (dictDbName.value || 'database').replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
+  const bytes = generateDataDictionaryXlsxBytes(dictLastPayload.value);
+  downloadBinaryFile(
+    `${safeDb}-data-dictionary-multisheet.xlsx`,
+    bytes,
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  );
+  emit('notify', `已导出多工作表 Excel 工作簿：${safeDb}-data-dictionary-multisheet.xlsx`);
 }
 
 // ==================== Lifecycle Initialization ====================
@@ -998,27 +1208,231 @@ watch(
           <span v-if="diffCandidateCols.length === 0" class="commercial-muted-label">默认首列</span>
         </div>
 
-        <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0">
-          <span class="commercial-muted-label">采样上限</span>
-          <select v-model.number="diffSampleLimit" class="field" style="width: 88px; padding: 3px 6px">
-            <option :value="200">200</option>
-            <option :value="500">500</option>
-            <option :value="1000">1000</option>
-            <option :value="3000">3000</option>
-          </select>
+        <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap">
+          <label class="commercial-check" title="按主键分块流式扫描大表并自动生成同步与回滚 SQL">
+            <input v-model="diffStreamingMode" type="checkbox" />
+            <span>大数据量流式分块对比</span>
+          </label>
+          <template v-if="diffStreamingMode">
+            <span class="commercial-muted-label">分块</span>
+            <select v-model.number="diffChunkSize" class="field" style="width: 80px; padding: 3px 6px">
+              <option :value="500">500</option>
+              <option :value="1000">1000</option>
+              <option :value="2000">2000</option>
+              <option :value="5000">5000</option>
+            </select>
+            <span class="commercial-muted-label">上限</span>
+            <select v-model.number="diffStreamMaxRows" class="field" style="width: 96px; padding: 3px 6px">
+              <option :value="10000">10,000</option>
+              <option :value="50000">50,000</option>
+              <option :value="100000">100,000</option>
+              <option :value="500000">500,000</option>
+            </select>
+          </template>
+          <template v-else>
+            <span class="commercial-muted-label">采样上限</span>
+            <select v-model.number="diffSampleLimit" class="field" style="width: 88px; padding: 3px 6px">
+              <option :value="200">200</option>
+              <option :value="500">500</option>
+              <option :value="1000">1000</option>
+              <option :value="3000">3000</option>
+            </select>
+          </template>
           <button
             class="btn btn-sm btn-primary"
             :disabled="diffRunning || busy"
             @click="runDataDiffCompare"
           >
-            {{ diffRunning ? '对比中...' : '开始数据对比' }}
+            {{ diffRunning ? '对比中...' : diffStreamingMode ? '开始流式对比' : '开始数据对比' }}
           </button>
         </div>
       </div>
 
       <div v-if="diffError" class="commercial-error-banner">{{ diffError }}</div>
 
-      <template v-if="diffResult">
+      <!-- Streaming Large-Table Diff Result -->
+      <template v-if="diffStreamResult">
+        <div class="commercial-kpi-row">
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+            <button
+              class="commercial-chip"
+              :class="{ active: diffStreamFilterKind === 'all' }"
+              @click="diffStreamFilterKind = 'all'"
+            >
+              全部样本 ({{ diffStreamResult.sampleDiffs.length }})
+            </button>
+            <button
+              class="commercial-chip"
+              :class="{ active: diffStreamFilterKind === 'insert' }"
+              @click="diffStreamFilterKind = 'insert'"
+            >
+              + INSERT {{ diffStreamResult.insertCount }}
+            </button>
+            <button
+              class="commercial-chip"
+              :class="{ active: diffStreamFilterKind === 'update' }"
+              @click="diffStreamFilterKind = 'update'"
+            >
+              ~ UPDATE {{ diffStreamResult.updateCount }}
+            </button>
+            <button
+              class="commercial-chip"
+              :class="{ active: diffStreamFilterKind === 'delete' }"
+              @click="diffStreamFilterKind = 'delete'"
+            >
+              - DELETE {{ diffStreamResult.deleteCount }}
+            </button>
+          </div>
+          <span class="commercial-muted-label">
+            源 {{ diffStreamResult.comparedSourceRows.toLocaleString() }} 行 · 目标 {{ diffStreamResult.comparedTargetRows.toLocaleString() }} 行 · 相同 {{ diffStreamResult.identicalCount.toLocaleString() }} · {{ diffStreamResult.durationMs }}ms
+            <strong v-if="diffStreamResult.truncated" style="color: var(--test)"> (已达扫描上限)</strong>
+          </span>
+        </div>
+
+        <div v-if="diffStreamResult.warnings.length > 0" class="commercial-stream-warn">
+          <div v-for="(w, i) in diffStreamResult.warnings" :key="i">⚠ {{ w }}</div>
+        </div>
+
+        <div class="commercial-scroll-box" style="max-height: 190px">
+          <table class="commercial-mini-table">
+            <thead>
+              <tr>
+                <th style="width: 84px">类型</th>
+                <th style="width: 210px">主键值</th>
+                <th>差异明细</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(item, idx) in filteredStreamDiffs" :key="idx">
+                <td>
+                  <span
+                    class="diff-badge"
+                    :class="
+                      item.kind === 'insert'
+                        ? 'diff-added'
+                        : item.kind === 'update'
+                          ? 'diff-modified'
+                          : 'diff-removed'
+                    "
+                  >
+                    {{ item.kind.toUpperCase() }}
+                  </span>
+                </td>
+                <td style="font-family: var(--font-mono)">{{ item.keyLabel }}</td>
+                <td style="font-family: var(--font-mono)">
+                  <template v-if="item.kind === 'update'">
+                    <span v-for="col in item.changedColumns" :key="col" class="diff-col-tag">
+                      {{ col }}: {{ formatDiffVal(item.targetRow?.[col]) }} → {{ formatDiffVal(item.sourceRow?.[col]) }}
+                    </span>
+                  </template>
+                  <span v-else-if="item.kind === 'insert'" class="commercial-muted-label">
+                    源表新增行，将写入目标表
+                  </span>
+                  <span v-else class="commercial-muted-label">
+                    目标表多余行，同步时可清理
+                  </span>
+                </td>
+              </tr>
+              <tr v-if="filteredStreamDiffs.length === 0">
+                <td colspan="3" style="text-align: center; padding: 14px" class="commercial-muted-label">
+                  当前筛选条件下无差异样本
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="commercial-stream-sql-box">
+          <div class="commercial-stream-sql-head">
+            <div style="display: flex; gap: 6px">
+              <button
+                type="button"
+                class="commercial-chip"
+                :class="{ active: diffStreamSqlTab === 'sync' }"
+                @click="diffStreamSqlTab = 'sync'"
+              >
+                同步 SQL ({{ diffStreamResult.syncStatements.length }})
+              </button>
+              <button
+                type="button"
+                class="commercial-chip"
+                :class="{ active: diffStreamSqlTab === 'rollback' }"
+                @click="diffStreamSqlTab = 'rollback'"
+              >
+                一键回滚 SQL ({{ diffStreamResult.rollbackStatements.length }})
+              </button>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="activeStreamStatements.length === 0"
+              @click="
+                copyTextSafe(
+                  activeStreamStatements.join('\n'),
+                  `已复制 ${activeStreamStatements.length} 条${diffStreamSqlTab === 'rollback' ? '回滚' : '同步'} SQL`,
+                )
+              "
+            >
+              复制当前 SQL
+            </button>
+          </div>
+          <pre class="commercial-stream-sql-pre">{{
+            activeStreamStatements.slice(0, 60).join('\n') || '-- 当前无可执行 SQL 语句'
+          }}</pre>
+        </div>
+
+        <div class="commercial-sync-footer">
+          <div>
+            <label
+              v-if="diffTgtProfile?.env === 'PROD'"
+              class="commercial-check"
+              style="color: var(--prod); font-weight: 600"
+            >
+              <input v-model="diffConfirmProd" type="checkbox" />
+              <span>已确认向 PROD 生产库执行同步 / 回滚 SQL</span>
+            </label>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+            <button
+              class="btn btn-sm"
+              :disabled="diffStreamResult.rollbackStatements.length === 0"
+              @click="sendStreamSqlToEditor('rollback')"
+            >
+              回滚 SQL 发到编辑器
+            </button>
+            <button
+              class="btn btn-sm"
+              style="color: var(--prod)"
+              :disabled="
+                diffStreamResult.rollbackStatements.length === 0 ||
+                (diffTgtProfile ? isConnectionProfileReadOnly(diffTgtProfile) : true)
+              "
+              @click="executeStreamStatements('rollback')"
+            >
+              一键执行回滚 SQL
+            </button>
+            <button
+              class="btn btn-sm"
+              :disabled="diffStreamResult.syncStatements.length === 0"
+              @click="sendStreamSqlToEditor('sync')"
+            >
+              同步 SQL 发到编辑器
+            </button>
+            <button
+              class="btn btn-sm btn-primary"
+              :disabled="
+                diffStreamResult.syncStatements.length === 0 ||
+                (diffTgtProfile ? isConnectionProfileReadOnly(diffTgtProfile) : true)
+              "
+              @click="executeStreamStatements('sync')"
+            >
+              执行同步 SQL ({{ diffStreamResult.syncStatements.length }})
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="diffResult">
         <div class="commercial-kpi-row">
           <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
             <button
@@ -1385,9 +1799,12 @@ watch(
             <input v-model="dictIncludeRoutines" type="checkbox" />
             <span>过程/触发器</span>
           </label>
-          <select v-model="dictFormat" class="field" style="width: 138px; padding: 3px 6px">
+          <select v-model="dictFormat" class="field" style="width: 170px; padding: 3px 6px">
             <option value="md">Markdown (.md)</option>
             <option value="html">HTML 文档 (.html)</option>
+            <option value="docx">Word 文档 (.docx)</option>
+            <option value="xlsx">Excel 工作簿 (.xlsx)</option>
+            <option value="pdf">打印级 PDF (.pdf)</option>
           </select>
           <button
             class="btn btn-sm btn-primary"
@@ -1421,13 +1838,22 @@ watch(
       }}</pre>
 
       <div class="modal-footer" style="margin-top: 10px">
-        <button
-          class="btn btn-sm"
-          :disabled="!dictPreviewContent"
-          @click="copyTextSafe(dictPreviewContent, '已复制数据字典内容到剪贴板')"
-        >
-          复制内容
-        </button>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <button
+            class="btn btn-sm"
+            :disabled="!dictPreviewContent"
+            @click="copyTextSafe(dictPreviewContent, '已复制数据字典预览内容到剪贴板')"
+          >
+            复制预览文本
+          </button>
+          <button
+            v-if="dictFormat === 'xlsx' && dictLastPayload"
+            class="btn btn-sm"
+            @click="downloadMultiSheetXlsxDirect"
+          >
+            导出多工作表 .xlsx
+          </button>
+        </div>
         <div style="display: flex; gap: 8px">
           <button class="btn btn-sm" @click="emit('close')">关闭</button>
           <button
@@ -1435,10 +1861,54 @@ watch(
             :disabled="dictGenerating || dictSelectedTables.length === 0"
             @click="saveDictionaryFile"
           >
-            导出保存到文件 ({{ dictFormat === 'html' ? '.html' : '.md' }})
+            {{
+              dictFormat === 'pdf'
+                ? '打印 / 导出 PDF'
+                : `导出保存到文件 (.${dictFormat})`
+            }}
           </button>
         </div>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.commercial-stream-warn {
+  margin-bottom: 6px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  background: var(--test-bg);
+  color: var(--test);
+  font-size: 11.5px;
+}
+
+.commercial-stream-sql-box {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-editor);
+  overflow: hidden;
+}
+
+.commercial-stream-sql-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.commercial-stream-sql-pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 120px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+</style>

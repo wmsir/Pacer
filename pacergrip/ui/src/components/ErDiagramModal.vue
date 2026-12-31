@@ -3,10 +3,24 @@ import { computed, reactive, ref, watch } from 'vue';
 import type { ColumnMeta, ConnectionProfile, ForeignKeyMeta, TableMeta } from '../api/ipc';
 import {
   downloadTextFile,
+  getEngineDisplayName,
   inferErRelationships,
   type ErEdge,
   type ErNodeLayout,
 } from '../utils/sqlTools';
+import {
+  computeForceDirectedErdLayout,
+  computeLayeredErdLayout,
+  estimateErdCardHeight,
+  generateErdForwardDdl,
+  generateErdMermaid,
+  generateErdPlantUml,
+  splitDdlStatements,
+  type ErdColumnModel,
+  type ErdForeignKeyModel,
+  type ErdTableModel,
+  type FkCascadeAction,
+} from '../utils/erdForwardDdl';
 
 const props = defineProps<{
   visible: boolean;
@@ -20,8 +34,23 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'query-table', profile: ConnectionProfile, dbName: string, tableName: string): void;
+  (e: 'send-sql-to-editor', sql: string, profileId?: string, dbName?: string): void;
+  (
+    e: 'run-statements',
+    statements: string[],
+    label: string,
+    profileId: string,
+    dbName: string,
+    refreshDb?: boolean,
+  ): void;
   (e: 'notify', message: string): void;
 }>();
+
+function engineKeyOf(prof: ConnectionProfile | null | undefined): string {
+  if (!prof) return 'mysql';
+  if (typeof prof.dbType === 'string') return prof.dbType;
+  return Object.values(prof.dbType)[0] ?? 'mysql';
+}
 
 const svgRef = ref<SVGSVGElement | null>(null);
 const filterText = ref('');
@@ -32,6 +61,48 @@ const panY = ref(0);
 const selectedTable = ref('');
 const customPositions = reactive<Record<string, { x: number; y: number }>>({});
 
+// Forward modeling local state (layered non-destructively over props metadata)
+const draftTables = ref<ErdTableModel[]>([]);
+const editedColumnsByTable = reactive<Record<string, ErdColumnModel[]>>({});
+const editedCommentByTable = reactive<Record<string, string>>({});
+const draftForeignKeys = ref<ErdForeignKeyModel[]>([]);
+
+// Interactive panels / modes
+const sidePanelMode = ref<'none' | 'new-table' | 'edit-table' | 'add-fk' | 'export'>('none');
+const exportTab = ref<'ddl' | 'mermaid' | 'plantuml'>('ddl');
+const ddlDropIfExists = ref(false);
+const ddlIncludeFks = ref(true);
+const ddlIncludeComments = ref(true);
+const ddlDialectOverride = ref('');
+
+// Connect-to-create-FK mode on canvas
+const fkLinkMode = ref(false);
+const fkLinkSourceTable = ref('');
+
+// New table form
+const newTableName = ref('');
+const newTableComment = ref('');
+const newTableCols = ref<ErdColumnModel[]>([]);
+
+// FK creation form
+const fkDraft = reactive<{
+  name: string;
+  fromTable: string;
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+  onDelete: FkCascadeAction;
+  onUpdate: FkCascadeAction;
+}>({
+  name: '',
+  fromTable: '',
+  fromColumn: '',
+  toTable: '',
+  toColumn: '',
+  onDelete: 'RESTRICT',
+  onUpdate: 'CASCADE',
+});
+
 const dragState = ref<{
   mode: 'pan' | 'node';
   startX: number;
@@ -41,90 +112,229 @@ const dragState = ref<{
   tableName?: string;
 } | null>(null);
 
-const baseGraph = computed(() => {
+const activeEngineKey = computed(
+  () => ddlDialectOverride.value || engineKeyOf(props.profile),
+);
+
+const COMMON_TYPES = [
+  'BIGINT',
+  'INT',
+  'TINYINT',
+  'VARCHAR(64)',
+  'VARCHAR(128)',
+  'VARCHAR(255)',
+  'TEXT',
+  'DECIMAL(18,2)',
+  'DATETIME',
+  'TIMESTAMP',
+  'DATE',
+  'BOOLEAN',
+  'JSON',
+];
+
+const mergedModels = computed<{ tables: ErdTableModel[]; fks: ErdForeignKeyModel[] }>(() => {
   if (!props.profile || !props.dbName) {
-    return { nodes: [] as ErNodeLayout[], edges: [] as ErEdge[] };
+    return { tables: [], fks: [] };
   }
   const q = filterText.value.trim().toLowerCase();
-  const filteredTables = q
-    ? props.tables.filter((t) => t.name.toLowerCase().includes(q))
-    : props.tables;
-  const visibleList = filteredTables.slice(0, 48);
-  const graph = inferErRelationships(
-    visibleList.map((tbl) => ({
+  const baseTables = props.tables
+    .filter((t) => !q || t.name.toLowerCase().includes(q))
+    .slice(0, 48);
+
+  const tables: ErdTableModel[] = baseTables.map((tbl) => {
+    const rawCols =
+      props.columnsByKey[`${props.profile!.id}:${props.dbName}:${tbl.name}`] ?? [];
+    const overridden = editedColumnsByTable[tbl.name];
+    return {
       tableName: tbl.name,
-      comment: tbl.comment,
+      comment: editedCommentByTable[tbl.name] ?? tbl.comment,
       estimatedRows: tbl.estimatedRows,
-      columns:
-        props.columnsByKey[`${props.profile!.id}:${props.dbName}:${tbl.name}`] ?? [],
+      columns: overridden
+        ? overridden
+        : rawCols.map((c) => ({
+            name: c.name,
+            dataType: c.dataType,
+            nullable: c.nullable,
+            isPrimaryKey: c.isPrimaryKey,
+            defaultValue: c.defaultValue,
+            comment: c.comment,
+          })),
+      isDraft: false,
+    };
+  });
+
+  const existingLower = new Set(tables.map((t) => t.tableName.toLowerCase()));
+  for (const dt of draftTables.value) {
+    if (q && !dt.tableName.toLowerCase().includes(q)) continue;
+    if (existingLower.has(dt.tableName.toLowerCase())) continue;
+    tables.push({
+      ...dt,
+      columns: editedColumnsByTable[dt.tableName] ?? dt.columns,
+      comment: editedCommentByTable[dt.tableName] ?? dt.comment,
+      isDraft: true,
+    });
+    existingLower.add(dt.tableName.toLowerCase());
+  }
+
+  const inferred = inferErRelationships(
+    tables.map((t) => ({
+      tableName: t.tableName,
+      comment: t.comment,
+      estimatedRows: t.estimatedRows,
+      columns: t.columns.map((c) => ({
+        name: c.name,
+        dataType: c.dataType,
+        nullable: c.nullable,
+        isPrimaryKey: c.isPrimaryKey,
+        defaultValue: c.defaultValue ?? null,
+        comment: c.comment ?? null,
+      })),
     })),
   );
-  const nodeNames = new Set(graph.nodes.map((n) => n.tableName.toLowerCase()));
-  const explicitEdges: ErEdge[] = [];
+
   const seen = new Set<string>();
-  for (const tbl of visibleList) {
-    const fks =
+  const fks: ErdForeignKeyModel[] = [];
+
+  // 1. Explicit DB foreign keys
+  for (const tbl of baseTables) {
+    const dbFks =
       props.foreignKeysByKey?.[`${props.profile!.id}:${props.dbName}:${tbl.name}`] ?? [];
-    for (const fk of fks) {
-      if (!nodeNames.has(fk.referencedTable.toLowerCase())) continue;
+    for (const fk of dbFks) {
+      if (!existingLower.has(fk.referencedTable.toLowerCase())) continue;
       const sig = `${tbl.name.toLowerCase()}->${fk.columnName.toLowerCase()}->${fk.referencedTable.toLowerCase()}`;
       if (seen.has(sig)) continue;
       seen.add(sig);
-      explicitEdges.push({
+      fks.push({
         id: `fk:${tbl.name}:${fk.name}:${fk.columnName}`,
+        name: fk.name,
         fromTable: tbl.name,
         fromColumn: fk.columnName,
         toTable: fk.referencedTable,
         toColumn: fk.referencedColumn,
+        onDelete: (fk.onDelete as FkCascadeAction) || 'RESTRICT',
+        onUpdate: (fk.onUpdate as FkCascadeAction) || 'RESTRICT',
         inferredReason: `外键约束 ${fk.name}`,
+        isDraft: false,
       });
     }
   }
-  const mergedEdges = [
-    ...explicitEdges,
-    ...graph.edges.filter((e) => {
-      const sig = `${e.fromTable.toLowerCase()}->${e.fromColumn.toLowerCase()}->${e.toTable.toLowerCase()}`;
-      return !seen.has(sig);
-    }),
-  ];
-  return {
-    nodes: graph.nodes,
-    edges: mergedEdges,
-  };
+
+  // 2. User-drawn draft foreign keys
+  for (const dfk of draftForeignKeys.value) {
+    if (
+      !existingLower.has(dfk.fromTable.toLowerCase()) ||
+      !existingLower.has(dfk.toTable.toLowerCase())
+    ) {
+      continue;
+    }
+    const sig = `${dfk.fromTable.toLowerCase()}->${dfk.fromColumn.toLowerCase()}->${dfk.toTable.toLowerCase()}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    fks.push({ ...dfk, isDraft: true });
+  }
+
+  // 3. Inferred naming-convention relationships
+  for (const inf of inferred.edges) {
+    const sig = `${inf.fromTable.toLowerCase()}->${inf.fromColumn.toLowerCase()}->${inf.toTable.toLowerCase()}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    fks.push({
+      id: inf.id,
+      fromTable: inf.fromTable,
+      fromColumn: inf.fromColumn,
+      toTable: inf.toTable,
+      toColumn: inf.toColumn,
+      onDelete: 'RESTRICT',
+      onUpdate: 'CASCADE',
+      inferredReason: `推断关联: ${inf.inferredReason}`,
+      isDraft: false,
+    });
+  }
+
+  return { tables, fks };
 });
 
-const positionedNodes = computed(() =>
-  baseGraph.value.nodes.map((node) => {
-    const pos = customPositions[node.tableName];
-    return pos ? { ...node, x: pos.x, y: pos.y } : node;
-  }),
-);
+interface CanvasNode extends ErNodeLayout {
+  isDraft?: boolean;
+}
+
+const positionedNodes = computed<CanvasNode[]>(() => {
+  const tables = mergedModels.value.tables;
+  const cardWidth = 256;
+  const colGap = 68;
+  const rowGap = 52;
+  const colsPerRow = tables.length <= 4 ? 2 : tables.length <= 9 ? 3 : 4;
+  let curY = 48;
+  let rowMaxH = 0;
+
+  return tables.map((tbl, i) => {
+    const gridCol = i % colsPerRow;
+    if (gridCol === 0 && i > 0) {
+      curY += rowMaxH + rowGap;
+      rowMaxH = 0;
+    }
+    const h = estimateErdCardHeight(tbl.columns.length);
+    rowMaxH = Math.max(rowMaxH, h);
+    const defaultX = 48 + gridCol * (cardWidth + colGap);
+    const defaultY = curY;
+    const custom = customPositions[tbl.tableName];
+
+    return {
+      tableName: tbl.tableName,
+      comment: tbl.comment,
+      estimatedRows: tbl.estimatedRows,
+      columns: tbl.columns.map((c) => ({
+        name: c.name,
+        dataType: c.dataType,
+        nullable: c.nullable,
+        isPrimaryKey: c.isPrimaryKey,
+        defaultValue: c.defaultValue ?? null,
+        comment: c.comment ?? null,
+      })),
+      x: custom ? custom.x : defaultX,
+      y: custom ? custom.y : defaultY,
+      width: cardWidth,
+      height: h,
+      isDraft: tbl.isDraft,
+    };
+  });
+});
 
 const nodeMap = computed(() => {
-  const map = new Map<string, ErNodeLayout>();
-  for (const n of positionedNodes.value) {
-    map.set(n.tableName, n);
-  }
+  const map = new Map<string, CanvasNode>();
+  for (const n of positionedNodes.value) map.set(n.tableName, n);
   return map;
 });
+
+const baseGraph = computed(() => ({
+  nodes: positionedNodes.value,
+  edges: mergedModels.value.fks,
+}));
+
+const selectedTableModel = computed(
+  () => mergedModels.value.tables.find((t) => t.tableName === selectedTable.value) ?? null,
+);
 
 function displayedColumns(node: ErNodeLayout): ColumnMeta[] {
   const cols = onlyKeysMode.value
     ? node.columns.filter(
-        (c) => c.isPrimaryKey || c.name.toLowerCase().endsWith('_id') || c.name.toLowerCase() === 'id',
+        (c) =>
+          c.isPrimaryKey ||
+          c.name.toLowerCase().endsWith('_id') ||
+          c.name.toLowerCase() === 'id',
       )
     : node.columns;
   return cols.slice(0, 10);
 }
 
-function edgePathD(edge: ErEdge): string {
+function edgePathD(edge: ErEdge | ErdForeignKeyModel): string {
   const from = nodeMap.value.get(edge.fromTable);
   const to = nodeMap.value.get(edge.toTable);
   if (!from || !to) return '';
   if (from.tableName === to.tableName) {
     const sx = from.x + from.width;
     const sy = from.y + 42;
-    return `M ${sx} ${sy} C ${sx + 48} ${sy - 28}, ${sx + 48} ${sy + 48}, ${sx} ${sy + 20}`;
+    return `M ${sx} ${sy} C ${sx + 52} ${sy - 28}, ${sx + 52} ${sy + 48}, ${sx} ${sy + 20}`;
   }
   const fromRight = from.x + from.width / 2 < to.x + to.width / 2;
   const x1 = fromRight ? from.x + from.width : from.x;
@@ -137,20 +347,244 @@ function edgePathD(edge: ErEdge): string {
   return `M ${x1} ${y1} C ${cx1} ${y1}, ${cx2} ${y2}, ${x2} ${y2}`;
 }
 
-function isEdgeHighlighted(edge: ErEdge): boolean {
+function isEdgeHighlighted(edge: ErdForeignKeyModel): boolean {
   if (!selectedTable.value) return false;
   return edge.fromTable === selectedTable.value || edge.toTable === selectedTable.value;
 }
 
 const canvasExtent = computed(() => {
-  let maxX = 1100;
-  let maxY = 720;
+  let maxX = 1140;
+  let maxY = 740;
   for (const n of positionedNodes.value) {
-    maxX = Math.max(maxX, n.x + n.width + 80);
-    maxY = Math.max(maxY, n.y + n.height + 80);
+    maxX = Math.max(maxX, n.x + n.width + 96);
+    maxY = Math.max(maxY, n.y + n.height + 96);
   }
   return { width: maxX, height: maxY };
 });
+
+// ==================== Layout Engines ====================
+
+function applyLayeredLayout() {
+  const layout = computeLayeredErdLayout(mergedModels.value.tables, mergedModels.value.fks);
+  for (const k of Object.keys(customPositions)) delete customPositions[k];
+  for (const [tbl, pos] of Object.entries(layout)) {
+    customPositions[tbl] = { x: pos.x, y: pos.y };
+  }
+  panX.value = 0;
+  panY.value = 0;
+  emit('notify', '已应用外键依赖自动分层布局');
+}
+
+function applyForceLayout() {
+  const layout = computeForceDirectedErdLayout(mergedModels.value.tables, mergedModels.value.fks);
+  for (const k of Object.keys(customPositions)) delete customPositions[k];
+  for (const [tbl, pos] of Object.entries(layout)) {
+    customPositions[tbl] = { x: pos.x, y: pos.y };
+  }
+  panX.value = 0;
+  panY.value = 0;
+  emit('notify', '已应用力导向关系聚类布局');
+}
+
+function resetView() {
+  zoom.value = 1;
+  panX.value = 0;
+  panY.value = 0;
+  for (const k of Object.keys(customPositions)) delete customPositions[k];
+}
+
+// ==================== Forward Modeling Actions ====================
+
+function openNewTableDrawer() {
+  fkLinkMode.value = false;
+  fkLinkSourceTable.value = '';
+  newTableName.value = `biz_entity_${draftTables.value.length + 1}`;
+  newTableComment.value = '';
+  newTableCols.value = [
+    {
+      name: 'id',
+      dataType: 'BIGINT',
+      nullable: false,
+      isPrimaryKey: true,
+      autoIncrement: true,
+      defaultValue: '',
+      comment: '主键ID',
+    },
+    {
+      name: 'name',
+      dataType: 'VARCHAR(128)',
+      nullable: false,
+      isPrimaryKey: false,
+      autoIncrement: false,
+      defaultValue: '',
+      comment: '名称',
+    },
+    {
+      name: 'created_at',
+      dataType: 'DATETIME',
+      nullable: false,
+      isPrimaryKey: false,
+      autoIncrement: false,
+      defaultValue: 'CURRENT_TIMESTAMP',
+      comment: '创建时间',
+    },
+  ];
+  sidePanelMode.value = 'new-table';
+}
+
+function commitNewTable() {
+  const tName = newTableName.value.trim();
+  if (!tName) {
+    emit('notify', '请填写新建表名');
+    return;
+  }
+  if (mergedModels.value.tables.some((t) => t.tableName.toLowerCase() === tName.toLowerCase())) {
+    emit('notify', `数据表 ${tName} 已存在`);
+    return;
+  }
+  const cols = newTableCols.value.filter((c) => c.name.trim());
+  if (cols.length === 0) {
+    emit('notify', '请至少保留一个有效字段');
+    return;
+  }
+  draftTables.value.push({
+    tableName: tName,
+    comment: newTableComment.value.trim(),
+    columns: cols.map((c) => ({ ...c, name: c.name.trim() })),
+    isDraft: true,
+  });
+  selectedTable.value = tName;
+  customPositions[tName] = {
+    x: Math.round(90 + (draftTables.value.length % 4) * 290),
+    y: Math.round(80 + Math.floor(draftTables.value.length / 4) * 240),
+  };
+  sidePanelMode.value = 'none';
+  emit('notify', `已在 ER 画布新建模型表 ${tName}`);
+}
+
+function openEditSelectedTable() {
+  if (!selectedTableModel.value) {
+    emit('notify', '请先在画布单击选中一张数据表');
+    return;
+  }
+  const tName = selectedTableModel.value.tableName;
+  if (!editedColumnsByTable[tName]) {
+    editedColumnsByTable[tName] = selectedTableModel.value.columns.map((c) => ({ ...c }));
+  }
+  if (editedCommentByTable[tName] === undefined) {
+    editedCommentByTable[tName] = selectedTableModel.value.comment ?? '';
+  }
+  fkLinkMode.value = false;
+  sidePanelMode.value = 'edit-table';
+}
+
+function addColumnToEditingTable() {
+  const tName = selectedTable.value;
+  if (!tName || !editedColumnsByTable[tName]) return;
+  editedColumnsByTable[tName].push({
+    name: `col_${editedColumnsByTable[tName].length + 1}`,
+    dataType: 'VARCHAR(128)',
+    nullable: true,
+    isPrimaryKey: false,
+    autoIncrement: false,
+    defaultValue: '',
+    comment: '',
+  });
+}
+
+function deleteDraftTable(tableName: string) {
+  draftTables.value = draftTables.value.filter((t) => t.tableName !== tableName);
+  draftForeignKeys.value = draftForeignKeys.value.filter(
+    (fk) => fk.fromTable !== tableName && fk.toTable !== tableName,
+  );
+  delete editedColumnsByTable[tableName];
+  delete editedCommentByTable[tableName];
+  if (selectedTable.value === tableName) {
+    selectedTable.value = '';
+    sidePanelMode.value = 'none';
+  }
+  emit('notify', `已移除画布模型表 ${tableName}`);
+}
+
+function toggleFkLinkMode() {
+  fkLinkMode.value = !fkLinkMode.value;
+  fkLinkSourceTable.value = '';
+  if (fkLinkMode.value) {
+    const first = selectedTable.value || mergedModels.value.tables[0]?.tableName || '';
+    const second =
+      mergedModels.value.tables.find((t) => t.tableName !== first)?.tableName || first;
+    prefillFkForm(first, second);
+    sidePanelMode.value = 'add-fk';
+  } else if (sidePanelMode.value === 'add-fk') {
+    sidePanelMode.value = 'none';
+  }
+}
+
+function prefillFkForm(fromTbl: string, toTbl: string) {
+  fkDraft.fromTable = fromTbl;
+  fkDraft.toTable = toTbl;
+  const fromModel = mergedModels.value.tables.find((t) => t.tableName === fromTbl);
+  const toModel = mergedModels.value.tables.find((t) => t.tableName === toTbl);
+  const suggestedFromCol =
+    fromModel?.columns.find((c) => c.name.toLowerCase().endsWith('_id'))?.name ??
+    fromModel?.columns[0]?.name ??
+    `${toTbl}_id`;
+  const suggestedToCol =
+    toModel?.columns.find((c) => c.isPrimaryKey)?.name ??
+    toModel?.columns[0]?.name ??
+    'id';
+  fkDraft.fromColumn = suggestedFromCol;
+  fkDraft.toColumn = suggestedToCol;
+  fkDraft.name = `fk_${fromTbl}_${suggestedFromCol}`;
+}
+
+function columnsOfTable(tableName: string): ErdColumnModel[] {
+  return mergedModels.value.tables.find((t) => t.tableName === tableName)?.columns ?? [];
+}
+
+function commitNewForeignKey() {
+  if (!fkDraft.fromTable || !fkDraft.toTable || !fkDraft.fromColumn || !fkDraft.toColumn) {
+    emit('notify', '请完整选择子表、外键列、引用主表与主表列');
+    return;
+  }
+  const fkName = fkDraft.name.trim() || `fk_${fkDraft.fromTable}_${fkDraft.fromColumn}`;
+  draftForeignKeys.value.push({
+    id: `draft-fk:${Date.now()}:${fkName}`,
+    name: fkName,
+    fromTable: fkDraft.fromTable,
+    fromColumn: fkDraft.fromColumn,
+    toTable: fkDraft.toTable,
+    toColumn: fkDraft.toColumn,
+    onDelete: fkDraft.onDelete,
+    onUpdate: fkDraft.onUpdate,
+    inferredReason: `模型外键 ${fkName} (ON DELETE ${fkDraft.onDelete})`,
+    isDraft: true,
+  });
+  // Ensure the child table actually contains the FK column if it didn't exist yet
+  const fromModel = mergedModels.value.tables.find((t) => t.tableName === fkDraft.fromTable);
+  if (
+    fromModel &&
+    !fromModel.columns.some((c) => c.name.toLowerCase() === fkDraft.fromColumn.toLowerCase())
+  ) {
+    const existing = editedColumnsByTable[fkDraft.fromTable] ?? fromModel.columns.map((c) => ({ ...c }));
+    existing.push({
+      name: fkDraft.fromColumn,
+      dataType: 'BIGINT',
+      nullable: false,
+      isPrimaryKey: false,
+      comment: `关联 ${fkDraft.toTable}.${fkDraft.toColumn}`,
+    });
+    editedColumnsByTable[fkDraft.fromTable] = existing;
+  }
+  fkLinkSourceTable.value = '';
+  emit('notify', `已添加外键关系 ${fkDraft.fromTable}.${fkDraft.fromColumn} → ${fkDraft.toTable}.${fkDraft.toColumn}`);
+}
+
+function removeDraftFk(id: string) {
+  draftForeignKeys.value = draftForeignKeys.value.filter((f) => f.id !== id);
+}
+
+// ==================== Canvas Drag / Pan / Click ====================
 
 function startCanvasPan(ev: MouseEvent) {
   dragState.value = {
@@ -162,8 +596,23 @@ function startCanvasPan(ev: MouseEvent) {
   };
 }
 
-function startNodeDrag(ev: MouseEvent, node: ErNodeLayout) {
+function startNodeDrag(ev: MouseEvent, node: CanvasNode) {
   selectedTable.value = node.tableName;
+
+  if (fkLinkMode.value) {
+    if (!fkLinkSourceTable.value) {
+      fkLinkSourceTable.value = node.tableName;
+      fkDraft.fromTable = node.tableName;
+      emit('notify', `已选中子表「${node.tableName}」，请点击要引用的主表卡片`);
+    } else {
+      prefillFkForm(fkLinkSourceTable.value, node.tableName);
+      fkLinkSourceTable.value = '';
+      sidePanelMode.value = 'add-fk';
+      emit('notify', `已连线 ${fkDraft.fromTable} → ${fkDraft.toTable}，请在右侧确认字段与级联规则`);
+    }
+    return;
+  }
+
   dragState.value = {
     mode: 'node',
     tableName: node.tableName,
@@ -198,19 +647,182 @@ function handleWheel(ev: WheelEvent) {
   zoom.value = Number(Math.min(2.2, Math.max(0.35, zoom.value + delta)).toFixed(2));
 }
 
-function resetView() {
-  zoom.value = 1;
-  panX.value = 0;
-  panY.value = 0;
-  for (const k of Object.keys(customPositions)) delete customPositions[k];
+// ==================== Multi-Format Exports ====================
+
+const forwardDdlResult = computed(() =>
+  generateErdForwardDdl(mergedModels.value.tables, mergedModels.value.fks, {
+    engineKey: activeEngineKey.value,
+    dbName: props.dbName,
+    dropIfExists: ddlDropIfExists.value,
+    includeForeignKeys: ddlIncludeFks.value,
+    includeComments: ddlIncludeComments.value,
+  }),
+);
+
+const mermaidText = computed(() =>
+  generateErdMermaid(mergedModels.value.tables, mergedModels.value.fks),
+);
+
+const plantUmlText = computed(() =>
+  generateErdPlantUml(mergedModels.value.tables, mergedModels.value.fks),
+);
+
+const currentExportText = computed(() => {
+  if (exportTab.value === 'ddl') return forwardDdlResult.value.sql;
+  if (exportTab.value === 'mermaid') return mermaidText.value;
+  return plantUmlText.value;
+});
+
+function openExportDrawer(tab: 'ddl' | 'mermaid' | 'plantuml') {
+  exportTab.value = tab;
+  sidePanelMode.value = 'export';
+}
+
+async function copyExportText() {
+  try {
+    await navigator.clipboard.writeText(currentExportText.value);
+    emit('notify', `已复制 ${exportTab.value.toUpperCase()} 导出内容`);
+  } catch {
+    emit('notify', '复制失败');
+  }
+}
+
+function downloadExportText() {
+  const base = props.dbName || 'er-model';
+  if (exportTab.value === 'ddl') {
+    downloadTextFile(`${base}-forward-ddl.sql`, currentExportText.value, 'text/sql;charset=utf-8');
+  } else if (exportTab.value === 'mermaid') {
+    downloadTextFile(`${base}-erd.mmd`, currentExportText.value, 'text/plain;charset=utf-8');
+  } else {
+    downloadTextFile(`${base}-erd.puml`, currentExportText.value, 'text/plain;charset=utf-8');
+  }
+  emit('notify', `已下载 ${exportTab.value.toUpperCase()} 文件`);
+}
+
+function sendForwardDdlToEditor() {
+  if (!props.profile) return;
+  emit('send-sql-to-editor', `${forwardDdlResult.value.sql}\n`, props.profile.id, props.dbName);
+  emit('close');
+}
+
+function executeForwardDdl() {
+  if (!props.profile) return;
+  const stmts = splitDdlStatements(forwardDdlResult.value.sql);
+  if (stmts.length === 0) return;
+  emit(
+    'run-statements',
+    stmts,
+    `ER 正向建表 ${props.dbName}`,
+    props.profile.id,
+    props.dbName,
+    true,
+  );
+  emit('close');
+}
+
+function buildStandaloneSvgMarkup(): string | null {
+  const el = svgRef.value;
+  if (!el) return null;
+  const clone = el.cloneNode(true) as SVGSVGElement;
+  const cs = getComputedStyle(document.documentElement);
+  const vars: Record<string, string> = {
+    'var(--bg-chrome, #2b2d30)': cs.getPropertyValue('--bg-chrome').trim() || '#2b2d30',
+    'var(--bg-elevated, #35383e)': cs.getPropertyValue('--bg-elevated').trim() || '#35383e',
+    'var(--bg-selection, #2e436e)': cs.getPropertyValue('--bg-selection').trim() || '#2e436e',
+    'var(--bg-editor, #1e1f22)': cs.getPropertyValue('--bg-editor').trim() || '#1e1f22',
+    'var(--border, #4a4d54)': cs.getPropertyValue('--border-strong').trim() || '#4a4d54',
+    'var(--accent, #3574f0)': cs.getPropertyValue('--accent').trim() || '#3574f0',
+    'var(--text-primary, #dfe1e5)': cs.getPropertyValue('--text-primary').trim() || '#dfe1e5',
+    'var(--text-secondary, #868a91)': cs.getPropertyValue('--text-secondary').trim() || '#868a91',
+    'var(--text-muted, #868a91)': cs.getPropertyValue('--text-muted').trim() || '#868a91',
+    'var(--test, #e0a82e)': cs.getPropertyValue('--test').trim() || '#e0a82e',
+  };
+  clone.setAttribute('width', String(canvasExtent.value.width));
+  clone.setAttribute('height', String(canvasExtent.value.height));
+  let markup = new XMLSerializer().serializeToString(clone);
+  for (const [k, v] of Object.entries(vars)) {
+    markup = markup.split(k).join(v);
+  }
+  return markup;
 }
 
 function exportErSvg() {
-  const el = svgRef.value;
-  if (!el) return;
-  const serialized = new XMLSerializer().serializeToString(el);
-  downloadTextFile(`${props.dbName || 'database'}-er-diagram.svg`, serialized, 'image/svg+xml;charset=utf-8');
+  const markup = buildStandaloneSvgMarkup();
+  if (!markup) return;
+  downloadTextFile(
+    `${props.dbName || 'database'}-er-diagram.svg`,
+    markup,
+    'image/svg+xml;charset=utf-8',
+  );
   emit('notify', `已导出 ${props.dbName} ER 关系图 (.svg)`);
+}
+
+function exportErPng() {
+  const markup = buildStandaloneSvgMarkup();
+  if (!markup) return;
+  const svgBlob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(svgBlob);
+  const img = new Image();
+  img.onload = () => {
+    const scale = 2;
+    const w = Math.min(4096, Math.max(800, canvasExtent.value.width));
+    const h = Math.min(4096, Math.max(600, canvasExtent.value.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg-editor').trim() || '#ffffff';
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(scale, scale);
+      ctx.drawImage(img, 0, 0, w, h);
+      canvas.toBlob((pngBlob) => {
+        if (pngBlob) {
+          const pngUrl = URL.createObjectURL(pngBlob);
+          const a = document.createElement('a');
+          a.href = pngUrl;
+          a.download = `${props.dbName || 'database'}-er-diagram.png`;
+          a.click();
+          URL.revokeObjectURL(pngUrl);
+          emit('notify', `已导出高清 ER 关系图 (.png)`);
+        }
+      }, 'image/png');
+    }
+    URL.revokeObjectURL(url);
+  };
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    emit('notify', '导出 PNG 失败，请先尝试导出 SVG');
+  };
+  img.src = url;
+}
+
+function exportErPrintPdf() {
+  const markup = buildStandaloneSvgMarkup();
+  if (!markup) return;
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  document.body.appendChild(iframe);
+  const doc = iframe.contentDocument;
+  if (!doc) {
+    document.body.removeChild(iframe);
+    return;
+  }
+  doc.open();
+  doc.write(`<!doctype html><html><head><meta charset="utf-8"><title>${props.dbName || 'ER'} 模型打印</title><style>@page{size:landscape;margin:10mm;}body{margin:0;padding:12px;font-family:sans-serif;}h3{margin:0 0 8px;font-size:14px;}svg{max-width:100%;height:auto;}</style></head><body><h3>${props.profile?.name ?? ''} / ${props.dbName} — ER 实体关系模型</h3>${markup}</body></html>`);
+  doc.close();
+  iframe.contentWindow?.focus();
+  iframe.contentWindow?.print();
+  window.setTimeout(() => {
+    if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+  }, 1500);
+  emit('notify', '已调起打印 / 另存为 PDF 预览');
 }
 
 watch(
@@ -218,6 +830,14 @@ watch(
   ([vis]) => {
     if (vis) {
       selectedTable.value = '';
+      sidePanelMode.value = 'none';
+      fkLinkMode.value = false;
+      fkLinkSourceTable.value = '';
+      draftTables.value = [];
+      draftForeignKeys.value = [];
+      for (const k of Object.keys(editedColumnsByTable)) delete editedColumnsByTable[k];
+      for (const k of Object.keys(editedCommentByTable)) delete editedCommentByTable[k];
+      ddlDialectOverride.value = '';
       resetView();
     }
   },
@@ -226,169 +846,616 @@ watch(
 
 <template>
   <div v-if="visible && profile" class="modal-backdrop" @click.self="emit('close')">
-    <div class="modal-card" style="width: min(1060px, 96vw); padding: 14px">
-      <div class="modal-header" style="margin-bottom: 8px">
-        <span style="display: inline-flex; align-items: center; gap: 8px">
-          <span>数据库 ER 关系图谱</span>
+    <div class="modal-card er-full-modal">
+      <div class="modal-header" style="margin-bottom: 6px">
+        <span style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span>数据库 ER 双向建模与关系图谱</span>
           <span class="pill pill-neutral">
             {{ profile.name }} / {{ dbName }} · {{ positionedNodes.length }} 张表 · {{ baseGraph.edges.length }} 条关联
+          </span>
+          <span v-if="draftTables.length > 0 || draftForeignKeys.length > 0" class="pill pill-dev">
+            模型草稿：+{{ draftTables.length }} 表 / +{{ draftForeignKeys.length }} 外键
           </span>
         </span>
         <button class="icon-btn compact" @click="emit('close')">×</button>
       </div>
 
+      <!-- Forward Modeling & Multi-Format Export Toolbar -->
+      <div class="er-model-toolbar">
+        <div class="er-tb-group">
+          <button type="button" class="btn btn-primary btn-sm" @click="openNewTableDrawer">
+            + 新建表
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="!selectedTableModel"
+            @click="openEditSelectedTable"
+          >
+            编辑选中表字段
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': fkLinkMode }"
+            @click="toggleFkLinkMode"
+          >
+            {{ fkLinkMode ? '连线外键模式中 (点击表)' : '连线新增外键' }}
+          </button>
+          <span class="er-tb-sep" />
+          <button type="button" class="btn btn-sm" @click="applyLayeredLayout">
+            自动分层布局
+          </button>
+          <button type="button" class="btn btn-sm" @click="applyForceLayout">
+            力导向布局
+          </button>
+          <button type="button" class="btn btn-sm" @click="resetView">重置</button>
+        </div>
+
+        <div class="er-tb-group">
+          <button type="button" class="btn btn-sm" @click="openExportDrawer('ddl')">
+            导出建表与外键 DDL
+          </button>
+          <button type="button" class="btn btn-sm" @click="openExportDrawer('mermaid')">
+            Mermaid
+          </button>
+          <button type="button" class="btn btn-sm" @click="openExportDrawer('plantuml')">
+            PlantUML
+          </button>
+          <button type="button" class="btn btn-sm" @click="exportErSvg">SVG</button>
+          <button type="button" class="btn btn-sm" @click="exportErPng">PNG</button>
+          <button type="button" class="btn btn-sm" @click="exportErPrintPdf">打印 / PDF</button>
+        </div>
+      </div>
+
+      <!-- Filter & Zoom Row -->
       <div class="er-toolbar">
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
           <input
             v-model="filterText"
             class="field"
-            style="width: 190px; padding: 3px 8px"
+            style="width: 185px; padding: 3px 8px"
             placeholder="筛选数据表..."
           />
           <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; cursor: pointer">
             <input v-model="onlyKeysMode" type="checkbox" /> 仅显示主键/外键列
           </label>
-          <span style="font-size: 11px; color: var(--text-secondary)">
-            拖拽空白平移 · 滚轮缩放 · 拖拽卡片调位 · 双击表卡片查前100行
+          <span v-if="fkLinkMode" class="pill pill-test">
+            {{
+              fkLinkSourceTable
+                ? `已选子表 ${fkLinkSourceTable} → 请点击引用的主表`
+                : '请先点击子表（含外键列的表），再点击主表'
+            }}
+          </span>
+          <span v-else style="font-size: 11px; color: var(--text-secondary)">
+            拖拽空白平移 · 滚轮缩放 · 拖拽卡片调位 · 双击表查前100行
           </span>
         </div>
         <div style="display: flex; align-items: center; gap: 5px">
           <button class="btn btn-sm" @click="zoom = Math.max(0.35, Number((zoom - 0.15).toFixed(2)))">－</button>
           <span style="font-size: 11px; min-width: 44px; text-align: center">{{ Math.round(zoom * 100) }}%</span>
           <button class="btn btn-sm" @click="zoom = Math.min(2.2, Number((zoom + 0.15).toFixed(2)))">＋</button>
-          <button class="btn btn-sm" @click="resetView">重置布局</button>
-          <button class="btn btn-primary btn-sm" @click="exportErSvg">
-            导出 SVG
-          </button>
         </div>
       </div>
 
-      <div
-        class="er-canvas-wrap"
-        @mousedown="startCanvasPan"
-        @mousemove="onPointerMove"
-        @mouseup="stopDrag"
-        @mouseleave="stopDrag"
-        @wheel.prevent="handleWheel"
-      >
-        <svg
-          ref="svgRef"
-          class="er-svg"
-          xmlns="http://www.w3.org/2000/svg"
-          :viewBox="`0 0 ${canvasExtent.width} ${canvasExtent.height}`"
+      <!-- Canvas + Optional Side Inspector / Export Drawer -->
+      <div class="er-workspace" :class="{ 'has-drawer': sidePanelMode !== 'none' }">
+        <div
+          class="er-canvas-wrap"
+          @mousedown="startCanvasPan"
+          @mousemove="onPointerMove"
+          @mouseup="stopDrag"
+          @mouseleave="stopDrag"
+          @wheel.prevent="handleWheel"
         >
-          <defs>
-            <marker
-              id="pacer-er-arrow"
-              markerWidth="8"
-              markerHeight="8"
-              refX="7"
-              refY="4"
-              orient="auto"
-            >
-              <path d="M0,1 L7,4 L0,7 Z" fill="#6f737a" />
-            </marker>
-            <marker
-              id="pacer-er-arrow-hi"
-              markerWidth="8"
-              markerHeight="8"
-              refX="7"
-              refY="4"
-              orient="auto"
-            >
-              <path d="M0,1 L7,4 L0,7 Z" fill="#3574f0" />
-            </marker>
-          </defs>
-
-          <g :transform="`translate(${panX}, ${panY}) scale(${zoom})`">
-            <!-- Relationship Edges -->
-            <path
-              v-for="edge in baseGraph.edges"
-              :key="edge.id"
-              :d="edgePathD(edge)"
-              fill="none"
-              :stroke="isEdgeHighlighted(edge) ? '#3574f0' : '#6f737a'"
-              :stroke-width="isEdgeHighlighted(edge) ? 2.2 : 1.3"
-              :stroke-opacity="selectedTable && !isEdgeHighlighted(edge) ? 0.25 : 0.8"
-              :marker-end="isEdgeHighlighted(edge) ? 'url(#pacer-er-arrow-hi)' : 'url(#pacer-er-arrow)'"
-            >
-              <title>{{ edge.inferredReason }}</title>
-            </path>
-
-            <!-- Table Entity Cards -->
-            <g
-              v-for="node in positionedNodes"
-              :key="node.tableName"
-              :transform="`translate(${node.x}, ${node.y})`"
-              style="cursor: grab"
-              @mousedown.stop="startNodeDrag($event, node)"
-              @dblclick.stop="emit('query-table', profile, dbName, node.tableName)"
-            >
-              <rect
-                :width="node.width"
-                :height="node.height"
-                rx="7"
-                ry="7"
-                fill="var(--bg-chrome, #2b2d30)"
-                :stroke="selectedTable === node.tableName ? 'var(--accent, #3574f0)' : 'var(--border, #4a4d54)'"
-                :stroke-width="selectedTable === node.tableName ? 2 : 1.2"
-              />
-              <rect
-                :width="node.width"
-                height="28"
-                rx="7"
-                ry="7"
-                :fill="selectedTable === node.tableName ? 'var(--bg-selection, #2e436e)' : 'var(--bg-elevated, #35383e)'"
-              />
-              <text
-                x="10"
-                y="18"
-                fill="var(--text-primary, #dfe1e5)"
-                font-size="12"
-                font-weight="700"
-                font-family="JetBrains Mono, Consolas, monospace"
+          <svg
+            ref="svgRef"
+            class="er-svg"
+            xmlns="http://www.w3.org/2000/svg"
+            :viewBox="`0 0 ${canvasExtent.width} ${canvasExtent.height}`"
+          >
+            <defs>
+              <marker
+                id="pacer-er-arrow"
+                markerWidth="8"
+                markerHeight="8"
+                refX="7"
+                refY="4"
+                orient="auto"
               >
-                {{ node.tableName }}
-              </text>
+                <path d="M0,1 L7,4 L0,7 Z" fill="#6f737a" />
+              </marker>
+              <marker
+                id="pacer-er-arrow-hi"
+                markerWidth="8"
+                markerHeight="8"
+                refX="7"
+                refY="4"
+                orient="auto"
+              >
+                <path d="M0,1 L7,4 L0,7 Z" fill="#3574f0" />
+              </marker>
+              <marker
+                id="pacer-er-arrow-draft"
+                markerWidth="8"
+                markerHeight="8"
+                refX="7"
+                refY="4"
+                orient="auto"
+              >
+                <path d="M0,1 L7,4 L0,7 Z" fill="#338555" />
+              </marker>
+            </defs>
 
+            <g :transform="`translate(${panX}, ${panY}) scale(${zoom})`">
+              <!-- Relationship Edges -->
+              <path
+                v-for="edge in baseGraph.edges"
+                :key="edge.id"
+                :d="edgePathD(edge)"
+                fill="none"
+                :stroke="
+                  edge.isDraft
+                    ? '#338555'
+                    : isEdgeHighlighted(edge)
+                      ? '#3574f0'
+                      : '#6f737a'
+                "
+                :stroke-width="edge.isDraft || isEdgeHighlighted(edge) ? 2.2 : 1.3"
+                :stroke-dasharray="edge.isDraft ? '6 3' : undefined"
+                :stroke-opacity="selectedTable && !isEdgeHighlighted(edge) && !edge.isDraft ? 0.25 : 0.85"
+                :marker-end="
+                  edge.isDraft
+                    ? 'url(#pacer-er-arrow-draft)'
+                    : isEdgeHighlighted(edge)
+                      ? 'url(#pacer-er-arrow-hi)'
+                      : 'url(#pacer-er-arrow)'
+                "
+              >
+                <title>{{ edge.inferredReason || `${edge.fromTable}.${edge.fromColumn} -> ${edge.toTable}.${edge.toColumn}` }}</title>
+              </path>
+
+              <!-- Table Entity Cards -->
               <g
-                v-for="(col, cIdx) in displayedColumns(node)"
-                :key="col.name"
-                :transform="`translate(0, ${34 + cIdx * 22})`"
+                v-for="node in positionedNodes"
+                :key="node.tableName"
+                :transform="`translate(${node.x}, ${node.y})`"
+                :style="{ cursor: fkLinkMode ? 'crosshair' : 'grab' }"
+                @mousedown.stop="startNodeDrag($event, node)"
+                @dblclick.stop="!node.isDraft && emit('query-table', profile, dbName, node.tableName)"
               >
+                <rect
+                  :width="node.width"
+                  :height="node.height"
+                  rx="7"
+                  ry="7"
+                  fill="var(--bg-chrome, #2b2d30)"
+                  :stroke="
+                    fkLinkSourceTable === node.tableName
+                      ? '#338555'
+                      : selectedTable === node.tableName
+                        ? 'var(--accent, #3574f0)'
+                        : node.isDraft
+                          ? '#338555'
+                          : 'var(--border, #4a4d54)'
+                  "
+                  :stroke-width="selectedTable === node.tableName || fkLinkSourceTable === node.tableName ? 2.2 : 1.2"
+                />
+                <rect
+                  :width="node.width"
+                  height="28"
+                  rx="7"
+                  ry="7"
+                  :fill="selectedTable === node.tableName ? 'var(--bg-selection, #2e436e)' : 'var(--bg-elevated, #35383e)'"
+                />
                 <text
                   x="10"
-                  y="14"
-                  :fill="col.isPrimaryKey ? 'var(--test, #e0a82e)' : 'var(--text-primary, #dfe1e5)'"
-                  font-size="11"
+                  y="18"
+                  fill="var(--text-primary, #dfe1e5)"
+                  font-size="12"
+                  font-weight="700"
                   font-family="JetBrains Mono, Consolas, monospace"
                 >
-                  {{ col.isPrimaryKey ? 'PK ' : '' }}{{ col.name }}
+                  {{ node.isDraft ? '★ ' : '' }}{{ node.tableName }}
                 </text>
-                <text
-                  :x="node.width - 10"
-                  y="14"
-                  text-anchor="end"
-                  fill="var(--text-secondary, #868a91)"
-                  font-size="10.5"
-                  font-family="JetBrains Mono, Consolas, monospace"
+
+                <g
+                  v-for="(col, cIdx) in displayedColumns(node)"
+                  :key="col.name"
+                  :transform="`translate(0, ${34 + cIdx * 22})`"
                 >
-                  {{ col.dataType }}
+                  <text
+                    x="10"
+                    y="14"
+                    :fill="col.isPrimaryKey ? 'var(--test, #e0a82e)' : 'var(--text-primary, #dfe1e5)'"
+                    font-size="11"
+                    font-family="JetBrains Mono, Consolas, monospace"
+                  >
+                    {{ col.isPrimaryKey ? 'PK ' : '' }}{{ col.name }}
+                  </text>
+                  <text
+                    :x="node.width - 10"
+                    y="14"
+                    text-anchor="end"
+                    fill="var(--text-secondary, #868a91)"
+                    font-size="10.5"
+                    font-family="JetBrains Mono, Consolas, monospace"
+                  >
+                    {{ col.dataType }}
+                  </text>
+                </g>
+                <text
+                  v-if="node.columns.length > displayedColumns(node).length"
+                  x="10"
+                  :y="node.height - 8"
+                  fill="var(--text-muted, #868a91)"
+                  font-size="10"
+                >
+                  + 还有 {{ node.columns.length - displayedColumns(node).length }} 个字段...
                 </text>
               </g>
-              <text
-                v-if="node.columns.length > displayedColumns(node).length"
-                x="10"
-                :y="node.height - 8"
-                fill="var(--text-muted, #868a91)"
-                font-size="10"
-              >
-                + 还有 {{ node.columns.length - displayedColumns(node).length }} 个字段...
-              </text>
             </g>
-          </g>
-        </svg>
+          </svg>
+        </div>
+
+        <!-- Side Drawer: New Table / Edit Table / Add FK / Export -->
+        <div v-if="sidePanelMode !== 'none'" class="er-side-drawer">
+          <!-- 1. New Table Drawer -->
+          <template v-if="sidePanelMode === 'new-table'">
+            <div class="er-drawer-head">
+              <span>正向建模：新建数据表</span>
+              <button class="icon-btn compact" @click="sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>表名</label>
+                <input v-model="newTableName" class="field" style="font-family: var(--font-mono)" />
+              </div>
+              <div class="form-field" style="margin-bottom: 8px">
+                <label>表注释</label>
+                <input v-model="newTableComment" class="field" placeholder="可选说明" />
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+                <span style="font-size: 11.5px; font-weight: 600">字段列表 ({{ newTableCols.length }})</span>
+                <button
+                  type="button"
+                  class="cell-inline-btn"
+                  @click="
+                    newTableCols.push({
+                      name: `col_${newTableCols.length + 1}`,
+                      dataType: 'VARCHAR(128)',
+                      nullable: true,
+                      isPrimaryKey: false,
+                      comment: '',
+                    })
+                  "
+                >
+                  + 加列
+                </button>
+              </div>
+              <div v-for="(c, idx) in newTableCols" :key="idx" class="er-col-mini-row">
+                <input v-model="c.name" class="field" style="width: 105px; font-family: var(--font-mono); padding: 2px 5px" placeholder="列名" />
+                <input v-model="c.dataType" list="er-col-type-opts" class="field" style="flex: 1; font-family: var(--font-mono); padding: 2px 5px" />
+                <label title="主键" style="font-size: 10.5px"><input v-model="c.isPrimaryKey" type="checkbox" />PK</label>
+                <label title="非空" style="font-size: 10.5px"><input type="checkbox" :checked="!c.nullable" @change="c.nullable = !c.nullable" />NN</label>
+                <button
+                  type="button"
+                  class="icon-btn compact"
+                  :disabled="newTableCols.length <= 1"
+                  @click="newTableCols.splice(idx, 1)"
+                >
+                  ×
+                </button>
+              </div>
+              <datalist id="er-col-type-opts">
+                <option v-for="tOpt in COMMON_TYPES" :key="tOpt" :value="tOpt" />
+              </datalist>
+            </div>
+            <div class="er-drawer-foot">
+              <button type="button" class="btn btn-sm" @click="sidePanelMode = 'none'">取消</button>
+              <button type="button" class="btn btn-primary btn-sm" @click="commitNewTable">添加到画布</button>
+            </div>
+          </template>
+
+          <!-- 2. Edit Selected Table Columns Drawer -->
+          <template v-else-if="sidePanelMode === 'edit-table' && selectedTableModel">
+            <div class="er-drawer-head">
+              <span style="font-family: var(--font-mono)">编辑：{{ selectedTableModel.tableName }}</span>
+              <button class="icon-btn compact" @click="sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <div class="form-field" style="margin-bottom: 8px">
+                <label>表注释</label>
+                <input v-model="editedCommentByTable[selectedTableModel.tableName]" class="field" />
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+                <span style="font-size: 11.5px; font-weight: 600">
+                  字段 ({{ editedColumnsByTable[selectedTableModel.tableName]?.length ?? 0 }})
+                </span>
+                <button type="button" class="cell-inline-btn" @click="addColumnToEditingTable">+ 新增字段</button>
+              </div>
+              <div
+                v-for="(c, idx) in editedColumnsByTable[selectedTableModel.tableName] ?? []"
+                :key="idx"
+                class="er-col-mini-row"
+              >
+                <input v-model="c.name" class="field" style="width: 105px; font-family: var(--font-mono); padding: 2px 5px" />
+                <input v-model="c.dataType" list="er-col-type-opts" class="field" style="flex: 1; font-family: var(--font-mono); padding: 2px 5px" />
+                <label title="主键" style="font-size: 10.5px"><input v-model="c.isPrimaryKey" type="checkbox" />PK</label>
+                <label title="非空" style="font-size: 10.5px"><input type="checkbox" :checked="!c.nullable" @change="c.nullable = !c.nullable" />NN</label>
+                <button
+                  type="button"
+                  class="icon-btn compact"
+                  @click="editedColumnsByTable[selectedTableModel.tableName]?.splice(idx, 1)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            <div class="er-drawer-foot">
+              <button
+                v-if="selectedTableModel.isDraft"
+                type="button"
+                class="btn btn-sm"
+                style="color: var(--prod)"
+                @click="deleteDraftTable(selectedTableModel.tableName)"
+              >
+                删除草稿表
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" @click="sidePanelMode = 'none'">
+                完成编辑
+              </button>
+            </div>
+          </template>
+
+          <!-- 3. Add Foreign Key Relation Drawer -->
+          <template v-else-if="sidePanelMode === 'add-fk'">
+            <div class="er-drawer-head">
+              <span>连线新增外键关系</span>
+              <button class="icon-btn compact" @click="fkLinkMode = false; sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>外键约束名</label>
+                <input v-model="fkDraft.name" class="field" style="font-family: var(--font-mono)" />
+              </div>
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>子表（外键所在表）</label>
+                <select v-model="fkDraft.fromTable" class="field" style="font-family: var(--font-mono)">
+                  <option v-for="t in mergedModels.tables" :key="t.tableName" :value="t.tableName">
+                    {{ t.tableName }}
+                  </option>
+                </select>
+              </div>
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>子表字段（可选择或手填新列）</label>
+                <input
+                  v-model="fkDraft.fromColumn"
+                  list="er-fk-from-cols"
+                  class="field"
+                  style="font-family: var(--font-mono)"
+                />
+                <datalist id="er-fk-from-cols">
+                  <option v-for="c in columnsOfTable(fkDraft.fromTable)" :key="c.name" :value="c.name" />
+                </datalist>
+              </div>
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>引用主表（父表）</label>
+                <select v-model="fkDraft.toTable" class="field" style="font-family: var(--font-mono)">
+                  <option v-for="t in mergedModels.tables" :key="t.tableName" :value="t.tableName">
+                    {{ t.tableName }}
+                  </option>
+                </select>
+              </div>
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>主表引用列</label>
+                <select v-model="fkDraft.toColumn" class="field" style="font-family: var(--font-mono)">
+                  <option v-for="c in columnsOfTable(fkDraft.toTable)" :key="c.name" :value="c.name">
+                    {{ c.name }} ({{ c.dataType }})
+                  </option>
+                </select>
+              </div>
+              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px">
+                <div class="form-field">
+                  <label>ON DELETE</label>
+                  <select v-model="fkDraft.onDelete" class="field">
+                    <option value="RESTRICT">RESTRICT</option>
+                    <option value="CASCADE">CASCADE</option>
+                    <option value="SET NULL">SET NULL</option>
+                    <option value="NO ACTION">NO ACTION</option>
+                  </select>
+                </div>
+                <div class="form-field">
+                  <label>ON UPDATE</label>
+                  <select v-model="fkDraft.onUpdate" class="field">
+                    <option value="CASCADE">CASCADE</option>
+                    <option value="RESTRICT">RESTRICT</option>
+                    <option value="SET NULL">SET NULL</option>
+                    <option value="NO ACTION">NO ACTION</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="draftForeignKeys.length > 0" style="margin-top: 8px">
+                <div style="font-size: 11px; font-weight: 600; margin-bottom: 4px">
+                  已新增外键 ({{ draftForeignKeys.length }})
+                </div>
+                <div v-for="dfk in draftForeignKeys" :key="dfk.id" class="er-fk-chip">
+                  <span style="font-family: var(--font-mono)">
+                    {{ dfk.fromTable }}.{{ dfk.fromColumn }} → {{ dfk.toTable }}.{{ dfk.toColumn }}
+                  </span>
+                  <button type="button" class="icon-btn compact" @click="removeDraftFk(dfk.id)">×</button>
+                </div>
+              </div>
+            </div>
+            <div class="er-drawer-foot">
+              <button type="button" class="btn btn-sm" @click="fkLinkMode = false; sidePanelMode = 'none'">完成</button>
+              <button type="button" class="btn btn-primary btn-sm" @click="commitNewForeignKey">添加外键</button>
+            </div>
+          </template>
+
+          <!-- 4. Export DDL / Mermaid / PlantUML Drawer -->
+          <template v-else-if="sidePanelMode === 'export'">
+            <div class="er-drawer-head">
+              <span>模型正向导出</span>
+              <button class="icon-btn compact" @click="sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <div class="conn-tab-list" style="margin-bottom: 8px">
+                <button type="button" class="conn-tab" :class="{ active: exportTab === 'ddl' }" @click="exportTab = 'ddl'">
+                  SQL DDL
+                </button>
+                <button type="button" class="conn-tab" :class="{ active: exportTab === 'mermaid' }" @click="exportTab = 'mermaid'">
+                  Mermaid
+                </button>
+                <button type="button" class="conn-tab" :class="{ active: exportTab === 'plantuml' }" @click="exportTab = 'plantuml'">
+                  PlantUML
+                </button>
+              </div>
+
+              <div v-if="exportTab === 'ddl'" class="er-ddl-opts">
+                <select v-model="ddlDialectOverride" class="field" style="width: 100%; font-size: 11.5px">
+                  <option value="">当前方言 ({{ getEngineDisplayName(engineKeyOf(profile)) }})</option>
+                  <option value="mysql">MySQL / TiDB</option>
+                  <option value="postgres">PostgreSQL / openGauss</option>
+                  <option value="sqlite">SQLite</option>
+                  <option value="mssql">SQL Server</option>
+                  <option value="oracle">Oracle / DM8</option>
+                </select>
+                <div style="display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; margin-top: 4px">
+                  <label><input v-model="ddlIncludeFks" type="checkbox" /> 含外键约束</label>
+                  <label><input v-model="ddlIncludeComments" type="checkbox" /> 含表/列注释</label>
+                  <label><input v-model="ddlDropIfExists" type="checkbox" /> DROP IF EXISTS</label>
+                </div>
+                <div v-if="forwardDdlResult.warnings.length > 0" class="diff-warning-box" style="margin-top: 6px">
+                  <div v-for="(w, wi) in forwardDdlResult.warnings" :key="wi">{{ w }}</div>
+                </div>
+              </div>
+
+              <pre class="code-viewer er-export-preview">{{ currentExportText }}</pre>
+            </div>
+            <div class="er-drawer-foot" style="flex-wrap: wrap">
+              <button type="button" class="btn btn-sm" @click="copyExportText">复制</button>
+              <button type="button" class="btn btn-sm" @click="downloadExportText">下载文件</button>
+              <button v-if="exportTab === 'ddl'" type="button" class="btn btn-sm" @click="sendForwardDdlToEditor">
+                发送到编辑器
+              </button>
+              <button v-if="exportTab === 'ddl'" type="button" class="btn btn-primary btn-sm" @click="executeForwardDdl">
+                执行建表 DDL
+              </button>
+            </div>
+          </template>
+        </div>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.er-full-modal {
+  width: min(1220px, 97vw);
+  padding: 14px;
+}
+
+.er-model-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+}
+
+.er-tb-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.er-tb-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  margin: 0 2px;
+}
+
+.er-workspace {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.er-workspace.has-drawer {
+  grid-template-columns: 1fr 370px;
+}
+
+.er-side-drawer {
+  display: flex;
+  flex-direction: column;
+  height: min(64vh, 560px);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-editor);
+  overflow: hidden;
+}
+
+.er-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-chrome);
+}
+
+.er-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+}
+
+.er-drawer-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.er-col-mini-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.er-fk-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 6px;
+  margin-bottom: 4px;
+  border-radius: 4px;
+  background: var(--dev-bg);
+  color: var(--dev);
+  font-size: 11px;
+}
+
+.er-ddl-opts {
+  margin-bottom: 8px;
+}
+
+.er-export-preview {
+  max-height: 330px;
+  font-size: 11px;
+  white-space: pre;
+}
+</style>

@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { formatHexDump } from '../utils/commercialTools';
+import { decodeCellToBinaryDownload, parseGeoGeometry } from '../utils/gridPivotTools';
 import { formatSqlLiteral, quoteIdentifier } from '../utils/sqlTools';
+import GeoPreviewSvg from './GeoPreviewSvg.vue';
 
 const props = defineProps<{
   visible: boolean;
@@ -19,11 +21,12 @@ const emit = defineEmits<{
   (e: 'notify', message: string): void;
 }>();
 
-type PreviewMode = 'auto' | 'text' | 'json' | 'hex';
+type PreviewMode = 'auto' | 'text' | 'json' | 'hex' | 'geo';
 const mode = ref<PreviewMode>('auto');
 const wrapLines = ref(true);
 
 const isNull = computed(() => props.value === null || props.value === undefined);
+const detectedGeo = computed(() => (isNull.value ? null : parseGeoGeometry(props.value)));
 
 const rawText = computed(() => {
   if (isNull.value) return '';
@@ -57,8 +60,13 @@ const parsedJsonPretty = computed<string | null>(() => {
   return null;
 });
 
-const effectiveMode = computed<'text' | 'json' | 'hex'>(() => {
-  if (mode.value !== 'auto') return mode.value;
+const effectiveMode = computed<'text' | 'json' | 'hex' | 'geo'>(() => {
+  if (mode.value !== 'auto') {
+    if (mode.value === 'geo' && detectedGeo.value === null) return 'text';
+    if (mode.value === 'json' && parsedJsonPretty.value === null) return 'text';
+    return mode.value;
+  }
+  if (detectedGeo.value !== null) return 'geo';
   if (parsedJsonPretty.value !== null) return 'json';
   return 'text';
 });
@@ -136,6 +144,26 @@ function copyInsertSql() {
   const vals = props.columns.map((c) => formatSqlLiteral(props.row?.[c])).join(', ');
   copyText(`INSERT INTO ${tbl} (${cols}) VALUES (${vals});`, 'INSERT 语句');
 }
+
+function saveCellToLocalFile() {
+  if (isNull.value) return;
+  const preferBinary =
+    effectiveMode.value === 'hex' ||
+    /\b(?:tinyblob|mediumblob|longblob|blob|varbinary|binary|bytea|raw|image)\b/i.test(
+      props.columnType ?? '',
+    );
+  const decoded = decodeCellToBinaryDownload(props.value, preferBinary, props.columnName);
+  const safeBytes = new Uint8Array(decoded.bytes.byteLength);
+  safeBytes.set(decoded.bytes);
+  const blob = new Blob([safeBytes], { type: decoded.mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = decoded.filename;
+  a.click();
+  URL.revokeObjectURL(url);
+  emit('notify', `已另存为本地文件：${decoded.filename}（${decoded.bytes.byteLength} 字节）`);
+}
 </script>
 
 <template>
@@ -181,6 +209,15 @@ function copyInsertSql() {
         >
           HEX / 二进制
         </button>
+        <button
+          type="button"
+          :disabled="detectedGeo === null"
+          :class="{ active: effectiveMode === 'geo' }"
+          title="纯离线 WKT / GeoJSON 空间几何预览"
+          @click="mode = 'geo'"
+        >
+          空间地图{{ detectedGeo ? ' ●' : '' }}
+        </button>
       </div>
       <label class="cpd-wrap-toggle">
         <input v-model="wrapLines" type="checkbox" />
@@ -193,11 +230,25 @@ function copyInsertSql() {
         <span class="cpd-null-badge">NULL</span>
         <p>该单元格为 SQL 空值（非空字符串）</p>
       </div>
+      <GeoPreviewSvg
+        v-else-if="effectiveMode === 'geo' && detectedGeo"
+        :geometry="detectedGeo"
+        @notify="(msg) => emit('notify', msg)"
+      />
       <pre v-else class="cpd-code" :class="{ wrapped: wrapLines, json: effectiveMode === 'json' }">{{ displayContent }}</pre>
     </div>
 
     <div class="cpd-footer">
       <button type="button" class="cpd-copy-btn" @click="copySingleValue">复制单值</button>
+      <button
+        type="button"
+        class="cpd-copy-btn"
+        :disabled="isNull"
+        title="将二进制 / HEX / Base64 或长文本内容直接保存为本地文件"
+        @click="saveCellToLocalFile"
+      >
+        另存为文件
+      </button>
       <button type="button" class="cpd-copy-btn" :disabled="!row" @click="copyCsvRow">复制 CSV 行</button>
       <button type="button" class="cpd-copy-btn" :disabled="!row" @click="copyMarkdownTable">复制 Markdown</button>
       <button type="button" class="cpd-copy-btn primary" :disabled="!row" @click="copyInsertSql">复制 INSERT</button>

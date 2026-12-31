@@ -163,12 +163,13 @@ pub fn dialect_for_engine(db_type: &DbEngineType) -> Box<dyn Dialect> {
             Box::new(PostgreSqlDialect {})
         }
         DbEngineType::SqlServer => Box::new(MsSqlDialect {}),
-        DbEngineType::Sqlite => Box::new(SQLiteDialect {}),
+        DbEngineType::Sqlite | DbEngineType::DuckDb => Box::new(SQLiteDialect {}),
         DbEngineType::Oracle
         | DbEngineType::Dameng
         | DbEngineType::ClickHouse
         | DbEngineType::MongoDb
         | DbEngineType::Redis
+        | DbEngineType::Elasticsearch
         | DbEngineType::Unknown(_) => Box::new(GenericDialect {}),
     }
 }
@@ -226,7 +227,7 @@ impl DialectLexRules {
                 nested_block_comments: true,
                 bracket_identifiers: true,
             },
-            DbEngineType::Sqlite => Self {
+            DbEngineType::Sqlite | DbEngineType::DuckDb => Self {
                 backslash_escapes_in_single_quote: false,
                 allow_e_string: false,
                 dollar_quoting: false,
@@ -239,6 +240,7 @@ impl DialectLexRules {
             | DbEngineType::Dameng
             | DbEngineType::MongoDb
             | DbEngineType::Redis
+            | DbEngineType::Elasticsearch
             | DbEngineType::Unknown(_) => Self {
                 backslash_escapes_in_single_quote: false,
                 allow_e_string: false,

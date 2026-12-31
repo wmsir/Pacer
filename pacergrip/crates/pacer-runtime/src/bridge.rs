@@ -1878,6 +1878,294 @@ async fn dispatch_command(
             let a: A = parse_args(payload_json)?;
             to_value(crate::pacer_server::pacer_forward_prod_ticket_cmd(state, a.req).await?)
         }
+        "find_in_database_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::FindInDatabaseRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::find_in_database(state, a.request).await?)
+        }
+        "whole_db_schema_diff_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::WholeDbSchemaDiffRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::whole_db_schema_diff(state, a.request).await?)
+        }
+        "streaming_data_diff_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::StreamingDataDiffRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::streaming_data_diff(state, a.request).await?)
+        }
+        "mock_data_insert_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::MockDataInsertRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::mock_data_insert(state, a.request).await?)
+        }
+        "list_db_users_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::list_db_users(state, a.profile_id).await?)
+        }
+        "execute_db_privilege_sql_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                statements: Vec<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::execute_db_privilege_sql(state, a.profile_id, a.statements)
+                    .await?,
+            )
+        }
+        "list_db_objects_extra_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::list_db_objects_extra(state, a.profile_id, a.db_name).await?)
+        }
+        "git_workspace_status_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                dir_path: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::git_workspace_status(state, a.dir_path).await?)
+        }
+        "git_workspace_diff_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                dir_path: String,
+                #[serde(default)]
+                file_path: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::git_workspace_diff(state, a.dir_path, a.file_path).await?)
+        }
+        "git_workspace_commit_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                dir_path: String,
+                message: String,
+                #[serde(default)]
+                files: Option<Vec<String>>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::git_workspace_commit(state, a.dir_path, a.message, a.files)
+                    .await?,
+            )
+        }
+        "automation_list_tasks_cmd" => {
+            to_value(crate::studio_power::automation_list_tasks(state).await?)
+        }
+        "automation_save_task_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                task: crate::studio_power::AutomationTaskDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::automation_save_task(state, a.task).await?)
+        }
+        "automation_delete_task_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                task_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::automation_delete_task(state, a.task_id).await?)
+        }
+        "automation_run_task_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                task_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::automation_run_task(state, a.task_id).await?)
+        }
+        "enhanced_sql_dump_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::EnhancedSqlDumpRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::enhanced_sql_dump(state, a.request).await?)
+        }
+        "enhanced_sql_restore_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::EnhancedSqlRestoreRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::enhanced_sql_restore(state, a.request).await?)
+        }
+        "server_monitor_snapshot_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::server_monitor_snapshot(state, a.profile_id).await?)
+        }
+        "mongo_list_collections_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::mongo_list_collections(state, a.profile_id, a.db_name).await?)
+        }
+        "mongo_find_documents_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::MongoFindRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::mongo_find_documents(state, a.request).await?)
+        }
+        "mongo_mutate_document_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::MongoMutateRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::mongo_mutate_document(state, a.request).await?)
+        }
+        "mongo_aggregate_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                collection: String,
+                pipeline_json: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::mongo_aggregate(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.collection,
+                    a.pipeline_json,
+                )
+                .await?,
+            )
+        }
+        "mongo_list_indexes_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                collection: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::mongo_list_indexes(state, a.profile_id, a.db_name, a.collection)
+                    .await?,
+            )
+        }
+        "duckdb_query_local_file_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                file_path: String,
+                sql: String,
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::duckdb_query_local_file(state, a.file_path, a.sql, a.limit)
+                    .await?,
+            )
+        }
+        "es_query_endpoint_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                method: String,
+                path: String,
+                #[serde(default)]
+                body_json: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::es_query_endpoint(
+                    state,
+                    a.profile_id,
+                    a.method,
+                    a.path,
+                    a.body_json,
+                )
+                .await?,
+            )
+        }
+        "parse_local_ssh_config_cmd" => {
+            to_value(crate::studio_power::parse_local_ssh_config().await?)
+        }
+        "read_large_file_slice_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                path: String,
+                offset_bytes: u64,
+                #[serde(default)]
+                max_bytes: Option<usize>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::studio_power::read_large_file_slice(state, a.path, a.offset_bytes, a.max_bytes)
+                    .await?,
+            )
+        }
+        "ai_sql_assist_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::studio_power::AiSqlAssistRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::studio_power::ai_sql_assist(a.request).await?)
+        }
+        "open_detached_editor_window_cmd" => Ok(serde_json::json!(false)),
         other => Err(format!("未知原生命令: {other}")),
     }
 }

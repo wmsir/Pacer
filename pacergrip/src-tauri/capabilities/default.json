@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default desktop capabilities for PacerGrip",
-  "windows": ["main"],
+  "windows": ["main", "detached-*"],
   "permissions": [
     "core:default",
     "core:window:allow-show",

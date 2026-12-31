@@ -1390,6 +1390,12 @@ pub async fn test_local_odbc_driver(
             external_driver_class: None,
             odbc_driver_name: eff_driver.clone(),
             odbc_connection_string: eff_cs.clone(),
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         let conn_str = match build_odbc_connection_string(
@@ -1565,6 +1571,12 @@ mod tests {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         }
     }
 

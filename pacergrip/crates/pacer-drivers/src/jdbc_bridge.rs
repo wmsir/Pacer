@@ -1244,6 +1244,12 @@ pub async fn test_local_jdbc_driver(
             external_driver_class: effective_class.clone(),
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         return match JdbcBridgeBackend::connect(
@@ -1831,6 +1837,12 @@ public final class FakeDriver implements Driver {
             external_driver_class: None,
             odbc_driver_name: None,
             odbc_connection_string: None,
+            ssh_jump_hosts: Vec::new(),
+            use_ssh_agent: false,
+            proxy_url: None,
+            cloud_auth_type: None,
+            keepalive_secs: None,
+            color_tag: None,
         };
 
         let backend = crate::connect_direct_with_local_drivers(
