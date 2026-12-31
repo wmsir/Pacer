@@ -7807,9 +7807,9 @@ mod tests {
 
         let state = AppState::new(dir.clone(), true);
 
-        // 1. Overview & rescan succeed with 11 managed engines
+        // 1. Overview & rescan succeed with 13 managed engines (incl. DB2 & Trino)
         let ov = local_drivers_overview_cmd(&state).await.unwrap();
-        assert_eq!(ov.engines.len(), 11);
+        assert_eq!(ov.engines.len(), 13);
         assert!(!ov.is_custom_dir);
 
         // 2. Custom drivers dir requires approval; approving via dialog allows switching & resetting

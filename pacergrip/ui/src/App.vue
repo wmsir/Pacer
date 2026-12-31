@@ -11701,7 +11701,7 @@ onBeforeUnmount(() => {
               if (editorCollapsed) setEditorCollapsed(false);
             "
             @contextmenu.prevent="openTabContextMenu($event, tab)"
-            @auxclick.middle.prevent="if (!tab.pinned) closeEditorTab(tab.id)"
+            @auxclick.middle.prevent="!tab.pinned && closeEditorTab(tab.id)"
           >
             <span v-if="tab.pinned" class="tab-pin-badge" title="已固定标签页">📌</span>
             <span v-if="tab.tabColor" class="tab-color-dot" :style="{ background: tab.tabColor }" />
