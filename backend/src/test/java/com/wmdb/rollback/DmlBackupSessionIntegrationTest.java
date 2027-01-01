@@ -81,15 +81,10 @@ class DmlBackupSessionIntegrationTest {
             assertNotEquals(before, snapshot(c));
 
             String script = session.buildScript(99L);
-            assertEquals(2, session.getBackedUpStatements());
-            assertEquals(1, session.getSkippedStatements());
-            assertEquals(3, session.getTotalRows());
-            assertTrue(script.contains("未自动备份"), script);
+            assertEquals(3, session.getBackedUpStatements());
+            assertEquals(0, session.getSkippedStatements());
+            assertEquals(4, session.getTotalRows());
 
-            // 先手工撤销没有备份的那条，再执行自动脚本
-            try (Statement st = c.createStatement()) {
-                st.execute("UPDATE t_account SET name = 'O''Brien' WHERE id = 1");
-            }
             runScript(c, script);
             assertEquals(before, snapshot(c));
         }
