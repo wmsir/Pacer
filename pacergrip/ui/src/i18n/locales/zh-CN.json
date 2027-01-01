@@ -193,7 +193,17 @@
     "copySelectedNotice": "已复制选中 {count} 行（{format}）",
     "copyAllNotice": "已复制全部 {count} 行（{format}）",
     "langLabel": "界面语言",
-    "langAuto": "跟随系统"
+    "langAuto": "跟随系统",
+    "sqlNotebookTitle": "交互式 SQL 笔记本",
+    "workspaceGitTitle": "工作区 Git 工具窗",
+    "mppLakeStreamTitle": "数仓·检索·流式工作台",
+    "relatedRowsDrillDown": "关联行钻取 (F4)",
+    "pinResultSnapshot": "钉住结果",
+    "pinnedResultDiff": "快照对比",
+    "payloadAutoInspector": "载荷解码",
+    "plStepDebugger": "断点单步调试",
+    "parallelChunkedBackup": "多表并行分块备份",
+    "trayDaemonCatchUp": "托盘常驻与错失补跑"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 函数 / 存储过程 / 触发器",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "审计链同步已关闭",
     "未启用自动锁屏": "未启用自动锁屏",
     "企业集中管控": "企业集中管控",
-    "单机自由模式": "单机自由模式"
+    "单机自由模式": "单机自由模式",
+    "钉住结果": "钉住结果",
+    "快照对比": "快照对比",
+    "载荷解码": "载荷解码",
+    "断点单步调试": "断点单步调试",
+    "交互式 SQL 笔记本": "交互式 SQL 笔记本",
+    "工作区 Git 工具窗": "工作区 Git 工具窗",
+    "多表并行分块备份 (.pacer-bk)": "多表并行分块备份",
+    "关联行钻取 F4": "关联行钻取 (F4)"
   }
 }

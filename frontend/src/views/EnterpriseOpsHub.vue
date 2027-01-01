@@ -39,6 +39,7 @@
         >
           <el-option v-for="db in databases" :key="db" :label="db" :value="db" />
         </el-select>
+        <el-button type="primary" plain @click="openAiRcaDrawer">AI DBA 根因诊断</el-button>
         <el-button :icon="Refresh" @click="refreshActiveTab">刷新当前模块</el-button>
       </div>
     </header>
@@ -56,6 +57,7 @@
           <div class="panel-btn-group">
             <el-radio-group v-model="flashbackForm.mode" size="small">
               <el-radio-button value="BINLOG">粘贴 Binlog 片段解析</el-radio-button>
+              <el-radio-button value="LIVE_EXTRACT">在线直连拉取 Binlog / 多方言闪回</el-radio-button>
               <el-radio-button value="AS_OF_TIMESTAMP">按实例时间点快照回溯</el-radio-button>
             </el-radio-group>
             <el-button size="small" plain @click="insertSampleBinlog">载入示例 Binlog</el-button>
@@ -101,6 +103,44 @@
               placeholder="粘贴 mysqlbinlog -v --base64-output=DECODE-ROWS 导出的 ROW 片段（含 ### UPDATE / ### DELETE / ### INSERT 与 @1=... 行镜像）"
             />
           </el-form-item>
+
+          <template v-if="flashbackForm.mode === 'LIVE_EXTRACT'">
+            <el-alert
+              type="info"
+              :closable="false"
+              show-icon
+              style="margin-bottom: 12px;"
+              title="无需手工登录服务器导出日志：平台将直连目标实例，按数据库方言自动采集 Binlog 位点事件、逻辑复制槽变更或时间点快照并构建逆向 Undo SQL。"
+            />
+            <el-row :gutter="16">
+              <el-col :xs="24" :md="6">
+                <el-form-item label="闪回提取方言">
+                  <el-select v-model="flashbackForm.liveDialect" style="width: 100%;">
+                    <el-option value="AUTO" label="自动识别实例方言" />
+                    <el-option value="MYSQL" label="MySQL / MariaDB / OceanBase" />
+                    <el-option value="POSTGRESQL" label="PostgreSQL 逻辑槽 (WAL)" />
+                    <el-option value="ORACLE" label="Oracle / 达梦时间点闪回" />
+                    <el-option value="TIDB" label="TiDB 历史快照回溯" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="6">
+                <el-form-item label="日志文件 / 槽名">
+                  <el-input v-model="flashbackForm.binlogFile" placeholder="选填，如 mysql-bin.000012 或逻辑槽名" clearable />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="6">
+                <el-form-item label="起始位点 (Pos)">
+                  <el-input-number v-model="flashbackForm.startPosition" :min="0" :step="100" style="width: 100%;" />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="6">
+                <el-form-item label="最大提取条数">
+                  <el-input-number v-model="flashbackForm.maxEvents" :min="10" :max="2000" :step="50" style="width: 100%;" />
+                </el-form-item>
+              </el-col>
+            </el-row>
+          </template>
 
           <el-form-item>
             <el-button type="primary" :loading="flashbackLoading" @click="runFlashbackPreview">
@@ -755,7 +795,63 @@
           </div>
         </div>
       </el-tab-pane>
+
+      <!-- ==================== Tab 6: CDC 流式复制管道 ==================== -->
+      <el-tab-pane label="CDC 流式复制管道" name="cdc">
+        <CdcPipelinePanel
+          ref="cdcPanelRef"
+          :instances="instances"
+          :instance-id="selectedInstanceId"
+          :db-name="selectedDbName"
+        />
+      </el-tab-pane>
+
+      <!-- ==================== Tab 7: 版本化 Schema 迁移台账 ==================== -->
+      <el-tab-pane label="Schema 版本迁移台账" name="migrations">
+        <MigrationLedgerPanel
+          ref="migrationsPanelRef"
+          :instance-id="selectedInstanceId"
+          :db-name="selectedDbName"
+        />
+      </el-tab-pane>
+
+      <!-- ==================== Tab 8: 生产流量回放与影子压测 ==================== -->
+      <el-tab-pane label="流量回放与影子压测" name="replay">
+        <WorkloadReplayPanel
+          ref="replayPanelRef"
+          :instances="instances"
+          :instance-id="selectedInstanceId"
+          :db-name="selectedDbName"
+        />
+      </el-tab-pane>
+
+      <!-- ==================== Tab 9: 开发特性分支沙箱库 ==================== -->
+      <el-tab-pane label="开发特性分支沙箱" name="branches">
+        <DatabaseBranchPanel
+          ref="branchesPanelRef"
+          :instances="instances"
+          :instance-id="selectedInstanceId"
+          :db-name="selectedDbName"
+        />
+      </el-tab-pane>
+
+      <!-- ==================== Tab 10: 表空间存储热力图与瘦身顾问 ==================== -->
+      <el-tab-pane label="表空间热力图与瘦身" name="storage-bloat">
+        <StorageBloatAdvisorPanel
+          ref="storageBloatPanelRef"
+          :instance-id="selectedInstanceId"
+          :db-name="selectedDbName"
+        />
+      </el-tab-pane>
     </el-tabs>
+
+    <!-- AI DBA 自主只读工具链根因诊断抽屉（静态同步引入） -->
+    <AiDbaRcaDrawer
+      v-model="aiRcaDrawerVisible"
+      :instances="instances"
+      :instance-id="selectedInstanceId"
+      :db-name="selectedDbName"
+    />
 
     <!-- 新建/编辑分区生命周期策略弹窗 -->
     <el-dialog v-model="partitionDialogVisible" :title="partitionForm.id ? '编辑分区生命周期策略' : '新增分区生命周期策略'" width="580px" destroy-on-close>
@@ -819,11 +915,39 @@ import { Refresh } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { setTicketPrefill } from '../utils/ticketPrefill'
 import { buildSideBySideDdlDiff } from '../utils/webSqlIntel'
+import CdcPipelinePanel from '../components/ops/CdcPipelinePanel.vue'
+import MigrationLedgerPanel from '../components/ops/MigrationLedgerPanel.vue'
+import WorkloadReplayPanel from '../components/ops/WorkloadReplayPanel.vue'
+import DatabaseBranchPanel from '../components/ops/DatabaseBranchPanel.vue'
+import StorageBloatAdvisorPanel from '../components/ops/StorageBloatAdvisorPanel.vue'
+import AiDbaRcaDrawer from '../components/ops/AiDbaRcaDrawer.vue'
 
 const route = useRoute()
 const router = useRouter()
 
-const activeTab = ref<'flashback' | 'discovery' | 'partition' | 'inspection' | 'migration'>('flashback')
+type OpsTabKey =
+  | 'flashback'
+  | 'discovery'
+  | 'partition'
+  | 'inspection'
+  | 'migration'
+  | 'cdc'
+  | 'migrations'
+  | 'replay'
+  | 'branches'
+  | 'storage-bloat'
+
+const activeTab = ref<OpsTabKey>('flashback')
+const aiRcaDrawerVisible = ref(false)
+const cdcPanelRef = ref<InstanceType<typeof CdcPipelinePanel> | null>(null)
+const migrationsPanelRef = ref<InstanceType<typeof MigrationLedgerPanel> | null>(null)
+const replayPanelRef = ref<InstanceType<typeof WorkloadReplayPanel> | null>(null)
+const branchesPanelRef = ref<InstanceType<typeof DatabaseBranchPanel> | null>(null)
+const storageBloatPanelRef = ref<InstanceType<typeof StorageBloatAdvisorPanel> | null>(null)
+
+const openAiRcaDrawer = () => {
+  aiRcaDrawerVisible.value = true
+}
 const instances = ref<any[]>([])
 const instancesLoading = ref(false)
 const databases = ref<string[]>([])
@@ -913,11 +1037,15 @@ const handleDbChanged = () => {
 
 // ==================== Tab 1: 时间点闪回与误删改回滚 ====================
 const flashbackForm = reactive({
-  mode: 'BINLOG' as 'BINLOG' | 'AS_OF_TIMESTAMP',
+  mode: 'BINLOG' as 'BINLOG' | 'LIVE_EXTRACT' | 'AS_OF_TIMESTAMP',
   tableName: '',
   startTime: '',
   endTime: '',
-  binlogText: ''
+  binlogText: '',
+  liveDialect: 'AUTO',
+  binlogFile: '',
+  startPosition: 4,
+  maxEvents: 200
 })
 const flashbackLoading = ref(false)
 const flashbackTicketLoading = ref(false)
@@ -941,6 +1069,7 @@ const flashbackUndoSql = computed(() => {
   const r = flashbackResult.value
   if (!r) return ''
   if (typeof r.undoSql === 'string' && r.undoSql.trim()) return r.undoSql
+  if (typeof r.undoScript === 'string' && r.undoScript.trim()) return r.undoScript
   if (typeof r.rollbackSql === 'string' && r.rollbackSql.trim()) return r.rollbackSql
   if (Array.isArray(r.undoStatements)) return r.undoStatements.join('\n')
   return flashbackDiffRows.value.map((row) => row.undoSql).filter(Boolean).join('\n')
@@ -977,6 +1106,24 @@ const runFlashbackPreview = async () => {
   }
   flashbackLoading.value = true
   try {
+    if (flashbackForm.mode === 'LIVE_EXTRACT') {
+      const res: any = await request.post('/v1/power-ops/flashback/extract-live', {
+        instanceId: selectedInstanceId.value,
+        dbName: selectedDbName.value,
+        tableName: flashbackForm.tableName.trim() || undefined,
+        dialect: flashbackForm.liveDialect === 'AUTO' ? undefined : flashbackForm.liveDialect,
+        binlogFile: flashbackForm.binlogFile.trim() || undefined,
+        logicalSlotName: flashbackForm.binlogFile.trim() || undefined,
+        startPosition: flashbackForm.startPosition || undefined,
+        startTime: flashbackForm.startTime || undefined,
+        endTime: flashbackForm.endTime || undefined,
+        targetTimestamp: flashbackForm.startTime || undefined,
+        limit: flashbackForm.maxEvents
+      })
+      flashbackResult.value = res?.data || null
+      ElMessage.success('在线直连闪回事件拉取与逆向 Undo SQL 生成完成')
+      return
+    }
     const res: any = await request.post('/v1/power-ops/flashback/preview', {
       instanceId: selectedInstanceId.value,
       dbName: selectedDbName.value,
@@ -1799,6 +1946,16 @@ const refreshActiveTab = () => {
     void loadInspectionReports()
     void loadTopology()
     void loadAssetAndLineage()
+  } else if (activeTab.value === 'cdc') {
+    void cdcPanelRef.value?.refresh?.()
+  } else if (activeTab.value === 'migrations') {
+    void migrationsPanelRef.value?.refresh?.()
+  } else if (activeTab.value === 'replay') {
+    void replayPanelRef.value?.refresh?.()
+  } else if (activeTab.value === 'branches') {
+    void branchesPanelRef.value?.refresh?.()
+  } else if (activeTab.value === 'storage-bloat') {
+    void storageBloatPanelRef.value?.refresh?.()
   }
 }
 
@@ -1810,8 +1967,21 @@ watch(
   () => route.query.tab,
   (tab) => {
     const t = String(tab || '')
-    if (['flashback', 'discovery', 'partition', 'inspection', 'migration'].includes(t)) {
-      activeTab.value = t as any
+    if (
+      [
+        'flashback',
+        'discovery',
+        'partition',
+        'inspection',
+        'migration',
+        'cdc',
+        'migrations',
+        'replay',
+        'branches',
+        'storage-bloat'
+      ].includes(t)
+    ) {
+      activeTab.value = t as OpsTabKey
     }
   },
   { immediate: true }

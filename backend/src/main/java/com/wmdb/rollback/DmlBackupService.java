@@ -151,12 +151,20 @@ public class DmlBackupService {
 
         private Snapshot snapshot(Connection conn, DmlBackupPlan plan, int queryTimeoutSec) throws SQLException {
             int limit = Math.min(maxRowsPerStatement, maxRowsPerTicket - totalRows);
+            String selectSql = plan.selectSql();
+            // PostgreSQL 与 Oracle 不支持将 DISTINCT 与 FOR UPDATE 联用，直接回退一致快照读避免中止当前事务
+            boolean skipForUpdate = (dialect == SqlDialect.POSTGRES || dialect == SqlDialect.ORACLE)
+                    && selectSql != null
+                    && selectSql.trim().toUpperCase(Locale.ROOT).startsWith("SELECT DISTINCT ");
+            if (skipForUpdate) {
+                return readRows(conn, selectSql, limit, queryTimeoutSec);
+            }
             try {
-                return readRows(conn, plan.selectSql() + " FOR UPDATE", limit, queryTimeoutSec);
+                return readRows(conn, selectSql + " FOR UPDATE", limit, queryTimeoutSec);
             } catch (SQLException lockFailed) {
-                // 部分库或视图不支持 FOR UPDATE，回退到普通读取
+                // 部分库、JOIN/DISTINCT 或视图不支持 FOR UPDATE，回退到普通读取
                 safeRollback(conn);
-                return readRows(conn, plan.selectSql(), limit, queryTimeoutSec);
+                return readRows(conn, selectSql, limit, queryTimeoutSec);
             }
         }
 

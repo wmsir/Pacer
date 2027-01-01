@@ -36,6 +36,39 @@
         </el-button>
 
         <el-button
+          v-if="enableRelatedRows"
+          size="small"
+          plain
+          :disabled="!selectedSingleCell"
+          title="根据选中单元格的值钻取外键父表/子表关联记录"
+          @click="triggerSelectedCellDrillDown"
+        >
+          外键关联行
+        </el-button>
+
+        <el-button
+          size="small"
+          type="warning"
+          plain
+          :disabled="sortedRows.length === 0"
+          title="将当前结果集钉住为比对基线快照"
+          @click="handlePinCurrentResult"
+        >
+          钉住结果 (Pin)
+        </el-button>
+
+        <el-button
+          v-if="pinnedLabel"
+          size="small"
+          type="success"
+          plain
+          :disabled="sortedRows.length === 0"
+          @click="emit('open-pinned-diff')"
+        >
+          对比钉住快照 ({{ pinnedLabel }})
+        </el-button>
+
+        <el-button
           v-if="sortSpecs.length > 0"
           size="small"
           plain
@@ -356,6 +389,7 @@
               :style="getLeftPinStyle(pIdx, item.width, false)"
               @mousedown.left="handleCellMouseDown($event, rowEntry.viewIndex, item.displayIndex)"
               @mouseenter="handleCellMouseEnter(rowEntry.viewIndex, item.displayIndex)"
+              @contextmenu.prevent="openCellMenu($event, rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
               @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
             >
               <div class="wvg-cell-content">
@@ -396,6 +430,7 @@
               :style="{ width: `${item.width}px`, minWidth: `${item.width}px`, maxWidth: `${item.width}px` }"
               @mousedown.left="handleCellMouseDown($event, rowEntry.viewIndex, item.displayIndex)"
               @mouseenter="handleCellMouseEnter(rowEntry.viewIndex, item.displayIndex)"
+              @contextmenu.prevent="openCellMenu($event, rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
               @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
             >
               <div class="wvg-cell-content">
@@ -436,6 +471,7 @@
               :style="getRightPinStyle(pIdx, item.width, false)"
               @mousedown.left="handleCellMouseDown($event, rowEntry.viewIndex, item.displayIndex)"
               @mouseenter="handleCellMouseEnter(rowEntry.viewIndex, item.displayIndex)"
+              @contextmenu.prevent="openCellMenu($event, rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
               @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
             >
               <div class="wvg-cell-content">
@@ -531,17 +567,45 @@
         v-if="sortSpecs.length > 0"
         type="button"
         class="wvg-menu-item"
-        @click="sortSpecs = []; closeHeaderMenu()"
+        @click="clearSortAndCloseMenu"
       >
         清除所有列排序
       </button>
     </div>
 
-    <!-- 单元格 JSON & 离线 WKT/GeoJSON 空间矢量预览抽屉 -->
+    <!-- 单元格右键菜单（外键关联行钻取 / 大字段嗅探 / 钉住结果） -->
+    <div
+      v-if="cellMenu.visible"
+      class="wvg-context-menu"
+      :style="{ left: `${cellMenu.x}px`, top: `${cellMenu.y}px` }"
+      @click.stop
+    >
+      <div class="wvg-menu-header">{{ cellMenu.column }} (行 #{{ cellMenu.rowIndex + 1 }})</div>
+      <button
+        v-if="enableRelatedRows"
+        type="button"
+        class="wvg-menu-item"
+        @click="handleCellMenuDrillRelated"
+      >
+        外键关联行钻取（父/子表联动）
+      </button>
+      <button type="button" class="wvg-menu-item" @click="handleCellMenuInspect">
+        大字段 / 二进制嗅探预览
+      </button>
+      <button type="button" class="wvg-menu-item" :disabled="!exportAllowed" @click="handleCellMenuCopy">
+        复制单元格值
+      </button>
+      <div class="wvg-menu-sep" />
+      <button type="button" class="wvg-menu-item" @click="handleCellMenuPinResult">
+        钉住当前结果集作为比对基线
+      </button>
+    </div>
+
+    <!-- 单元格 JSON / 二进制嗅探解码 & 离线 WKT/GeoJSON 空间矢量预览抽屉 -->
     <el-drawer
       v-model="inspectorVisible"
-      title="单元格内容与空间矢量预览"
-      size="min(540px, 92vw)"
+      title="单元格内容、大字段二进制解码与空间矢量预览"
+      size="min(580px, 92vw)"
       append-to-body
       destroy-on-close
     >
@@ -576,6 +640,83 @@
           <el-tag v-if="inspectedCell.wsInfo.hasTab" size="small" type="info">包含制表符 (TAB)</el-tag>
           <el-tag v-if="inspectedCell.wsInfo.hasNewline" size="small" type="info">包含多行换行符</el-tag>
           <el-tag v-if="inspectedCell.wsInfo.hasZeroWidth" size="small" type="danger">包含不可见零宽字符</el-tag>
+        </div>
+
+        <!-- 大字段自动嗅探解码卡片（Base64 / JWT / Gzip / Zlib / MessagePack / Protobuf / 媒体魔数） -->
+        <div v-if="inspectedBinary?.detected" class="wvg-bin-card">
+          <div class="wvg-bin-head">
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <el-tag size="small" type="primary" effect="dark">{{ inspectedBinary.badgeLabel }}</el-tag>
+              <span class="wvg-bin-sum">{{ inspectedBinary.summary }}</span>
+            </div>
+            <el-button
+              v-if="inspectedBinary.decodedText"
+              size="small"
+              link
+              type="primary"
+              :disabled="!exportAllowed"
+              @click="copyDecodedBinaryText"
+            >
+              复制解码结果
+            </el-button>
+          </div>
+
+          <!-- JWT Claims & 过期状态 -->
+          <div v-if="inspectedBinary.jwt" class="wvg-bin-body">
+            <div class="wvg-jwt-badges">
+              <el-tag
+                size="small"
+                :type="inspectedBinary.jwt.status === 'VALID' ? 'success' : (inspectedBinary.jwt.status === 'EXPIRED' ? 'danger' : 'warning')"
+                effect="dark"
+              >
+                {{ inspectedBinary.jwt.statusMessage }}
+              </el-tag>
+              <el-tag size="small" type="info" effect="plain">算法: {{ inspectedBinary.jwt.algorithm }}</el-tag>
+              <el-tag v-if="inspectedBinary.jwt.subject" size="small" effect="plain">sub: {{ inspectedBinary.jwt.subject }}</el-tag>
+              <el-tag v-if="inspectedBinary.jwt.expiresAtIso" size="small" effect="plain">exp: {{ inspectedBinary.jwt.expiresAtIso }}</el-tag>
+            </div>
+            <pre class="wvg-bin-pre">{{ inspectedBinary.decodedText }}</pre>
+          </div>
+
+          <!-- Gzip / Zlib 压缩流在线解压预览 -->
+          <div v-else-if="inspectedBinary.compression" class="wvg-bin-body">
+            <div class="wvg-bin-note">{{ inspectedBinary.compression.note }}</div>
+            <pre v-if="inspectedBinary.decodedText" class="wvg-bin-pre">{{ inspectedBinary.decodedText }}</pre>
+          </div>
+
+          <!-- Protobuf 线格式解码表 + 自定义字段名映射 -->
+          <div v-else-if="inspectedBinary.protobufFields" class="wvg-bin-body">
+            <div class="wvg-proto-map-row">
+              <el-input
+                v-model="protoFieldMapInput"
+                size="small"
+                placeholder="自定义 Proto 字段映射（如：1=user_id, 2=email），实时重命名字段"
+                clearable
+                @input="redecodeCurrentProtobuf"
+              />
+            </div>
+            <el-table :data="inspectedBinary.protobufFields" size="small" border stripe max-height="210" style="margin-bottom: 8px;">
+              <el-table-column prop="fieldNumber" label="Tag #" width="66" align="center" />
+              <el-table-column prop="fieldName" label="字段名" width="125" />
+              <el-table-column prop="wireTypeLabel" label="线格式" width="120" />
+              <el-table-column prop="value" label="解码值" min-width="150" show-overflow-tooltip />
+            </el-table>
+            <pre v-if="inspectedBinary.decodedText" class="wvg-bin-pre">{{ inspectedBinary.decodedText }}</pre>
+          </div>
+
+          <!-- 图片魔数预览 -->
+          <div v-else-if="inspectedBinary.mediaDataUrl" class="wvg-bin-body">
+            <img :src="inspectedBinary.mediaDataUrl" alt="二进制图片预览" class="wvg-bin-img" />
+          </div>
+
+          <!-- MessagePack / Base64 / Hex 解码文本 -->
+          <div v-else-if="inspectedBinary.decodedText" class="wvg-bin-body">
+            <pre class="wvg-bin-pre">{{ inspectedBinary.decodedText }}</pre>
+          </div>
+
+          <div v-if="inspectedBinary.hexPreview" class="wvg-bin-hex">
+            Hex ({{ inspectedBinary.byteLength }} B): <code>{{ inspectedBinary.hexPreview }}</code>
+          </div>
         </div>
 
         <!-- 离线 WKT / GeoJSON 矢量 SVG 预览卡片 -->
@@ -648,6 +789,11 @@ import { ElMessage } from 'element-plus'
 import { ArrowDown, CopyDocument, Search } from '@element-plus/icons-vue'
 import { embedBlindWatermark } from '../../utils/blindWatermark'
 import {
+  inspectBinaryPayload,
+  parseCustomProtoFieldMap,
+  type BinaryPayloadInspection
+} from '../../utils/binaryPayloadDecoder'
+import {
   computeHorizontalColumnWindow,
   computeQuickPivot,
   computeRangeStats,
@@ -705,6 +851,8 @@ const props = withDefaults(
     tableNameHint?: string
     treatStringNull?: boolean
     maxHeight?: number
+    pinnedLabel?: string
+    enableRelatedRows?: boolean
   }>(),
   {
     columnMetaMap: () => ({}),
@@ -714,9 +862,17 @@ const props = withDefaults(
     watermarkTenant: '1',
     tableNameHint: 'QueryResult',
     treatStringNull: true,
-    maxHeight: 420
+    maxHeight: 420,
+    pinnedLabel: '',
+    enableRelatedRows: true
   }
 )
+
+const emit = defineEmits<{
+  (e: 'drill-related-rows', payload: { column: string; value: unknown; row: GridRow; rowIndex: number }): void
+  (e: 'pin-result', payload: { columns: string[]; rows: GridRow[] }): void
+  (e: 'open-pinned-diff'): void
+}>()
 
 const scrollViewportRef = ref<HTMLElement | null>(null)
 const scrollTop = ref(0)
@@ -749,8 +905,29 @@ const headerMenu = reactive({
   displayIndex: 0
 })
 
+const cellMenu = reactive<{
+  visible: boolean
+  x: number
+  y: number
+  rowIndex: number
+  column: string
+  rawValue: unknown
+  row: GridRow | null
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  rowIndex: 0,
+  column: '',
+  rawValue: null,
+  row: null
+})
+
 const inspectorVisible = ref(false)
 const inspectorViewMode = ref<'pretty' | 'raw'>('pretty')
+const protoFieldMapInput = ref('')
+const inspectedBinary = ref<BinaryPayloadInspection | null>(null)
+const inspectedRawValue = ref<unknown>(null)
 const inspectedCell = ref<{
   rowNo: number
   column: string
@@ -932,6 +1109,34 @@ const selectionSummaryLabel = computed(() => {
   const cSpan = b.maxCol - b.minCol + 1
   return `${rSpan}行×${cSpan}列`
 })
+
+const selectedSingleCell = computed(() => {
+  const b = normalizedSelection.value
+  if (!b) return null
+  const desc = orderedColumns.value[b.minCol]
+  const row = sortedRows.value[b.minRow]
+  if (!desc || !row) return null
+  return {
+    rowIndex: b.minRow,
+    column: desc.name,
+    value: getGridCellValue(row, desc.name, desc.origIndex),
+    row
+  }
+})
+
+const triggerSelectedCellDrillDown = () => {
+  const sel = selectedSingleCell.value
+  if (!sel) return
+  emit('drill-related-rows', sel)
+}
+
+const handlePinCurrentResult = () => {
+  if (props.columns.length === 0 || sortedRows.value.length === 0) return
+  emit('pin-result', {
+    columns: [...props.columns],
+    rows: sortedRows.value.slice(0, 1000)
+  })
+}
 
 const pivotResult = computed(() =>
   computeQuickPivot(
@@ -1123,6 +1328,7 @@ const autoFitAllColumns = () => {
 
 // 右键菜单：复制列名 / 固定左或右
 const openHeaderMenu = (e: MouseEvent, col: string, displayIndex: number) => {
+  cellMenu.visible = false
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800
   headerMenu.column = col
@@ -1132,8 +1338,65 @@ const openHeaderMenu = (e: MouseEvent, col: string, displayIndex: number) => {
   headerMenu.visible = true
 }
 
+const openCellMenu = (e: MouseEvent, rowIndex: number, col: string, rawVal: unknown, row: GridRow) => {
+  headerMenu.visible = false
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  cellMenu.rowIndex = rowIndex
+  cellMenu.column = col
+  cellMenu.rawValue = rawVal
+  cellMenu.row = row
+  cellMenu.x = Math.min(e.clientX, vw - 230)
+  cellMenu.y = Math.min(e.clientY, vh - 210)
+  cellMenu.visible = true
+}
+
 const closeHeaderMenu = () => {
   headerMenu.visible = false
+  cellMenu.visible = false
+}
+
+const clearSortAndCloseMenu = () => {
+  sortSpecs.value = []
+  closeHeaderMenu()
+}
+
+const handleCellMenuDrillRelated = () => {
+  const row = cellMenu.row
+  const col = cellMenu.column
+  const val = cellMenu.rawValue
+  const idx = cellMenu.rowIndex
+  closeHeaderMenu()
+  if (row && col) {
+    emit('drill-related-rows', { column: col, value: val, row, rowIndex: idx })
+  }
+}
+
+const handleCellMenuInspect = () => {
+  const idx = cellMenu.rowIndex
+  const col = cellMenu.column
+  const val = cellMenu.rawValue
+  closeHeaderMenu()
+  openCellInspector(idx, col, val)
+}
+
+const handleCellMenuCopy = async () => {
+  const val = cellMenu.rawValue
+  closeHeaderMenu()
+  if (!props.exportAllowed) return
+  const text = isCellNull(val) ? 'NULL' : stringifyGridCell(val)
+  const watermarked = embedBlindWatermark(text, {
+    username: props.watermarkUser || 'anonymous',
+    tenantId: props.watermarkTenant || '1',
+    sourceTag: 'web_grid_cell_ctx'
+  })
+  const ok = await writeClipboard(watermarked)
+  if (ok) ElMessage.success('已复制单元格值（含溯源盲水印）')
+}
+
+const handleCellMenuPinResult = () => {
+  closeHeaderMenu()
+  handlePinCurrentResult()
 }
 
 const isColumnPinned = (col: string) =>
@@ -1293,9 +1556,36 @@ const togglePivotPanel = () => {
   }
 }
 
+const runBinaryInspection = async (rawVal: unknown) => {
+  inspectedRawValue.value = rawVal
+  const fieldMap = parseCustomProtoFieldMap(protoFieldMapInput.value)
+  try {
+    inspectedBinary.value = await inspectBinaryPayload(rawVal, fieldMap)
+  } catch {
+    inspectedBinary.value = null
+  }
+}
+
+const redecodeCurrentProtobuf = () => {
+  void runBinaryInspection(inspectedRawValue.value)
+}
+
+const copyDecodedBinaryText = async () => {
+  if (!inspectedBinary.value?.decodedText || !props.exportAllowed) return
+  const watermarked = embedBlindWatermark(inspectedBinary.value.decodedText, {
+    username: props.watermarkUser || 'anonymous',
+    tenantId: props.watermarkTenant || '1',
+    sourceTag: 'web_grid_binary_decoded'
+  })
+  const ok = await writeClipboard(watermarked)
+  if (ok) ElMessage.success('已复制解码结果（含溯源盲水印）')
+}
+
 const openCellInspector = (rowIndex: number, column: string, rawVal: unknown) => {
   const wsInfo = inspectCellWhitespace(rawVal, nullOpts.value)
+  inspectedBinary.value = null
   if (wsInfo.isNull) {
+    inspectedRawValue.value = null
     inspectedCell.value = {
       rowNo: rowIndex + 1,
       column,
@@ -1350,6 +1640,7 @@ const openCellInspector = (rowIndex: number, column: string, rawVal: unknown) =>
   }
   inspectorViewMode.value = isJson ? 'pretty' : 'raw'
   inspectorVisible.value = true
+  void runBinaryInspection(rawVal)
 }
 
 const copyInspectedCell = async () => {
@@ -2048,5 +2339,80 @@ onBeforeUnmount(() => {
   word-break: break-all;
   max-height: 460px;
   overflow: auto;
+}
+
+.wvg-bin-card {
+  border: 1px solid var(--c-accent-border, #bfdbfe);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--c-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wvg-bin-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wvg-bin-sum {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.wvg-bin-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wvg-jwt-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wvg-bin-note {
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+
+.wvg-proto-map-row {
+  margin-bottom: 2px;
+}
+
+.wvg-bin-pre {
+  margin: 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.wvg-bin-img {
+  max-width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--c-border);
+  background: var(--c-muted-bg);
+}
+
+.wvg-bin-hex {
+  font-size: 11px;
+  color: var(--c-text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
 }
 </style>

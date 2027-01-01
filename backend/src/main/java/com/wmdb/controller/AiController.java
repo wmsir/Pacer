@@ -8,6 +8,7 @@ import com.wmdb.model.AiModelConfigDTO.TestConnectionRequest;
 import com.wmdb.model.AiModelConfigDTO.TestConnectionResult;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
+import com.wmdb.service.AiAgentService;
 import com.wmdb.service.AiConfigService;
 import com.wmdb.service.AiQuotaService;
 import com.wmdb.service.AiSchemaContextService;
@@ -45,6 +46,9 @@ public class AiController {
 
     @Autowired(required = false)
     private AiSchemaContextService aiSchemaContextService;
+
+    @Autowired(required = false)
+    private AiAgentService aiAgentService;
 
     @Operation(summary = "查询当前用户今日 AI 调用配额与剩余次数 (F9)")
     @GetMapping("/quota")
@@ -179,6 +183,26 @@ public class AiController {
         return Result.success(aiService.explainExecutionPlan(request.getSql()));
     }
 
+    /**
+     * AI DBA Agent 只读工具链自主根因诊断（RCA）
+     */
+    @Operation(summary = "AI DBA Agent 根因分析（串联慢查询、锁阻塞树、表索引元数据与只读 EXPLAIN 生成证据链与优化方案）")
+    @RequiresFeature(LicenseFeature.AI_ASSISTANT)
+    @PostMapping("/agent/diagnose")
+    public Result<Map<String, Object>> diagnoseWithAgent(@RequestBody AgentDiagnoseRequest request) {
+        SysUser user = consumeQuotaIfAvailable();
+        AiAgentService agent = aiAgentService != null ? aiAgentService : new AiAgentService();
+        AiAgentService.DiagnoseRequest diagnoseReq = AiAgentService.DiagnoseRequest.builder()
+                .instanceId(request != null ? request.getInstanceId() : null)
+                .dbName(request != null ? request.getDbName() : null)
+                .sql(request != null ? request.getSql() : null)
+                .question(request != null ? request.getQuestion() : null)
+                .includeLlmSynthesis(request != null ? request.getIncludeLlmSynthesis() : Boolean.TRUE)
+                .slowQueryLimit(request != null ? request.getSlowQueryLimit() : null)
+                .build();
+        return Result.success(agent.diagnose(user, diagnoseReq));
+    }
+
     private SysUser consumeQuotaIfAvailable() {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         if (aiQuotaService != null) {
@@ -209,5 +233,15 @@ public class AiController {
         private Long instanceId;
         private String dbName;
         private List<String> tables;
+    }
+
+    @Data
+    public static class AgentDiagnoseRequest {
+        private Long instanceId;
+        private String dbName;
+        private String sql;
+        private String question;
+        private Boolean includeLlmSynthesis;
+        private Integer slowQueryLimit;
     }
 }

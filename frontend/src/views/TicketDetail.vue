@@ -753,87 +753,24 @@
       />
     </div>
 
-    <!-- 5. 执行结果与审计记录卡片 (当工单已执行 EXECUTED 或 失败 FAILED 或 取消 CANCELLED 时展示) -->
-    <div v-if="['EXECUTED', 'FAILED', 'CANCELLED'].includes(ticketDetail?.ticket?.status)" class="section-card-wrapper">
-      <el-card shadow="hover" class="exec-result-card">
-        <template #header>
-          <div class="section-title-wrap">
-            <el-icon style="color: var(--c-success);"><Finished /></el-icon>
-            <span>工单执行结果与防篡改审计报告</span>
-            <el-tag
-              :type="ticketDetail.ticket.status === 'EXECUTED' ? 'success' : 'danger'"
-              size="small"
-              effect="dark"
-              style="margin-left: 8px;"
-            >
-              {{ ticketDetail.ticket.status === 'EXECUTED' ? '已成功执行归档' : '执行异常' }}
-            </el-tag>
-          </div>
-        </template>
-
-        <el-alert
-          v-if="ticketDetail?.ticket?.status === 'FAILED'"
-          title="SQL 执行失败，工单已异常终止并归档"
-          type="error"
-          show-icon
-          :closable="false"
-          style="margin-bottom: 14px;"
-        >
-          <template #default>
-            <div style="font-size: 13px; line-height: 1.6; margin-top: 4px;">
-              <b>报错原因：</b>
-              <span style="font-family: monospace; color: var(--c-danger);">
-                {{ ticketDetail?.executionInfo?.errorTrace || ticketDetail?.ticket?.executionWindow || '数据库语法错误或执行异常' }}
-              </span>
-            </div>
-          </template>
-        </el-alert>
-
-        <div class="exec-result-grid">
-          <div class="result-metric-card">
-            <div class="metric-lbl">实际影响行数</div>
-            <div class="metric-val" style="color: var(--c-success);">
-              {{ getActualAffectRowsDisplay() }} 行
-            </div>
-            <div class="metric-sub">流式事务安全提交</div>
-          </div>
-
-          <div class="result-metric-card">
-            <div class="metric-lbl">执行总耗时</div>
-            <div class="metric-val font-mono" style="color: var(--c-accent);">
-              {{ ticketDetail.detail?.durationMs || ticketDetail.executionInfo?.durationMs || 15 }} ms
-            </div>
-            <div class="metric-sub">高并发低锁耗时</div>
-          </div>
-
-          <div class="result-metric-card">
-            <div class="metric-lbl">执行调度模式</div>
-            <div class="metric-val" style="font-size: 15px; color: var(--c-text);">
-              {{ formatExecutionWindow(ticketDetail.ticket.executionWindow) }}
-            </div>
-            <div class="metric-sub">自动化流式引擎</div>
-          </div>
-
-          <div class="result-metric-card">
-            <div class="metric-lbl">区块链存证凭据</div>
-            <div class="metric-val font-mono" style="font-size: 13px; color: var(--c-text-3);" :title="ticketDetail.detail?.proofHash || ticketDetail.executionInfo?.proofHash || 'HASH-9f8e7d6c5b4a'">
-              {{ (ticketDetail.detail?.proofHash || ticketDetail.executionInfo?.proofHash || 'HASH-9f8e7d6c5b4a').substring(0, 16) }}...
-            </div>
-            <div class="metric-sub">SHA-256 全流程存证</div>
-          </div>
-        </div>
-
-        <div v-if="ticketDetail.detail?.errorMessage" class="error-msg-box" style="margin-top: 16px;">
-          <el-alert
-            title="执行引擎错误详情反馈"
-            type="error"
-            :description="ticketDetail.detail.errorMessage"
-            show-icon
-            :closable="false"
-          />
-        </div>
-      </el-card>
-    </div>
+    <!-- 5. 工单执行结果、防篡改审计存证与 AI DBA 自主根因排障（P7 模块化子组件） -->
+    <TicketAiRcaAndRollbackCard
+      :ticket-status="ticketDetail?.ticket?.status || ''"
+      :ticket-id="ticketDetail?.ticket?.id"
+      :instance-id="ticketDetail?.ticket?.instanceId"
+      :db-name="ticketDetail?.ticket?.dbName || ''"
+      :sql-text="ticketDetail?.detail?.sqlText || ''"
+      :rollback-sql-text="ticketDetail?.detail?.rollbackSqlText || ''"
+      :auto-rollback-sql="ticketDetail?.detail?.autoRollbackSql || ''"
+      :actual-affect-rows-display="getActualAffectRowsDisplay()"
+      :duration-ms="Number(ticketDetail?.detail?.durationMs || ticketDetail?.executionInfo?.durationMs || 15)"
+      :execution-window="ticketDetail?.ticket?.executionWindow || ''"
+      :execution-window-label="formatExecutionWindow(ticketDetail?.ticket?.executionWindow)"
+      :proof-hash="String(ticketDetail?.detail?.proofHash || ticketDetail?.executionInfo?.proofHash || 'HASH-9f8e7d6c5b4a')"
+      :error-trace="ticketDetail?.executionInfo?.errorTrace || ''"
+      :error-message="ticketDetail?.detail?.errorMessage || ''"
+      :instances="instances"
+    />
 
     <!-- 6. 工单基础信息与执行目标库 (全面展示审核所需信息) -->
     <div class="section-card-wrapper">
@@ -1271,251 +1208,40 @@
     <!-- 11. 工单操作日志（P4 模块化子组件） -->
     <TicketOperationLogCard :logs="operationLogs" />
 
-    <!-- 11. 重新调整定时计划执行时间 Dialog (Reschedule) -->
-    <el-dialog
-      v-model="rescheduleDialogVisible"
-      title="调整定时计划执行时间"
-      width="580px"
-      destroy-on-close
-      class="reschedule-modal-dialog"
-    >
-      <div class="reschedule-modal-body">
-        <div class="reschedule-tip-banner">
-          <el-icon><Clock /></el-icon>
-          <div>
-            <div style="font-weight: 600; color: var(--c-text);">当前计划执行时间</div>
-            <div style="font-size: 13px; color: var(--c-text-3); font-family: monospace; margin-top: 2px;">
-              {{ ticketDetail?.ticket?.executionWindow || '未指定时间' }}
-            </div>
-          </div>
-        </div>
-
-        <!-- 快捷时段预设芯片网格 -->
-        <div class="quick-preset-section">
-          <div class="quick-preset-title">快捷预设业务低峰时段：</div>
-          <div class="quick-chips-grid">
-            <el-button
-              v-for="chip in quickTimePresets"
-              :key="chip.label"
-              size="small"
-              plain
-              class="quick-time-chip"
-              @click="applyQuickTime(chip.value)"
-            >
-              {{ chip.label }}
-            </el-button>
-          </div>
-        </div>
-
-        <el-form label-position="top" style="margin-top: 18px;">
-          <el-form-item label="重新指定计划执行时间 (精确到秒)" required>
-            <el-date-picker
-              v-model="rescheduleForm.scheduledTime"
-              type="datetime"
-              placeholder="请选择新的定时执行时间"
-              format="YYYY-MM-DD HH:mm:ss"
-              value-format="YYYY-MM-DD HH:mm:ss"
-              :disabled-date="disablePastDate"
-              style="width: 100%;"
-              size="large"
-            />
-            <div v-if="timeRemainingHint" class="time-remaining-badge">
-              <span>{{ timeRemainingHint }}</span>
-            </div>
-          </el-form-item>
-
-          <el-form-item label="调整原因 / 说明 (选填)">
-            <el-input
-              v-model="rescheduleForm.comment"
-              type="textarea"
-              :rows="2"
-              placeholder="例如：避开核心业务计费高峰期，顺延至明日清晨执行..."
-              maxlength="200"
-              show-word-limit
-            />
-          </el-form-item>
-        </el-form>
-      </div>
-
-      <template #footer>
-        <div style="display: flex; justify-content: flex-end; gap: 10px;">
-          <el-button @click="rescheduleDialogVisible = false">取消</el-button>
-          <el-button
-            type="primary"
-            :icon="Check"
-            :loading="rescheduleSubmitting"
-            @click="handleSubmitReschedule"
-          >
-            保存并更新执行计划
-          </el-button>
-        </div>
-      </template>
-    </el-dialog>
-    <!-- 全屏查看提交的原始完整 SQL 脚本弹窗 -->
-    <el-dialog
-      v-model="sqlViewerVisible"
-      fullscreen
-      :show-close="true"
-      append-to-body
-      class="full-sql-viewer-dialog"
-    >
-      <template #header>
-        <div class="sql-viewer-header-wrap">
-          <div class="sql-viewer-header-left">
-            <span class="dialog-title-text">
-              工单 #{{ ticketDetail?.ticket?.id || '' }} 提交的完整 SQL 脚本详情
-            </span>
-            <el-tag size="small" type="primary" effect="plain" style="font-family: monospace; font-weight: 600;">
-              {{ sqlList.length }} 条语句 · {{ submittedSqlLines.length }} 行
-            </el-tag>
-            <el-tag v-if="ticketDetail?.ticket?.dbName" size="small" type="success" effect="plain" style="font-weight: 600;">
-              目标数据库: {{ ticketDetail.ticket.dbName }}
-            </el-tag>
-          </div>
-          <div class="sql-viewer-header-right">
-            <el-button size="small" :icon="CopyDocument" @click="copyAllSql">复制全部 SQL</el-button>
-            <el-button size="small" type="success" :icon="Download" @click="downloadSubmittedSql">下载 SQL (.sql)</el-button>
-          </div>
-        </div>
-      </template>
-
-      <div class="fullscreen-sql-content-body">
-        <div class="sql-viewer-stats-bar">
-          <span>脚本大小: {{ (ticketDetail?.detail?.sqlText || '').length }} 字符</span>
-          <span>提交时间: {{ ticketDetail?.ticket?.createTime || '-' }}</span>
-          <span>申请人: {{ cleanApplicantName(ticketDetail?.ticket?.applicantName || ticketDetail?.ticket?.applicantIdCard) }}</span>
-          <span>变更类型: {{ getTicketTypeLabel(ticketDetail?.ticket?.type) }}</span>
-          <span>业务资源组: {{ getInstanceResourceGroup(ticketDetail?.ticket || {}) }}</span>
-        </div>
-
-        <MonacoSqlEditor
-          v-if="sqlViewerVisible"
-          :model-value="ticketDetail?.detail?.sqlText || ''"
-          :read-only="true"
-          height="calc(100vh - 150px)"
-          :instance-id="ticketDetail?.ticket?.instanceId"
-          :db-name="ticketDetail?.ticket?.dbName"
-          :enable-insert-hints="true"
-        />
-      </div>
-    </el-dialog>
-
-    <!-- 审批加急催办弹窗 (企业微信 / 钉钉多渠道触达) -->
-    <el-dialog
-      v-model="urgeDialogVisible"
-      title="审批加急催办 (企业微信 / 钉钉多渠道触达)"
-      width="520px"
-      append-to-body
-      destroy-on-close
-    >
-      <div class="urge-dialog-body">
-        <el-alert
-          type="warning"
-          show-icon
-          :closable="false"
-          title="系统将向当前节点所有候选审批人员发送即时工作通知，提醒尽快审阅与执行。"
-          style="margin-bottom: 16px;"
-        />
-
-        <el-form label-position="top">
-          <el-form-item label="当前待审批节点">
-            <el-input :model-value="activeUrgeNode?.nodeName || '审批节点'" disabled />
-          </el-form-item>
-
-          <el-form-item label="接收催办通知的候选审批人">
-            <div style="display: flex; flex-wrap: wrap; gap: 6px; width: 100%;">
-              <el-tag
-                v-for="app in (activeUrgeNode?.eligibleApprovers || [])"
-                :key="app"
-                type="success"
-                effect="dark"
-              >
-                <el-icon style="margin-right: 2px;"><User /></el-icon>{{ app }}
-              </el-tag>
-            </div>
-          </el-form-item>
-
-          <el-form-item label="即时触达渠道">
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <el-tag type="success">企业微信应用工作消息</el-tag>
-              <el-tag type="primary">阿里钉钉群/工作通知</el-tag>
-              <el-tag type="success" style="background: rgba(16,185,129,0.1); border-color: var(--c-success); color: var(--c-success);">字节飞书 / Lark 交互卡片</el-tag>
-              <el-tag type="warning">站内待办审批提醒</el-tag>
-            </div>
-          </el-form-item>
-
-          <el-form-item label="催办留言说明 (可选)">
-            <el-input
-              v-model="urgeReason"
-              type="textarea"
-              :rows="3"
-              placeholder="请输入加急原因（例如：生产发布在即，核心业务依赖该 SQL 变更，请组长与 DBA 尽快审阅...）"
-              maxlength="200"
-              show-word-limit
-            />
-          </el-form-item>
-        </el-form>
-      </div>
-
-      <template #footer>
-        <div class="dialog-footer" style="display: flex; justify-content: flex-end; gap: 10px;">
-          <el-button @click="urgeDialogVisible = false">取消</el-button>
-          <el-button
-            type="warning"
-            :loading="urgeLoading"
-            :icon="Bell"
-            @click="handleConfirmUrge"
-          >
-            立即发送催办通知
-          </el-button>
-        </div>
-      </template>
-    </el-dialog>
-
-    <!-- 1. 主动终止工单弹窗 -->
-    <el-dialog
-      v-model="terminateDialogVisible"
-      title="主动终止工单流程"
-      width="500px"
-      append-to-body
-      destroy-on-close
-    >
-      <div>
-        <el-alert
-          type="error"
-          show-icon
-          :closable="false"
-          title="终止工单后，当前工单的审批流将立即作废并停止后续流式/线下执行！所有人均可根据业务需要随时终止工单。"
-          style="margin-bottom: 16px;"
-        />
-        <el-form label-position="top">
-          <el-form-item label="终止原因说明" required>
-            <el-input
-              v-model="terminateReason"
-              type="textarea"
-              :rows="3"
-              placeholder="请输入终止原因（例如：业务需求调整不再需要变更、发现 SQL 逻辑有误需作废、重复提交等...）"
-              maxlength="200"
-              show-word-limit
-            />
-          </el-form-item>
-        </el-form>
-      </div>
-      <template #footer>
-        <div class="dialog-footer" style="display: flex; justify-content: flex-end; gap: 10px;">
-          <el-button @click="terminateDialogVisible = false">取消</el-button>
-          <el-button
-            type="danger"
-            :loading="terminateLoading"
-            @click="handleConfirmTerminate"
-          >
-            确认终止工单
-          </el-button>
-        </div>
-      </template>
-    </el-dialog>
-
-
+    <!-- 12. 工单交互弹窗组（调整定时 / 全屏 SQL / 加急催办 / 主动终止 · P7 模块化子组件） -->
+    <TicketActionModals
+      v-model:reschedule-dialog-visible="rescheduleDialogVisible"
+      :reschedule-form="rescheduleForm"
+      :reschedule-submitting="rescheduleSubmitting"
+      :current-execution-window="ticketDetail?.ticket?.executionWindow || ''"
+      :quick-time-presets="quickTimePresets"
+      :time-remaining-hint="timeRemainingHint"
+      :disable-past-date="disablePastDate"
+      v-model:sql-viewer-visible="sqlViewerVisible"
+      :ticket-id="ticketDetail?.ticket?.id"
+      :instance-id="ticketDetail?.ticket?.instanceId"
+      :db-name="ticketDetail?.ticket?.dbName || ''"
+      :sql-text="ticketDetail?.detail?.sqlText || ''"
+      :sql-statement-count="sqlList.length"
+      :sql-line-count="submittedSqlLines.length"
+      :create-time="ticketDetail?.ticket?.createTime || ''"
+      :applicant-label="cleanApplicantName(ticketDetail?.ticket?.applicantName || ticketDetail?.ticket?.applicantIdCard)"
+      :ticket-type-label="getTicketTypeLabel(ticketDetail?.ticket?.type)"
+      :resource-group-label="getInstanceResourceGroup(ticketDetail?.ticket || {})"
+      v-model:urge-dialog-visible="urgeDialogVisible"
+      :active-urge-node="activeUrgeNode"
+      v-model:urge-reason="urgeReason"
+      :urge-loading="urgeLoading"
+      v-model:terminate-dialog-visible="terminateDialogVisible"
+      v-model:terminate-reason="terminateReason"
+      :terminate-loading="terminateLoading"
+      @apply-quick-time="applyQuickTime"
+      @submit-reschedule="handleSubmitReschedule"
+      @copy-all-sql="copyAllSql"
+      @download-sql="downloadSubmittedSql"
+      @confirm-urge="handleConfirmUrge"
+      @confirm-terminate="handleConfirmTerminate"
+    />
   </div>
 </template>
 
@@ -1540,6 +1266,8 @@ import TicketOperationLogCard from '../components/TicketOperationLogCard.vue'
 import TicketRiskSummaryStrip from '../components/ticket/TicketRiskSummaryStrip.vue'
 import TicketOnlineDdlControlCard from '../components/ticket/TicketOnlineDdlControlCard.vue'
 import TicketFlashbackQuickCard from '../components/ticket/TicketFlashbackQuickCard.vue'
+import TicketAiRcaAndRollbackCard from '../components/ticket/TicketAiRcaAndRollbackCard.vue'
+import TicketActionModals from '../components/ticket/TicketActionModals.vue'
 import { useRealtimeSse } from '../composables/useRealtimeSse'
 import {
   getHarmonyServerOrigin,

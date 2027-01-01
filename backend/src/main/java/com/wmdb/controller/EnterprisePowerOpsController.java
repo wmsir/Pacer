@@ -48,6 +48,14 @@ public class EnterprisePowerOpsController {
         return Result.success(powerOpsService.createFlashbackTicket(user, request));
     }
 
+    @Operation(summary = "实时直连抽取多方言时间点闪回事件（MySQL Binlog / Oracle&达梦 Versions / TiDB Snapshot / PostgreSQL 逻辑复制槽）并生成 Undo 预览")
+    @PostMapping("/flashback/extract-live")
+    public Result<Map<String, Object>> extractLiveFlashback(
+            @RequestBody EnterprisePowerOpsService.LiveFlashbackExtractRequest request) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(powerOpsService.extractLiveFlashback(user, request));
+    }
+
     // =========================================================================
     // Flagship #2 — 全库敏感字段自动扫描发现与一键配脱敏
     // =========================================================================
@@ -172,5 +180,26 @@ public class EnterprisePowerOpsController {
             @RequestBody EnterprisePowerOpsService.MigrationAssessRequest request) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         return Result.success(powerOpsService.assessMigration(user, request));
+    }
+
+    // =========================================================================
+    // Flagship #8 — 存储空间树图、碎片膨胀与零命中/冗余索引治理顾问
+    // =========================================================================
+
+    @Operation(summary = "采集目标实例库表空间 Treemap、膨胀碎片率、90 天容量预测与零命中/冗余索引清单")
+    @GetMapping("/storage-bloat/{instanceId:\\d+}")
+    public Result<Map<String, Object>> analyzeStorageBloat(
+            @PathVariable("instanceId") Long instanceId,
+            @RequestParam(value = "dbName", required = false) String dbName) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(powerOpsService.analyzeStorageBloat(user, instanceId, dbName));
+    }
+
+    @Operation(summary = "将冗余/零命中索引清理或表空间收缩建议一键生成标准审批工单")
+    @PostMapping("/storage-bloat/create-slim-ticket")
+    public Result<Map<String, Object>> createStorageSlimTicket(
+            @RequestBody EnterprisePowerOpsService.StorageSlimTicketRequest request) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(powerOpsService.createStorageSlimTicket(user, request));
     }
 }

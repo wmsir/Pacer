@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../l10n/app_localizations.dart';
 import '../services/api_service.dart';
+import '../services/biometric_passkey_service.dart';
 import '../theme/pacer_theme.dart';
 
 typedef StepUpStatusLoader = Future<StepUpStatus> Function();
@@ -11,7 +13,17 @@ typedef StepUpVerifier = Future<StepUpVerifyResult> Function(
   String? passwordFallback,
 });
 
-/// 高危操作二次身份核验 (Step-Up MFA) 弹窗，返回已签发的 X-Pacer-Step-Up 令牌
+/// 支持的二次身份核验方式
+enum StepUpAuthMethod {
+  biometric,
+  passkey,
+  totp,
+  password,
+}
+
+/// 高危操作二次身份核验 (Step-Up MFA) 弹窗：
+/// 支持「指纹 / 面容生物核验」「通行密钥核验」「动态口令 (TOTP)」及受控密码回退，
+/// 当设备不支持生物识别或通行密钥时自动平滑回退至 6 位动态口令 (TOTP)。
 class StepUpMfaDialog extends StatefulWidget {
   final String actionCode;
   final String targetRef;
@@ -19,6 +31,8 @@ class StepUpMfaDialog extends StatefulWidget {
   final String? hintMessage;
   final StepUpStatusLoader? statusLoader;
   final StepUpVerifier? verifier;
+  final BiometricPasskeyService? biometricPasskeyService;
+  final StepUpAuthMethod? initialMethod;
 
   const StepUpMfaDialog({
     super.key,
@@ -28,6 +42,8 @@ class StepUpMfaDialog extends StatefulWidget {
     this.hintMessage,
     this.statusLoader,
     this.verifier,
+    this.biometricPasskeyService,
+    this.initialMethod,
   });
 
   /// 判断错误是否为 A0428 二次身份核验拦截
@@ -43,6 +59,8 @@ class StepUpMfaDialog extends StatefulWidget {
     String? hintMessage,
     StepUpStatusLoader? statusLoader,
     StepUpVerifier? verifier,
+    BiometricPasskeyService? biometricPasskeyService,
+    StepUpAuthMethod? initialMethod,
   }) {
     return showDialog<String>(
       context: context,
@@ -54,6 +72,8 @@ class StepUpMfaDialog extends StatefulWidget {
         hintMessage: hintMessage,
         statusLoader: statusLoader,
         verifier: verifier,
+        biometricPasskeyService: biometricPasskeyService,
+        initialMethod: initialMethod,
       ),
     );
   }
@@ -67,11 +87,15 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
   final TextEditingController _passwordController = TextEditingController();
 
   StepUpStatus _status = const StepUpStatus();
+  StepUpAuthMethod _selectedMethod = StepUpAuthMethod.totp;
   bool _loadingStatus = true;
   bool _submitting = false;
-  bool _usePasswordFallback = false;
   bool _obscurePassword = true;
   String? _errorText;
+  String? _fallbackNotice;
+
+  BiometricPasskeyService get _bioPasskeyService =>
+      widget.biometricPasskeyService ?? const BiometricPasskeyService();
 
   @override
   void initState() {
@@ -83,27 +107,30 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
     setState(() {
       _loadingStatus = true;
       _errorText = null;
+      _fallbackNotice = null;
     });
     try {
       final loader = widget.statusLoader ?? ApiService().fetchStepUpStatus;
       final status = await loader();
       if (!mounted) return;
+      final defaultMethod = widget.initialMethod ??
+          ((!status.userTotpEnabled && status.allowPasswordFallback)
+              ? StepUpAuthMethod.password
+              : StepUpAuthMethod.totp);
       setState(() {
         _status = status;
-        _usePasswordFallback =
-            !status.userTotpEnabled && status.allowPasswordFallback;
+        _selectedMethod = defaultMethod;
         _loadingStatus = false;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        // 状态拉取失败时默认允许用户选择动态口令或密码回退尝试提交，由服务端最终裁决
         _status = const StepUpStatus(
           stepUpMfaEnabled: true,
           allowPasswordFallback: true,
           userTotpEnabled: true,
         );
-        _usePasswordFallback = false;
+        _selectedMethod = widget.initialMethod ?? StepUpAuthMethod.totp;
         _loadingStatus = false;
       });
     }
@@ -116,11 +143,131 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
     super.dispose();
   }
 
+  void _selectMethod(StepUpAuthMethod method) {
+    if (_submitting) return;
+    setState(() {
+      _selectedMethod = method;
+      _errorText = null;
+      if (method != StepUpAuthMethod.totp) {
+        _fallbackNotice = null;
+      }
+    });
+  }
+
+  Future<void> _submitBiometric() async {
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+      _fallbackNotice = null;
+    });
+    try {
+      final result = await _bioPasskeyService.performBiometricStepUp(
+        actionCode: widget.actionCode,
+        targetRef: widget.targetRef,
+        reason: widget.actionTitle ?? '请通过指纹或面容完成高危操作二次核验',
+      );
+      if (!mounted) return;
+      if (result.stepUpToken.isEmpty) {
+        setState(() {
+          _submitting = false;
+          _errorText = '核验服务未返回有效令牌，请重试或切换动态口令';
+        });
+        return;
+      }
+      Navigator.of(context).pop(result.stepUpToken);
+    } on BiometricFallbackToTotpException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        if (e.cancelled) {
+          _errorText = e.message;
+        } else {
+          _selectedMethod = StepUpAuthMethod.totp;
+          _fallbackNotice = e.message.isNotEmpty
+              ? e.message
+              : appTr('stepUpFallbackTotpNotice');
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _errorText = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _selectedMethod = StepUpAuthMethod.totp;
+        _fallbackNotice = '${appTr('stepUpFallbackTotpNotice')} ($e)';
+      });
+    }
+  }
+
+  Future<void> _submitPasskey() async {
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+      _fallbackNotice = null;
+    });
+    try {
+      final result = await _bioPasskeyService.performPasskeyStepUp(
+        actionCode: widget.actionCode,
+        targetRef: widget.targetRef,
+      );
+      if (!mounted) return;
+      if (result.stepUpToken.isEmpty) {
+        setState(() {
+          _submitting = false;
+          _errorText = '通行密钥核验未返回有效令牌，请重试';
+        });
+        return;
+      }
+      Navigator.of(context).pop(result.stepUpToken);
+    } on BiometricFallbackToTotpException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        if (e.cancelled) {
+          _errorText = e.message;
+        } else {
+          _selectedMethod = StepUpAuthMethod.totp;
+          _fallbackNotice = e.message.isNotEmpty
+              ? e.message
+              : appTr('stepUpFallbackTotpNotice');
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _errorText = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _selectedMethod = StepUpAuthMethod.totp;
+        _fallbackNotice = '${appTr('stepUpFallbackTotpNotice')} ($e)';
+      });
+    }
+  }
+
   Future<void> _submit() async {
+    if (_selectedMethod == StepUpAuthMethod.biometric) {
+      await _submitBiometric();
+      return;
+    }
+    if (_selectedMethod == StepUpAuthMethod.passkey) {
+      await _submitPasskey();
+      return;
+    }
+
     final totp = _totpController.text.trim();
     final password = _passwordController.text.trim();
+    final usePassword = _selectedMethod == StepUpAuthMethod.password;
 
-    if (_usePasswordFallback) {
+    if (usePassword) {
       if (password.isEmpty) {
         setState(() => _errorText = '请输入当前登录密码完成二次身份核验');
         return;
@@ -142,8 +289,8 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
       final result = await verifier(
         widget.actionCode,
         widget.targetRef,
-        totpCode: _usePasswordFallback ? null : totp,
-        passwordFallback: _usePasswordFallback ? password : null,
+        totpCode: usePassword ? null : totp,
+        passwordFallback: usePassword ? password : null,
       );
       if (!mounted) return;
       if (result.stepUpToken.isEmpty) {
@@ -166,6 +313,28 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
         _submitting = false;
         _errorText = '二次身份核验失败，请检查验证码或网络状态：$e';
       });
+    }
+  }
+
+  bool get _canSubmit {
+    if (_loadingStatus || _submitting) return false;
+    if (_selectedMethod == StepUpAuthMethod.biometric ||
+        _selectedMethod == StepUpAuthMethod.passkey) {
+      return true;
+    }
+    return !_status.requiresTotpBinding;
+  }
+
+  String get _submitButtonLabel {
+    if (_submitting) return '核验中...';
+    switch (_selectedMethod) {
+      case StepUpAuthMethod.biometric:
+        return appTr('stepUpBiometricAction');
+      case StepUpAuthMethod.passkey:
+        return appTr('stepUpPasskeyAction');
+      case StepUpAuthMethod.totp:
+      case StepUpAuthMethod.password:
+        return '核验并继续';
     }
   }
 
@@ -216,7 +385,7 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
         ],
       ),
       content: SizedBox(
-        width: 360,
+        width: 380,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -254,7 +423,7 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
                   ],
                 ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
               if (_loadingStatus)
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 20),
@@ -267,28 +436,94 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
                   ),
                 )
               else ...[
-                if (_status.requiresTotpBinding)
+                // 核验方式选择器：指纹/面容生物核验 · 通行密钥核验 · 动态口令 (TOTP) [· 密码回退]
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    ChoiceChip(
+                      key: const Key('step_up_method_biometric'),
+                      avatar: const Icon(Icons.fingerprint, size: 16),
+                      label: Text(
+                        appTr('stepUpMethodBiometric'),
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      selected: _selectedMethod == StepUpAuthMethod.biometric,
+                      onSelected: _submitting
+                          ? null
+                          : (_) => _selectMethod(StepUpAuthMethod.biometric),
+                    ),
+                    ChoiceChip(
+                      key: const Key('step_up_method_passkey'),
+                      avatar: const Icon(Icons.key_outlined, size: 16),
+                      label: Text(
+                        appTr('stepUpMethodPasskey'),
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      selected: _selectedMethod == StepUpAuthMethod.passkey,
+                      onSelected: _submitting
+                          ? null
+                          : (_) => _selectMethod(StepUpAuthMethod.passkey),
+                    ),
+                    ChoiceChip(
+                      key: const Key('step_up_method_totp'),
+                      avatar: const Icon(Icons.phonelink_lock_outlined, size: 16),
+                      label: Text(
+                        appTr('stepUpMethodTotp'),
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      selected: _selectedMethod == StepUpAuthMethod.totp,
+                      onSelected: _submitting
+                          ? null
+                          : (_) => _selectMethod(StepUpAuthMethod.totp),
+                    ),
+                    if (!_status.userTotpEnabled && _status.allowPasswordFallback)
+                      ChoiceChip(
+                        key: const Key('step_up_method_password'),
+                        avatar: const Icon(Icons.password_outlined, size: 16),
+                        label: const Text(
+                          '密码回退核验',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        selected: _selectedMethod == StepUpAuthMethod.password,
+                        onSelected: _submitting
+                            ? null
+                            : (_) => _selectMethod(StepUpAuthMethod.password),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+
+                if (_fallbackNotice != null && _fallbackNotice!.isNotEmpty) ...[
                   Container(
+                    key: const Key('step_up_fallback_notice'),
                     width: double.infinity,
-                    margin: const EdgeInsets.only(bottom: 12),
+                    margin: const EdgeInsets.only(bottom: 10),
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFFEF2F2),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: const Color(0xFFFECACA)),
+                      color: const Color(0xFFFFFBEB),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFFF59E0B)),
                     ),
-                    child: const Row(
+                    child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(Icons.gpp_maybe_outlined,
-                            size: 18, color: PacerTheme.riskHigh),
-                        SizedBox(width: 8),
+                        const Icon(
+                          Icons.info_outline,
+                          size: 16,
+                          color: Color(0xFFD97706),
+                        ),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            '当前组织已禁用密码回退核验，且账号尚未绑定 2FA 动态口令验证器。请先在安全设置中完成绑定后再执行高危操作。',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: PacerTheme.riskHigh,
+                            _fallbackNotice!,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Color(0xFF92400E),
                               height: 1.35,
                             ),
                           ),
@@ -296,109 +531,201 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
                       ],
                     ),
                   ),
-                if (!_status.userTotpEnabled && _status.allowPasswordFallback)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: SegmentedButton<bool>(
-                      segments: const [
-                        ButtonSegment<bool>(
-                          value: true,
-                          icon: Icon(Icons.password_outlined, size: 16),
-                          label: Text('密码回退核验', style: TextStyle(fontSize: 12)),
+                ],
+
+                if (_selectedMethod == StepUpAuthMethod.biometric) ...[
+                  Container(
+                    key: const Key('step_up_biometric_panel'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: PacerTheme.primaryBlue.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: PacerTheme.primaryBlue.withValues(alpha: 0.22),
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        const Icon(
+                          Icons.fingerprint,
+                          size: 40,
+                          color: PacerTheme.primaryBlue,
                         ),
-                        ButtonSegment<bool>(
-                          value: false,
-                          icon: Icon(Icons.phonelink_lock_outlined, size: 16),
-                          label: Text('动态口令', style: TextStyle(fontSize: 12)),
+                        const SizedBox(height: 8),
+                        Text(
+                          appTr('stepUpMethodBiometric'),
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.bold,
+                            color: colorScheme.onSurface,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          '调用本机指纹或面容安全模块完成即时人机核验；若当前设备未启用生物识别，将自动回退至 6 位动态口令。',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Color(0xFF64748B),
+                            height: 1.4,
+                          ),
                         ),
                       ],
-                      selected: {_usePasswordFallback},
-                      onSelectionChanged: _submitting
-                          ? null
-                          : (selection) {
-                              setState(() {
-                                _usePasswordFallback = selection.first;
-                                _errorText = null;
-                              });
-                            },
                     ),
                   ),
-                if (_usePasswordFallback) ...[
-                  Text(
-                    '当前登录密码',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: colorScheme.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    key: const Key('step_up_password_field'),
-                    controller: _passwordController,
-                    obscureText: _obscurePassword,
-                    enabled: !_submitting,
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _submit(),
-                    decoration: InputDecoration(
-                      hintText: '输入当前审批账号登录密码',
-                      hintStyle: const TextStyle(fontSize: 12.5),
-                      prefixIcon: const Icon(Icons.lock_outline, size: 18),
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _obscurePassword
-                              ? Icons.visibility_off_outlined
-                              : Icons.visibility_outlined,
-                          size: 18,
-                        ),
-                        onPressed: () =>
-                            setState(() => _obscurePassword = !_obscurePassword),
+                ] else if (_selectedMethod == StepUpAuthMethod.passkey) ...[
+                  Container(
+                    key: const Key('step_up_passkey_panel'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: PacerTheme.accentCyan.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: PacerTheme.accentCyan.withValues(alpha: 0.26),
                       ),
+                    ),
+                    child: Column(
+                      children: [
+                        const Icon(
+                          Icons.security_outlined,
+                          size: 38,
+                          color: PacerTheme.accentCyan,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          appTr('stepUpMethodPasskey'),
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.bold,
+                            color: colorScheme.onSurface,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          '向服务端申请一次性挑战随机数并由设备硬件通行密钥完成私钥签名；若设备无可用通行密钥，将自动切换至 6 位动态口令。',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: Color(0xFF64748B),
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ] else ...[
-                  Text(
-                    '6 位动态口令 (TOTP)',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: colorScheme.onSurface,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  TextField(
-                    key: const Key('step_up_totp_field'),
-                    controller: _totpController,
-                    enabled: !_submitting,
-                    keyboardType: TextInputType.number,
-                    maxLength: 8,
-                    inputFormatters: [
-                      FilteringTextInputFormatter.allow(RegExp(r'[0-9A-Za-z-]')),
-                    ],
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _submit(),
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 4,
-                      fontFamily: 'monospace',
-                    ),
-                    decoration: const InputDecoration(
-                      counterText: '',
-                      hintText: '000000',
-                      hintStyle: TextStyle(
-                        fontSize: 16,
-                        letterSpacing: 4,
-                        color: Color(0xFF94A3B8),
+                  if (_status.requiresTotpBinding)
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFECACA)),
                       ),
-                      prefixIcon: Icon(Icons.pin_outlined, size: 18),
+                      child: const Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.gpp_maybe_outlined,
+                            size: 18,
+                            color: PacerTheme.riskHigh,
+                          ),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '当前组织已禁用密码回退核验，且账号尚未绑定 2FA 动态口令验证器。请先完成绑定或使用通行密钥核验。',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: PacerTheme.riskHigh,
+                                height: 1.35,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    '请打开身份验证器查看当前 6 位动态口令，或输入一次性应急恢复码。',
-                    style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
-                  ),
+                  if (_selectedMethod == StepUpAuthMethod.password) ...[
+                    Text(
+                      '当前登录密码',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      key: const Key('step_up_password_field'),
+                      controller: _passwordController,
+                      obscureText: _obscurePassword,
+                      enabled: !_submitting,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _submit(),
+                      decoration: InputDecoration(
+                        hintText: '输入当前审批账号登录密码',
+                        hintStyle: const TextStyle(fontSize: 12.5),
+                        prefixIcon: const Icon(Icons.lock_outline, size: 18),
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _obscurePassword
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            size: 18,
+                          ),
+                          onPressed: () => setState(
+                            () => _obscurePassword = !_obscurePassword,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ] else ...[
+                    Text(
+                      '6 位动态口令 (TOTP)',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    TextField(
+                      key: const Key('step_up_totp_field'),
+                      controller: _totpController,
+                      enabled: !_submitting,
+                      keyboardType: TextInputType.number,
+                      maxLength: 8,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(RegExp(r'[0-9A-Za-z-]')),
+                      ],
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => _submit(),
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 4,
+                        fontFamily: 'monospace',
+                      ),
+                      decoration: const InputDecoration(
+                        counterText: '',
+                        hintText: '000000',
+                        hintStyle: TextStyle(
+                          fontSize: 16,
+                          letterSpacing: 4,
+                          color: Color(0xFF94A3B8),
+                        ),
+                        prefixIcon: Icon(Icons.pin_outlined, size: 18),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      '请打开身份验证器查看当前 6 位动态口令，或输入一次性应急恢复码。',
+                      style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                    ),
+                  ],
                 ],
                 if (_errorText != null && _errorText!.isNotEmpty) ...[
                   const SizedBox(height: 10),
@@ -430,13 +757,11 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
       actions: [
         TextButton(
           onPressed: _submitting ? null : () => Navigator.of(context).pop(null),
-          child: const Text('取消'),
+          child: Text(appTr('cancel')),
         ),
         ElevatedButton.icon(
           key: const Key('step_up_submit_button'),
-          onPressed: (_loadingStatus || _submitting || _status.requiresTotpBinding)
-              ? null
-              : _submit,
+          onPressed: _canSubmit ? _submit : null,
           icon: _submitting
               ? const SizedBox(
                   width: 16,
@@ -446,8 +771,15 @@ class _StepUpMfaDialogState extends State<StepUpMfaDialog> {
                     color: Colors.white,
                   ),
                 )
-              : const Icon(Icons.check_circle_outline, size: 18),
-          label: Text(_submitting ? '核验中...' : '核验并继续'),
+              : Icon(
+                  _selectedMethod == StepUpAuthMethod.biometric
+                      ? Icons.fingerprint
+                      : (_selectedMethod == StepUpAuthMethod.passkey
+                          ? Icons.key_outlined
+                          : Icons.check_circle_outline),
+                  size: 18,
+                ),
+          label: Text(_submitButtonLabel),
         ),
       ],
     );

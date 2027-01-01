@@ -169,7 +169,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               borderRadius: BorderRadius.circular(16),
               boxShadow: [
                 BoxShadow(
-                  color: const Color(0xFF1E3A8A).withOpacity(0.2),
+                  color: const Color(0xFF1E3A8A).withValues(alpha: 0.2),
                   blurRadius: 12,
                   offset: const Offset(0, 4),
                 ),
@@ -700,8 +700,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         final j = jsonDecode(resp.body) as Map<String, dynamic>;
                         if (resp.statusCode == 200 && (j['code'] == '00000' || j['code'] == 0)) {
                           await AuthService().logout();
+                          if (ctx.mounted) {
+                            Navigator.of(ctx).pop();
+                          }
                           if (!mounted) return;
-                          Navigator.of(ctx).pop();
                           Navigator.of(context).pushAndRemoveUntil(
                             MaterialPageRoute(builder: (_) => const LoginScreen()),
                             (route) => false,

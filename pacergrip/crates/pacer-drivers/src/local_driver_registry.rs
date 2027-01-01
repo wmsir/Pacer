@@ -1450,7 +1450,8 @@ impl LocalDriverRegistry {
         let _ = std::fs::create_dir_all(&drivers_dir);
 
         let jars = Self::scan_jars_in_dir(&drivers_dir, &cfg.bindings);
-        let has_cached_bridge = crate::jdbc_bridge::is_bridge_compiled(&drivers_dir);
+        let has_cached_bridge = crate::jdbc_bridge::is_bridge_compiled(&drivers_dir)
+            || crate::jdbc_bridge::has_precompiled_bridge();
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
         if let Ok(mut guard) = self.inner.write() {

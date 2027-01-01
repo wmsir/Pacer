@@ -589,6 +589,15 @@ pub fn run() {
             commands::seed_multi_table_fk_data_cmd,
             commands::query_serverless_or_remote_lakehouse_cmd,
             commands::redis_inspect_cluster_and_memory_cmd,
+            commands::related_rows_drill_down_cmd,
+            commands::decode_binary_payload_cmd,
+            commands::routine_debug_step_run_cmd,
+            commands::workspace_git_exec_cmd,
+            commands::mpp_lake_stream_inspect_cmd,
+            commands::parallel_chunked_backup_cmd,
+            commands::selective_table_restore_cmd,
+            commands::notebook_execute_pipeline_cmd,
+            commands::automation_catch_up_missed_runs_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

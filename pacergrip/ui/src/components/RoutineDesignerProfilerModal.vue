@@ -7,18 +7,21 @@ import {
   listDatabases,
   listRoutines,
   profileSqlExecution,
+  routineDebugStepRun,
   type ConnectionProfile,
   type DatabaseMeta,
   type IndexAdviceItemDto,
   type IndexAdviceResultDto,
   type OlapClusterSnapshotDto,
   type QueryChunk,
+  type RoutineDebugFrameDto,
+  type RoutineDebugResultDto,
   type RoutineMeta,
   type SqlProfileResultDto,
 } from '../api/ipc';
 import { getEngineDisplayName, isRedisEngineKey, quoteIdentifier } from '../utils/sqlTools';
 
-type StudioTab = 'routine' | 'profiler' | 'index' | 'olap';
+type StudioTab = 'routine' | 'debugger' | 'profiler' | 'index' | 'olap';
 type RoutineKind = 'PROCEDURE' | 'FUNCTION';
 type ParamMode = 'IN' | 'OUT' | 'INOUT';
 
@@ -338,6 +341,128 @@ async function runRoutineTestCall() {
   }
 }
 
+// ==================== TAB 1.5: PL STEP DEBUGGER ====================
+const debugBreakpoints = ref<number[]>([2]);
+const debugDryRunRollback = ref(true);
+const debugMaxSteps = ref(120);
+const debugRunning = ref(false);
+const debugError = ref('');
+const debugResult = ref<RoutineDebugResultDto | null>(null);
+const debugCursorIndex = ref(0);
+
+const debugCodeLines = computed(() => {
+  const lines = (routineDraft.body || '').replace(/\r\n/g, '\n').split('\n');
+  return lines.map((text, idx) => ({ lineNumber: idx + 1, text }));
+});
+
+const debugCurrentFrame = computed<RoutineDebugFrameDto | null>(() => {
+  const frames = debugResult.value?.frames ?? [];
+  if (frames.length === 0) return null;
+  const clamped = Math.max(0, Math.min(debugCursorIndex.value, frames.length - 1));
+  return frames[clamped] ?? null;
+});
+
+const debugPrevFrame = computed<RoutineDebugFrameDto | null>(() => {
+  const frames = debugResult.value?.frames ?? [];
+  if (debugCursorIndex.value <= 0 || frames.length === 0) return null;
+  return frames[debugCursorIndex.value - 1] ?? null;
+});
+
+const debugWatchVariables = computed(() => {
+  const cur = debugCurrentFrame.value?.variables ?? debugResult.value?.finalVariables ?? {};
+  const prev = debugPrevFrame.value?.variables ?? {};
+  return Object.entries(cur).map(([name, value]) => ({
+    name,
+    value,
+    changed: Object.prototype.hasOwnProperty.call(prev, name) && prev[name] !== value,
+  }));
+});
+
+function toggleDebugBreakpoint(lineNo: number) {
+  if (debugBreakpoints.value.includes(lineNo)) {
+    debugBreakpoints.value = debugBreakpoints.value.filter((n) => n !== lineNo);
+  } else {
+    debugBreakpoints.value = [...debugBreakpoints.value, lineNo].sort((a, b) => a - b);
+  }
+}
+
+async function runPlDebugSession() {
+  if (!selectedProfileId.value) {
+    debugError.value = '请先选择目标数据库连接';
+    return;
+  }
+  if (!routineDraft.body.trim()) {
+    debugError.value = '请先在过程体中编写待调试的 PL / SQL 代码';
+    return;
+  }
+  debugRunning.value = true;
+  debugError.value = '';
+  try {
+    const paramMap: Record<string, string> = {};
+    for (const p of routineParams.value) {
+      if (p.name.trim()) {
+        paramMap[p.name.trim()] = p.testValue.trim() || p.defaultValue.trim() || 'NULL';
+      }
+    }
+    const res = await routineDebugStepRun({
+      profileId: selectedProfileId.value,
+      dbName: selectedDbName.value,
+      routineName: routineDraft.name.trim() || 'sp_debug_routine',
+      routineBody: routineDraft.body,
+      parameters: paramMap,
+      breakpoints: [...debugBreakpoints.value],
+      dryRunRollback: debugDryRunRollback.value,
+      maxSteps: Math.max(10, Math.min(1000, Math.floor(debugMaxSteps.value || 120))),
+    });
+    debugResult.value = res;
+    const firstBpIdx = res.frames.findIndex((f) => f.hitBreakpoint);
+    debugCursorIndex.value = firstBpIdx >= 0 ? firstBpIdx : 0;
+    emit(
+      'notify',
+      `单步调试跟踪就绪：捕获 ${res.frames.length} 帧（模式 ${res.engineMode}${res.dryRunRolledBack ? ' · 已自动回滚' : ''}）`,
+    );
+  } catch (err) {
+    debugError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    debugRunning.value = false;
+  }
+}
+
+function debugStepOver() {
+  const frames = debugResult.value?.frames ?? [];
+  if (frames.length === 0) return;
+  const curDepth = debugCurrentFrame.value?.callStack.length ?? 1;
+  for (let i = debugCursorIndex.value + 1; i < frames.length; i += 1) {
+    if (frames[i].callStack.length <= curDepth || frames[i].hitBreakpoint) {
+      debugCursorIndex.value = i;
+      return;
+    }
+  }
+  debugCursorIndex.value = frames.length - 1;
+}
+
+function debugStepInto() {
+  const frames = debugResult.value?.frames ?? [];
+  if (frames.length === 0) return;
+  debugCursorIndex.value = Math.min(frames.length - 1, debugCursorIndex.value + 1);
+}
+
+function debugContinueToBreakpoint() {
+  const frames = debugResult.value?.frames ?? [];
+  if (frames.length === 0) return;
+  for (let i = debugCursorIndex.value + 1; i < frames.length; i += 1) {
+    if (frames[i].hitBreakpoint || frames[i].status === 'error' || frames[i].status === 'returned') {
+      debugCursorIndex.value = i;
+      return;
+    }
+  }
+  debugCursorIndex.value = frames.length - 1;
+}
+
+function debugResetCursor() {
+  debugCursorIndex.value = 0;
+}
+
 // ==================== TAB 2: SQL PROFILER & A/B COMPARISON ====================
 const profilerSql = ref('SELECT * FROM orders ORDER BY id DESC LIMIT 100;');
 const profilerRunning = ref(false);
@@ -601,6 +726,14 @@ watch(activeTab, (tab) => {
               @click="activeTab = 'routine'"
             >
               过程与函数设计器
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              :class="{ active: activeTab === 'debugger' }"
+              @click="activeTab = 'debugger'"
+            >
+              断点单步调试
             </button>
             <button
               type="button"
@@ -1094,6 +1227,165 @@ watch(activeTab, (tab) => {
           </div>
         </div>
 
+        <!-- ==================== TAB 1.5: PL STEP DEBUGGER ==================== -->
+        <div v-else-if="activeTab === 'debugger'" class="rdp-stack">
+          <div class="rdp-card">
+            <div class="rdp-card-head">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <strong>PL 存储过程 / 函数断点单步调试器</strong>
+                <span class="pill pill-neutral mono">{{ routineDraft.name }}</span>
+                <span v-if="debugResult" class="pill pill-dev">
+                  引擎: {{ debugResult.engineMode }} · {{ debugResult.frames.length }} 步 · {{ debugResult.durationMs }} ms
+                </span>
+                <span v-if="debugResult?.dryRunRolledBack" class="pill pill-accent">
+                  Dry-Run 事务已安全回滚
+                </span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                <label class="commercial-check" title="执行完毕后自动回滚所有测试 DML 写入，保护业务数据">
+                  <input v-model="debugDryRunRollback" type="checkbox" />
+                  <span>Dry-Run 回滚保护</span>
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="debugRunning"
+                  @click="runPlDebugSession"
+                >
+                  {{ debugRunning ? '捕获执行帧...' : '▶ 启动调试跟踪' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  title="单步跳过 (Step Over)"
+                  @click="debugStepOver"
+                >
+                  Step Over
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  title="单步步入 (Step Into)"
+                  @click="debugStepInto"
+                >
+                  Step Into
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  title="继续运行至下一个断点 (Continue)"
+                  @click="debugContinueToBreakpoint"
+                >
+                  Continue
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  @click="debugResetCursor"
+                >
+                  回到首步
+                </button>
+              </div>
+            </div>
+            <div v-if="debugError" class="status-banner-error">{{ debugError }}</div>
+            <div v-if="debugResult && debugResult.warnings.length > 0" class="rdp-muted" style="margin-top: 4px">
+              提示：{{ debugResult.warnings.join(' · ') }}
+            </div>
+          </div>
+
+          <div class="rdp-routine-layout">
+            <!-- Left: Clickable Breakpoint Gutter & Active Line Highlighter -->
+            <div class="rdp-card" style="display: flex; flex-direction: column; min-height: 360px">
+              <div class="rdp-card-head">
+                <strong>源码断点视图（点击行号槽切换红点断点）</strong>
+                <span class="rdp-muted">已设断点：{{ debugBreakpoints.length > 0 ? debugBreakpoints.map((l) => `L${l}`).join(', ') : '无' }}</span>
+              </div>
+              <div class="rdp-dbg-code-box mono">
+                <div
+                  v-for="ln in debugCodeLines"
+                  :key="`dbgl-${ln.lineNumber}`"
+                  class="rdp-dbg-line"
+                  :class="{
+                    'is-active': debugCurrentFrame?.lineNumber === ln.lineNumber,
+                    'is-bp': debugBreakpoints.includes(ln.lineNumber),
+                  }"
+                  @click="toggleDebugBreakpoint(ln.lineNumber)"
+                >
+                  <span class="rdp-dbg-bp-dot">{{ debugBreakpoints.includes(ln.lineNumber) ? '●' : '' }}</span>
+                  <span class="rdp-dbg-ln">{{ ln.lineNumber }}</span>
+                  <span class="rdp-dbg-txt">{{ ln.text || ' ' }}</span>
+                </div>
+              </div>
+              <div v-if="debugCurrentFrame" class="rdp-dbg-status-bar mono">
+                <span>
+                  帧 #{{ debugCursorIndex + 1 }}/{{ debugResult?.frames.length ?? 0 }} ·
+                  行 L{{ debugCurrentFrame.lineNumber }} · 状态 {{ debugCurrentFrame.status }} ·
+                  {{ debugCurrentFrame.elapsedMs }} ms
+                </span>
+                <span v-if="debugCurrentFrame.outputNote">{{ debugCurrentFrame.outputNote }}</span>
+              </div>
+            </div>
+
+            <!-- Right: Call Stack & Live Variable Watch Table -->
+            <div class="rdp-routine-right">
+              <div class="rdp-card">
+                <div class="rdp-card-head">
+                  <strong>调用栈 (Call Stack)</strong>
+                  <span class="rdp-muted">{{ debugCurrentFrame?.callStack.length ?? 0 }} 帧</span>
+                </div>
+                <div v-if="!debugCurrentFrame || debugCurrentFrame.callStack.length === 0" class="rdp-empty">
+                  点击上方「启动调试跟踪」开始逐步追踪过程调用栈
+                </div>
+                <div v-else class="rdp-dbg-stack-list mono">
+                  <div
+                    v-for="(sf, sIdx) in debugCurrentFrame.callStack"
+                    :key="`sf-${sIdx}`"
+                    class="rdp-dbg-stack-item"
+                    :class="{ top: sIdx === 0 }"
+                  >
+                    <span>#{{ sIdx }}</span>
+                    <span>{{ sf }}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="rdp-card" style="flex: 1; display: flex; flex-direction: column">
+                <div class="rdp-card-head">
+                  <strong>实时变量监视表 (Live Variable Watch)</strong>
+                  <span class="rdp-muted">{{ debugWatchVariables.length }} 个变量</span>
+                </div>
+                <div class="rdp-scroll-table" style="flex: 1">
+                  <table v-if="debugWatchVariables.length > 0" class="designer-table mono">
+                    <thead>
+                      <tr>
+                        <th style="width: 38%">变量 / 参数名</th>
+                        <th>当前值</th>
+                        <th style="width: 64px">状态</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="wv in debugWatchVariables"
+                        :key="`wv-${wv.name}`"
+                        :class="{ 'rdp-var-changed': wv.changed }"
+                      >
+                        <td>{{ wv.name }}</td>
+                        <td>{{ wv.value }}</td>
+                        <td>{{ wv.changed ? '变更' : '稳定' }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <div v-else class="rdp-empty">暂无捕获的局部或入参变量</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- ==================== TAB 4: OLAP CLUSTER INSPECTOR ==================== -->
         <div v-else class="rdp-stack">
           <div class="rdp-card">
@@ -1477,5 +1769,90 @@ watch(activeTab, (tab) => {
   .rdp-stage-row {
     grid-template-columns: 120px 60px minmax(0, 1fr) 110px;
   }
+}
+
+.rdp-dbg-code-box {
+  flex: 1;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-editor);
+  font-size: 12px;
+}
+
+.rdp-dbg-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  cursor: pointer;
+  border-bottom: 1px solid transparent;
+}
+
+.rdp-dbg-line:hover {
+  background: var(--bg-control);
+}
+
+.rdp-dbg-line.is-active {
+  background: rgba(245, 158, 11, 0.18);
+  border-bottom-color: #f59e0b;
+}
+
+.rdp-dbg-bp-dot {
+  width: 14px;
+  color: #ef4444;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.rdp-dbg-ln {
+  width: 30px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.rdp-dbg-txt {
+  white-space: pre;
+}
+
+.rdp-dbg-status-bar {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rdp-dbg-stack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.rdp-dbg-stack-item {
+  display: flex;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--bg-editor);
+}
+
+.rdp-dbg-stack-item.top {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rdp-var-changed td {
+  background: rgba(245, 158, 11, 0.14);
+  font-weight: 600;
 }
 </style>

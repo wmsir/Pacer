@@ -12,6 +12,7 @@ pub mod mcp_server;
 pub mod pacer_server;
 pub mod studio_features;
 pub mod studio_power;
+pub mod ultimate_parity;
 pub mod updater;
 
 pub use approval::{

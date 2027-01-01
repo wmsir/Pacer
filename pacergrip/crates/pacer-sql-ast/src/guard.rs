@@ -413,12 +413,13 @@ pub fn quote_safe_identifier(
     }
 
     let engine = DbEngineType::from_str_loose(dialect_name);
-    let quoted = match engine {
+    let quoted = match &engine {
         DbEngineType::MySql
         | DbEngineType::MariaDb
         | DbEngineType::TiDb
         | DbEngineType::OceanBase
         | DbEngineType::ClickHouse => format!("`{}`", trimmed.replace('`', "``")),
+        other if other.is_mpp_olap_engine() => format!("`{}`", trimmed.replace('`', "``")),
         DbEngineType::SqlServer => format!("[{}]", trimmed.replace(']', "]]")),
         _ => format!("\"{}\"", trimmed.replace('"', "\"\"")),
     };

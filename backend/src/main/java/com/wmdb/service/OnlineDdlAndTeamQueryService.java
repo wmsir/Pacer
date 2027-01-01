@@ -14,10 +14,13 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.Clock;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -101,6 +104,57 @@ public class OnlineDdlAndTeamQueryService {
     // 1. Online DDL 预检、动态限流、暂停/恢复与人工 Cut-Over 闸门
     // =========================================================================
 
+    /**
+     * 独立入口：评估指定 DDL 语句在目标实例/版本上的 ALGORITHM=INSTANT / INPLACE / COPY 可行性，并按需给出 pg_repack 命令建议。
+     */
+    public Map<String, Object> analyzeInstantDdl(SysUser user, Map<String, Object> req) {
+        requireUser(user);
+        Map<String, Object> safeReq = req != null ? req : Collections.emptyMap();
+        String sqlText = str(safeReq.get("sqlText"));
+        if (sqlText.isEmpty()) {
+            sqlText = str(safeReq.get("alterSql"));
+        }
+        if (sqlText.isEmpty()) {
+            throw new BusinessException("A0400", "待评估的 DDL / ALTER 语句不能为空");
+        }
+        String dbType = str(safeReq.get("dbType"));
+        String dbVersion = str(safeReq.get("dbVersion"));
+        Long instanceId = parseLong(safeReq.get("instanceId"));
+        DbInstance instance = null;
+        if (instanceId != null) {
+            instance = dbInstanceService.requireInstanceAccess(instanceId, user);
+            if (dbType.isEmpty()) {
+                dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+            }
+            if (dbVersion.isEmpty()) {
+                dbVersion = probeDbVersionFromLiveDb(instance, dbType);
+            }
+        }
+        if (dbType.isEmpty()) {
+            dbType = "mysql";
+        }
+        Map<String, Object> analysis = OnlineDdlExecutorService.analyzeInstantDdlFeasibility(dbType, dbVersion, sqlText);
+        if (instance != null) {
+            analysis.put("instanceId", instance.getId());
+            analysis.put("instanceName", instance.getName());
+            if ("PG_REPACK".equals(analysis.get("recommendedTool")) && onlineDdlExecutorService != null) {
+                String dbName = str(safeReq.get("dbName"));
+                if (dbName.isEmpty()) dbName = instance.getDatabaseName() != null ? instance.getDatabaseName() : "postgres";
+                String tbl = str(safeReq.get("tableName"));
+                OnlineDdlExecutorService.ParsedAlter pa = OnlineDdlExecutorService.parseAlterTable(sqlText, dbName);
+                if (tbl.isEmpty() && pa != null) tbl = pa.table();
+                if (!tbl.isEmpty() && TABLE_NAME_PATTERN.matcher(tbl).matches()) {
+                    try {
+                        analysis.put("pgRepackCommand", onlineDdlExecutorService.buildPgRepackCommand(
+                                instance, dbName, "public", tbl, false, false, 60));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return analysis;
+    }
+
     public Map<String, Object> precheckOnlineDdl(SysUser user, Map<String, Object> req) {
         requireUser(user);
         Long instanceId = parseLong(req.get("instanceId"));
@@ -158,13 +212,24 @@ public class OnlineDdlAndTeamQueryService {
 
         double requiredDiskMb = round2(tableSizeMb * DISK_SAFETY_MULTIPLIER);
         boolean diskProbed = true;
+        String freeSpaceSource = "USER_SUPPLIED";
+        double tablespaceFreeMb = 0.0d;
         double freeDiskMb;
         if (suppliedFreeDiskMb != null && suppliedFreeDiskMb >= 0) {
             freeDiskMb = suppliedFreeDiskMb;
         } else {
-            diskProbed = false;
-            freeDiskMb = Math.max(requiredDiskMb * 1.25d, 10240.0d);
-            warnings.add("未传入目标实例宿主机剩余磁盘容量（freeDiskMb），系统已给出保守参考值；生产大表变更前请务必传入实际剩余磁盘空间执行 2.2 倍安全校核");
+            TablespaceFreeProbe fsProbe = probeTablespaceFreeSpaceFromLiveDb(instance, dbType, safeDb);
+            tablespaceFreeMb = fsProbe.tablespaceFreeMb();
+            if (fsProbe.diskFreeProbed() && fsProbe.freeDiskMb() > 0.0d) {
+                freeDiskMb = fsProbe.freeDiskMb();
+                diskProbed = true;
+                freeSpaceSource = fsProbe.source();
+            } else {
+                diskProbed = false;
+                freeSpaceSource = fsProbe.tablespaceFreeMb() > 0.0d ? "TABLESPACE_EXTENTS_PARTIAL" : "ESTIMATED_FALLBACK";
+                freeDiskMb = Math.max(requiredDiskMb * 1.25d, 10240.0d);
+                warnings.add("未传入目标实例宿主机剩余磁盘容量（freeDiskMb），系统已给出保守参考值；生产大表变更前请务必传入实际剩余磁盘空间执行 2.2 倍安全校核");
+            }
         }
 
         boolean diskCheckPassed = evaluateDiskHeadroom(tableSizeMb, freeDiskMb);
@@ -175,15 +240,40 @@ public class OnlineDdlAndTeamQueryService {
                     tableSizeMb, requiredDiskMb, freeDiskMb, actualRatio));
         }
 
+        // ALGORITHM=INSTANT / INPLACE / COPY 可行性评估
+        Map<String, Object> instantFeasibility = null;
+        if (!sqlText.isEmpty()) {
+            String suppliedVer = str(req.get("dbVersion"));
+            String effectiveVer = !suppliedVer.isEmpty() ? suppliedVer : probeDbVersionFromLiveDb(instance, dbType);
+            instantFeasibility = OnlineDdlExecutorService.analyzeInstantDdlFeasibility(dbType, effectiveVer, sqlText);
+        }
+        boolean instantSupported = instantFeasibility != null && Boolean.TRUE.equals(instantFeasibility.get("instantSupported"));
+
         String resolvedTool = onlineDdlExecutorService != null
                 ? onlineDdlExecutorService.resolveToolForInstance(instance)
                 : "NONE";
-        String recommendedTool = !"NONE".equals(resolvedTool)
-                ? resolvedTool
-                : (tableSizeMb >= 512.0d ? "ONLINE_SHADOW_COPY" : "NATIVE_ONLINE_DDL");
+        String recommendedTool;
+        if (instantSupported && "NONE".equals(resolvedTool)) {
+            recommendedTool = "NATIVE_INSTANT_DDL";
+        } else if (!"NONE".equals(resolvedTool)) {
+            recommendedTool = resolvedTool;
+        } else if ("postgresql".equalsIgnoreCase(dbType) || "postgres".equalsIgnoreCase(dbType)) {
+            recommendedTool = tableSizeMb >= 512.0d ? "PG_REPACK" : "NATIVE_ONLINE_DDL";
+        } else {
+            recommendedTool = tableSizeMb >= 512.0d ? "ONLINE_SHADOW_COPY" : "NATIVE_ONLINE_DDL";
+        }
         int recommendedChunkSize = tableSizeMb >= 10240.0d ? 500 : (tableSizeMb >= 1024.0d ? 1000 : 2000);
         int recommendedMaxLagSec = "PROD".equalsIgnoreCase(instance.getEnv()) ? 3 : 5;
-        boolean requireManualCutover = "PROD".equalsIgnoreCase(instance.getEnv()) || tableSizeMb >= 256.0d;
+        boolean requireManualCutover = !instantSupported && ("PROD".equalsIgnoreCase(instance.getEnv()) || tableSizeMb >= 256.0d);
+
+        List<String> pgRepackCommand = null;
+        if (("PG_REPACK".equals(recommendedTool) || "PG_REPACK".equals(resolvedTool)) && onlineDdlExecutorService != null) {
+            try {
+                pgRepackCommand = onlineDdlExecutorService.buildPgRepackCommand(
+                        instance, safeDb.isEmpty() ? "postgres" : safeDb, "public", tableName, false, false, 60);
+            } catch (Exception ignored) {
+            }
+        }
 
         Long ticketId = parseLong(req.get("ticketId"));
         if (ticketId != null) {
@@ -194,8 +284,18 @@ public class OnlineDdlAndTeamQueryService {
             Map<String, Object> detail = parseDetailMap(state.getDetailJson());
             detail.put("estimatedTableSizeMb", round2(tableSizeMb));
             detail.put("freeDiskMb", round2(freeDiskMb));
+            detail.put("tablespaceFreeMb", round2(tablespaceFreeMb));
+            detail.put("freeSpaceSource", freeSpaceSource);
             detail.put("requiredDiskMb", requiredDiskMb);
             detail.put("actualDiskRatio", actualRatio);
+            if (instantFeasibility != null) {
+                detail.put("instantFeasibility", instantFeasibility);
+            }
+            // 可选记录控制 Socket / Flag 路径
+            if (req.get("serveSocketFile") != null) detail.put("serveSocketFile", str(req.get("serveSocketFile")));
+            if (req.get("serveTcpPort") != null) detail.put("serveTcpPort", parseInt(req.get("serveTcpPort")));
+            if (req.get("postponeCutOverFlagFile") != null) detail.put("postponeCutOverFlagFile", str(req.get("postponeCutOverFlagFile")));
+            if (req.get("throttleFlagFile") != null) detail.put("throttleFlagFile", str(req.get("throttleFlagFile")));
             detail.put("precheckedAt", nowDate().getTime());
             detail.put("precheckedBy", user.getUsername());
             state.setDetailJson(toJson(detail));
@@ -214,6 +314,8 @@ public class OnlineDdlAndTeamQueryService {
         out.put("estimatedRows", estimatedRows != null ? estimatedRows : 0L);
         out.put("sizeFromLiveDb", sizeFromLiveDb);
         out.put("freeDiskMb", round2(freeDiskMb));
+        out.put("tablespaceFreeMb", round2(tablespaceFreeMb));
+        out.put("freeSpaceSource", freeSpaceSource);
         out.put("diskProbed", diskProbed);
         out.put("requiredDiskMb", requiredDiskMb);
         out.put("safetyMultiplier", DISK_SAFETY_MULTIPLIER);
@@ -222,6 +324,10 @@ public class OnlineDdlAndTeamQueryService {
         out.put("recommendedChunkSize", recommendedChunkSize);
         out.put("recommendedMaxLagSec", recommendedMaxLagSec);
         out.put("requireManualCutover", requireManualCutover);
+        out.put("instantFeasibility", instantFeasibility);
+        if (pgRepackCommand != null) {
+            out.put("pgRepackCommand", pgRepackCommand);
+        }
         out.put("warnings", warnings);
         out.put("message", diskCheckPassed
                 ? String.format(Locale.ROOT, "在线无锁变更磁盘余量预检通过（剩余 %.2f MB >= 所需 %.2f MB，安全倍率 %.2fx）",
@@ -276,12 +382,24 @@ public class OnlineDdlAndTeamQueryService {
         }
 
         Map<String, Object> detail = parseDetailMap(state.getDetailJson());
+        List<OnlineDdlExecutorService.GhostDispatchResult> dispatches = new ArrayList<>();
+        OnlineDdlExecutorService.GhostControlOptions ghostOpts = resolveGhostControlOptions(ticket.getId(), detail);
+        if (onlineDdlExecutorService != null) {
+            if (chunkSize != null) {
+                dispatches.add(onlineDdlExecutorService.dispatchGhostCommand(ghostOpts, "chunk-size=" + chunkSize));
+            }
+            if (maxLagSec != null) {
+                dispatches.add(onlineDdlExecutorService.dispatchGhostCommand(ghostOpts, "max-lag-millis=" + (maxLagSec * 1000)));
+            }
+        }
         appendAuditEvent(detail, "THROTTLE", user.getUsername(),
                 "调整限流参数：chunkSize=" + state.getChunkSize() + ", maxLagSec=" + state.getMaxLagSec() + "s");
         state.setDetailJson(toJson(detail));
         state.setUpdatedAt(nowDate());
         saveOrUpdateControlState(state);
-        return toControlStateView(state, ticket);
+        Map<String, Object> view = toControlStateView(state, ticket);
+        view.put("liveDispatches", dispatches);
+        return view;
     }
 
     public Map<String, Object> pauseOnlineDdl(SysUser user, Long ticketId, String reason) {
@@ -292,8 +410,13 @@ public class OnlineDdlAndTeamQueryService {
         if (isTerminalPhase(phase) || "CUTOVER_APPROVED".equals(phase)) {
             throw new BusinessException("A0400", "当前阶段（" + phase + "）不允许执行暂停操作");
         }
+        OnlineDdlExecutorService.GhostDispatchResult dispatch = null;
         if (!"PAUSED".equals(phase)) {
             Map<String, Object> detail = parseDetailMap(state.getDetailJson());
+            if (onlineDdlExecutorService != null) {
+                dispatch = onlineDdlExecutorService.dispatchGhostCommand(
+                        resolveGhostControlOptions(ticket.getId(), detail), "throttle");
+            }
             detail.put("previousPhase", phase);
             detail.put("pausedBy", user.getUsername());
             detail.put("pausedAt", nowDate().getTime());
@@ -307,7 +430,9 @@ public class OnlineDdlAndTeamQueryService {
             state.setUpdatedAt(nowDate());
             saveOrUpdateControlState(state);
         }
-        return toControlStateView(state, ticket);
+        Map<String, Object> view = toControlStateView(state, ticket);
+        view.put("liveDispatch", dispatch);
+        return view;
     }
 
     public Map<String, Object> resumeOnlineDdl(SysUser user, Long ticketId) {
@@ -318,6 +443,11 @@ public class OnlineDdlAndTeamQueryService {
             throw new BusinessException("A0400", "当前在线变更未处于暂停状态（当前阶段：" + state.getPhase() + "），无需恢复");
         }
         Map<String, Object> detail = parseDetailMap(state.getDetailJson());
+        OnlineDdlExecutorService.GhostDispatchResult dispatch = null;
+        if (onlineDdlExecutorService != null) {
+            dispatch = onlineDdlExecutorService.dispatchGhostCommand(
+                    resolveGhostControlOptions(ticket.getId(), detail), "no-throttle");
+        }
         String prev = detail.get("previousPhase") != null ? String.valueOf(detail.get("previousPhase")).trim() : "";
         String targetPhase = (prev.isEmpty() || "PAUSED".equalsIgnoreCase(prev)) ? "COPYING" : prev;
         detail.put("resumedBy", user.getUsername());
@@ -327,7 +457,9 @@ public class OnlineDdlAndTeamQueryService {
         state.setDetailJson(toJson(detail));
         state.setUpdatedAt(nowDate());
         saveOrUpdateControlState(state);
-        return toControlStateView(state, ticket);
+        Map<String, Object> view = toControlStateView(state, ticket);
+        view.put("liveDispatch", dispatch);
+        return view;
     }
 
     public Map<String, Object> approveCutover(SysUser user, Long ticketId, String comment, Boolean forceOverrideDiskCheck) {
@@ -352,6 +484,11 @@ public class OnlineDdlAndTeamQueryService {
         state.setCutoverApprovedBy(user.getUsername());
         state.setProgressPct(Math.max(state.getProgressPct() != null ? state.getProgressPct() : 0, 95));
         Map<String, Object> detail = parseDetailMap(state.getDetailJson());
+        OnlineDdlExecutorService.GhostDispatchResult dispatch = null;
+        if (onlineDdlExecutorService != null) {
+            dispatch = onlineDdlExecutorService.releasePostponeCutoverFlag(
+                    resolveGhostControlOptions(ticket.getId(), detail));
+        }
         detail.put("cutoverApprovedAt", nowDate().getTime());
         if (comment != null && !comment.isBlank()) {
             detail.put("cutoverComment", comment.trim());
@@ -361,7 +498,10 @@ public class OnlineDdlAndTeamQueryService {
         state.setDetailJson(toJson(detail));
         state.setUpdatedAt(nowDate());
         saveOrUpdateControlState(state);
-        return toControlStateView(state, ticket);
+        Map<String, Object> view = toControlStateView(state, ticket);
+        view.put("liveDispatch", dispatch);
+        view.put("cutoverFlagReleased", dispatch != null && (dispatch.isFlagFileUpdated() || dispatch.isDispatched()));
+        return view;
     }
 
     // =========================================================================
@@ -966,6 +1106,133 @@ public class OnlineDdlAndTeamQueryService {
     }
 
     private record TableSizeProbe(double sizeMb, long estimatedRows, boolean probed, String note) {
+    }
+
+    private record TablespaceFreeProbe(double freeDiskMb, double tablespaceFreeMb, boolean diskFreeProbed, String source) {
+    }
+
+    private OnlineDdlExecutorService.GhostControlOptions resolveGhostControlOptions(Long ticketId, Map<String, Object> detail) {
+        OnlineDdlExecutorService.GhostControlOptions registered = onlineDdlExecutorService != null
+                ? onlineDdlExecutorService.getTicketControl(ticketId) : null;
+        if (registered != null) {
+            return registered;
+        }
+        if (detail == null || detail.isEmpty()) {
+            return null;
+        }
+        String sock = detail.get("serveSocketFile") != null ? String.valueOf(detail.get("serveSocketFile")).trim() : null;
+        Integer tcpPort = detail.get("serveTcpPort") instanceof Number n ? n.intValue() : null;
+        String postpone = detail.get("postponeCutOverFlagFile") != null ? String.valueOf(detail.get("postponeCutOverFlagFile")).trim() : null;
+        String throttle = detail.get("throttleFlagFile") != null ? String.valueOf(detail.get("throttleFlagFile")).trim() : null;
+        if ((sock == null || sock.isEmpty()) && (tcpPort == null || tcpPort <= 0)
+                && (postpone == null || postpone.isEmpty()) && (throttle == null || throttle.isEmpty())) {
+            return null;
+        }
+        return OnlineDdlExecutorService.GhostControlOptions.builder()
+                .serveSocketFile(sock)
+                .serveTcpPort(tcpPort)
+                .postponeCutOverFlagFile(postpone)
+                .throttleFlagFile(throttle)
+                .build();
+    }
+
+    private String probeDbVersionFromLiveDb(DbInstance instance, String dbType) {
+        if (targetDataSourceManager == null || instance == null || instance.getJdbcUrl() == null || instance.getJdbcUrl().isBlank()) {
+            return "";
+        }
+        String pwd = dbInstanceService.resolvePassword(instance);
+        try (Connection conn = targetDataSourceManager.getConnection(instance, instance.getJdbcUrl(), instance.getUsername(), pwd, 5);
+             Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(5);
+            String sql = ("oracle".equalsIgnoreCase(dbType) || "dameng".equalsIgnoreCase(dbType))
+                    ? "SELECT BANNER FROM v$version WHERE ROWNUM = 1"
+                    : "SELECT VERSION()";
+            try (ResultSet rs = stmt.executeQuery(sql)) {
+                if (rs.next()) {
+                    String v = rs.getString(1);
+                    return v != null ? v.trim() : "";
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private TablespaceFreeProbe probeTablespaceFreeSpaceFromLiveDb(DbInstance instance, String dbType, String dbName) {
+        if (targetDataSourceManager == null || instance == null || instance.getJdbcUrl() == null || instance.getJdbcUrl().isBlank()) {
+            return new TablespaceFreeProbe(0.0d, 0.0d, false, "UNCONNECTED");
+        }
+        String url = JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), dbName);
+        String pwd = dbInstanceService.resolvePassword(instance);
+        double tsFreeMb = 0.0d;
+        double diskFreeMb = 0.0d;
+        boolean diskProbed = false;
+        String source = "TABLESPACE_PROBE";
+
+        try (Connection conn = targetDataSourceManager.getConnection(instance, url, instance.getUsername(), pwd, 8)) {
+            if (isMysqlFamily(dbType)) {
+                try (Statement st = conn.createStatement()) {
+                    st.setQueryTimeout(5);
+                    try (ResultSet rs = st.executeQuery(
+                            "SELECT COALESCE(SUM(FREE_EXTENTS * EXTENT_SIZE), 0) AS free_bytes FROM information_schema.FILES")) {
+                        if (rs.next()) {
+                            tsFreeMb = round2(rs.getLong(1) / (1024.0d * 1024.0d));
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                if (tsFreeMb <= 0.0d) {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "SELECT COALESCE(SUM(DATA_FREE), 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?")) {
+                        ps.setString(1, dbName);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                tsFreeMb = round2(rs.getLong(1) / (1024.0d * 1024.0d));
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                // 本机回环实例进一步探测 datadir 宿主机真实剩余磁盘空间
+                String host = instance.getHost() != null ? instance.getHost().trim().toLowerCase(Locale.ROOT) : "";
+                if ("127.0.0.1".equals(host) || "localhost".equals(host)) {
+                    try (Statement st = conn.createStatement();
+                         ResultSet rs = st.executeQuery("SELECT @@datadir")) {
+                        if (rs.next()) {
+                            String dir = rs.getString(1);
+                            if (dir != null && !dir.isBlank()) {
+                                Path p = Path.of(dir.trim());
+                                if (Files.exists(p)) {
+                                    long usable = Files.getFileStore(p).getUsableSpace();
+                                    if (usable > 0) {
+                                        diskFreeMb = round2(usable / (1024.0d * 1024.0d));
+                                        diskProbed = true;
+                                        source = "LOCAL_DATADIR_FILESTORE";
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            } else if ("postgresql".equalsIgnoreCase(dbType) || "postgres".equalsIgnoreCase(dbType)
+                    || "opengauss".equalsIgnoreCase(dbType) || "kingbase".equalsIgnoreCase(dbType)) {
+                try (Statement st = conn.createStatement()) {
+                    st.setQueryTimeout(5);
+                    try (ResultSet rs = st.executeQuery(
+                            "SELECT COALESCE(SUM(n_dead_tup), 0) AS dead_tups, pg_database_size(current_database()) AS db_bytes FROM pg_stat_user_tables")) {
+                        if (rs.next()) {
+                            long dbBytes = rs.getLong("db_bytes");
+                            tsFreeMb = round2(dbBytes / (1024.0d * 1024.0d) * 0.1d);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception e) {
+            log.debug("[OnlineDDL] 探测表空间剩余容量跳过: {}", e.getMessage());
+        }
+        return new TablespaceFreeProbe(diskFreeMb, tsFreeMb, diskProbed, source);
     }
 
     private TableSizeProbe probeTableSizeFromLiveDb(DbInstance instance, String dbType, String dbName, String tableName) {

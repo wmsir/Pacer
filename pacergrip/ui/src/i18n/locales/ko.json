@@ -193,7 +193,17 @@
     "copySelectedNotice": "선택한 {count}행 복사됨 ({format})",
     "copyAllNotice": "전체 {count}행 복사됨 ({format})",
     "langLabel": "인터페이스 언어",
-    "langAuto": "시스템 설정 따르기"
+    "langAuto": "시스템 설정 따르기",
+    "sqlNotebookTitle": "대화형 SQL 노트북",
+    "workspaceGitTitle": "작업 공간 Git 도구 창",
+    "mppLakeStreamTitle": "웨어하우스·검색·스트림 스튜디오",
+    "relatedRowsDrillDown": "연관 행 드릴다운 (F4)",
+    "pinResultSnapshot": "결과 고정",
+    "pinnedResultDiff": "스냅샷 비교",
+    "payloadAutoInspector": "페이로드 디코더",
+    "plStepDebugger": "PL 단계 디버거",
+    "parallelChunkedBackup": "병렬 청크 백업",
+    "trayDaemonCatchUp": "트레이 상주 및 누락 보충 실행"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 함수 / 저장 프로시저 / 트리거",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "감사 체인 동기화 꺼짐",
     "未启用自动锁屏": "자동 잠금 비활성",
     "企业集中管控": "엔터프라이즈 중앙 관리",
-    "单机自由模式": "독립 실행 모드"
+    "单机自由模式": "독립 실행 모드",
+    "钉住结果": "결과 고정",
+    "快照对比": "스냅샷 비교",
+    "载荷解码": "페이로드 디코더",
+    "断点单步调试": "PL 단계 디버거",
+    "交互式 SQL 笔记本": "대화형 SQL 노트북",
+    "工作区 Git 工具窗": "작업 공간 Git 도구 창",
+    "多表并行分块备份 (.pacer-bk)": "병렬 청크 백업",
+    "关联行钻取 F4": "연관 행 드릴다운 (F4)"
   }
 }

@@ -19,3 +19,53 @@ pub use tunnel::{
     TlsIsolationConfig,
 };
 pub use vault::{LayeredSecretVault, SecretVault, VaultBackendKind, VaultBackendStatus};
+
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+
+/// Decodes standard Base64 (with or without `=` padding) after stripping ASCII whitespace.
+pub fn base64_decode_standard(input: &str) -> Result<Vec<u8>, String> {
+    let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return Ok(Vec::new());
+    }
+    STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(compact.trim_end_matches('=')))
+        .map_err(|e| format!("Base64 解码失败: {e}"))
+}
+
+/// Decodes Base64URL (with or without `=` padding) after stripping ASCII whitespace.
+pub fn base64_decode_url_safe(input: &str) -> Result<Vec<u8>, String> {
+    let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return Ok(Vec::new());
+    }
+    URL_SAFE_NO_PAD
+        .decode(compact.trim_end_matches('='))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .map_err(|e| format!("Base64URL 解码失败: {e}"))
+}
+
+/// Decodes either standard Base64 or Base64URL (auto-detecting URL-safe `-` / `_` characters).
+pub fn base64_decode_flexible(input: &str) -> Result<Vec<u8>, String> {
+    let compact: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() {
+        return Ok(Vec::new());
+    }
+    if compact.contains('-') || compact.contains('_') {
+        base64_decode_url_safe(&compact)
+    } else {
+        base64_decode_standard(&compact).or_else(|_| base64_decode_url_safe(&compact))
+    }
+}
+
+/// Encodes raw bytes as standard padded Base64.
+pub fn base64_encode_standard(data: &[u8]) -> String {
+    STANDARD.encode(data)
+}
+
+/// Encodes raw bytes as unpadded Base64URL (RFC 7515 / JWT compatible).
+pub fn base64_encode_url_safe_no_pad(data: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(data)
+}

@@ -281,6 +281,17 @@ import VirtualFkDictModal from './components/VirtualFkDictModal.vue';
 import SqlFormatterProfileModal from './components/SqlFormatterProfileModal.vue';
 import DataGripPowerModals, { type DataGripPowerModalMode } from './components/DataGripPowerModals.vue';
 import CompetitorOmniModal, { type CompetitorOmniTab } from './components/CompetitorOmniModal.vue';
+import SqlNotebookModal from './components/SqlNotebookModal.vue';
+import WorkspaceGitModal from './components/WorkspaceGitModal.vue';
+import MppLakeStreamModal, { type MppLakeStreamTab } from './components/MppLakeStreamModal.vue';
+import {
+  buildAppCommandPaletteActions,
+  buildAppSearchEverywhereBaseActions,
+  buildStripeMoreMenuEntries,
+  buildSubbarMoreMenuEntries,
+  buildTabMoreMenuEntries,
+  useUltimateParityWorkspace,
+} from './composables/useUltimateParityWorkspace';
 import {
   addAttachedExternalDir,
   loadAttachedExternalDirs,
@@ -635,346 +646,92 @@ function restoreDefaultIdeLayout() {
   setStatus('已恢复 OpenIDEA 默认三栏工作台布局');
 }
 
-const stripeMoreMenuItems = computed<ActionMenuEntry[]>(() => [
-  { kind: 'header', label: '侧边工具窗口' },
-  {
-    id: 'tw-db',
-    label: t('toolDatabase'),
-    icon: 'database',
-    checked: leftTool.value === 'database',
-    shortcut: keymap.getDisplay('toggleDbPanel'),
-    run: () => {
-      leftTool.value = leftTool.value === 'database' ? null : 'database';
-    },
-  },
-  {
-    id: 'tw-files',
-    label: '项目脚本文件夹',
-    icon: 'folder',
-    checked:
-      (filesDockSide.value === 'right' && rightTool.value === 'files') ||
-      (filesDockSide.value === 'left' && leftTool.value === 'files'),
-    shortcut: keymap.getDisplay('toggleFilesPanel'),
-    run: () => toggleFilesPanel(),
-  },
-  {
-    id: 'tw-structure',
-    label: t('toolStructure'),
-    icon: 'structure',
-    checked: rightTool.value === 'structure',
-    shortcut: keymap.getDisplay('toggleStructurePanel'),
-    run: () => {
-      rightTool.value = rightTool.value === 'structure' ? null : 'structure';
-    },
-  },
-  {
-    id: 'tw-snippets',
-    label: t('toolSnippets'),
-    icon: 'snippets',
-    checked: leftTool.value === 'snippets',
-    run: () => {
-      leftTool.value = leftTool.value === 'snippets' ? null : 'snippets';
-    },
-  },
-  {
-    id: 'tw-extensions',
-    label: t('toolExtensions'),
-    icon: 'extensions',
-    checked: rightTool.value === 'extensions',
-    run: () => {
-      rightTool.value = rightTool.value === 'extensions' ? null : 'extensions';
-    },
-  },
-  { kind: 'separator' },
-  { kind: 'header', label: '底部服务窗口' },
-  {
-    id: 'tw-result',
-    label: '结果集',
-    icon: 'services',
-    checked: bottomVisible.value && activeServiceTab.value === 'result',
-    shortcut: keymap.getDisplay('toggleBottomPanel'),
-    run: () => openServiceTab('result'),
-  },
-  {
-    id: 'tw-output',
-    label: '控制台输出',
-    checked: bottomVisible.value && activeServiceTab.value === 'output',
-    run: () => openServiceTab('output'),
-  },
-  {
-    id: 'tw-history',
-    label: '执行历史',
-    icon: 'history',
-    checked: bottomVisible.value && activeServiceTab.value === 'history',
-    run: () => openServiceTab('history'),
-  },
-  {
-    id: 'tw-problems',
-    label: 'SQL 静态检查',
-    icon: 'warning',
-    checked: bottomVisible.value && activeServiceTab.value === 'problems',
-    run: () => openServiceTab('problems'),
-  },
-  { kind: 'separator' },
-  { kind: 'header', label: '工具与布局' },
-  {
-    id: 'tw-mcp',
-    label: 'AI MCP 服务与策略...',
-    icon: 'sparkle',
-    badge: mcpStatus.value?.running ? '运行中' : undefined,
-    run: () => openMcpServerModal(),
-  },
-  {
-    id: 'tw-drivers',
-    label: '本地驱动目录 (JDBC / ODBC)...',
-    icon: 'sliders',
-    run: () => openLocalDriversModal(null),
-  },
-  {
-    id: 'tw-reset',
-    label: '恢复默认工作台布局',
-    icon: 'refresh',
-    run: () => restoreDefaultIdeLayout(),
-  },
-]);
-
-const tabMoreMenuItems = computed<ActionMenuEntry[]>(() => [
-  { kind: 'header', label: '控制台与标签页' },
-  {
-    id: 'tab-new-console',
-    label: t('newConsole'),
-    icon: 'plus',
-    shortcut: keymap.getDisplay('newConsole'),
-    run: () => createNewConsoleTab(''),
-  },
-  {
-    id: 'tab-open-file',
-    label: t('openFile'),
-    icon: 'folder',
-    shortcut: keymap.getDisplay('openFile'),
-    run: () => void openFileFromDialog(),
-  },
-  {
-    id: 'tab-save',
-    label: t('saveFile'),
-    icon: 'save',
-    shortcut: keymap.getDisplay('saveFile'),
-    disabled: !activeTab.value,
-    run: () => void saveActiveTab(false),
-  },
-  { kind: 'separator' },
-  {
-    id: 'tab-split',
-    label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比',
-    icon: 'split',
-    checked: Boolean(splitTab.value),
-    run: () => toggleSplitEditor(),
-  },
-  {
-    id: 'tab-detach-window',
-    label: '在独立窗口打开当前标签 (多屏对比)',
-    icon: 'external',
-    disabled: !activeTab.value,
-    run: () => {
-      if (activeTab.value) void handleDetachTabToWindow(activeTab.value);
-    },
-  },
-  {
-    id: 'tab-local-history',
-    label: '本地版本历史与 Diff 恢复...',
-    icon: 'history',
-    disabled: !activeTab.value,
-    run: () => openLocalHistoryForActiveTab(),
-  },
-  {
-    id: 'tab-demo-md',
-    label: t('openDemoMd'),
-    icon: 'file-md',
-    run: () => void openDemoMarkdownHandbook(),
-  },
-  {
-    id: 'tab-collapse',
-    label: editorCollapsed.value ? '展开 SQL 编辑器' : '收起 SQL 编辑器',
-    icon: 'hide',
-    run: () => toggleEditorMinimize(),
-  },
-  { kind: 'separator' },
-  {
-    id: 'tab-close-cur',
-    label: '关闭当前标签页',
-    shortcut: keymap.getDisplay('closeTab'),
-    disabled: !activeTab.value,
-    run: () => {
-      if (activeTab.value) closeEditorTab(activeTab.value.id);
-    },
-  },
-]);
-
-const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() => {
+function buildWorkspaceMenusCtx() {
   const tab = activeTab.value;
-  const items: ActionMenuEntry[] = [
-    { kind: 'header', label: '脚本与分屏' },
-    {
-      id: 'subbar-archive',
-      label: '存入 SQL / 文档...',
-      icon: 'archive',
-      disabled: !tab,
-      run: () => handleArchiveEditorSql(),
-    },
-    {
-      id: 'subbar-split',
-      label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比',
-      icon: 'split',
-      checked: Boolean(splitTab.value),
-      run: () => toggleSplitEditor(),
-    },
-    {
-      id: 'subbar-split-direction',
-      label: splitEditorDirection.value === 'right' ? '切换为上下分屏 (Split Down)' : '切换为左右分屏 (Split Right)',
-      icon: 'split',
-      run: () => toggleSplitEditorDirection(),
-    },
-    {
-      id: 'subbar-visual-explain',
-      label: '图形化执行计划与火焰图 (Visual Explain)...',
-      icon: 'plan',
-      run: () => openDataGripPowerModal('explain'),
-    },
-    {
-      id: 'subbar-find-usages',
-      label: '查找数据库与脚本引用 (Alt+F7)...',
-      icon: 'search',
-      run: () => openDataGripPowerModal('usages-rename'),
-    },
-    {
-      id: 'subbar-sql-generator',
-      label: '多对象 DDL SQL 生成器 (Ctrl+Alt+G)...',
-      icon: 'file-sql',
-      run: () => openDataGripPowerModal('sql-generator'),
-    },
-    {
-      id: 'subbar-sessions-stream',
-      label: '控制台独立会话管理与大脚本流式执行...',
-      icon: 'sliders',
-      run: () => openDataGripPowerModal('sessions-stream'),
-    },
-    {
-      id: 'subbar-clipboard-grid',
-      label: '剪贴板历史 / 对比 / 终端表格转虚拟网格 (Ctrl+Shift+V)...',
-      icon: 'copy',
-      run: () => openDataGripPowerModal('clipboard-grid'),
-    },
-    {
-      id: 'subbar-data-profiling',
-      label: '一键表/结果集数据质量剖析与字段直方图...',
-      icon: 'plan',
-      run: () => openCompetitorOmniModal('profiling'),
-    },
-    {
-      id: 'subbar-federated-sql',
-      label: '跨实例异构数据库联邦 SQL 查询台...',
-      icon: 'database',
-      run: () => openCompetitorOmniModal('federated'),
-    },
-    {
-      id: 'subbar-migration-assess',
-      label: '异构数据库国产化迁移语法兼容性评估...',
-      icon: 'sliders',
-      run: () => openCompetitorOmniModal('migration'),
-    },
-    {
-      id: 'subbar-serverless-lakehouse',
-      label: 'Serverless (Turso/D1) 与远程 Parquet 湖仓直查...',
-      icon: 'external',
-      run: () => openCompetitorOmniModal('lakehouse'),
-    },
-    {
-      id: 'subbar-local-history',
-      label: '本地版本历史与快照对比...',
-      icon: 'history',
-      disabled: !tab,
-      run: () => openLocalHistoryForActiveTab(),
-    },
-    {
-      id: 'subbar-ai-assist',
-      label: 'AI SQL 智能助手 (生成 / 诊断 / 调优)...',
-      icon: 'sparkle',
-      run: () => openAiSqlAssistant('text_to_sql'),
-    },
-    {
-      id: 'subbar-query-builder',
-      label: '可视化拖拽查询构建器...',
-      icon: 'plan',
-      run: () => openVisualQueryBuilder(),
-    },
-    {
-      id: 'subbar-profiler',
-      label: 'SQL 耗时火焰图与智能索引顾问...',
-      icon: 'sliders',
-      run: () => openRoutineProfilerModal('profiler'),
-    },
-    {
-      id: 'subbar-formatter-profile',
-      label: 'SQL 代码格式化风格规范...',
-      icon: 'format',
-      run: () => {
+  return {
+    t,
+    getShortcut: (actionId: string) => keymap.getDisplay(actionId as any),
+    leftTool: leftTool.value,
+    rightTool: rightTool.value,
+    filesDockSide: filesDockSide.value,
+    bottomVisible: bottomVisible.value,
+    activeServiceTab: activeServiceTab.value,
+    mcpRunning: Boolean(mcpStatus.value?.running),
+    hasActiveTab: Boolean(tab),
+    hasSplitTab: Boolean(splitTab.value),
+    splitEditorDirection: splitEditorDirection.value,
+    editorCollapsed: editorCollapsed.value,
+    canLocateCurrentFile: Boolean(tab && (tab.path || consoleScratchPaths[tab.id])),
+    astOverallKind: astAnalysis.value?.overallKind ?? null,
+    astWarnCount: astAnalysis.value
+      ? astAnalysis.value.statements.reduce((a, s) => a + s.warnings.length, 0)
+      : 0,
+    canUseGovernance: canUseGovernanceActions.value,
+    isMarkdownTab: isMarkdownTab.value,
+    busy: busy.value,
+    pacerQuickAuditing: pacerQuickAuditing.value,
+    callbacks: {
+      toggleLeftTool: (tool: 'database' | 'snippets') => {
+        leftTool.value = leftTool.value === tool ? null : tool;
+      },
+      toggleRightTool: (tool: 'structure' | 'extensions') => {
+        rightTool.value = rightTool.value === tool ? null : tool;
+      },
+      toggleFilesPanel: () => toggleFilesPanel(),
+      openServiceTab: (st: 'result' | 'output' | 'history' | 'problems') => openServiceTab(st),
+      openMcpServerModal: () => openMcpServerModal(),
+      openLocalDriversModal: () => openLocalDriversModal(null),
+      restoreDefaultIdeLayout: () => restoreDefaultIdeLayout(),
+      createNewConsoleTab: () => createNewConsoleTab(''),
+      openFileFromDialog: () => void openFileFromDialog(),
+      saveActiveTab: () => void saveActiveTab(false),
+      toggleSplitEditor: () => toggleSplitEditor(),
+      detachActiveTab: () => {
+        if (activeTab.value) void handleDetachTabToWindow(activeTab.value);
+      },
+      openLocalHistory: () => openLocalHistoryForActiveTab(),
+      openDemoMarkdown: () => void openDemoMarkdownHandbook(),
+      toggleEditorMinimize: () => toggleEditorMinimize(),
+      closeActiveTab: () => {
+        if (activeTab.value) closeEditorTab(activeTab.value.id);
+      },
+      archiveEditorSql: () => handleArchiveEditorSql(),
+      toggleSplitDirection: () => toggleSplitEditorDirection(),
+      openDataGripPowerModal: (mode: 'explain' | 'usages-rename' | 'sql-generator' | 'sessions-stream' | 'clipboard-grid') =>
+        openDataGripPowerModal(mode),
+      openCompetitorOmniModal: (omniTab: 'profiling' | 'federated' | 'migration' | 'lakehouse') =>
+        openCompetitorOmniModal(omniTab),
+      openAiSqlAssistant: () => openAiSqlAssistant('text_to_sql'),
+      openVisualQueryBuilder: () => openVisualQueryBuilder(),
+      openRoutineProfilerModal: (rtab: 'profiler' | 'debugger') => openRoutineProfilerModal(rtab),
+      openSqlFormatterProfile: () => {
         sqlFormatterProfileVisible.value = true;
       },
+      locateCurrentFile: () => {
+        const cur = activeTab.value;
+        if (cur) void locateFileInTreeByPath(cur.path || consoleScratchPaths[cur.id]);
+      },
+      quickServerAudit: () => void handleQuickServerAuditSql(),
+      openPacerTicketSubmit: () => openPacerTicketSubmit(),
+      openSqlNotebook: () => openSqlNotebookFromWorkspace(),
+      openWorkspaceGit: () => openWorkspaceGitFromWorkspace(),
+      openMppLakeStream: (mtab: MppLakeStreamTab) => openMppLakeStreamFromWorkspace(mtab),
+      freezeInactiveTabsNow: () => handleManualFreezeInactiveTabs(),
     },
-    {
-      id: 'subbar-detach-window',
-      label: '在独立窗口中弹出当前标签...',
-      icon: 'external',
-      disabled: !tab,
-      run: () => {
-        if (tab) void handleDetachTabToWindow(tab);
-      },
-    },
-  ];
-  if (tab && (tab.path || consoleScratchPaths[tab.id])) {
-    items.push({
-      id: 'subbar-locate',
-      label: '在项目脚本树中定位当前文件',
-      icon: 'locate',
-      run: () => void locateFileInTreeByPath(tab.path || consoleScratchPaths[tab.id]),
-    });
-  }
-  if (astAnalysis.value) {
-    const warnCnt = astAnalysis.value.statements.reduce((a, s) => a + s.warnings.length, 0);
-    items.push(
-      { kind: 'separator' },
-      { kind: 'header', label: 'SQL 检查与诊断' },
-      {
-        id: 'subbar-ast',
-        label: 'SQL 静态检查详情',
-        icon: 'warning',
-        badge: warnCnt > 0 ? `${astAnalysis.value.overallKind} · ${warnCnt}` : astAnalysis.value.overallKind,
-        run: () => openServiceTab('problems'),
-      },
-    );
-  }
-  if (canUseGovernanceActions.value && !isMarkdownTab.value) {
-    items.push(
-      { kind: 'separator' },
-      { kind: 'header', label: '企业治理与工单' },
-      {
-        id: 'subbar-gov-audit',
-        label: pacerQuickAuditing.value ? '校验中...' : '服务端规则校验 SQL',
-        icon: 'sparkle',
-        disabled: busy.value || pacerQuickAuditing.value || !tab,
-        run: () => void handleQuickServerAuditSql(),
-      },
-      {
-        id: 'subbar-gov-ticket',
-        label: '打开完整 SQL 工单表单...',
-        icon: 'external',
-        disabled: busy.value || !tab,
-        run: () => openPacerTicketSubmit(),
-      },
-    );
-  }
-  return items;
-});
+  };
+}
+
+const stripeMoreMenuItems = computed<ActionMenuEntry[]>(() =>
+  buildStripeMoreMenuEntries(buildWorkspaceMenusCtx()),
+);
+
+const tabMoreMenuItems = computed<ActionMenuEntry[]>(() =>
+  buildTabMoreMenuEntries(buildWorkspaceMenusCtx()),
+);
+
+const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() =>
+  buildSubbarMoreMenuEntries(buildWorkspaceMenusCtx()),
+);
 const showDemoManual = ref<boolean>(localStorage.getItem('pacer.hideDemoManual') !== '1');
 const editorFontSize = ref<number>(
   Math.max(11, Math.min(22, Number(localStorage.getItem('pacer.editorFontSize')) || 13)),
@@ -3168,7 +2925,7 @@ const mockDataInitialTable = ref('');
 const backupRestoreVisible = ref(false);
 const backupRestoreInitialProfileId = ref('');
 const backupRestoreInitialDb = ref('');
-const backupRestoreInitialTab = ref<'backup' | 'restore'>('backup');
+const backupRestoreInitialTab = ref<'backup' | 'restore' | 'parallel_backup' | 'selective_restore'>('backup');
 
 const automationTasksVisible = ref(false);
 const commandPaletteVisible = ref(false);
@@ -3179,10 +2936,59 @@ const visualQueryBuilderProfileId = ref('');
 const visualQueryBuilderDbName = ref('');
 const biDashboardVisible = ref(false);
 const routineProfilerVisible = ref(false);
-const routineProfilerInitialTab = ref<'routine' | 'profiler' | 'index' | 'olap'>('profiler');
+const routineProfilerInitialTab = ref<'routine' | 'debugger' | 'profiler' | 'index' | 'olap'>('profiler');
 const routineProfilerInitialSql = ref('');
 const virtualFkModalVisible = ref(false);
 const sqlFormatterProfileVisible = ref(false);
+
+// v0.10.26 Ultimate Parity Modals & Inactive Tab Memory Freeze Composable
+const ultimateWorkspace = useUltimateParityWorkspace();
+
+function openSqlNotebookFromWorkspace() {
+  const edTab = activeTab.value;
+  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
+  ultimateWorkspace.openSqlNotebook({
+    profileId: edTab?.profileId ?? activeProfile.value?.id ?? '',
+    dbName: edTab?.dbName ?? selectedDbName.value ?? '',
+    sql: selectedText || edTab?.content?.trim() || '',
+  });
+}
+
+function openWorkspaceGitFromWorkspace() {
+  const rootDir =
+    activeProject.value?.rootDir ||
+    mountedDir.value ||
+    workspaceInfo.value?.workspaceDir ||
+    '';
+  ultimateWorkspace.openWorkspaceGit({
+    workspacePath: rootDir,
+    activeFilePath: activeTab.value?.path ?? null,
+  });
+}
+
+function openMppLakeStreamFromWorkspace(tab: MppLakeStreamTab = 'mpp') {
+  const edTab = activeTab.value;
+  ultimateWorkspace.openMppLakeStream(tab, {
+    profileId: edTab?.profileId ?? activeProfile.value?.id ?? '',
+    dbName: edTab?.dbName ?? selectedDbName.value ?? '',
+  });
+}
+
+function handleManualFreezeInactiveTabs() {
+  const out = ultimateWorkspace.freezeInactiveResultTabs(resultTabs, activeResultTabId.value, 2000);
+  setStatus(
+    `非活跃结果页内存治理完成：已冻结 ${ultimateWorkspace.frozenResultTabCount.value} 个离屏标签（本次冻结 ${out.totalRowsFrozen} 行，释放离屏缓存 ${out.totalRowsShed} 行）`,
+  );
+}
+
+watch(
+  () => [activeResultTabId.value, resultTabs.value.length],
+  () => {
+    if (resultTabs.value.length > 1) {
+      ultimateWorkspace.freezeInactiveResultTabs(resultTabs, activeResultTabId.value, 2000);
+    }
+  },
+);
 
 // v0.10.24 Full DataGrip Parity State (Sessions, Split Direction, Vim, Inlay Hints, Cache, Power Modals, Scratches)
 const splitEditorDirection = ref<'right' | 'down'>(
@@ -3794,7 +3600,7 @@ function openBiDashboardModal() {
 }
 
 function openRoutineProfilerModal(
-  tab: 'routine' | 'profiler' | 'index' | 'olap' = 'profiler',
+  tab: 'routine' | 'debugger' | 'profiler' | 'index' | 'olap' = 'profiler',
   sqlOverride?: string,
 ) {
   routineProfilerInitialTab.value = tab;
@@ -3936,7 +3742,7 @@ function openMockDataModal(profile?: ConnectionProfile, dbName?: string, tableNa
 function openBackupRestoreModal(
   profile?: ConnectionProfile,
   dbName?: string,
-  initialTab: 'backup' | 'restore' = 'backup',
+  initialTab: 'backup' | 'restore' | 'parallel_backup' | 'selective_restore' = 'backup',
 ) {
   const target = resolveActiveDbTarget(profile, dbName);
   backupRestoreInitialProfileId.value = target?.profile.id ?? '';
@@ -4159,73 +3965,19 @@ function looksLikeTransientIdleDisconnect(msg: string): boolean {
   );
 }
 
-const commandPaletteActions = computed<CommandPaletteAction[]>(() => {
-  const hasTab = Boolean(activeTab.value);
-  const hasProfile = Boolean(activeProfile.value);
-  return [
-    { id: 'new-console', label: '新建 SQL 查询控制台', group: '编辑器', shortcut: keymap.getDisplay('newConsole'), keywords: ['console', 'sql', 'new', 'xinjian'] },
-    { id: 'run-current', label: '执行当前 SQL / 选中语句', group: '编辑器', shortcut: keymap.getDisplay('runCurrent'), disabled: !hasTab || !hasProfile, keywords: ['run', 'exec', 'zhixing'] },
-    { id: 'run-all', label: '执行整个脚本 (全部语句)', group: '编辑器', shortcut: keymap.getDisplay('runAll'), disabled: !hasTab || !hasProfile, keywords: ['run all', 'script'] },
-    { id: 'explain-plan', label: '生成执行计划 (EXPLAIN)', group: '编辑器', shortcut: keymap.getDisplay('explainSql'), disabled: !hasTab, keywords: ['explain', 'plan', 'jihua'] },
-    { id: 'format-sql', label: '格式化 SQL 代码', group: '编辑器', shortcut: keymap.getDisplay('formatSql'), disabled: !hasTab, keywords: ['format', 'beautify', 'geshihua'] },
-    { id: 'sql-formatter-profile', label: '配置 SQL 代码格式化风格规范 (大小写/前导逗号/团队模板)', group: '编辑器', keywords: ['style', 'formatter', 'comma', 'guifan', 'geshihua'] },
-    { id: 'visual-query-builder', label: '可视化拖拽查询构建器 (多表连线拼 SQL)', group: '查询与分析', badge: '可视化', keywords: ['query builder', 'visual', 'join', 'keshihua', 'goujian'] },
-    { id: 'bi-dashboard', label: '多图表持久化 BI 数据看板与汇报导出', group: '查询与分析', badge: 'BI 看板', keywords: ['bi', 'dashboard', 'chart', 'kpi', 'kanban', 'tubiao'] },
-    { id: 'sql-profiler', label: 'SQL 阶段耗时火焰图与改写 A/B 性能对比', group: '性能调优', badge: '火焰图', keywords: ['profile', 'flame', 'ab', 'xingneng', 'huoyantu'] },
-    { id: 'index-advisor', label: '智能索引推荐顾问 (最左前缀联合索引 / 冗余索引)', group: '性能调优', badge: '索引顾问', keywords: ['index', 'advisor', 'suoyin', 'tuijian'] },
-    { id: 'routine-designer', label: '存储过程与函数可视化设计器与调试台', group: '建模与同步', keywords: ['routine', 'procedure', 'function', 'guocheng'] },
-    { id: 'olap-cluster', label: 'OLAP 数仓集群监控 (Doris / StarRocks / ClickHouse)', group: '运维与导入导出', badge: 'OLAP', keywords: ['doris', 'starrocks', 'clickhouse', 'olap', 'shucang'] },
-    { id: 'virtual-fk-dict', label: '管理客户端虚拟外键与字段注释枚举字典', group: '数据检索与对比', badge: '虚拟外键', keywords: ['virtual fk', 'enum', 'dict', 'xuni', 'zidian'] },
-    { id: 'ai-sql-assist', label: 'AI SQL 智能助手 (自然语言生成 / 报错修复 / 调优)', group: '智能辅助', badge: 'AI', keywords: ['ai', 'text to sql', 'fix', 'optimize', 'zhushou'] },
-    { id: 'local-history', label: '查看本地版本历史与行级 Diff 恢复', group: '编辑器', disabled: !hasTab, keywords: ['history', 'snapshot', 'diff', 'lishi'] },
-    { id: 'split-editor', label: splitTab.value ? '关闭右侧分屏对比' : '开启右侧分屏对比编辑器', group: '视图布局', keywords: ['split', 'fenping', 'compare'] },
-    { id: 'detach-window', label: '独立窗口弹出当前标签 (多屏对比)', group: '视图布局', disabled: !hasTab, keywords: ['detach', 'popout', 'window', 'duoping'] },
-    { id: 'find-in-db', label: '全库按内容查数据 (Find in Database)', group: '数据检索与对比', badge: '全库搜索', keywords: ['find', 'search', 'data', 'quanku', 'sou'] },
-    { id: 'object-search', label: '全局搜索库表与字段对象', group: '数据检索与对比', keywords: ['object', 'table', 'column', 'duixiang'] },
-    { id: 'whole-db-diff', label: '整库结构对比与一键同步 DDL', group: '建模与同步', badge: '整库同步', keywords: ['schema', 'diff', 'sync', 'zhengku', 'jiegou'] },
-    { id: 'table-schema-diff', label: '单表结构差异对比与同步 DDL', group: '建模与同步', keywords: ['table', 'schema', 'diff'] },
-    { id: 'data-diff', label: '表数据对比与流式增量同步 SQL', group: '数据检索与对比', keywords: ['data diff', 'shuju', 'duibi'] },
-    { id: 'data-transfer', label: '跨库 / 跨引擎数据迁移向导', group: '运维与导入导出', keywords: ['transfer', 'migrate', 'qianyi'] },
-    { id: 'data-dict', label: '导出数据库数据字典 (Word / Excel / PDF / MD)', group: '建模与同步', badge: 'Word/Excel/PDF', keywords: ['dict', 'docx', 'xlsx', 'pdf', 'zidian'] },
-    { id: 'er-diagram', label: 'ER 关系图与正向可视化建模', group: '建模与同步', badge: '正向建模', keywords: ['er', 'erd', 'diagram', 'mermaid', 'plantuml', 'jianmo'] },
-    { id: 'create-table', label: '可视化新建数据表 (7 页签完整设计器)', group: '建模与同步', keywords: ['create table', 'designer', 'jianbiao'] },
-    { id: 'mock-data', label: '仿真测试数据批量生成器 (10 万行级)', group: '运维与导入导出', badge: '造数', keywords: ['mock', 'fake', 'zaoshu', 'ceshi'] },
-    { id: 'backup-wizard', label: '可视化数据库备份 (分表/压缩 .sql.gz)', group: '运维与导入导出', keywords: ['backup', 'dump', 'beifen'] },
-    { id: 'restore-wizard', label: '可视化 SQL 还原与错误明细导入', group: '运维与导入导出', keywords: ['restore', 'import', 'huanyuan'] },
-    { id: 'streaming-import', label: '流式数据导入向导 (CSV / XLSX / JSON / Parquet)', group: '运维与导入导出', keywords: ['csv', 'xlsx', 'parquet', 'json', 'daoru'] },
-    { id: 'automation-tasks', label: '本地批处理与定时自动化任务调度', group: '运维与导入导出', badge: 'Cron', keywords: ['automation', 'cron', 'schedule', 'dingshi', 'renwu'] },
-    { id: 'user-privileges', label: '可视化数据库用户与权限矩阵管理', group: '安全与治理', keywords: ['user', 'grant', 'revoke', 'role', 'quanxian', 'yonghu'] },
-    { id: 'server-monitor', label: '服务器实时监控、锁等待阻塞链与参数变量', group: '运维与导入导出', badge: '监控/锁链', keywords: ['monitor', 'lock', 'qps', 'tps', 'session', 'jiankong'] },
-    { id: 'mongo-studio', label: '打开 MongoDB 文档与聚合管道工作台', group: '多引擎工作台', keywords: ['mongodb', 'nosql', 'aggregate', 'document'] },
-    { id: 'duckdb-studio', label: '打开 DuckDB 本地文件 (Parquet/CSV/JSON) SQL 分析', group: '多引擎工作台', badge: '免建库', keywords: ['duckdb', 'parquet', 'csv', 'local file', 'fenxi'] },
-    { id: 'es-studio', label: '打开 Elasticsearch 索引与 REST 调试工作台', group: '多引擎工作台', keywords: ['elasticsearch', 'es', 'rest', 'index'] },
-    { id: 'new-connection', label: '新建数据库连接 (支持多跳 SSH / 代理 / 云鉴权)', group: '数据源连接', keywords: ['connection', 'ssh', 'proxy', 'lianjie'] },
-    { id: 'data-sources', label: '管理全部数据源与连接配置', group: '数据源连接', shortcut: keymap.getDisplay('openDataSources'), keywords: ['datasource', 'shujuyuan'] },
-    { id: 'import-export-conn', label: '跨电脑导出 / 导入连接包 (.pacer-conn / DBeaver)', group: '数据源连接', keywords: ['pacer-conn', 'dbeaver', 'export', 'import'] },
-    { id: 'cloud-backup', label: '官方账号云端连接备份与多机同步', group: '数据源连接', keywords: ['cloud', 'backup', 'sync', 'yunduan'] },
-    { id: 'mcp-server', label: 'AI MCP 本地服务与安全策略配置', group: '安全与治理', badge: mcpStatus.value?.running ? '运行中' : undefined, keywords: ['mcp', 'agent', 'policy'] },
-    { id: 'local-drivers', label: '本地外置驱动目录管理 (JDBC / ODBC)', group: '安全与治理', keywords: ['driver', 'jdbc', 'odbc', 'qudong'] },
-    { id: 'keymap-config', label: '快捷键方案配置 (DataGrip / IDEA)', group: '视图布局', shortcut: keymap.getDisplay('openKeymap'), keywords: ['keymap', 'shortcut', 'kuaijiejian'] },
-    { id: 'toggle-fullscreen', label: isWindowFullscreen.value ? '退出窗口全屏模式' : '切换窗口全屏模式', group: '视图布局', shortcut: keymap.getDisplay('toggleFullscreen'), keywords: ['fullscreen', 'quanping'] },
-    { id: 'maximize-editor', label: '隐藏全部工具窗口 / 最大化编辑器', group: '视图布局', shortcut: keymap.getDisplay('maximizeEditor'), keywords: ['maximize', 'zen', 'zuidahua'] },
-    { id: 'theme-light', label: '切换外观主题：明亮浅色', group: '视图布局', keywords: ['theme', 'light', 'qianse'] },
-    { id: 'theme-dark', label: '切换外观主题：深邃暗黑', group: '视图布局', keywords: ['theme', 'dark', 'anhei'] },
-    { id: 'theme-eyecare', label: '切换外观主题：清新护眼', group: '视图布局', keywords: ['theme', 'eyecare', 'huyan'] },
-    { id: 'visual-explain-dag', label: '图形化执行计划算子树与火焰图 (Visual Explain)', group: '性能与诊断', keywords: ['explain', 'dag', 'flamegraph', 'zhixingjihua'] },
-    { id: 'find-db-usages', label: '查找跨库对象与脚本引用 (Find Usages)', group: '重构与血缘', shortcut: keymap.getDisplay('findUsages'), keywords: ['usages', 'reference', 'yinyong', 'alt+f7'] },
-    { id: 'sql-generator-ddl', label: '多对象 DDL SQL 生成器 (拓扑排序)', group: '结构与建模', shortcut: keymap.getDisplay('sqlGenerator'), keywords: ['generator', 'ddl', 'export', 'ctrl+alt+g'] },
-    { id: 'session-stream-mgr', label: '控制台独立会话管理与大脚本流式执行', group: '执行与会话', keywords: ['session', 'stream', 'transaction', 'huihua'] },
-    { id: 'clipboard-virtual-grid', label: '剪贴板历史 / 选区对比 / 终端表格转虚拟网格', group: '编辑与效率', shortcut: keymap.getDisplay('clipboardHistory'), keywords: ['clipboard', 'ascii', 'virtual', 'diff', 'jianqieban'] },
-    { id: 'toggle-vim-mode', label: editorVimMode.value ? '关闭编辑器 Vim 模态编辑模式' : '开启编辑器 Vim 模态编辑模式', group: '编辑与效率', keywords: ['vim', 'ideavim', 'modal'] },
-    { id: 'toggle-inlay-hints', label: editorInlayHints.value ? '隐藏 INSERT 行内列名提示标签' : '显示 INSERT 行内列名提示标签', group: '编辑与效率', keywords: ['inlay', 'hints', 'insert'] },
-    { id: 'toggle-split-direction', label: splitEditorDirection.value === 'right' ? '切换编辑器为上下分屏 (Split Down)' : '切换编辑器为左右分屏 (Split Right)', group: '视图布局', keywords: ['split', 'fenping', 'down', 'right'] },
-    { id: 'new-scratch-sql', label: '新建临时草稿 SQL (Scratch File)', group: '文件与草稿', shortcut: keymap.getDisplay('newScratch'), keywords: ['scratch', 'caogao', 'temp'] },
-    { id: 'data-profiling-omni', label: '一键表/结果集数据质量剖析与字段直方图 (Data Profiling)', group: '分析与治理', keywords: ['profile', 'histogram', 'quality', 'pouxi'] },
-    { id: 'federated-sql-omni', label: '跨实例异构数据库联邦 SQL 查询台 (Federated Query)', group: '分析与治理', keywords: ['federated', 'cross', 'join', 'lianbang'] },
-    { id: 'migration-assess-omni', label: '异构数据库迁移语法兼容性评估与改写报告', group: '分析与治理', keywords: ['migration', 'oracle', 'assess', 'qianyi'] },
-    { id: 'serverless-lakehouse-omni', label: 'Serverless (Turso/D1) & 远程 S3/MinIO Parquet 湖仓直查', group: '云与湖仓', keywords: ['turso', 'libsql', 'd1', 'parquet', 's3', 'minio'] },
-  ];
-});
+const commandPaletteActions = computed<CommandPaletteAction[]>(() =>
+  buildAppCommandPaletteActions({
+    hasTab: Boolean(activeTab.value),
+    hasProfile: Boolean(activeProfile.value),
+    hasSplitTab: Boolean(splitTab.value),
+    isWindowFullscreen: isWindowFullscreen.value,
+    mcpRunning: Boolean(mcpStatus.value?.running),
+    editorVimMode: editorVimMode.value,
+    editorInlayHints: editorInlayHints.value,
+    splitEditorDirection: splitEditorDirection.value,
+    getShortcut: (id: string) => keymap.getDisplay(id as any),
+  }),
+);
 
 function handleExecuteCommandPaletteAction(actionId: string) {
   commandPaletteVisible.value = false;
@@ -4361,6 +4113,33 @@ function handleExecuteCommandPaletteAction(actionId: string) {
       break;
     case 'serverless-lakehouse-omni':
       openCompetitorOmniModal('lakehouse');
+      break;
+    case 'sql-notebook':
+      openSqlNotebookFromWorkspace();
+      break;
+    case 'workspace-git':
+      openWorkspaceGitFromWorkspace();
+      break;
+    case 'mpp-lake-stream-doris':
+      openMppLakeStreamFromWorkspace('mpp');
+      break;
+    case 'mpp-lake-stream-cloud':
+      openMppLakeStreamFromWorkspace('cloud');
+      break;
+    case 'mpp-lake-stream-es':
+      openMppLakeStreamFromWorkspace('es');
+      break;
+    case 'mpp-lake-stream-stream':
+      openMppLakeStreamFromWorkspace('stream');
+      break;
+    case 'routine-pl-debugger':
+      openRoutineProfilerModal('debugger');
+      break;
+    case 'parallel-chunked-backup':
+      openBackupRestoreModal(undefined, undefined, 'parallel_backup');
+      break;
+    case 'freeze-inactive-tabs':
+      handleManualFreezeInactiveTabs();
       break;
     case 'user-privileges':
       openUserPrivilegeModal();
@@ -10074,47 +9853,13 @@ function removeCustomSnippet(id: string) {
 const searchItems = computed<SearchEverywhereItem[]>(() => {
   // Strictly lazy: skip building thousands of table/action entries when Search modal is closed.
   if (activeModal.value !== 'search') return [];
-  const items: SearchEverywhereItem[] = [
-    { id: 'act-open-file', category: 'action', label: t('openFile'), detail: '打开本地 Markdown / SQL 文件并检测编码', badge: keymap.getDisplay('openFile') },
-    { id: 'act-open-folder', category: 'action', label: t('openFolder'), detail: '挂载本地目录到文件资源管理器', badge: '文件' },
-    { id: 'act-demo-md', category: 'action', label: t('openDemoMd'), detail: '体验 Markdown 内联 CodeLens 与选中执行 SQL', badge: '示例' },
-    { id: 'act-new-project', category: 'action', label: t('newProject'), detail: '新建多数据源工作区项目（共享统一控制台日志）', badge: '项目' },
-    { id: 'act-dock-files', category: 'action', label: `将本地文件面板移至${filesDockSide.value === 'right' ? '左侧' : '右侧'}`, detail: '自由配置本地文件与脚本停靠在左侧或右侧', badge: '布局' },
-    { id: 'act-locate-file', category: 'action', label: '在文件树中定位当前打开的文件', detail: '自动展开目录树并滚动高亮当前文档', badge: keymap.getDisplay('locateFile') },
-    { id: 'act-new-conn', category: 'action', label: t('newConnection'), detail: '配置 TiDB / MySQL / PostgreSQL / SQLite / Redis 数据源', badge: '数据库' },
-    { id: 'act-open-datasources', category: 'action', label: '数据源与连接配置管理器...', detail: '按快捷键快速打开数据源列表与连接属性设置窗', badge: keymap.getDisplay('openDataSources') },
-    { id: 'act-local-drivers', category: 'action', label: '本地驱动目录管理 (JDBC / ODBC)...', detail: '导入官方 JDBC (.jar) 或选用系统 ODBC 驱动接管本地直连，免等待客户端发版', badge: '驱动' },
-    { id: 'act-ai-mcp', category: 'action', label: 'AI MCP 模式与高危策略...', detail: '启动本地 MCP 服务供 AI 助手安全访问数据库，配置无 WHERE 拦截与只读防线', badge: 'MCP' },
-    { id: 'act-test-all-conn', category: 'action', label: '批量测活当前项目数据源', detail: '并发探测数据源连通性并更新健康状态指示点', badge: '运维' },
-    { id: 'act-create-table', category: 'action', label: '可视化新建数据表...', detail: '零手写 DDL，可视化设计字段、主键、自增与索引并实时预览生成 SQL', badge: '建模' },
-    { id: 'act-object-search', category: 'action', label: '在数据库中全局查找表/字段/Key...', detail: '跨表检索表名、列名、注释与 Redis Key 模式', badge: '搜索' },
-    { id: 'act-schema-diff', category: 'action', label: '表结构对比与同步 DDL...', detail: '对比任意两张表或跨环境差异并生成 ALTER 同步脚本', badge: '比对' },
-    { id: 'act-data-diff', category: 'action', label: '表数据内容对比与同步 SQL...', detail: '按主键比对两表真实数据行差异并生成 INSERT/UPDATE/DELETE 同步脚本', badge: '同步' },
-    { id: 'act-data-transfer', category: 'action', label: '跨库 / 跨引擎数据迁移向导...', detail: '支持 MySQL/PostgreSQL/SQLite 自动方言建表与分批高效迁移数据', badge: '迁移' },
-    { id: 'act-data-dict', category: 'action', label: '生成并导出数据库数据字典...', detail: '批量汇总字段/索引/外键/例程元数据并导出 Markdown / HTML 文档', badge: '文档' },
-    { id: 'act-split-editor', category: 'action', label: '开启 / 关闭双栏分屏编辑器', detail: '同时并排查看或对照编辑两份 SQL 脚本', badge: '分屏' },
-    { id: 'act-er-diagram', category: 'action', label: '查看当前库 ER 关系图谱...', detail: '交互式画布展示数据表关联并支持导出 SVG', badge: 'ER图' },
-    { id: 'act-server-monitor', category: 'action', label: '打开实例服务器监控与会话管理...', detail: '实时监控 QPS/内存/活跃会话，支持安全终止异常查询', badge: '监控' },
-    { id: 'act-import', category: 'action', label: t('importDbeaver'), detail: '扫描本机 DBeaver 或导入 data-sources.json / .dbp / .xml', badge: 'DBeaver' },
-    { id: 'act-new-console', category: 'action', label: t('newConsole'), detail: '新建 SQL 查询控制台标签页', badge: keymap.getDisplay('newConsole') },
-    {
-      id: 'act-gen-explain',
-      category: 'action',
-      label: `生成当前查询执行计划 (${activeExplainMeta.value.dialectLabel})`,
-      detail: '按当前数据源方言生成标准 / ANALYZE / 详细执行计划 SQL',
-      badge: activeExplainMeta.value.dialectLabel,
-    },
-    { id: 'act-format', category: 'action', label: t('formatSql'), detail: '格式化当前控制台 SQL', badge: keymap.getDisplay('formatSql') },
-    { id: 'act-minify-sql', category: 'action', label: '压缩为单行 SQL', detail: '去除换行与注释，适合日志/命令行快速复制粘贴', badge: 'SQL' },
-    { id: 'act-copy-java-sql', category: 'action', label: '复制 SQL 为 Java 代码字符串', detail: '自动转义引号与换行，直接粘贴进 Java/Spring 代码', badge: '代码' },
-    { id: 'act-theme-light', category: 'action', label: `切换主题：${t('themeLight')}`, detail: '清爽明亮的浅色外观与编辑器配色', badge: '主题' },
-    { id: 'act-theme-dark', category: 'action', label: `切换主题：${t('themeDark')}`, detail: '沉稳柔和的深色外观与编辑器配色', badge: '主题' },
-    { id: 'act-theme-eyecare', category: 'action', label: `切换主题：${t('themeEyecare')}`, detail: '柔和护眼纸感配色，适合长时间阅读', badge: '护眼' },
-    { id: 'act-lang', category: 'action', label: `${t('langLabel')} (${getLocaleNativeName(locale.value)})`, detail: '16 languages / 17 locales instant switch', badge: 'i18n' },
-    { id: 'act-encoding', category: 'action', label: t('encodingModalTitle'), detail: '重新解码 GBK/UTF-8 BOM 或转换保存编码', badge: '编码' },
-    { id: 'act-shortcuts', category: 'action', label: '快捷键配置', detail: '自定义修改所有菜单与编辑器快捷键，支持 IDEA / VS Code 预设', badge: keymap.getDisplay('openKeymap') },
-    { id: 'act-live-templates', category: 'action', label: 'SQL 缩写模板配置 (sel + Tab)', detail: '自定义输入缩写按 Tab 展开 SQL，并自动弹出当前库表与字段列表', badge: 'Tab' },
-  ];
+  const items: SearchEverywhereItem[] = buildAppSearchEverywhereBaseActions({
+    t,
+    filesDockSide: filesDockSide.value,
+    dialectLabel: activeExplainMeta.value.dialectLabel,
+    localeNativeName: getLocaleNativeName(locale.value),
+    getShortcut: (id: string) => keymap.getDisplay(id as any),
+  });
 
   const connById = new Map<string, ConnectionProfile>();
   for (const prof of connections.value) {
@@ -10176,7 +9921,10 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
 async function handleSelectSearchItem(item: SearchEverywhereItem) {
   activeModal.value = 'none';
   if (item.category === 'action') {
-    if (item.id === 'act-open-file') await openFileFromDialog();
+    if (item.id === 'act-sql-notebook') openSqlNotebookFromWorkspace();
+    else if (item.id === 'act-workspace-git') openWorkspaceGitFromWorkspace();
+    else if (item.id === 'act-mpp-workbench') openMppLakeStreamFromWorkspace('mpp');
+    else if (item.id === 'act-open-file') await openFileFromDialog();
     else if (item.id === 'act-open-folder') await mountFolderDialog();
     else if (item.id === 'act-demo-md') await openDemoMarkdownHandbook();
     else if (item.id === 'act-new-project') openProjectModal(null);
@@ -11550,6 +11298,27 @@ onBeforeUnmount(() => {
                 <span>本地版本历史与快照 Diff 恢复...</span>
               </button>
               <div class="dropdown-sep" />
+              <button class="dropdown-item" @click="openMenu = null; openSqlNotebookFromWorkspace()">
+                <span>交互式 SQL 笔记本 (多单元链式分析与 HTML 报告)...</span>
+                <span class="shortcut-hint">Notebook</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openWorkspaceGitFromWorkspace()">
+                <span>工作区原生 Git 工具窗 (分支 / DAG / Blame / Diff)...</span>
+                <span class="shortcut-hint">Git</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openMppLakeStreamFromWorkspace('mpp')">
+                <span>数仓 / 云数仓 / ES / Kafka &amp; 时序工作台...</span>
+                <span class="shortcut-hint">4 引擎</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openRoutineProfilerModal('debugger')">
+                <span>存储过程 / 函数断点单步调试器 (Dry-Run 回滚)...</span>
+                <span class="shortcut-hint">Debug</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openBackupRestoreModal(undefined, undefined, 'parallel_backup')">
+                <span>多表并行分块压缩备份 (.pacer-bk) 与单表秒级恢复...</span>
+                <span class="shortcut-hint">并行备份</span>
+              </button>
+              <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; openMultiEngineStudio('mongodb')">
                 <span>MongoDB 文档与聚合管道工作台</span>
               </button>
@@ -11813,6 +11582,36 @@ onBeforeUnmount(() => {
           >
             <IdeIcon name="stop" :size="12" />
             <span style="font-family: var(--font-mono)">{{ (queryElapsedMs / 1000).toFixed(1) }}s</span>
+          </button>
+
+          <span class="oi-toolbar-sep" />
+
+          <button
+            type="button"
+            class="oi-icon-btn md"
+            title="打开交互式 SQL 笔记本 (多单元链式分析与图表)"
+            aria-label="交互式 SQL 笔记本"
+            @click="openSqlNotebookFromWorkspace"
+          >
+            <IdeIcon name="file-md" :size="15" />
+          </button>
+          <button
+            type="button"
+            class="oi-icon-btn md"
+            title="打开工作区原生 Git 工具窗 (分支 / SVG 历史图 / SQL Blame / Diff)"
+            aria-label="工作区 Git 工具窗"
+            @click="openWorkspaceGitFromWorkspace"
+          >
+            <IdeIcon name="history" :size="15" />
+          </button>
+          <button
+            type="button"
+            class="oi-icon-btn md"
+            title="打开 MPP 数仓 / 云数仓 / Elasticsearch / Kafka & 时序工作台"
+            aria-label="数仓与流式工作台"
+            @click="openMppLakeStreamFromWorkspace('mpp')"
+          >
+            <IdeIcon name="database" :size="15" />
           </button>
         </div>
       </div>
@@ -13996,6 +13795,16 @@ onBeforeUnmount(() => {
         <span class="status-msg" :class="{ error: statusIsError }" :title="statusMessage">
           {{ busy ? '正在执行... ' : '' }}{{ statusMessage }}
         </span>
+        <button
+          v-if="ultimateWorkspace.frozenResultTabCount.value > 0"
+          type="button"
+          class="pill pill-neutral"
+          style="margin-left: 8px; border: none; cursor: pointer"
+          title="非活跃结果页已自动冻结以降低内存占用（点击立即重新整理离屏缓存）"
+          @click="handleManualFreezeInactiveTabs"
+        >
+          已冻结 {{ ultimateWorkspace.frozenResultTabCount.value }} 离屏页
+        </button>
       </div>
 
       <div v-if="activeTab" class="status-right">
@@ -14506,6 +14315,42 @@ onBeforeUnmount(() => {
       @notify="(msg, lvl) => setStatus(msg, lvl === 'error')"
       @open-sql-in-console="(p) => { competitorOmniVisible = false; handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || ''); }"
       @open-virtual-result-tab="(p) => { competitorOmniVisible = false; handleOpenVirtualResultTab(p); }"
+    />
+
+    <!-- ==================== v0.10.26 Ultimate Parity Modals (100% Static Imports) ==================== -->
+    <SqlNotebookModal
+      :visible="ultimateWorkspace.sqlNotebookVisible.value"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :initial-profile-id="ultimateWorkspace.sqlNotebookProfileId.value"
+      :initial-db-name="ultimateWorkspace.sqlNotebookDbName.value"
+      :initial-sql="ultimateWorkspace.sqlNotebookInitialSql.value"
+      @close="ultimateWorkspace.sqlNotebookVisible.value = false"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+      @open-sql-in-console="(p) => { ultimateWorkspace.sqlNotebookVisible.value = false; handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || ''); }"
+      @open-virtual-result-tab="(p) => { ultimateWorkspace.sqlNotebookVisible.value = false; handleOpenVirtualResultTab(p); }"
+    />
+
+    <WorkspaceGitModal
+      :visible="ultimateWorkspace.workspaceGitVisible.value"
+      :workspace-path="ultimateWorkspace.workspaceGitPath.value"
+      :active-file-path="ultimateWorkspace.workspaceGitActiveFile.value"
+      @close="ultimateWorkspace.workspaceGitVisible.value = false"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+      @open-file="(fp) => void openLocalFileByPath(fp)"
+    />
+
+    <MppLakeStreamModal
+      :visible="ultimateWorkspace.mppLakeStreamVisible.value"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :initial-profile-id="ultimateWorkspace.mppLakeStreamProfileId.value"
+      :initial-db-name="ultimateWorkspace.mppLakeStreamDbName.value"
+      :initial-tab="ultimateWorkspace.mppLakeStreamTab.value"
+      @close="ultimateWorkspace.mppLakeStreamVisible.value = false"
+      @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+      @open-sql-in-console="(p) => { ultimateWorkspace.mppLakeStreamVisible.value = false; handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || ''); }"
+      @open-virtual-result-tab="(p) => { ultimateWorkspace.mppLakeStreamVisible.value = false; handleOpenVirtualResultTab(p); }"
     />
 
     <!-- ==================== v0.10.23 Competitive Parity Modals ==================== -->

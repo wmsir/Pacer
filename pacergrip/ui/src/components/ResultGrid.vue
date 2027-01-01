@@ -17,6 +17,12 @@ import QueryHistoryPanel from './QueryHistoryPanel.vue';
 import ResultCompareModal from './ResultCompareModal.vue';
 import VirtualFkDictModal from './VirtualFkDictModal.vue';
 import GeoPreviewSvg, { type MultiGeoFeatureProp } from './GeoPreviewSvg.vue';
+import RelatedRowsMasterDetailPane from './grid/RelatedRowsMasterDetailPane.vue';
+import PinnedResultDiffModal from './grid/PinnedResultDiffModal.vue';
+import {
+  createPinnedResultSnapshot,
+  type PinnedResultSnapshot,
+} from '../utils/pinnedResultDiffTools';
 import { useGridEditStore } from '../stores/gridEditStore';
 import {
   executeSql,
@@ -30,6 +36,7 @@ import {
   type QueryChunk,
   type QueryHistoryEntry,
   type QuerySummary,
+  type RelatedRowsLinkResultDto,
   type ScriptAnalysis,
   type WorkspaceProject,
 } from '../api/ipc';
@@ -201,6 +208,8 @@ export interface ResultTabItem {
   errorSourceTabId?: string;
   errorFrom?: number;
   errorTo?: number;
+  frozenAt?: number | null;
+  shedRowCount?: number;
 }
 
 export interface ConsoleLogEntry {
@@ -386,15 +395,60 @@ const newCfScope = ref<'cell' | 'row'>('cell');
 const newCfColor = ref<ConditionalFormatColor>('amber');
 
 const masterDetailOpen = ref(false);
-const masterDetailSelectedRelKey = ref('');
-const masterDetailLoading = ref(false);
-const masterDetailError = ref<string | null>(null);
-const masterDetailColumns = ref<string[]>([]);
-const masterDetailRows = ref<Record<string, unknown>[]>([]);
-const masterDetailDurationMs = ref(0);
-const masterDetailLastSql = ref('');
-let masterDetailReqSeq = 0;
-let masterDetailDebounceTimer: number | null = null;
+const masterDetailDirection = ref<'both' | 'parents' | 'children'>('both');
+const pinnedSnapshots = ref<PinnedResultSnapshot[]>([]);
+const showPinnedDiffModal = ref(false);
+const selectedPinnedDiffId = ref<string | null>(null);
+
+function pinCurrentResultSnapshot() {
+  const res = currentResult.value;
+  if (!res || res.columns.length === 0) {
+    emit('notify', '当前结果集为空，无法钉住快照', 'warn');
+    return;
+  }
+  const snap = createPinnedResultSnapshot({
+    label: `${res.sourceTable || res.title} #${pinnedSnapshots.value.length + 1}`,
+    sourceTabId: res.id,
+    sourceTable: res.sourceTable,
+    columns: res.columns,
+    rows: res.rows,
+    primaryKeys: res.primaryKeys,
+  });
+  pinnedSnapshots.value = [snap, ...pinnedSnapshots.value].slice(0, 12);
+  selectedPinnedDiffId.value = snap.id;
+  emit('notify', `已钉住结果快照「${snap.label}」（${snap.rowCount} 行），重新查询后可点击「快照对比」逐格比对`, 'info');
+}
+
+function openPinnedResultDiffModal() {
+  if (pinnedSnapshots.value.length === 0) {
+    emit('notify', '请先点击「钉住结果」捕获至少一份基线快照', 'warn');
+    return;
+  }
+  showPinnedDiffModal.value = true;
+}
+
+function deletePinnedSnapshot(snapshotId: string) {
+  pinnedSnapshots.value = pinnedSnapshots.value.filter((s) => s.id !== snapshotId);
+  if (selectedPinnedDiffId.value === snapshotId) {
+    selectedPinnedDiffId.value = pinnedSnapshots.value[0]?.id ?? null;
+  }
+}
+
+function handleOpenRelatedDrillLinkAsTab(link: RelatedRowsLinkResultDto) {
+  const res = currentResult.value;
+  if (!res) return;
+  emit(
+    'jump-foreign-key',
+    res,
+    {
+      name: link.constraintName || `related_${link.targetTable}`,
+      columnName: link.sourceColumn,
+      referencedTable: link.targetTable,
+      referencedColumn: link.targetColumn,
+    },
+    link.matchValue,
+  );
+}
 
 function reloadVirtualFkAndDicts() {
   virtualFkRules.value = loadVirtualFkRules();
@@ -1104,20 +1158,6 @@ const childRelations = computed<ChildTableRelation[]>(() => {
   );
 });
 
-function childRelKey(rel: ChildTableRelation): string {
-  return `${rel.childTable}|${rel.childColumn}|${rel.masterColumn}`;
-}
-
-const activeChildRelation = computed<ChildTableRelation | null>(() => {
-  const list = childRelations.value;
-  if (list.length === 0) return null;
-  if (masterDetailSelectedRelKey.value) {
-    const matched = list.find((r) => childRelKey(r) === masterDetailSelectedRelKey.value);
-    if (matched) return matched;
-  }
-  return list[0];
-});
-
 const activeMasterRowObj = computed<Record<string, unknown> | null>(() => {
   const res = currentResult.value;
   if (!res) return null;
@@ -1130,161 +1170,28 @@ const activeMasterRowObj = computed<Record<string, unknown> | null>(() => {
   return mods ? { ...orig, ...mods } : orig;
 });
 
-const activeMasterJoinValue = computed<unknown>(() => {
-  const rel = activeChildRelation.value;
-  const row = activeMasterRowObj.value;
-  if (!rel || !row) return undefined;
-  if (Object.prototype.hasOwnProperty.call(row, rel.masterColumn)) {
-    return row[rel.masterColumn];
-  }
-  const keyLower = rel.masterColumn.toLowerCase();
-  const actualKey = Object.keys(row).find((k) => k.toLowerCase() === keyLower);
-  return actualKey ? row[actualKey] : undefined;
-});
-
-async function runMasterDetailQueryNow() {
-  const res = currentResult.value;
-  const rel = activeChildRelation.value;
-  if (!masterDetailOpen.value || !res || !rel) return;
-
-  const masterVal = activeMasterJoinValue.value;
-  if (masterVal === null || masterVal === undefined) {
-    masterDetailLoading.value = false;
-    masterDetailColumns.value = [];
-    masterDetailRows.value = [];
-    masterDetailError.value = `当前主表记录的关联列 [${rel.masterColumn}] 为空（NULL 或未包含在结果列中）`;
-    return;
-  }
-
-  const qChildCol = quoteIdentifier(rel.childColumn, res.engineKey);
-  const whereClause = `${qChildCol} = ${formatSqlLiteral(masterVal)}`;
-  const sql = buildTablePageQuerySql({
-    dbName: res.dbName || undefined,
-    tableName: rel.childTable,
-    engineKey: res.engineKey,
-    whereClause,
-    limit: 100,
-    offset: 0,
-  });
-
-  masterDetailLastSql.value = sql;
-  masterDetailReqSeq += 1;
-  const mySeq = masterDetailReqSeq;
-  masterDetailLoading.value = true;
-  masterDetailError.value = null;
-
-  try {
-    const collectedRows: Record<string, unknown>[] = [];
-    let cols: string[] = [];
-    const summary = await executeSql(
-      res.profileId,
-      res.dbName || null,
-      sql,
-      100,
-      (chunk: QueryChunk) => {
-        if (mySeq !== masterDetailReqSeq) return;
-        if (cols.length === 0 && chunk.columns?.length) cols = chunk.columns;
-        if (chunk.rows?.length && collectedRows.length < 100) {
-          collectedRows.push(...chunk.rows.slice(0, 100 - collectedRows.length));
-        }
-      },
-      undefined,
-      15,
-      true,
-    );
-    if (mySeq !== masterDetailReqSeq) return;
-    masterDetailDurationMs.value = summary.durationMs;
-    if (!summary.success) {
-      masterDetailColumns.value = [];
-      masterDetailRows.value = [];
-      masterDetailError.value = summary.errorMessage || `查询子表 ${rel.childTable} 失败`;
-      return;
-    }
-    masterDetailColumns.value = cols;
-    masterDetailRows.value = collectedRows;
-  } catch (err) {
-    if (mySeq !== masterDetailReqSeq) return;
-    masterDetailColumns.value = [];
-    masterDetailRows.value = [];
-    masterDetailError.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    if (mySeq === masterDetailReqSeq) {
-      masterDetailLoading.value = false;
-    }
-  }
-}
-
-function scheduleMasterDetailReload(immediate = false) {
-  if (masterDetailDebounceTimer !== null) {
-    window.clearTimeout(masterDetailDebounceTimer);
-    masterDetailDebounceTimer = null;
-  }
-  if (!masterDetailOpen.value) return;
-  if (immediate) {
-    void runMasterDetailQueryNow();
-    return;
-  }
-  masterDetailDebounceTimer = window.setTimeout(() => {
-    masterDetailDebounceTimer = null;
-    void runMasterDetailQueryNow();
-  }, 120);
-}
-
-function openMasterDetailPanel() {
+function openMasterDetailPanel(direction: 'both' | 'parents' | 'children' = 'both') {
+  masterDetailDirection.value = direction;
   masterDetailOpen.value = true;
   chartMode.value = false;
   pivotMode.value = false;
   visualExplainMode.value = false;
-  scheduleMasterDetailReload(true);
 }
 
 function toggleMasterDetailPanel() {
   if (masterDetailOpen.value) {
     masterDetailOpen.value = false;
   } else {
-    openMasterDetailPanel();
+    openMasterDetailPanel('both');
   }
 }
 
-function selectChildRelationTab(rel: ChildTableRelation) {
-  masterDetailSelectedRelKey.value = childRelKey(rel);
-  scheduleMasterDetailReload(true);
+function openRelatedDrillPaneFromNav() {
+  selectedIsInserted.value = false;
+  selectedRowOrigIdx.value = relatedNavMenu.origIdx;
+  relatedNavMenu.visible = false;
+  openMasterDetailPanel('both');
 }
-
-function openActiveChildAsFullTab() {
-  const res = currentResult.value;
-  const rel = activeChildRelation.value;
-  const val = activeMasterJoinValue.value;
-  if (!res || !rel) return;
-  if (val === null || val === undefined) {
-    emit('notify', `主表列 [${rel.masterColumn}] 当前值为 NULL，无法跳转到子表`, 'warn');
-    return;
-  }
-  emit(
-    'jump-foreign-key',
-    res,
-    {
-      name: `master_detail_${rel.childTable}`,
-      columnName: rel.masterColumn,
-      referencedTable: rel.childTable,
-      referencedColumn: rel.childColumn,
-    },
-    val,
-  );
-}
-
-watch(
-  () => [
-    masterDetailOpen.value,
-    currentResult.value?.id,
-    selectedRowOrigIdx.value,
-    activeChildRelation.value ? childRelKey(activeChildRelation.value) : '',
-  ],
-  ([isOpen]) => {
-    if (!isOpen) return;
-    scheduleMasterDetailReload(false);
-  },
-);
 
 const isCurrentExplain = computed(() => {
   const res = currentResult.value;
@@ -3273,7 +3180,6 @@ watch(
       newCfCol.value = cols[0] ?? '';
     }
     sortSpecs.value = [];
-    masterDetailSelectedRelKey.value = '';
   },
 );
 
@@ -4731,10 +4637,6 @@ onBeforeUnmount(() => {
     window.clearTimeout(savedFlashTimer);
     savedFlashTimer = null;
   }
-  if (masterDetailDebounceTimer !== null) {
-    window.clearTimeout(masterDetailDebounceTimer);
-    masterDetailDebounceTimer = null;
-  }
   window.removeEventListener('mouseup', finishGlobalGridDrags);
   window.removeEventListener('keydown', handleWindowKeydown);
   window.removeEventListener(VIRTUAL_FK_DICT_UPDATED_EVENT, reloadVirtualFkAndDicts);
@@ -5878,11 +5780,10 @@ function executeRelatedNavTarget(target: RelatedNavigationTarget, forceOpenNewTa
     return;
   }
 
-  // Child table navigation: compatible with existing Master-Detail split panel + optional new tab
+  // Child table navigation: open extracted Master-Detail split panel + optional new tab
   selectedIsInserted.value = false;
   selectedRowOrigIdx.value = relatedNavMenu.origIdx;
-  masterDetailSelectedRelKey.value = `${target.targetTable}|${target.targetColumn}|${target.sourceColumn}`;
-  openMasterDetailPanel();
+  openMasterDetailPanel('children');
   if (forceOpenNewTab) {
     emit(
       'jump-foreign-key',
@@ -6895,10 +6796,26 @@ function dismissAllGridPopups() {
               <button
                 class="icon-btn compact"
                 :class="{ active: masterDetailOpen }"
-                title="打开底部主从关联子表联动面板 (Ctrl+Down)，选中主表行自动加载关联子表"
+                title="打开底部主从关联父子表联动面板 (F4 / Ctrl+Down)，点击主表行自动联动刷新父子关联记录"
                 @click="toggleMasterDetailPanel"
               >
                 子表联动{{ childRelations.length > 0 ? ` (${childRelations.length})` : '' }}
+              </button>
+              <button
+                class="icon-btn compact"
+                title="钉住当前结果集为不可变基线快照，便于后续执行后逐格差异对比"
+                @click="pinCurrentResultSnapshot"
+              >
+                钉住结果{{ pinnedSnapshots.length > 0 ? ` (${pinnedSnapshots.length})` : '' }}
+              </button>
+              <button
+                v-if="pinnedSnapshots.length > 0"
+                class="icon-btn compact"
+                :class="{ active: showPinnedDiffModal }"
+                title="将已钉住的结果快照与当前结果集进行并排单元格级 Diff"
+                @click="openPinnedResultDiffModal"
+              >
+                快照对比
               </button>
               <button
                 class="icon-btn compact"
@@ -8704,122 +8621,22 @@ function dismissAllGridPopups() {
               </table>
             </div>
 
-            <!-- Master-Detail Linked Sub-Table Split Panel -->
-            <div v-if="masterDetailOpen" class="master-detail-panel" aria-label="主从关联子表联动面板">
-              <div class="md-header">
-                <div class="md-title-group">
-                  <span class="pill pill-accent">主从子表</span>
-                  <span v-if="activeChildRelation" class="md-join-desc" :title="masterDetailLastSql">
-                    {{ effectiveTargetTable || currentResult.sourceTable || '主表' }}.{{ activeChildRelation.masterColumn }}
-                    =
-                    <code>{{ formatCell(activeMasterJoinValue) }}</code>
-                  </span>
-                  <div v-if="childRelations.length > 0" class="md-child-tabs">
-                    <button
-                      v-for="rel in childRelations"
-                      :key="childRelKey(rel)"
-                      type="button"
-                      class="md-child-tab"
-                      :class="{ active: activeChildRelation && childRelKey(activeChildRelation) === childRelKey(rel) }"
-                      :title="`${rel.childTable}.${rel.childColumn} -> ${rel.masterColumn} (${rel.origin})`"
-                      @click="selectChildRelationTab(rel)"
-                    >
-                      <span>{{ rel.childTable }}</span>
-                      <span class="md-child-col">({{ rel.childColumn }})</span>
-                      <span class="md-origin-tag" :class="`orig-${rel.origin}`">
-                        {{ rel.origin === 'physical' ? '物理' : rel.origin === 'virtual' ? '虚拟' : '约定' }}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-                <div class="md-actions">
-                  <span v-if="activeChildRelation && !masterDetailLoading && !masterDetailError" class="md-stats">
-                    {{ masterDetailRows.length }} 行 · {{ masterDetailDurationMs }} ms
-                  </span>
-                  <button
-                    v-if="activeChildRelation"
-                    type="button"
-                    class="btn btn-sm"
-                    :disabled="masterDetailLoading"
-                    @click="scheduleMasterDetailReload(true)"
-                  >
-                    刷新
-                  </button>
-                  <button
-                    v-if="activeChildRelation"
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    title="在独立完整结果页打开当前关联子表（支持分页与在线编辑）"
-                    @click="openActiveChildAsFullTab"
-                  >
-                    完整结果页打开
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    title="配置自定义虚拟外键以建立或修正主从表关联"
-                    @click="openVirtualFkModal"
-                  >
-                    管理虚拟外键
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-btn compact"
-                    title="关闭主从子表联动面板"
-                    @click="masterDetailOpen = false"
-                  >
-                    ×
-                  </button>
-                </div>
-              </div>
-              <div class="md-body">
-                <div v-if="childRelations.length === 0" class="md-state">
-                  <span>
-                    未发现指向当前表「{{ effectiveTargetTable || currentResult.sourceTable || '未识别目标表' }}」的物理外键、虚拟外键或约定子表。
-                  </span>
-                  <button type="button" class="btn btn-sm btn-primary" @click="openVirtualFkModal">
-                    配置虚拟外键关联
-                  </button>
-                </div>
-                <div v-else-if="masterDetailLoading" class="md-state">
-                  正在查询子表 {{ activeChildRelation?.childTable }} ...
-                </div>
-                <div v-else-if="masterDetailError" class="md-state is-error">
-                  <span>{{ masterDetailError }}</span>
-                  <button type="button" class="btn btn-sm" @click="openVirtualFkModal">
-                    调整虚拟外键
-                  </button>
-                </div>
-                <div v-else-if="masterDetailRows.length === 0" class="md-state">
-                  子表 {{ activeChildRelation?.childTable }} 暂无匹配记录（0 行）
-                </div>
-                <div v-else class="md-table-scroll">
-                  <table class="dg-grid md-table">
-                    <thead>
-                      <tr>
-                        <th class="row-num">#</th>
-                        <th v-for="col in masterDetailColumns" :key="`mdh-${col}`">{{ col }}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="(mrow, mIdx) in masterDetailRows" :key="`mdr-${mIdx}`">
-                        <td class="row-num">{{ mIdx + 1 }}</td>
-                        <td
-                          v-for="col in masterDetailColumns"
-                          :key="`mdc-${mIdx}-${col}`"
-                          :class="{ 'num-cell': isNumeric(mrow[col]) }"
-                        >
-                          <span v-if="mrow[col] === null || mrow[col] === undefined" class="null-pill">
-                            &lt;NULL&gt;
-                          </span>
-                          <span v-else>{{ formatCell(mrow[col]) }}</span>
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
+            <!-- Master-Detail Related Rows FK Drill-Down Split Panel (Static Extracted Component) -->
+            <RelatedRowsMasterDetailPane
+              :visible="masterDetailOpen"
+              :profile-id="currentResult.profileId"
+              :db-name="currentResult.dbName"
+              :table-name="effectiveTargetTable || currentResult.sourceTable || ''"
+              :engine-key="currentResult.engineKey"
+              :master-row="activeMasterRowObj"
+              :master-row-index="selectedRowOrigIdx"
+              :virtual-fk-rules="virtualFkRules"
+              :initial-direction="masterDetailDirection"
+              @close="masterDetailOpen = false"
+              @open-virtual-fk-modal="openVirtualFkModal"
+              @open-link-as-tab="handleOpenRelatedDrillLinkAsTab"
+              @notify="(m, l) => emit('notify', m, l)"
+            />
             </div>
 
             <!-- Interactive Value Viewer & Long-Text Editor -->
@@ -10085,10 +9902,21 @@ function dismissAllGridPopups() {
         class="dropdown-item"
         @click="
           cellCtxMenu.visible = false;
-          openMasterDetailPanel();
+          openMasterDetailPanel('both');
         "
       >
-        <span>查看关联子表 (Master-Detail · Ctrl+↓)</span>
+        <span>查看关联子表 (Master-Detail · Ctrl+↓ / F4 双向钻取)</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="dropdown-item"
+        @click="
+          cellCtxMenu.visible = false;
+          pinCurrentResultSnapshot();
+        "
+      >
+        <span>钉住当前结果集为快照</span>
       </button>
       <template v-if="currentResult.sourceTable">
         <div class="dropdown-sep" />
@@ -10762,6 +10590,20 @@ function dismissAllGridPopups() {
       @notify="(m, l) => emit('notify', m, l)"
     />
 
+    <!-- Pinned Result Snapshot Side-by-Side Cell Diff Modal (Static Extracted Component) -->
+    <PinnedResultDiffModal
+      v-if="currentResult"
+      :visible="showPinnedDiffModal"
+      :snapshots="pinnedSnapshots"
+      :initial-snapshot-id="selectedPinnedDiffId"
+      :current-label="currentResult.sourceTable || currentResult.title"
+      :current-columns="currentResult.columns"
+      :current-rows="currentResult.rows"
+      @close="showPinnedDiffModal = false"
+      @delete-snapshot="deletePinnedSnapshot"
+      @notify="(m, l) => emit('notify', m, l)"
+    />
+
     <!-- Whole-Page / Range Batch Column Edit Modal -->
     <BatchColumnEditModal
       v-if="currentResult"
@@ -10949,6 +10791,13 @@ function dismissAllGridPopups() {
       </div>
 
       <div class="rn-footer">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          @click="openRelatedDrillPaneFromNav"
+        >
+          在底部主从分屏钻取双向关联 (F4)
+        </button>
         <button
           type="button"
           class="btn btn-sm"
@@ -11865,80 +11714,6 @@ th:hover .col-drag-handle {
   padding: 4px 8px;
 }
 
-/* Master-Detail Linked Sub-Table Split Panel */
-.master-detail-panel {
-  height: 220px;
-  min-height: 150px;
-  max-height: 46%;
-  display: flex;
-  flex-direction: column;
-  border-top: 2px solid var(--accent);
-  background: var(--bg-elevated);
-  flex-shrink: 0;
-}
-
-.md-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-chrome);
-}
-
-.md-title-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.md-join-desc {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-}
-
-.md-join-desc code {
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.md-child-tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-
-.md-child-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg-control);
-  color: var(--text-primary);
-  font-size: 11px;
-  padding: 2px 7px;
-  cursor: pointer;
-}
-
-.md-child-tab.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.md-child-col {
-  font-family: var(--font-mono);
-  opacity: 0.78;
-}
-
 .md-origin-tag {
   font-size: 9.5px;
   padding: 0 4px;
@@ -11950,53 +11725,6 @@ th:hover .col-drag-handle {
 .md-origin-tag.orig-physical { color: var(--dev); }
 .md-origin-tag.orig-virtual { color: var(--accent); }
 .md-origin-tag.orig-convention { color: var(--test); }
-
-.md-actions {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.md-stats {
-  font-size: 11px;
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-}
-
-.md-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--bg-editor);
-}
-
-.md-state {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 12px 16px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.md-state.is-error {
-  color: var(--prod);
-}
-
-.md-table-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-
-.md-table {
-  width: 100%;
-}
 
 /* ==================== DataGrip Pro v3: Clause Autocomplete, Ctrl+F12, F4 Related, FK Float, Extractors ==================== */
 .clause-ac-wrap {

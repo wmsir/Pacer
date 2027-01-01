@@ -85,6 +85,11 @@ const routes = [
         component: () => import('../views/DataQuery.vue')
       },
       {
+        path: 'sql-notebook',
+        name: 'SqlNotebookWorkspace',
+        component: () => import('../views/SqlNotebookWorkspace.vue')
+      },
+      {
         path: 'query-access',
         name: 'QueryAccessManage',
         component: () => import('../views/QueryAccessManage.vue')
@@ -343,12 +348,14 @@ router.beforeEach(async (to, _from, next) => {
     const hasRoutePermission =
       requiredPermissionPath === '/data-archiving'
         ? userStore.hasPermission('/data-archiving') || userStore.hasPermission('/data-export')
-        : requiredPermissionPath === '/enterprise-ops'
-          ? userStore.hasPermission('/enterprise-ops') ||
-            userStore.hasPermission('/schema-compare') ||
-            userStore.hasPermission('/data-masking') ||
-            userStore.hasPermission('/audit-dashboard')
-          : userStore.hasPermission(requiredPermissionPath)
+        : requiredPermissionPath === '/sql-notebook'
+          ? userStore.hasPermission('/sql-notebook') || userStore.hasPermission('/data-query')
+          : requiredPermissionPath === '/enterprise-ops'
+            ? userStore.hasPermission('/enterprise-ops') ||
+              userStore.hasPermission('/schema-compare') ||
+              userStore.hasPermission('/data-masking') ||
+              userStore.hasPermission('/audit-dashboard')
+            : userStore.hasPermission(requiredPermissionPath)
 
     if (!hasRoutePermission) {
       ElMessage.warning({

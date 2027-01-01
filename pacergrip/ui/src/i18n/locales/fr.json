@@ -193,7 +193,17 @@
     "copySelectedNotice": "{count} lignes sélectionnées copiées ({format})",
     "copyAllNotice": "Toutes les {count} lignes copiées ({format})",
     "langLabel": "Langue de l'interface",
-    "langAuto": "Suivre le système"
+    "langAuto": "Suivre le système",
+    "sqlNotebookTitle": "Carnet SQL interactif",
+    "workspaceGitTitle": "Fenêtre Git de l espace",
+    "mppLakeStreamTitle": "Studio Entrepôt, Recherche & Flux",
+    "relatedRowsDrillDown": "Lignes associées (F4)",
+    "pinResultSnapshot": "Épingler le résultat",
+    "pinnedResultDiff": "Diff d instantané",
+    "payloadAutoInspector": "Décodeur de charge utile",
+    "plStepDebugger": "Débogueur pas à pas PL",
+    "parallelChunkedBackup": "Sauvegarde parallèle par blocs",
+    "trayDaemonCatchUp": "Barre système et rattrapage"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Fonctions / Procédures / Déclencheurs",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Sync d'audit désactivée",
     "未启用自动锁屏": "Verrouillage auto désactivé",
     "企业集中管控": "Géré par l'entreprise",
-    "单机自由模式": "Mode autonome"
+    "单机自由模式": "Mode autonome",
+    "钉住结果": "Épingler le résultat",
+    "快照对比": "Diff d instantané",
+    "载荷解码": "Décodeur de charge utile",
+    "断点单步调试": "Débogueur pas à pas PL",
+    "交互式 SQL 笔记本": "Carnet SQL interactif",
+    "工作区 Git 工具窗": "Fenêtre Git de l espace",
+    "多表并行分块备份 (.pacer-bk)": "Sauvegarde parallèle par blocs",
+    "关联行钻取 F4": "Lignes associées (F4)"
   }
 }

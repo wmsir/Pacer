@@ -70,7 +70,7 @@ class _NetworkDiagnosticsScreenState extends State<NetworkDiagnosticsScreen> {
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF10B981).withOpacity(0.2),
+                          color: const Color(0xFF10B981).withValues(alpha: 0.2),
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(color: const Color(0xFF10B981)),
                         ),
@@ -167,7 +167,7 @@ class _NetworkDiagnosticsScreenState extends State<NetworkDiagnosticsScreen> {
                       Container(
                         padding: const EdgeInsets.all(8),
                         decoration: BoxDecoration(
-                          color: (isCurrent ? PacerTheme.primaryBlue : const Color(0xFF64748B)).withOpacity(0.1),
+                          color: (isCurrent ? PacerTheme.primaryBlue : const Color(0xFF64748B)).withValues(alpha: 0.1),
                           shape: BoxShape.circle,
                         ),
                         child: Icon(

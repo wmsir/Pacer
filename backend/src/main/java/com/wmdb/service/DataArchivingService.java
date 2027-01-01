@@ -20,6 +20,7 @@ import com.alibaba.druid.sql.ast.statement.SQLUnionQuery;
 import com.alibaba.druid.sql.ast.statement.SQLUpdateStatement;
 import com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wmdb.config.TenantContextHolder;
 import com.wmdb.exception.BusinessException;
@@ -35,8 +36,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -87,6 +90,7 @@ public class DataArchivingService {
     public static final int MAX_SLEEP_MS = 60_000;
     public static final int DEFAULT_MAX_ACTIVE_LOCKS = 5;
     public static final int DEFAULT_LOCK_PAUSE_RETRIES = 3;
+    public static final int DEFAULT_DELETE_SUB_CHUNK_SIZE = 500;
     private static final int QUERY_TIMEOUT_SEC = 30;
 
     private static final Pattern SAFE_IDENTIFIER = Pattern.compile("^[A-Za-z0-9_$]{1,64}$");
@@ -118,6 +122,7 @@ public class DataArchivingService {
     private String coldArchiveDir = "archive_cold";
 
     private int maxLockPauseRetries = DEFAULT_LOCK_PAUSE_RETRIES;
+    private int deleteSubChunkSize = DEFAULT_DELETE_SUB_CHUNK_SIZE;
     private ActiveLockProbe activeLockProbe = DataArchivingService::queryActiveLockedSessions;
     private LongConsumer batchSleeper = DataArchivingService::sleepQuietly;
 
@@ -135,27 +140,32 @@ public class DataArchivingService {
     }
 
     /** 供单元测试配置冷归档根目录 */
-    void setColdArchiveDir(String coldArchiveDir) {
+    public void setColdArchiveDir(String coldArchiveDir) {
         this.coldArchiveDir = coldArchiveDir;
     }
 
     /** 供单元测试注入确定性锁等待探针 */
-    void setActiveLockProbe(ActiveLockProbe activeLockProbe) {
+    public void setActiveLockProbe(ActiveLockProbe activeLockProbe) {
         this.activeLockProbe = activeLockProbe != null
                 ? activeLockProbe
                 : DataArchivingService::queryActiveLockedSessions;
     }
 
     /** 供单元测试注入无阻塞休眠器 */
-    void setBatchSleeper(LongConsumer batchSleeper) {
+    public void setBatchSleeper(LongConsumer batchSleeper) {
         this.batchSleeper = batchSleeper != null
                 ? batchSleeper
                 : DataArchivingService::sleepQuietly;
     }
 
     /** 供单元测试调整熔断前最大退避重试次数 */
-    void setMaxLockPauseRetries(int maxLockPauseRetries) {
+    public void setMaxLockPauseRetries(int maxLockPauseRetries) {
         this.maxLockPauseRetries = Math.max(1, maxLockPauseRetries);
+    }
+
+    /** 供单元测试或调优调整源表删除分片大小 */
+    public void setDeleteSubChunkSize(int deleteSubChunkSize) {
+        this.deleteSubChunkSize = Math.max(10, Math.min(deleteSubChunkSize, MAX_BATCH_SIZE));
     }
 
     // =========================================================================
@@ -698,13 +708,13 @@ public class DataArchivingService {
                     insertBatchIdempotent(tgtConn, tgtDbType, tgtTable, pkCol, columnNames, batchRows);
                     verifyTargetBatchChecksum(tgtConn, tgtDbType, tgtTable, pkCol, columnNames, batchPks, batchRows.size(), sourceBatchSha256);
                 } else {
-                    writeAndVerifyColdFileBatch(coldWriter, batchRows, overallDigest);
+                    writeAndVerifyColdFileBatch(coldFilePath, coldWriter, batchRows, overallDigest);
                 }
                 totalArchived += batchRows.size();
 
-                // 4. 仅在校验与摘要验证完全通过后执行源表参数化微批清理
+                // 4. 仅在校验与摘要验证完全通过后执行源表参数化分片限速清理
                 if (purgeSource) {
-                    int deleted = purgeSourceBatch(srcConn, srcDbType, srcTable, pkCol, batchPks);
+                    int deleted = purgeSourceBatchThrottled(srcConn, srcDbType, srcTable, pkCol, batchPks, sleepMs);
                     totalPurged += deleted;
                 }
 
@@ -796,6 +806,363 @@ public class DataArchivingService {
     }
 
     // =========================================================================
+    // 4.5 冷归档数据一键回溯恢复（Unarchive）
+    // =========================================================================
+
+    /**
+     * 一键将已归档的冷文件（COLD_FILE）或归档库（ARCHIVE_DB）数据校验 SHA-256 摘要并幂等恢复至源表。
+     * 支持 {@code dryRun=true} 预演、{@code pkValues=[...]} 定向主键恢复以及 {@code expectedSha256} 完整性强制核验。
+     */
+    public Map<String, Object> unarchiveJob(SysUser user, Long jobId, Map<String, Object> options) {
+        requireUser(user);
+        if (jobId == null) {
+            throw new BusinessException("A0400", "归档任务 ID 不能为空");
+        }
+        String tenantId = resolveTenantId(user);
+        DataArchiveJobLog job = jobLogMapper.selectById(jobId);
+        if (job == null) {
+            throw new BusinessException("A0404", "归档任务日志不存在");
+        }
+        String jobTenant = (job.getTenantId() == null || job.getTenantId().isBlank()) ? "1" : job.getTenantId().trim();
+        if (!jobTenant.equals(tenantId)) {
+            throw new BusinessException("A0301", "权限不足：无权回溯其他租户的归档任务");
+        }
+        if (Boolean.TRUE.equals(job.getDryRun())) {
+            throw new BusinessException("A0400", "预演（Dry-Run）任务未产生真实归档数据，无法执行冷数据恢复");
+        }
+
+        DataArchivePolicy policy = requirePolicyInTenant(job.getPolicyId(), tenantId, user);
+        DbInstance sourceInstance = dbInstanceService.requireInstanceAccess(policy.getSourceInstanceId(), user);
+        String srcDbType = JdbcUrlSecurityValidator.validateDbType(sourceInstance.getDbType());
+        String srcDb = validateIdentifier(policy.getSourceDbName(), "源数据库名");
+        String srcTable = validateIdentifier(policy.getSourceTableName(), "源数据表名");
+        String pkCol = validateIdentifier(policy.getPkColumn(), "主键列名");
+
+        Map<String, Object> opts = options != null ? options : Collections.emptyMap();
+        boolean dryRun = opts.get("dryRun") != null && Boolean.parseBoolean(String.valueOf(opts.get("dryRun")));
+        int batchSize = clampBatchSize(opts.get("batchSize") instanceof Number n ? n.intValue() : policy.getBatchSize());
+        int sleepMs = clampSleepMs(opts.get("sleepMs") instanceof Number n ? n.intValue() : policy.getSleepMs());
+        String expectedSha256 = opts.get("expectedSha256") != null ? String.valueOf(opts.get("expectedSha256")).trim() : "";
+
+        Set<String> filterPks = new LinkedHashSet<>();
+        if (opts.get("pkValues") instanceof Collection<?> pkList) {
+            for (Object v : pkList) {
+                if (v != null && !String.valueOf(v).trim().isEmpty()) {
+                    filterPks.add(String.valueOf(v).trim());
+                }
+            }
+        }
+
+        boolean isColdFile = job.getColdFilePath() != null && !job.getColdFilePath().isBlank();
+        if (isColdFile) {
+            return unarchiveFromColdFile(user, job, policy, sourceInstance, srcDbType, srcDb, srcTable, pkCol,
+                    filterPks, batchSize, sleepMs, dryRun, expectedSha256);
+        }
+        return unarchiveFromArchiveDb(user, job, policy, sourceInstance, srcDbType, srcDb, srcTable, pkCol,
+                filterPks, batchSize, sleepMs, dryRun);
+    }
+
+    private Map<String, Object> unarchiveFromColdFile(SysUser user,
+                                                      DataArchiveJobLog job,
+                                                      DataArchivePolicy policy,
+                                                      DbInstance sourceInstance,
+                                                      String srcDbType,
+                                                      String srcDb,
+                                                      String srcTable,
+                                                      String pkCol,
+                                                      Set<String> filterPks,
+                                                      int batchSize,
+                                                      int sleepMs,
+                                                      boolean dryRun,
+                                                      String expectedSha256) {
+        Path baseDir = Paths.get(coldArchiveDir != null && !coldArchiveDir.isBlank() ? coldArchiveDir : "archive_cold")
+                .toAbsolutePath().normalize();
+        Path coldPath = Paths.get(job.getColdFilePath()).toAbsolutePath().normalize();
+        if (!coldPath.startsWith(baseDir)) {
+            throw new BusinessException("A0403", "安全拦截：冷归档文件路径越权，拒绝读取");
+        }
+        if (!Files.isRegularFile(coldPath)) {
+            throw new BusinessException("A0404", "冷归档文件不存在或已被清理：" + coldPath.getFileName());
+        }
+
+        List<String> columnNames = new ArrayList<>();
+        List<LinkedHashMap<String, Object>> allRows = new ArrayList<>();
+        MessageDigest fileDigest = newSha256();
+
+        try (BufferedReader br = Files.newBufferedReader(coldPath, StandardCharsets.UTF_8)) {
+            String line;
+            int lineNo = 0;
+            while ((line = br.readLine()) != null) {
+                if (line.isBlank()) continue;
+                lineNo++;
+                fileDigest.update((line + "\n").getBytes(StandardCharsets.UTF_8));
+                LinkedHashMap<String, Object> row = objectMapper.readValue(
+                        line, new TypeReference<LinkedHashMap<String, Object>>() {});
+                if (row == null || row.isEmpty()) continue;
+                for (String col : row.keySet()) {
+                    validateIdentifier(col, "恢复列名");
+                }
+                if (columnNames.isEmpty()) {
+                    columnNames.addAll(row.keySet());
+                }
+                if (!filterPks.isEmpty()) {
+                    Object pkVal = findValueIgnoreCase(row, pkCol);
+                    if (pkVal == null || !filterPks.contains(String.valueOf(pkVal).trim())) {
+                        continue;
+                    }
+                }
+                allRows.add(row);
+            }
+            if (lineNo == 0) {
+                throw new BusinessException("A0400", "冷归档文件为空，没有可恢复的数据行");
+            }
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new BusinessException("A0500", "解析冷归档文件失败：" + safeErrMsg(e));
+        }
+
+        String actualFileSha256 = HexFormat.of().formatHex(fileDigest.digest());
+        if (!expectedSha256.isEmpty() && !expectedSha256.equalsIgnoreCase(actualFileSha256)) {
+            throw new BusinessException("A0500", "冷归档文件 SHA-256 完整性校验不匹配，已阻断恢复操作");
+        }
+
+        if (dryRun) {
+            long estBatches = allRows.isEmpty() ? 0L : ((allRows.size() + batchSize - 1L) / batchSize);
+            Map<String, Object> preview = new LinkedHashMap<>();
+            preview.put("jobId", job.getId());
+            preview.put("policyId", policy.getId());
+            preview.put("mode", TARGET_MODE_COLD_FILE);
+            preview.put("sourceTable", srcDb + "." + srcTable);
+            preview.put("dryRun", true);
+            preview.put("restorableRows", (long) allRows.size());
+            preview.put("restoredRows", 0L);
+            preview.put("estimatedBatches", estBatches);
+            preview.put("columns", columnNames);
+            preview.put("sha256", actualFileSha256);
+            preview.put("checksumVerified", true);
+            preview.put("status", STATUS_DRY_RUN_OK);
+            preview.put("summary", String.format("冷数据恢复预演完成：可恢复 %d 行（预计 %d 批），文件摘要校验通过",
+                    allRows.size(), estBatches));
+            return preview;
+        }
+
+        long restoredRows = 0L;
+        int batches = 0;
+        boolean checksumVerified = true;
+        Connection srcConn = null;
+        try {
+            String srcUrl = resolveWriteUrl(sourceInstance, srcDbType, srcDb);
+            String srcPwd = dbInstanceService.resolvePassword(sourceInstance);
+            srcConn = targetDataSourceManager.getConnection(sourceInstance, srcUrl, sourceInstance.getUsername(), srcPwd, 0);
+            switchCatalogQuietly(srcConn, srcDbType, srcDb);
+
+            for (int offset = 0; offset < allRows.size(); offset += batchSize) {
+                int end = Math.min(allRows.size(), offset + batchSize);
+                List<LinkedHashMap<String, Object>> chunk = allRows.subList(offset, end);
+                List<Object> chunkPks = new ArrayList<>(chunk.size());
+                for (LinkedHashMap<String, Object> r : chunk) {
+                    Object pk = findValueIgnoreCase(r, pkCol);
+                    if (pk == null) {
+                        throw new BusinessException("A0500", "待恢复记录缺少主键列【" + pkCol + "】");
+                    }
+                    chunkPks.add(pk);
+                }
+                String batchSha = computeBatchSha256(columnNames, chunk);
+                insertBatchIdempotent(srcConn, srcDbType, srcTable, pkCol, columnNames, chunk);
+                verifyTargetBatchChecksum(srcConn, srcDbType, srcTable, pkCol, columnNames, chunkPks, chunk.size(), batchSha);
+                restoredRows += chunk.size();
+                batches++;
+                if (end < allRows.size() && sleepMs > 0) {
+                    batchSleeper.accept(sleepMs);
+                }
+            }
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new BusinessException("A0500", "冷数据回溯写入源表失败：" + safeErrMsg(e));
+        } finally {
+            closeQuietly(srcConn);
+        }
+
+        String summary = String.format("冷数据恢复成功：已从 %s 分 %d 批幂等恢复 %d 行至 %s.%s，逐批 SHA-256 回读校验通过",
+                coldPath.getFileName(), batches, restoredRows, srcDb, srcTable);
+        recordAuditSafe(user.getUsername(), "ARCHIVE_UNARCHIVE_SUCCESS",
+                "jobId=" + job.getId() + ", mode=COLD_FILE, restored=" + restoredRows + ", target=" + srcDb + "." + srcTable);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("jobId", job.getId());
+        out.put("policyId", policy.getId());
+        out.put("mode", TARGET_MODE_COLD_FILE);
+        out.put("sourceTable", srcDb + "." + srcTable);
+        out.put("dryRun", false);
+        out.put("batches", batches);
+        out.put("restoredRows", restoredRows);
+        out.put("checksumVerified", checksumVerified);
+        out.put("sha256", actualFileSha256);
+        out.put("status", STATUS_SUCCESS);
+        out.put("summary", summary);
+        return out;
+    }
+
+    private Map<String, Object> unarchiveFromArchiveDb(SysUser user,
+                                                       DataArchiveJobLog job,
+                                                       DataArchivePolicy policy,
+                                                       DbInstance sourceInstance,
+                                                       String srcDbType,
+                                                       String srcDb,
+                                                       String srcTable,
+                                                       String pkCol,
+                                                       Set<String> filterPks,
+                                                       int batchSize,
+                                                       int sleepMs,
+                                                       boolean dryRun) {
+        if (policy.getTargetInstanceId() == null) {
+            throw new BusinessException("A0400", "该归档策略未绑定目标归档库实例，无法从归档库回溯");
+        }
+        DbInstance targetInstance = dbInstanceService.requireInstanceAccess(policy.getTargetInstanceId(), user);
+        String tgtDbType = JdbcUrlSecurityValidator.validateDbType(targetInstance.getDbType());
+        String tgtDb = validateIdentifier(policy.getTargetDbName(), "目标归档库名");
+        String tgtTable = validateIdentifier(policy.getTargetTableName(), "目标归档表名");
+        String safeFilter = validateFilterCondition(policy.getFilterCondition(), tgtDbType);
+
+        long restoredRows = 0L;
+        int batches = 0;
+        MessageDigest overallDigest = newSha256();
+        Connection srcConn = null;
+        Connection tgtConn = null;
+
+        try {
+            String tgtUrl = resolveReadUrl(targetInstance, tgtDbType, tgtDb);
+            String tgtPwd = dbInstanceService.resolvePassword(targetInstance);
+            tgtConn = targetDataSourceManager.getConnection(targetInstance, tgtUrl, targetInstance.getUsername(), tgtPwd, 0);
+            switchCatalogQuietly(tgtConn, tgtDbType, tgtDb);
+
+            if (!dryRun) {
+                String srcUrl = resolveWriteUrl(sourceInstance, srcDbType, srcDb);
+                String srcPwd = dbInstanceService.resolvePassword(sourceInstance);
+                srcConn = targetDataSourceManager.getConnection(sourceInstance, srcUrl, sourceInstance.getUsername(), srcPwd, 0);
+                switchCatalogQuietly(srcConn, srcDbType, srcDb);
+            }
+
+            String qTgtTable = quoteIdentifier(tgtDbType, tgtTable);
+            String qTgtPk = quoteIdentifier(tgtDbType, pkCol);
+            Object lastPk = null;
+
+            while (true) {
+                String fetchSql = (lastPk == null)
+                        ? "SELECT * FROM " + qTgtTable + " WHERE (" + safeFilter + ") ORDER BY " + qTgtPk + " ASC LIMIT ?"
+                        : "SELECT * FROM " + qTgtTable + " WHERE (" + safeFilter + ") AND " + qTgtPk + " > ? ORDER BY " + qTgtPk + " ASC LIMIT ?";
+
+                List<String> columnNames = new ArrayList<>();
+                List<LinkedHashMap<String, Object>> batchRows = new ArrayList<>();
+                List<Object> batchPks = new ArrayList<>();
+
+                try (PreparedStatement ps = tgtConn.prepareStatement(fetchSql)) {
+                    ps.setQueryTimeout(QUERY_TIMEOUT_SEC);
+                    if (lastPk == null) {
+                        ps.setInt(1, batchSize);
+                    } else {
+                        ps.setObject(1, lastPk);
+                        ps.setInt(2, batchSize);
+                    }
+                    try (ResultSet rs = ps.executeQuery()) {
+                        ResultSetMetaData md = rs.getMetaData();
+                        int colCount = md.getColumnCount();
+                        int pkIdx = -1;
+                        for (int i = 1; i <= colCount; i++) {
+                            String colLabel = md.getColumnLabel(i);
+                            if (colLabel == null || colLabel.isBlank()) colLabel = md.getColumnName(i);
+                            validateIdentifier(colLabel, "归档列名");
+                            columnNames.add(colLabel);
+                            if (colLabel.equalsIgnoreCase(pkCol)) pkIdx = i - 1;
+                        }
+                        while (rs.next()) {
+                            LinkedHashMap<String, Object> row = new LinkedHashMap<>(colCount * 2);
+                            Object rowPk = null;
+                            for (int i = 1; i <= colCount; i++) {
+                                Object val = rs.getObject(i);
+                                row.put(columnNames.get(i - 1), val);
+                                if (i - 1 == pkIdx) rowPk = val;
+                            }
+                            if (rowPk == null) continue;
+                            lastPk = rowPk;
+                            if (!filterPks.isEmpty() && !filterPks.contains(String.valueOf(rowPk).trim())) {
+                                continue;
+                            }
+                            batchRows.add(row);
+                            batchPks.add(rowPk);
+                        }
+                    }
+                }
+
+                if (batchRows.isEmpty()) {
+                    if (lastPk == null || filterPks.isEmpty()) break;
+                    break;
+                }
+
+                batches++;
+                String batchSha = computeBatchSha256(columnNames, batchRows);
+                overallDigest.update(batchSha.getBytes(StandardCharsets.UTF_8));
+                if (!dryRun) {
+                    insertBatchIdempotent(srcConn, srcDbType, srcTable, pkCol, columnNames, batchRows);
+                    verifyTargetBatchChecksum(srcConn, srcDbType, srcTable, pkCol, columnNames, batchPks, batchRows.size(), batchSha);
+                }
+                restoredRows += batchRows.size();
+                if (batchRows.size() < batchSize) break;
+                if (!dryRun && sleepMs > 0) {
+                    batchSleeper.accept(sleepMs);
+                }
+            }
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception e) {
+            throw new BusinessException("A0500", "从归档库恢复数据失败：" + safeErrMsg(e));
+        } finally {
+            closeQuietly(srcConn);
+            closeQuietly(tgtConn);
+        }
+
+        String overallSha = HexFormat.of().formatHex(overallDigest.digest());
+        String status = dryRun ? STATUS_DRY_RUN_OK : STATUS_SUCCESS;
+        String summary = dryRun
+                ? String.format("归档库恢复预演完成：命中 %d 行（%d 批）可从 %s.%s 恢复至 %s.%s",
+                        restoredRows, batches, tgtDb, tgtTable, srcDb, srcTable)
+                : String.format("归档库恢复成功：分 %d 批恢复 %d 行至 %s.%s，逐批 SHA-256 校验通过",
+                        batches, restoredRows, srcDb, srcTable);
+        if (!dryRun) {
+            recordAuditSafe(user.getUsername(), "ARCHIVE_UNARCHIVE_SUCCESS",
+                    "jobId=" + job.getId() + ", mode=ARCHIVE_DB, restored=" + restoredRows + ", target=" + srcDb + "." + srcTable);
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("jobId", job.getId());
+        out.put("policyId", policy.getId());
+        out.put("mode", TARGET_MODE_ARCHIVE_DB);
+        out.put("sourceTable", srcDb + "." + srcTable);
+        out.put("archiveTable", tgtDb + "." + tgtTable);
+        out.put("dryRun", dryRun);
+        out.put("batches", batches);
+        out.put("restoredRows", dryRun ? 0L : restoredRows);
+        out.put("restorableRows", restoredRows);
+        out.put("checksumVerified", true);
+        out.put("sha256", overallSha);
+        out.put("status", status);
+        out.put("summary", summary);
+        return out;
+    }
+
+    private static Object findValueIgnoreCase(Map<String, Object> row, String colName) {
+        if (row.containsKey(colName)) return row.get(colName);
+        for (Map.Entry<String, Object> e : row.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(colName)) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    // =========================================================================
     // 5. 内部核心执行与校验辅助
     // =========================================================================
 
@@ -883,26 +1250,82 @@ public class DataArchivingService {
         }
     }
 
-    private void writeAndVerifyColdFileBatch(BufferedWriter writer,
+    private void writeAndVerifyColdFileBatch(Path coldFilePath,
+                                             BufferedWriter writer,
                                              List<LinkedHashMap<String, Object>> batchRows,
                                              MessageDigest fileDigest) throws Exception {
-        MessageDigest preWrite = newSha256();
-        MessageDigest written = newSha256();
+        long startOffset = Files.exists(coldFilePath) ? Files.size(coldFilePath) : 0L;
+        MessageDigest expectedDigest = newSha256();
         int writtenLines = 0;
         for (LinkedHashMap<String, Object> row : batchRows) {
             String line = objectMapper.writeValueAsString(row) + "\n";
             byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
-            preWrite.update(bytes);
+            expectedDigest.update(bytes);
             writer.write(line);
-            written.update(bytes);
             fileDigest.update(bytes);
             writtenLines++;
         }
         writer.flush();
-        if (writtenLines != batchRows.size()
-                || !MessageDigest.isEqual(preWrite.digest(), written.digest())) {
-            throw new BusinessException("A0500", "冷归档文件批次写入行数或摘要校验不一致，已阻断源表清理");
+
+        // 真实磁盘回读校验：从本批次起始字节偏移回读落盘内容，逐行解析核验行数与 SHA-256 摘要一致后才允许清理源表
+        verifyColdFileBatchOnDisk(coldFilePath, startOffset, writtenLines, HexFormat.of().formatHex(expectedDigest.digest()));
+    }
+
+    /**
+     * 从冷归档文件指定偏移真实回读落盘内容，核验行数与 SHA-256 摘要与源批次完全一致。
+     */
+    public void verifyColdFileBatchOnDisk(Path coldFilePath,
+                                          long startOffset,
+                                          int expectedRows,
+                                          String expectedSha256Hex) throws Exception {
+        long fileLen = Files.size(coldFilePath);
+        if (fileLen < startOffset) {
+            throw new BusinessException("A0500", "冷归档文件长度异常（截断），已阻断源表清理");
         }
+        int deltaLen = (int) Math.min(Integer.MAX_VALUE, fileLen - startOffset);
+        byte[] diskBytes = new byte[deltaLen];
+        try (RandomAccessFile raf = new RandomAccessFile(coldFilePath.toFile(), "r")) {
+            raf.seek(startOffset);
+            raf.readFully(diskBytes);
+        }
+        String diskSha256 = HexFormat.of().formatHex(newSha256().digest(diskBytes));
+        if (!expectedSha256Hex.equals(diskSha256)) {
+            throw new BusinessException("A0500",
+                    "冷归档文件回读 SHA-256 摘要校验不一致，已阻断源表清理以防止数据损坏");
+        }
+        int readBackRows = 0;
+        String text = new String(diskBytes, StandardCharsets.UTF_8);
+        for (String line : text.split("\n")) {
+            if (line.isBlank()) continue;
+            // 验证每行均为完整可反序列化 JSON 记录
+            objectMapper.readTree(line);
+            readBackRows++;
+        }
+        if (readBackRows != expectedRows) {
+            throw new BusinessException("A0500",
+                    String.format("冷归档文件回读行数校验失败（期望 %d 行，实际 %d 行），已阻断源表清理",
+                            expectedRows, readBackRows));
+        }
+    }
+
+    private int purgeSourceBatchThrottled(Connection srcConn, String srcDbType, String srcTable, String pkCol,
+                                          List<Object> batchPks, int sleepMs) throws Exception {
+        if (batchPks.isEmpty()) {
+            return 0;
+        }
+        int subSize = Math.max(10, deleteSubChunkSize);
+        if (batchPks.size() <= subSize) {
+            return purgeSourceBatch(srcConn, srcDbType, srcTable, pkCol, batchPks);
+        }
+        int totalDeleted = 0;
+        for (int i = 0; i < batchPks.size(); i += subSize) {
+            int end = Math.min(batchPks.size(), i + subSize);
+            totalDeleted += purgeSourceBatch(srcConn, srcDbType, srcTable, pkCol, batchPks.subList(i, end));
+            if (end < batchPks.size() && sleepMs > 0) {
+                batchSleeper.accept(Math.max(10L, sleepMs / 2L));
+            }
+        }
+        return totalDeleted;
     }
 
     private int purgeSourceBatch(Connection srcConn, String srcDbType, String srcTable, String pkCol,

@@ -158,6 +158,7 @@ pub fn is_mutating_es_request(method: &str, path: &str) -> bool {
             "/_count",
             "/_sql",
             "/_sql/translate",
+            "/_query",
             "/_plugins/_sql",
             "/_opendistro/_sql",
             "/_analyze",
@@ -356,6 +357,424 @@ impl ElasticsearchBackend {
             body_text,
         })
     }
+
+    /// Fetches all recursive dot-separated field paths (including `.fields.<sub_field>`) from `_mapping`.
+    pub async fn fetch_mapping_field_paths(&self, index: &str) -> CoreResult<Vec<String>> {
+        let idx = index.trim();
+        let path = if idx.is_empty() || idx == "_all" {
+            "/_mapping".to_string()
+        } else {
+            format!("/{idx}/_mapping")
+        };
+        let resp = self.es_query_endpoint("GET", &path, None).await?;
+        if resp.status >= 400 {
+            return Err(CoreError::ExecutionFailed(format!(
+                "获取 Elasticsearch Mapping 失败 (HTTP {}): {}",
+                resp.status, resp.body_text
+            )));
+        }
+        let parsed: JsonValue = serde_json::from_str(&resp.body_text).map_err(|e| {
+            CoreError::ParseError(format!("解析 Elasticsearch Mapping JSON 失败: {e}"))
+        })?;
+        Ok(extract_es_mapping_field_paths(&parsed))
+    }
+
+    /// Executes Query DSL, ES SQL (`/_sql`), OpenSearch SQL (`/_plugins/_sql`), or ES|QL (`/_query`)
+    /// and flattens hits or nested `aggregations` into 2D tabular `(columns, rows, raw_json)`.
+    pub async fn execute_sql_or_dsl(
+        &self,
+        index: &str,
+        sql_or_dsl: &str,
+    ) -> CoreResult<(Vec<String>, Vec<BTreeMap<String, JsonValue>>, String)> {
+        let target_index = if index.trim().is_empty() {
+            self.default_index.as_str()
+        } else {
+            index.trim()
+        };
+        let trimmed = sql_or_dsl.trim();
+        let is_esql = trimmed.len() >= 4
+            && (trimmed[..4].eq_ignore_ascii_case("FROM")
+                || trimmed.to_ascii_uppercase().starts_with("ROW ")
+                || trimmed.to_ascii_uppercase().starts_with("SHOW "));
+        let (method, path, body) = if is_esql {
+            (
+                "POST".to_string(),
+                "/_query?format=json".to_string(),
+                Some(serde_json::json!({ "query": trimmed }).to_string()),
+            )
+        } else {
+            parse_es_query_input(trimmed, target_index)
+        };
+        let mut resp = self
+            .es_query_endpoint(&method, &path, body.as_deref())
+            .await?;
+        if path.starts_with("/_sql") && matches!(resp.status, 404 | 405) {
+            if let Ok(os_resp) = self
+                .es_query_endpoint("POST", "/_plugins/_sql", body.as_deref())
+                .await
+            {
+                if os_resp.status < 400 {
+                    resp = os_resp;
+                }
+            }
+        }
+        if resp.status >= 400 {
+            return Err(CoreError::ExecutionFailed(format!(
+                "Elasticsearch HTTP {}: {}",
+                resp.status, resp.body_text
+            )));
+        }
+        let parsed: JsonValue = serde_json::from_str(&resp.body_text)
+            .unwrap_or_else(|_| JsonValue::String(resp.body_text.clone()));
+        let (cols, rows) = es_json_to_table(&parsed);
+        let raw_preview = serde_json::to_string_pretty(&parsed).unwrap_or(resp.body_text);
+        Ok((cols, rows, raw_preview))
+    }
+
+    /// Fetches and parses `_cat/shards?format=json` for the whole cluster or an index pattern.
+    pub async fn fetch_cat_shards(
+        &self,
+        index_pattern: Option<&str>,
+    ) -> CoreResult<Vec<BTreeMap<String, JsonValue>>> {
+        let path = match index_pattern.map(str::trim).filter(|s| !s.is_empty() && *s != "_all") {
+            Some(pat) => format!("/_cat/shards/{pat}?format=json"),
+            None => "/_cat/shards?format=json".to_string(),
+        };
+        let resp = self.es_query_endpoint("GET", &path, None).await?;
+        if resp.status >= 400 {
+            return Err(CoreError::ExecutionFailed(format!(
+                "获取 Elasticsearch 分片状态失败 (HTTP {}): {}",
+                resp.status, resp.body_text
+            )));
+        }
+        let parsed: JsonValue = serde_json::from_str(&resp.body_text).unwrap_or(JsonValue::Null);
+        Ok(parse_es_cat_shards(&parsed))
+    }
+
+    /// Fetches and parses `_ilm/explain` lifecycle phase & policy status across indices.
+    pub async fn fetch_ilm_explain(
+        &self,
+        index_pattern: Option<&str>,
+    ) -> CoreResult<Vec<BTreeMap<String, JsonValue>>> {
+        let path = match index_pattern.map(str::trim).filter(|s| !s.is_empty() && *s != "_all") {
+            Some(pat) => format!("/{pat}/_ilm/explain"),
+            None => "/_all/_ilm/explain".to_string(),
+        };
+        let resp = self.es_query_endpoint("GET", &path, None).await?;
+        if resp.status >= 400 {
+            return Err(CoreError::ExecutionFailed(format!(
+                "获取 Elasticsearch ILM 策略失败 (HTTP {}): {}",
+                resp.status, resp.body_text
+            )));
+        }
+        let parsed: JsonValue = serde_json::from_str(&resp.body_text).unwrap_or(JsonValue::Null);
+        Ok(parse_es_ilm_explain(&parsed))
+    }
+}
+
+fn collect_mapping_field_paths_rec(
+    prefix: &str,
+    props: &JsonMap<String, JsonValue>,
+    out: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 24 {
+        return;
+    }
+    for (field, def) in props {
+        let full_name = if prefix.is_empty() {
+            field.clone()
+        } else {
+            format!("{prefix}.{field}")
+        };
+        if let Some(obj) = def.as_object() {
+            if obj.get("type").and_then(JsonValue::as_str).is_some() {
+                out.insert(full_name.clone());
+            }
+            if let Some(sub_fields) = obj.get("fields").and_then(JsonValue::as_object) {
+                for (sub_name, sub_def) in sub_fields {
+                    let sub_path = format!("{full_name}.{sub_name}");
+                    if sub_def
+                        .as_object()
+                        .and_then(|o| o.get("type"))
+                        .and_then(JsonValue::as_str)
+                        .is_some()
+                    {
+                        out.insert(sub_path);
+                    }
+                }
+            }
+            if let Some(nested) = obj.get("properties").and_then(JsonValue::as_object) {
+                collect_mapping_field_paths_rec(&full_name, nested, out, depth + 1);
+            }
+        }
+    }
+}
+
+/// Recursively extracts all dot-separated field paths (including multi-field `.keyword` etc.)
+/// from an Elasticsearch `_mapping` response or raw `properties` map for Query DSL autocompletion.
+pub fn extract_es_mapping_field_paths(mapping_root: &JsonValue) -> Vec<String> {
+    let mut fields = BTreeSet::new();
+    let Some(root_obj) = mapping_root.as_object() else {
+        return Vec::new();
+    };
+    if let Some(props) = root_obj.get("properties").and_then(JsonValue::as_object) {
+        collect_mapping_field_paths_rec("", props, &mut fields, 0);
+        return fields.into_iter().collect();
+    }
+    if let Some(props) = root_obj
+        .get("mappings")
+        .and_then(|m| m.get("properties"))
+        .and_then(JsonValue::as_object)
+    {
+        collect_mapping_field_paths_rec("", props, &mut fields, 0);
+        return fields.into_iter().collect();
+    }
+    for idx_val in root_obj.values() {
+        if let Some(props) = idx_val
+            .get("mappings")
+            .and_then(|m| m.get("properties"))
+            .and_then(JsonValue::as_object)
+        {
+            collect_mapping_field_paths_rec("", props, &mut fields, 0);
+        }
+    }
+    fields.into_iter().collect()
+}
+
+fn flatten_es_agg_node(
+    aggs_obj: &JsonMap<String, JsonValue>,
+    prefix_row: &BTreeMap<String, JsonValue>,
+    out_rows: &mut Vec<BTreeMap<String, JsonValue>>,
+    depth: usize,
+) {
+    if depth > 16 || out_rows.len() >= 10_000 {
+        return;
+    }
+
+    // Collect sibling scalar metric aggregations first so they attach to bucket rows at this level.
+    let mut base_row = prefix_row.clone();
+    let mut bucket_aggs: Vec<(&str, &JsonMap<String, JsonValue>)> = Vec::new();
+
+    for (agg_name, agg_val) in aggs_obj {
+        let Some(agg_map) = agg_val.as_object() else {
+            continue;
+        };
+        if agg_map.contains_key("buckets") {
+            bucket_aggs.push((agg_name.as_str(), agg_map));
+            continue;
+        }
+        // Single-value metric aggregation (`avg`, `sum`, `min`, `max`, `cardinality`, `value_count`)
+        if let Some(v) = agg_map.get("value_as_string").or_else(|| agg_map.get("value")) {
+            base_row.insert(agg_name.clone(), v.clone());
+            continue;
+        }
+        // `percentiles` / `percentile_ranks`
+        if let Some(vals_obj) = agg_map.get("values").and_then(JsonValue::as_object) {
+            for (pct, pv) in vals_obj {
+                base_row.insert(format!("{agg_name}.p{pct}"), pv.clone());
+            }
+            continue;
+        }
+        // `stats` / `extended_stats`
+        if agg_map.contains_key("count") && agg_map.contains_key("min") && agg_map.contains_key("max") {
+            for stat_k in ["count", "min", "max", "avg", "sum", "std_deviation"] {
+                if let Some(sv) = agg_map.get(stat_k) {
+                    base_row.insert(format!("{agg_name}.{stat_k}"), sv.clone());
+                }
+            }
+            continue;
+        }
+        // `top_hits`
+        if let Some(hits_total) = agg_map
+            .get("hits")
+            .and_then(|h| h.get("total"))
+            .and_then(|t| t.get("value").or(Some(t)))
+        {
+            base_row.insert(format!("{agg_name}.hits_total"), hits_total.clone());
+            continue;
+        }
+        // Wrapper single-bucket aggregations (`filter`, `global`, `nested`, `reverse_nested`)
+        if let Some(doc_cnt) = agg_map.get("doc_count") {
+            let mut sub_row = base_row.clone();
+            sub_row.insert(format!("{agg_name}.doc_count"), doc_cnt.clone());
+            let sub_aggs: JsonMap<String, JsonValue> = agg_map
+                .iter()
+                .filter(|(k, v)| k.as_str() != "doc_count" && v.is_object())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if sub_aggs.is_empty() {
+                out_rows.push(sub_row);
+            } else {
+                flatten_es_agg_node(&sub_aggs, &sub_row, out_rows, depth + 1);
+            }
+        }
+    }
+
+    if bucket_aggs.is_empty() {
+        if !base_row.is_empty() && base_row.len() > prefix_row.len() {
+            out_rows.push(base_row);
+        } else if !prefix_row.is_empty() && out_rows.is_empty() {
+            out_rows.push(prefix_row.clone());
+        }
+        return;
+    }
+
+    for (agg_name, agg_map) in bucket_aggs {
+        let Some(buckets_val) = agg_map.get("buckets") else {
+            continue;
+        };
+        let normalized_buckets: Vec<(JsonValue, &JsonMap<String, JsonValue>)> = match buckets_val {
+            JsonValue::Array(arr) => arr
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let key_val = obj
+                        .get("key_as_string")
+                        .or_else(|| obj.get("key"))
+                        .cloned()
+                        .unwrap_or(JsonValue::Null);
+                    Some((key_val, obj))
+                })
+                .collect(),
+            JsonValue::Object(obj_map) => obj_map
+                .iter()
+                .filter_map(|(k, v)| Some((JsonValue::String(k.clone()), v.as_object()?)))
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        for (bucket_key, bucket_obj) in normalized_buckets {
+            if out_rows.len() >= 10_000 {
+                break;
+            }
+            let mut row = base_row.clone();
+            row.insert(agg_name.to_string(), bucket_key);
+            if let Some(dc) = bucket_obj.get("doc_count") {
+                row.insert(format!("{agg_name}.doc_count"), dc.clone());
+            }
+
+            let mut sub_aggs = JsonMap::new();
+            for (k, v) in bucket_obj {
+                if matches!(
+                    k.as_str(),
+                    "key" | "key_as_string" | "doc_count" | "from" | "from_as_string" | "to" | "to_as_string"
+                ) {
+                    continue;
+                }
+                if v.is_object() {
+                    sub_aggs.insert(k.clone(), v.clone());
+                }
+            }
+            if sub_aggs.is_empty() {
+                out_rows.push(row);
+            } else {
+                let before = out_rows.len();
+                flatten_es_agg_node(&sub_aggs, &row, out_rows, depth + 1);
+                if out_rows.len() == before {
+                    out_rows.push(row);
+                }
+            }
+        }
+    }
+}
+
+/// Recursively flattens nested Elasticsearch `aggregations` / `aggs` bucket & metric responses
+/// into 2D tabular `(columns, rows)`.
+pub fn flatten_es_aggregations(
+    val: &JsonValue,
+) -> (Vec<String>, Vec<BTreeMap<String, JsonValue>>) {
+    let Some(aggs_obj) = val
+        .get("aggregations")
+        .or_else(|| val.get("aggs"))
+        .and_then(JsonValue::as_object)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut rows = Vec::new();
+    flatten_es_agg_node(aggs_obj, &BTreeMap::new(), &mut rows, 0);
+    let mut cols = Vec::new();
+    let mut seen = BTreeSet::new();
+    for r in &rows {
+        for k in r.keys() {
+            if seen.insert(k.clone()) {
+                cols.push(k.clone());
+            }
+        }
+    }
+    (cols, rows)
+}
+
+/// Parses Elasticsearch `_cat/shards?format=json` JSON array into normalized shard metadata rows.
+pub fn parse_es_cat_shards(val: &JsonValue) -> Vec<BTreeMap<String, JsonValue>> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut row = BTreeMap::new();
+        for (src_k, dst_k) in [
+            ("index", "index"),
+            ("shard", "shard"),
+            ("prirep", "prirep"),
+            ("state", "state"),
+            ("docs", "docs"),
+            ("store", "store"),
+            ("ip", "ip"),
+            ("node", "node"),
+            ("unassigned.reason", "unassignedReason"),
+        ] {
+            if let Some(v) = obj.get(src_k) {
+                row.insert(dst_k.to_string(), v.clone());
+            }
+        }
+        if !row.is_empty() {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// Parses Elasticsearch `_ilm/explain` JSON response into normalized per-index ILM status rows.
+pub fn parse_es_ilm_explain(val: &JsonValue) -> Vec<BTreeMap<String, JsonValue>> {
+    let Some(indices) = val.get("indices").and_then(JsonValue::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(indices.len());
+    for (idx_name, info) in indices {
+        let Some(obj) = info.as_object() else {
+            continue;
+        };
+        let mut row = BTreeMap::new();
+        row.insert("index".to_string(), JsonValue::String(idx_name.clone()));
+        for (src_k, dst_k) in [
+            ("managed", "managed"),
+            ("policy", "policy"),
+            ("phase", "phase"),
+            ("action", "action"),
+            ("step", "step"),
+            ("age", "age"),
+            ("failed_step", "failedStep"),
+            ("is_auto_retryable_error", "autoRetryable"),
+        ] {
+            if let Some(v) = obj.get(src_k) {
+                row.insert(dst_k.to_string(), v.clone());
+            }
+        }
+        if let Some(step_info) = obj.get("step_info") {
+            if !step_info.is_null() {
+                row.insert(
+                    "stepInfo".to_string(),
+                    JsonValue::String(step_info.to_string()),
+                );
+            }
+        }
+        out.push(row);
+    }
+    out
 }
 
 /// Flattens Elasticsearch `_mapping` `properties` tree into dot-separated `ColumnMeta` entries.
@@ -422,12 +841,18 @@ pub fn es_json_to_table(val: &JsonValue) -> (Vec<String>, Vec<BTreeMap<String, J
         return (columns, rows);
     }
 
-    // 2. `_search` response: `{ "hits": { "hits": [ { "_index", "_id", "_score", "_source": {...} } ] } }`
+    // 2. `_search` response with `hits` (and/or `aggregations`)
     if let Some(hits) = val
         .get("hits")
         .and_then(|h| h.get("hits"))
         .and_then(JsonValue::as_array)
     {
+        if hits.is_empty() && (val.get("aggregations").is_some() || val.get("aggs").is_some()) {
+            let (acols, arows) = flatten_es_aggregations(val);
+            if !arows.is_empty() {
+                return (acols, arows);
+            }
+        }
         let mut source_keys = BTreeSet::new();
         for hit in hits {
             if let Some(src) = hit.get("_source").and_then(JsonValue::as_object) {
@@ -469,6 +894,14 @@ pub fn es_json_to_table(val: &JsonValue) -> (Vec<String>, Vec<BTreeMap<String, J
             rows.push(map);
         }
         return (columns, rows);
+    }
+
+    // 2b. Standalone `aggregations` response without `hits`
+    if val.get("aggregations").is_some() || val.get("aggs").is_some() {
+        let (acols, arows) = flatten_es_aggregations(val);
+        if !arows.is_empty() {
+            return (acols, arows);
+        }
     }
 
     // 3. Array of objects (e.g. `_cat/indices?format=json`)
@@ -910,5 +1343,138 @@ mod tests {
         assert_eq!(m3, "POST");
         assert_eq!(p3, "/_sql?format=json");
         assert!(b3.unwrap().contains("SELECT * FROM orders LIMIT 5"));
+    }
+
+    #[test]
+    fn test_extract_mapping_field_paths_nested_and_multifields() {
+        let mapping_resp = json!({
+            "orders-2026": {
+                "mappings": {
+                    "properties": {
+                        "title": {
+                            "type": "text",
+                            "fields": {
+                                "keyword": { "type": "keyword", "ignore_above": 256 }
+                            }
+                        },
+                        "customer": {
+                            "properties": {
+                                "region": { "type": "keyword" },
+                                "address": {
+                                    "properties": {
+                                        "city": { "type": "keyword" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let paths = extract_es_mapping_field_paths(&mapping_resp);
+        assert!(paths.contains(&"title".to_string()));
+        assert!(paths.contains(&"title.keyword".to_string()));
+        assert!(paths.contains(&"customer.region".to_string()));
+        assert!(paths.contains(&"customer.address.city".to_string()));
+    }
+
+    #[test]
+    fn test_flatten_nested_aggregations_and_es_json_to_table_auto_fallback() {
+        let agg_resp = json!({
+            "hits": { "total": { "value": 42 }, "hits": [] },
+            "aggregations": {
+                "by_region": {
+                    "buckets": [
+                        {
+                            "key": "CN",
+                            "doc_count": 30,
+                            "by_status": {
+                                "buckets": [
+                                    {
+                                        "key": "PAID",
+                                        "doc_count": 25,
+                                        "avg_amount": { "value": 120.5 },
+                                        "latency_pct": { "values": { "50.0": 18.0, "95.0": 62.0 } }
+                                    },
+                                    {
+                                        "key": "REFUND",
+                                        "doc_count": 5,
+                                        "avg_amount": { "value": 40.0 }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "key": "US",
+                            "doc_count": 12,
+                            "by_status": {
+                                "buckets": [
+                                    {
+                                        "key": "PAID",
+                                        "doc_count": 12,
+                                        "avg_amount": { "value": 210.0 }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let (cols, rows) = es_json_to_table(&agg_resp);
+        assert_eq!(rows.len(), 3);
+        assert!(cols.contains(&"by_region".to_string()));
+        assert!(cols.contains(&"by_status".to_string()));
+        assert!(cols.contains(&"avg_amount".to_string()));
+        assert_eq!(rows[0]["by_region"], json!("CN"));
+        assert_eq!(rows[0]["by_status"], json!("PAID"));
+        assert_eq!(rows[0]["avg_amount"], json!(120.5));
+        assert_eq!(rows[0]["latency_pct.p95.0"], json!(62.0));
+        assert_eq!(rows[2]["by_region"], json!("US"));
+    }
+
+    #[test]
+    fn test_parse_es_cat_shards_and_ilm_explain() {
+        let shards_json = json!([
+            {
+                "index": "logs-2026.01",
+                "shard": "0",
+                "prirep": "p",
+                "state": "STARTED",
+                "docs": "12000",
+                "store": "12mb",
+                "ip": "10.0.0.1",
+                "node": "es-data-1"
+            },
+            {
+                "index": "logs-2026.01",
+                "shard": "0",
+                "prirep": "r",
+                "state": "UNASSIGNED",
+                "unassigned.reason": "CLUSTER_RECOVERED"
+            }
+        ]);
+        let shards = parse_es_cat_shards(&shards_json);
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0]["node"], json!("es-data-1"));
+        assert_eq!(shards[1]["unassignedReason"], json!("CLUSTER_RECOVERED"));
+
+        let ilm_json = json!({
+            "indices": {
+                "logs-2026.01": {
+                    "managed": true,
+                    "policy": "logs-hot-warm-delete",
+                    "phase": "warm",
+                    "action": "forcemerge",
+                    "step": "forcemerge",
+                    "age": "14.2d"
+                }
+            }
+        });
+        let ilms = parse_es_ilm_explain(&ilm_json);
+        assert_eq!(ilms.len(), 1);
+        assert_eq!(ilms[0]["index"], json!("logs-2026.01"));
+        assert_eq!(ilms[0]["policy"], json!("logs-hot-warm-delete"));
+        assert_eq!(ilms[0]["phase"], json!("warm"));
     }
 }

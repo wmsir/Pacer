@@ -285,7 +285,7 @@
                   <el-icon style="margin-right: 4px; font-size: 13px;"><Document /></el-icon>
                   <span class="tab-title-text" :title="tab.name">{{ tab.name }}</span>
                   <span v-if="tab.result && tab.result.success" class="tab-rows-tag">
-                    {{ tab.result.totalRows }}行
+                    {{ tab.result.totalRows }}行{{ tab.resultFrozen && tab.id !== activeTabId ? '·已冻结' : '' }}
                   </span>
                   <span v-else-if="tab.result && !tab.result.success" class="tab-err-tag">
                     报错
@@ -547,7 +547,12 @@
                     :watermark-user="userStore.userInfo?.username || 'user'"
                     :watermark-tenant="String(userStore.userInfo?.tenantId || '1')"
                     :table-name-hint="currentActiveTable || selectedDbName || 'query_result'"
+                    :pinned-label="pinnedResultSnapshot?.label || ''"
+                    :enable-related-rows="true"
                     :max-height="410"
+                    @drill-related-rows="handleDrillRelatedRows"
+                    @pin-result="handlePinResultSnapshot"
+                    @open-pinned-diff="pinnedDiffDialogVisible = true"
                   />
                   <template v-else>
                   <el-table
@@ -672,6 +677,20 @@
                     />
                   </div>
                   </template>
+
+                  <!-- P7: 外键关联行主子表底部联动分栏（Master-Detail） -->
+                  <RelatedRowsMasterDetailPane
+                    :visible="relatedRowsPane.visible"
+                    :instance-id="selectedInstanceId"
+                    :db-name="selectedDbName"
+                    :table-name="relatedRowsPane.tableName"
+                    :column-name="relatedRowsPane.columnName"
+                    :cell-value="relatedRowsPane.cellValue"
+                    :row-data="relatedRowsPane.rowData"
+                    @close="closeRelatedRowsPane"
+                    @apply-sql="handleApplyPowerSql"
+                    @drill-deeper="handleDrillDeeperRelated"
+                  />
                 </div>
 
                 <div v-if="!currentTab.result" class="empty-result-placeholder">
@@ -726,394 +745,80 @@
       @apply-result="handleApplyPowerResult"
     />
 
-    <!-- P6: 子查询 / CTE 执行范围选择器 -->
-    <el-dialog
-      v-model="scopePickerVisible"
-      title="选择要执行的 SQL 范围（子查询 / CTE / 主语句）"
-      width="620px"
-      append-to-body
-    >
-      <div class="scope-picker-list">
-        <div
-          v-for="(item, idx) in scopeCandidates"
-          :key="item.id"
-          class="scope-picker-item"
-          @click="executeChosenScope(item)"
-        >
-          <div class="scope-item-head">
-            <span class="scope-item-idx">{{ idx + 1 }}</span>
-            <el-tag size="small" :type="item.kind === 'inner_subquery' ? 'success' : item.kind === 'cte_body' ? 'warning' : 'primary'">
-              {{ item.badge }}
-            </el-tag>
-            <strong>{{ item.label }}</strong>
-            <span class="scope-item-lines">第 {{ item.startLine }}~{{ item.endLine }} 行</span>
-          </div>
-          <code class="scope-item-preview">{{ item.preview }}</code>
-        </div>
-      </div>
-      <template #footer>
-        <el-button @click="scopePickerVisible = false">取消</el-button>
-      </template>
-    </el-dialog>
+    <!-- P7: 钉住结果集左右并排差异比对弹窗（静态同步引入） -->
+    <PinnedResultDiffDialog
+      v-model="pinnedDiffDialogVisible"
+      :pinned-snapshot="pinnedResultSnapshot"
+      :current-columns="currentTab?.result?.columns || []"
+      :current-rows="sortedQueryResultRows"
+      :current-label="currentTab?.name || '当前窗口'"
+    />
 
-    <!-- SQL 查询历史抽屉 -->
-    <el-drawer
+    <!-- P7 模块化子组件：范围选择器 / 收藏弹窗 / 权限快捷申请抽屉 / 快捷键速查 -->
+    <DataQueryQuickModals
+      v-model:scope-picker-visible="scopePickerVisible"
+      :scope-candidates="scopeCandidates"
+      v-model:save-query-dialog-visible="saveQueryDialogVisible"
+      v-model:save-query-title="saveQueryTitle"
+      :save-query-submitting="saveQuerySubmitting"
+      :current-sql="currentTab?.sql || ''"
+      :instance-label="currentSelectedInstance?.name || (selectedInstanceId ? `实例 #${selectedInstanceId}` : '未选择实例')"
+      :db-name="selectedDbName"
+      v-model:quick-access-drawer-visible="quickAccessDrawerVisible"
+      :quick-access-submitting="quickAccessSubmitting"
+      :quick-access-form="quickAccessForm"
+      v-model:shortcut-help-visible="shortcutHelpVisible"
+      :shortcut-list="ideShortcutList"
+      @choose-scope="executeChosenScope"
+      @submit-save-query="submitSaveQuery"
+      @submit-quick-access="submitQuickAccessRequest"
+      @navigate-query-access="router.push('/query-access')"
+    />
+
+    <!-- SQL 查询历史与收藏抽屉（P7 模块化子组件） -->
+    <DataQueryHistoryDrawer
       v-model="historyDrawerVisible"
-      title="查询历史与收藏"
-      size="480px"
-      append-to-body
-    >
-      <el-tabs v-model="historyActiveTab" class="history-drawer-tabs" @tab-change="handleHistoryTabChange">
-        <!-- 本地历史 -->
-        <el-tab-pane :label="`本地历史 (${localHistory.length})`" name="local">
-          <div class="history-toolbar">
-            <el-input
-              v-model="localHistoryKeyword"
-              placeholder="搜索 SQL、实例或数据库名..."
-              size="small"
-              clearable
-              :prefix-icon="Search"
-              style="flex: 1;"
-            />
-            <el-button
-              size="small"
-              type="danger"
-              plain
-              :icon="Delete"
-              :disabled="localHistory.length === 0"
-              @click="clearLocalHistory"
-            >
-              清空本地历史
-            </el-button>
-          </div>
-
-          <div v-if="filteredLocalHistory.length === 0" class="history-empty-wrap">
-            <el-empty
-              :description="localHistory.length === 0 ? '暂无本地查询历史，执行 SQL 后将自动记录' : '未匹配到相关历史 SQL'"
-              :image-size="68"
-            />
-          </div>
-
-          <div v-else class="history-list">
-            <div v-for="item in filteredLocalHistory" :key="item.id" class="history-card">
-              <div class="history-card-meta">
-                <div class="history-meta-left">
-                  <el-tag size="small" :type="item.success ? 'success' : 'danger'" effect="plain">
-                    {{ item.success ? '成功' : '失败' }}
-                  </el-tag>
-                  <span class="history-target" :title="`${item.instanceName || '-'} / ${item.dbName || '-'}`">
-                    {{ item.instanceName || '未知实例' }} / {{ item.dbName || '-' }}
-                  </span>
-                </div>
-                <span class="history-time">{{ formatHistoryTime(item.timestamp) }}</span>
-              </div>
-
-              <pre class="history-card-sql">{{ item.sql }}</pre>
-
-              <div class="history-card-footer">
-                <span class="history-stats">
-                  返回 {{ item.totalRows }} 行 · {{ item.durationMs }}ms
-                </span>
-                <div class="history-card-actions">
-                  <el-button size="small" link type="primary" @click="applyHistorySql(item.sql, 'current')">
-                    载入编辑器
-                  </el-button>
-                  <el-button size="small" link :icon="Plus" @click="applyHistorySql(item.sql, 'new')">
-                    新窗口
-                  </el-button>
-                  <el-button size="small" link type="danger" :icon="Delete" @click="deleteLocalHistoryItem(item.id)">
-                    删除
-                  </el-button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </el-tab-pane>
-
-        <!-- 服务端查询记录（仅 ADMIN / SUPER_ADMIN / DBA / AUDITOR 可见） -->
-        <el-tab-pane v-if="canViewServerHistory" label="服务端查询记录" name="server">
-          <div class="history-toolbar">
-            <el-input
-              v-model="serverHistoryKeyword"
-              placeholder="搜索 SQL 或实例..."
-              size="small"
-              clearable
-              :prefix-icon="Search"
-              style="flex: 1;"
-              @keyup.enter="fetchServerHistory"
-              @clear="fetchServerHistory"
-            />
-            <el-checkbox
-              v-model="serverHistoryOnlyMine"
-              size="small"
-              @change="fetchServerHistory"
-            >
-              仅看本人
-            </el-checkbox>
-            <el-button
-              size="small"
-              :icon="Refresh"
-              :loading="serverHistoryLoading"
-              @click="fetchServerHistory"
-            >
-              刷新
-            </el-button>
-          </div>
-
-          <el-alert
-            v-if="serverHistoryError"
-            :title="serverHistoryError"
-            type="warning"
-            :closable="false"
-            show-icon
-            style="margin-bottom: 12px;"
-          />
-
-          <div v-loading="serverHistoryLoading" class="server-history-body">
-            <div v-if="!serverHistoryLoading && !serverHistoryError && serverHistoryList.length === 0" class="history-empty-wrap">
-              <el-empty description="暂无符合条件的服务端查询记录" :image-size="68" />
-            </div>
-
-            <div v-else-if="serverHistoryList.length > 0" class="history-list">
-              <div v-for="item in serverHistoryList" :key="item.id" class="history-card">
-                <div class="history-card-meta">
-                  <div class="history-meta-left">
-                    <el-tag size="small" :type="item.status === 'SUCCESS' ? 'success' : 'danger'" effect="plain">
-                      {{ item.status === 'SUCCESS' ? '成功' : (item.status || '失败') }}
-                    </el-tag>
-                    <el-tag v-if="item.opType" size="small" type="info" effect="plain">
-                      {{ item.opType }}
-                    </el-tag>
-                    <span class="history-target" :title="`${item.instanceName || '-'} / ${item.dbName || '-'}`">
-                      {{ item.instanceName || '未知实例' }} / {{ item.dbName || '-' }}
-                    </span>
-                  </div>
-                  <span class="history-time">{{ formatHistoryTime(item.createTime) }}</span>
-                </div>
-
-                <pre class="history-card-sql">{{ item.sqlText || '' }}</pre>
-
-                <div class="history-card-footer">
-                  <span class="history-stats">
-                    {{ item.realName || item.username || '-' }} · {{ item.resultRows ?? 0 }} 行 · {{ item.costMs ?? 0 }}ms
-                  </span>
-                  <div class="history-card-actions">
-                    <el-button
-                      size="small"
-                      link
-                      type="primary"
-                      :disabled="!item.sqlText"
-                      @click="applyHistorySql(item.sqlText || '', 'current')"
-                    >
-                      载入编辑器
-                    </el-button>
-                    <el-button
-                      size="small"
-                      link
-                      :icon="Plus"
-                      :disabled="!item.sqlText"
-                      @click="applyHistorySql(item.sqlText || '', 'new')"
-                    >
-                      新窗口
-                    </el-button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </el-tab-pane>
-
-        <!-- 我的查询记录：服务端审计日志中本人的记录，换电脑或浏览器也能找回 -->
-        <el-tab-pane v-if="!canViewServerHistory" label="我的查询记录" name="mine">
-          <div class="history-toolbar">
-            <el-input
-              v-model="myHistoryKeyword"
-              placeholder="搜索 SQL、实例或数据库名..."
-              size="small"
-              clearable
-              :prefix-icon="Search"
-              style="flex: 1;"
-              @keyup.enter="fetchMyHistory"
-              @clear="fetchMyHistory"
-            />
-            <el-button size="small" :icon="Refresh" :loading="myHistoryLoading" @click="fetchMyHistory">刷新</el-button>
-          </div>
-          <div v-loading="myHistoryLoading" class="server-history-body">
-            <div v-if="!myHistoryLoading && myHistoryList.length === 0" class="history-empty-wrap">
-              <el-empty description="暂无查询记录" :image-size="68" />
-            </div>
-            <div v-else class="history-list">
-              <div v-for="item in myHistoryList" :key="item.id" class="history-card">
-                <div class="history-card-meta">
-                  <div class="history-meta-left">
-                    <el-tag size="small" :type="item.status === 'SUCCESS' ? 'success' : 'danger'" effect="plain">
-                      {{ item.status === 'SUCCESS' ? '成功' : (item.status || '失败') }}
-                    </el-tag>
-                    <span class="history-target" :title="`${item.instanceName || '-'} / ${item.dbName || '-'}`">
-                      {{ item.instanceName || '未知实例' }} / {{ item.dbName || '-' }}
-                    </span>
-                  </div>
-                  <span class="history-time">{{ formatHistoryTime(item.createTime) }}</span>
-                </div>
-                <pre class="history-card-sql">{{ item.sqlText || '' }}</pre>
-                <div class="history-card-footer">
-                  <span class="history-stats">{{ item.resultRows ?? 0 }} 行 · {{ item.costMs ?? 0 }}ms</span>
-                  <div class="history-card-actions">
-                    <el-button size="small" link type="primary" :disabled="!item.sqlText" @click="applyHistorySql(item.sqlText || '', 'current')">载入编辑器</el-button>
-                    <el-button size="small" link :icon="Plus" :disabled="!item.sqlText" @click="applyHistorySql(item.sqlText || '', 'new')">新窗口</el-button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </el-tab-pane>
-
-        <!-- 我的收藏 -->
-        <el-tab-pane :label="`我的收藏${savedQueries.length ? ` (${savedQueries.length})` : ''}`" name="saved">
-          <div class="history-toolbar">
-            <el-input
-              v-model="savedKeyword"
-              placeholder="搜索名称或 SQL..."
-              size="small"
-              clearable
-              :prefix-icon="Search"
-              style="flex: 1;"
-            />
-            <el-button size="small" :icon="Refresh" :loading="savedLoading" @click="fetchSavedQueries">刷新</el-button>
-          </div>
-          <div v-loading="savedLoading" class="server-history-body">
-            <div v-if="!savedLoading && filteredSavedQueries.length === 0" class="history-empty-wrap">
-              <el-empty
-                :description="savedQueries.length === 0 ? '还没有收藏，在编辑器上方点「收藏」即可保存常用 SQL' : '未匹配到相关收藏'"
-                :image-size="68"
-              />
-            </div>
-            <div v-else class="history-list">
-              <div v-for="item in filteredSavedQueries" :key="item.id" class="history-card">
-                <div class="history-card-meta">
-                  <div class="history-meta-left">
-                    <el-icon color="var(--el-color-warning)"><Star /></el-icon>
-                    <b class="history-target" :title="item.title">{{ item.title }}</b>
-                  </div>
-                  <span class="history-time">{{ formatHistoryTime(item.updateTime) }}</span>
-                </div>
-                <pre class="history-card-sql">{{ item.sqlText }}</pre>
-                <div class="history-card-footer">
-                  <span class="history-stats">{{ savedTargetLabel(item) }}</span>
-                  <div class="history-card-actions">
-                    <el-button size="small" link type="primary" @click="applySavedQuery(item, 'current')">载入编辑器</el-button>
-                    <el-button size="small" link :icon="Plus" @click="applySavedQuery(item, 'new')">新窗口</el-button>
-                    <el-button size="small" link :icon="EditPen" @click="renameSavedQuery(item)">改名</el-button>
-                    <el-button size="small" link type="danger" :icon="Delete" @click="deleteSavedQuery(item)">删除</el-button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </el-tab-pane>
-      </el-tabs>
-    </el-drawer>
-
-    <!-- 收藏 SQL 对话框 -->
-    <el-dialog v-model="saveQueryDialogVisible" title="收藏 SQL" width="520px" append-to-body>
-      <el-form label-width="60px" @submit.prevent>
-        <el-form-item label="名称">
-          <el-input v-model="saveQueryTitle" maxlength="100" show-word-limit placeholder="不填则用 SQL 开头作为名称" @keyup.enter="submitSaveQuery" />
-        </el-form-item>
-        <el-form-item label="位置">
-          <span class="history-stats">{{ currentSelectedInstance?.name || '未选择实例' }} / {{ selectedDbName || '-' }}（载入时自动切换）</span>
-        </el-form-item>
-      </el-form>
-      <pre class="history-card-sql" style="max-height: 200px;">{{ currentTab?.sql }}</pre>
-      <template #footer>
-        <el-button @click="saveQueryDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saveQuerySubmitting" @click="submitSaveQuery">收藏</el-button>
-      </template>
-    </el-dialog>
-
-    <!-- 即用即申：内嵌库表查询权限快捷申请抽屉（P1） -->
-    <el-drawer
-      v-model="quickAccessDrawerVisible"
-      title="快捷申请库表只读查询权限"
-      size="440px"
-      append-to-body
-    >
-      <el-form label-position="top" @submit.prevent>
-        <el-form-item label="目标实例与数据库">
-          <el-tag type="primary" effect="plain" style="font-weight: 600;">
-            {{ currentSelectedInstance?.name || `实例 #${selectedInstanceId}` }} / {{ selectedDbName || '-' }}
-          </el-tag>
-        </el-form-item>
-        <el-form-item label="申请目标表（多个表以逗号分隔，输入 * 申请整库）" required>
-          <el-input
-            v-model="quickAccessForm.tablesText"
-            placeholder="例如：orders, order_items"
-            clearable
-          />
-        </el-form-item>
-        <el-form-item label="快捷有效期">
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <el-button
-              v-for="opt in [
-                { label: '2 小时', hours: 2 },
-                { label: '1 天 (24h)', hours: 24 },
-                { label: '7 天 (168h)', hours: 168 }
-              ]"
-              :key="opt.hours"
-              size="small"
-              :type="quickAccessForm.expireHours === opt.hours ? 'primary' : 'default'"
-              @click="quickAccessForm.expireHours = opt.hours"
-            >
-              {{ opt.label }}
-            </el-button>
-          </div>
-        </el-form-item>
-        <el-form-item label="业务排查原因" required>
-          <el-input
-            v-model="quickAccessForm.reason"
-            type="textarea"
-            :rows="3"
-            maxlength="300"
-            show-word-limit
-            placeholder="简述本次查询的业务背景或故障排查单号"
-          />
-        </el-form-item>
-      </el-form>
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 16px;">
-        <el-button link type="primary" @click="() => { quickAccessDrawerVisible = false; router.push('/query-access') }">
-          查看我的全部申请记录 →
-        </el-button>
-        <div style="display: flex; gap: 8px;">
-          <el-button @click="quickAccessDrawerVisible = false">取消</el-button>
-          <el-button type="primary" :loading="quickAccessSubmitting" @click="submitQuickAccessRequest">
-            提交权限申请
-          </el-button>
-        </div>
-      </div>
-    </el-drawer>
-
-    <!-- 快捷键速查浮层（P1） -->
-    <el-dialog v-model="shortcutHelpVisible" title="查询控制台快捷键速查" width="460px" append-to-body>
-      <el-table :data="ideShortcutList" size="small" border>
-        <el-table-column label="快捷键" prop="keys" width="170">
-          <template #default="{ row }">
-            <kbd class="kbd-chip">{{ row.keys }}</kbd>
-          </template>
-        </el-table-column>
-        <el-table-column label="功能说明" prop="desc" />
-      </el-table>
-    </el-dialog>
+      v-model:active-tab="historyActiveTab"
+      :local-history-count="localHistory.length"
+      v-model:local-history-keyword="localHistoryKeyword"
+      :filtered-local-history="filteredLocalHistory"
+      :can-view-server-history="canViewServerHistory"
+      v-model:server-history-keyword="serverHistoryKeyword"
+      v-model:server-history-only-mine="serverHistoryOnlyMine"
+      :server-history-loading="serverHistoryLoading"
+      :server-history-error="serverHistoryError"
+      :server-history-list="serverHistoryList"
+      v-model:my-history-keyword="myHistoryKeyword"
+      :my-history-loading="myHistoryLoading"
+      :my-history-list="myHistoryList"
+      :saved-queries-count="savedQueries.length"
+      v-model:saved-keyword="savedKeyword"
+      :saved-loading="savedLoading"
+      :filtered-saved-queries="filteredSavedQueries"
+      :format-time="formatHistoryTime"
+      :saved-target-label="savedTargetLabel"
+      @tab-change="handleHistoryTabChange"
+      @clear-local-history="clearLocalHistory"
+      @apply-sql="applyHistorySql"
+      @delete-local-item="deleteLocalHistoryItem"
+      @fetch-server-history="fetchServerHistory"
+      @fetch-my-history="fetchMyHistory"
+      @fetch-saved-queries="fetchSavedQueries"
+      @apply-saved="applySavedQuery"
+      @rename-saved="renameSavedQuery"
+      @delete-saved="deleteSavedQuery"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, markRaw, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, shallowRef, computed, markRaw, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   CopyDocument, DocumentCopy, VideoPlay, Download, Grid,
   Tickets, Refresh, Search, EditPen, Hide, Document, Fold, Expand,
-  Clock, Delete, CaretRight, Plus, Star, Key, Lock, MagicStick, QuestionFilled
+  Clock, CaretRight, Star, Key, Lock, MagicStick, QuestionFilled
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
@@ -1124,6 +829,15 @@ import TextToSqlDrawer from '../components/TextToSqlDrawer.vue'
 import DataQueryExplainDialog from '../components/DataQueryExplainDialog.vue'
 import DataQuerySchemaPane from '../components/DataQuerySchemaPane.vue'
 import WebQueryPowerDrawers, { type PowerDrawerKind } from '../components/query/WebQueryPowerDrawers.vue'
+import RelatedRowsMasterDetailPane from '../components/query/RelatedRowsMasterDetailPane.vue'
+import PinnedResultDiffDialog from '../components/query/PinnedResultDiffDialog.vue'
+import DataQueryQuickModals from '../components/query/DataQueryQuickModals.vue'
+import DataQueryHistoryDrawer from '../components/query/DataQueryHistoryDrawer.vue'
+import {
+  freezeTabResultSnapshot,
+  type PinnedResultSnapshot
+} from '../utils/ultimateParityHelpers'
+import type { GridRow } from '../utils/webGridTools'
 import {
   extractWebExecutableRanges,
   type WebExecutableRange
@@ -1153,6 +867,78 @@ const activePowerDrawer = ref<PowerDrawerKind>('none')
 const activePermalinkCode = ref('')
 const scopePickerVisible = ref(false)
 const scopeCandidates = ref<WebExecutableRange[]>([])
+
+// P7: 钉住结果快照 (shallowRef 降低大快照响应式追踪开销) 与左右并排比对弹窗
+const pinnedResultSnapshot = shallowRef<PinnedResultSnapshot | null>(null)
+const pinnedDiffDialogVisible = ref(false)
+
+// P7: 外键关联行主子表底部联动分栏状态
+const relatedRowsPane = ref<{
+  visible: boolean
+  tableName: string
+  columnName: string
+  cellValue: unknown
+  rowData: Record<string, unknown> | null
+}>({
+  visible: false,
+  tableName: '',
+  columnName: '',
+  cellValue: null,
+  rowData: null
+})
+
+const handlePinResultSnapshot = (payload: { columns: string[]; rows: GridRow[] }) => {
+  const now = new Date()
+  const hhmmss = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`
+  const recs = payload.rows.map((r) => {
+    if (r && !Array.isArray(r) && typeof r === 'object') return r as Record<string, unknown>
+    const rec: Record<string, unknown> = {}
+    payload.columns.forEach((c, idx) => { rec[c] = Array.isArray(r) ? r[idx] : undefined })
+    return rec
+  })
+  pinnedResultSnapshot.value = Object.freeze({
+    id: `pin_${Date.now()}`,
+    label: `${currentTab.value?.name || '快照'} @${hhmmss}`,
+    tableName: currentActiveTable.value || selectedDbName.value || 'query_result',
+    pinnedAt: hhmmss,
+    columns: Object.freeze([...payload.columns]) as unknown as string[],
+    rows: Object.freeze(recs) as unknown as Array<Record<string, unknown>>
+  })
+  ElMessage.success(`已钉住基线快照【${pinnedResultSnapshot.value.label}】（${recs.length} 行），执行新查询后可一键左右并排比对`)
+}
+
+const handleDrillRelatedRows = (payload: { column: string; value: unknown; row: GridRow; rowIndex: number }) => {
+  const targetTable = currentTab.value?.queriedTables?.[0] || currentActiveTable.value
+  if (!targetTable) {
+    ElMessage.warning('未能识别当前结果所属数据表，请先从左侧选择表或在 SQL 中指定表名')
+    return
+  }
+  const rowObj =
+    payload.row && !Array.isArray(payload.row) && typeof payload.row === 'object'
+      ? (payload.row as Record<string, unknown>)
+      : null
+  relatedRowsPane.value = {
+    visible: true,
+    tableName: targetTable,
+    columnName: payload.column,
+    cellValue: payload.value,
+    rowData: rowObj
+  }
+}
+
+const handleDrillDeeperRelated = (payload: { tableName: string; columnName: string; cellValue: unknown; rowData: Record<string, unknown> }) => {
+  relatedRowsPane.value = {
+    visible: true,
+    tableName: payload.tableName,
+    columnName: payload.columnName,
+    cellValue: payload.cellValue,
+    rowData: payload.rowData
+  }
+}
+
+const closeRelatedRowsPane = () => {
+  relatedRowsPane.value.visible = false
+}
 
 const openPowerDrawer = (kind: PowerDrawerKind) => {
   activePowerDrawer.value = kind
@@ -1287,6 +1073,7 @@ interface QueryTabItem {
   name: string
   sql: string
   result: any
+  resultFrozen: boolean
   resultVersion: number
   resultTab: string
   filterText: string
@@ -1361,6 +1148,7 @@ const makeQueryTab = (id: string, name: string, sql: string): QueryTabItem => ({
   name,
   sql,
   result: null,
+  resultFrozen: false,
   resultVersion: 0,
   resultTab: 'data_grid',
   filterText: '',
@@ -1376,6 +1164,16 @@ const makeQueryTab = (id: string, name: string, sql: string): QueryTabItem => ({
 let tabCounter = 1
 const queryTabs = ref<QueryTabItem[]>([makeQueryTab('tab_1', '查询窗口 1', '')])
 const activeTabId = ref('tab_1')
+
+// P7: 切换标签页时对后台非激活标签的结果集执行惰性冻结（Object.freeze + markRaw），降低多标签内存与响应式追踪开销
+watch(activeTabId, (nextId, prevId) => {
+  if (!prevId || prevId === nextId) return
+  const prevTab = queryTabs.value.find((t) => t.id === prevId)
+  if (prevTab && prevTab.result && !prevTab.resultFrozen) {
+    prevTab.result = freezeTabResultSnapshot(prevTab.result)
+    prevTab.resultFrozen = true
+  }
+})
 
 const currentTab = computed(() => {
   return queryTabs.value.find(t => t.id === activeTabId.value) || queryTabs.value[0]
@@ -2418,6 +2216,7 @@ const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
       )
     }
     tab.result = rawData && typeof rawData === 'object' ? markRaw(rawData) : rawData
+    tab.resultFrozen = false
     const durationMs = Number(rawData?.durationMs ?? (Date.now() - startedAt))
     const totalRows = Number(rawData?.totalRows ?? rawData?.rows?.length ?? 0)
     recordLocalHistory({

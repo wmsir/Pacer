@@ -27,7 +27,10 @@ pub use duckdb::{
     try_query_local_file_via_duckdb_cli, try_query_multi_files_via_duckdb_cli, DuckDbBackend,
     DuckDbMultiFileAliasDto, DuckDbMultiFileQueryOutput, DuckDbQueryOutput, InMemoryTableInput,
 };
-pub use elasticsearch::{ElasticsearchBackend, EsEndpointResponse};
+pub use elasticsearch::{
+    es_json_to_table, extract_es_mapping_field_paths, flatten_es_aggregations, parse_es_cat_shards,
+    parse_es_ilm_explain, parse_es_query_input, ElasticsearchBackend, EsEndpointResponse,
+};
 pub use jdbc_bridge::{test_local_jdbc_driver, JdbcBridgeBackend};
 pub use local_driver_registry::{
     normalize_local_db_type, official_jdbc_driver_catalog, validate_driver_class_name,
@@ -52,6 +55,92 @@ pub use sqlserver::SqlServerBackend;
 pub use ssh_tunnel::{
     detect_ssh_agent_available, parse_local_ssh_config, parse_ssh_config_str, SshTunnelHandle,
 };
+
+/// Compresses a single named entry into a standard DEFLATE ZIP archive byte buffer.
+pub fn zip_compress_single_entry(entry_name: &str, data: &[u8]) -> CoreResult<Vec<u8>> {
+    use std::io::Write as _;
+    let clean_name = entry_name.trim().replace('\\', "/");
+    if clean_name.is_empty()
+        || clean_name.starts_with('/')
+        || clean_name.contains("..")
+        || clean_name.contains('\0')
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "非法的 ZIP 压缩条目名: {entry_name}"
+        )));
+    }
+    let mut cursor = std::io::Cursor::new(Vec::with_capacity(data.len() / 2 + 64));
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer
+            .start_file(&clean_name, opts)
+            .map_err(|e| CoreError::ExecutionFailed(format!("创建 ZIP 条目失败: {e}")))?;
+        writer
+            .write_all(data)
+            .map_err(|e| CoreError::ExecutionFailed(format!("写入 ZIP 条目失败: {e}")))?;
+        writer
+            .finish()
+            .map_err(|e| CoreError::ExecutionFailed(format!("封装 ZIP 归档失败: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Decompresses the first (or named) file entry from a ZIP archive with a strict safety cap.
+pub fn zip_decompress_single_entry(
+    zip_bytes: &[u8],
+    expected_entry: Option<&str>,
+    max_bytes: usize,
+) -> CoreResult<(String, Vec<u8>)> {
+    use std::io::Read as _;
+    let cap = max_bytes.max(1024);
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| CoreError::ParseError(format!("解析 ZIP 归档失败: {e}")))?;
+    if archive.is_empty() {
+        return Err(CoreError::ParseError("ZIP 归档为空".to_string()));
+    }
+    let mut entry = if let Some(name) = expected_entry {
+        archive
+            .by_name(name)
+            .map_err(|e| CoreError::ParseError(format!("ZIP 归档缺少条目 {name}: {e}")))?
+    } else {
+        archive
+            .by_index(0)
+            .map_err(|e| CoreError::ParseError(format!("读取 ZIP 首个条目失败: {e}")))?
+    };
+    let entry_name = entry.name().to_string();
+    let mut out = Vec::with_capacity((entry.size() as usize).min(cap));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = entry
+            .read(&mut chunk)
+            .map_err(|e| CoreError::ParseError(format!("解压 ZIP 内容失败: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > cap {
+            return Err(CoreError::ExecutionFailed(format!(
+                "ZIP 条目解压体积超过安全上限 ({cap} bytes)"
+            )));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok((entry_name, out))
+}
+
+/// Lists entry names inside a ZIP archive (capped at 200 entries).
+pub fn zip_list_entries(zip_bytes: &[u8]) -> CoreResult<Vec<String>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| CoreError::ParseError(format!("解析 ZIP 归档失败: {e}")))?;
+    let mut names = Vec::with_capacity(archive.len().min(200));
+    for i in 0..archive.len().min(200) {
+        if let Ok(entry) = archive.by_index(i) {
+            names.push(entry.name().to_string());
+        }
+    }
+    Ok(names)
+}
 
 /// Installs the default rustls crypto provider (`ring`) once when `tls-rustls` is active.
 pub fn ensure_tls_provider() {
@@ -174,10 +263,11 @@ pub(crate) enum TxStatementKind {
 /// without stripping MySQL/MariaDB executable comments (`/*!...*/`, `/*M!...*/`), returning the
 /// slice starting at the first executable SQL token.
 pub(crate) fn strip_leading_sql_comments<'a>(sql: &'a str, engine: &DbEngineType) -> &'a str {
-    let allow_hash = matches!(
-        engine,
-        DbEngineType::MySql | DbEngineType::MariaDb | DbEngineType::TiDb | DbEngineType::OceanBase
-    );
+    let allow_hash = engine.is_mpp_olap_engine()
+        || matches!(
+            engine,
+            DbEngineType::MySql | DbEngineType::MariaDb | DbEngineType::TiDb | DbEngineType::OceanBase
+        );
     let allow_nested = matches!(
         engine,
         DbEngineType::PostgreSql
@@ -352,6 +442,9 @@ pub async fn connect_direct(
         | DbEngineType::MariaDb
         | DbEngineType::TiDb
         | DbEngineType::OceanBase => {
+            Ok(Arc::new(MySqlBackend::connect(config, password).await?))
+        }
+        other if other.is_mpp_olap_engine() => {
             Ok(Arc::new(MySqlBackend::connect(config, password).await?))
         }
         DbEngineType::PostgreSql | DbEngineType::OpenGauss | DbEngineType::Kingbase => {

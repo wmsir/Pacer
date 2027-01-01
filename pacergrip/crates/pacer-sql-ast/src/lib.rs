@@ -156,9 +156,11 @@ pub fn analyze_sql(sql: &str, db_type: &DbEngineType) -> ScriptAnalysis {
 
 pub fn dialect_for_engine(db_type: &DbEngineType) -> Box<dyn Dialect> {
     match db_type {
-        DbEngineType::MySql | DbEngineType::MariaDb | DbEngineType::TiDb | DbEngineType::OceanBase => {
-            Box::new(MySqlDialect {})
-        }
+        DbEngineType::MySql
+        | DbEngineType::MariaDb
+        | DbEngineType::TiDb
+        | DbEngineType::OceanBase => Box::new(MySqlDialect {}),
+        other if other.is_mpp_olap_engine() => Box::new(MySqlDialect {}),
         DbEngineType::PostgreSql | DbEngineType::OpenGauss | DbEngineType::Kingbase => {
             Box::new(PostgreSqlDialect {})
         }
@@ -192,6 +194,15 @@ impl DialectLexRules {
             | DbEngineType::MariaDb
             | DbEngineType::TiDb
             | DbEngineType::OceanBase => Self {
+                backslash_escapes_in_single_quote: true,
+                allow_e_string: false,
+                dollar_quoting: false,
+                mysql_hash_comment: true,
+                mysql_executable_comment: true,
+                nested_block_comments: false,
+                bracket_identifiers: false,
+            },
+            other if other.is_mpp_olap_engine() => Self {
                 backslash_escapes_in_single_quote: true,
                 allow_e_string: false,
                 dollar_quoting: false,

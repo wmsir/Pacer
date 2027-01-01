@@ -193,7 +193,17 @@
     "copySelectedNotice": "{count} ausgewählte Zeilen kopiert ({format})",
     "copyAllNotice": "Alle {count} Zeilen kopiert ({format})",
     "langLabel": "Oberflächensprache",
-    "langAuto": "Systemstandard"
+    "langAuto": "Systemstandard",
+    "sqlNotebookTitle": "Interaktives SQL-Notebook",
+    "workspaceGitTitle": "Workspace-Git-Werkzeugfenster",
+    "mppLakeStreamTitle": "Warehouse-, Such- & Stream-Studio",
+    "relatedRowsDrillDown": "Verknüpfte Zeilen (F4)",
+    "pinResultSnapshot": "Ergebnis anheften",
+    "pinnedResultDiff": "Snapshot-Diff",
+    "payloadAutoInspector": "Payload-Decoder",
+    "plStepDebugger": "PL-Schritt-Debugger",
+    "parallelChunkedBackup": "Paralleles Chunk-Backup",
+    "trayDaemonCatchUp": "Tray-Dienst & Nachhol-Prüfung"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funktionen / Prozeduren / Trigger",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Prüfkettensync aus",
     "未启用自动锁屏": "Auto-Sperre deaktiviert",
     "企业集中管控": "Zentral verwaltet",
-    "单机自由模式": "Einzelplatzmodus"
+    "单机自由模式": "Einzelplatzmodus",
+    "钉住结果": "Ergebnis anheften",
+    "快照对比": "Snapshot-Diff",
+    "载荷解码": "Payload-Decoder",
+    "断点单步调试": "PL-Schritt-Debugger",
+    "交互式 SQL 笔记本": "Interaktives SQL-Notebook",
+    "工作区 Git 工具窗": "Workspace-Git-Werkzeugfenster",
+    "多表并行分块备份 (.pacer-bk)": "Paralleles Chunk-Backup",
+    "关联行钻取 F4": "Verknüpfte Zeilen (F4)"
   }
 }

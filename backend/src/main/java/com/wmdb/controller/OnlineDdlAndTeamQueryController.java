@@ -30,6 +30,12 @@ public class OnlineDdlAndTeamQueryController {
         return Result.success(service.precheckOnlineDdl(user, body != null ? body : Collections.emptyMap()));
     }
 
+    @PostMapping("/online-ddl/analyze-instant")
+    public Result<Map<String, Object>> analyzeInstantDdl(@RequestBody Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(service.analyzeInstantDdl(user, body != null ? body : Collections.emptyMap()));
+    }
+
     @GetMapping("/online-ddl/tickets/{ticketId}")
     public Result<Map<String, Object>> getOnlineDdlState(@PathVariable("ticketId") Long ticketId) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();

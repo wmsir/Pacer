@@ -24,6 +24,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
   SqlTicketDetail? _detail;
   bool _isLoading = true;
   bool _executingNow = false;
+  String? _detailError;
 
   @override
   void initState() {
@@ -33,13 +34,25 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
   }
 
   Future<void> _loadDetail() async {
-    setState(() => _isLoading = true);
-    final detail = await TicketService().getTicketDetail(widget.ticket.id);
-    if (mounted) {
-      setState(() {
-        _detail = detail;
-        _isLoading = false;
-      });
+    setState(() {
+      _isLoading = true;
+      _detailError = null;
+    });
+    try {
+      final detail = await TicketService().getTicketDetail(widget.ticket.id);
+      if (mounted) {
+        setState(() {
+          _detail = detail;
+          _isLoading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _detailError = '加载生产工单详情失败：$e';
+          _isLoading = false;
+        });
+      }
     }
   }
 
@@ -729,7 +742,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
           decoration: BoxDecoration(
-            color: selected ? PacerTheme.primaryBlue.withOpacity(0.08) : const Color(0xFFF8FAFC),
+            color: selected ? PacerTheme.primaryBlue.withValues(alpha: 0.08) : const Color(0xFFF8FAFC),
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
               color: selected ? PacerTheme.primaryBlue : const Color(0xFFE2E8F0),
@@ -777,23 +790,54 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                // 1. 顶部基础信息与 AST 风控得分面板
-                Container(
-                  color: Colors.white,
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+          : _detailError != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.cloud_off_outlined,
+                          size: 44,
+                          color: PacerTheme.riskHigh,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _detailError!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            color: PacerTheme.riskHigh,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        ElevatedButton.icon(
+                          onPressed: _loadDetail,
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text('重新拉取真实工单详情'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : Column(
+                  children: [
+                    // 1. 顶部基础信息与 AST 风控得分面板
+                    Container(
+                      color: Colors.white,
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: PacerTheme.primaryBlue.withOpacity(0.1),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
+                          Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: PacerTheme.primaryBlue.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
                             child: Text(
                               ticket.changeType,
                               style: const TextStyle(
@@ -835,16 +879,16 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                       Container(
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: ticket.riskColor.withOpacity(0.08),
+                          color: ticket.riskColor.withValues(alpha: 0.08),
                           borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: ticket.riskColor.withOpacity(0.3)),
+                          border: Border.all(color: ticket.riskColor.withValues(alpha: 0.3)),
                         ),
                         child: Row(
                           children: [
                             Container(
                               padding: const EdgeInsets.all(8),
                               decoration: BoxDecoration(
-                                color: ticket.riskColor.withOpacity(0.15),
+                                color: ticket.riskColor.withValues(alpha: 0.15),
                                 shape: BoxShape.circle,
                               ),
                               child: Icon(Icons.shield, color: ticket.riskColor, size: 24),
@@ -938,7 +982,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                       color: Colors.white,
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withOpacity(0.06),
+                          color: Colors.black.withValues(alpha: 0.06),
                           blurRadius: 8,
                           offset: const Offset(0, -2),
                         ),
@@ -983,7 +1027,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                       color: Colors.white,
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.black.withOpacity(0.06),
+                          color: Colors.black.withValues(alpha: 0.06),
                           blurRadius: 8,
                           offset: const Offset(0, -2),
                         ),

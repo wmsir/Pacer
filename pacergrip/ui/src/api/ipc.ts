@@ -5250,3 +5250,441 @@ export async function redisInspectClusterAndMemory(
     publishMessage: publishMessage ?? null,
   });
 }
+
+// ============================================================================
+// v0.10.26 Ultimate Competitor Parity APIs
+// ============================================================================
+
+export interface VirtualFkRuleInputDto {
+  fromTable: string;
+  fromColumn: string;
+  toTable: string;
+  toColumn: string;
+}
+
+export interface RelatedRowsDrillRequestDto {
+  profileId: string;
+  dbName: string;
+  tableName: string;
+  rowValues: Record<string, unknown>;
+  direction?: 'both' | 'parents' | 'children';
+  limitPerRelation?: number;
+  virtualFks?: VirtualFkRuleInputDto[];
+}
+
+export interface RelatedRowsLinkResultDto {
+  relationKind: 'parent' | 'child';
+  constraintName: string;
+  sourceTable: string;
+  sourceColumn: string;
+  targetTable: string;
+  targetColumn: string;
+  matchValue: string;
+  sqlExecuted: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  truncated: boolean;
+  error?: string | null;
+}
+
+export interface RelatedRowsDrillResultDto {
+  tableName: string;
+  parentLinks: RelatedRowsLinkResultDto[];
+  childLinks: RelatedRowsLinkResultDto[];
+  totalRelations: number;
+  durationMs: number;
+  summary: string;
+}
+
+export interface BinaryPayloadDecodeRequestDto {
+  rawValue: string;
+  encodingHint?: 'auto' | 'hex' | 'base64' | 'utf8' | 'jwt' | 'gzip' | 'zlib' | 'msgpack' | 'protobuf';
+  protoFieldMap?: Record<string, string>;
+}
+
+export interface BinaryDecodedLayerDto {
+  layer: string;
+  format: string;
+  summary: string;
+  previewText: string;
+  structuredJson?: unknown;
+  byteLength: number;
+}
+
+export interface BinaryPayloadDecodeResultDto {
+  detectedChain: string[];
+  layers: BinaryDecodedLayerDto[];
+  finalFormat: string;
+  finalPreview: string;
+  jwtExpired?: boolean | null;
+  byteLength: number;
+  warnings: string[];
+}
+
+export interface RoutineDebugRequestDto {
+  profileId: string;
+  dbName: string;
+  routineName: string;
+  routineBody: string;
+  parameters: Record<string, string>;
+  breakpoints: number[];
+  dryRunRollback?: boolean;
+  maxSteps?: number;
+}
+
+export interface RoutineDebugFrameDto {
+  stepIndex: number;
+  lineNumber: number;
+  statement: string;
+  hitBreakpoint: boolean;
+  callStack: string[];
+  variables: Record<string, string>;
+  elapsedMs: number;
+  status: 'ok' | 'breakpoint' | 'error' | 'returned';
+  outputNote?: string | null;
+}
+
+export interface RoutineDebugResultDto {
+  routineName: string;
+  dialect: string;
+  engineMode: 'pldbgapi_live' | 'savepoint_trace' | 'static_trace';
+  dryRunRolledBack: boolean;
+  frames: RoutineDebugFrameDto[];
+  finalVariables: Record<string, string>;
+  warnings: string[];
+  durationMs: number;
+}
+
+export interface WorkspaceGitRequestDto {
+  workspacePath: string;
+  action:
+    | 'status'
+    | 'branches'
+    | 'checkout'
+    | 'log_graph'
+    | 'blame'
+    | 'diff'
+    | 'stage'
+    | 'unstage'
+    | 'commit'
+    | 'pull'
+    | 'push';
+  targetPath?: string | null;
+  branchName?: string | null;
+  commitMessage?: string | null;
+  limit?: number | null;
+}
+
+export interface GitFileStatusDto {
+  path: string;
+  indexStatus: string;
+  workTreeStatus: string;
+  staged: boolean;
+  conflicted: boolean;
+}
+
+export interface GitCommitNodeDto {
+  hash: string;
+  shortHash: string;
+  parents: string[];
+  author: string;
+  date: string;
+  subject: string;
+  refs: string[];
+  graphLine: string;
+}
+
+export interface GitBlameLineDto {
+  lineNumber: number;
+  commitHash: string;
+  author: string;
+  date: string;
+  content: string;
+}
+
+export interface WorkspaceGitResultDto {
+  isGitRepo: boolean;
+  currentBranch: string;
+  ahead: number;
+  behind: number;
+  files: GitFileStatusDto[];
+  branches: string[];
+  commits: GitCommitNodeDto[];
+  blameLines: GitBlameLineDto[];
+  diffText: string;
+  stdout: string;
+  summary: string;
+}
+
+export interface MppLakeStreamRequestDto {
+  mode:
+    | 'doris_starrocks_ops'
+    | 'cloud_warehouse_sql'
+    | 'elasticsearch_deep'
+    | 'kafka_topic_browse'
+    | 'timeseries_downsample';
+  profileId?: string | null;
+  dbName?: string | null;
+  endpointUrl?: string | null;
+  authHeader?: string | null;
+  engineVendor?: string | null;
+  indexOrTopic?: string | null;
+  sqlOrDsl?: string | null;
+  bucketInterval?: string | null;
+  limit?: number | null;
+}
+
+export interface MppLakeStreamResultDto {
+  mode: string;
+  vendor: string;
+  summary: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  mappingFields: string[];
+  shardsOrNodes: Record<string, unknown>[];
+  jobsOrPolicies: Record<string, unknown>[];
+  rawJsonPreview?: string | null;
+  durationMs: number;
+}
+
+export interface ParallelBackupRequestDto {
+  profileId: string;
+  dbName: string;
+  tables: string[];
+  outputDir: string;
+  concurrency?: number;
+  chunkRows?: number;
+  compressGzip?: boolean;
+  presignedUploadUrl?: string | null;
+}
+
+export interface ParallelBackupTableDigestDto {
+  tableName: string;
+  fileName: string;
+  rowCount: number;
+  bytesWritten: number;
+  sha256: string;
+  durationMs: number;
+}
+
+export interface ParallelBackupResultDto {
+  archiveDir: string;
+  manifestPath: string;
+  totalTables: number;
+  totalRows: number;
+  totalBytes: number;
+  tables: ParallelBackupTableDigestDto[];
+  uploadedRemote: boolean;
+  durationMs: number;
+  summary: string;
+}
+
+export interface SelectiveRestoreRequestDto {
+  profileId: string;
+  dbName: string;
+  manifestPath: string;
+  tables: string[];
+  truncateBeforeRestore?: boolean;
+  dryRun?: boolean;
+}
+
+export interface SelectiveRestoreResultDto {
+  restoredTables: string[];
+  totalRowsRestored: number;
+  verifiedChecksums: boolean;
+  dryRun: boolean;
+  warnings: string[];
+  durationMs: number;
+  summary: string;
+}
+
+export interface NotebookCellSpecDto {
+  cellId: string;
+  alias: string;
+  profileId: string;
+  dbName: string;
+  sql: string;
+  useAnalyticalChain?: boolean;
+}
+
+export interface NotebookPipelineRequestDto {
+  cells: NotebookCellSpecDto[];
+  rowLimitPerCell?: number;
+}
+
+export interface NotebookCellRunResultDto {
+  cellId: string;
+  alias: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  durationMs: number;
+  engineUsed: string;
+  error?: string | null;
+}
+
+export interface NotebookPipelineResultDto {
+  results: NotebookCellRunResultDto[];
+  totalDurationMs: number;
+  summary: string;
+}
+
+export interface AutomationCatchUpRequestDto {
+  nowEpochMs?: number;
+  policy: 'skip' | 'run_latest_once';
+  dryRun?: boolean;
+}
+
+export interface AutomationCatchUpEntryDto {
+  taskId: string;
+  taskName: string;
+  cronExpr: string;
+  missedSlots: number;
+  actionTaken: string;
+  lastRunAt?: string | null;
+}
+
+export interface AutomationCatchUpResultDto {
+  checkedTasks: number;
+  missedTasks: number;
+  executedCount: number;
+  entries: AutomationCatchUpEntryDto[];
+  summary: string;
+}
+
+export async function relatedRowsDrillDown(
+  request: RelatedRowsDrillRequestDto,
+): Promise<RelatedRowsDrillResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      tableName: request.tableName,
+      parentLinks: [],
+      childLinks: [],
+      totalRelations: 0,
+      durationMs: 0,
+      summary: '非桌面运行态未执行关联行钻取',
+    };
+  }
+  return invoke('related_rows_drill_down_cmd', { request });
+}
+
+export async function decodeBinaryPayload(
+  request: BinaryPayloadDecodeRequestDto,
+): Promise<BinaryPayloadDecodeResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      detectedChain: ['utf8'],
+      layers: [
+        {
+          layer: 'raw',
+          format: 'utf8',
+          summary: '原始文本',
+          previewText: request.rawValue,
+          byteLength: request.rawValue.length,
+        },
+      ],
+      finalFormat: 'utf8',
+      finalPreview: request.rawValue,
+      jwtExpired: null,
+      byteLength: request.rawValue.length,
+      warnings: [],
+    };
+  }
+  return invoke('decode_binary_payload_cmd', { request });
+}
+
+export async function routineDebugStepRun(
+  request: RoutineDebugRequestDto,
+): Promise<RoutineDebugResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      routineName: request.routineName,
+      dialect: 'sql',
+      engineMode: 'static_trace',
+      dryRunRolledBack: request.dryRunRollback ?? true,
+      frames: [],
+      finalVariables: { ...request.parameters },
+      warnings: ['当前为非桌面运行态'],
+      durationMs: 0,
+    };
+  }
+  return invoke('routine_debug_step_run_cmd', { request });
+}
+
+export async function workspaceGitExec(
+  request: WorkspaceGitRequestDto,
+): Promise<WorkspaceGitResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      isGitRepo: false,
+      currentBranch: '',
+      ahead: 0,
+      behind: 0,
+      files: [],
+      branches: [],
+      commits: [],
+      blameLines: [],
+      diffText: '',
+      stdout: '',
+      summary: '仅桌面运行态支持本地工作区 Git 操作',
+    };
+  }
+  return invoke('workspace_git_exec_cmd', { request });
+}
+
+export async function mppLakeStreamInspect(
+  request: MppLakeStreamRequestDto,
+): Promise<MppLakeStreamResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      mode: request.mode,
+      vendor: request.engineVendor ?? 'auto',
+      summary: '仅桌面运行态支持实时多引擎探测',
+      columns: [],
+      rows: [],
+      mappingFields: [],
+      shardsOrNodes: [],
+      jobsOrPolicies: [],
+      rawJsonPreview: null,
+      durationMs: 0,
+    };
+  }
+  return invoke('mpp_lake_stream_inspect_cmd', { request });
+}
+
+export async function parallelChunkedBackup(
+  request: ParallelBackupRequestDto,
+): Promise<ParallelBackupResultDto> {
+  assertTauri();
+  return invoke('parallel_chunked_backup_cmd', { request });
+}
+
+export async function selectiveTableRestore(
+  request: SelectiveRestoreRequestDto,
+): Promise<SelectiveRestoreResultDto> {
+  assertTauri();
+  return invoke('selective_table_restore_cmd', { request });
+}
+
+export async function notebookExecutePipeline(
+  request: NotebookPipelineRequestDto,
+): Promise<NotebookPipelineResultDto> {
+  assertTauri();
+  return invoke('notebook_execute_pipeline_cmd', { request });
+}
+
+export async function automationCatchUpMissedRuns(
+  request: AutomationCatchUpRequestDto,
+): Promise<AutomationCatchUpResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      checkedTasks: 0,
+      missedTasks: 0,
+      executedCount: 0,
+      entries: [],
+      summary: '仅桌面运行态支持后台守护任务补跑',
+    };
+  }
+  return invoke('automation_catch_up_missed_runs_cmd', { request });
+}

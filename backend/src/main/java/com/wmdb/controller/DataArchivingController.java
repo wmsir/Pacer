@@ -17,9 +17,9 @@ import java.util.Map;
 /**
  * 生产数据生命周期归档与定时清理控制器（P5）
  */
-@Tag(name = "数据归档与生命周期治理", description = "管理归档策略、无侵入预演、分批校验归档清理及任务日志")
+@Tag(name = "数据归档与生命周期治理", description = "管理归档策略、无侵入预演、分批校验归档清理、冷数据一键回溯与任务日志")
 @RestController
-@RequestMapping("/api/v1/data-archiving")
+@RequestMapping({"/api/v1/data-archiving", "/api/v1/archiving"})
 @RequiredArgsConstructor
 public class DataArchivingController {
 
@@ -77,5 +77,14 @@ public class DataArchivingController {
             @RequestParam(value = "limit", defaultValue = "50") int limit) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         return Result.success(dataArchivingService.listJobs(user, policyId, limit));
+    }
+
+    @Operation(summary = "冷归档数据一键回溯恢复（校验 SHA-256 摘要并幂等写回源表）")
+    @PostMapping("/jobs/{jobId:\\d+}/unarchive")
+    public Result<Map<String, Object>> unarchiveJob(
+            @PathVariable("jobId") Long jobId,
+            @RequestBody(required = false) Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(dataArchivingService.unarchiveJob(user, jobId, body));
     }
 }

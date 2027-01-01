@@ -193,7 +193,17 @@
     "copySelectedNotice": "Đã sao chép {count} dòng đã chọn ({format})",
     "copyAllNotice": "Đã sao chép tất cả {count} dòng ({format})",
     "langLabel": "Ngôn ngữ giao diện",
-    "langAuto": "Theo hệ thống"
+    "langAuto": "Theo hệ thống",
+    "sqlNotebookTitle": "Sổ tay SQL tương tác",
+    "workspaceGitTitle": "Cửa sổ Git không gian làm việc",
+    "mppLakeStreamTitle": "Kho dữ liệu, Tìm kiếm & Luồng",
+    "relatedRowsDrillDown": "Truy vết hàng liên kết (F4)",
+    "pinResultSnapshot": "Ghim kết quả",
+    "pinnedResultDiff": "So sánh ảnh chụp",
+    "payloadAutoInspector": "Giải mã tải trọng",
+    "plStepDebugger": "Trình gỡ lỗi từng bước PL",
+    "parallelChunkedBackup": "Sao lưu phân khối song song",
+    "trayDaemonCatchUp": "Chạy nền khay hệ thống & Chạy bù"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Hàm / Thủ tục / Trigger",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Đã tắt đồng bộ chuỗi kiểm toán",
     "未启用自动锁屏": "Tắt tự động khóa",
     "企业集中管控": "Quản trị tập trung",
-    "单机自由模式": "Chế độ độc lập"
+    "单机自由模式": "Chế độ độc lập",
+    "钉住结果": "Ghim kết quả",
+    "快照对比": "So sánh ảnh chụp",
+    "载荷解码": "Giải mã tải trọng",
+    "断点单步调试": "Trình gỡ lỗi từng bước PL",
+    "交互式 SQL 笔记本": "Sổ tay SQL tương tác",
+    "工作区 Git 工具窗": "Cửa sổ Git không gian làm việc",
+    "多表并行分块备份 (.pacer-bk)": "Sao lưu phân khối song song",
+    "关联行钻取 F4": "Truy vết hàng liên kết (F4)"
   }
 }

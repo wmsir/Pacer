@@ -19,8 +19,10 @@ class _DbInstanceScreenState extends State<DbInstanceScreen> {
   @override
   void initState() {
     super.initState();
-    ClusterService().fetchInstances();
     ClusterService().addListener(_onServiceUpdate);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) ClusterService().fetchInstances();
+    });
   }
 
   void _onServiceUpdate() {
@@ -94,7 +96,7 @@ class _DbInstanceScreenState extends State<DbInstanceScreen> {
                     child: ChoiceChip(
                       label: Text(filter),
                       selected: isSelected,
-                      selectedColor: PacerTheme.primaryBlue.withOpacity(0.12),
+                      selectedColor: PacerTheme.primaryBlue.withValues(alpha: 0.12),
                       labelStyle: TextStyle(
                         fontSize: 12,
                         fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
@@ -112,6 +114,29 @@ class _DbInstanceScreenState extends State<DbInstanceScreen> {
           const Divider(height: 1, color: Color(0xFFE2E8F0)),
 
           // 实例卡片列表
+          if (ClusterService().errorMessage != null)
+            Container(
+              key: const Key('instance_list_error_banner'),
+              width: double.infinity,
+              color: PacerTheme.riskHigh.withValues(alpha: 0.1),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.error_outline, size: 18, color: PacerTheme.riskHigh),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      ClusterService().errorMessage!,
+                      style: const TextStyle(fontSize: 12, color: PacerTheme.riskHigh),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => ClusterService().fetchInstances(forceRefresh: true),
+                    child: Text(appTr('retry')),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: ListView.separated(
               padding: const EdgeInsets.all(16),

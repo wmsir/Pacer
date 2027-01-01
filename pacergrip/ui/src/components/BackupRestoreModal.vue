@@ -7,13 +7,18 @@ import {
   listDatabases,
   listRoutines,
   listTables,
+  parallelChunkedBackup,
+  pickDirectoryToMount,
   pickSaveSqlDumpPath,
   pickSqlScriptFile,
+  selectiveTableRestore,
   type ConnectionProfile,
   type DatabaseMeta,
   type EnhancedSqlDumpResultDto,
   type EnhancedSqlRestoreResultDto,
+  type ParallelBackupResultDto,
   type RoutineMeta,
+  type SelectiveRestoreResultDto,
   type TableMeta,
 } from '../api/ipc';
 import {
@@ -30,7 +35,7 @@ const props = defineProps<{
   routinesByKey?: Record<string, RoutineMeta[]>;
   initialProfileId?: string;
   initialDbName?: string;
-  initialTab?: 'backup' | 'restore';
+  initialTab?: 'backup' | 'restore' | 'parallel_backup' | 'selective_restore';
   busy?: boolean;
 }>();
 
@@ -40,7 +45,7 @@ const emit = defineEmits<{
   (e: 'restored', profileId: string, dbName: string): void;
 }>();
 
-const activeTab = ref<'backup' | 'restore'>('backup');
+const activeTab = ref<'backup' | 'restore' | 'parallel_backup' | 'selective_restore'>('backup');
 
 const localDbs = reactive<Record<string, DatabaseMeta[]>>({});
 const localTables = reactive<Record<string, TableMeta[]>>({});
@@ -75,6 +80,25 @@ const rsProdConfirmed = ref(false);
 const rsRunning = ref(false);
 const rsError = ref('');
 const rsResult = ref<EnhancedSqlRestoreResultDto | null>(null);
+
+// Parallel Chunked Backup (.pacer-bk + S3 Presigned Upload) state
+const pbOutputDir = ref('');
+const pbConcurrency = ref(4);
+const pbChunkRows = ref(5000);
+const pbCompressGzip = ref(true);
+const pbPresignedUrl = ref('');
+const pbRunning = ref(false);
+const pbError = ref('');
+const pbResult = ref<ParallelBackupResultDto | null>(null);
+
+// Selective Table Restore state
+const srManifestPath = ref('');
+const srTablesText = ref('');
+const srTruncateBefore = ref(false);
+const srDryRun = ref(true);
+const srRunning = ref(false);
+const srError = ref('');
+const srResult = ref<SelectiveRestoreResultDto | null>(null);
 
 function engineKeyOfProfile(prof: ConnectionProfile | undefined | null): string {
   if (!prof) return 'mysql';
@@ -379,6 +403,122 @@ async function copyRestoreErrors() {
   }
 }
 
+async function browseParallelBackupDir() {
+  if (!isNativeRuntime()) {
+    emit('notify', '请在桌面端选择 .pacer-bk 归档输出目录');
+    return;
+  }
+  try {
+    const picked = await pickDirectoryToMount(pbOutputDir.value || undefined);
+    if (picked) pbOutputDir.value = picked;
+  } catch (err) {
+    pbError.value = String(err);
+  }
+}
+
+async function executeParallelBackup() {
+  if (!bkProfileId.value || !bkDbName.value) {
+    pbError.value = '请选择需要并行备份的连接与数据库';
+    return;
+  }
+  if (bkSelectedObjects.value.length === 0) {
+    pbError.value = '请至少勾选 1 张需要并行分块备份的数据表';
+    return;
+  }
+  if (!pbOutputDir.value.trim()) {
+    pbError.value = '请选择或填写 .pacer-bk 归档输出目录';
+    return;
+  }
+  pbRunning.value = true;
+  pbError.value = '';
+  pbResult.value = null;
+  try {
+    const res = await parallelChunkedBackup({
+      profileId: bkProfileId.value,
+      dbName: bkDbName.value,
+      tables: [...bkSelectedObjects.value],
+      outputDir: pbOutputDir.value.trim(),
+      concurrency: Math.max(1, Math.min(16, Math.floor(pbConcurrency.value || 4))),
+      chunkRows: Math.max(200, Math.min(50000, Math.floor(pbChunkRows.value || 5000))),
+      compressGzip: pbCompressGzip.value,
+      presignedUploadUrl: pbPresignedUrl.value.trim() || null,
+    });
+    pbResult.value = res;
+    srManifestPath.value = res.manifestPath;
+    srTablesText.value = res.tables.map((t) => t.tableName).join(', ');
+    emit(
+      'notify',
+      `并行分块备份完成：${res.totalTables} 表 / ${res.totalRows.toLocaleString()} 行（${res.durationMs} ms）`,
+    );
+  } catch (err) {
+    pbError.value = `并行分块备份失败：${String(err)}`;
+  } finally {
+    pbRunning.value = false;
+  }
+}
+
+function jumpToSelectiveRestoreWithManifest() {
+  if (pbResult.value) {
+    srManifestPath.value = pbResult.value.manifestPath;
+    srTablesText.value = pbResult.value.tables.map((t) => t.tableName).join(', ');
+  }
+  activeTab.value = 'selective_restore';
+}
+
+async function executeSelectiveRestore() {
+  if (!rsProfileId.value || !rsDbName.value) {
+    srError.value = '请选择目标连接与数据库';
+    return;
+  }
+  if (!srManifestPath.value.trim()) {
+    srError.value = '请填写 .pacer-bk 备份清单路径 (manifest.json)';
+    return;
+  }
+  const tables = srTablesText.value
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tables.length === 0) {
+    srError.value = '请指定至少 1 张需要选择性恢复的表名';
+    return;
+  }
+  if (!srDryRun.value && rsIsReadOnly.value) {
+    srError.value = '目标连接为只读模式，仅允许 Dry-Run 校验';
+    return;
+  }
+  if (!srDryRun.value && rsIsProd.value && !rsProdConfirmed.value) {
+    srError.value = '目标连接为 PROD 生产环境，请先勾选下方生产环境确认';
+    return;
+  }
+  srRunning.value = true;
+  srError.value = '';
+  srResult.value = null;
+  try {
+    const res = await selectiveTableRestore({
+      profileId: rsProfileId.value,
+      dbName: rsDbName.value,
+      manifestPath: srManifestPath.value.trim(),
+      tables,
+      truncateBeforeRestore: srTruncateBefore.value,
+      dryRun: srDryRun.value,
+    });
+    srResult.value = res;
+    emit(
+      'notify',
+      res.dryRun
+        ? `选择性恢复预检通过：校验 ${res.restoredTables.length} 张表（SHA-256 ${res.verifiedChecksums ? '一致' : '异常'}）`
+        : `单表选择性恢复完成：恢复 ${res.restoredTables.length} 表 / ${res.totalRowsRestored.toLocaleString()} 行（${res.durationMs} ms）`,
+    );
+    if (!res.dryRun) {
+      emit('restored', rsProfileId.value, rsDbName.value);
+    }
+  } catch (err) {
+    srError.value = `单表选择性恢复失败：${String(err)}`;
+  } finally {
+    srRunning.value = false;
+  }
+}
+
 watch(
   () => props.visible,
   async (vis) => {
@@ -421,6 +561,22 @@ watch(
               @click="activeTab = 'restore'"
             >
               还原导入 SQL
+            </button>
+            <button
+              type="button"
+              class="br-tab-btn"
+              :class="{ active: activeTab === 'parallel_backup' }"
+              @click="activeTab = 'parallel_backup'"
+            >
+              多表并行分块备份 (.pacer-bk)
+            </button>
+            <button
+              type="button"
+              class="br-tab-btn"
+              :class="{ active: activeTab === 'selective_restore' }"
+              @click="activeTab = 'selective_restore'"
+            >
+              单表秒级选择性恢复
             </button>
           </div>
         </div>
@@ -606,7 +762,7 @@ watch(
       </div>
 
       <!-- TAB 2: RESTORE -->
-      <div v-else class="br-body">
+      <div v-else-if="activeTab === 'restore'" class="br-body">
         <div class="br-grid-2">
           <div class="form-field">
             <label>目标数据库连接</label>
@@ -730,6 +886,231 @@ watch(
               @click="executeSqlRestore"
             >
               {{ rsRunning ? '正在还原执行...' : '开始还原导入' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: PARALLEL CHUNKED BACKUP (.pacer-bk + S3 Presigned Upload) -->
+      <div v-else-if="activeTab === 'parallel_backup'" class="br-body">
+        <div class="br-grid-2">
+          <div class="form-field">
+            <label>源数据库连接</label>
+            <select v-model="bkProfileId" class="field" @change="onBackupTargetChange('profile')">
+              <option v-for="c in sqlConnections" :key="c.id" :value="c.id">
+                {{ c.name }} ({{ getEngineDisplayName(engineKeyOfProfile(c)) }})
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>源数据库 / Schema</label>
+            <select v-model="bkDbName" class="field" @change="onBackupTargetChange('db')">
+              <option v-for="d in bkDbs" :key="d.name" :value="d.name">{{ d.name }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="br-toolbar">
+          <div class="br-toolbar-left">
+            <button type="button" class="btn btn-sm" @click="selectAllBkObjects(true)">全选数据表</button>
+            <button type="button" class="btn btn-sm" @click="selectAllBkObjects(false)">清空</button>
+            <span class="br-muted">已勾选 {{ bkSelectedObjects.length }} 张表进行并行分块归档</span>
+          </div>
+        </div>
+
+        <div class="commercial-checklist-box" style="max-height: 120px">
+          <label v-for="t in bkBaseTables" :key="`pb-${t.name}`" class="commercial-check-item">
+            <input
+              type="checkbox"
+              :checked="bkSelectedObjects.includes(t.name)"
+              @change="toggleBkObject(t.name)"
+            />
+            <span class="br-ellipsis">{{ t.name }}</span>
+          </label>
+        </div>
+
+        <div class="br-options-card">
+          <div class="br-options-row">
+            <span class="br-opt-label">并行参数</span>
+            <span class="br-inline-num">
+              <span>并发线程</span>
+              <input v-model.number="pbConcurrency" type="number" min="1" max="16" class="field" style="width: 68px; padding: 3px 6px" />
+            </span>
+            <span class="br-inline-num">
+              <span>每块行数</span>
+              <input v-model.number="pbChunkRows" type="number" min="200" max="50000" class="field" style="width: 88px; padding: 3px 6px" />
+            </span>
+            <label class="commercial-check">
+              <input v-model="pbCompressGzip" type="checkbox" />
+              <span>启用 Gzip 分块压缩与 SHA-256 完整性校验</span>
+            </label>
+          </div>
+
+          <div class="br-path-row">
+            <span class="br-opt-label">归档目录</span>
+            <input
+              v-model="pbOutputDir"
+              type="text"
+              class="field mono"
+              style="flex: 1"
+              placeholder="选择 .pacer-bk 多表并行归档输出目录..."
+            />
+            <button type="button" class="btn btn-sm" @click="browseParallelBackupDir">选择目录...</button>
+          </div>
+
+          <div class="br-path-row">
+            <span class="br-opt-label">S3 上传</span>
+            <input
+              v-model="pbPresignedUrl"
+              type="text"
+              class="field mono"
+              style="flex: 1"
+              placeholder="可选：S3 / 对象存储预签名上传 URL (PUT Presigned URL)"
+            />
+          </div>
+        </div>
+
+        <div v-if="pbError" class="status-banner-error">{{ pbError }}</div>
+
+        <div v-if="pbResult" class="br-success-card">
+          <div class="br-result-kpis">
+            <div><span>归档表数</span><strong>{{ pbResult.totalTables }}</strong></div>
+            <div><span>总行数</span><strong>{{ pbResult.totalRows.toLocaleString() }}</strong></div>
+            <div><span>压缩体积</span><strong>{{ formatBytes(pbResult.totalBytes) }}</strong></div>
+            <div><span>S3 上传</span><strong>{{ pbResult.uploadedRemote ? '已上传' : '仅本地' }}</strong></div>
+            <div><span>耗时</span><strong>{{ pbResult.durationMs }} ms</strong></div>
+          </div>
+          <div class="br-path-echo">清单路径：{{ pbResult.manifestPath }}</div>
+          <div v-if="pbResult.tables.length > 0" class="br-err-scroll" style="margin-top: 8px; max-height: 140px">
+            <table class="designer-table mono">
+              <thead>
+                <tr>
+                  <th>表名</th>
+                  <th>分块文件</th>
+                  <th>行数</th>
+                  <th>体积</th>
+                  <th>SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="tb in pbResult.tables" :key="tb.tableName">
+                  <td>{{ tb.tableName }}</td>
+                  <td>{{ tb.fileName }}</td>
+                  <td>{{ tb.rowCount.toLocaleString() }}</td>
+                  <td>{{ formatBytes(tb.bytesWritten) }}</td>
+                  <td>{{ tb.sha256.slice(0, 16) }}…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 8px">
+          <button
+            v-if="pbResult"
+            type="button"
+            class="btn btn-sm"
+            @click="jumpToSelectiveRestoreWithManifest"
+          >
+            前往单表选择性恢复 →
+          </button>
+          <span v-else class="br-muted">支持按表并行分块归档，生成含 SHA-256 校验的 .pacer-bk 清单</span>
+          <div style="display: flex; gap: 8px">
+            <button type="button" class="btn btn-sm" @click="emit('close')">关闭</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="pbRunning || !bkProfileId || !bkDbName || !pbOutputDir.trim()"
+              @click="executeParallelBackup"
+            >
+              {{ pbRunning ? '并行归档中...' : '开始多表并行备份' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: SELECTIVE TABLE RESTORE -->
+      <div v-else class="br-body">
+        <div class="br-grid-2">
+          <div class="form-field">
+            <label>目标数据库连接</label>
+            <select v-model="rsProfileId" class="field" @change="onRestoreProfileChange">
+              <option v-for="c in sqlConnections" :key="c.id" :value="c.id">
+                {{ c.name }} ({{ getEngineDisplayName(engineKeyOfProfile(c)) }} · {{ c.env }})
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>目标数据库 / Schema</label>
+            <select v-model="rsDbName" class="field">
+              <option v-for="d in rsDbs" :key="d.name" :value="d.name">{{ d.name }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="br-options-card">
+          <div class="br-path-row">
+            <span class="br-opt-label">清单文件</span>
+            <input
+              v-model="srManifestPath"
+              type="text"
+              class="field mono"
+              style="flex: 1"
+              placeholder="输入 .pacer-bk 备份清单绝对路径（manifest.json）"
+            />
+          </div>
+          <div class="form-field">
+            <label>选择性恢复表清单（逗号或换行分隔，仅恢复指定表）</label>
+            <textarea
+              v-model="srTablesText"
+              class="field mono"
+              rows="2"
+              placeholder="例如：orders, order_items"
+            />
+          </div>
+          <div class="br-options-row">
+            <label class="commercial-check">
+              <input v-model="srDryRun" type="checkbox" />
+              <span>Dry-Run 预检模式（校验 SHA-256 与分块可读性，不写入目标表）</span>
+            </label>
+            <label class="commercial-check">
+              <input v-model="srTruncateBefore" type="checkbox" />
+              <span>恢复前先 TRUNCATE 目标表</span>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="rsIsProd && !srDryRun" class="commercial-prod-guard">
+          <label class="commercial-check" style="color: var(--prod); font-weight: 600">
+            <input v-model="rsProdConfirmed" type="checkbox" />
+            <span>目标连接「{{ rsProfile?.name }}」为 PROD 生产环境，我已确认执行单表选择性恢复</span>
+          </label>
+        </div>
+
+        <div v-if="srError" class="status-banner-error">{{ srError }}</div>
+
+        <div v-if="srResult" class="br-restore-report">
+          <div class="br-result-kpis">
+            <div><span>恢复表数</span><strong>{{ srResult.restoredTables.length }}</strong></div>
+            <div><span>恢复行数</span><strong>{{ srResult.totalRowsRestored.toLocaleString() }}</strong></div>
+            <div><span>SHA-256 校验</span><strong>{{ srResult.verifiedChecksums ? '通过' : '失败' }}</strong></div>
+            <div><span>执行模式</span><strong>{{ srResult.dryRun ? 'Dry-Run 预检' : '真实写入' }}</strong></div>
+            <div><span>耗时</span><strong>{{ srResult.durationMs }} ms</strong></div>
+          </div>
+          <div class="br-path-echo">{{ srResult.summary }}</div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 8px">
+          <span class="br-muted">从 .pacer-bk 并行分块清单中精准定位单表秒级恢复</span>
+          <div style="display: flex; gap: 8px">
+            <button type="button" class="btn btn-sm" @click="emit('close')">关闭</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="srRunning || !rsProfileId || !rsDbName || !srManifestPath.trim() || (!srDryRun && rsIsProd && !rsProdConfirmed)"
+              @click="executeSelectiveRestore"
+            >
+              {{ srRunning ? '恢复执行中...' : srDryRun ? '运行 SHA-256 预检' : '立即单表秒级恢复' }}
             </button>
           </div>
         </div>

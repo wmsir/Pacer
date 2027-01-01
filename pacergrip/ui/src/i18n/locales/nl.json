@@ -193,7 +193,17 @@
     "copySelectedNotice": "{count} geselecteerde rijen gekopieerd ({format})",
     "copyAllNotice": "Alle {count} rijen gekopieerd ({format})",
     "langLabel": "Interfacetaal",
-    "langAuto": "Systeem volgen"
+    "langAuto": "Systeem volgen",
+    "sqlNotebookTitle": "Interactief SQL-notebook",
+    "workspaceGitTitle": "Werkruimte Git-venster",
+    "mppLakeStreamTitle": "Warehouse-, Zoek- & Streamstudio",
+    "relatedRowsDrillDown": "Gerelateerde rijen (F4)",
+    "pinResultSnapshot": "Resultaat vastzetten",
+    "pinnedResultDiff": "Momentopname-diff",
+    "payloadAutoInspector": "Payload-decoder",
+    "plStepDebugger": "PL-stappendebugger",
+    "parallelChunkedBackup": "Parallelle blokback-up",
+    "trayDaemonCatchUp": "Systeemvak en inhaalcontrole"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functies / Procedures / Triggers",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Auditketensync uit",
     "未启用自动锁屏": "Automatisch vergrendelen uit",
     "企业集中管控": "Centraal beheerd",
-    "单机自由模式": "Zelfstandige modus"
+    "单机自由模式": "Zelfstandige modus",
+    "钉住结果": "Resultaat vastzetten",
+    "快照对比": "Momentopname-diff",
+    "载荷解码": "Payload-decoder",
+    "断点单步调试": "PL-stappendebugger",
+    "交互式 SQL 笔记本": "Interactief SQL-notebook",
+    "工作区 Git 工具窗": "Werkruimte Git-venster",
+    "多表并行分块备份 (.pacer-bk)": "Parallelle blokback-up",
+    "关联行钻取 F4": "Gerelateerde rijen (F4)"
   }
 }

@@ -2651,6 +2651,89 @@ async fn dispatch_command(
                 .await?,
             )
         }
+        "related_rows_drill_down_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::RelatedRowsDrillRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::related_rows_drill_down(state, a.request).await?)
+        }
+        "decode_binary_payload_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::BinaryPayloadDecodeRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::decode_binary_payload(a.request))
+        }
+        "routine_debug_step_run_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::RoutineDebugRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::routine_debug_step_run(state, a.request).await?)
+        }
+        "workspace_git_exec_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::WorkspaceGitRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::workspace_git_exec(state, a.request).await?)
+        }
+        "mpp_lake_stream_inspect_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::MppLakeStreamRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::mpp_lake_stream_inspect(state, a.request).await?)
+        }
+        "parallel_chunked_backup_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::ParallelBackupRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::parallel_chunked_backup(state, a.request).await?)
+        }
+        "selective_table_restore_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::SelectiveRestoreRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::selective_table_restore(state, a.request).await?)
+        }
+        "notebook_execute_pipeline_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::NotebookPipelineRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::ultimate_parity::notebook_execute_pipeline(state, a.request).await?)
+        }
+        "automation_catch_up_missed_runs_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::ultimate_parity::AutomationCatchUpRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::ultimate_parity::automation_catch_up_missed_runs(state, a.request).await?,
+            )
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

@@ -193,7 +193,17 @@
     "copySelectedNotice": "選択中の {count} 行をコピーしました（{format}）",
     "copyAllNotice": "全 {count} 行をコピーしました（{format}）",
     "langLabel": "表示言語",
-    "langAuto": "システムに従う"
+    "langAuto": "システムに従う",
+    "sqlNotebookTitle": "対話型 SQL ノートブック",
+    "workspaceGitTitle": "ワークスペース Git ツール",
+    "mppLakeStreamTitle": "ウェアハウス・検索・ストリーム",
+    "relatedRowsDrillDown": "関連行ドリルダウン (F4)",
+    "pinResultSnapshot": "結果をピン留め",
+    "pinnedResultDiff": "スナップショット比較",
+    "payloadAutoInspector": "ペイロード解析",
+    "plStepDebugger": "PL ステップデバッガ",
+    "parallelChunkedBackup": "並列チャンクバックアップ",
+    "trayDaemonCatchUp": "常駐トレイ・未実行リカバリ"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 関数 / ストアドプロシージャ / トリガー",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "監査チェーン同期無効",
     "未启用自动锁屏": "自動ロック無効",
     "企业集中管控": "企業集中管理",
-    "单机自由模式": "スタンドアロンモード"
+    "单机自由模式": "スタンドアロンモード",
+    "钉住结果": "結果をピン留め",
+    "快照对比": "スナップショット比較",
+    "载荷解码": "ペイロード解析",
+    "断点单步调试": "PL ステップデバッガ",
+    "交互式 SQL 笔记本": "対話型 SQL ノートブック",
+    "工作区 Git 工具窗": "ワークスペース Git ツール",
+    "多表并行分块备份 (.pacer-bk)": "並列チャンクバックアップ",
+    "关联行钻取 F4": "関連行ドリルダウン (F4)"
   }
 }

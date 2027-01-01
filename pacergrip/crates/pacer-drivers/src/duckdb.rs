@@ -384,7 +384,7 @@ pub async fn query_multi_tables_in_memory_sqlite(
     let exec_sql = if is_explain {
         clean_sql
     } else {
-        format!("SELECT * FROM ({clean_sql}) AS _pacer_q LIMIT {eff_limit}")
+        build_capped_sqlite_analytics_sql(&clean_sql, eff_limit)
     };
 
     let fetched = sqlx::query(&exec_sql)
@@ -415,6 +415,12 @@ pub async fn query_multi_tables_in_memory_sqlite(
         engine_used: "builtin-sqlite-analytics".to_string(),
         aliases,
     })
+}
+
+/// Wraps an analytical `SELECT` / `WITH` CTE / `UNION` / Window query safely for SQLite with a row cap.
+fn build_capped_sqlite_analytics_sql(clean_sql: &str, eff_limit: usize) -> String {
+    let trimmed = clean_sql.trim().trim_end_matches(';').trim();
+    format!("SELECT * FROM ({trimmed}) AS _pacer_q LIMIT {eff_limit}")
 }
 
 /// Validates that a local-file analytical SQL query is strictly read-only.
@@ -830,7 +836,7 @@ pub async fn query_rows_in_memory_sqlite(
     let exec_sql = if is_explain {
         clean_sql
     } else {
-        format!("SELECT * FROM ({clean_sql}) AS _pacer_q LIMIT {eff_limit}")
+        build_capped_sqlite_analytics_sql(&clean_sql, eff_limit)
     };
 
     let fetched = sqlx::query(&exec_sql)
@@ -1359,5 +1365,27 @@ mod tests {
         assert_eq!(out.rows[1]["name"], json!("Alice"));
         assert_eq!(out.rows[1]["order_cnt"], json!(2));
         assert_eq!(out.rows[1]["total_amount"], json!(100.0));
+
+        // Verify WITH CTE + UNION ALL + Window Function (ROW_NUMBER / SUM OVER)
+        let advanced = query_multi_tables_in_memory_sqlite(
+            &tables,
+            "WITH base AS ( \
+                SELECT u.name, o.amount, 'primary' AS bucket FROM orders o JOIN users u ON o.user_id = u.id \
+                UNION ALL \
+                SELECT u.name, o.amount * 0.5 AS amount, 'bonus' AS bucket FROM orders o JOIN users u ON o.user_id = u.id \
+             ) \
+             SELECT name, bucket, amount, \
+                    ROW_NUMBER() OVER (PARTITION BY name ORDER BY amount DESC) AS rn, \
+                    ROUND(SUM(amount) OVER (PARTITION BY name), 2) AS running_total \
+             FROM base ORDER BY name ASC, rn ASC",
+            50,
+        )
+        .await
+        .expect("CTE + UNION ALL + Window function should succeed");
+        assert_eq!(advanced.rows.len(), 6);
+        assert_eq!(advanced.columns, vec!["name", "bucket", "amount", "rn", "running_total"]);
+        assert_eq!(advanced.rows[0]["name"], json!("Alice"));
+        assert_eq!(advanced.rows[0]["rn"], json!(1));
+        assert_eq!(advanced.rows[0]["running_total"], json!(150.0));
     }
 }

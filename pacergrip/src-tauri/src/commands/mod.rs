@@ -2193,3 +2193,78 @@ pub async fn redis_inspect_cluster_and_memory_cmd(
     )
     .await
 }
+
+// ============================================================================
+// v0.10.26 Ultimate Competitor Parity Commands (ALL async fn per desktop gate)
+// ============================================================================
+
+#[tauri::command]
+pub async fn related_rows_drill_down_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::RelatedRowsDrillRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::RelatedRowsDrillResultDto, String> {
+    pacer_runtime::ultimate_parity::related_rows_drill_down(&state, request).await
+}
+
+#[tauri::command]
+pub async fn decode_binary_payload_cmd(
+    request: pacer_runtime::ultimate_parity::BinaryPayloadDecodeRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::BinaryPayloadDecodeResultDto, String> {
+    Ok(pacer_runtime::ultimate_parity::decode_binary_payload(request))
+}
+
+#[tauri::command]
+pub async fn routine_debug_step_run_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::RoutineDebugRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::RoutineDebugResultDto, String> {
+    pacer_runtime::ultimate_parity::routine_debug_step_run(&state, request).await
+}
+
+#[tauri::command]
+pub async fn workspace_git_exec_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::WorkspaceGitRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::WorkspaceGitResultDto, String> {
+    pacer_runtime::ultimate_parity::workspace_git_exec(&state, request).await
+}
+
+#[tauri::command]
+pub async fn mpp_lake_stream_inspect_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::MppLakeStreamRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::MppLakeStreamResultDto, String> {
+    pacer_runtime::ultimate_parity::mpp_lake_stream_inspect(&state, request).await
+}
+
+#[tauri::command]
+pub async fn parallel_chunked_backup_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::ParallelBackupRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::ParallelBackupResultDto, String> {
+    pacer_runtime::ultimate_parity::parallel_chunked_backup(&state, request).await
+}
+
+#[tauri::command]
+pub async fn selective_table_restore_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::SelectiveRestoreRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::SelectiveRestoreResultDto, String> {
+    pacer_runtime::ultimate_parity::selective_table_restore(&state, request).await
+}
+
+#[tauri::command]
+pub async fn notebook_execute_pipeline_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::NotebookPipelineRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::NotebookPipelineResultDto, String> {
+    pacer_runtime::ultimate_parity::notebook_execute_pipeline(&state, request).await
+}
+
+#[tauri::command]
+pub async fn automation_catch_up_missed_runs_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::ultimate_parity::AutomationCatchUpRequestDto,
+) -> Result<pacer_runtime::ultimate_parity::AutomationCatchUpResultDto, String> {
+    pacer_runtime::ultimate_parity::automation_catch_up_missed_runs(&state, request).await
+}

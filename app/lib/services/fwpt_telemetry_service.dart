@@ -21,6 +21,11 @@ class FwptTelemetryService {
   static bool _started = false;
   static bool _airGappedRuntime = false;
 
+  static bool get isAirGappedRuntime => _airGappedRuntime;
+
+  static bool get isAirGappedEffective =>
+      AppConfig.airGappedMode || _airGappedRuntime;
+
   static bool get isBlocked =>
       AppConfig.airGappedMode || _airGappedRuntime || !enabled;
 

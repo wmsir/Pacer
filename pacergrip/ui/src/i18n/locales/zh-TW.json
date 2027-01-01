@@ -193,7 +193,17 @@
     "copySelectedNotice": "已複製選取的 {count} 筆（{format}）",
     "copyAllNotice": "已複製全部 {count} 筆（{format}）",
     "langLabel": "介面語言",
-    "langAuto": "跟隨系統"
+    "langAuto": "跟隨系統",
+    "sqlNotebookTitle": "互動式 SQL 筆記本",
+    "workspaceGitTitle": "工作區 Git 工具視窗",
+    "mppLakeStreamTitle": "數倉・檢索・串流工作台",
+    "relatedRowsDrillDown": "關聯列鑽取 (F4)",
+    "pinResultSnapshot": "釘住結果",
+    "pinnedResultDiff": "快照對比",
+    "payloadAutoInspector": "載荷解碼",
+    "plStepDebugger": "中斷點單步除錯",
+    "parallelChunkedBackup": "多表平行分塊備份",
+    "trayDaemonCatchUp": "系統匣常駐與錯失補跑"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 函式 / 預存程序 / 觸發程序",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "稽核鏈同步已關閉",
     "未启用自动锁屏": "未啟用自動鎖屏",
     "企业集中管控": "企業集中管控",
-    "单机自由模式": "單機自由模式"
+    "单机自由模式": "單機自由模式",
+    "钉住结果": "釘住結果",
+    "快照对比": "快照對比",
+    "载荷解码": "載荷解碼",
+    "断点单步调试": "中斷點單步除錯",
+    "交互式 SQL 笔记本": "互動式 SQL 筆記本",
+    "工作区 Git 工具窗": "工作區 Git 工具視窗",
+    "多表并行分块备份 (.pacer-bk)": "多表平行分塊備份",
+    "关联行钻取 F4": "關聯列鑽取 (F4)"
   }
 }

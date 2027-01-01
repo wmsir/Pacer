@@ -193,7 +193,17 @@
     "copySelectedNotice": "{count} baris terpilih disalin ({format})",
     "copyAllNotice": "Semua {count} baris disalin ({format})",
     "langLabel": "Bahasa Antarmuka",
-    "langAuto": "Ikuti Sistem"
+    "langAuto": "Ikuti Sistem",
+    "sqlNotebookTitle": "Buku Catatan SQL Interaktif",
+    "workspaceGitTitle": "Jendela Git Ruang Kerja",
+    "mppLakeStreamTitle": "Studio Gudang Data, Pencarian & Aliran",
+    "relatedRowsDrillDown": "Telusuri Baris Terkait (F4)",
+    "pinResultSnapshot": "Sematkan Hasil",
+    "pinnedResultDiff": "Bandingkan Snapshot",
+    "payloadAutoInspector": "Dekoder Payload",
+    "plStepDebugger": "Debugger Langkah PL",
+    "parallelChunkedBackup": "Cadangan Paralel Bertahap",
+    "trayDaemonCatchUp": "Daemon Baki & Pengejaran Jadwal"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Fungsi / Prosedur / Pemicu",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Sinkronisasi Audit Nonaktif",
     "未启用自动锁屏": "Kunci Otomatis Nonaktif",
     "企业集中管控": "Terkelola Perusahaan",
-    "单机自由模式": "Mode Mandiri"
+    "单机自由模式": "Mode Mandiri",
+    "钉住结果": "Sematkan Hasil",
+    "快照对比": "Bandingkan Snapshot",
+    "载荷解码": "Dekoder Payload",
+    "断点单步调试": "Debugger Langkah PL",
+    "交互式 SQL 笔记本": "Buku Catatan SQL Interaktif",
+    "工作区 Git 工具窗": "Jendela Git Ruang Kerja",
+    "多表并行分块备份 (.pacer-bk)": "Cadangan Paralel Bertahap",
+    "关联行钻取 F4": "Telusuri Baris Terkait (F4)"
   }
 }

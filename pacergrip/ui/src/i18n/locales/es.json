@@ -193,7 +193,17 @@
     "copySelectedNotice": "Se copiaron {count} filas seleccionadas ({format})",
     "copyAllNotice": "Se copiaron todas las {count} filas ({format})",
     "langLabel": "Idioma de la interfaz",
-    "langAuto": "Seguir al sistema"
+    "langAuto": "Seguir al sistema",
+    "sqlNotebookTitle": "Cuaderno SQL interactivo",
+    "workspaceGitTitle": "Ventana Git del espacio",
+    "mppLakeStreamTitle": "Estudio Almacén, Búsqueda y Flujo",
+    "relatedRowsDrillDown": "Filas relacionadas (F4)",
+    "pinResultSnapshot": "Fijar resultado",
+    "pinnedResultDiff": "Comparar instantánea",
+    "payloadAutoInspector": "Decodificador de carga",
+    "plStepDebugger": "Depurador paso a paso PL",
+    "parallelChunkedBackup": "Copia paralela por bloques",
+    "trayDaemonCatchUp": "Bandeja residente y recuperación"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funciones / Procedimientos / Disparadores",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Sincronización de auditoría desactivada",
     "未启用自动锁屏": "Bloqueo automático desactivado",
     "企业集中管控": "Gestión centralizada",
-    "单机自由模式": "Modo independiente"
+    "单机自由模式": "Modo independiente",
+    "钉住结果": "Fijar resultado",
+    "快照对比": "Comparar instantánea",
+    "载荷解码": "Decodificador de carga",
+    "断点单步调试": "Depurador paso a paso PL",
+    "交互式 SQL 笔记本": "Cuaderno SQL interactivo",
+    "工作区 Git 工具窗": "Ventana Git del espacio",
+    "多表并行分块备份 (.pacer-bk)": "Copia paralela por bloques",
+    "关联行钻取 F4": "Filas relacionadas (F4)"
   }
 }

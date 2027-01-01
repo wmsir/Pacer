@@ -1,5 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
+import {
+  decodeBinaryPayload,
+  type BinaryPayloadDecodeResultDto,
+} from '../api/ipc';
+import {
+  inspectEncodedPayloadInstant,
+  parseProtoFieldMap,
+} from '../utils/binaryPayloadTools';
 import { formatHexDump } from '../utils/commercialTools';
 import {
   decompressGzipBytesToUtf8,
@@ -62,13 +70,21 @@ const emit = defineEmits<{
 }>();
 
 type DrawerTopTab = 'preview' | 'form';
-type PreviewMode = 'auto' | 'text' | 'json' | 'hex' | 'geo' | 'media';
+type PreviewMode = 'auto' | 'text' | 'json' | 'hex' | 'geo' | 'media' | 'payload';
 
 const activeTopTab = ref<DrawerTopTab>('preview');
 const mode = ref<PreviewMode>('auto');
 const wrapLines = ref(true);
 const showWhitespaceSymbols = ref(false);
 const formFilterText = ref('');
+
+// Binary / Compressed / Serialized Payload Auto-Inspector state
+const protoFieldMapText = ref('');
+const deepDecodeLoading = ref(false);
+const deepDecodeError = ref<string | null>(null);
+const deepDecodeResult = ref<BinaryPayloadDecodeResultDto | null>(null);
+
+const parsedProtoFieldMap = computed(() => parseProtoFieldMap(protoFieldMapText.value));
 
 // Binary upload & Gzip async preview state
 const binaryUploadInputRef = ref<HTMLInputElement | null>(null);
@@ -147,12 +163,23 @@ const parsedJsonPretty = computed<string | null>(() => {
   return null;
 });
 
-const effectiveMode = computed<'text' | 'json' | 'hex' | 'geo' | 'media'>(() => {
+const effectiveMode = computed<'text' | 'json' | 'hex' | 'geo' | 'media' | 'payload'>(() => {
   if (mode.value !== 'auto') {
     if (mode.value === 'geo' && detectedGeo.value === null) return 'text';
     if (mode.value === 'json' && parsedJsonPretty.value === null) return 'text';
     if (mode.value === 'media' && binaryInspection.value === null) return 'text';
+    if (mode.value === 'payload' && isNull.value) return 'text';
     return mode.value;
+  }
+  const inst = instantPayload.value;
+  if (
+    inst &&
+    (inst.jwt !== null ||
+      inst.finalFormat === 'msgpack' ||
+      inst.finalFormat === 'protobuf' ||
+      (inst.compression !== null && inst.compression.codec !== 'gzip'))
+  ) {
+    return 'payload';
   }
   const bin = binaryInspection.value;
   if (bin && (bin.isImage || bin.isPdf || bin.isGzip)) return 'media';
@@ -160,6 +187,66 @@ const effectiveMode = computed<'text' | 'json' | 'hex' | 'geo' | 'media'>(() => 
   if (parsedJsonPretty.value !== null) return 'json';
   return 'text';
 });
+
+const instantPayload = computed(() =>
+  isNull.value ? null : inspectEncodedPayloadInstant(rawText.value, parsedProtoFieldMap.value),
+);
+
+const hasSmartPayloadMatch = computed(() => {
+  const inst = instantPayload.value;
+  if (!inst) return false;
+  return (
+    inst.jwt !== null ||
+    inst.compression !== null ||
+    inst.finalFormat === 'msgpack' ||
+    inst.finalFormat === 'protobuf' ||
+    inst.detectedChain.includes('base64')
+  );
+});
+
+const effectivePayloadCopyJson = computed<string | null>(() => {
+  const deep = deepDecodeResult.value;
+  if (deep) {
+    for (let i = deep.layers.length - 1; i >= 0; i -= 1) {
+      if (deep.layers[i].structuredJson !== undefined) {
+        try {
+          return JSON.stringify(deep.layers[i].structuredJson, null, 2);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return instantPayload.value?.copyableJson ?? null;
+});
+
+async function runDeepBinaryDecode() {
+  if (isNull.value || !rawText.value.trim()) return;
+  deepDecodeLoading.value = true;
+  deepDecodeError.value = null;
+  try {
+    const fieldMap = parsedProtoFieldMap.value;
+    deepDecodeResult.value = await decodeBinaryPayload({
+      rawValue: rawText.value,
+      encodingHint: 'auto',
+      protoFieldMap: Object.keys(fieldMap).length > 0 ? fieldMap : undefined,
+    });
+  } catch (err) {
+    deepDecodeError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    deepDecodeLoading.value = false;
+  }
+}
+
+function copyDecodedPayloadJson() {
+  const target =
+    effectivePayloadCopyJson.value ??
+    deepDecodeResult.value?.finalPreview ??
+    instantPayload.value?.finalPreview ??
+    '';
+  if (!target) return;
+  copyText(target, '解码后 JSON');
+}
 
 const displayContent = computed(() => {
   if (isNull.value) return 'NULL';
@@ -204,6 +291,8 @@ watch(
   () => [props.columnName, props.value],
   () => {
     mode.value = 'auto';
+    deepDecodeResult.value = null;
+    deepDecodeError.value = null;
   },
 );
 
@@ -588,6 +677,15 @@ function setPreviewMode(next: PreviewMode) {
           </button>
           <button
             type="button"
+            :disabled="isNull"
+            :class="{ active: effectiveMode === 'payload' }"
+            title="自动解析 Base64 / JWT / Gzip / Zlib / Zstd / Snappy / MessagePack / Protobuf"
+            @click="setPreviewMode('payload')"
+          >
+            载荷解码{{ hasSmartPayloadMatch ? ' ●' : '' }}
+          </button>
+          <button
+            type="button"
             :class="{ active: effectiveMode === 'hex' }"
             @click="setPreviewMode('hex')"
           >
@@ -671,6 +769,107 @@ function setPreviewMode(next: PreviewMode) {
           :geometry="detectedGeo"
           @notify="(msg) => emit('notify', msg)"
         />
+
+        <!-- Auto-Inspector: Base64 / JWT / Gzip / Zlib / Zstd / Snappy / MessagePack / Protobuf -->
+        <div v-else-if="effectiveMode === 'payload' && instantPayload" class="cpd-payload-card">
+          <div class="cpd-binary-meta-row">
+            <span
+              v-for="step in (deepDecodeResult?.detectedChain ?? instantPayload.detectedChain)"
+              :key="`chain-${step}`"
+              class="cpd-bin-badge kind"
+            >
+              {{ step.toUpperCase() }}
+            </span>
+            <span
+              v-if="instantPayload.jwt"
+              class="cpd-bin-badge"
+              :class="instantPayload.jwt.expired ? 'cpd-jwt-exp' : 'cpd-jwt-ok'"
+            >
+              JWT {{ instantPayload.jwt.algorithm }} · {{ instantPayload.jwt.expirySummary }}
+            </span>
+            <span v-if="instantPayload.compression" class="cpd-bin-badge">
+              {{ instantPayload.compression.label }} ({{ instantPayload.compression.magicHex }})
+            </span>
+            <span class="cpd-bin-badge">{{ formatHumanBytes(instantPayload.byteLength) }}</span>
+          </div>
+
+          <div class="cpd-payload-actions">
+            <button
+              type="button"
+              class="cpd-mini-btn"
+              :disabled="deepDecodeLoading"
+              title="调用原生多层解码引擎解压 Gzip / Zlib / Zstd / Snappy 与嵌套二进制流"
+              @click="runDeepBinaryDecode"
+            >
+              {{ deepDecodeLoading ? '解码中...' : '原生深度解码' }}
+            </button>
+            <button
+              type="button"
+              class="cpd-mini-btn"
+              :disabled="!effectivePayloadCopyJson && !instantPayload.finalPreview"
+              @click="copyDecodedPayloadJson"
+            >
+              一键复制 JSON
+            </button>
+          </div>
+
+          <div v-if="deepDecodeError" class="cpd-gzip-state is-error">{{ deepDecodeError }}</div>
+
+          <!-- JWT Structured Breakdown -->
+          <div v-if="instantPayload.jwt" class="cpd-jwt-box">
+            <div class="cpd-jwt-meta">
+              <span v-if="instantPayload.jwt.issuedAtIso">签发: {{ instantPayload.jwt.issuedAtIso }}</span>
+              <span v-if="instantPayload.jwt.expiresAtIso">过期: {{ instantPayload.jwt.expiresAtIso }}</span>
+            </div>
+            <pre class="cpd-code wrapped json">{{ instantPayload.finalPreview }}</pre>
+          </div>
+
+          <!-- Protobuf Wire Tags + Custom .proto Field Map -->
+          <div
+            v-if="instantPayload.protobufFields.length > 0 || instantPayload.finalFormat === 'binary' || instantPayload.finalFormat === 'protobuf'"
+            class="cpd-proto-box"
+          >
+            <label class="cpd-proto-label">自定义 .proto 字段映射（支持 JSON / `1=user_id` / `.proto` 语法）</label>
+            <textarea
+              v-model="protoFieldMapText"
+              class="cpd-form-input cpd-form-textarea"
+              rows="2"
+              placeholder="例如：1=user_id&#10;2=order_no 或 string user_name = 2;"
+            />
+            <table v-if="instantPayload.protobufFields.length > 0" class="cpd-proto-table">
+              <thead>
+                <tr>
+                  <th>Tag #</th>
+                  <th>字段名</th>
+                  <th>Wire 类型</th>
+                  <th>解码值</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(pf, pIdx) in instantPayload.protobufFields" :key="`pf-${pf.fieldNumber}-${pIdx}`">
+                  <td>#{{ pf.fieldNumber }}</td>
+                  <td>{{ pf.fieldName }}</td>
+                  <td>{{ pf.wireTypeName }}</td>
+                  <td>{{ pf.rawDisplay }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Decoded Layers Preview -->
+          <div
+            v-for="(layer, lIdx) in (deepDecodeResult?.layers ?? instantPayload.layers)"
+            :key="`lay-${lIdx}-${layer.format}`"
+            class="cpd-layer-box"
+          >
+            <div class="cpd-layer-head">
+              <strong>{{ layer.layer }}</strong>
+              <span class="cpd-bin-badge">{{ layer.format }} · {{ formatHumanBytes(layer.byteLength) }}</span>
+            </div>
+            <div class="cpd-form-comment">{{ layer.summary }}</div>
+            <pre class="cpd-code wrapped">{{ layer.previewText }}</pre>
+          </div>
+        </div>
 
         <!-- Magic-Number Binary / Image / SVG / PDF / Gzip Preview Card -->
         <div v-else-if="effectiveMode === 'media' && binaryInspection" class="cpd-binary-card">
@@ -1529,5 +1728,76 @@ function setPreviewMode(next: PreviewMode) {
 .cpd-copy-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.cpd-payload-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cpd-payload-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cpd-jwt-ok {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.cpd-jwt-exp {
+  background: var(--prod-bg);
+  color: var(--prod);
+}
+
+.cpd-jwt-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.cpd-proto-box,
+.cpd-layer-box {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cpd-proto-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.cpd-proto-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.cpd-proto-table th,
+.cpd-proto-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  text-align: left;
+  word-break: break-all;
+}
+
+.cpd-layer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
 }
 </style>

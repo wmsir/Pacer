@@ -77,7 +77,7 @@
           </el-sub-menu>
 
           <!-- 3. 数据操作与安全 -->
-          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/audit-dashboard'])">
+          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/audit-dashboard'])">
             <template #title>
               <el-icon class="menu-icon"><Search /></el-icon>
               <span>{{ $t('menu.dataSecurity') }}</span>
@@ -85,6 +85,10 @@
             <el-menu-item index="/data-query" v-if="userStore.hasPermission('/data-query')">
               <el-icon><Search /></el-icon>
               <template #title><span>{{ $t('menu.dataQuery') }}</span></template>
+            </el-menu-item>
+            <el-menu-item index="/sql-notebook" v-if="userStore.hasPermission('/sql-notebook') || userStore.hasPermission('/data-query')">
+              <el-icon><Document /></el-icon>
+              <template #title><span>SQL 笔记本与零 SQL 卡片</span></template>
             </el-menu-item>
             <el-menu-item index="/query-access" v-if="userStore.hasPermission('/query-access')">
               <el-icon><Key /></el-icon>
@@ -922,6 +926,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/ai-sql-review': { module: '工单中心', page: 'AI 智能审核' },
   '/sql-audit-rules': { module: '工单中心', page: 'SQL 审核规则库' },
   '/data-query': { module: '数据操作与安全', page: '数据查询控制台' },
+  '/sql-notebook': { module: '数据操作与安全', page: 'SQL 笔记本与运营卡片' },
   '/query-access': { module: '数据操作与安全', page: '查询权限申请' },
   '/data-export': { module: '数据操作与安全', page: '异步数据导出' },
   '/data-archiving': { module: '数据操作与安全', page: '冷热数据归档' },
@@ -969,6 +974,7 @@ const quickNavItems = [
   { name: 'AI 智能审核', desc: '大模型 SQL 性能诊断、重写与风险审计', path: '/ai-sql-review', icon: '🤖', category: '工单中心' },
   { name: 'SQL 审核规则库', desc: '配置 36+ 条 DML/DDL/命名/性能拦截规则与自定义正则', path: '/sql-audit-rules', icon: '📏', category: '工单中心' },
   { name: '数据查询控制台', desc: '安全 Web SQL 查询与分页浏览', path: '/data-query', icon: '🔍', category: '数据与安全' },
+  { name: 'SQL 笔记本与零 SQL 卡片', desc: '交互式多块 SQL 笔记本、运营零 SQL 操作卡片与定时脱敏报表订阅', path: '/sql-notebook', icon: '📓', category: '数据与安全' },
   { name: '查询权限申请', desc: '按库或表申请限时只读查询权限，审批后生效并到期自动收回', path: '/query-access', icon: '🔑', category: '数据与安全' },
   { name: '异步数据导出', desc: '超 1000 行大数据受控导出审批，自动脱敏并加防泄密水印', path: '/data-export', icon: '📥', category: '数据与安全' },
   { name: '冷热数据归档治理', desc: '按主键分批限流归档、活跃锁熔断保护、SHA-256 校验与冷数据安全清理', path: '/data-archiving', icon: '🧊', category: '数据与安全' },
@@ -1001,6 +1007,7 @@ const userAccessibleQuickNavItems = computed(() => {
     userStore.isAdmin ||
     userStore.hasPermission(item.path) ||
     (item.path === '/data-archiving' && userStore.hasPermission('/data-export')) ||
+    (item.path === '/sql-notebook' && userStore.hasPermission('/data-query')) ||
     (item.path === '/enterprise-ops' && (userStore.hasPermission('/schema-compare') || userStore.hasPermission('/data-masking')))
   )
 })
@@ -1067,7 +1074,7 @@ const shortcutLabel = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.us
 // 侧栏只展开当前页面所在的分组，菜单不再一眼望不到头
 const menuGroups: Record<string, string[]> = {
   '/tickets': ['/ticket-list', '/ticket-create', '/ai-sql-review', '/ticket/'],
-  '/data': ['/data-query', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/audit-dashboard'],
+  '/data': ['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/audit-dashboard'],
   '/instances': ['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare', '/instance/'],
   '/perms': ['/user-list', '/role-list'],
   '/system': ['/workflow-designer', '/time-windows', '/compliance-center', '/ai-config', '/notification-config', '/license', '/settings']

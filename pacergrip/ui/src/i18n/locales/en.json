@@ -193,7 +193,17 @@
     "copySelectedNotice": "Copied {count} selected rows ({format})",
     "copyAllNotice": "Copied all {count} rows ({format})",
     "langLabel": "Interface Language",
-    "langAuto": "Follow System"
+    "langAuto": "Follow System",
+    "sqlNotebookTitle": "Interactive SQL Notebook",
+    "workspaceGitTitle": "Workspace Git Tool Window",
+    "mppLakeStreamTitle": "Warehouse, Search & Stream Studio",
+    "relatedRowsDrillDown": "Related Rows Drill-Down (F4)",
+    "pinResultSnapshot": "Pin Result",
+    "pinnedResultDiff": "Snapshot Diff",
+    "payloadAutoInspector": "Payload Decoder",
+    "plStepDebugger": "PL Step Debugger",
+    "parallelChunkedBackup": "Parallel Chunked Backup",
+    "trayDaemonCatchUp": "Tray Daemon & Catch-Up"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functions / Procedures / Triggers",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Audit Chain Sync Off",
     "未启用自动锁屏": "Auto-Lock Disabled",
     "企业集中管控": "Enterprise Managed",
-    "单机自由模式": "Standalone Mode"
+    "单机自由模式": "Standalone Mode",
+    "钉住结果": "Pin Result",
+    "快照对比": "Snapshot Diff",
+    "载荷解码": "Payload Decoder",
+    "断点单步调试": "PL Step Debugger",
+    "交互式 SQL 笔记本": "Interactive SQL Notebook",
+    "工作区 Git 工具窗": "Workspace Git Tool Window",
+    "多表并行分块备份 (.pacer-bk)": "Parallel Chunked Backup",
+    "关联行钻取 F4": "Related Rows Drill-Down (F4)"
   }
 }

@@ -46,10 +46,18 @@ class DmlBackupPlannerTest {
     }
 
     @Test
-    void limitAndJoinAreSkippedWithReason() {
-        assertNotNull(DmlBackupPlanner.plan("UPDATE t SET a = 1 WHERE b = 2 LIMIT 10", "mysql").skipReason());
-        assertNotNull(DmlBackupPlanner.plan("UPDATE a JOIN b ON a.id = b.id SET a.x = b.x", "mysql").skipReason());
-        assertNotNull(DmlBackupPlanner.plan("DELETE a FROM a JOIN b ON a.id = b.id", "mysql").skipReason());
+    void limitAndJoinProducePreImageSelect() {
+        DmlBackupPlanner.Result uLimit = DmlBackupPlanner.plan("UPDATE t SET a = 1 WHERE b = 2 ORDER BY id LIMIT 10", "mysql");
+        assertNotNull(uLimit.plan(), uLimit.skipReason());
+        assertTrue(uLimit.plan().selectSql().toUpperCase().contains("LIMIT 10"), uLimit.plan().selectSql());
+
+        DmlBackupPlanner.Result uJoin = DmlBackupPlanner.plan("UPDATE a JOIN b ON a.id = b.id SET a.x = b.x WHERE b.flag = 1", "mysql");
+        assertNotNull(uJoin.plan(), uJoin.skipReason());
+        assertTrue(uJoin.plan().selectSql().toUpperCase().contains("JOIN"), uJoin.plan().selectSql());
+
+        DmlBackupPlanner.Result dJoin = DmlBackupPlanner.plan("DELETE a FROM a JOIN b ON a.id = b.id WHERE b.flag = 1", "mysql");
+        assertNotNull(dJoin.plan(), dJoin.skipReason());
+        assertTrue(dJoin.plan().selectSql().toUpperCase().contains("JOIN"), dJoin.plan().selectSql());
     }
 
     @Test

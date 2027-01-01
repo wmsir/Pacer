@@ -193,7 +193,17 @@
     "copySelectedNotice": "Copiate {count} righe selezionate ({format})",
     "copyAllNotice": "Copiate tutte le {count} righe ({format})",
     "langLabel": "Lingua interfaccia",
-    "langAuto": "Segui sistema"
+    "langAuto": "Segui sistema",
+    "sqlNotebookTitle": "Notebook SQL interattivo",
+    "workspaceGitTitle": "Finestra Git workspace",
+    "mppLakeStreamTitle": "Studio Warehouse, Ricerca e Flussi",
+    "relatedRowsDrillDown": "Righe correlate (F4)",
+    "pinResultSnapshot": "Fissa risultato",
+    "pinnedResultDiff": "Confronto snapshot",
+    "payloadAutoInspector": "Decodificatore payload",
+    "plStepDebugger": "Debugger passo-passo PL",
+    "parallelChunkedBackup": "Backup parallelo a blocchi",
+    "trayDaemonCatchUp": "Daemon in tray e recupero"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funzioni / Procedure / Trigger",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Sincronizzazione audit disattiva",
     "未启用自动锁屏": "Blocco automatico disattivato",
     "企业集中管控": "Gestito a livello aziendale",
-    "单机自由模式": "Modalità autonoma"
+    "单机自由模式": "Modalità autonoma",
+    "钉住结果": "Fissa risultato",
+    "快照对比": "Confronto snapshot",
+    "载荷解码": "Decodificatore payload",
+    "断点单步调试": "Debugger passo-passo PL",
+    "交互式 SQL 笔记本": "Notebook SQL interattivo",
+    "工作区 Git 工具窗": "Finestra Git workspace",
+    "多表并行分块备份 (.pacer-bk)": "Backup parallelo a blocchi",
+    "关联行钻取 F4": "Righe correlate (F4)"
   }
 }

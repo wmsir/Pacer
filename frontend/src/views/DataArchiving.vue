@@ -221,15 +221,20 @@
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="一致性校验" width="135" align="center">
+            <el-table-column label="行数 / SHA-256 校验" width="165" align="center">
               <template #default="{ row }">
                 <el-tag v-if="row.dryRun" size="small" type="info" effect="plain">预检免校验</el-tag>
-                <el-tag v-else-if="row.checksumVerified" size="small" type="success" effect="dark">
-                  ✓ 校验通过
-                </el-tag>
-                <el-tag v-else size="small" type="warning" effect="plain">
-                  未校验
-                </el-tag>
+                <div v-else class="checksum-cell">
+                  <el-tag v-if="row.checksumVerified" size="small" type="success" effect="dark">
+                    ✓ 行数 + 哈希一致
+                  </el-tag>
+                  <el-tag v-else size="small" type="warning" effect="plain">
+                    未校验 / 不一致
+                  </el-tag>
+                  <div v-if="row.sha256 || row.checksumDigest" class="cell-sub" :title="row.sha256 || row.checksumDigest">
+                    <code>{{ String(row.sha256 || row.checksumDigest).slice(0, 12) }}…</code>
+                  </div>
+                </div>
               </template>
             </el-table-column>
             <el-table-column label="锁熔断暂停" width="110" align="center">
@@ -258,6 +263,21 @@
               <template #default="{ row }">
                 <div>{{ row.triggeredBy || '系统调度' }}</div>
                 <div class="cell-sub">{{ formatTime(row.startedAt) }}</div>
+              </template>
+            </el-table-column>
+            <el-table-column label="回捞操作" width="145" fixed="right" align="center">
+              <template #default="{ row }">
+                <el-button
+                  v-if="canUnarchiveJob(row)"
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="unarchivingJobId === row.id"
+                  @click="handleUnarchiveJob(row)"
+                >
+                  一键冷数据回捞
+                </el-button>
+                <span v-else class="cell-sub">—</span>
               </template>
             </el-table-column>
           </el-table>
@@ -574,10 +594,10 @@
             {{ row.matchedRows ?? 0 }} / <b class="text-accent">{{ row.archivedRows ?? 0 }}</b> / <b class="text-danger">{{ row.purgedRows ?? 0 }}</b>
           </template>
         </el-table-column>
-        <el-table-column label="校验" width="96" align="center">
+        <el-table-column label="校验" width="110" align="center">
           <template #default="{ row }">
             <el-tag v-if="row.dryRun" size="small" type="info">预检</el-tag>
-            <el-tag v-else-if="row.checksumVerified" size="small" type="success" effect="dark">通过</el-tag>
+            <el-tag v-else-if="row.checksumVerified" size="small" type="success" effect="dark">行数+哈希✓</el-tag>
             <el-tag v-else size="small" type="warning">未校验</el-tag>
           </template>
         </el-table-column>
@@ -596,6 +616,21 @@
         </el-table-column>
         <el-table-column label="开始时间" width="150">
           <template #default="{ row }">{{ formatTime(row.startedAt) }}</template>
+        </el-table-column>
+        <el-table-column label="回捞" width="110" fixed="right" align="center">
+          <template #default="{ row }">
+            <el-button
+              v-if="canUnarchiveJob(row)"
+              size="small"
+              link
+              type="primary"
+              :loading="unarchivingJobId === row.id"
+              @click="handleUnarchiveJob(row)"
+            >
+              一键回捞
+            </el-button>
+            <span v-else class="cell-sub">—</span>
+          </template>
         </el-table-column>
       </el-table>
     </el-drawer>
@@ -641,6 +676,8 @@ export interface ArchiveJobLogItem {
   archivedRows: number
   purgedRows: number
   checksumVerified: boolean
+  sha256?: string | null
+  checksumDigest?: string | null
   throttledPauses: number
   coldFilePath?: string | null
   status: string
@@ -664,6 +701,7 @@ const selectedJobPolicyId = ref<number | undefined>(undefined)
 const togglingPolicyId = ref<number | null>(null)
 const dryRunPolicyId = ref<number | null>(null)
 const executingPolicyId = ref<number | null>(null)
+const unarchivingJobId = ref<number | null>(null)
 
 const policyDialogVisible = ref(false)
 const editingPolicyId = ref<number | null>(null)
@@ -1047,6 +1085,46 @@ const executeFromDryRun = async () => {
   const p = activeDryRunPolicy.value
   dryRunDialogVisible.value = false
   if (p) await handleExecutePolicy(p)
+}
+
+const canUnarchiveJob = (row: ArchiveJobLogItem): boolean => {
+  if (!row || row.dryRun) return false
+  if (Number(row.archivedRows || 0) <= 0) return false
+  const st = String(row.status || '').toUpperCase()
+  return st === 'SUCCESS' || st === 'COMPLETED' || st === 'PARTIAL'
+}
+
+const handleUnarchiveJob = async (row: ArchiveJobLogItem) => {
+  try {
+    await ElMessageBox.confirm(
+      `确认对归档任务 #${row.id}（${row.policyName}，共 ${row.archivedRows} 行）执行【一键冷数据回捞 (Unarchive)】？系统将自动复核 SHA-256 摘要并幂等写回源表。`,
+      '一键冷数据回捞确认',
+      {
+        type: 'warning',
+        confirmButtonText: '确认回捞恢复',
+        cancelButtonText: '取消'
+      }
+    )
+  } catch {
+    return
+  }
+  unarchivingJobId.value = row.id
+  try {
+    const res: any = await request.post(`/v1/data-archiving/jobs/${encodeURIComponent(String(row.id))}/unarchive`, {
+      dryRun: false
+    })
+    const d = res?.data || {}
+    ElMessage.success(
+      d.summary ||
+        `冷数据回捞完成：校验通过并幂等恢复 ${d.restoredRows ?? d.unarchivedRows ?? row.archivedRows} 行`
+    )
+    await fetchJobs()
+    if (policyJobsDrawerVisible.value) await refreshDrawerJobs()
+  } catch (e: any) {
+    if (!e?.__toastShown) ElMessage.error(e?.message || '冷数据回捞失败')
+  } finally {
+    unarchivingJobId.value = null
+  }
 }
 
 const refreshDrawerJobs = async () => {

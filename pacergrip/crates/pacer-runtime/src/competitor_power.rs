@@ -282,26 +282,27 @@ fn round4(v: f64) -> f64 {
     }
 }
 
-fn is_profile_read_only(profile: &ConnectionProfile) -> bool {
+pub(crate) fn is_profile_read_only(profile: &ConnectionProfile) -> bool {
     matches!(
         &profile.mode,
         ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } if d.read_only
     ) || !profile.capabilities.can_dml
 }
 
-fn quote_ident(name: &str, engine: &DbEngineType) -> String {
+pub(crate) fn quote_ident(name: &str, engine: &DbEngineType) -> String {
     match engine {
         DbEngineType::MySql
         | DbEngineType::MariaDb
         | DbEngineType::TiDb
         | DbEngineType::OceanBase
         | DbEngineType::ClickHouse => format!("`{}`", name.replace('`', "``")),
+        other if other.is_mpp_olap_engine() => format!("`{}`", name.replace('`', "``")),
         DbEngineType::SqlServer => format!("[{}]", name.replace(']', "]]")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 
-fn quote_table(db: &str, table: &str, engine: &DbEngineType) -> String {
+pub(crate) fn quote_table(db: &str, table: &str, engine: &DbEngineType) -> String {
     let db_t = db.trim();
     if db_t.is_empty()
         || (matches!(engine, DbEngineType::Sqlite) && db_t.eq_ignore_ascii_case("main"))
@@ -319,6 +320,18 @@ fn build_limited_table_select(
     limit: usize,
     whitelist: Option<&[String]>,
 ) -> Result<String, String> {
+    build_pushed_table_select(engine, db_name, table_name, limit, whitelist, None, None)
+}
+
+fn build_pushed_table_select(
+    engine: &DbEngineType,
+    db_name: &str,
+    table_name: &str,
+    limit: usize,
+    whitelist: Option<&[String]>,
+    projected_cols: Option<&[String]>,
+    where_clause: Option<&str>,
+) -> Result<String, String> {
     let dialect = engine.as_pacer_db_type();
     let db_opt = if db_name.trim().is_empty()
         || (matches!(engine, DbEngineType::Sqlite) && db_name.trim().eq_ignore_ascii_case("main"))
@@ -329,17 +342,38 @@ fn build_limited_table_select(
     };
     let safe_tbl = quote_safe_table_ref(dialect, db_opt, table_name.trim(), whitelist)
         .map_err(|e| e.to_string())?;
+    let select_list = match projected_cols {
+        Some(cols) if !cols.is_empty() => cols
+            .iter()
+            .map(|c| quote_ident(c, engine))
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "*".to_string(),
+    };
+    let where_part = where_clause
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|w| format!(" WHERE {w}"))
+        .unwrap_or_default();
     let sql = match engine {
-        DbEngineType::SqlServer => format!("SELECT TOP ({limit}) * FROM {safe_tbl}"),
-        DbEngineType::Oracle | DbEngineType::Dameng => {
-            format!("SELECT * FROM {safe_tbl} WHERE ROWNUM <= {limit}")
+        DbEngineType::SqlServer => {
+            format!("SELECT TOP ({limit}) {select_list} FROM {safe_tbl}{where_part}")
         }
-        _ => format!("SELECT * FROM {safe_tbl} LIMIT {limit}"),
+        DbEngineType::Oracle | DbEngineType::Dameng => {
+            if where_part.is_empty() {
+                format!("SELECT {select_list} FROM {safe_tbl} WHERE ROWNUM <= {limit}")
+            } else {
+                format!(
+                    "SELECT {select_list} FROM {safe_tbl}{where_part} AND ROWNUM <= {limit}"
+                )
+            }
+        }
+        _ => format!("SELECT {select_list} FROM {safe_tbl}{where_part} LIMIT {limit}"),
     };
     Ok(sql)
 }
 
-fn sql_literal(val: &Value, engine: &DbEngineType) -> String {
+pub(crate) fn sql_literal(val: &Value, engine: &DbEngineType) -> String {
     match val {
         Value::Null => "NULL".to_string(),
         Value::Bool(b) => match engine {
@@ -354,7 +388,7 @@ fn sql_literal(val: &Value, engine: &DbEngineType) -> String {
     }
 }
 
-fn value_to_display(v: &Value) -> String {
+pub(crate) fn value_to_display(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
@@ -388,7 +422,7 @@ fn get_ci_opt(row: &BTreeMap<String, Value>, key: &str) -> Option<String> {
     None
 }
 
-async fn run_collect_rows_capped(
+pub(crate) async fn run_collect_rows_capped(
     backend: &Arc<dyn DbBackend>,
     db_name: Option<&str>,
     sql: &str,
@@ -441,7 +475,7 @@ async fn run_collect_rows_capped(
     }
 }
 
-fn validate_single_readonly_sql(sql: &str, engine: &DbEngineType) -> Result<String, String> {
+pub(crate) fn validate_single_readonly_sql(sql: &str, engine: &DbEngineType) -> Result<String, String> {
     let clean = sql.trim().trim_end_matches(';').trim();
     if clean.is_empty() {
         return Err("SQL 查询语句不能为空".to_string());
@@ -1734,7 +1768,7 @@ fn extract_mem_sqlite_cell(row: &sqlx::sqlite::SqliteRow, idx: usize) -> Value {
     Value::Null
 }
 
-async fn run_in_memory_sqlite_query(
+pub(crate) async fn run_in_memory_sqlite_query(
     tables: &[InMemTableSpec],
     sql: &str,
     limit: usize,
@@ -1868,6 +1902,788 @@ async fn run_in_memory_sqlite_query(
     Ok((columns, out_rows))
 }
 
+/// Per-source remote pushdown plan extracted from federated SQL (columns & single-source `WHERE` predicates).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FederationSourcePushdown {
+    /// Specific columns needed from this source (`None` means `SELECT *` is required).
+    pub columns: Option<Vec<String>>,
+    /// Raw AST predicate expressions referencing ONLY this source (alias qualifiers stripped on render).
+    pub predicates: Vec<String>,
+}
+
+/// Renders a single-source AST predicate expression for a remote SQL dialect after stripping
+/// the local federated alias prefix (e.g. `c.country = 'CN'` -> `` `country` = 'CN' ``).
+fn render_pushed_predicate_for_dialect(
+    expr: &sqlparser::ast::Expr,
+    source_qualifiers: &HashSet<String>,
+    engine: &DbEngineType,
+) -> Option<String> {
+    use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlVal};
+    match expr {
+        Expr::Nested(inner) => {
+            let rendered = render_pushed_predicate_for_dialect(inner, source_qualifiers, engine)?;
+            Some(format!("({rendered})"))
+        }
+        Expr::Identifier(ident) => Some(quote_ident(&ident.value, engine)),
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            if source_qualifiers.contains(&parts[0].value.to_ascii_lowercase()) {
+                Some(quote_ident(&parts[1].value, engine))
+            } else {
+                None
+            }
+        }
+        Expr::Value(v) => match v {
+            SqlVal::Number(n, _) => Some(n.clone()),
+            SqlVal::SingleQuotedString(s) => Some(format!("'{}'", s.replace('\'', "''"))),
+            SqlVal::Boolean(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
+            SqlVal::Null => Some("NULL".to_string()),
+            _ => None,
+        },
+        Expr::UnaryOp { op, expr: inner } => {
+            let r = render_pushed_predicate_for_dialect(inner, source_qualifiers, engine)?;
+            match op {
+                UnaryOperator::Not => Some(format!("NOT ({r})")),
+                UnaryOperator::Minus => Some(format!("-{r}")),
+                UnaryOperator::Plus => Some(format!("+{r}")),
+                _ => None,
+            }
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let op_sql = match op {
+                BinaryOperator::Eq => "=",
+                BinaryOperator::NotEq => "<>",
+                BinaryOperator::Lt => "<",
+                BinaryOperator::LtEq => "<=",
+                BinaryOperator::Gt => ">",
+                BinaryOperator::GtEq => ">=",
+                BinaryOperator::And => "AND",
+                BinaryOperator::Or => "OR",
+                BinaryOperator::Plus => "+",
+                BinaryOperator::Minus => "-",
+                BinaryOperator::Multiply => "*",
+                BinaryOperator::Divide => "/",
+                _ => return None,
+            };
+            let l = render_pushed_predicate_for_dialect(left, source_qualifiers, engine)?;
+            let r = render_pushed_predicate_for_dialect(right, source_qualifiers, engine)?;
+            Some(format!("{l} {op_sql} {r}"))
+        }
+        Expr::IsNull(inner) => {
+            let r = render_pushed_predicate_for_dialect(inner, source_qualifiers, engine)?;
+            Some(format!("{r} IS NULL"))
+        }
+        Expr::IsNotNull(inner) => {
+            let r = render_pushed_predicate_for_dialect(inner, source_qualifiers, engine)?;
+            Some(format!("{r} IS NOT NULL"))
+        }
+        Expr::InList {
+            expr: target,
+            list,
+            negated,
+        } => {
+            if list.is_empty() || list.len() > 100 {
+                return None;
+            }
+            let t = render_pushed_predicate_for_dialect(target, source_qualifiers, engine)?;
+            let mut items = Vec::with_capacity(list.len());
+            for item in list {
+                items.push(render_pushed_predicate_for_dialect(
+                    item,
+                    source_qualifiers,
+                    engine,
+                )?);
+            }
+            let kw = if *negated { "NOT IN" } else { "IN" };
+            Some(format!("{t} {kw} ({})", items.join(", ")))
+        }
+        Expr::Between {
+            expr: target,
+            negated,
+            low,
+            high,
+        } => {
+            let t = render_pushed_predicate_for_dialect(target, source_qualifiers, engine)?;
+            let lo = render_pushed_predicate_for_dialect(low, source_qualifiers, engine)?;
+            let hi = render_pushed_predicate_for_dialect(high, source_qualifiers, engine)?;
+            let kw = if *negated { "NOT BETWEEN" } else { "BETWEEN" };
+            Some(format!("{t} {kw} {lo} AND {hi}"))
+        }
+        Expr::Like {
+            negated,
+            expr: target,
+            pattern,
+            escape_char: None,
+            ..
+        } => {
+            let t = render_pushed_predicate_for_dialect(target, source_qualifiers, engine)?;
+            let p = render_pushed_predicate_for_dialect(pattern, source_qualifiers, engine)?;
+            let kw = if *negated { "NOT LIKE" } else { "LIKE" };
+            Some(format!("{t} {kw} {p}"))
+        }
+        _ => None,
+    }
+}
+
+fn collect_expr_column_refs(
+    expr: &sqlparser::ast::Expr,
+    alias_to_source: &HashMap<String, String>,
+    sole_source: Option<&str>,
+    referenced_cols: &mut HashMap<String, BTreeSet<String>>,
+    ambiguous_unqualified: &mut bool,
+    touched_sources: &mut HashSet<String>,
+) {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, WindowType};
+    match expr {
+        Expr::Identifier(ident) => {
+            if let Some(src) = sole_source {
+                referenced_cols
+                    .entry(src.to_string())
+                    .or_default()
+                    .insert(ident.value.clone());
+                touched_sources.insert(src.to_string());
+            } else {
+                *ambiguous_unqualified = true;
+            }
+        }
+        Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            let qual = parts[0].value.to_ascii_lowercase();
+            if let Some(src) = alias_to_source.get(&qual) {
+                referenced_cols
+                    .entry(src.clone())
+                    .or_default()
+                    .insert(parts[1].value.clone());
+                touched_sources.insert(src.clone());
+            }
+        }
+        Expr::Nested(e)
+        | Expr::UnaryOp { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::Cast { expr: e, .. } => {
+            collect_expr_column_refs(
+                e,
+                alias_to_source,
+                sole_source,
+                referenced_cols,
+                ambiguous_unqualified,
+                touched_sources,
+            );
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            collect_expr_column_refs(
+                left,
+                alias_to_source,
+                sole_source,
+                referenced_cols,
+                ambiguous_unqualified,
+                touched_sources,
+            );
+            collect_expr_column_refs(
+                right,
+                alias_to_source,
+                sole_source,
+                referenced_cols,
+                ambiguous_unqualified,
+                touched_sources,
+            );
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } => {
+            for sub in [e, low, high] {
+                collect_expr_column_refs(
+                    sub,
+                    alias_to_source,
+                    sole_source,
+                    referenced_cols,
+                    ambiguous_unqualified,
+                    touched_sources,
+                );
+            }
+        }
+        Expr::InList { expr: e, list, .. } => {
+            collect_expr_column_refs(
+                e,
+                alias_to_source,
+                sole_source,
+                referenced_cols,
+                ambiguous_unqualified,
+                touched_sources,
+            );
+            for item in list {
+                collect_expr_column_refs(
+                    item,
+                    alias_to_source,
+                    sole_source,
+                    referenced_cols,
+                    ambiguous_unqualified,
+                    touched_sources,
+                );
+            }
+        }
+        Expr::Like {
+            expr: e, pattern, ..
+        }
+        | Expr::ILike {
+            expr: e, pattern, ..
+        } => {
+            collect_expr_column_refs(
+                e,
+                alias_to_source,
+                sole_source,
+                referenced_cols,
+                ambiguous_unqualified,
+                touched_sources,
+            );
+            collect_expr_column_refs(
+                pattern,
+                alias_to_source,
+                sole_source,
+                referenced_cols,
+                ambiguous_unqualified,
+                touched_sources,
+            );
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_column_refs(
+                    op,
+                    alias_to_source,
+                    sole_source,
+                    referenced_cols,
+                    ambiguous_unqualified,
+                    touched_sources,
+                );
+            }
+            for c in conditions.iter().chain(results.iter()) {
+                collect_expr_column_refs(
+                    c,
+                    alias_to_source,
+                    sole_source,
+                    referenced_cols,
+                    ambiguous_unqualified,
+                    touched_sources,
+                );
+            }
+            if let Some(el) = else_result {
+                collect_expr_column_refs(
+                    el,
+                    alias_to_source,
+                    sole_source,
+                    referenced_cols,
+                    ambiguous_unqualified,
+                    touched_sources,
+                );
+            }
+        }
+        Expr::Function(func) => {
+            if let FunctionArguments::List(ref list) = func.args {
+                for arg in &list.args {
+                    match arg {
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                        | FunctionArg::Named {
+                            arg: FunctionArgExpr::Expr(e),
+                            ..
+                        } => {
+                            collect_expr_column_refs(
+                                e,
+                                alias_to_source,
+                                sole_source,
+                                referenced_cols,
+                                ambiguous_unqualified,
+                                touched_sources,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(ref f) = func.filter {
+                collect_expr_column_refs(
+                    f,
+                    alias_to_source,
+                    sole_source,
+                    referenced_cols,
+                    ambiguous_unqualified,
+                    touched_sources,
+                );
+            }
+            if let Some(WindowType::WindowSpec(ref spec)) = func.over {
+                for p in &spec.partition_by {
+                    collect_expr_column_refs(
+                        p,
+                        alias_to_source,
+                        sole_source,
+                        referenced_cols,
+                        ambiguous_unqualified,
+                        touched_sources,
+                    );
+                }
+                for ob in &spec.order_by {
+                    collect_expr_column_refs(
+                        &ob.expr,
+                        alias_to_source,
+                        sole_source,
+                        referenced_cols,
+                        ambiguous_unqualified,
+                        touched_sources,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn split_and_conjuncts<'a>(expr: &'a sqlparser::ast::Expr, out: &mut Vec<&'a sqlparser::ast::Expr>) {
+    use sqlparser::ast::{BinaryOperator, Expr};
+    match expr {
+        Expr::Nested(inner) => split_and_conjuncts(inner, out),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            split_and_conjuncts(left, out);
+            split_and_conjuncts(right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Analyzes federated SQL (including `WITH` CTEs, `UNION / UNION ALL`, and Window functions)
+/// to derive safe per-source column projection & single-source `WHERE` predicate pushdown plans.
+pub fn extract_federation_pushdown_plan(
+    federated_sql: &str,
+    source_aliases: &[String],
+    source_engines: &HashMap<String, DbEngineType>,
+) -> HashMap<String, FederationSourcePushdown> {
+    use sqlparser::ast::{
+        GroupByExpr, JoinConstraint, JoinOperator, Query, SelectItem, SetExpr, Statement,
+        TableFactor,
+    };
+    use sqlparser::dialect::SQLiteDialect;
+    use sqlparser::parser::Parser;
+
+    let mut plan: HashMap<String, FederationSourcePushdown> = HashMap::new();
+    let known_sources: HashMap<String, String> = source_aliases
+        .iter()
+        .map(|a| (a.to_ascii_lowercase(), a.clone()))
+        .collect();
+    if known_sources.is_empty() {
+        return plan;
+    }
+
+    let Ok(stmts) = Parser::parse_sql(&SQLiteDialect {}, federated_sql) else {
+        return plan;
+    };
+    let Some(Statement::Query(root_query)) = stmts.first() else {
+        return plan;
+    };
+
+    let mut wildcard_sources: HashSet<String> = HashSet::new();
+    let mut referenced_cols: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut predicates_by_source: HashMap<String, Vec<String>> = HashMap::new();
+    let mut source_occurrence_count: HashMap<String, usize> = HashMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_query(
+        q: &Query,
+        known_sources: &HashMap<String, String>,
+        source_engines: &HashMap<String, DbEngineType>,
+        wildcard_sources: &mut HashSet<String>,
+        referenced_cols: &mut HashMap<String, BTreeSet<String>>,
+        predicates_by_source: &mut HashMap<String, Vec<String>>,
+        source_occurrence_count: &mut HashMap<String, usize>,
+        inside_union_or_subquery: bool,
+    ) {
+        if let Some(ref with) = q.with {
+            for cte in &with.cte_tables {
+                visit_query(
+                    &cte.query,
+                    known_sources,
+                    source_engines,
+                    wildcard_sources,
+                    referenced_cols,
+                    predicates_by_source,
+                    source_occurrence_count,
+                    true,
+                );
+            }
+        }
+        visit_set_expr(
+            &q.body,
+            known_sources,
+            source_engines,
+            wildcard_sources,
+            referenced_cols,
+            predicates_by_source,
+            source_occurrence_count,
+            inside_union_or_subquery,
+            q.order_by.as_ref().map(|o| o.exprs.as_slice()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_set_expr(
+        body: &SetExpr,
+        known_sources: &HashMap<String, String>,
+        source_engines: &HashMap<String, DbEngineType>,
+        wildcard_sources: &mut HashSet<String>,
+        referenced_cols: &mut HashMap<String, BTreeSet<String>>,
+        predicates_by_source: &mut HashMap<String, Vec<String>>,
+        source_occurrence_count: &mut HashMap<String, usize>,
+        inside_union_or_subquery: bool,
+        outer_order_by: Option<&[sqlparser::ast::OrderByExpr]>,
+    ) {
+        match body {
+            SetExpr::Query(inner) => {
+                visit_query(
+                    inner,
+                    known_sources,
+                    source_engines,
+                    wildcard_sources,
+                    referenced_cols,
+                    predicates_by_source,
+                    source_occurrence_count,
+                    inside_union_or_subquery,
+                );
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                visit_set_expr(
+                    left,
+                    known_sources,
+                    source_engines,
+                    wildcard_sources,
+                    referenced_cols,
+                    predicates_by_source,
+                    source_occurrence_count,
+                    true,
+                    None,
+                );
+                visit_set_expr(
+                    right,
+                    known_sources,
+                    source_engines,
+                    wildcard_sources,
+                    referenced_cols,
+                    predicates_by_source,
+                    source_occurrence_count,
+                    true,
+                    None,
+                );
+            }
+            SetExpr::Select(sel) => {
+                let mut alias_to_source: HashMap<String, String> = HashMap::new();
+                let mut source_to_quals: HashMap<String, HashSet<String>> = HashMap::new();
+                let mut outer_nullable_sources: HashSet<String> = HashSet::new();
+                let mut local_sources: Vec<String> = Vec::new();
+                let register_factor = |factor: &TableFactor,
+                                           a2s: &mut HashMap<String, String>,
+                                           s2q: &mut HashMap<String, HashSet<String>>,
+                                           ls: &mut Vec<String>,
+                                           occ: &mut HashMap<String, usize>|
+                 -> Option<String> {
+                    match factor {
+                        TableFactor::Table { name, alias, .. } => {
+                            let tbl = name.0.last().map(|i| i.value.to_ascii_lowercase())?;
+                            if let Some(canonical_src) = known_sources.get(&tbl) {
+                                let src_low = canonical_src.to_ascii_lowercase();
+                                *occ.entry(src_low.clone()).or_insert(0) += 1;
+                                a2s.insert(src_low.clone(), src_low.clone());
+                                s2q.entry(src_low.clone())
+                                    .or_default()
+                                    .insert(src_low.clone());
+                                if let Some(al) = alias {
+                                    let al_low = al.name.value.to_ascii_lowercase();
+                                    a2s.insert(al_low.clone(), src_low.clone());
+                                    s2q.entry(src_low.clone()).or_default().insert(al_low);
+                                }
+                                if !ls.contains(&src_low) {
+                                    ls.push(src_low.clone());
+                                }
+                                Some(src_low)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+
+                for twj in &sel.from {
+                    let left_src = register_factor(
+                        &twj.relation,
+                        &mut alias_to_source,
+                        &mut source_to_quals,
+                        &mut local_sources,
+                        source_occurrence_count,
+                    );
+                    if let TableFactor::Derived { subquery, .. } = &twj.relation {
+                        visit_query(
+                            subquery,
+                            known_sources,
+                            source_engines,
+                            wildcard_sources,
+                            referenced_cols,
+                            predicates_by_source,
+                            source_occurrence_count,
+                            true,
+                        );
+                    }
+                    for j in &twj.joins {
+                        let right_src = register_factor(
+                            &j.relation,
+                            &mut alias_to_source,
+                            &mut source_to_quals,
+                            &mut local_sources,
+                            source_occurrence_count,
+                        );
+                        if let TableFactor::Derived { subquery, .. } = &j.relation {
+                            visit_query(
+                                subquery,
+                                known_sources,
+                                source_engines,
+                                wildcard_sources,
+                                referenced_cols,
+                                predicates_by_source,
+                                source_occurrence_count,
+                                true,
+                            );
+                        }
+                        match &j.join_operator {
+                            JoinOperator::LeftOuter(_) => {
+                                if let Some(rs) = right_src {
+                                    outer_nullable_sources.insert(rs);
+                                }
+                            }
+                            JoinOperator::RightOuter(_) => {
+                                if let Some(ref ls) = left_src {
+                                    outer_nullable_sources.insert(ls.clone());
+                                }
+                            }
+                            JoinOperator::FullOuter(_) => {
+                                if let Some(ref ls) = left_src {
+                                    outer_nullable_sources.insert(ls.clone());
+                                }
+                                if let Some(rs) = right_src {
+                                    outer_nullable_sources.insert(rs);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let sole_source = if local_sources.len() == 1 && sel.from.len() == 1 && sel.from[0].joins.is_empty() {
+                    Some(local_sources[0].as_str())
+                } else {
+                    None
+                };
+
+                let mut ambiguous = false;
+                let mut dummy_touched = HashSet::new();
+
+                for item in &sel.projection {
+                    match item {
+                        SelectItem::Wildcard(_) => {
+                            for s in &local_sources {
+                                wildcard_sources.insert(s.clone());
+                            }
+                        }
+                        SelectItem::QualifiedWildcard(obj, _) => {
+                            if let Some(qname) = obj.0.last() {
+                                if let Some(src) =
+                                    alias_to_source.get(&qname.value.to_ascii_lowercase())
+                                {
+                                    wildcard_sources.insert(src.clone());
+                                }
+                            }
+                        }
+                        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                            collect_expr_column_refs(
+                                e,
+                                &alias_to_source,
+                                sole_source,
+                                referenced_cols,
+                                &mut ambiguous,
+                                &mut dummy_touched,
+                            );
+                        }
+                    }
+                }
+
+                for twj in &sel.from {
+                    for j in &twj.joins {
+                        let constraint = match &j.join_operator {
+                            JoinOperator::Inner(c)
+                            | JoinOperator::LeftOuter(c)
+                            | JoinOperator::RightOuter(c)
+                            | JoinOperator::FullOuter(c)
+                            | JoinOperator::LeftSemi(c)
+                            | JoinOperator::RightSemi(c)
+                            | JoinOperator::LeftAnti(c)
+                            | JoinOperator::RightAnti(c) => Some(c),
+                            _ => None,
+                        };
+                        if let Some(JoinConstraint::On(on_expr)) = constraint {
+                            collect_expr_column_refs(
+                                on_expr,
+                                &alias_to_source,
+                                sole_source,
+                                referenced_cols,
+                                &mut ambiguous,
+                                &mut dummy_touched,
+                            );
+                        }
+                    }
+                }
+
+                if let Some(ref wh) = sel.selection {
+                    collect_expr_column_refs(
+                        wh,
+                        &alias_to_source,
+                        sole_source,
+                        referenced_cols,
+                        &mut ambiguous,
+                        &mut dummy_touched,
+                    );
+
+                    // Push down safe single-source WHERE conjuncts only at non-UNION top-level SELECT
+                    // (or when a source appears in a single CTE/branch, checked after full traversal).
+                    if !inside_union_or_subquery {
+                        let mut conjuncts = Vec::new();
+                        split_and_conjuncts(wh, &mut conjuncts);
+                        for conj in conjuncts {
+                            let mut c_touched = HashSet::new();
+                            let mut c_ambig = false;
+                            let mut c_cols = HashMap::new();
+                            collect_expr_column_refs(
+                                conj,
+                                &alias_to_source,
+                                sole_source,
+                                &mut c_cols,
+                                &mut c_ambig,
+                                &mut c_touched,
+                            );
+                            if !c_ambig && c_touched.len() == 1 {
+                                let target_src = c_touched.into_iter().next().unwrap();
+                                if !outer_nullable_sources.contains(&target_src) {
+                                    let quals = source_to_quals
+                                        .get(&target_src)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let eng = source_engines
+                                        .get(&target_src)
+                                        .cloned()
+                                        .unwrap_or(DbEngineType::Sqlite);
+                                    if let Some(sql_pred) =
+                                        render_pushed_predicate_for_dialect(conj, &quals, &eng)
+                                    {
+                                        predicates_by_source
+                                            .entry(target_src)
+                                            .or_default()
+                                            .push(sql_pred);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let GroupByExpr::Expressions(ref gexprs, _) = sel.group_by {
+                    for ge in gexprs {
+                        collect_expr_column_refs(
+                            ge,
+                            &alias_to_source,
+                            sole_source,
+                            referenced_cols,
+                            &mut ambiguous,
+                            &mut dummy_touched,
+                        );
+                    }
+                }
+                if let Some(ref hav) = sel.having {
+                    collect_expr_column_refs(
+                        hav,
+                        &alias_to_source,
+                        sole_source,
+                        referenced_cols,
+                        &mut ambiguous,
+                        &mut dummy_touched,
+                    );
+                }
+                if let Some(ob_list) = outer_order_by {
+                    for ob in ob_list {
+                        collect_expr_column_refs(
+                            &ob.expr,
+                            &alias_to_source,
+                            sole_source,
+                            referenced_cols,
+                            &mut ambiguous,
+                            &mut dummy_touched,
+                        );
+                    }
+                }
+
+                if ambiguous {
+                    for s in &local_sources {
+                        wildcard_sources.insert(s.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    visit_query(
+        root_query,
+        &known_sources,
+        source_engines,
+        &mut wildcard_sources,
+        &mut referenced_cols,
+        &mut predicates_by_source,
+        &mut source_occurrence_count,
+        false,
+    );
+
+    for src_low in known_sources.keys() {
+        let cols = if wildcard_sources.contains(src_low) {
+            None
+        } else {
+            referenced_cols
+                .get(src_low)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.iter().cloned().collect::<Vec<_>>())
+        };
+        // Only apply remote WHERE pushdown when this source is referenced once at the outer level
+        // (avoids filtering out rows needed by a second UNION/CTE self-reference!).
+        let preds = if source_occurrence_count.get(src_low).copied().unwrap_or(0) == 1 {
+            predicates_by_source.remove(src_low).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if cols.is_some() || !preds.is_empty() {
+            plan.insert(
+                src_low.clone(),
+                FederationSourcePushdown {
+                    columns: cols,
+                    predicates: preds,
+                },
+            );
+        }
+    }
+
+    plan
+}
+
 pub async fn execute_cross_instance_federated_sql(
     state: &AppState,
     sources: Vec<FederationSourceSpecDto>,
@@ -1882,28 +2698,39 @@ pub async fn execute_cross_instance_federated_sql(
         ));
     }
 
-    // Validate federated SQL up front (strictly single read-only SQL)
+    // Validate federated SQL up front (strictly single read-only SQL: SELECT / WITH CTE / UNION / Window)
     let _ = validate_single_readonly_sql(&federated_sql, &DbEngineType::Sqlite)?;
 
     // Validate all aliases are unique valid SQL identifiers
     let mut validated_sources = Vec::with_capacity(sources.len());
     let mut seen_aliases = HashSet::new();
+    let mut alias_list = Vec::with_capacity(sources.len());
+    let mut engine_map: HashMap<String, DbEngineType> = HashMap::new();
     for src in sources {
         let alias = validate_federation_alias(&src.alias)?;
-        if !seen_aliases.insert(alias.to_ascii_lowercase()) {
+        let low = alias.to_ascii_lowercase();
+        if !seen_aliases.insert(low.clone()) {
             return Err(format!("存在重复的数据源别名: {alias}"));
         }
         if src.table_or_sql.trim().is_empty() {
             return Err(format!("数据源 {alias} 未指定表名或子查询 SQL"));
         }
+        if let Ok(prof) = state.get_profile_pub(&src.profile_id) {
+            engine_map.insert(low, prof.db_type);
+        }
+        alias_list.push(alias.clone());
         validated_sources.push((alias, src));
     }
 
+    // Extract single-source WHERE predicate & column pushdown plan before hitting remote DBs
+    let pushdown_plan = extract_federation_pushdown_plan(&federated_sql, &alias_list, &engine_map);
+
     // Fetch all sources in parallel with strict per-source row ceiling (<= 3000)
-    let mut join_set: JoinSet<Result<FetchedSourceEntry, String>> = JoinSet::new();
+    let mut join_set: JoinSet<Result<(FetchedSourceEntry, bool), String>> = JoinSet::new();
 
     for (idx, (alias, src)) in validated_sources.into_iter().enumerate() {
         let st = state.clone();
+        let src_pushdown = pushdown_plan.get(&alias.to_ascii_lowercase()).cloned();
         join_set.spawn(async move {
             let (profile, backend) = st
                 .resolve_backend_pub(&src.profile_id, None)
@@ -1920,33 +2747,90 @@ pub async fn execute_cross_instance_federated_sql(
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            let fetch_sql = if matches!(first_kw.as_str(), "SELECT" | "WITH") {
-                validate_single_readonly_sql(raw_target, &profile.db_type)
-                    .map_err(|e| format!("数据源 {alias} 子查询被拦截: {e}"))?
-            } else {
-                let whitelist: Option<Vec<String>> = backend
-                    .list_tables(&src.db_name)
-                    .await
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.into_iter().map(|t| t.name).collect());
-                build_limited_table_select(
-                    &profile.db_type,
-                    &src.db_name,
-                    raw_target,
-                    per_limit,
-                    whitelist.as_deref(),
-                )
-                .map_err(|e| format!("数据源 {alias} 表名校验失败: {e}"))?
-            };
-
             let db_opt = if src.db_name.trim().is_empty() {
                 None
             } else {
                 Some(src.db_name.as_str())
             };
+
+            if matches!(first_kw.as_str(), "SELECT" | "WITH") {
+                let fetch_sql = validate_single_readonly_sql(raw_target, &profile.db_type)
+                    .map_err(|e| format!("数据源 {alias} 子查询被拦截: {e}"))?;
+                let (cols, rows) =
+                    run_collect_rows_capped(&backend, db_opt, &fetch_sql, per_limit, 30)
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "拉取数据源 {alias} 失败: {}",
+                                st.redactor.redact_text(&e)
+                            )
+                        })?;
+                return Ok(((idx, alias, cols, rows), false));
+            }
+
+            let whitelist: Option<Vec<String>> = backend
+                .list_tables(&src.db_name)
+                .await
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| v.into_iter().map(|t| t.name).collect());
+
+            let fallback_sql = build_limited_table_select(
+                &profile.db_type,
+                &src.db_name,
+                raw_target,
+                per_limit,
+                whitelist.as_deref(),
+            )
+            .map_err(|e| format!("数据源 {alias} 表名校验失败: {e}"))?;
+
+            // Try pushed-down remote column projection & WHERE filter first; gracefully fall back
+            // to unpushed SELECT * if the remote engine rejects a pushed expression.
+            if let Some(ref pd) = src_pushdown {
+                let table_col_names: Option<Vec<String>> = backend
+                    .list_columns(&src.db_name, raw_target)
+                    .await
+                    .ok()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| c.into_iter().map(|m| m.name).collect());
+
+                let validated_cols: Option<Vec<String>> = pd.columns.as_ref().and_then(|req_cols| {
+                    let existing = table_col_names.as_ref()?;
+                    let mut mapped = Vec::with_capacity(req_cols.len());
+                    for rc in req_cols {
+                        let real_name = existing.iter().find(|e| e.eq_ignore_ascii_case(rc))?;
+                        mapped.push(real_name.clone());
+                    }
+                    if mapped.is_empty() { None } else { Some(mapped) }
+                });
+                let where_expr = if pd.predicates.is_empty() {
+                    None
+                } else {
+                    Some(pd.predicates.join(" AND "))
+                };
+
+                if validated_cols.is_some() || where_expr.is_some() {
+                    if let Ok(pushed_sql) = build_pushed_table_select(
+                        &profile.db_type,
+                        &src.db_name,
+                        raw_target,
+                        per_limit,
+                        whitelist.as_deref(),
+                        validated_cols.as_deref(),
+                        where_expr.as_deref(),
+                    ) {
+                        if let Ok((cols, rows)) =
+                            run_collect_rows_capped(&backend, db_opt, &pushed_sql, per_limit, 30)
+                                .await
+                        {
+                            return Ok(((idx, alias, cols, rows), true));
+                        }
+                    }
+                }
+            }
+
             let (cols, rows) =
-                run_collect_rows_capped(&backend, db_opt, &fetch_sql, per_limit, 30)
+                run_collect_rows_capped(&backend, db_opt, &fallback_sql, per_limit, 30)
                     .await
                     .map_err(|e| {
                         format!(
@@ -1954,13 +2838,17 @@ pub async fn execute_cross_instance_federated_sql(
                             st.redactor.redact_text(&e)
                         )
                     })?;
-            Ok((idx, alias, cols, rows))
+            Ok(((idx, alias, cols, rows), false))
         });
     }
 
     let mut collected = Vec::new();
+    let mut pushed_source_count = 0usize;
     while let Some(res) = join_set.join_next().await {
-        let item = res.map_err(|e| format!("联邦并行拉取任务异常: {e}"))??;
+        let (item, did_pushdown) = res.map_err(|e| format!("联邦并行拉取任务异常: {e}"))??;
+        if did_pushdown {
+            pushed_source_count += 1;
+        }
         collected.push(item);
     }
     collected.sort_by_key(|(idx, _, _, _)| *idx);
@@ -1983,10 +2871,16 @@ pub async fn execute_cross_instance_federated_sql(
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let total_loaded: usize = source_row_counts.values().sum();
+    let pushdown_note = if pushed_source_count > 0 {
+        format!("（已对 {pushed_source_count} 个数据源执行远端谓词/列裁剪下推）")
+    } else {
+        String::new()
+    };
     let summary = format!(
-        "跨实例联邦查询完成：并行汇聚 {} 个数据源共 {} 行样本，隔离内存关联返回 {} 行（耗时 {}ms）",
+        "跨实例联邦查询完成：并行汇聚 {} 个数据源共 {} 行样本{}，隔离内存关联返回 {} 行（耗时 {}ms）",
         source_row_counts.len(),
         total_loaded,
+        pushdown_note,
         rows.len(),
         duration_ms
     );
@@ -3397,7 +4291,7 @@ pub fn validate_remote_lakehouse_url(raw_url: &str) -> Result<url::Url, String> 
     Ok(parsed)
 }
 
-async fn verify_dns_public_addrs(url: &url::Url) -> Result<(), String> {
+pub(crate) async fn verify_dns_public_addrs(url: &url::Url) -> Result<(), String> {
     let host = url
         .host_str()
         .ok_or_else(|| "远端 URL 缺少主机名".to_string())?;
@@ -4456,6 +5350,86 @@ Trx id counter 4219900
         assert_eq!(out.columns, vec!["customer_id", "full_name", "order_cnt"]);
         assert!(*out.source_row_counts.get("cust").unwrap() > 0);
         assert!(*out.source_row_counts.get("ord").unwrap() > 0);
+
+        // Pushdown planner test: single-source WHERE predicate & column projection + LEFT JOIN safety
+        let mut engines = HashMap::new();
+        engines.insert("cust".to_string(), DbEngineType::MySql);
+        engines.insert("ord".to_string(), DbEngineType::PostgreSql);
+        let plan = extract_federation_pushdown_plan(
+            "SELECT c.id, c.full_name, o.status, ROW_NUMBER() OVER (PARTITION BY c.id ORDER BY o.id DESC) AS rn \
+             FROM cust c LEFT JOIN ord o ON c.id = o.customer_id \
+             WHERE c.country = 'CN' AND o.status = 'PAID'",
+            &["cust".to_string(), "ord".to_string()],
+            &engines,
+        );
+        let cust_pd = plan.get("cust").expect("cust pushdown plan");
+        assert!(cust_pd
+            .columns
+            .as_ref()
+            .unwrap()
+            .contains(&"country".to_string()));
+        assert!(cust_pd
+            .predicates
+            .iter()
+            .any(|p| p.contains("`country` = 'CN'")));
+        // `ord` is on the nullable side of LEFT JOIN so WHERE o.status = 'PAID' must NOT be pushed down!
+        let ord_pd = plan.get("ord").expect("ord pushdown plan");
+        assert!(
+            ord_pd.predicates.is_empty(),
+            "LEFT JOIN right-side predicate must not be pushed down: {:?}",
+            ord_pd.predicates
+        );
+
+        // E2E Federated WITH CTE + UNION ALL + Window Function + remote WHERE pushdown
+        let pushed_sources = vec![
+            FederationSourceSpecDto {
+                alias: "cust".to_string(),
+                profile_id: demo1.id.clone(),
+                db_name: "main".to_string(),
+                table_or_sql: "customers".to_string(),
+                limit: Some(100),
+            },
+            FederationSourceSpecDto {
+                alias: "ord".to_string(),
+                profile_id: demo2.id.clone(),
+                db_name: "main".to_string(),
+                table_or_sql: "orders".to_string(),
+                limit: Some(100),
+            },
+        ];
+        let cte_out = execute_cross_instance_federated_sql(
+            &state,
+            pushed_sources.clone(),
+            "WITH joined AS ( \
+                SELECT c.id AS cid, c.full_name, o.status, o.total_amount AS amount FROM cust c JOIN ord o ON c.id = o.customer_id \
+             ), \
+             combined AS ( \
+                SELECT cid, full_name, status, amount, 'live' AS src FROM joined \
+                UNION ALL \
+                SELECT cid, full_name, status, amount, 'mirror' AS src FROM joined \
+             ) \
+             SELECT cid, full_name, src, amount, \
+                    ROW_NUMBER() OVER (PARTITION BY cid ORDER BY amount DESC) AS rn \
+             FROM combined ORDER BY cid ASC, rn ASC"
+                .to_string(),
+            50,
+        )
+        .await
+        .expect("federated CTE + UNION ALL + Window should succeed");
+        assert!(!cte_out.rows.is_empty());
+        assert_eq!(cte_out.columns, vec!["cid", "full_name", "src", "amount", "rn"]);
+
+        let pushed_out = execute_cross_instance_federated_sql(
+            &state,
+            pushed_sources,
+            "SELECT c.id, c.full_name, o.status FROM cust c JOIN ord o ON c.id = o.customer_id WHERE c.country = 'CN'"
+                .to_string(),
+            50,
+        )
+        .await
+        .expect("federated query with single-source WHERE pushdown should succeed");
+        assert!(!pushed_out.rows.is_empty());
+        assert!(pushed_out.summary.contains("下推"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import '../l10n/app_localizations.dart';
 import '../models/ticket_model.dart';
+import '../services/api_service.dart';
 import '../services/cluster_service.dart';
+import '../services/realtime_sse_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
 import 'break_glass_screen.dart';
@@ -16,26 +20,119 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
+  StreamSubscription<RealtimePushEvent>? _sseSub;
+
   @override
   void initState() {
     super.initState();
     TicketService().addListener(_onUpdate);
     ClusterService().addListener(_onUpdate);
     LocaleController.instance.addListener(_onUpdate);
-    TicketService().fetchTickets();
-    ClusterService().fetchInstances();
+    RealtimeSseService().stateNotifier.addListener(_onUpdate);
+    ApiService().sandboxDemoModeNotifier.addListener(_onUpdate);
+    _sseSub = RealtimeSseService().events.listen((_) => _onUpdate());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      TicketService().fetchTickets();
+      ClusterService().fetchInstances();
+    });
   }
 
   void _onUpdate() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+      return;
+    }
+    setState(() {});
   }
 
   @override
   void dispose() {
+    _sseSub?.cancel();
+    RealtimeSseService().stateNotifier.removeListener(_onUpdate);
+    ApiService().sandboxDemoModeNotifier.removeListener(_onUpdate);
     TicketService().removeListener(_onUpdate);
     ClusterService().removeListener(_onUpdate);
     LocaleController.instance.removeListener(_onUpdate);
     super.dispose();
+  }
+
+  Widget _buildRealtimeConnectionBadge() {
+    final isSandbox = ApiService().isSandboxDemoMode;
+    final state = isSandbox
+        ? RealtimeConnectionState.sandboxSkipped
+        : RealtimeSseService().connectionState;
+
+    final Color color;
+    final String label;
+    switch (state) {
+      case RealtimeConnectionState.connected:
+        color = PacerTheme.riskLow;
+        label = appTr('sseConnected');
+        break;
+      case RealtimeConnectionState.connecting:
+        color = PacerTheme.accentCyan;
+        label = appTr('sseConnecting');
+        break;
+      case RealtimeConnectionState.reconnecting:
+        color = PacerTheme.riskMedium;
+        label = appTr('sseReconnecting');
+        break;
+      case RealtimeConnectionState.sandboxSkipped:
+        color = const Color(0xFFF59E0B);
+        label = appTr('sseSandboxSkipped');
+        break;
+      case RealtimeConnectionState.disconnected:
+        color = const Color(0xFF94A3B8);
+        label = appTr('sseDisconnected');
+        break;
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(right: 4),
+      child: InkWell(
+        key: const Key('realtime_sse_badge'),
+        borderRadius: BorderRadius.circular(14),
+        onTap: isSandbox
+            ? null
+            : () {
+                if (state == RealtimeConnectionState.disconnected) {
+                  unawaited(RealtimeSseService().connect());
+                }
+              },
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: color.withValues(alpha: 0.45)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(shape: BoxShape.circle, color: color),
+              ),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -56,6 +153,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       appBar: AppBar(
         title: const Text('稳骥运维风控大屏'),
         actions: [
+          Center(child: _buildRealtimeConnectionBadge()),
           IconButton(
             icon: const Icon(Icons.refresh, size: 20),
             tooltip: '刷新实时态势',
@@ -77,6 +175,54 @@ class _DashboardScreenState extends State<DashboardScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (ticketService.errorMessage != null ||
+                  clusterService.errorMessage != null) ...[
+                Container(
+                  key: const Key('dashboard_error_banner'),
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: PacerTheme.riskHigh.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: PacerTheme.riskHigh.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        color: PacerTheme.riskHigh,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          ticketService.errorMessage ??
+                              clusterService.errorMessage ??
+                              '',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: PacerTheme.riskHigh,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          TicketService().fetchTickets(forceRefresh: true);
+                          ClusterService().fetchInstances(forceRefresh: true);
+                        },
+                        child: Text(appTr('retry')),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (RealtimeSseService().recentEvents.isNotEmpty) ...[
+                _buildLivePushFeedCard(RealtimeSseService().recentEvents),
+                const SizedBox(height: 12),
+              ],
               // 顶部移动治理与应急台醒目快捷入口卡片
               _buildGovernanceGuardHeroCard(context),
               const SizedBox(height: 16),
@@ -421,11 +567,95 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       label: appTr('govTabInspection'),
                       tabIndex: 2,
                     ),
+                    _buildGovernanceQuickPill(
+                      context,
+                      key: const Key('dashboard_gov_pill_ops_ai'),
+                      icon: Icons.auto_awesome_outlined,
+                      label: appTr('govTabOpsAi'),
+                      tabIndex: 3,
+                    ),
                   ],
                 ),
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLivePushFeedCard(List<RealtimePushEvent> events) {
+    return Card(
+      key: const Key('dashboard_sse_recent_alerts'),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: Color(0xFFBAE6FD)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.podcasts,
+                  size: 16,
+                  color: PacerTheme.accentCyan,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  appTr('sseRecentAlerts'),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ...events.take(3).map(
+              (evt) => Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: PacerTheme.primaryBlue.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        evt.event,
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontFamily: 'monospace',
+                          fontWeight: FontWeight.w600,
+                          color: PacerTheme.primaryBlue,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        evt.title,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF334155),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
       ),
     );

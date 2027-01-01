@@ -923,6 +923,483 @@ class MobileDriftAlertItem {
   }
 }
 
+/// 移动端 CDC 同步链路延迟告警项（/api/v1/platform-parity/cdc/pipelines）
+class MobileCdcPipelineItem {
+  static const int warningLagThresholdMs = 1000;
+  static const int alertLagThresholdMs = 5000;
+
+  final int id;
+  final String pipelineName;
+  final int sourceInstanceId;
+  final String sourceInstanceName;
+  final String sourceDbName;
+  final int targetInstanceId;
+  final String targetInstanceName;
+  final String targetDbName;
+  final String tableFilter;
+  final String syncMode;
+  final String checkpointPos;
+  final int lagMs;
+  final int rowsSynced;
+  final String checksumStatus; // PENDING | MATCHED | VERIFIED | MISMATCH
+  final String status; // IDLE | RUNNING | PAUSED | ERROR | ALERT
+  final String? lastError;
+  final DateTime? updatedAt;
+
+  const MobileCdcPipelineItem({
+    required this.id,
+    required this.pipelineName,
+    required this.sourceInstanceId,
+    required this.sourceInstanceName,
+    required this.sourceDbName,
+    required this.targetInstanceId,
+    required this.targetInstanceName,
+    required this.targetDbName,
+    this.tableFilter = '*',
+    this.syncMode = 'FULL_AND_INCREMENTAL',
+    this.checkpointPos = '',
+    this.lagMs = 0,
+    this.rowsSynced = 0,
+    this.checksumStatus = 'PENDING',
+    this.status = 'RUNNING',
+    this.lastError,
+    this.updatedAt,
+  });
+
+  bool get isHighLag => lagMs >= alertLagThresholdMs;
+  bool get isWarningLag =>
+      lagMs >= warningLagThresholdMs && lagMs < alertLagThresholdMs;
+  bool get isChecksumMismatch =>
+      checksumStatus.trim().toUpperCase() == 'MISMATCH';
+  bool get isErrorStatus {
+    final norm = status.trim().toUpperCase();
+    return norm == 'ERROR' || norm == 'FAILED' || norm == 'ALERT';
+  }
+
+  bool get hasAlert =>
+      isHighLag ||
+      isErrorStatus ||
+      isChecksumMismatch ||
+      (lastError != null && lastError!.trim().isNotEmpty);
+
+  String get formattedLag {
+    if (lagMs <= 0) return '< 1 ms';
+    if (lagMs < 1000) return '$lagMs ms';
+    final seconds = lagMs / 1000.0;
+    if (seconds < 60) {
+      return '${seconds.toStringAsFixed(1)} s';
+    }
+    final mins = seconds / 60.0;
+    return '${mins.toStringAsFixed(1)} min';
+  }
+
+  String get statusLabel {
+    switch (status.trim().toUpperCase()) {
+      case 'RUNNING':
+        return '同步中';
+      case 'PAUSED':
+        return '已暂停';
+      case 'IDLE':
+        return '空闲待机';
+      case 'ERROR':
+      case 'FAILED':
+        return '链路异常';
+      case 'ALERT':
+        return '延迟告警';
+      default:
+        return status.isEmpty ? '同步中' : status;
+    }
+  }
+
+  factory MobileCdcPipelineItem.fromJson(Map<String, dynamic> json) {
+    final srcId = _parseInt(json['sourceInstanceId']);
+    final tgtId = _parseInt(json['targetInstanceId']);
+    int resolvedLag = _parseInt(json['lagMs'], fallback: -1);
+    if (resolvedLag < 0) {
+      final lagSec = _parseDouble(json['lagSeconds'], fallback: 0);
+      resolvedLag = (lagSec * 1000).round();
+    }
+    return MobileCdcPipelineItem(
+      id: _parseInt(json['id']),
+      pipelineName: (json['pipelineName'] ?? json['name'] ?? 'CDC 链路 #${json['id'] ?? 0}')
+          .toString(),
+      sourceInstanceId: srcId,
+      sourceInstanceName: (json['sourceInstanceName'] ??
+              (srcId > 0 ? '源实例 #$srcId' : '源实例'))
+          .toString(),
+      sourceDbName: (json['sourceDbName'] ?? '').toString(),
+      targetInstanceId: tgtId,
+      targetInstanceName: (json['targetInstanceName'] ??
+              (tgtId > 0 ? '目标实例 #$tgtId' : '目标实例'))
+          .toString(),
+      targetDbName: (json['targetDbName'] ?? '').toString(),
+      tableFilter: (json['tableFilter'] ?? '*').toString(),
+      syncMode: (json['syncMode'] ?? 'FULL_AND_INCREMENTAL').toString().toUpperCase(),
+      checkpointPos: (json['checkpointPos'] ?? '').toString(),
+      lagMs: resolvedLag < 0 ? 0 : resolvedLag,
+      rowsSynced: _parseInt(json['rowsSynced']),
+      checksumStatus: (json['checksumStatus'] ?? 'PENDING').toString().toUpperCase(),
+      status: (json['status'] ?? 'IDLE').toString().toUpperCase(),
+      lastError: json['lastError']?.toString(),
+      updatedAt: parseFlexibleDateTime(json['updatedAt'] ?? json['createdAt']),
+    );
+  }
+}
+
+/// 运营零 SQL 快捷卡片字段定义
+class OpsActionFieldSpec {
+  final String name;
+  final String label;
+  final String type; // string | number | enum | date
+  final bool required;
+  final String defaultValue;
+  final List<String> options;
+  final String placeholder;
+  final String? regex;
+
+  const OpsActionFieldSpec({
+    required this.name,
+    required this.label,
+    this.type = 'string',
+    this.required = true,
+    this.defaultValue = '',
+    this.options = const [],
+    this.placeholder = '',
+    this.regex,
+  });
+
+  bool get isEnum => type.toLowerCase() == 'enum' && options.isNotEmpty;
+  bool get isNumber => type.toLowerCase() == 'number' || type.toLowerCase() == 'int';
+
+  factory OpsActionFieldSpec.fromJson(Map<String, dynamic> json) {
+    final name = (json['name'] ?? json['key'] ?? '').toString().trim();
+    final label = (json['label'] ?? json['title'] ?? name).toString().trim();
+    return OpsActionFieldSpec(
+      name: name,
+      label: label.isNotEmpty ? label : name,
+      type: (json['type'] ?? 'string').toString().toLowerCase(),
+      required: json['required'] != false,
+      defaultValue: (json['defaultValue'] ?? json['default'] ?? '').toString(),
+      options: _parseStringList(json['options'] ?? json['enumValues']),
+      placeholder: (json['placeholder'] ?? json['hint'] ?? '').toString(),
+      regex: json['regex']?.toString() ?? json['pattern']?.toString(),
+    );
+  }
+}
+
+/// 移动端运营零 SQL 快捷卡片（/api/v1/platform-parity/action-cards）
+class MobileOpsActionCard {
+  final int id;
+  final String cardCode;
+  final String title;
+  final String category;
+  final String description;
+  final int instanceId;
+  final String dbName;
+  final String actionKind; // READ_LOOKUP | APPROVED_PATCH
+  final List<OpsActionFieldSpec> formFields;
+  final bool requireApproval;
+  final int runCount;
+  final bool enabled;
+
+  const MobileOpsActionCard({
+    required this.id,
+    required this.cardCode,
+    required this.title,
+    this.category = 'GENERAL',
+    this.description = '',
+    required this.instanceId,
+    required this.dbName,
+    this.actionKind = 'READ_LOOKUP',
+    this.formFields = const [],
+    this.requireApproval = false,
+    this.runCount = 0,
+    this.enabled = true,
+  });
+
+  bool get isApprovedPatch =>
+      actionKind.trim().toUpperCase() == 'APPROVED_PATCH' || requireApproval;
+
+  String get actionKindLabel =>
+      isApprovedPatch ? '受审单行订正' : '脱敏只读点查';
+
+  factory MobileOpsActionCard.fromJson(Map<String, dynamic> json) {
+    return MobileOpsActionCard(
+      id: _parseInt(json['id']),
+      cardCode: (json['cardCode'] ?? 'CARD-${json['id'] ?? 0}').toString(),
+      title: (json['title'] ?? json['name'] ?? '运营快捷操作').toString(),
+      category: (json['category'] ?? 'GENERAL').toString().toUpperCase(),
+      description: (json['description'] ?? '').toString(),
+      instanceId: _parseInt(json['instanceId']),
+      dbName: (json['dbName'] ?? '').toString(),
+      actionKind: (json['actionKind'] ?? 'READ_LOOKUP').toString().toUpperCase(),
+      formFields: _parseOpsFields(json['formFields'] ?? json['formFieldsJson']),
+      requireApproval: _parseFlexibleBool(json['requireApproval']),
+      runCount: _parseInt(json['runCount']),
+      enabled: json['enabled'] == null ? true : _parseFlexibleBool(json['enabled']),
+    );
+  }
+}
+
+/// 运营零 SQL 快捷卡片执行结果
+class OpsActionExecutionResult {
+  final bool success;
+  final String actionKind;
+  final String message;
+  final String? ticketNo;
+  final int? ticketId;
+  final List<String> columns;
+  final List<Map<String, dynamic>> rows;
+  final Map<String, String> maskedColumns;
+  final int durationMs;
+
+  const OpsActionExecutionResult({
+    this.success = true,
+    this.actionKind = 'READ_LOOKUP',
+    this.message = '',
+    this.ticketNo,
+    this.ticketId,
+    this.columns = const [],
+    this.rows = const [],
+    this.maskedColumns = const {},
+    this.durationMs = 0,
+  });
+
+  bool get createdApprovalTicket =>
+      (ticketNo != null && ticketNo!.trim().isNotEmpty) || ticketId != null;
+
+  factory OpsActionExecutionResult.fromJson(Map<String, dynamic> json) {
+    final parsedRows = <Map<String, dynamic>>[];
+    if (json['rows'] is List) {
+      for (final item in json['rows'] as List) {
+        if (item is Map) {
+          parsedRows.add(Map<String, dynamic>.from(item));
+        }
+      }
+    }
+    final masked = <String, String>{};
+    final rawMasked = json['maskedColumns'] ?? json['maskedFields'];
+    if (rawMasked is Map) {
+      rawMasked.forEach((k, v) {
+        masked[k.toString()] = (v ?? '已脱敏').toString();
+      });
+    } else if (rawMasked is List) {
+      for (final k in rawMasked) {
+        masked[k.toString()] = '已脱敏';
+      }
+    }
+    return OpsActionExecutionResult(
+      success: json['success'] != false,
+      actionKind: (json['actionKind'] ?? 'READ_LOOKUP').toString().toUpperCase(),
+      message: (json['message'] ?? json['summary'] ?? '').toString(),
+      ticketNo: json['ticketNo']?.toString(),
+      ticketId: _parseNullableInt(json['ticketId']),
+      columns: _parseStringList(json['columns']),
+      rows: parsedRows,
+      maskedColumns: masked,
+      durationMs: _parseInt(json['durationMs']),
+    );
+  }
+}
+
+/// AI 排障取证证据项
+class AiRcaEvidenceItem {
+  final String step;
+  final String tool;
+  final String title;
+  final String detail;
+  final String status; // OK | WARN | ALERT
+
+  const AiRcaEvidenceItem({
+    this.step = '',
+    this.tool = '',
+    required this.title,
+    required this.detail,
+    this.status = 'OK',
+  });
+
+  factory AiRcaEvidenceItem.fromJson(Map<String, dynamic> json) {
+    return AiRcaEvidenceItem(
+      step: (json['step'] ?? json['order'] ?? '').toString(),
+      tool: (json['tool'] ?? json['source'] ?? '').toString(),
+      title: (json['title'] ?? json['name'] ?? json['tool'] ?? '诊断证据').toString(),
+      detail: (json['detail'] ?? json['summary'] ?? json['finding'] ?? json['output'] ?? '')
+          .toString(),
+      status: (json['status'] ?? json['level'] ?? 'OK').toString().toUpperCase(),
+    );
+  }
+}
+
+/// AI 排障索引建议项
+class AiRcaIndexSuggestion {
+  final String tableName;
+  final String ddl;
+  final String reason;
+  final String estimatedGain;
+
+  const AiRcaIndexSuggestion({
+    this.tableName = '',
+    required this.ddl,
+    this.reason = '',
+    this.estimatedGain = '',
+  });
+
+  factory AiRcaIndexSuggestion.fromJson(Map<String, dynamic> json) {
+    return AiRcaIndexSuggestion(
+      tableName: (json['tableName'] ?? json['table'] ?? '').toString(),
+      ddl: (json['ddl'] ?? json['sql'] ?? json['statement'] ?? '').toString(),
+      reason: (json['reason'] ?? json['rationale'] ?? '').toString(),
+      estimatedGain: (json['estimatedGain'] ?? json['benefit'] ?? '').toString(),
+    );
+  }
+}
+
+/// AI 排障根因摘要（POST /api/v1/ai/agent/diagnose）
+class AiRcaSummary {
+  final String summary;
+  final String severity; // CRITICAL | HIGH | MEDIUM | LOW | INFO
+  final int confidence;
+  final List<AiRcaEvidenceItem> evidenceChain;
+  final List<String> rootCauses;
+  final List<AiRcaIndexSuggestion> recommendedIndexes;
+  final String? rewrittenSql;
+  final List<String> safetyChecks;
+  final DateTime? diagnosedAt;
+
+  const AiRcaSummary({
+    required this.summary,
+    this.severity = 'MEDIUM',
+    this.confidence = 85,
+    this.evidenceChain = const [],
+    this.rootCauses = const [],
+    this.recommendedIndexes = const [],
+    this.rewrittenSql,
+    this.safetyChecks = const [],
+    this.diagnosedAt,
+  });
+
+  bool get isHighSeverity {
+    final norm = severity.trim().toUpperCase();
+    return norm == 'CRITICAL' || norm == 'HIGH';
+  }
+
+  factory AiRcaSummary.fromJson(Map<String, dynamic> json) {
+    final evidence = <AiRcaEvidenceItem>[];
+    final rawEvidence = json['evidenceChain'] ?? json['evidence'];
+    if (rawEvidence is List) {
+      for (final item in rawEvidence) {
+        if (item is Map) {
+          evidence.add(AiRcaEvidenceItem.fromJson(Map<String, dynamic>.from(item)));
+        } else if (item != null && item.toString().trim().isNotEmpty) {
+          evidence.add(AiRcaEvidenceItem(
+            title: '诊断证据',
+            detail: item.toString().trim(),
+          ));
+        }
+      }
+    }
+
+    final rootCauses = _parseFlexibleTextList(json['rootCauses'] ?? json['causes']);
+    final safetyChecks = _parseFlexibleTextList(json['safetyChecks'] ?? json['guardChecks']);
+
+    final indexes = <AiRcaIndexSuggestion>[];
+    final rawIndexes = json['recommendedIndexes'] ?? json['indexRecommendations'];
+    if (rawIndexes is List) {
+      for (final item in rawIndexes) {
+        if (item is Map) {
+          indexes.add(AiRcaIndexSuggestion.fromJson(Map<String, dynamic>.from(item)));
+        } else if (item != null && item.toString().trim().isNotEmpty) {
+          indexes.add(AiRcaIndexSuggestion(ddl: item.toString().trim()));
+        }
+      }
+    }
+
+    final rawSummary = (json['summary'] ?? json['diagnosis'] ?? json['conclusion'] ?? '')
+        .toString()
+        .trim();
+    final effectiveSummary = rawSummary.isNotEmpty
+        ? rawSummary
+        : (rootCauses.isNotEmpty ? rootCauses.first : '已完成只读链路采集与根因研判');
+
+    final rewritten = (json['rewrittenSql'] ?? json['optimizedSql'])?.toString().trim();
+
+    return AiRcaSummary(
+      summary: effectiveSummary,
+      severity: (json['severity'] ?? json['riskLevel'] ?? 'MEDIUM')
+          .toString()
+          .toUpperCase(),
+      confidence: _parseInt(json['confidence'], fallback: 85).clamp(0, 100),
+      evidenceChain: evidence,
+      rootCauses: rootCauses,
+      recommendedIndexes: indexes,
+      rewrittenSql: (rewritten != null && rewritten.isNotEmpty) ? rewritten : null,
+      safetyChecks: safetyChecks,
+      diagnosedAt: parseFlexibleDateTime(json['diagnosedAt'] ?? json['timestamp']),
+    );
+  }
+}
+
+double _parseDouble(dynamic raw, {double fallback = 0}) {
+  if (raw is double) return raw;
+  if (raw is num) return raw.toDouble();
+  return double.tryParse(raw?.toString() ?? '') ?? fallback;
+}
+
+bool _parseFlexibleBool(dynamic raw) {
+  if (raw is bool) return raw;
+  if (raw is num) return raw != 0;
+  final s = raw?.toString().trim().toLowerCase() ?? '';
+  return s == 'true' || s == '1' || s == 'yes';
+}
+
+List<OpsActionFieldSpec> _parseOpsFields(dynamic raw) {
+  if (raw == null) return const [];
+  dynamic resolved = raw;
+  if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      resolved = jsonDecode(trimmed);
+    } catch (_) {
+      return const [];
+    }
+  }
+  if (resolved is List) {
+    return resolved
+        .whereType<Map>()
+        .map((m) => OpsActionFieldSpec.fromJson(Map<String, dynamic>.from(m)))
+        .where((f) => f.name.isNotEmpty)
+        .toList();
+  }
+  return const [];
+}
+
+List<String> _parseFlexibleTextList(dynamic raw) {
+  if (raw == null) return const [];
+  if (raw is List) {
+    final out = <String>[];
+    for (final item in raw) {
+      if (item is String && item.trim().isNotEmpty) {
+        out.add(item.trim());
+      } else if (item is Map) {
+        final title = (item['title'] ?? item['name'] ?? item['check'] ?? '').toString().trim();
+        final desc = (item['detail'] ?? item['description'] ?? item['reason'] ?? item['message'] ?? '')
+            .toString()
+            .trim();
+        if (title.isNotEmpty && desc.isNotEmpty) {
+          out.add('$title：$desc');
+        } else if (title.isNotEmpty) {
+          out.add(title);
+        } else if (desc.isNotEmpty) {
+          out.add(desc);
+        }
+      }
+    }
+    return out;
+  }
+  return const [];
+}
+
 int _parseInt(dynamic raw, {int fallback = 0}) {
   if (raw is int) return raw;
   if (raw is num) return raw.toInt();

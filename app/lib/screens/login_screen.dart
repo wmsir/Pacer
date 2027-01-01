@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import '../config/app_config.dart';
+import '../l10n/app_localizations.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
 import '../theme/pacer_theme.dart';
@@ -10,7 +11,12 @@ import 'qr_scanner_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   final bool autoBiometric;
-  const LoginScreen({super.key, this.autoBiometric = false});
+  final bool? airGappedOverride;
+  const LoginScreen({
+    super.key,
+    this.autoBiometric = false,
+    this.airGappedOverride,
+  });
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -86,7 +92,10 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       );
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('登录校验失败，请检查账号密码或网络连接')),
+        SnackBar(
+          content: Text(AuthService().lastError ?? '登录校验失败，请检查账号密码或网络连接'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
       );
     }
   }
@@ -112,7 +121,10 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
       );
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('验证码错误或已失效')),
+        SnackBar(
+          content: Text(AuthService().lastError ?? '验证码错误或已失效'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
       );
     }
   }
@@ -143,16 +155,30 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
     }
   }
 
-  Future<void> _handleDemoLogin() async {
-    if (!kDebugMode) return;
+  bool get _isAirGapped =>
+      widget.airGappedOverride ?? ApiService().isAirGappedMode;
+
+  Future<void> _handleEnterSandboxDemo() async {
+    if (_isAirGapped) return;
     setState(() => _isLoading = true);
-    final ok = await AuthService().loginAsDbaDemo();
+    final ok = await AuthService().enterSandboxDemoMode(
+      airGappedOverride: widget.airGappedOverride,
+    );
     if (!mounted) return;
     setState(() => _isLoading = false);
 
     if (ok) {
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(builder: (_) => const HomeNavigation()),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            AuthService().lastError ?? appTr('sandboxDisabledAirGapped'),
+          ),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
       );
     }
   }
@@ -538,19 +564,47 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                       )
                     : const Text('登 录 稳 骥 审 批 端', style: TextStyle(fontSize: 15)),
               ),
-              if (kDebugMode) ...[
-                const SizedBox(height: 14),
-                // 快速免密体验（仅限调试构建）
-                OutlinedButton.icon(
-                  onPressed: _isLoading ? null : _handleDemoLogin,
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    side: const BorderSide(color: Color(0xFFCBD5E1)),
+              const SizedBox(height: 14),
+              // 显式本地演示沙箱入口（离线隔离模式下强制禁用，绝不与真实生产数据混用）
+              OutlinedButton.icon(
+                key: const Key('login_enter_sandbox_btn'),
+                onPressed: (_isLoading || _isAirGapped)
+                    ? null
+                    : _handleEnterSandboxDemo,
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  side: BorderSide(
+                    color: _isAirGapped
+                        ? const Color(0xFFE2E8F0)
+                        : const Color(0xFFF59E0B),
                   ),
-                  icon: const Icon(Icons.rocket_launch, size: 18, color: PacerTheme.accentCyan),
-                  label: const Text(
-                    '一键体验首席 DBA 审批角色 (调试环境)',
-                    style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                icon: Icon(
+                  Icons.science_outlined,
+                  size: 18,
+                  color: _isAirGapped
+                      ? const Color(0xFF94A3B8)
+                      : const Color(0xFFD97706),
+                ),
+                label: Text(
+                  appTr('sandboxEnterButton'),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: _isAirGapped
+                        ? const Color(0xFF94A3B8)
+                        : const Color(0xFFB45309),
+                  ),
+                ),
+              ),
+              if (_isAirGapped) ...[
+                const SizedBox(height: 6),
+                Text(
+                  appTr('sandboxDisabledAirGapped'),
+                  key: const Key('login_sandbox_airgapped_hint'),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xFF64748B),
                   ),
                 ),
               ],

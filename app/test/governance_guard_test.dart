@@ -582,8 +582,8 @@ void main() {
 
     testWidgets('DashboardScreen displays Governance Guard quick-entry card',
         (WidgetTester tester) async {
-      ApiService().setOfflineMockMode(true);
-      addTearDown(() => ApiService().setOfflineMockMode(false));
+      ApiService().enterSandboxDemoMode(airGappedOverride: false);
+      addTearDown(() => ApiService().exitSandboxDemoMode());
 
       await tester.pumpWidget(
         MaterialApp(

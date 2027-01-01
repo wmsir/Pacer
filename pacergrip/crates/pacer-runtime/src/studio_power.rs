@@ -4173,43 +4173,13 @@ impl HuffmanTree {
     }
 }
 
-/// Pure-Rust RFC 1952 GZIP decompressor supporting all RFC 1951 DEFLATE block types (0/1/2).
-pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
-        return Err("不是有效的 GZIP 文件头".to_string());
-    }
-    let flg = data[3];
-    let mut pos = 10usize;
-    if (flg & 0x04) != 0 {
-        if pos + 2 > data.len() {
-            return Err("GZIP FEXTRA 头部截断".to_string());
-        }
-        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-        pos += 2 + xlen;
-    }
-    if (flg & 0x08) != 0 {
-        while pos < data.len() && data[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    if (flg & 0x10) != 0 {
-        while pos < data.len() && data[pos] != 0 {
-            pos += 1;
-        }
-        pos += 1;
-    }
-    if (flg & 0x02) != 0 {
-        pos += 2;
-    }
-    if pos + 8 > data.len() {
-        return Err("GZIP 数据体长度不足".to_string());
-    }
-
-    let deflate_slice = &data[pos..data.len() - 8];
+/// Pure-Rust RFC 1951 raw DEFLATE inflater supporting block types 0 (stored), 1 (fixed), 2 (dynamic).
+pub(crate) fn inflate_raw_deflate(
+    deflate_slice: &[u8],
+    max_decompress_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(deflate_slice);
-    let mut out = Vec::with_capacity(deflate_slice.len().saturating_mul(3));
-    const MAX_DECOMPRESS_BYTES: usize = 256 * 1024 * 1024;
+    let mut out = Vec::with_capacity(deflate_slice.len().saturating_mul(3).min(max_decompress_bytes));
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -4223,8 +4193,8 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                     return Err("DEFLATE 未压缩块长度校验失败".to_string());
                 }
                 let raw = br.read_exact_bytes(len)?;
-                if out.len() + raw.len() > MAX_DECOMPRESS_BYTES {
-                    return Err("GZIP 解压后体积超过 256MB 安全上限".to_string());
+                if out.len().saturating_add(raw.len()) > max_decompress_bytes {
+                    return Err("DEFLATE 解压后体积超过安全上限".to_string());
                 }
                 out.extend_from_slice(&raw);
             }
@@ -4290,8 +4260,8 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                 loop {
                     let sym = lit_tree.decode(&mut br)?;
                     if sym < 256 {
-                        if out.len() >= MAX_DECOMPRESS_BYTES {
-                            return Err("GZIP 解压后体积超过 256MB 安全上限".to_string());
+                        if out.len() >= max_decompress_bytes {
+                            return Err("DEFLATE 解压后体积超过安全上限".to_string());
                         }
                         out.push(sym as u8);
                     } else if sym == 256 {
@@ -4312,8 +4282,8 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
                         if dist == 0 || dist > out.len() {
                             return Err("DEFLATE 回溯距离越界".to_string());
                         }
-                        if out.len() + length > MAX_DECOMPRESS_BYTES {
-                            return Err("GZIP 解压后体积超过 256MB 安全上限".to_string());
+                        if out.len().saturating_add(length) > max_decompress_bytes {
+                            return Err("DEFLATE 解压后体积超过安全上限".to_string());
                         }
                         for _ in 0..length {
                             let b = out[out.len() - dist];
@@ -4328,6 +4298,45 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
             break;
         }
     }
+    Ok(out)
+}
+
+/// Pure-Rust RFC 1952 GZIP decompressor supporting all RFC 1951 DEFLATE block types (0/1/2).
+pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 {
+        return Err("不是有效的 GZIP 文件头".to_string());
+    }
+    let flg = data[3];
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > data.len() {
+            return Err("GZIP FEXTRA 头部截断".to_string());
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + xlen;
+    }
+    if (flg & 0x08) != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        pos += 2;
+    }
+    if pos + 8 > data.len() {
+        return Err("GZIP 数据体长度不足".to_string());
+    }
+
+    let deflate_slice = &data[pos..data.len() - 8];
+    const MAX_DECOMPRESS_BYTES: usize = 256 * 1024 * 1024;
+    let out = inflate_raw_deflate(deflate_slice, MAX_DECOMPRESS_BYTES)?;
 
     let trailer = &data[data.len() - 8..];
     let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);

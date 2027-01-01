@@ -661,40 +661,26 @@
             </div>
           </div>
 
-          <!-- 4. 事务级预执行校验 (Dry-Run) 与 提交工单 - 支持动态配置启用/禁用 -->
-          <div v-if="isStep4Visible" class="stream-section-card" id="form-item-dryrun">
-            <div class="section-badge" style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
-              <div style="display: flex; align-items: center; gap: 6px;">
-                <span class="badge-num">{{ step4Index }}</span>
-                <span class="badge-title">
-                  <span v-if="isDryRunEnforced" style="color: var(--c-danger); font-weight: bold; font-size: 16px; margin-right: 2px;">*</span>
-                  事务级预执行校验 (Dry-Run) 与 提交工单
-                </span>
-                <el-tag :type="isDryRunEnforced ? 'danger' : 'info'" size="small" :effect="isDryRunEnforced ? 'dark' : 'light'" style="font-weight: 600;">
-                  {{ isDryRunEnforced ? '策略要求必须校验' : '推荐执行校验' }}
-                </el-tag>
-              </div>
-            </div>
-
-            <div class="dry-run-action-bar" :style="isDryRunEnforced ? 'background: #fff1f2; border: 1px solid #fecdd3; border-radius: 8px; padding: 12px 16px;' : ''">
-              <el-button
-                :type="isDryRunEnforced ? 'danger' : 'warning'"
-                :icon="VideoPlay"
-                :loading="dryRunLoading"
-                @click="handleDryRun"
-              >
-                在目标库【{{ form.dbName || '未选' }}】执行事务级预校验
-              </el-button>
-              <span class="dry-run-desc" :style="isDryRunEnforced ? 'color: #9f1239; font-weight: 500;' : ''">
-                模拟执行比对每条 DML 实际影响行数，并在最后自动执行 <code>ROLLBACK</code> 回滚事务
-                <b v-if="isDryRunEnforced">（系统当前已开启强制策略：提交工单前必须通过预执行校验！）</b>
-                <span v-else>（当前资源组策略为推荐校验，允许跳过直接提单）</span>
-              </span>
-            </div>
-
-            <!-- 校验结果表格与风险路由摘要横幅（模块化组件） -->
-            <div v-if="dryRunResult" class="dry-run-result-box">
+          <!-- 4. 事务级预执行校验 (Dry-Run) 与 提交工单（P7 模块化子组件） -->
+          <CreateTicketDryRunPanel
+            v-if="isStep4Visible"
+            :step-index="step4Index"
+            :is-dry-run-enforced="isDryRunEnforced"
+            :db-name="form.dbName"
+            :dry-run-loading="dryRunLoading"
+            :dry-run-result="dryRunResult"
+            :sql-text="form.sqlText"
+            :standardized-sql="getStandardizedSql(form.sqlText)"
+            :missing-required-steps="missingRequiredSteps"
+            :submit-loading="submitLoading"
+            :is-test-auto-execute="isCurrentInstanceTestEnv"
+            @run-dry-run="handleDryRun"
+            @reset-form="handleResetForm"
+            @submit-ticket="handleSubmitTicket"
+          >
+            <template #risk-strip>
               <TicketRiskSummaryStrip
+                v-if="dryRunResult"
                 mode="create"
                 :passed="dryRunResult.passed"
                 :summary-message="dryRunResult.summaryMessage"
@@ -707,103 +693,8 @@
                 :high-risk-role="routingPreview?.highRiskRole || '核心 DBA'"
                 :low-risk-role="routingPreview?.lowRiskRole || '运维/开发组长'"
               />
-
-              <el-table :data="dryRunResult.items" size="small" border stripe max-height="240px">
-                <el-table-column prop="index" label="#" width="45" align="center" />
-                <el-table-column prop="statementType" label="类型" width="95" align="center">
-                  <template #default="{ row }">
-                    <el-tag
-                      size="small"
-                      :type="row.statementType === '非SQL文本' || row.status === 'INVALID' ? 'danger' : (row.isDml ? 'primary' : 'info')"
-                    >
-                      {{ row.statementType }}
-                    </el-tag>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="sqlSnippet" label="SQL 片段" min-width="180" show-overflow-tooltip>
-                  <template #default="{ row }">
-                    <span :style="{ color: row.status === 'INVALID' ? '#dc2626' : 'inherit', fontWeight: row.status === 'INVALID' ? '600' : 'normal' }">
-                      {{ row.sqlSnippet }}
-                    </span>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="expectedRows" label="声明预期行数" width="105" align="center">
-                  <template #default="{ row }">
-                    <span v-if="row.expectedRows !== null" style="font-weight: bold; color: var(--c-accent);">
-                      {{ row.expectedRows }} 行
-                    </span>
-                    <span v-else style="color: var(--c-text-3);">未指定</span>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="actualRows" label="预执行影响" width="105" align="center">
-                  <template #default="{ row }">
-                    <span :style="{ color: row.status === 'MISMATCHED' || row.status === 'INVALID' ? '#F56C6C' : '#67C23A', fontWeight: 'bold' }">
-                      {{ row.actualRows }} 行
-                    </span>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="status" label="比对结果" width="105" align="center">
-                  <template #default="{ row }">
-                    <el-tag
-                      size="small"
-                      :type="row.status === 'MATCHED' ? 'success' : (row.status === 'MISMATCHED' || row.status === 'INVALID' || row.status === 'ERROR' ? 'danger' : 'info')"
-                    >
-                      {{ row.status === 'MATCHED' ? '一致通过' : (row.status === 'MISMATCHED' ? '行数不符' : (row.status === 'INVALID' ? '非SQL文本' : row.status)) }}
-                    </el-tag>
-                  </template>
-                </el-table-column>
-                <el-table-column prop="durationMs" label="耗时" width="70" align="center">
-                  <template #default="{ row }">{{ row.durationMs }}ms</template>
-                </el-table-column>
-              </el-table>
-            </div>
-
-            <!-- 提交页并排展示“原 SQL / 改后 SQL”终审核验区 -->
-            <div v-if="form.sqlText && form.sqlText.trim()" class="submit-diff-audit-box" style="margin-top: 18px; border: 1px solid var(--c-border-strong); border-radius: 8px; overflow: hidden; background: var(--c-surface);">
-              <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; background: var(--c-muted-bg); border-bottom: 1px solid var(--c-border);">
-                <div style="font-weight: 700; font-size: 13.5px; color: var(--c-text); display: flex; align-items: center; gap: 8px;">
-                  <span>提交审核确认：原 SQL 与 改后目标执行 SQL 并排比对</span>
-                  <el-tag size="small" type="success" effect="plain">变更就绪</el-tag>
-                </div>
-                <div style="font-size: 12px; color: var(--c-text-3);">
-                  提交前终审：核对原始脚本与安全规范化脚本的一致性
-                </div>
-              </div>
-              <div class="submit-diff-grid">
-                <div style="border-right: 1px solid var(--c-border-strong); display: flex; flex-direction: column;">
-                  <div style="padding: 6px 12px; background: var(--c-subtle); font-size: 12px; font-weight: 600; color: var(--c-text-2); border-bottom: 1px solid var(--c-border);">
-                    原输入 SQL (Original)
-                  </div>
-                  <div style="flex: 1; overflow: auto; padding: 10px; font-family: monospace; font-size: 12px; background: var(--c-muted-bg); white-space: pre-wrap; color: var(--c-text-2);">{{ form.sqlText }}</div>
-                </div>
-                <div style="display: flex; flex-direction: column;">
-                  <div style="padding: 6px 12px; background: var(--c-success-soft); font-size: 12px; font-weight: 600; color: var(--c-success-strong); border-bottom: 1px solid var(--c-border);">
-                    改后执行 SQL (Modified & Safe)
-                  </div>
-                  <div style="flex: 1; overflow: auto; padding: 10px; font-family: monospace; font-size: 12px; background: var(--c-muted-bg); white-space: pre-wrap; color: var(--c-success); font-weight: 500;">{{ getStandardizedSql(form.sqlText) }}</div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 底部提交栏 -->
-            <div class="submit-footer-bar">
-              <div class="submit-ready-hint" :class="{ 'is-ready': missingRequiredSteps.length === 0 }">
-                <el-icon><component :is="missingRequiredSteps.length === 0 ? Check : Warning" /></el-icon>
-                <span v-if="missingRequiredSteps.length === 0">所有必填环节已就绪，可以提交</span>
-                <span v-else>尚未完成：{{ missingRequiredSteps.join('、') }}</span>
-              </div>
-              <el-button @click="handleResetForm">重置表单</el-button>
-              <el-button
-                type="primary"
-                size="large"
-                :icon="Check"
-                :loading="submitLoading"
-                @click="handleSubmitTicket"
-              >
-                {{ isCurrentInstanceTestEnv ? '确认提交并自动执行 (测试环境)' : '确认提交工单' }}
-              </el-button>
-            </div>
-          </div>
+            </template>
+          </CreateTicketDryRunPanel>
         </div>
       </div>
 </template>
@@ -819,7 +710,7 @@ import { normalizeSql } from '../utils/sqlNormalize'
 import { takeTicketPrefill } from '../utils/ticketPrefill'
 import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
-  UploadFilled, VideoPlay,
+  UploadFilled,
   FullScreen, ScaleToOriginal,
   Share, Refresh, Warning,
   Setting
@@ -834,6 +725,7 @@ import BreakGlassModal from '../components/BreakGlassModal.vue'
 import TicketBpmnPreviewCard from '../components/TicketBpmnPreviewCard.vue'
 import TicketRiskSummaryStrip from '../components/ticket/TicketRiskSummaryStrip.vue'
 import TicketFlashbackQuickCard from '../components/ticket/TicketFlashbackQuickCard.vue'
+import CreateTicketDryRunPanel from '../components/ticket/CreateTicketDryRunPanel.vue'
 
 const ddlWizardVisible = ref(false)
 const breakGlassVisible = ref(false)

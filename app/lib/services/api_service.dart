@@ -18,12 +18,19 @@ export '../models/compliance_models.dart'
         isStepUpMfaRequiredError;
 export '../models/governance_mobile_models.dart'
     show
+        AiRcaEvidenceItem,
+        AiRcaIndexSuggestion,
+        AiRcaSummary,
         DataExportApprovalItem,
         EmergencyLookupResult,
         EmergencyLookupSqlGuard,
         InspectionFindingItem,
+        MobileCdcPipelineItem,
         MobileDriftAlertItem,
         MobileInspectionReportItem,
+        MobileOpsActionCard,
+        OpsActionExecutionResult,
+        OpsActionFieldSpec,
         QueryAccessApprovalItem;
 
 class GatewayLatency {
@@ -47,11 +54,37 @@ class ApiService {
 
   GatewayNode _currentGateway = AppConfig.gatewayNodes.first;
   String? _authToken;
-  bool _offlineMockMode = false;
+  final ValueNotifier<bool> sandboxDemoModeNotifier = ValueNotifier<bool>(false);
+  http.Client? _httpClientOverride;
+  Duration _requestTimeout = const Duration(milliseconds: 5000);
 
   GatewayNode get currentGateway => _currentGateway;
   String? get authToken => _authToken;
-  bool get isOfflineMockMode => _offlineMockMode;
+
+  /// 是否显式进入本地演示沙箱模式（绝不在生产网络失败时静默自动开启）
+  bool get isSandboxDemoMode => sandboxDemoModeNotifier.value;
+
+  /// 当前是否处于企业离线隔离模式（编译期宏或服务端运行期策略）
+  bool get isAirGappedMode => FwptTelemetryService.isAirGappedEffective;
+
+  /// 仅供单元测试注入自定义 HTTP Client 与超时时间
+  @visibleForTesting
+  void configureForTest({
+    http.Client? httpClient,
+    Duration? requestTimeout,
+  }) {
+    _httpClientOverride = httpClient;
+    if (requestTimeout != null) {
+      _requestTimeout = requestTimeout;
+    }
+  }
+
+  /// 重置测试注入配置
+  @visibleForTesting
+  void resetTestOverrides() {
+    _httpClientOverride = null;
+    _requestTimeout = const Duration(milliseconds: 5000);
+  }
 
   void setAuthToken(String? token) {
     _authToken = token;
@@ -59,12 +92,53 @@ class ApiService {
 
   void switchGateway(GatewayNode node) {
     _currentGateway = node;
-    _offlineMockMode = false;
     debugPrint('已切换主网关节点至: ${node.name} (${node.baseUrl})');
   }
 
-  void setOfflineMockMode(bool enable) {
-    _offlineMockMode = enable;
+  /// 仅允许通过登录页显式按钮进入本地演示沙箱；离线隔离模式下强制禁用
+  bool enterSandboxDemoMode({bool? airGappedOverride}) {
+    final airGapped = airGappedOverride ?? isAirGappedMode;
+    if (airGapped) {
+      sandboxDemoModeNotifier.value = false;
+      return false;
+    }
+    sandboxDemoModeNotifier.value = true;
+    return true;
+  }
+
+  /// 退出本地演示沙箱模式，恢复真实生产接口请求
+  void exitSandboxDemoMode() {
+    if (sandboxDemoModeNotifier.value) {
+      sandboxDemoModeNotifier.value = false;
+    }
+  }
+
+  Future<http.Response> _performGet(Uri uri, {Map<String, String>? headers}) {
+    final client = _httpClientOverride;
+    if (client != null) {
+      return client.get(uri, headers: headers);
+    }
+    return http.get(uri, headers: headers);
+  }
+
+  Future<http.Response> _performPost(
+    Uri uri, {
+    Map<String, String>? headers,
+    Object? body,
+  }) {
+    final client = _httpClientOverride;
+    if (client != null) {
+      return client.post(uri, headers: headers, body: body);
+    }
+    return http.post(uri, headers: headers, body: body);
+  }
+
+  Future<http.Response> _performHead(Uri uri) {
+    final client = _httpClientOverride;
+    if (client != null) {
+      return client.head(uri);
+    }
+    return http.head(uri);
   }
 
   Map<String, String> _getHeaders({Map<String, String>? extraHeaders}) {
@@ -158,7 +232,7 @@ class ApiService {
     try {
       final url = Uri.parse('${node.baseUrl}/api/v1/health');
       final response =
-          await http.get(url).timeout(const Duration(milliseconds: 3500));
+          await _performGet(url).timeout(const Duration(milliseconds: 3500));
       stopwatch.stop();
       if (response.statusCode >= 200 && response.statusCode < 500) {
         return GatewayLatency(
@@ -171,8 +245,7 @@ class ApiService {
       // 备用方式：如果 /api/v1/health 不通，尝试根路径探测
       try {
         final rootUrl = Uri.parse(node.baseUrl);
-        final rootResp = await http
-            .head(rootUrl)
+        final rootResp = await _performHead(rootUrl)
             .timeout(const Duration(milliseconds: 2500));
         stopwatch.stop();
         if (rootResp.statusCode < 500) {
@@ -192,7 +265,7 @@ class ApiService {
     );
   }
 
-  /// 三网自适应诊断：并行探测所有网关节点
+  /// 三网自适应诊断：并行探测所有网关节点（不可达时绝不静默切换为模拟/沙箱模式）
   Future<List<GatewayLatency>> probeAllGateways() async {
     final futures =
         AppConfig.gatewayNodes.map((node) => pingGateway(node)).toList();
@@ -210,19 +283,20 @@ class ApiService {
         );
         switchGateway(available.first.node);
       }
-    } else {
-      _offlineMockMode = true;
     }
     return results;
   }
 
-  /// 通用 GET 请求，集成三网自动故障转移
+  /// 通用 GET 请求，集成多节点故障转移，失败时明确抛出真实错误（严禁静默降级为演示数据）
   Future<dynamic> get(
     String path, {
     Map<String, String>? extraHeaders,
   }) async {
-    if (_offlineMockMode) {
-      throw Exception('当前处于离线演示模式');
+    if (isSandboxDemoMode) {
+      throw const ApiException(
+        code: 'SANDBOX_DEMO_MODE',
+        message: '当前处于演示沙箱模式（非生产真实数据），已隔离生产网络请求',
+      );
     }
 
     // 优先尝试当前网关
@@ -232,31 +306,40 @@ class ApiService {
           .where((n) => n.baseUrl != _currentGateway.baseUrl),
     ];
 
+    Object? lastError;
     for (var node in nodesToTry) {
       try {
         final uri = Uri.parse('${node.baseUrl}$path');
-        final response = await http
-            .get(uri, headers: _getHeaders(extraHeaders: extraHeaders))
-            .timeout(const Duration(milliseconds: 5000));
+        final response = await _performGet(
+          uri,
+          headers: _getHeaders(extraHeaders: extraHeaders),
+        ).timeout(_requestTimeout);
         return _parseGatewayResponse(response, node);
       } on ApiException {
         rethrow;
       } catch (e) {
+        lastError = e;
         debugPrint('网关 ${node.name} 请求异常: $e，尝试备用节点...');
       }
     }
 
-    throw Exception('三网节点均不可达，已进入本地高可用容灾保护模式');
+    throw ApiException(
+      code: 'NETWORK_UNREACHABLE',
+      message: '无法连接生产服务网关（${lastError ?? '请求超时'}），请检查网络连通性或网关配置',
+    );
   }
 
-  /// 通用 POST 请求（支持附加安全核验请求头如 X-Pacer-Step-Up）
+  /// 通用 POST 请求（支持附加安全核验请求头如 X-Pacer-Step-Up，失败时直接暴露真实错误）
   Future<dynamic> post(
     String path,
     Map<String, dynamic> body, {
     Map<String, String>? extraHeaders,
   }) async {
-    if (_offlineMockMode) {
-      throw Exception('当前处于离线演示模式');
+    if (isSandboxDemoMode) {
+      throw const ApiException(
+        code: 'SANDBOX_DEMO_MODE',
+        message: '当前处于演示沙箱模式（非生产真实数据），已隔离生产网络请求',
+      );
     }
 
     final nodesToTry = [
@@ -265,25 +348,28 @@ class ApiService {
           .where((n) => n.baseUrl != _currentGateway.baseUrl),
     ];
 
+    Object? lastError;
     for (var node in nodesToTry) {
       try {
         final uri = Uri.parse('${node.baseUrl}$path');
-        final response = await http
-            .post(
-              uri,
-              headers: _getHeaders(extraHeaders: extraHeaders),
-              body: jsonEncode(body),
-            )
-            .timeout(const Duration(milliseconds: 6000));
+        final response = await _performPost(
+          uri,
+          headers: _getHeaders(extraHeaders: extraHeaders),
+          body: jsonEncode(body),
+        ).timeout(_requestTimeout + const Duration(milliseconds: 1000));
         return _parseGatewayResponse(response, node);
       } on ApiException {
         rethrow;
       } catch (e) {
+        lastError = e;
         debugPrint('网关 ${node.name} 请求异常: $e');
       }
     }
 
-    throw Exception('网络请求超时，已启用本地事务缓存');
+    throw ApiException(
+      code: 'NETWORK_UNREACHABLE',
+      message: '生产网关请求失败或超时（${lastError ?? '连接超时'}），操作未提交，请重试',
+    );
   }
 
   // =========================================================================
@@ -824,6 +910,141 @@ class ApiService {
     return _extractList(resp)
         .map((item) => MobileDriftAlertItem.fromJson(item))
         .toList();
+  }
+
+  // =========================================================================
+  // P7 生物识别 / Passkey 二次核验、CDC 延迟告警、零 SQL 运营卡片与 AI RCA 摘要
+  // =========================================================================
+
+  /// 提交原生生物识别核验凭据换取短期 X-Pacer-Step-Up 令牌
+  Future<StepUpVerifyResult> verifyStepUpBiometric({
+    required String actionCode,
+    required String targetRef,
+    required String biometricProof,
+  }) async {
+    final resp = await post('/api/v1/compliance/step-up/verify', {
+      'actionCode': actionCode,
+      'targetRef': targetRef,
+      'verifyMethod': 'BIOMETRIC',
+      'biometricProof': biometricProof,
+    });
+    if (resp is Map) {
+      final result = StepUpVerifyResult.fromJson(Map<String, dynamic>.from(resp));
+      if (result.stepUpToken.isEmpty) {
+        throw const ApiException(code: 'A0500', message: '未获取到有效的生物核验令牌');
+      }
+      return result;
+    }
+    throw const ApiException(code: 'A0500', message: '生物识别核验返回格式异常');
+  }
+
+  /// 获取通行密钥断言挑战选项（优先 /api/v1/auth/passkey/assertion/options，自动兼容 /api/v1/compliance/passkey/step-up/options）
+  Future<Map<String, dynamic>> fetchPasskeyAssertionOptions({
+    required String actionCode,
+    required String targetRef,
+  }) async {
+    final resp = await _postWithAliasFallback(
+      '/api/v1/auth/passkey/assertion/options',
+      '/api/v1/compliance/passkey/step-up/options',
+      {
+        'actionCode': actionCode,
+        'targetRef': targetRef,
+      },
+    );
+    if (resp is Map) {
+      return Map<String, dynamic>.from(resp);
+    }
+    throw const ApiException(code: 'A0500', message: '通行密钥挑战选项返回格式异常');
+  }
+
+  /// 验签通行密钥断言并签发短期 X-Pacer-Step-Up 令牌（优先 /api/v1/auth/passkey/assertion/verify）
+  Future<StepUpVerifyResult> verifyPasskeyAssertion({
+    required String actionCode,
+    required String targetRef,
+    required Map<String, dynamic> assertion,
+  }) async {
+    final payload = <String, dynamic>{
+      ...assertion,
+      'actionCode': actionCode,
+      'targetRef': targetRef,
+    };
+    final resp = await _postWithAliasFallback(
+      '/api/v1/auth/passkey/assertion/verify',
+      '/api/v1/compliance/passkey/step-up/verify',
+      payload,
+    );
+    if (resp is Map) {
+      final result = StepUpVerifyResult.fromJson(Map<String, dynamic>.from(resp));
+      if (result.stepUpToken.isEmpty) {
+        throw const ApiException(code: 'A0500', message: '通行密钥核验未返回有效令牌');
+      }
+      return result;
+    }
+    throw const ApiException(code: 'A0500', message: '通行密钥验签返回格式异常');
+  }
+
+  /// 查询 CDC 流式同步链路与延迟告警状态 (/api/v1/platform-parity/cdc/pipelines)
+  Future<List<MobileCdcPipelineItem>> fetchCdcPipelines({
+    int? instanceId,
+  }) async {
+    final query = instanceId != null ? '?instanceId=$instanceId' : '';
+    final resp = await get('/api/v1/platform-parity/cdc/pipelines$query');
+    return _extractList(resp)
+        .map((item) => MobileCdcPipelineItem.fromJson(item))
+        .toList();
+  }
+
+  /// 查询可用运营零 SQL 快捷操作卡片 (/api/v1/platform-parity/action-cards)
+  Future<List<MobileOpsActionCard>> fetchOpsActionCards({
+    String? category,
+  }) async {
+    final query = (category != null && category.trim().isNotEmpty)
+        ? '?category=${Uri.encodeQueryComponent(category.trim())}'
+        : '';
+    final resp = await get('/api/v1/platform-parity/action-cards$query');
+    return _extractList(resp)
+        .map((item) => MobileOpsActionCard.fromJson(item))
+        .where((card) => card.enabled)
+        .toList();
+  }
+
+  /// 执行运营零 SQL 快捷操作卡片（参数严格走服务端绑定，零拼接注入风险）
+  Future<OpsActionExecutionResult> executeOpsActionCard(
+    int cardId,
+    Map<String, dynamic> params,
+  ) async {
+    final resp = await post(
+      '/api/v1/platform-parity/action-cards/$cardId/execute',
+      {
+        'params': params,
+        'parameters': params,
+      },
+    );
+    if (resp is Map) {
+      return OpsActionExecutionResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '快捷操作卡片执行返回格式异常');
+  }
+
+  /// 发起 AI 排障只读工具链根因诊断摘要 (/api/v1/ai/agent/diagnose)
+  Future<AiRcaSummary> runAiRcaDiagnosis({
+    required int instanceId,
+    String? dbName,
+    String? sql,
+    String? question,
+  }) async {
+    final payload = <String, dynamic>{
+      'instanceId': instanceId,
+      if (dbName != null && dbName.trim().isNotEmpty) 'dbName': dbName.trim(),
+      if (sql != null && sql.trim().isNotEmpty) 'sql': sql.trim(),
+      if (question != null && question.trim().isNotEmpty)
+        'question': question.trim(),
+    };
+    final resp = await post('/api/v1/ai/agent/diagnose', payload);
+    if (resp is Map) {
+      return AiRcaSummary.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: 'AI 排障诊断返回格式异常');
   }
 
   List<Map<String, dynamic>> _extractList(dynamic resp) {

@@ -6,11 +6,14 @@ import com.alibaba.druid.sql.ast.SQLExpr;
 import com.alibaba.druid.sql.ast.SQLLimit;
 import com.alibaba.druid.sql.ast.SQLOrderBy;
 import com.alibaba.druid.sql.ast.SQLOrderingSpecification;
+import com.alibaba.druid.sql.ast.SQLOver;
 import com.alibaba.druid.sql.ast.SQLSetQuantifier;
 import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.expr.*;
 import com.alibaba.druid.sql.ast.statement.*;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.wmdb.config.TenantContextHolder;
 import com.wmdb.exception.BusinessException;
 import com.wmdb.mapper.DataMaskingRuleMapper;
@@ -47,6 +50,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -77,6 +81,8 @@ public class EnterprisePowerOpsService {
     private static final int SENSITIVE_MAX_TABLES = 60;
 
     public static final Pattern SAFE_IDENTIFIER = Pattern.compile("^[A-Za-z0-9_$]{1,64}$");
+    private static final Pattern SAFE_BINLOG_FILE = Pattern.compile("^[A-Za-z0-9._-]{1,128}$");
+    private static final ObjectMapper SHARED_JSON_MAPPER = new ObjectMapper();
     private static final Pattern SAFE_TIMESTAMP = Pattern.compile("^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?$");
     private static final Pattern SAFE_PHONE_SAMPLE = Pattern.compile("^(?:\\+?86[-\\s]?)?1[3-9]\\d{9}$");
     private static final Pattern SAFE_ID_CARD_SAMPLE = Pattern.compile("^[1-9]\\d{5}(?:19|20)\\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\\d|3[01])\\d{3}[\\dXx]$");
@@ -214,6 +220,41 @@ public class EnterprisePowerOpsService {
         private String undoSql;
         private Boolean autoSubmit;
         private Integer expectedRows;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class LiveFlashbackExtractRequest {
+        private Long instanceId;
+        private String dbName;
+        private String tableName;
+        private String dialect;
+        /** MySQL/MariaDB/OceanBase 指定 Binlog 文件名，留空自动探测 SHOW MASTER STATUS */
+        private String binlogFile;
+        private Long startPosition;
+        private Long endPosition;
+        private Integer limit;
+        /** Oracle/Dameng/TiDB 时间点或时间区间 */
+        private String targetTimestamp;
+        private String startTimestamp;
+        private String endTimestamp;
+        private String whereClause;
+        /** PostgreSQL 逻辑复制槽名与解码格式（AUTO | WAL2JSON | TEST_DECODING） */
+        private String slotName;
+        private String decoderFormat;
+        private List<String> primaryKeyColumns;
+        /** 可选一键生成数据恢复审批工单 */
+        private Boolean createTicket;
+        private Boolean autoSubmitTicket;
+        private String ticketReason;
+    }
+
+    public record LiveBinlogEventRow(String logName, long pos, String eventType, long serverId, long endLogPos, String info) {
+    }
+
+    public record PgLogicalChangeRecord(String lsn, String xid, String data) {
     }
 
     public Map<String, Object> previewFlashback(SysUser user, FlashbackPreviewRequest req) {
@@ -657,6 +698,985 @@ public class EnterprisePowerOpsService {
                 "deleteUndoCount", del
         ));
         return res;
+    }
+
+    /**
+     * 实时直连多方言时间点闪回抽取（无需手工粘贴 mysqlbinlog）：
+     * <ul>
+     *   <li>MySQL / MariaDB / OceanBase：SHOW MASTER STATUS + SHOW BINARY LOGS + SHOW BINLOG EVENTS + information_schema.COLUMNS 绑定；</li>
+     *   <li>Oracle / 达梦：AS OF TIMESTAMP / VERSIONS BETWEEN TIMESTAMP 历史版本逆向重构；</li>
+     *   <li>TiDB：AS OF TIMESTAMP 或 SESSION @@tidb_snapshot 历史快照对比；</li>
+     *   <li>PostgreSQL / openGauss / Kingbase：pg_logical_slot_peek_changes + wal2json / test_decoding 逆向解析。</li>
+     * </ul>
+     */
+    public Map<String, Object> extractLiveFlashback(SysUser user, LiveFlashbackExtractRequest req) {
+        if (req == null || req.getInstanceId() == null) {
+            throw new BusinessException("A0400", "实时闪回抽取必须指定目标数据库实例 ID");
+        }
+        DbInstance instance = dbInstanceService.requireInstanceAccess(req.getInstanceId(), user);
+        String dialect = (req.getDialect() != null && !req.getDialect().isBlank())
+                ? req.getDialect().trim().toLowerCase(Locale.ROOT)
+                : JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        String dbName = validateOptionalIdentifier(req.getDbName(), "数据库名");
+        if (dbName.isEmpty() && instance.getDatabaseName() != null) {
+            dbName = validateOptionalIdentifier(instance.getDatabaseName(), "数据库名");
+        }
+        String tableName = validateOptionalIdentifier(req.getTableName(), "表名");
+        int limit = req.getLimit() != null ? Math.max(1, Math.min(req.getLimit(), 2000)) : 200;
+
+        Map<String, Object> result = switch (dialect) {
+            case "mysql", "mariadb", "oceanbase" -> extractMysqlLiveBinlog(instance, dialect, dbName, tableName, req, limit);
+            case "tidb" -> extractTidbLiveFlashback(instance, dbName, tableName, req, limit);
+            case "oracle", "dameng", "dm" -> extractOracleDamengLiveFlashback(instance, dialect, dbName, tableName, req, limit);
+            case "postgresql", "postgres", "opengauss", "kingbase" -> extractPostgresLogicalFlashback(instance, dialect, dbName, tableName, req, limit);
+            default -> throw new BusinessException("A0400", "当前数据库方言暂不支持实时网络闪回抽取：" + dialect);
+        };
+
+        result.put("instanceId", instance.getId());
+        result.put("instanceName", instance.getName());
+        result.put("dialect", dialect);
+        result.put("extractedAt", Instant.now().toString());
+
+        // 可选 1-Click 自动生成数据恢复审批工单
+        if (Boolean.TRUE.equals(req.getCreateTicket())) {
+            String undoScript = result.get("undoScript") != null ? String.valueOf(result.get("undoScript")).trim() : "";
+            String dmlOnly = stripSqlComments(undoScript);
+            if (!dmlOnly.isEmpty()) {
+                int expectedRows = 1;
+                if (result.get("diffs") instanceof Collection<?> c && !c.isEmpty()) {
+                    expectedRows = c.size();
+                }
+                Map<String, Object> ticketRes = createFlashbackTicket(user, FlashbackTicketRequest.builder()
+                        .instanceId(instance.getId())
+                        .dbName(dbName)
+                        .undoSql(undoScript)
+                        .expectedRows(expectedRows)
+                        .autoSubmit(req.getAutoSubmitTicket() == null || req.getAutoSubmitTicket())
+                        .reason(req.getTicketReason() != null && !req.getTicketReason().isBlank()
+                                ? req.getTicketReason().trim()
+                                : "实时闪回抽取一键生成数据恢复工单 (" + dialect + ")")
+                        .build());
+                result.put("ticket", ticketRes);
+            } else {
+                result.put("ticket", Map.of("created", false, "message", "本次实时抽取未生成可执行 DML 补偿脚本，未创建工单"));
+            }
+        }
+        return result;
+    }
+
+    private Map<String, Object> extractMysqlLiveBinlog(DbInstance instance,
+                                                       String dialect,
+                                                       String dbName,
+                                                       String tableName,
+                                                       LiveFlashbackExtractRequest req,
+                                                       int limit) {
+        String password = dbInstanceService.resolvePassword(instance);
+        String jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dialect, instance.getJdbcUrl(), dbName);
+        Map<String, Object> masterStatus = new LinkedHashMap<>();
+        List<Map<String, Object>> binlogFiles = new ArrayList<>();
+        List<LiveBinlogEventRow> rawEvents = new ArrayList<>();
+        List<String> boundColumns = new ArrayList<>();
+        List<String> pkColumns = req.getPrimaryKeyColumns() != null
+                ? req.getPrimaryKeyColumns().stream().filter(s -> s != null && !s.isBlank()).map(c -> validateIdentifier(c, "主键列")).toList()
+                : new ArrayList<>();
+        String probeStatus = "LIVE_EXTRACTED";
+        String probeMessage = "已通过网络实时拉取 Binlog 事件并绑定表结构元数据";
+
+        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
+            try { conn.setReadOnly(true); } catch (Exception ignored) {}
+
+            // 1. SHOW MASTER STATUS (兼容 MySQL 8.4+ SHOW BINARY LOG STATUS)
+            boolean masterQueried = false;
+            for (String statusSql : List.of("SHOW MASTER STATUS", "SHOW BINARY LOG STATUS")) {
+                try (Statement st = conn.createStatement()) {
+                    st.setQueryTimeout(8);
+                    try (ResultSet rs = st.executeQuery(statusSql)) {
+                        if (rs.next()) {
+                            masterStatus.put("file", safeString(rs.getString(1)));
+                            masterStatus.put("position", rs.getLong(2));
+                            ResultSetMetaData md = rs.getMetaData();
+                            if (md.getColumnCount() >= 5) {
+                                masterStatus.put("executedGtidSet", safeString(rs.getString(5)));
+                            }
+                            masterQueried = true;
+                            break;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+
+            // 2. SHOW BINARY LOGS
+            try (Statement st = conn.createStatement()) {
+                st.setQueryTimeout(8);
+                try (ResultSet rs = st.executeQuery("SHOW BINARY LOGS")) {
+                    while (rs.next()) {
+                        Map<String, Object> f = new LinkedHashMap<>();
+                        f.put("logName", safeString(rs.getString(1)));
+                        f.put("fileSize", rs.getLong(2));
+                        binlogFiles.add(f);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            // 3. 确定目标 Binlog 文件与起始位点
+            String targetFile = req.getBinlogFile() != null ? req.getBinlogFile().trim() : "";
+            if (targetFile.isEmpty() && masterStatus.get("file") != null) {
+                targetFile = String.valueOf(masterStatus.get("file"));
+            }
+            if (targetFile.isEmpty() && !binlogFiles.isEmpty()) {
+                targetFile = String.valueOf(binlogFiles.get(binlogFiles.size() - 1).get("logName"));
+            }
+            if (!targetFile.isEmpty() && !SAFE_BINLOG_FILE.matcher(targetFile).matches()) {
+                throw new BusinessException("A0400", "非法的 Binlog 文件名：" + targetFile);
+            }
+
+            long startPos = req.getStartPosition() != null && req.getStartPosition() >= 4L ? req.getStartPosition() : 4L;
+            Long endPos = req.getEndPosition();
+
+            // 4. SHOW BINLOG EVENTS IN '<file>' FROM <pos> LIMIT <limit>
+            if (!targetFile.isEmpty()) {
+                String eventsSql = "SHOW BINLOG EVENTS IN '" + targetFile + "' FROM " + startPos + " LIMIT " + limit;
+                try (Statement st = conn.createStatement()) {
+                    st.setQueryTimeout(PROBE_TIMEOUT_SEC);
+                    try (ResultSet rs = st.executeQuery(eventsSql)) {
+                        while (rs.next()) {
+                            long pos = rs.getLong("Pos");
+                            long endLogPos = rs.getLong("End_log_pos");
+                            if (endPos != null && endPos > 0 && pos > endPos) {
+                                break;
+                            }
+                            rawEvents.add(new LiveBinlogEventRow(
+                                    safeString(rs.getString("Log_name")),
+                                    pos,
+                                    safeString(rs.getString("Event_type")),
+                                    rs.getLong("Server_id"),
+                                    endLogPos,
+                                    safeString(rs.getString("Info"))));
+                        }
+                    }
+                }
+            } else if (!masterQueried) {
+                probeStatus = "BINLOG_DISABLED_OR_NO_PRIVILEGE";
+                probeMessage = "目标实例未开启 Binlog 或账号缺少 REPLICATION CLIENT / SHOW BINARY LOGS 权限";
+            }
+
+            // 5. information_schema.COLUMNS 列序与主键元数据绑定
+            if (!dbName.isEmpty() && !tableName.isEmpty()) {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COLUMN_NAME, COLUMN_KEY FROM information_schema.COLUMNS "
+                                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
+                    ps.setQueryTimeout(8);
+                    ps.setString(1, dbName);
+                    ps.setString(2, tableName);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        List<String> probedPks = new ArrayList<>();
+                        while (rs.next()) {
+                            String col = rs.getString(1);
+                            String key = rs.getString(2);
+                            if (col != null && SAFE_IDENTIFIER.matcher(col).matches()) {
+                                boundColumns.add(col);
+                                if ("PRI".equalsIgnoreCase(key)) {
+                                    probedPks.add(col);
+                                }
+                            }
+                        }
+                        if (pkColumns.isEmpty() && !probedPks.isEmpty()) {
+                            pkColumns = probedPks;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception ex) {
+            log.warn("实时拉取 MySQL Binlog 事件失败 ({}): {}", instance.getName(), ex.getMessage());
+            probeStatus = "DEGRADED";
+            probeMessage = "实时拉取 Binlog 事件降级：" + SqlQueryService.sanitizeDbError(ex);
+        }
+
+        Map<String, Object> parsed = parseLiveMysqlBinlogEvents(rawEvents, dbName, tableName, boundColumns, pkColumns, dialect);
+        parsed.put("mode", "LIVE_MYSQL_BINLOG");
+        parsed.put("masterStatus", masterStatus);
+        parsed.put("binlogFiles", binlogFiles);
+        parsed.put("tableColumns", boundColumns);
+        parsed.put("primaryKeyColumns", pkColumns);
+        parsed.put("probeStatus", probeStatus);
+        parsed.put("probeMessage", probeMessage);
+        return parsed;
+    }
+
+    /**
+     * 纯函数解析 SHOW BINLOG EVENTS 实时事件流，识别 Table_map、Write/Update/Delete_rows、Query/Xid/Gtid 事务边界并生成 Undo 预览。
+     */
+    public static Map<String, Object> parseLiveMysqlBinlogEvents(List<LiveBinlogEventRow> events,
+                                                                 String filterDb,
+                                                                 String filterTable,
+                                                                 List<String> boundColumns,
+                                                                 List<String> pkCols,
+                                                                 String dialectName) {
+        SqlDialect dialect = toSqlDialect(dialectName);
+        List<LiveBinlogEventRow> safeEvents = events != null ? events : Collections.emptyList();
+        List<Map<String, Object>> structuredEvents = new ArrayList<>();
+        List<Map<String, Object>> diffs = new ArrayList<>();
+        StringBuilder undoScript = new StringBuilder();
+        undoScript.append("-- Pacer 实时网络 Binlog 闪回分析与逆向补偿脚本\n");
+
+        String currentGtid = "";
+        String activeTableDb = filterDb != null ? filterDb : "";
+        String activeTableName = filterTable != null ? filterTable : "";
+        int rowEventCount = 0;
+        int statementDmlCount = 0;
+        int insertUndo = 0, updateUndo = 0, deleteUndo = 0;
+
+        Pattern tableMapPattern = Pattern.compile("table_id:\\s*\\d+\\s+\\(([^.\\s)]+)\\.([^\\s)]+)\\)", Pattern.CASE_INSENSITIVE);
+        StringBuilder embeddedRowBlocks = new StringBuilder();
+
+        for (LiveBinlogEventRow ev : safeEvents) {
+            if (ev == null) continue;
+            String type = ev.eventType() != null ? ev.eventType().trim() : "";
+            String info = ev.info() != null ? ev.info().trim() : "";
+
+            if ("Gtid".equalsIgnoreCase(type) || "Anonymous_Gtid".equalsIgnoreCase(type)) {
+                currentGtid = info;
+            }
+            if ("Table_map".equalsIgnoreCase(type)) {
+                Matcher tm = tableMapPattern.matcher(info);
+                if (tm.find()) {
+                    activeTableDb = tm.group(1).replace("`", "").trim();
+                    activeTableName = tm.group(2).replace("`", "").trim();
+                }
+            }
+
+            boolean matchesTarget = true;
+            if (filterDb != null && !filterDb.isBlank() && !activeTableDb.isBlank()
+                    && !filterDb.equalsIgnoreCase(activeTableDb)) {
+                matchesTarget = false;
+            }
+            if (filterTable != null && !filterTable.isBlank() && !activeTableName.isBlank()
+                    && !filterTable.equalsIgnoreCase(activeTableName)) {
+                matchesTarget = false;
+            }
+
+            boolean isRowEvent = type.startsWith("Write_rows") || type.startsWith("Update_rows") || type.startsWith("Delete_rows");
+            boolean isQueryEvent = "Query".equalsIgnoreCase(type);
+            if (isRowEvent && matchesTarget) {
+                rowEventCount++;
+                if (info.contains("### ")) {
+                    embeddedRowBlocks.append(info).append('\n');
+                }
+            }
+
+            // 若为 STATEMENT/MIXED 格式 DML Query 事件（如 INSERT INTO ... / UPDATE ... / DELETE ...）
+            if (isQueryEvent && !info.isEmpty()) {
+                String cleanInfo = info;
+                int semi = info.indexOf(';');
+                if (semi > 0 && info.substring(0, semi).trim().toLowerCase(Locale.ROOT).startsWith("use ")) {
+                    String useDb = info.substring(4, semi).replace("`", "").trim();
+                    if (SAFE_IDENTIFIER.matcher(useDb).matches()) {
+                        activeTableDb = useDb;
+                    }
+                    cleanInfo = info.substring(semi + 1).trim();
+                }
+                String upper = cleanInfo.toUpperCase(Locale.ROOT);
+                if ((upper.startsWith("INSERT ") || upper.startsWith("UPDATE ") || upper.startsWith("DELETE "))
+                        && (filterTable == null || filterTable.isBlank()
+                        || cleanInfo.toLowerCase(Locale.ROOT).contains(filterTable.toLowerCase(Locale.ROOT)))) {
+                    statementDmlCount++;
+                    String op = upper.startsWith("INSERT ") ? "INSERT" : (upper.startsWith("UPDATE ") ? "UPDATE" : "DELETE");
+                    String noteSql = "-- [pos=" + ev.pos() + ".." + ev.endLogPos() + "] 原语句 (" + op + "): " + cleanInfo;
+                    Map<String, Object> diff = buildDiffItem(
+                            diffs.size() + 1, op, activeTableDb,
+                            activeTableName.isEmpty() ? filterTable : activeTableName,
+                            Collections.emptyMap(), Collections.emptyMap(),
+                            boundColumns != null ? boundColumns : Collections.emptyList(),
+                            noteSql);
+                    diff.put("logName", ev.logName());
+                    diff.put("pos", ev.pos());
+                    diff.put("endLogPos", ev.endLogPos());
+                    diff.put("gtid", currentGtid);
+                    diffs.add(diff);
+                    undoScript.append(noteSql).append('\n');
+                }
+            }
+
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("logName", ev.logName());
+            item.put("pos", ev.pos());
+            item.put("endLogPos", ev.endLogPos());
+            item.put("eventType", type);
+            item.put("serverId", ev.serverId());
+            item.put("gtid", currentGtid);
+            item.put("dbName", activeTableDb);
+            item.put("tableName", activeTableName);
+            item.put("info", info);
+            item.put("matchesTarget", matchesTarget);
+            structuredEvents.add(item);
+        }
+
+        // 若实时事件中包含已解码的 ROW 行片段，直接调用行级逆向解析器生成完整 LIFO Undo SQL
+        if (!embeddedRowBlocks.isEmpty()) {
+            Map<String, Object> rowParsed = parseRowBinlogToUndo(
+                    embeddedRowBlocks.toString(),
+                    filterDb != null ? filterDb : activeTableDb,
+                    filterTable != null ? filterTable : activeTableName,
+                    boundColumns,
+                    dialect.name());
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> rowDiffs = (List<Map<String, Object>>) rowParsed.get("diffs");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> rowSummary = (Map<String, Object>) rowParsed.get("summary");
+            if (rowDiffs != null) {
+                diffs = rowDiffs;
+            }
+            undoScript = new StringBuilder(String.valueOf(rowParsed.get("undoScript")));
+            if (rowSummary != null) {
+                insertUndo = ((Number) rowSummary.getOrDefault("insertUndoCount", 0)).intValue();
+                updateUndo = ((Number) rowSummary.getOrDefault("updateUndoCount", 0)).intValue();
+                deleteUndo = ((Number) rowSummary.getOrDefault("deleteUndoCount", 0)).intValue();
+            }
+        } else if (rowEventCount > 0 && diffs.isEmpty()) {
+            undoScript.append("-- 检测到 ").append(rowEventCount)
+                    .append(" 条 ROW 格式二进制行事件（已绑定字段：")
+                    .append(boundColumns != null && !boundColumns.isEmpty() ? String.join(", ", boundColumns) : "待查询表结构")
+                    .append("）。\n");
+            for (Map<String, Object> evItem : structuredEvents) {
+                String t = String.valueOf(evItem.get("eventType"));
+                if (Boolean.TRUE.equals(evItem.get("matchesTarget"))
+                        && (t.startsWith("Write_rows") || t.startsWith("Update_rows") || t.startsWith("Delete_rows"))) {
+                    String op = t.startsWith("Write_rows") ? "INSERT" : (t.startsWith("Update_rows") ? "UPDATE" : "DELETE");
+                    Map<String, Object> d = buildDiffItem(
+                            diffs.size() + 1, op,
+                            String.valueOf(evItem.get("dbName")),
+                            String.valueOf(evItem.get("tableName")),
+                            Collections.emptyMap(), Collections.emptyMap(),
+                            boundColumns != null ? boundColumns : Collections.emptyList(),
+                            "-- ROW 事件位点 " + evItem.get("logName") + ":" + evItem.get("pos") + ".." + evItem.get("endLogPos") + " (" + t + ")");
+                    d.put("logName", evItem.get("logName"));
+                    d.put("pos", evItem.get("pos"));
+                    d.put("endLogPos", evItem.get("endLogPos"));
+                    d.put("gtid", evItem.get("gtid"));
+                    diffs.add(d);
+                }
+            }
+        }
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("totalBinlogEvents", structuredEvents.size());
+        summary.put("matchedRowEvents", rowEventCount);
+        summary.put("statementDmlEvents", statementDmlCount);
+        summary.put("totalEvents", diffs.size());
+        summary.put("insertUndoCount", insertUndo);
+        summary.put("updateUndoCount", updateUndo);
+        summary.put("deleteUndoCount", deleteUndo);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("events", structuredEvents);
+        res.put("diffs", diffs);
+        res.put("undoScript", undoScript.toString());
+        res.put("summary", summary);
+        return res;
+    }
+
+    private Map<String, Object> extractOracleDamengLiveFlashback(DbInstance instance,
+                                                                 String dialect,
+                                                                 String dbName,
+                                                                 String tableName,
+                                                                 LiveFlashbackExtractRequest req,
+                                                                 int limit) {
+        if (tableName == null || tableName.isBlank()) {
+            throw new BusinessException("A0400", "Oracle / 达梦实时闪回必须指定目标表名");
+        }
+        SqlDialect sqlDialect = SqlDialect.ORACLE;
+        String qualified = qualifyTable(dbName, tableName, sqlDialect);
+        List<String> pkCols = (req.getPrimaryKeyColumns() != null && !req.getPrimaryKeyColumns().isEmpty())
+                ? req.getPrimaryKeyColumns().stream().map(c -> validateIdentifier(c, "主键列")).toList()
+                : List.of("id");
+        String safeWhere = (req.getWhereClause() != null && !req.getWhereClause().isBlank())
+                ? " WHERE " + DataArchivingService.validateFilterCondition(req.getWhereClause(), dialect)
+                : "";
+
+        boolean useVersions = req.getStartTimestamp() != null && !req.getStartTimestamp().isBlank()
+                && req.getEndTimestamp() != null && !req.getEndTimestamp().isBlank();
+
+        String startTs = req.getStartTimestamp() != null ? req.getStartTimestamp().trim().replace('T', ' ') : "";
+        String endTs = req.getEndTimestamp() != null ? req.getEndTimestamp().trim().replace('T', ' ') : "";
+        String targetTs = req.getTargetTimestamp() != null ? req.getTargetTimestamp().trim().replace('T', ' ') : startTs;
+
+        if (useVersions) {
+            if (!SAFE_TIMESTAMP.matcher(startTs).matches() || !SAFE_TIMESTAMP.matcher(endTs).matches()) {
+                throw new BusinessException("A0400", "起止闪回时间点格式非法，请使用 yyyy-MM-dd HH:mm:ss 格式");
+            }
+        } else if (!SAFE_TIMESTAMP.matcher(targetTs).matches()) {
+            throw new BusinessException("A0400", "目标闪回时间点格式非法，请使用 yyyy-MM-dd HH:mm:ss 格式");
+        }
+
+        String versionsSql = useVersions
+                ? "SELECT VERSIONS_STARTTIME, VERSIONS_ENDTIME, VERSIONS_XID, VERSIONS_OPERATION, t.* FROM "
+                + qualified + " VERSIONS BETWEEN TIMESTAMP TO_TIMESTAMP('" + startTs + "', 'YYYY-MM-DD HH24:MI:SS') AND TO_TIMESTAMP('"
+                + endTs + "', 'YYYY-MM-DD HH24:MI:SS') t" + safeWhere + " FETCH FIRST " + limit + " ROWS ONLY"
+                : "";
+        String asOfSql = "SELECT * FROM " + qualified + " AS OF TIMESTAMP TO_TIMESTAMP('" + targetTs
+                + "', 'YYYY-MM-DD HH24:MI:SS')" + safeWhere + " FETCH FIRST " + limit + " ROWS ONLY";
+        String currentSql = "SELECT * FROM " + qualified + safeWhere + " FETCH FIRST " + limit + " ROWS ONLY";
+
+        String password = dbInstanceService.resolvePassword(instance);
+        String jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dialect, instance.getJdbcUrl(), dbName);
+        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
+            if (useVersions) {
+                try {
+                    List<Map<String, Object>> versionRows = queryRowsForFlashback(conn, versionsSql, limit);
+                    Map<String, Object> parsed = parseOracleFlashbackVersions(dbName, tableName, versionRows, pkCols);
+                    parsed.put("mode", "LIVE_ORACLE_VERSIONS");
+                    parsed.put("querySql", versionsSql);
+                    parsed.put("probeStatus", "LIVE_EXTRACTED");
+                    return parsed;
+                } catch (Exception versionsEx) {
+                    log.debug("VERSIONS BETWEEN TIMESTAMP 降级为 AS OF TIMESTAMP 对比: {}", versionsEx.getMessage());
+                }
+            }
+            List<Map<String, Object>> pastRows = queryRowsForFlashback(conn, asOfSql, limit);
+            List<Map<String, Object>> nowRows = queryRowsForFlashback(conn, currentSql, limit);
+            Map<String, Object> diff = diffSnapshotRowsByPk(dbName, tableName, pastRows, nowRows, pkCols, sqlDialect);
+            diff.put("mode", "LIVE_ORACLE_AS_OF");
+            diff.put("querySql", asOfSql);
+            diff.put("targetTimestamp", targetTs);
+            diff.put("probeStatus", "LIVE_EXTRACTED");
+            return diff;
+        } catch (Exception ex) {
+            Map<String, Object> fallback = new LinkedHashMap<>();
+            fallback.put("mode", useVersions ? "LIVE_ORACLE_VERSIONS" : "LIVE_ORACLE_AS_OF");
+            fallback.put("querySql", useVersions ? versionsSql : asOfSql);
+            fallback.put("diffs", Collections.emptyList());
+            fallback.put("undoScript", "-- Oracle/达梦闪回只读探测语句：\n" + (useVersions ? versionsSql : asOfSql) + ";\n");
+            fallback.put("summary", Map.of("totalEvents", 0, "insertUndoCount", 0, "updateUndoCount", 0, "deleteUndoCount", 0));
+            fallback.put("probeStatus", "DEGRADED");
+            fallback.put("probeMessage", "目标库不可达或超出 UNDO_RETENTION 窗口：" + SqlQueryService.sanitizeDbError(ex));
+            return fallback;
+        }
+    }
+
+    /**
+     * 纯函数解析 Oracle / 达梦 {@code VERSIONS BETWEEN TIMESTAMP} 结果集并按 LIFO 倒序生成补偿 Undo SQL。
+     */
+    public static Map<String, Object> parseOracleFlashbackVersions(String dbName,
+                                                                   String tableName,
+                                                                   List<Map<String, Object>> versionRows,
+                                                                   List<String> pkCols) {
+        SqlDialect dialect = SqlDialect.ORACLE;
+        String qualified = qualifyTable(dbName, tableName, dialect);
+        List<Map<String, Object>> safeRows = versionRows != null ? versionRows : Collections.emptyList();
+        List<String> safePks = (pkCols != null && !pkCols.isEmpty())
+                ? pkCols.stream().map(c -> validateIdentifier(c, "主键列")).toList()
+                : List.of("id");
+
+        List<Map<String, Object>> diffs = new ArrayList<>();
+        StringBuilder script = new StringBuilder("-- Pacer Oracle/达梦 VERSIONS BETWEEN TIMESTAMP 闪回补偿脚本\n");
+        int ins = 0, upd = 0, del = 0;
+
+        // 按主键跟踪前序镜像以便对 UPDATE (U) 生成精确回退值
+        Map<String, Map<String, Object>> prevByPk = new HashMap<>();
+        List<Map<String, Object>> chronoEvents = new ArrayList<>();
+
+        for (Map<String, Object> raw : safeRows) {
+            if (raw == null) continue;
+            String opCode = "";
+            String xid = "";
+            LinkedHashMap<String, Object> dataCols = new LinkedHashMap<>();
+            for (Map.Entry<String, Object> e : raw.entrySet()) {
+                String k = e.getKey();
+                if (k == null) continue;
+                String upper = k.toUpperCase(Locale.ROOT);
+                if ("VERSIONS_OPERATION".equals(upper)) {
+                    opCode = e.getValue() != null ? String.valueOf(e.getValue()).trim().toUpperCase(Locale.ROOT) : "";
+                } else if ("VERSIONS_XID".equals(upper)) {
+                    xid = e.getValue() != null ? String.valueOf(e.getValue()).trim() : "";
+                } else if ("VERSIONS_STARTTIME".equals(upper) || "VERSIONS_ENDTIME".equals(upper)
+                        || "VERSIONS_STARTSCN".equals(upper) || "VERSIONS_ENDSCN".equals(upper)) {
+                    // 伪列跳过
+                } else if (SAFE_IDENTIFIER.matcher(k).matches()) {
+                    dataCols.put(k, e.getValue());
+                }
+            }
+            String pkKey = buildPkKey(dataCols, safePks);
+            Map<String, Object> prev = prevByPk.get(pkKey);
+
+            if ("I".equals(opCode)) {
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("op", "INSERT");
+                ev.put("xid", xid);
+                ev.put("before", Collections.emptyMap());
+                ev.put("after", dataCols);
+                chronoEvents.add(ev);
+                prevByPk.put(pkKey, dataCols);
+            } else if ("D".equals(opCode)) {
+                Map<String, Object> restored = prev != null ? prev : dataCols;
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("op", "DELETE");
+                ev.put("xid", xid);
+                ev.put("before", restored);
+                ev.put("after", Collections.emptyMap());
+                chronoEvents.add(ev);
+                prevByPk.remove(pkKey);
+            } else if ("U".equals(opCode)) {
+                Map<String, Object> before = prev != null ? prev : dataCols;
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("op", "UPDATE");
+                ev.put("xid", xid);
+                ev.put("before", before);
+                ev.put("after", dataCols);
+                chronoEvents.add(ev);
+                prevByPk.put(pkKey, dataCols);
+            } else {
+                // 区间起点基线快照行（VERSIONS_OPERATION 为 NULL），作为后续 UPDATE/DELETE 的前镜像
+                prevByPk.put(pkKey, dataCols);
+            }
+        }
+
+        Collections.reverse(chronoEvents);
+        for (Map<String, Object> ev : chronoEvents) {
+            String op = String.valueOf(ev.get("op"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> before = (Map<String, Object>) ev.get("before");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> after = (Map<String, Object>) ev.get("after");
+            String undo;
+            List<String> changed = new ArrayList<>();
+            if ("DELETE".equals(op)) {
+                undo = buildUndoInsertSql(qualified, before, dialect);
+                ins++;
+                changed.addAll(before.keySet());
+            } else if ("INSERT".equals(op)) {
+                undo = buildUndoDeleteSql(qualified, after, safePks, dialect);
+                del++;
+                changed.addAll(after.keySet());
+            } else {
+                for (String col : before.keySet()) {
+                    if (!Objects.equals(before.get(col), after.get(col))) changed.add(col);
+                }
+                undo = buildUndoUpdateSql(qualified, before, after, safePks, dialect);
+                upd++;
+            }
+            Map<String, Object> d = buildDiffItem(diffs.size() + 1, op, dbName, tableName, before, after, changed, undo);
+            d.put("xid", ev.get("xid"));
+            diffs.add(d);
+            script.append(undo).append('\n');
+        }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("diffs", diffs);
+        res.put("undoScript", script.toString());
+        res.put("summary", Map.of(
+                "totalEvents", diffs.size(),
+                "insertUndoCount", ins,
+                "updateUndoCount", upd,
+                "deleteUndoCount", del));
+        return res;
+    }
+
+    private Map<String, Object> extractTidbLiveFlashback(DbInstance instance,
+                                                         String dbName,
+                                                         String tableName,
+                                                         LiveFlashbackExtractRequest req,
+                                                         int limit) {
+        if (tableName == null || tableName.isBlank()) {
+            throw new BusinessException("A0400", "TiDB 时间点闪回必须指定目标表名");
+        }
+        String ts = req.getTargetTimestamp() != null ? req.getTargetTimestamp().trim().replace('T', ' ') : "";
+        if (!SAFE_TIMESTAMP.matcher(ts).matches()) {
+            throw new BusinessException("A0400", "TiDB 闪回时间点格式非法，请使用 yyyy-MM-dd HH:mm:ss 格式");
+        }
+        String qualified = qualifyTable(dbName, tableName, SqlDialect.MYSQL);
+        List<String> pkCols = (req.getPrimaryKeyColumns() != null && !req.getPrimaryKeyColumns().isEmpty())
+                ? req.getPrimaryKeyColumns().stream().map(c -> validateIdentifier(c, "主键列")).toList()
+                : List.of("id");
+        String safeWhere = (req.getWhereClause() != null && !req.getWhereClause().isBlank())
+                ? " WHERE " + DataArchivingService.validateFilterCondition(req.getWhereClause(), "mysql")
+                : "";
+        String asOfSql = "SELECT * FROM " + qualified + " AS OF TIMESTAMP '" + ts + "'" + safeWhere + " LIMIT " + limit;
+        String plainSql = "SELECT * FROM " + qualified + safeWhere + " LIMIT " + limit;
+
+        String password = dbInstanceService.resolvePassword(instance);
+        String jdbcUrl = JdbcUrlSecurityValidator.withDatabase("tidb", instance.getJdbcUrl(), dbName);
+        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
+            List<Map<String, Object>> pastRows;
+            String strategyUsed = "TIDB_AS_OF_TIMESTAMP";
+            try {
+                pastRows = queryRowsForFlashback(conn, asOfSql, limit);
+            } catch (Exception asOfEx) {
+                // 回退至会话级 @@tidb_snapshot 历史读，并在 finally 中强制恢复为空
+                strategyUsed = "TIDB_SESSION_SNAPSHOT";
+                try (Statement st = conn.createStatement()) {
+                    st.setQueryTimeout(PROBE_TIMEOUT_SEC);
+                    st.execute("SET @@tidb_snapshot = '" + ts + "'");
+                }
+                try {
+                    pastRows = queryRowsForFlashback(conn, plainSql, limit);
+                } finally {
+                    try (Statement st = conn.createStatement()) {
+                        st.execute("SET @@tidb_snapshot = ''");
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            List<Map<String, Object>> nowRows = queryRowsForFlashback(conn, plainSql, limit);
+            Map<String, Object> diff = diffSnapshotRowsByPk(dbName, tableName, pastRows, nowRows, pkCols, SqlDialect.MYSQL);
+            diff.put("mode", "LIVE_" + strategyUsed);
+            diff.put("targetTimestamp", ts);
+            diff.put("snapshotSql", asOfSql);
+            diff.put("probeStatus", "LIVE_EXTRACTED");
+            return diff;
+        } catch (Exception ex) {
+            Map<String, Object> fallback = new LinkedHashMap<>();
+            fallback.put("mode", "LIVE_TIDB_SNAPSHOT");
+            fallback.put("targetTimestamp", ts);
+            fallback.put("snapshotSql", asOfSql);
+            fallback.put("diffs", Collections.emptyList());
+            fallback.put("undoScript", "-- TiDB 历史快照回查语句：\nSET @@tidb_snapshot = '" + ts + "';\n" + plainSql + ";\nSET @@tidb_snapshot = '';\n");
+            fallback.put("summary", Map.of("totalEvents", 0, "insertUndoCount", 0, "updateUndoCount", 0, "deleteUndoCount", 0));
+            fallback.put("probeStatus", "DEGRADED");
+            fallback.put("probeMessage", "TiDB 实例不可达或快照超出 tidb_gc_life_time：" + SqlQueryService.sanitizeDbError(ex));
+            return fallback;
+        }
+    }
+
+    private Map<String, Object> extractPostgresLogicalFlashback(DbInstance instance,
+                                                                String dialect,
+                                                                String dbName,
+                                                                String tableName,
+                                                                LiveFlashbackExtractRequest req,
+                                                                int limit) {
+        String slotName = req.getSlotName() != null && !req.getSlotName().isBlank()
+                ? validateIdentifier(req.getSlotName(), "逻辑复制槽名称")
+                : "";
+        String decoder = (req.getDecoderFormat() != null && !req.getDecoderFormat().isBlank())
+                ? req.getDecoderFormat().trim().toUpperCase(Locale.ROOT)
+                : "AUTO";
+        List<String> pkCols = req.getPrimaryKeyColumns() != null
+                ? req.getPrimaryKeyColumns().stream().filter(s -> s != null && !s.isBlank()).map(c -> validateIdentifier(c, "主键列")).toList()
+                : Collections.emptyList();
+
+        List<PgLogicalChangeRecord> records = new ArrayList<>();
+        String probeStatus = "LIVE_EXTRACTED";
+        String probeMessage = "已从 PostgreSQL 逻辑复制槽无损窥视（peek）变更并解析逆向 Undo SQL";
+
+        String password = dbInstanceService.resolvePassword(instance);
+        String jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dialect, instance.getJdbcUrl(), dbName);
+        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
+            if (slotName.isEmpty()) {
+                try (Statement st = conn.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT slot_name, plugin FROM pg_replication_slots WHERE slot_type = 'logical' LIMIT 1")) {
+                    if (rs.next()) {
+                        String discovered = rs.getString("slot_name");
+                        String plugin = rs.getString("plugin");
+                        if (discovered != null && SAFE_IDENTIFIER.matcher(discovered).matches()) {
+                            slotName = discovered;
+                        }
+                        if ("AUTO".equals(decoder) && plugin != null) {
+                            if (plugin.toLowerCase(Locale.ROOT).contains("wal2json")) decoder = "WAL2JSON";
+                            else if (plugin.toLowerCase(Locale.ROOT).contains("test_decoding")) decoder = "TEST_DECODING";
+                        }
+                    }
+                }
+            }
+            if (slotName.isEmpty()) {
+                probeStatus = "NO_LOGICAL_SLOT";
+                probeMessage = "未检测到活跃的 PostgreSQL 逻辑复制槽（请配置 wal_level=logical 并创建 wal2json / test_decoding 复制槽）";
+            } else {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT lsn::text AS lsn, xid::text AS xid, data FROM pg_logical_slot_peek_changes(?, NULL, ?)")) {
+                    ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+                    ps.setString(1, slotName);
+                    ps.setInt(2, limit);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            records.add(new PgLogicalChangeRecord(
+                                    safeString(rs.getString("lsn")),
+                                    safeString(rs.getString("xid")),
+                                    safeString(rs.getString("data"))));
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("实时拉取 PostgreSQL 逻辑复制槽变更降级: {}", ex.getMessage());
+            probeStatus = "DEGRADED";
+            probeMessage = "PostgreSQL 逻辑复制槽探测降级：" + SqlQueryService.sanitizeDbError(ex);
+        }
+
+        Map<String, Object> parsed = parsePostgresLogicalChanges(records, dbName, tableName, decoder, pkCols);
+        parsed.put("mode", "LIVE_POSTGRES_LOGICAL");
+        parsed.put("slotName", slotName);
+        parsed.put("decoderFormat", decoder);
+        parsed.put("probeStatus", probeStatus);
+        parsed.put("probeMessage", probeMessage);
+        return parsed;
+    }
+
+    /**
+     * 纯函数解析 PostgreSQL {@code pg_logical_slot_peek_changes} 返回的 {@code wal2json}（v1/v2）与 {@code test_decoding} 变更流并生成 LIFO Undo SQL。
+     */
+    public static Map<String, Object> parsePostgresLogicalChanges(List<PgLogicalChangeRecord> records,
+                                                                  String filterSchema,
+                                                                  String filterTable,
+                                                                  String decoderFormat,
+                                                                  List<String> pkCols) {
+        SqlDialect dialect = SqlDialect.POSTGRES;
+        List<PgLogicalChangeRecord> safeRecs = records != null ? records : Collections.emptyList();
+        List<String> safePks = pkCols != null
+                ? pkCols.stream().filter(s -> s != null && !s.isBlank()).map(c -> validateIdentifier(c, "主键列")).toList()
+                : Collections.emptyList();
+        String fmt = decoderFormat != null ? decoderFormat.trim().toUpperCase(Locale.ROOT) : "AUTO";
+
+        List<Map<String, Object>> chrono = new ArrayList<>();
+        for (PgLogicalChangeRecord rec : safeRecs) {
+            if (rec == null || rec.data() == null || rec.data().isBlank()) continue;
+            String data = rec.data().trim();
+            boolean tryJson = "WAL2JSON".equals(fmt) || ("AUTO".equals(fmt) && data.startsWith("{"));
+            if (tryJson) {
+                parseWal2JsonPayload(data, rec.lsn(), rec.xid(), filterSchema, filterTable, chrono);
+            } else {
+                parseTestDecodingLine(data, rec.lsn(), rec.xid(), filterSchema, filterTable, chrono);
+            }
+        }
+
+        Collections.reverse(chrono);
+        List<Map<String, Object>> diffs = new ArrayList<>(chrono.size());
+        StringBuilder script = new StringBuilder("-- Pacer PostgreSQL 逻辑复制槽闪回逆向补偿脚本（按事务逆序生成）\n");
+        int ins = 0, upd = 0, del = 0;
+
+        for (Map<String, Object> ev : chrono) {
+            String op = String.valueOf(ev.get("op"));
+            String schema = String.valueOf(ev.getOrDefault("schema", ""));
+            String tbl = String.valueOf(ev.get("table"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> before = (Map<String, Object>) ev.get("before");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> after = (Map<String, Object>) ev.get("after");
+            String qualified = qualifyTable(schema, tbl, dialect);
+
+            String undo;
+            List<String> changed = new ArrayList<>();
+            if ("DELETE".equals(op)) {
+                undo = buildUndoInsertSql(qualified, before, dialect);
+                ins++;
+                changed.addAll(before.keySet());
+            } else if ("INSERT".equals(op)) {
+                undo = buildUndoDeleteSql(qualified, after, safePks, dialect);
+                del++;
+                changed.addAll(after.keySet());
+            } else {
+                for (String col : before.keySet()) {
+                    if (!Objects.equals(before.get(col), after.get(col))) changed.add(col);
+                }
+                undo = buildUndoUpdateSql(qualified, before, after, safePks, dialect);
+                upd++;
+            }
+            Map<String, Object> d = buildDiffItem(diffs.size() + 1, op, schema, tbl, before, after, changed, undo);
+            d.put("lsn", ev.get("lsn"));
+            d.put("xid", ev.get("xid"));
+            diffs.add(d);
+            script.append(undo).append('\n');
+        }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("dialect", "postgresql");
+        res.put("diffs", diffs);
+        res.put("undoScript", script.toString());
+        res.put("summary", Map.of(
+                "totalEvents", diffs.size(),
+                "insertUndoCount", ins,
+                "updateUndoCount", upd,
+                "deleteUndoCount", del));
+        return res;
+    }
+
+    private static void parseWal2JsonPayload(String json, String lsn, String xid,
+                                             String filterSchema, String filterTable,
+                                             List<Map<String, Object>> out) {
+        try {
+            JsonNode root = SHARED_JSON_MAPPER.readTree(json);
+            if (root == null) return;
+            // wal2json format v1: {"change": [...]}
+            if (root.has("change") && root.get("change").isArray()) {
+                for (JsonNode c : root.get("change")) {
+                    String kind = c.path("kind").asText("").toUpperCase(Locale.ROOT);
+                    String schema = c.path("schema").asText("");
+                    String table = c.path("table").asText("");
+                    if (!matchesPgTarget(schema, table, filterSchema, filterTable)) continue;
+
+                    LinkedHashMap<String, Object> newCols = zipJsonColumnArrays(c.get("columnnames"), c.get("columnvalues"));
+                    LinkedHashMap<String, Object> oldCols = new LinkedHashMap<>();
+                    if (c.has("oldkeys")) {
+                        oldCols = zipJsonColumnArrays(c.get("oldkeys").get("keynames"), c.get("oldkeys").get("keyvalues"));
+                    }
+                    if ("INSERT".equals(kind) || "UPDATE".equals(kind) || "DELETE".equals(kind)) {
+                        Map<String, Object> ev = new LinkedHashMap<>();
+                        ev.put("op", kind);
+                        ev.put("schema", schema);
+                        ev.put("table", table);
+                        ev.put("lsn", lsn);
+                        ev.put("xid", xid);
+                        ev.put("before", "INSERT".equals(kind) ? Collections.emptyMap() : oldCols);
+                        ev.put("after", "DELETE".equals(kind) ? Collections.emptyMap() : newCols);
+                        out.add(ev);
+                    }
+                }
+                return;
+            }
+            // wal2json format v2: {"action":"I|U|D","schema":"...","table":"...","columns":[...],"identity":[...]}
+            String action = root.path("action").asText("").toUpperCase(Locale.ROOT);
+            if ("I".equals(action) || "U".equals(action) || "D".equals(action)) {
+                String op = "I".equals(action) ? "INSERT" : ("U".equals(action) ? "UPDATE" : "DELETE");
+                String schema = root.path("schema").asText("");
+                String table = root.path("table").asText("");
+                if (!matchesPgTarget(schema, table, filterSchema, filterTable)) return;
+
+                LinkedHashMap<String, Object> newCols = parseWal2JsonV2Cols(root.get("columns"));
+                LinkedHashMap<String, Object> oldCols = parseWal2JsonV2Cols(root.get("identity"));
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("op", op);
+                ev.put("schema", schema);
+                ev.put("table", table);
+                ev.put("lsn", lsn);
+                ev.put("xid", xid);
+                ev.put("before", "INSERT".equals(op) ? Collections.emptyMap() : oldCols);
+                ev.put("after", "DELETE".equals(op) ? Collections.emptyMap() : newCols);
+                out.add(ev);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static LinkedHashMap<String, Object> zipJsonColumnArrays(JsonNode names, JsonNode values) {
+        LinkedHashMap<String, Object> map = new LinkedHashMap<>();
+        if (names == null || !names.isArray() || values == null || !values.isArray()) return map;
+        int len = Math.min(names.size(), values.size());
+        for (int i = 0; i < len; i++) {
+            String col = names.get(i).asText("");
+            if (SAFE_IDENTIFIER.matcher(col).matches()) {
+                map.put(col, jsonNodeToJavaVal(values.get(i)));
+            }
+        }
+        return map;
+    }
+
+    private static LinkedHashMap<String, Object> parseWal2JsonV2Cols(JsonNode arr) {
+        LinkedHashMap<String, Object> map = new LinkedHashMap<>();
+        if (arr == null || !arr.isArray()) return map;
+        for (JsonNode item : arr) {
+            String col = item.path("name").asText("");
+            if (SAFE_IDENTIFIER.matcher(col).matches()) {
+                map.put(col, jsonNodeToJavaVal(item.get("value")));
+            }
+        }
+        return map;
+    }
+
+    private static Object jsonNodeToJavaVal(JsonNode node) {
+        if (node == null || node.isNull()) return null;
+        if (node.isIntegralNumber()) return node.longValue();
+        if (node.isFloatingPointNumber()) return node.decimalValue();
+        if (node.isBoolean()) return node.booleanValue();
+        return node.asText();
+    }
+
+    private static final Pattern PG_TEST_DECODING_HEADER = Pattern.compile(
+            "^table\\s+(?:([A-Za-z0-9_$]+)\\.)?([A-Za-z0-9_$]+):\\s+(INSERT|UPDATE|DELETE):\\s*(.*)$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern PG_TEST_DECODING_COL = Pattern.compile(
+            "([A-Za-z0-9_$]+)\\[[^\\]]+\\]:(null|'(?:''|[^'])*'|-?\\d+(?:\\.\\d+)?|true|false|\\S+)");
+
+    private static void parseTestDecodingLine(String line, String lsn, String xid,
+                                              String filterSchema, String filterTable,
+                                              List<Map<String, Object>> out) {
+        Matcher hm = PG_TEST_DECODING_HEADER.matcher(line.trim());
+        if (!hm.matches()) return;
+        String schema = hm.group(1) != null ? hm.group(1).trim() : "public";
+        String table = hm.group(2).trim();
+        String op = hm.group(3).trim().toUpperCase(Locale.ROOT);
+        String body = hm.group(4).trim();
+        if (!matchesPgTarget(schema, table, filterSchema, filterTable)) return;
+
+        LinkedHashMap<String, Object> before = new LinkedHashMap<>();
+        LinkedHashMap<String, Object> after = new LinkedHashMap<>();
+
+        if ("UPDATE".equals(op)) {
+            int newTupleIdx = body.indexOf("new-tuple:");
+            if (newTupleIdx >= 0) {
+                String oldPart = body.substring(0, newTupleIdx).replace("old-key:", "").trim();
+                String newPart = body.substring(newTupleIdx + "new-tuple:".length()).trim();
+                before = parseTestDecodingCols(oldPart);
+                after = parseTestDecodingCols(newPart);
+            } else {
+                after = parseTestDecodingCols(body);
+                before = new LinkedHashMap<>(after);
+            }
+        } else if ("DELETE".equals(op)) {
+            before = parseTestDecodingCols(body);
+        } else {
+            after = parseTestDecodingCols(body);
+        }
+
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("op", op);
+        ev.put("schema", schema);
+        ev.put("table", table);
+        ev.put("lsn", lsn);
+        ev.put("xid", xid);
+        ev.put("before", before);
+        ev.put("after", after);
+        out.add(ev);
+    }
+
+    private static LinkedHashMap<String, Object> parseTestDecodingCols(String segment) {
+        LinkedHashMap<String, Object> cols = new LinkedHashMap<>();
+        Matcher m = PG_TEST_DECODING_COL.matcher(segment);
+        while (m.find()) {
+            String col = m.group(1);
+            String rawVal = m.group(2);
+            if (!SAFE_IDENTIFIER.matcher(col).matches()) continue;
+            Object val;
+            if ("null".equalsIgnoreCase(rawVal)) {
+                val = null;
+            } else if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length() >= 2) {
+                val = rawVal.substring(1, rawVal.length() - 1).replace("''", "'");
+            } else if (rawVal.matches("^-?\\d+$")) {
+                val = Long.parseLong(rawVal);
+            } else if (rawVal.matches("^-?\\d+\\.\\d+$")) {
+                val = new BigDecimal(rawVal);
+            } else if ("true".equalsIgnoreCase(rawVal) || "false".equalsIgnoreCase(rawVal)) {
+                val = Boolean.parseBoolean(rawVal);
+            } else {
+                val = rawVal;
+            }
+            cols.put(col, val);
+        }
+        return cols;
+    }
+
+    private static boolean matchesPgTarget(String schema, String table, String filterSchema, String filterTable) {
+        if (table == null || table.isBlank() || !SAFE_IDENTIFIER.matcher(table).matches()) return false;
+        if (filterTable != null && !filterTable.isBlank() && !filterTable.equalsIgnoreCase(table)) return false;
+        if (filterSchema != null && !filterSchema.isBlank() && schema != null && !schema.isBlank()
+                && !"public".equalsIgnoreCase(schema) && !filterSchema.equalsIgnoreCase(schema)) {
+            return false;
+        }
+        return true;
+    }
+
+    private static String stripSqlComments(String sql) {
+        if (sql == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String line : sql.split("\\r?\\n")) {
+            String t = line.trim();
+            if (!t.isEmpty() && !t.startsWith("--")) {
+                sb.append(t).append('\n');
+            }
+        }
+        return sb.toString().trim();
     }
 
     /**
@@ -1563,6 +2583,15 @@ public class EnterprisePowerOpsService {
         }
     }
 
+    public record SourcePushdownPlan(String sourceAlias,
+                                     String baseSql,
+                                     String optimizedSql,
+                                     List<String> pushedColumns,
+                                     List<String> pushedPredicates,
+                                     boolean pushdownApplied,
+                                     String reason) {
+    }
+
     public Map<String, Object> executeFederatedQuery(SysUser user, FederatedQueryRequest req) {
         long startMs = System.currentTimeMillis();
         if (req == null || req.getSources() == null || req.getSources().isEmpty()) {
@@ -1575,12 +2604,13 @@ public class EnterprisePowerOpsService {
             throw new BusinessException("A0400", "联邦查询 SQL 语句不能为空");
         }
 
-        // 先行校验联邦 SQL 必须为单条只读 SELECT
-        SqlQueryService.validateReadOnlySql(req.getFederatedSql(), false, "mysql");
+        // 先行校验联邦 SQL 必须为单条只读 SELECT（兼容 WITH CTE、UNION/INTERSECT/EXCEPT 与窗口函数）
+        parseFederatedSelectStatement(req.getFederatedSql());
 
         Map<String, InMemoryTable> memTables = new LinkedHashMap<>();
         List<Map<String, Object>> sourceStats = new ArrayList<>();
         Map<String, String> allMaskedCols = new LinkedHashMap<>();
+        List<Map<String, Object>> pushdownPlans = new ArrayList<>();
 
         for (FederatedSourceSpec spec : req.getSources()) {
             if (spec == null || spec.getInstanceId() == null) {
@@ -1604,7 +2634,9 @@ public class EnterprisePowerOpsService {
                     ? Math.max(1, Math.min(spec.getLimit(), MAX_FEDERATED_SOURCE_ROWS))
                     : 1000;
 
-            String sourceSql = buildSafeSourceQuery(spec.getTableOrSql(), dbName, dbType);
+            SourcePushdownPlan pushdownPlan = planSourcePushdown(
+                    req.getFederatedSql(), alias, spec.getTableOrSql(), dbName, dbType);
+            String sourceSql = pushdownPlan.optimizedSql();
             PulledSourceData pulled = pullBoundedMaskedSource(user, instance, dbName, dbType, sourceSql, sourceLimit);
             memTables.put(alias, new InMemoryTable(alias, pulled.columns, pulled.rows));
 
@@ -1618,7 +2650,20 @@ public class EnterprisePowerOpsService {
             stat.put("dbName", dbName);
             stat.put("fetchedRows", pulled.rows.size());
             stat.put("maskedColumns", pulled.maskedColumns);
+            stat.put("pushdownApplied", pushdownPlan.pushdownApplied());
+            stat.put("pushedColumns", pushdownPlan.pushedColumns());
+            stat.put("pushedPredicates", pushdownPlan.pushedPredicates());
+            stat.put("executedSourceSql", sourceSql);
             sourceStats.add(stat);
+
+            Map<String, Object> pd = new LinkedHashMap<>();
+            pd.put("alias", alias);
+            pd.put("pushdownApplied", pushdownPlan.pushdownApplied());
+            pd.put("pushedColumns", pushdownPlan.pushedColumns());
+            pd.put("pushedPredicates", pushdownPlan.pushedPredicates());
+            pd.put("optimizedSql", sourceSql);
+            pd.put("reason", pushdownPlan.reason());
+            pushdownPlans.add(pd);
         }
 
         int finalLimit = req.getLimit() != null
@@ -1629,11 +2674,333 @@ public class EnterprisePowerOpsService {
         computed.put("success", true);
         computed.put("durationMs", System.currentTimeMillis() - startMs);
         computed.put("sourceStats", sourceStats);
+        computed.put("pushdownPlans", pushdownPlans);
         computed.put("maskedColumns", allMaskedCols);
         return computed;
     }
 
+    /**
+     * 纯函数规划单源远端下推：对普通表数据源自动提取仅属于该源的列投影与 WHERE 等值/范围/IN 谓词下推至远端实例，
+     * 显著降低跨实例拉取行数与网络开销（对 OUTER JOIN 可空侧与含子查询谓词保持保守不下推）。
+     */
+    public static SourcePushdownPlan planSourcePushdown(String federatedSql,
+                                                        String sourceAlias,
+                                                        String tableOrSql,
+                                                        String dbName,
+                                                        String dbType) {
+        String baseSql = buildSafeSourceQueryStatic(tableOrSql, dbName, dbType);
+        if (tableOrSql == null || federatedSql == null || federatedSql.isBlank() || sourceAlias == null || sourceAlias.isBlank()) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "非普通表源跳过下推");
+        }
+        String trimmedSrc = tableOrSql.trim();
+        SqlDialect dialect = toSqlDialect(dbType);
+        String qualifiedTable;
+        if (SAFE_IDENTIFIER.matcher(trimmedSrc).matches()) {
+            qualifiedTable = qualifyTable(dbName, trimmedSrc, dialect);
+        } else if (trimmedSrc.matches("^[A-Za-z0-9_$]{1,64}\\.[A-Za-z0-9_$]{1,64}$")) {
+            String[] parts = trimmedSrc.split("\\.");
+            qualifiedTable = qualifyTable(parts[0], parts[1], dialect);
+        } else {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "自定义子查询源保持原 SQL 执行");
+        }
+
+        SQLSelectStatement selectStmt;
+        try {
+            selectStmt = parseFederatedSelectStatement(federatedSql);
+        } catch (Exception e) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "联邦语句解析跳过下推");
+        }
+        if (selectStmt.getSelect().getWithSubQuery() != null
+                || !(selectStmt.getSelect().getQuery() instanceof SQLSelectQueryBlock qb)
+                || qb.getFrom() == null) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "CTE 或集合查询保守拉取基础表");
+        }
+
+        String targetKey = sourceAlias.trim().toLowerCase(Locale.ROOT);
+        Map<String, String> localAliasToSource = new LinkedHashMap<>();
+        Set<String> nullableOuterLocalAliases = new HashSet<>();
+        boolean[] hasComplexFrom = {false};
+        collectSourceBindingsForPushdown(qb.getFrom(), false, localAliasToSource, nullableOuterLocalAliases, hasComplexFrom);
+        if (hasComplexFrom[0]) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "嵌套派生表保守跳过下推");
+        }
+
+        Set<String> matchingLocalAliases = new LinkedHashSet<>();
+        for (Map.Entry<String, String> e : localAliasToSource.entrySet()) {
+            if (e.getValue().equals(targetKey)) {
+                matchingLocalAliases.add(e.getKey());
+            }
+        }
+        if (matchingLocalAliases.size() != 1) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "数据源未在主 FROM 中唯一绑定");
+        }
+        String localAlias = matchingLocalAliases.iterator().next();
+        boolean singleSource = localAliasToSource.size() == 1;
+        boolean nullableOuterSide = nullableOuterLocalAliases.contains(localAlias);
+
+        // 1. 收集列投影下推
+        LinkedHashSet<String> neededCols = new LinkedHashSet<>();
+        boolean[] cannotPruneCols = {false};
+        Set<String> declaredSelectAliases = new HashSet<>();
+        for (SQLSelectItem si : qb.getSelectList()) {
+            if (si.getAlias() != null && !si.getAlias().isBlank()) {
+                declaredSelectAliases.add(stripIdentQuotes(si.getAlias()).toLowerCase(Locale.ROOT));
+            }
+        }
+
+        qb.accept(new com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter() {
+            @Override
+            public boolean visit(SQLAllColumnExpr x) {
+                // COUNT(*) 不妨碍列裁剪；仅 SELECT * 禁止列裁剪
+                if (!(x.getParent() instanceof SQLAggregateExpr)) {
+                    cannotPruneCols[0] = true;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLPropertyExpr prop) {
+                String owner = prop.getOwnernName() != null ? stripIdentQuotes(prop.getOwnernName()).toLowerCase(Locale.ROOT) : "";
+                String col = stripIdentQuotes(prop.getName());
+                if ("*".equals(col)) {
+                    if (owner.equals(localAlias) || owner.equals(targetKey)) {
+                        cannotPruneCols[0] = true;
+                    }
+                    return false;
+                }
+                if (owner.equals(localAlias) || owner.equals(targetKey)) {
+                    if (SAFE_IDENTIFIER.matcher(col).matches()) {
+                        neededCols.add(col);
+                    } else {
+                        cannotPruneCols[0] = true;
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public boolean visit(SQLIdentifierExpr id) {
+                com.alibaba.druid.sql.ast.SQLObject parent = id.getParent();
+                if (parent instanceof SQLExprTableSource || parent instanceof SQLPropertyExpr) {
+                    return false;
+                }
+                String col = stripIdentQuotes(id.getName());
+                String lower = col.toLowerCase(Locale.ROOT);
+                if ("true".equals(lower) || "false".equals(lower) || "null".equals(lower) || declaredSelectAliases.contains(lower)) {
+                    return false;
+                }
+                if (singleSource) {
+                    if (SAFE_IDENTIFIER.matcher(col).matches()) {
+                        neededCols.add(col);
+                    } else {
+                        cannotPruneCols[0] = true;
+                    }
+                } else {
+                    cannotPruneCols[0] = true;
+                }
+                return false;
+            }
+        });
+
+        List<String> pushedColumns = (!cannotPruneCols[0] && !neededCols.isEmpty())
+                ? new ArrayList<>(neededCols) : Collections.emptyList();
+
+        // 2. 收集单源安全 WHERE 谓词下推（仅当非 OUTER JOIN 可空侧时安全下推）
+        List<String> pushedPredicates = new ArrayList<>();
+        if (!nullableOuterSide && qb.getWhere() != null) {
+            List<SQLExpr> conjuncts = new ArrayList<>();
+            flattenAndConjuncts(qb.getWhere(), conjuncts);
+            for (SQLExpr c : conjuncts) {
+                String rendered = renderPushdownPredicate(c, localAlias, targetKey, singleSource, dialect);
+                if (rendered != null && !rendered.isBlank()) {
+                    pushedPredicates.add(rendered);
+                }
+            }
+        }
+
+        if (pushedColumns.isEmpty() && pushedPredicates.isEmpty()) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "无安全可下推列或单源谓词");
+        }
+
+        StringBuilder sb = new StringBuilder("SELECT ");
+        if (!pushedColumns.isEmpty()) {
+            List<String> qCols = new ArrayList<>(pushedColumns.size());
+            for (String c : pushedColumns) {
+                qCols.add(quoteIdent(c, dialect));
+            }
+            sb.append(String.join(", ", qCols));
+        } else {
+            sb.append("*");
+        }
+        sb.append(" FROM ").append(qualifiedTable);
+        if (!pushedPredicates.isEmpty()) {
+            sb.append(" WHERE ").append(String.join(" AND ", pushedPredicates));
+        }
+        String candidateSql = sb.toString();
+        try {
+            SqlQueryService.validateReadOnlySql(candidateSql, false, dbType);
+            String reason = (!pushedColumns.isEmpty() ? "已裁剪投影 " + pushedColumns.size() + " 列" : "")
+                    + (!pushedColumns.isEmpty() && !pushedPredicates.isEmpty() ? "，" : "")
+                    + (!pushedPredicates.isEmpty() ? "已下推 " + pushedPredicates.size() + " 条单源 WHERE 过滤谓词" : "");
+            return new SourcePushdownPlan(sourceAlias, baseSql, candidateSql, pushedColumns, pushedPredicates, true, reason);
+        } catch (Exception ex) {
+            return new SourcePushdownPlan(sourceAlias, baseSql, baseSql, Collections.emptyList(), Collections.emptyList(), false, "下推 SQL 未通过只读校验已回退");
+        }
+    }
+
+    private static void collectSourceBindingsForPushdown(SQLTableSource source,
+                                                         boolean nullableSide,
+                                                         Map<String, String> localAliasToSource,
+                                                         Set<String> nullableOuterLocalAliases,
+                                                         boolean[] hasComplexFrom) {
+        if (source instanceof SQLExprTableSource ts) {
+            String srcName = stripIdentQuotes(ts.getTableName()).toLowerCase(Locale.ROOT);
+            String localAlias = (ts.getAlias() != null && !ts.getAlias().isBlank())
+                    ? stripIdentQuotes(ts.getAlias()).toLowerCase(Locale.ROOT)
+                    : srcName;
+            localAliasToSource.put(localAlias, srcName);
+            if (nullableSide) {
+                nullableOuterLocalAliases.add(localAlias);
+            }
+        } else if (source instanceof SQLJoinTableSource j) {
+            SQLJoinTableSource.JoinType jt = j.getJoinType();
+            boolean leftNull = nullableSide
+                    || jt == SQLJoinTableSource.JoinType.RIGHT_OUTER_JOIN
+                    || jt == SQLJoinTableSource.JoinType.FULL_OUTER_JOIN;
+            boolean rightNull = nullableSide
+                    || jt == SQLJoinTableSource.JoinType.LEFT_OUTER_JOIN
+                    || jt == SQLJoinTableSource.JoinType.FULL_OUTER_JOIN;
+            collectSourceBindingsForPushdown(j.getLeft(), leftNull, localAliasToSource, nullableOuterLocalAliases, hasComplexFrom);
+            collectSourceBindingsForPushdown(j.getRight(), rightNull, localAliasToSource, nullableOuterLocalAliases, hasComplexFrom);
+        } else {
+            hasComplexFrom[0] = true;
+        }
+    }
+
+    private static String renderPushdownPredicate(SQLExpr expr,
+                                                  String localAlias,
+                                                  String sourceAlias,
+                                                  boolean singleSource,
+                                                  SqlDialect dialect) {
+        if (expr == null) return null;
+        // 仅允许确定性、单源、无子查询、无聚合/窗口函数的安全谓词下推
+        boolean[] unsafe = {false};
+        int[] colCount = {0};
+        expr.accept(new com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter() {
+            @Override
+            public boolean visit(SQLQueryExpr x) { unsafe[0] = true; return false; }
+            @Override
+            public boolean visit(SQLInSubQueryExpr x) { unsafe[0] = true; return false; }
+            @Override
+            public boolean visit(SQLExistsExpr x) { unsafe[0] = true; return false; }
+            @Override
+            public boolean visit(SQLAggregateExpr x) { unsafe[0] = true; return false; }
+            @Override
+            public boolean visit(SQLMethodInvokeExpr x) { unsafe[0] = true; return false; }
+            @Override
+            public boolean visit(SQLPropertyExpr prop) {
+                String owner = prop.getOwnernName() != null ? stripIdentQuotes(prop.getOwnernName()).toLowerCase(Locale.ROOT) : "";
+                String col = stripIdentQuotes(prop.getName());
+                if ((!owner.equals(localAlias) && !owner.equals(sourceAlias)) || !SAFE_IDENTIFIER.matcher(col).matches()) {
+                    unsafe[0] = true;
+                    return false;
+                }
+                colCount[0]++;
+                return false;
+            }
+            @Override
+            public boolean visit(SQLIdentifierExpr id) {
+                if (id.getParent() instanceof SQLPropertyExpr) return false;
+                String name = stripIdentQuotes(id.getName());
+                String lower = name.toLowerCase(Locale.ROOT);
+                if ("true".equals(lower) || "false".equals(lower) || "null".equals(lower)) return false;
+                if (!singleSource || !SAFE_IDENTIFIER.matcher(name).matches()) {
+                    unsafe[0] = true;
+                    return false;
+                }
+                colCount[0]++;
+                return false;
+            }
+        });
+        if (unsafe[0] || colCount[0] == 0) {
+            return null;
+        }
+        return renderSimplePredicateSql(expr, dialect);
+    }
+
+    private static String renderSimplePredicateSql(SQLExpr expr, SqlDialect dialect) {
+        if (expr instanceof SQLPropertyExpr prop) {
+            return quoteIdent(stripIdentQuotes(prop.getName()), dialect);
+        }
+        if (expr instanceof SQLIdentifierExpr id) {
+            String n = stripIdentQuotes(id.getName());
+            if ("true".equalsIgnoreCase(n) || "false".equalsIgnoreCase(n) || "null".equalsIgnoreCase(n)) {
+                return n.toUpperCase(Locale.ROOT);
+            }
+            return quoteIdent(n, dialect);
+        }
+        if (expr instanceof SQLNullExpr) return "NULL";
+        if (expr instanceof SQLCharExpr s) return SqlLiteral.of(s.getText(), dialect);
+        if (expr instanceof SQLNCharExpr s) return SqlLiteral.of(s.getText(), dialect);
+        if (expr instanceof SQLIntegerExpr i) return String.valueOf(i.getNumber());
+        if (expr instanceof SQLNumberExpr n) return String.valueOf(n.getNumber());
+        if (expr instanceof SQLBooleanExpr b) return b.getBooleanValue() ? "TRUE" : "FALSE";
+        if (expr instanceof SQLUnaryExpr u && u.getOperator() == SQLUnaryOperator.Negative) {
+            String inner = renderSimplePredicateSql(u.getExpr(), dialect);
+            return inner != null ? ("-" + inner) : null;
+        }
+        if (expr instanceof SQLNotExpr n) {
+            String inner = renderSimplePredicateSql(n.getExpr(), dialect);
+            return inner != null ? ("NOT (" + inner + ")") : null;
+        }
+        if (expr instanceof SQLBetweenExpr bw) {
+            String t = renderSimplePredicateSql(bw.getTestExpr(), dialect);
+            String b = renderSimplePredicateSql(bw.getBeginExpr(), dialect);
+            String e = renderSimplePredicateSql(bw.getEndExpr(), dialect);
+            if (t == null || b == null || e == null) return null;
+            return "(" + t + (bw.isNot() ? " NOT BETWEEN " : " BETWEEN ") + b + " AND " + e + ")";
+        }
+        if (expr instanceof SQLInListExpr inList) {
+            String t = renderSimplePredicateSql(inList.getExpr(), dialect);
+            if (t == null || inList.getTargetList() == null || inList.getTargetList().isEmpty()) return null;
+            List<String> items = new ArrayList<>();
+            for (SQLExpr it : inList.getTargetList()) {
+                String r = renderSimplePredicateSql(it, dialect);
+                if (r == null) return null;
+                items.add(r);
+            }
+            return "(" + t + (inList.isNot() ? " NOT IN (" : " IN (") + String.join(", ", items) + "))";
+        }
+        if (expr instanceof SQLBinaryOpExpr bin) {
+            String l = renderSimplePredicateSql(bin.getLeft(), dialect);
+            String r = renderSimplePredicateSql(bin.getRight(), dialect);
+            if (l == null || r == null) return null;
+            String op = switch (bin.getOperator()) {
+                case Equality -> "=";
+                case NotEqual, LessThanOrGreater -> "<>";
+                case LessThan -> "<";
+                case LessThanOrEqual -> "<=";
+                case GreaterThan -> ">";
+                case GreaterThanOrEqual -> ">=";
+                case Is -> "IS";
+                case IsNot -> "IS NOT";
+                case Like -> "LIKE";
+                case NotLike -> "NOT LIKE";
+                case BooleanAnd -> "AND";
+                case BooleanOr -> "OR";
+                default -> null;
+            };
+            if (op == null) return null;
+            return "(" + l + " " + op + " " + r + ")";
+        }
+        return null;
+    }
+
     private String buildSafeSourceQuery(String tableOrSql, String dbName, String dbType) {
+        return buildSafeSourceQueryStatic(tableOrSql, dbName, dbType);
+    }
+
+    private static String buildSafeSourceQueryStatic(String tableOrSql, String dbName, String dbType) {
         if (tableOrSql == null || tableOrSql.isBlank()) {
             throw new BusinessException("A0400", "数据源表名或查询语句不能为空");
         }
@@ -1760,33 +3127,256 @@ public class EnterprisePowerOpsService {
         return new PulledSourceData(columns, rows, maskedCols);
     }
 
+    private static SQLSelectStatement parseFederatedSelectStatement(String federatedSql) {
+        String clean = SqlQueryService.stripLeadingComments(federatedSql);
+        // 优先 MySQL 方言校验与解析；若包含 INTERSECT / EXCEPT 或 PostgreSQL 语法则回退 PostgreSQL 严格只读 AST 校验
+        try {
+            SqlQueryService.validateReadOnlySql(federatedSql, false, "mysql");
+            List<SQLStatement> stmts = SQLUtils.parseStatements(clean, DbType.mysql);
+            if (stmts != null && stmts.size() == 1 && stmts.get(0) instanceof SQLSelectStatement selectStmt) {
+                return selectStmt;
+            }
+        } catch (BusinessException be) {
+            String upper = clean.toUpperCase(Locale.ROOT);
+            boolean mayNeedPgParser = upper.contains("INTERSECT") || upper.contains("EXCEPT") || upper.contains("OVER");
+            if (!mayNeedPgParser) {
+                throw be;
+            }
+            SqlQueryService.validateReadOnlySql(federatedSql, false, "postgresql");
+            List<SQLStatement> stmts = SQLUtils.parseStatements(clean, DbType.postgresql);
+            if (stmts != null && stmts.size() == 1 && stmts.get(0) instanceof SQLSelectStatement selectStmt) {
+                return selectStmt;
+            }
+            throw be;
+        }
+        throw new BusinessException("A0400", "联邦查询仅支持单条 SELECT 语句");
+    }
+
+    private record QueryEvalOutput(List<String> columns, List<Map<String, Object>> rows) {
+    }
+
+    private record WindowEvalContext(Map<SQLAggregateExpr, Object[]> valuesByExpr, int rowIndex) {
+        Object lookup(SQLAggregateExpr expr) {
+            if (valuesByExpr == null) return null;
+            Object[] arr = valuesByExpr.get(expr);
+            return (arr != null && rowIndex >= 0 && rowIndex < arr.length) ? arr[rowIndex] : null;
+        }
+    }
+
     /**
-     * 纯 Java 内存关系型 SQL 执行引擎（零外部依赖，支持 INNER/LEFT/RIGHT/CROSS JOIN + HashJoin、
-     * WHERE 过滤、GROUP BY + COUNT/SUM/AVG/MIN/MAX + HAVING、DISTINCT、ORDER BY、LIMIT/OFFSET）
+     * 纯 Java 内存关系型 SQL 执行引擎（零外部依赖，支持 WITH 串行 CTE、UNION / UNION ALL / INTERSECT / EXCEPT、
+     * 窗口函数 ROW_NUMBER / RANK / DENSE_RANK / SUM / AVG / COUNT / MIN / MAX OVER (PARTITION BY ... ORDER BY ...)、
+     * INNER/LEFT/RIGHT/CROSS JOIN + HashJoin、WHERE 过滤、GROUP BY + HAVING、DISTINCT、ORDER BY、LIMIT/OFFSET）
      */
     public static Map<String, Object> executeInMemoryFederatedSql(Map<String, InMemoryTable> tables,
                                                                   String federatedSql,
                                                                   int maxResultRows) {
-        SqlQueryService.validateReadOnlySql(federatedSql, false, "mysql");
-        List<SQLStatement> stmts = SQLUtils.parseStatements(SqlQueryService.stripLeadingComments(federatedSql), DbType.mysql);
-        if (stmts == null || stmts.size() != 1 || !(stmts.get(0) instanceof SQLSelectStatement selectStmt)) {
-            throw new BusinessException("A0400", "联邦查询仅支持单条 SELECT 语句");
+        SQLSelectStatement selectStmt = parseFederatedSelectStatement(federatedSql);
+
+        // 统一将表字典转为大小写无关可变工作表集合（供 WITH CTE 串行物化注册）
+        Map<String, InMemoryTable> workingTables = new LinkedHashMap<>();
+        if (tables != null) {
+            for (Map.Entry<String, InMemoryTable> e : tables.entrySet()) {
+                workingTables.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
+            }
         }
-        SQLSelectQuery query = selectStmt.getSelect().getQuery();
-        if (!(query instanceof SQLSelectQueryBlock qb)) {
-            throw new BusinessException("A0400", "当前联邦执行引擎仅支持标准单块 SELECT 查询");
+
+        // 0. 串行物化 WITH CTE（支持后续 CTE 引用前序 CTE 与主查询引用任意 CTE）
+        SQLWithSubqueryClause withClause = selectStmt.getSelect().getWithSubQuery();
+        if (withClause != null && withClause.getEntries() != null) {
+            for (SQLWithSubqueryClause.Entry entry : withClause.getEntries()) {
+                if (entry == null || entry.getSubQuery() == null) continue;
+                String cteAlias = stripIdentQuotes(entry.getAlias()).toLowerCase(Locale.ROOT);
+                if (cteAlias.isEmpty()) continue;
+                QueryEvalOutput cteOut = executeSelectQuery(
+                        entry.getSubQuery().getQuery(),
+                        workingTables,
+                        MAX_JOIN_INTERMEDIATE_ROWS,
+                        entry.getSubQuery().getOrderBy(),
+                        entry.getSubQuery().getLimit());
+                List<String> cteCols = cteOut.columns();
+                List<Map<String, Object>> cteRows = cteOut.rows();
+                if (entry.getColumns() != null && !entry.getColumns().isEmpty()
+                        && entry.getColumns().size() == cteCols.size()) {
+                    List<String> renamedCols = new ArrayList<>(cteCols.size());
+                    for (com.alibaba.druid.sql.ast.SQLName colName : entry.getColumns()) {
+                        renamedCols.add(stripIdentQuotes(colName.getSimpleName()));
+                    }
+                    List<Map<String, Object>> remappedRows = new ArrayList<>(cteRows.size());
+                    for (Map<String, Object> oldRow : cteRows) {
+                        LinkedHashMap<String, Object> nr = new LinkedHashMap<>();
+                        for (int i = 0; i < renamedCols.size(); i++) {
+                            nr.put(renamedCols.get(i), oldRow.get(cteCols.get(i)));
+                        }
+                        remappedRows.add(nr);
+                    }
+                    cteCols = renamedCols;
+                    cteRows = remappedRows;
+                }
+                workingTables.put(cteAlias, new InMemoryTable(cteAlias, cteCols, cteRows));
+            }
         }
+
+        int boundedLimit = Math.max(1, Math.min(maxResultRows, MAX_FEDERATED_SOURCE_ROWS));
+        QueryEvalOutput finalOut = executeSelectQuery(
+                selectStmt.getSelect().getQuery(),
+                workingTables,
+                boundedLimit,
+                selectStmt.getSelect().getOrderBy(),
+                selectStmt.getSelect().getLimit());
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("columns", finalOut.columns());
+        out.put("rows", finalOut.rows());
+        out.put("totalRows", finalOut.rows().size());
+        return out;
+    }
+
+    private static QueryEvalOutput executeSelectQuery(SQLSelectQuery query,
+                                                      Map<String, InMemoryTable> workingTables,
+                                                      int maxResultRows,
+                                                      SQLOrderBy outerOrderBy,
+                                                      SQLLimit outerLimit) {
+        if (query instanceof SQLUnionQuery uq) {
+            return executeUnionQuery(uq, workingTables, maxResultRows, outerOrderBy, outerLimit);
+        }
+        if (query instanceof SQLSelectQueryBlock qb) {
+            return executeSelectQueryBlock(qb, workingTables, maxResultRows, outerOrderBy, outerLimit);
+        }
+        throw new BusinessException("A0400", "当前联邦执行引擎不支持该查询节点类型");
+    }
+
+    private static QueryEvalOutput executeUnionQuery(SQLUnionQuery uq,
+                                                     Map<String, InMemoryTable> workingTables,
+                                                     int maxResultRows,
+                                                     SQLOrderBy outerOrderBy,
+                                                     SQLLimit outerLimit) {
+        QueryEvalOutput leftOut = executeSelectQuery(uq.getLeft(), workingTables, MAX_JOIN_INTERMEDIATE_ROWS, null, null);
+        QueryEvalOutput rightOut = executeSelectQuery(uq.getRight(), workingTables, MAX_JOIN_INTERMEDIATE_ROWS, null, null);
+
+        List<String> outCols = leftOut.columns();
+        if (outCols.size() != rightOut.columns().size()) {
+            throw new BusinessException("A0400", "集合查询（UNION/INTERSECT/EXCEPT）左右两侧列数不一致："
+                    + outCols.size() + " vs " + rightOut.columns().size());
+        }
+
+        // 将右侧行按列位置对齐至左侧列名
+        List<Map<String, Object>> alignedRight = new ArrayList<>(rightOut.rows().size());
+        for (Map<String, Object> rRow : rightOut.rows()) {
+            LinkedHashMap<String, Object> mapped = new LinkedHashMap<>(outCols.size() * 2);
+            for (int i = 0; i < outCols.size(); i++) {
+                mapped.put(outCols.get(i), rRow.get(rightOut.columns().get(i)));
+            }
+            alignedRight.add(mapped);
+        }
+
+        SQLUnionOperator op = uq.getOperator() != null ? uq.getOperator() : SQLUnionOperator.UNION;
+        List<Map<String, Object>> combined = new ArrayList<>();
+
+        switch (op) {
+            case UNION_ALL -> {
+                combined.addAll(leftOut.rows());
+                combined.addAll(alignedRight);
+            }
+            case UNION, DISTINCT -> {
+                LinkedHashMap<List<Object>, Map<String, Object>> uniq = new LinkedHashMap<>();
+                for (Map<String, Object> r : leftOut.rows()) {
+                    uniq.putIfAbsent(buildRowTupleKey(r, outCols), r);
+                }
+                for (Map<String, Object> r : alignedRight) {
+                    uniq.putIfAbsent(buildRowTupleKey(r, outCols), r);
+                }
+                combined.addAll(uniq.values());
+            }
+            case INTERSECT -> {
+                Set<List<Object>> rightKeys = new HashSet<>();
+                for (Map<String, Object> r : alignedRight) {
+                    rightKeys.add(buildRowTupleKey(r, outCols));
+                }
+                LinkedHashMap<List<Object>, Map<String, Object>> uniq = new LinkedHashMap<>();
+                for (Map<String, Object> r : leftOut.rows()) {
+                    List<Object> k = buildRowTupleKey(r, outCols);
+                    if (rightKeys.contains(k)) {
+                        uniq.putIfAbsent(k, r);
+                    }
+                }
+                combined.addAll(uniq.values());
+            }
+            case INTERSECT_ALL -> {
+                Map<List<Object>, Integer> rightCounts = new HashMap<>();
+                for (Map<String, Object> r : alignedRight) {
+                    rightCounts.merge(buildRowTupleKey(r, outCols), 1, Integer::sum);
+                }
+                for (Map<String, Object> r : leftOut.rows()) {
+                    List<Object> k = buildRowTupleKey(r, outCols);
+                    int rem = rightCounts.getOrDefault(k, 0);
+                    if (rem > 0) {
+                        combined.add(r);
+                        rightCounts.put(k, rem - 1);
+                    }
+                }
+            }
+            case EXCEPT, MINUS -> {
+                Set<List<Object>> rightKeys = new HashSet<>();
+                for (Map<String, Object> r : alignedRight) {
+                    rightKeys.add(buildRowTupleKey(r, outCols));
+                }
+                LinkedHashMap<List<Object>, Map<String, Object>> uniq = new LinkedHashMap<>();
+                for (Map<String, Object> r : leftOut.rows()) {
+                    List<Object> k = buildRowTupleKey(r, outCols);
+                    if (!rightKeys.contains(k)) {
+                        uniq.putIfAbsent(k, r);
+                    }
+                }
+                combined.addAll(uniq.values());
+            }
+            case EXCEPT_ALL -> {
+                Map<List<Object>, Integer> rightCounts = new HashMap<>();
+                for (Map<String, Object> r : alignedRight) {
+                    rightCounts.merge(buildRowTupleKey(r, outCols), 1, Integer::sum);
+                }
+                for (Map<String, Object> r : leftOut.rows()) {
+                    List<Object> k = buildRowTupleKey(r, outCols);
+                    int rem = rightCounts.getOrDefault(k, 0);
+                    if (rem > 0) {
+                        rightCounts.put(k, rem - 1);
+                    } else {
+                        combined.add(r);
+                    }
+                }
+            }
+            default -> throw new BusinessException("A0400", "不支持的集合运算符：" + op);
+        }
+
+        if (combined.size() > MAX_JOIN_INTERMEDIATE_ROWS) {
+            combined = new ArrayList<>(combined.subList(0, MAX_JOIN_INTERMEDIATE_ROWS));
+        }
+
+        SQLOrderBy effectiveOrder = uq.getOrderBy() != null ? uq.getOrderBy() : outerOrderBy;
+        applyProjectedOrderBy(combined, effectiveOrder);
+        SQLLimit effectiveLimitNode = uq.getLimit() != null ? uq.getLimit() : outerLimit;
+        List<Map<String, Object>> finalRows = applyProjectedLimit(combined, effectiveLimitNode, maxResultRows);
+        return new QueryEvalOutput(outCols, finalRows);
+    }
+
+    private static List<Object> buildRowTupleKey(Map<String, Object> row, List<String> cols) {
+        List<Object> key = new ArrayList<>(cols.size());
+        for (String c : cols) {
+            key.add(normalizeGroupKeyValue(row.get(c)));
+        }
+        return key;
+    }
+
+    private static QueryEvalOutput executeSelectQueryBlock(SQLSelectQueryBlock qb,
+                                                           Map<String, InMemoryTable> normTables,
+                                                           int maxResultRows,
+                                                           SQLOrderBy outerOrderBy,
+                                                           SQLLimit outerLimit) {
         if (qb.getFrom() == null) {
             throw new BusinessException("A0400", "联邦查询必须包含 FROM 数据源别名");
         }
 
-        // 统一将表字典转为大小写无关索引
-        Map<String, InMemoryTable> normTables = new LinkedHashMap<>();
-        for (Map.Entry<String, InMemoryTable> e : tables.entrySet()) {
-            normTables.put(e.getKey().toLowerCase(Locale.ROOT), e.getValue());
-        }
-
-        // 1. 执行 FROM 与树形 JOIN（优先 Hash Join）
+        // 1. 执行 FROM 与树形 JOIN（优先 Hash Join，支持派生表子查询）
         JoinEvalResult joinRes = evaluateTableSource(qb.getFrom(), normTables);
 
         // 2. WHERE 谓词过滤
@@ -1798,7 +3388,7 @@ public class EnterprisePowerOpsService {
             }
         }
 
-        // 3. 检测是否聚合查询（GROUP BY 或 SELECT/HAVING 含聚合函数）
+        // 3. 检测是否聚合查询（GROUP BY 或非窗口聚合函数）
         SQLSelectGroupByClause groupBy = qb.getGroupBy();
         boolean hasGroupBy = groupBy != null && groupBy.getItems() != null && !groupBy.getItems().isEmpty();
         boolean hasAggregate = hasGroupBy || containsAggregateInSelectOrHaving(qb);
@@ -1821,37 +3411,48 @@ public class EnterprisePowerOpsService {
                 groups.put(Collections.emptyList(), filtered);
             }
 
+            List<List<JoinedRow>> groupBuckets = new ArrayList<>();
+            SQLExpr having = groupBy != null ? groupBy.getHaving() : null;
+            for (List<JoinedRow> bucket : groups.values()) {
+                if (having == null || isTruthy(evalGroupExpr(having, bucket, Collections.emptyMap(), null))) {
+                    groupBuckets.add(bucket);
+                }
+            }
+
+            Map<SQLAggregateExpr, Object[]> windowValues = precomputeWindowFunctionsOnGroups(selectItems, groupBuckets);
             List<String> itemNames = resolveSelectItemOutputNames(selectItems, joinRes);
             outColumns.addAll(itemNames);
-            SQLExpr having = groupBy != null ? groupBy.getHaving() : null;
 
-            for (List<JoinedRow> groupRows : groups.values()) {
+            for (int rowIdx = 0; rowIdx < groupBuckets.size(); rowIdx++) {
+                List<JoinedRow> groupRows = groupBuckets.get(rowIdx);
+                WindowEvalContext winCtx = windowValues.isEmpty() ? null : new WindowEvalContext(windowValues, rowIdx);
                 LinkedHashMap<String, Object> outRow = new LinkedHashMap<>();
                 Map<String, Object> aliasValues = new LinkedHashMap<>();
                 for (int i = 0; i < selectItems.size(); i++) {
                     SQLSelectItem item = selectItems.get(i);
                     String outName = itemNames.get(i);
-                    Object val = evalGroupExpr(item.getExpr(), groupRows, aliasValues);
+                    Object val = evalGroupExpr(item.getExpr(), groupRows, aliasValues, winCtx);
                     outRow.put(outName, val);
                     aliasValues.put(outName.toLowerCase(Locale.ROOT), val);
                 }
-                if (having == null || isTruthy(evalGroupExpr(having, groupRows, aliasValues))) {
-                    projectedRows.add(outRow);
-                }
+                projectedRows.add(outRow);
             }
         } else {
-            // 非聚合投影：展开 * 与 alias.*
+            // 非聚合投影：预计算窗口函数并展开 * / alias.*
+            Map<SQLAggregateExpr, Object[]> windowValues = precomputeWindowFunctionsOnRows(selectItems, filtered);
             List<ExpandedProjection> projections = expandSelectProjections(selectItems, joinRes);
             for (ExpandedProjection p : projections) {
                 outColumns.add(p.outputName);
             }
-            for (JoinedRow jr : filtered) {
+            for (int rowIdx = 0; rowIdx < filtered.size(); rowIdx++) {
+                JoinedRow jr = filtered.get(rowIdx);
+                WindowEvalContext winCtx = windowValues.isEmpty() ? null : new WindowEvalContext(windowValues, rowIdx);
                 LinkedHashMap<String, Object> outRow = new LinkedHashMap<>();
                 Map<String, Object> aliasValues = new LinkedHashMap<>();
                 for (ExpandedProjection p : projections) {
                     Object val = p.directAlias != null
                             ? jr.get(p.directAlias, p.directCol)
-                            : evalRowExpr(p.expr, jr, aliasValues);
+                            : evalRowExpr(p.expr, jr, aliasValues, winCtx);
                     outRow.put(p.outputName, val);
                     aliasValues.put(p.outputName.toLowerCase(Locale.ROOT), val);
                 }
@@ -1863,15 +3464,22 @@ public class EnterprisePowerOpsService {
         if (qb.getDistionOption() == SQLSetQuantifier.DISTINCT) {
             LinkedHashMap<List<Object>, Map<String, Object>> uniq = new LinkedHashMap<>();
             for (Map<String, Object> row : projectedRows) {
-                List<Object> key = new ArrayList<>(outColumns.size());
-                for (String c : outColumns) key.add(row.get(c));
-                uniq.putIfAbsent(key, row);
+                uniq.putIfAbsent(buildRowTupleKey(row, outColumns), row);
             }
             projectedRows = new ArrayList<>(uniq.values());
         }
 
         // 5. ORDER BY 排序
-        SQLOrderBy orderBy = qb.getOrderBy() != null ? qb.getOrderBy() : selectStmt.getSelect().getOrderBy();
+        SQLOrderBy orderBy = qb.getOrderBy() != null ? qb.getOrderBy() : outerOrderBy;
+        applyProjectedOrderBy(projectedRows, orderBy);
+
+        // 6. LIMIT / OFFSET 截断
+        SQLLimit sqlLimit = qb.getLimit() != null ? qb.getLimit() : outerLimit;
+        List<Map<String, Object>> finalRows = applyProjectedLimit(projectedRows, sqlLimit, maxResultRows);
+        return new QueryEvalOutput(outColumns, finalRows);
+    }
+
+    private static void applyProjectedOrderBy(List<Map<String, Object>> projectedRows, SQLOrderBy orderBy) {
         if (orderBy != null && orderBy.getItems() != null && !orderBy.getItems().isEmpty()) {
             List<SQLSelectOrderByItem> sortItems = orderBy.getItems();
             projectedRows.sort((r1, r2) -> {
@@ -1886,11 +3494,13 @@ public class EnterprisePowerOpsService {
                 return 0;
             });
         }
+    }
 
-        // 6. LIMIT / OFFSET 截断
+    private static List<Map<String, Object>> applyProjectedLimit(List<Map<String, Object>> projectedRows,
+                                                                 SQLLimit sqlLimit,
+                                                                 int maxResultRows) {
         int offset = 0;
-        int effectiveLimit = Math.max(1, Math.min(maxResultRows, MAX_FEDERATED_SOURCE_ROWS));
-        SQLLimit sqlLimit = qb.getLimit();
+        int effectiveLimit = Math.max(1, maxResultRows);
         if (sqlLimit != null) {
             if (sqlLimit.getOffset() != null) {
                 Object offVal = evalRowExpr(sqlLimit.getOffset(), JoinedRow.empty(), Collections.emptyMap());
@@ -1903,20 +3513,232 @@ public class EnterprisePowerOpsService {
                 }
             }
         }
-
-        List<Map<String, Object>> finalRows;
         if (offset >= projectedRows.size()) {
-            finalRows = Collections.emptyList();
-        } else {
-            int endIdx = Math.min(projectedRows.size(), offset + effectiveLimit);
-            finalRows = new ArrayList<>(projectedRows.subList(offset, endIdx));
+            return Collections.emptyList();
         }
+        int endIdx = Math.min(projectedRows.size(), offset + effectiveLimit);
+        return new ArrayList<>(projectedRows.subList(offset, endIdx));
+    }
 
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("columns", outColumns);
-        out.put("rows", finalRows);
-        out.put("totalRows", finalRows.size());
-        return out;
+    private static List<SQLAggregateExpr> collectWindowExpressions(List<SQLSelectItem> items) {
+        List<SQLAggregateExpr> windows = new ArrayList<>();
+        com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter collector = new com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter() {
+            @Override
+            public boolean visit(SQLAggregateExpr x) {
+                if (x.getOver() != null) {
+                    windows.add(x);
+                }
+                return true;
+            }
+        };
+        for (SQLSelectItem si : items) {
+            if (si != null && si.getExpr() != null) {
+                si.getExpr().accept(collector);
+            }
+        }
+        return windows;
+    }
+
+    private static Map<SQLAggregateExpr, Object[]> precomputeWindowFunctionsOnRows(List<SQLSelectItem> selectItems,
+                                                                                   List<JoinedRow> rows) {
+        List<SQLAggregateExpr> winExprs = collectWindowExpressions(selectItems);
+        if (winExprs.isEmpty() || rows.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        return computeWindowValues(winExprs, rows.size(),
+                (expr, idx) -> evalRowExpr(expr, rows.get(idx), Collections.emptyMap(), null));
+    }
+
+    private static Map<SQLAggregateExpr, Object[]> precomputeWindowFunctionsOnGroups(List<SQLSelectItem> selectItems,
+                                                                                     List<List<JoinedRow>> groupBuckets) {
+        List<SQLAggregateExpr> winExprs = collectWindowExpressions(selectItems);
+        if (winExprs.isEmpty() || groupBuckets.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        return computeWindowValues(winExprs, groupBuckets.size(),
+                (expr, idx) -> evalGroupExpr(expr, groupBuckets.get(idx), Collections.emptyMap(), null));
+    }
+
+    @FunctionalInterface
+    private interface IndexedExprEvaluator {
+        Object eval(SQLExpr expr, int rowIndex);
+    }
+
+    private static Map<SQLAggregateExpr, Object[]> computeWindowValues(List<SQLAggregateExpr> winExprs,
+                                                                       int rowCount,
+                                                                       IndexedExprEvaluator evaluator) {
+        Map<SQLAggregateExpr, Object[]> result = new IdentityHashMap<>();
+        for (SQLAggregateExpr w : winExprs) {
+            SQLOver over = w.getOver();
+            Object[] values = new Object[rowCount];
+
+            // 1. PARTITION BY 分区
+            Map<List<Object>, List<Integer>> partitions = new LinkedHashMap<>();
+            List<SQLExpr> partExprs = over != null ? over.getPartitionBy() : Collections.emptyList();
+            for (int i = 0; i < rowCount; i++) {
+                List<Object> pKey = new ArrayList<>();
+                if (partExprs != null) {
+                    for (SQLExpr pe : partExprs) {
+                        pKey.add(normalizeGroupKeyValue(evaluator.eval(pe, i)));
+                    }
+                }
+                partitions.computeIfAbsent(pKey, k -> new ArrayList<>()).add(i);
+            }
+
+            // 2. 分区内 ORDER BY 排序与窗口计算
+            SQLOrderBy winOrder = over != null ? over.getOrderBy() : null;
+            List<SQLSelectOrderByItem> orderItems = (winOrder != null && winOrder.getItems() != null)
+                    ? winOrder.getItems() : Collections.emptyList();
+            boolean hasOrderBy = !orderItems.isEmpty();
+            boolean isRowsFrame = over != null && over.getWindowingType() == SQLOver.WindowingType.ROWS;
+            String fn = w.getMethodName() != null ? w.getMethodName().trim().toUpperCase(Locale.ROOT) : "";
+            List<SQLExpr> args = w.getArguments();
+            SQLExpr arg0 = (args != null && !args.isEmpty()) ? args.get(0) : null;
+
+            for (List<Integer> partIndices : partitions.values()) {
+                if (hasOrderBy) {
+                    partIndices.sort((i1, i2) -> {
+                        for (SQLSelectOrderByItem oi : orderItems) {
+                            Object v1 = evaluator.eval(oi.getExpr(), i1);
+                            Object v2 = evaluator.eval(oi.getExpr(), i2);
+                            int cmp = compareSqlValues(v1, v2);
+                            if (cmp != 0) {
+                                return oi.getType() == SQLOrderingSpecification.DESC ? -cmp : cmp;
+                            }
+                        }
+                        return Integer.compare(i1, i2);
+                    });
+                }
+
+                // 预先计算每行的 ORDER BY peer-key 用于 RANK / DENSE_RANK / RANGE 帧
+                List<List<Object>> peerKeys = null;
+                if (hasOrderBy) {
+                    peerKeys = new ArrayList<>(partIndices.size());
+                    for (int rowIdx : partIndices) {
+                        List<Object> pk = new ArrayList<>(orderItems.size());
+                        for (SQLSelectOrderByItem oi : orderItems) {
+                            pk.add(normalizeGroupKeyValue(evaluator.eval(oi.getExpr(), rowIdx)));
+                        }
+                        peerKeys.add(pk);
+                    }
+                }
+
+                if ("ROW_NUMBER".equals(fn)) {
+                    for (int pos = 0; pos < partIndices.size(); pos++) {
+                        values[partIndices.get(pos)] = (long) (pos + 1);
+                    }
+                } else if ("RANK".equals(fn)) {
+                    long rank = 1L;
+                    for (int pos = 0; pos < partIndices.size(); pos++) {
+                        if (pos > 0 && (peerKeys == null || !peerKeys.get(pos).equals(peerKeys.get(pos - 1)))) {
+                            rank = pos + 1L;
+                        }
+                        values[partIndices.get(pos)] = rank;
+                    }
+                } else if ("DENSE_RANK".equals(fn)) {
+                    long denseRank = 1L;
+                    for (int pos = 0; pos < partIndices.size(); pos++) {
+                        if (pos > 0 && (peerKeys == null || !peerKeys.get(pos).equals(peerKeys.get(pos - 1)))) {
+                            denseRank++;
+                        }
+                        values[partIndices.get(pos)] = denseRank;
+                    }
+                } else if ("SUM".equals(fn) || "AVG".equals(fn) || "COUNT".equals(fn) || "MIN".equals(fn) || "MAX".equals(fn)) {
+                    List<Object> evaluatedArgs = new ArrayList<>(partIndices.size());
+                    for (int rowIdx : partIndices) {
+                        if ("COUNT".equals(fn) && (arg0 == null || arg0 instanceof SQLAllColumnExpr)) {
+                            evaluatedArgs.add(1L);
+                        } else {
+                            evaluatedArgs.add(evaluator.eval(arg0, rowIdx));
+                        }
+                    }
+
+                    if (!hasOrderBy) {
+                        // 无 ORDER BY：整分区全量聚合
+                        Object aggVal = computeWindowAggregateSlice(fn, evaluatedArgs, 0, evaluatedArgs.size());
+                        for (int rowIdx : partIndices) {
+                            values[rowIdx] = aggVal;
+                        }
+                    } else if (isRowsFrame) {
+                        // ROWS UNBOUNDED PRECEDING TO CURRENT ROW
+                        for (int pos = 0; pos < partIndices.size(); pos++) {
+                            values[partIndices.get(pos)] = computeWindowAggregateSlice(fn, evaluatedArgs, 0, pos + 1);
+                        }
+                    } else {
+                        // SQL 标准默认 RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW（同序同行共享累加值）
+                        int pos = 0;
+                        while (pos < partIndices.size()) {
+                            int peerEnd = pos + 1;
+                            while (peerEnd < partIndices.size() && peerKeys.get(peerEnd).equals(peerKeys.get(pos))) {
+                                peerEnd++;
+                            }
+                            Object runningVal = computeWindowAggregateSlice(fn, evaluatedArgs, 0, peerEnd);
+                            for (int k = pos; k < peerEnd; k++) {
+                                values[partIndices.get(k)] = runningVal;
+                            }
+                            pos = peerEnd;
+                        }
+                    }
+                } else {
+                    throw new BusinessException("A0400", "联邦执行引擎暂不支持窗口函数：" + fn);
+                }
+            }
+            result.put(w, values);
+        }
+        return result;
+    }
+
+    private static Object computeWindowAggregateSlice(String fn, List<Object> allArgs, int fromIdx, int toExclusive) {
+        if ("COUNT".equals(fn)) {
+            long cnt = 0L;
+            for (int i = fromIdx; i < toExclusive; i++) {
+                if (allArgs.get(i) != null) cnt++;
+            }
+            return cnt;
+        }
+        List<Object> nonNulls = new ArrayList<>();
+        for (int i = fromIdx; i < toExclusive; i++) {
+            Object v = allArgs.get(i);
+            if (v != null) nonNulls.add(v);
+        }
+        if (nonNulls.isEmpty()) return null;
+        return switch (fn) {
+            case "SUM" -> {
+                BigDecimal sum = BigDecimal.ZERO;
+                for (Object v : nonNulls) {
+                    BigDecimal bd = tryToBigDecimal(v);
+                    if (bd != null) sum = sum.add(bd);
+                }
+                yield normalizeNumericResult(sum);
+            }
+            case "AVG" -> {
+                BigDecimal sum = BigDecimal.ZERO;
+                int cnt = 0;
+                for (Object v : nonNulls) {
+                    BigDecimal bd = tryToBigDecimal(v);
+                    if (bd != null) {
+                        sum = sum.add(bd);
+                        cnt++;
+                    }
+                }
+                yield cnt == 0 ? null : normalizeNumericResult(sum.divide(BigDecimal.valueOf(cnt), 4, RoundingMode.HALF_UP));
+            }
+            case "MIN" -> {
+                Object min = nonNulls.get(0);
+                for (int i = 1; i < nonNulls.size(); i++) {
+                    if (compareSqlValues(nonNulls.get(i), min) < 0) min = nonNulls.get(i);
+                }
+                yield min;
+            }
+            case "MAX" -> {
+                Object max = nonNulls.get(0);
+                for (int i = 1; i < nonNulls.size(); i++) {
+                    if (compareSqlValues(nonNulls.get(i), max) > 0) max = nonNulls.get(i);
+                }
+                yield max;
+            }
+            default -> null;
+        };
     }
 
     private static final class JoinedRow {
@@ -1983,6 +3805,25 @@ public class EnterprisePowerOpsService {
             }
             LinkedHashMap<String, List<String>> schema = new LinkedHashMap<>();
             schema.put(effectiveAlias, tbl.columns);
+            return new JoinEvalResult(rows, schema);
+        }
+
+        if (source instanceof SQLSubqueryTableSource sub && sub.getSelect() != null) {
+            QueryEvalOutput subOut = executeSelectQuery(
+                    sub.getSelect().getQuery(),
+                    normTables,
+                    MAX_JOIN_INTERMEDIATE_ROWS,
+                    sub.getSelect().getOrderBy(),
+                    sub.getSelect().getLimit());
+            String effectiveAlias = (sub.getAlias() != null && !sub.getAlias().isBlank())
+                    ? stripIdentQuotes(sub.getAlias()).toLowerCase(Locale.ROOT)
+                    : "__subquery__";
+            List<JoinedRow> rows = new ArrayList<>(subOut.rows().size());
+            for (Map<String, Object> r : subOut.rows()) {
+                rows.add(JoinedRow.single(effectiveAlias, r));
+            }
+            LinkedHashMap<String, List<String>> schema = new LinkedHashMap<>();
+            schema.put(effectiveAlias, subOut.columns());
             return new JoinEvalResult(rows, schema);
         }
 
@@ -2194,6 +4035,15 @@ public class EnterprisePowerOpsService {
         com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter detector = new com.alibaba.druid.sql.visitor.SQLASTVisitorAdapter() {
             @Override
             public boolean visit(SQLAggregateExpr x) {
+                if (x.getOver() != null) {
+                    // 窗口函数不触发 GROUP BY 折叠，仅继续检查其内层是否嵌套聚合函数（如 SUM(SUM(a)) OVER (...)）
+                    if (x.getArguments() != null) {
+                        for (SQLExpr arg : x.getArguments()) {
+                            if (arg != null) arg.accept(this);
+                        }
+                    }
+                    return false;
+                }
                 found[0] = true;
                 return false;
             }
@@ -2274,23 +4124,31 @@ public class EnterprisePowerOpsService {
     }
 
     private static Object evalGroupExpr(SQLExpr expr, List<JoinedRow> groupRows, Map<String, Object> aliasValues) {
+        return evalGroupExpr(expr, groupRows, aliasValues, null);
+    }
+
+    private static Object evalGroupExpr(SQLExpr expr, List<JoinedRow> groupRows,
+                                        Map<String, Object> aliasValues, WindowEvalContext winCtx) {
         if (expr == null) return null;
         if (expr instanceof SQLAggregateExpr agg) {
+            if (agg.getOver() != null && winCtx != null) {
+                return winCtx.lookup(agg);
+            }
             return evalAggregate(agg, groupRows);
         }
         if (expr instanceof SQLBinaryOpExpr bin) {
             return evalBinaryOp(bin.getOperator(),
-                    evalGroupExpr(bin.getLeft(), groupRows, aliasValues),
-                    evalGroupExpr(bin.getRight(), groupRows, aliasValues));
+                    evalGroupExpr(bin.getLeft(), groupRows, aliasValues, winCtx),
+                    evalGroupExpr(bin.getRight(), groupRows, aliasValues, winCtx));
         }
         if (expr instanceof SQLNotExpr notExpr) {
-            return !isTruthy(evalGroupExpr(notExpr.getExpr(), groupRows, aliasValues));
+            return !isTruthy(evalGroupExpr(notExpr.getExpr(), groupRows, aliasValues, winCtx));
         }
         if (expr instanceof SQLMethodInvokeExpr fn) {
             List<Object> args = new ArrayList<>();
             if (fn.getArguments() != null) {
                 for (SQLExpr a : fn.getArguments()) {
-                    args.add(evalGroupExpr(a, groupRows, aliasValues));
+                    args.add(evalGroupExpr(a, groupRows, aliasValues, winCtx));
                 }
             }
             return evalScalarFunction(fn.getMethodName(), args);
@@ -2302,7 +4160,7 @@ public class EnterprisePowerOpsService {
             }
         }
         JoinedRow sample = groupRows.isEmpty() ? JoinedRow.empty() : groupRows.get(0);
-        return evalRowExpr(expr, sample, aliasValues);
+        return evalRowExpr(expr, sample, aliasValues, winCtx);
     }
 
     private static Object evalAggregate(SQLAggregateExpr agg, List<JoinedRow> groupRows) {
@@ -2380,7 +4238,14 @@ public class EnterprisePowerOpsService {
     }
 
     private static Object evalRowExpr(SQLExpr expr, JoinedRow row, Map<String, Object> aliasValues) {
+        return evalRowExpr(expr, row, aliasValues, null);
+    }
+
+    private static Object evalRowExpr(SQLExpr expr, JoinedRow row, Map<String, Object> aliasValues, WindowEvalContext winCtx) {
         if (expr == null || expr instanceof SQLNullExpr) return null;
+        if (expr instanceof SQLAggregateExpr agg && agg.getOver() != null && winCtx != null) {
+            return winCtx.lookup(agg);
+        }
         if (expr instanceof SQLCharExpr s) return s.getText();
         if (expr instanceof SQLNCharExpr s) return s.getText();
         if (expr instanceof SQLIntegerExpr i) return i.getNumber();
@@ -2402,10 +4267,10 @@ public class EnterprisePowerOpsService {
             return row.get(null, name);
         }
         if (expr instanceof SQLNotExpr notExpr) {
-            return !isTruthy(evalRowExpr(notExpr.getExpr(), row, aliasValues));
+            return !isTruthy(evalRowExpr(notExpr.getExpr(), row, aliasValues, winCtx));
         }
         if (expr instanceof SQLUnaryExpr unary) {
-            Object val = evalRowExpr(unary.getExpr(), row, aliasValues);
+            Object val = evalRowExpr(unary.getExpr(), row, aliasValues, winCtx);
             if (unary.getOperator() == SQLUnaryOperator.Not) return !isTruthy(val);
             BigDecimal bd = tryToBigDecimal(val);
             if (bd != null && unary.getOperator() == SQLUnaryOperator.Negative) {
@@ -2414,19 +4279,19 @@ public class EnterprisePowerOpsService {
             return val;
         }
         if (expr instanceof SQLBetweenExpr between) {
-            Object test = evalRowExpr(between.getTestExpr(), row, aliasValues);
-            Object begin = evalRowExpr(between.getBeginExpr(), row, aliasValues);
-            Object end = evalRowExpr(between.getEndExpr(), row, aliasValues);
+            Object test = evalRowExpr(between.getTestExpr(), row, aliasValues, winCtx);
+            Object begin = evalRowExpr(between.getBeginExpr(), row, aliasValues, winCtx);
+            Object end = evalRowExpr(between.getEndExpr(), row, aliasValues, winCtx);
             if (test == null || begin == null || end == null) return false;
             boolean inRange = compareSqlValues(test, begin) >= 0 && compareSqlValues(test, end) <= 0;
             return between.isNot() ? !inRange : inRange;
         }
         if (expr instanceof SQLInListExpr inList) {
-            Object target = evalRowExpr(inList.getExpr(), row, aliasValues);
+            Object target = evalRowExpr(inList.getExpr(), row, aliasValues, winCtx);
             if (target == null) return false;
             boolean matched = false;
             for (SQLExpr item : inList.getTargetList()) {
-                Object candidate = evalRowExpr(item, row, aliasValues);
+                Object candidate = evalRowExpr(item, row, aliasValues, winCtx);
                 if (candidate != null && compareSqlValues(target, candidate) == 0) {
                     matched = true;
                     break;
@@ -2435,36 +4300,36 @@ public class EnterprisePowerOpsService {
             return inList.isNot() ? !matched : matched;
         }
         if (expr instanceof SQLCaseExpr caseExpr) {
-            Object base = caseExpr.getValueExpr() != null ? evalRowExpr(caseExpr.getValueExpr(), row, aliasValues) : null;
+            Object base = caseExpr.getValueExpr() != null ? evalRowExpr(caseExpr.getValueExpr(), row, aliasValues, winCtx) : null;
             for (SQLCaseExpr.Item it : caseExpr.getItems()) {
                 boolean hit = caseExpr.getValueExpr() != null
-                        ? (base != null && compareSqlValues(base, evalRowExpr(it.getConditionExpr(), row, aliasValues)) == 0)
-                        : isTruthy(evalRowExpr(it.getConditionExpr(), row, aliasValues));
+                        ? (base != null && compareSqlValues(base, evalRowExpr(it.getConditionExpr(), row, aliasValues, winCtx)) == 0)
+                        : isTruthy(evalRowExpr(it.getConditionExpr(), row, aliasValues, winCtx));
                 if (hit) {
-                    return evalRowExpr(it.getValueExpr(), row, aliasValues);
+                    return evalRowExpr(it.getValueExpr(), row, aliasValues, winCtx);
                 }
             }
-            return caseExpr.getElseExpr() != null ? evalRowExpr(caseExpr.getElseExpr(), row, aliasValues) : null;
+            return caseExpr.getElseExpr() != null ? evalRowExpr(caseExpr.getElseExpr(), row, aliasValues, winCtx) : null;
         }
         if (expr instanceof SQLBinaryOpExpr bin) {
             SQLBinaryOperator op = bin.getOperator();
             if (op == SQLBinaryOperator.BooleanAnd) {
-                return isTruthy(evalRowExpr(bin.getLeft(), row, aliasValues))
-                        && isTruthy(evalRowExpr(bin.getRight(), row, aliasValues));
+                return isTruthy(evalRowExpr(bin.getLeft(), row, aliasValues, winCtx))
+                        && isTruthy(evalRowExpr(bin.getRight(), row, aliasValues, winCtx));
             }
             if (op == SQLBinaryOperator.BooleanOr) {
-                return isTruthy(evalRowExpr(bin.getLeft(), row, aliasValues))
-                        || isTruthy(evalRowExpr(bin.getRight(), row, aliasValues));
+                return isTruthy(evalRowExpr(bin.getLeft(), row, aliasValues, winCtx))
+                        || isTruthy(evalRowExpr(bin.getRight(), row, aliasValues, winCtx));
             }
-            Object l = evalRowExpr(bin.getLeft(), row, aliasValues);
-            Object r = evalRowExpr(bin.getRight(), row, aliasValues);
+            Object l = evalRowExpr(bin.getLeft(), row, aliasValues, winCtx);
+            Object r = evalRowExpr(bin.getRight(), row, aliasValues, winCtx);
             return evalBinaryOp(op, l, r);
         }
         if (expr instanceof SQLMethodInvokeExpr fn) {
             List<Object> args = new ArrayList<>();
             if (fn.getArguments() != null) {
                 for (SQLExpr a : fn.getArguments()) {
-                    args.add(evalRowExpr(a, row, aliasValues));
+                    args.add(evalRowExpr(a, row, aliasValues, winCtx));
                 }
             }
             return evalScalarFunction(fn.getMethodName(), args);
@@ -4120,6 +5985,735 @@ public class EnterprisePowerOpsService {
             throw new BusinessException("A0500", "抽样源实例 DDL 失败：" + SqlQueryService.sanitizeDbError(ex));
         }
         return sb.toString();
+    }
+
+    // =========================================================================
+    // Flagship #8 — 存储空间树图（Treemap）、碎片膨胀与零命中/冗余索引治理顾问
+    // =========================================================================
+
+    public record TableStorageMetric(String dbName,
+                                     String tableName,
+                                     String engine,
+                                     long tableRows,
+                                     long dataBytes,
+                                     long indexBytes,
+                                     long freeBytes,
+                                     long liveTuples,
+                                     long deadTuples,
+                                     Date createTime) {
+    }
+
+    public record IndexUsageMetric(String dbName,
+                                   String tableName,
+                                   String indexName,
+                                   long scanCount,
+                                   long readCount,
+                                   long writeCount,
+                                   long indexSizeBytes,
+                                   boolean primaryOrUnique) {
+    }
+
+    public record IndexDefinitionMeta(String dbName,
+                                      String tableName,
+                                      String indexName,
+                                      boolean unique,
+                                      boolean primary,
+                                      List<String> columns) {
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class StorageSlimTarget {
+        private String dbName;
+        private String tableName;
+        private String indexName;
+        /** DROP_INDEX | OPTIMIZE_TABLE | PG_REPACK */
+        private String action;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class StorageSlimTicketRequest {
+        private Long instanceId;
+        private String dbName;
+        /** DROP_INDEX | OPTIMIZE_TABLE | PG_REPACK | BATCH_SLIM */
+        private String actionType;
+        private List<StorageSlimTarget> targets;
+        private String reason;
+        private Boolean autoSubmit;
+    }
+
+    /**
+     * 实时探测目标实例库表存储空间 Treemap、碎片膨胀率、90 天容量增长预测、零命中索引与左前缀冗余索引清单。
+     */
+    public Map<String, Object> analyzeStorageBloat(SysUser user, Long instanceId, String dbName) {
+        if (instanceId == null) {
+            throw new BusinessException("A0400", "目标实例 ID 不能为空");
+        }
+        DbInstance instance = dbInstanceService.requireInstanceAccess(instanceId, user);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        String filterDb = validateOptionalIdentifier(dbName, "数据库名");
+        String password = dbInstanceService.resolvePassword(instance);
+        String jdbcUrl = filterDb.isEmpty()
+                ? instance.getJdbcUrl()
+                : JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), filterDb);
+
+        List<TableStorageMetric> tableMetrics = new ArrayList<>();
+        List<IndexUsageMetric> indexUsages = new ArrayList<>();
+        List<IndexDefinitionMeta> indexDefs = new ArrayList<>();
+        String probeStatus = "LIVE_PROBED";
+        String probeMessage = "已实时采集目标实例表空间、膨胀碎片率及索引使用统计";
+
+        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
+            try { conn.setReadOnly(true); } catch (Exception ignored) {}
+            if ("mysql".equals(dbType) || "mariadb".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+                collectMysqlStorageAndIndexMetrics(conn, filterDb, tableMetrics, indexUsages, indexDefs);
+            } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
+                collectPostgresStorageAndIndexMetrics(conn, filterDb, tableMetrics, indexUsages, indexDefs);
+            } else {
+                probeStatus = "UNSUPPORTED_ENGINE";
+                probeMessage = "当前数据库引擎暂不支持自动存储膨胀与零命中索引采集";
+            }
+        } catch (Exception ex) {
+            log.warn("实时采集实例 {} 存储空间与索引统计降级: {}", instance.getName(), ex.getMessage());
+            probeStatus = "DEGRADED";
+            probeMessage = "目标实例不可达或缺少元数据统计视图权限，已优雅返回空分析报告";
+        }
+
+        Map<String, Object> report = analyzeStorageBloatAndIndexes(dbType, tableMetrics, indexUsages, indexDefs);
+        report.put("instanceId", instance.getId());
+        report.put("instanceName", instance.getName());
+        report.put("dbName", filterDb);
+        report.put("probeStatus", probeStatus);
+        report.put("probeMessage", probeMessage);
+        report.put("probedAt", Instant.now().toString());
+        return report;
+    }
+
+    /**
+     * 纯函数计算存储空间 Treemap 层级、碎片/死元组膨胀排行、90 天增长预测、零命中索引与左前缀冗余索引清单。
+     */
+    public static Map<String, Object> analyzeStorageBloatAndIndexes(String dbType,
+                                                                    List<TableStorageMetric> tables,
+                                                                    List<IndexUsageMetric> indexUsages,
+                                                                    List<IndexDefinitionMeta> indexDefs) {
+        SqlDialect dialect = toSqlDialect(dbType);
+        boolean isPg = dialect == SqlDialect.POSTGRES;
+        List<TableStorageMetric> safeTables = tables != null ? tables : Collections.emptyList();
+        List<IndexUsageMetric> safeUsages = indexUsages != null ? indexUsages : Collections.emptyList();
+        List<IndexDefinitionMeta> safeDefs = indexDefs != null ? indexDefs : Collections.emptyList();
+
+        long totalDataBytes = 0L;
+        long totalIndexBytes = 0L;
+        long totalReclaimableBytes = 0L;
+        long oldestCreateMs = Long.MAX_VALUE;
+
+        Map<String, List<Map<String, Object>>> dbTableNodes = new LinkedHashMap<>();
+        Map<String, double[]> dbTotals = new LinkedHashMap<>(); // [dataMb, indexMb, reclaimableMb, totalMb]
+        List<Map<String, Object>> bloatedTables = new ArrayList<>();
+
+        for (TableStorageMetric tm : safeTables) {
+            if (tm == null || tm.tableName() == null || tm.tableName().isBlank()) continue;
+            String db = tm.dbName() != null && !tm.dbName().isBlank() ? tm.dbName().trim() : (isPg ? "public" : "default");
+            String tbl = tm.tableName().trim();
+            long dataB = Math.max(0L, tm.dataBytes());
+            long idxB = Math.max(0L, tm.indexBytes());
+            long totalB = dataB + idxB + (isPg ? 0L : Math.max(0L, tm.freeBytes()));
+
+            double bloatPct;
+            long reclaimB;
+            if (isPg) {
+                long totalTup = Math.max(0L, tm.liveTuples()) + Math.max(0L, tm.deadTuples());
+                bloatPct = totalTup > 0 ? round2((tm.deadTuples() * 100.0d) / totalTup) : 0.0d;
+                reclaimB = Math.round(totalB * (bloatPct / 100.0d));
+            } else {
+                long freeB = Math.max(0L, tm.freeBytes());
+                bloatPct = totalB > 0 ? round2((freeB * 100.0d) / totalB) : 0.0d;
+                reclaimB = freeB;
+            }
+
+            totalDataBytes += dataB;
+            totalIndexBytes += idxB;
+            totalReclaimableBytes += reclaimB;
+            if (tm.createTime() != null && tm.createTime().getTime() > 0) {
+                oldestCreateMs = Math.min(oldestCreateMs, tm.createTime().getTime());
+            }
+
+            double dataMb = bytesToMb(dataB);
+            double indexMb = bytesToMb(idxB);
+            double reclaimMb = bytesToMb(reclaimB);
+            double totalMb = bytesToMb(totalB);
+            String healthStatus = bloatPct >= 30.0d ? "CRITICAL" : (bloatPct >= 15.0d ? "WARNING" : "HEALTHY");
+
+            Map<String, Object> leaf = new LinkedHashMap<>();
+            leaf.put("name", tbl);
+            leaf.put("dbName", db);
+            leaf.put("engine", safeString(tm.engine()));
+            leaf.put("tableRows", tm.tableRows());
+            leaf.put("dataMb", dataMb);
+            leaf.put("indexMb", indexMb);
+            leaf.put("reclaimableMb", reclaimMb);
+            leaf.put("totalMb", totalMb);
+            leaf.put("bloatPct", bloatPct);
+            leaf.put("liveTuples", tm.liveTuples());
+            leaf.put("deadTuples", tm.deadTuples());
+            leaf.put("status", healthStatus);
+
+            dbTableNodes.computeIfAbsent(db, k -> new ArrayList<>()).add(leaf);
+            double[] acc = dbTotals.computeIfAbsent(db, k -> new double[4]);
+            acc[0] += dataMb;
+            acc[1] += indexMb;
+            acc[2] += reclaimMb;
+            acc[3] += totalMb;
+
+            if (bloatPct >= 15.0d || reclaimMb >= 16.0d) {
+                String recommendedAction = isPg ? "PG_REPACK" : "OPTIMIZE_TABLE";
+                String ddl = SAFE_IDENTIFIER.matcher(tbl).matches() && SAFE_IDENTIFIER.matcher(db).matches()
+                        ? (isPg
+                        ? "VACUUM (ANALYZE) " + qualifyTable(db, tbl, dialect) + "; -- 推荐生产大表使用 pg_repack 在线重整"
+                        : "OPTIMIZE TABLE " + qualifyTable(db, tbl, dialect) + ";")
+                        : "";
+                Map<String, Object> bt = new LinkedHashMap<>(leaf);
+                bt.put("recommendedAction", recommendedAction);
+                bt.put("recommendedDdl", ddl);
+                bt.put("reason", isPg
+                        ? String.format(Locale.ROOT, "死元组占比 %.2f%%（%d 死元组），预计可回收 %.2f MB", bloatPct, tm.deadTuples(), reclaimMb)
+                        : String.format(Locale.ROOT, "表空间碎片率 %.2f%%（DATA_FREE=%.2f MB），建议低峰期重整回收空间", bloatPct, reclaimMb));
+                bloatedTables.add(bt);
+            }
+        }
+
+        bloatedTables.sort((a, b) -> Double.compare(
+                ((Number) b.getOrDefault("reclaimableMb", 0.0d)).doubleValue(),
+                ((Number) a.getOrDefault("reclaimableMb", 0.0d)).doubleValue()));
+
+        // 构建 Treemap 层级（按库聚合 -> 按表降序）
+        List<Map<String, Object>> dbChildren = new ArrayList<>();
+        for (Map.Entry<String, List<Map<String, Object>>> e : dbTableNodes.entrySet()) {
+            List<Map<String, Object>> leaves = e.getValue();
+            leaves.sort((a, b) -> Double.compare(
+                    ((Number) b.getOrDefault("totalMb", 0.0d)).doubleValue(),
+                    ((Number) a.getOrDefault("totalMb", 0.0d)).doubleValue()));
+            double[] acc = dbTotals.get(e.getKey());
+            double dbTotalMb = round2(acc[3]);
+            double dbReclaimMb = round2(acc[2]);
+            Map<String, Object> dbNode = new LinkedHashMap<>();
+            dbNode.put("name", e.getKey());
+            dbNode.put("tableCount", leaves.size());
+            dbNode.put("dataMb", round2(acc[0]));
+            dbNode.put("indexMb", round2(acc[1]));
+            dbNode.put("reclaimableMb", dbReclaimMb);
+            dbNode.put("totalMb", dbTotalMb);
+            dbNode.put("bloatPct", dbTotalMb > 0 ? round2((dbReclaimMb * 100.0d) / dbTotalMb) : 0.0d);
+            dbNode.put("children", leaves);
+            dbChildren.add(dbNode);
+        }
+        dbChildren.sort((a, b) -> Double.compare(
+                ((Number) b.getOrDefault("totalMb", 0.0d)).doubleValue(),
+                ((Number) a.getOrDefault("totalMb", 0.0d)).doubleValue()));
+
+        double totalDataMb = bytesToMb(totalDataBytes);
+        double totalIndexMb = bytesToMb(totalIndexBytes);
+        double totalReclaimMb = bytesToMb(totalReclaimableBytes);
+        double totalSizeMb = round2(totalDataMb + totalIndexMb + (isPg ? 0.0d : totalReclaimMb));
+
+        Map<String, Object> treemap = new LinkedHashMap<>();
+        treemap.put("name", "instance");
+        treemap.put("totalMb", totalSizeMb);
+        treemap.put("dataMb", totalDataMb);
+        treemap.put("indexMb", totalIndexMb);
+        treemap.put("reclaimableMb", totalReclaimMb);
+        treemap.put("children", dbChildren);
+
+        // 零命中索引（0-Hit Unused Indexes）
+        List<Map<String, Object>> unusedIndexes = new ArrayList<>();
+        for (IndexUsageMetric um : safeUsages) {
+            if (um == null || um.primaryOrUnique() || um.indexName() == null) continue;
+            if ("PRIMARY".equalsIgnoreCase(um.indexName().trim())) continue;
+            if (um.scanCount() == 0L && um.readCount() == 0L) {
+                String db = um.dbName() != null ? um.dbName().trim() : (isPg ? "public" : "default");
+                String tbl = um.tableName() != null ? um.tableName().trim() : "";
+                String idx = um.indexName().trim();
+                String dropDdl = buildDropIndexDdlSafe(db, tbl, idx, dialect);
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("dbName", db);
+                item.put("tableName", tbl);
+                item.put("indexName", idx);
+                item.put("scanCount", um.scanCount());
+                item.put("writeCount", um.writeCount());
+                item.put("indexSizeMb", bytesToMb(um.indexSizeBytes()));
+                item.put("dropDdl", dropDdl);
+                item.put("reason", "统计窗口内读取/扫描命中次数为 0，持续消耗写入维护开销与磁盘空间");
+                unusedIndexes.add(item);
+            }
+        }
+        unusedIndexes.sort((a, b) -> Double.compare(
+                ((Number) b.getOrDefault("indexSizeMb", 0.0d)).doubleValue(),
+                ((Number) a.getOrDefault("indexSizeMb", 0.0d)).doubleValue()));
+
+        // 左前缀冗余与完全重复索引检测
+        List<Map<String, Object>> redundantIndexes = detectRedundantLeftPrefixIndexes(safeDefs, dialect);
+
+        // 90 天容量增长预测模型
+        double dailyGrowthMb;
+        String modelNote;
+        if (totalSizeMb <= 0.0d) {
+            dailyGrowthMb = 0.0d;
+            modelNote = "当前无有效表空间采样数据";
+        } else if (oldestCreateMs != Long.MAX_VALUE) {
+            long ageDays = Math.max(7L, ChronoUnit.DAYS.between(
+                    Instant.ofEpochMilli(oldestCreateMs).atZone(java.time.ZoneOffset.UTC).toLocalDate(),
+                    LocalDate.now()));
+            dailyGrowthMb = round2(Math.max(0.05d, totalSizeMb / (double) ageDays));
+            modelNote = String.format(Locale.ROOT, "基于现存库表 %d 天平均历史增速线性外推（约 %.2f MB/天）", ageDays, dailyGrowthMb);
+        } else {
+            dailyGrowthMb = round2(Math.max(0.10d, totalSizeMb * 0.005d));
+            modelNote = String.format(Locale.ROOT, "未采集到建表时间，按日均 0.5%% 基线增速测算（约 %.2f MB/天）", dailyGrowthMb);
+        }
+
+        double projected30d = round2(totalSizeMb + dailyGrowthMb * 30.0d);
+        double projected60d = round2(totalSizeMb + dailyGrowthMb * 60.0d);
+        double projected90d = round2(totalSizeMb + dailyGrowthMb * 90.0d);
+
+        List<Map<String, Object>> milestones = new ArrayList<>();
+        LocalDate today = LocalDate.now();
+        for (int day : new int[]{0, 15, 30, 45, 60, 75, 90}) {
+            Map<String, Object> pt = new LinkedHashMap<>();
+            pt.put("day", day);
+            pt.put("date", today.plusDays(day).format(FMT_ISO_DATE));
+            pt.put("projectedMb", round2(totalSizeMb + dailyGrowthMb * day));
+            milestones.add(pt);
+        }
+
+        Map<String, Object> growth90d = new LinkedHashMap<>();
+        growth90d.put("currentSizeMb", totalSizeMb);
+        growth90d.put("estimatedDailyGrowthMb", dailyGrowthMb);
+        growth90d.put("projected30dMb", projected30d);
+        growth90d.put("projected60dMb", projected60d);
+        growth90d.put("projected90dMb", projected90d);
+        growth90d.put("milestones", milestones);
+        growth90d.put("modelNote", modelNote);
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("totalSizeMb", totalSizeMb);
+        summary.put("totalDataMb", totalDataMb);
+        summary.put("totalIndexMb", totalIndexMb);
+        summary.put("reclaimableMb", totalReclaimMb);
+        summary.put("tableCount", safeTables.size());
+        summary.put("bloatedTableCount", bloatedTables.size());
+        summary.put("unusedIndexCount", unusedIndexes.size());
+        summary.put("redundantIndexCount", redundantIndexes.size());
+        summary.put("estimatedDailyGrowthMb", dailyGrowthMb);
+        summary.put("projected90DaySizeMb", projected90d);
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("dbType", dbType);
+        report.put("summary", summary);
+        report.put("treemap", treemap);
+        report.put("bloatedTables", bloatedTables);
+        report.put("unusedIndexes", unusedIndexes);
+        report.put("redundantIndexes", redundantIndexes);
+        report.put("growthProjection90d", growth90d);
+        return report;
+    }
+
+    private static List<Map<String, Object>> detectRedundantLeftPrefixIndexes(List<IndexDefinitionMeta> defs, SqlDialect dialect) {
+        Map<String, List<IndexDefinitionMeta>> byTable = new LinkedHashMap<>();
+        for (IndexDefinitionMeta d : defs) {
+            if (d == null || d.columns() == null || d.columns().isEmpty()) continue;
+            String key = (safeString(d.dbName()) + "." + safeString(d.tableName())).toLowerCase(Locale.ROOT);
+            byTable.computeIfAbsent(key, k -> new ArrayList<>()).add(d);
+        }
+
+        List<Map<String, Object>> redundant = new ArrayList<>();
+        for (List<IndexDefinitionMeta> tableIndexes : byTable.values()) {
+            Set<String> alreadyFlagged = new HashSet<>();
+            for (int i = 0; i < tableIndexes.size(); i++) {
+                IndexDefinitionMeta a = tableIndexes.get(i);
+                if (a.primary() || "PRIMARY".equalsIgnoreCase(a.indexName())) continue;
+                String aKey = a.indexName().toLowerCase(Locale.ROOT);
+                if (alreadyFlagged.contains(aKey)) continue;
+
+                for (int j = 0; j < tableIndexes.size(); j++) {
+                    if (i == j) continue;
+                    IndexDefinitionMeta b = tableIndexes.get(j);
+                    if (b.columns().size() < a.columns().size()) continue;
+                    // 若 A 是唯一索引但 B 非唯一或列数更长，不可将 A 判为冗余（唯一约束语义不可替代）
+                    if (a.unique() && (!b.unique() || b.columns().size() > a.columns().size())) {
+                        continue;
+                    }
+                    // 完全同列重名去重规则：保留主键/唯一索引或字典序较小的索引，仅标记后者为冗余
+                    if (a.columns().size() == b.columns().size()) {
+                        if (b.primary() || (b.unique() && !a.unique())) {
+                            // B 更强，A 冗余
+                        } else if (a.indexName().compareToIgnoreCase(b.indexName()) <= 0) {
+                            continue;
+                        }
+                    }
+                    if (isLeftPrefixOf(a.columns(), b.columns())) {
+                        alreadyFlagged.add(aKey);
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("dbName", a.dbName());
+                        item.put("tableName", a.tableName());
+                        item.put("indexName", a.indexName());
+                        item.put("columns", a.columns());
+                        item.put("coveredByIndex", b.indexName());
+                        item.put("coveredByColumns", b.columns());
+                        item.put("dropDdl", buildDropIndexDdlSafe(a.dbName(), a.tableName(), a.indexName(), dialect));
+                        item.put("reason", "索引 (" + String.join(", ", a.columns()) + ") 已被联合索引 "
+                                + b.indexName() + " (" + String.join(", ", b.columns()) + ") 的最左前缀完全覆盖");
+                        redundant.add(item);
+                        break;
+                    }
+                }
+            }
+        }
+        return redundant;
+    }
+
+    private static boolean isLeftPrefixOf(List<String> prefix, List<String> wider) {
+        if (prefix.isEmpty() || wider.size() < prefix.size()) return false;
+        for (int i = 0; i < prefix.size(); i++) {
+            if (!prefix.get(i).equalsIgnoreCase(wider.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String buildDropIndexDdlSafe(String dbName, String tableName, String indexName, SqlDialect dialect) {
+        if (tableName == null || indexName == null
+                || !SAFE_IDENTIFIER.matcher(tableName).matches()
+                || !SAFE_IDENTIFIER.matcher(indexName).matches()) {
+            return "";
+        }
+        String safeDb = (dbName != null && SAFE_IDENTIFIER.matcher(dbName).matches()) ? dbName : "";
+        if (dialect == SqlDialect.POSTGRES) {
+            String qualifiedIdx = safeDb.isEmpty() ? quoteIdent(indexName, dialect) : (quoteIdent(safeDb, dialect) + "." + quoteIdent(indexName, dialect));
+            return "DROP INDEX CONCURRENTLY IF EXISTS " + qualifiedIdx + ";";
+        }
+        return "ALTER TABLE " + qualifyTable(safeDb, tableName, dialect) + " DROP INDEX "
+                + quoteIdent(indexName, dialect) + ", ALGORITHM=INPLACE, LOCK=NONE;";
+    }
+
+    /**
+     * 一键将零命中/冗余索引清理、OPTIMIZE TABLE 或 pg_repack 瘦身方案生成标准审批工单（或预填载荷）。
+     */
+    public Map<String, Object> createStorageSlimTicket(SysUser user, StorageSlimTicketRequest req) {
+        if (req == null || req.getInstanceId() == null) {
+            throw new BusinessException("A0400", "目标实例 ID 不能为空");
+        }
+        if (req.getTargets() == null || req.getTargets().isEmpty()) {
+            throw new BusinessException("A0400", "请至少选择 1 项待清理的索引或待收缩的表对象");
+        }
+        DbInstance instance = dbInstanceService.requireInstanceAccess(req.getInstanceId(), user);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+        SqlDialect dialect = toSqlDialect(dbType);
+        boolean isPg = dialect == SqlDialect.POSTGRES;
+        String defaultDb = validateOptionalIdentifier(req.getDbName(), "数据库名");
+        if (defaultDb.isEmpty() && instance.getDatabaseName() != null) {
+            defaultDb = validateOptionalIdentifier(instance.getDatabaseName(), "数据库名");
+        }
+
+        String defaultAction = (req.getActionType() != null && !req.getActionType().isBlank())
+                ? req.getActionType().trim().toUpperCase(Locale.ROOT)
+                : "DROP_INDEX";
+
+        List<String> ddlLines = new ArrayList<>();
+        List<List<String>> pgRepackCommands = new ArrayList<>();
+        OnlineDdlExecutorService repackHelper = new OnlineDdlExecutorService();
+
+        for (StorageSlimTarget target : req.getTargets()) {
+            if (target == null) continue;
+            String tDb = (target.getDbName() != null && !target.getDbName().isBlank())
+                    ? validateIdentifier(target.getDbName(), "数据库名")
+                    : defaultDb;
+            String tTable = validateIdentifier(target.getTableName(), "表名");
+            String action = (target.getAction() != null && !target.getAction().isBlank())
+                    ? target.getAction().trim().toUpperCase(Locale.ROOT)
+                    : defaultAction;
+
+            if ("DROP_INDEX".equals(action)) {
+                String idx = validateIdentifier(target.getIndexName(), "索引名");
+                if ("PRIMARY".equalsIgnoreCase(idx)) {
+                    throw new BusinessException("A0403", "安全拦截：严禁通过瘦身顾问删除 PRIMARY 主键索引");
+                }
+                ddlLines.add(buildDropIndexDdlSafe(tDb, tTable, idx, dialect));
+            } else if ("OPTIMIZE_TABLE".equals(action)) {
+                if (isPg) {
+                    ddlLines.add("VACUUM (ANALYZE) " + qualifyTable(tDb, tTable, dialect) + ";");
+                } else {
+                    ddlLines.add("OPTIMIZE TABLE " + qualifyTable(tDb, tTable, dialect) + ";");
+                }
+            } else if ("PG_REPACK".equals(action)) {
+                ddlLines.add("VACUUM (ANALYZE) " + qualifyTable(tDb, tTable, dialect) + ";");
+                String schema = tDb.isEmpty() ? "public" : tDb;
+                String pgDb = instance.getDatabaseName() != null && !instance.getDatabaseName().isBlank()
+                        ? instance.getDatabaseName().trim() : "postgres";
+                pgRepackCommands.add(repackHelper.buildPgRepackCommand(instance, pgDb, schema, tTable, false, false, 60));
+            } else {
+                throw new BusinessException("A0400", "不支持的存储瘦身动作类型：" + action);
+            }
+        }
+
+        if (ddlLines.isEmpty()) {
+            throw new BusinessException("A0400", "未能生成有效的存储瘦身 DDL 语句");
+        }
+
+        String combinedSql = String.join("\n", ddlLines);
+        String reason = (req.getReason() != null && !req.getReason().isBlank())
+                ? req.getReason().trim()
+                : "存储膨胀与冗余/零命中索引一键瘦身治理（共 " + ddlLines.size() + " 项）";
+
+        Map<String, Object> prefill = new LinkedHashMap<>();
+        prefill.put("instanceId", instance.getId());
+        prefill.put("instanceName", instance.getName());
+        prefill.put("dbName", defaultDb);
+        prefill.put("type", "DDL_CHANGE");
+        prefill.put("reason", reason);
+        prefill.put("sqlText", combinedSql);
+        prefill.put("statementCount", ddlLines.size());
+        if (!pgRepackCommands.isEmpty()) {
+            prefill.put("pgRepackCommands", pgRepackCommands);
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("sqlScript", combinedSql);
+        out.put("statementCount", ddlLines.size());
+        out.put("pgRepackCommands", pgRepackCommands);
+        out.put("prefillPayload", prefill);
+
+        boolean autoSubmit = !Boolean.FALSE.equals(req.getAutoSubmit());
+        if (autoSubmit && ticketService != null && user != null && user.getUsername() != null) {
+            try {
+                SqlTicket ticket = ticketService.submitTicket(
+                        user.getUsername(), instance.getId(), defaultDb,
+                        "DDL_CHANGE", reason, combinedSql, null, ddlLines.size(), null, null);
+                out.put("created", true);
+                out.put("ticketId", ticket != null && ticket.getId() != null ? String.valueOf(ticket.getId()) : null);
+                out.put("businessKey", ticket != null ? ticket.getBusinessKey() : null);
+                out.put("status", ticket != null ? ticket.getStatus() : "AUDITING");
+                out.put("message", "已成功创建存储瘦身变更审批工单，请等待 DBA 审批后低峰期执行");
+                return out;
+            } catch (Exception ex) {
+                log.warn("存储瘦身自动建单降级返回预填载荷: {}", ex.getMessage());
+                out.put("created", false);
+                out.put("fallbackReason", ex.getMessage());
+                out.put("message", "已生成存储瘦身标准工单预填数据，请在工单页核对后提交");
+                return out;
+            }
+        }
+        out.put("created", false);
+        out.put("message", "已生成存储瘦身标准工单预填载荷与执行命令");
+        return out;
+    }
+
+    private void collectMysqlStorageAndIndexMetrics(Connection conn,
+                                                    String filterDb,
+                                                    List<TableStorageMetric> tableMetrics,
+                                                    List<IndexUsageMetric> indexUsages,
+                                                    List<IndexDefinitionMeta> indexDefs) throws Exception {
+        // 1. information_schema.TABLES
+        String tblSql = "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, COALESCE(TABLE_ROWS, 0), "
+                + "COALESCE(DATA_LENGTH, 0), COALESCE(INDEX_LENGTH, 0), COALESCE(DATA_FREE, 0), CREATE_TIME "
+                + "FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' "
+                + (filterDb.isEmpty()
+                ? "AND TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') "
+                : "AND TABLE_SCHEMA = ? ")
+                + "ORDER BY (COALESCE(DATA_LENGTH,0) + COALESCE(INDEX_LENGTH,0) + COALESCE(DATA_FREE,0)) DESC LIMIT 300";
+        try (PreparedStatement ps = conn.prepareStatement(tblSql)) {
+            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+            if (!filterDb.isEmpty()) ps.setString(1, filterDb);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    tableMetrics.add(new TableStorageMetric(
+                            safeString(rs.getString(1)),
+                            safeString(rs.getString(2)),
+                            safeString(rs.getString(3)),
+                            rs.getLong(4),
+                            rs.getLong(5),
+                            rs.getLong(6),
+                            rs.getLong(7),
+                            rs.getLong(4),
+                            0L,
+                            rs.getTimestamp(8)));
+                }
+            }
+        }
+
+        // 2. information_schema.STATISTICS -> 索引结构与唯一性
+        String statSql = "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
+                + "FROM information_schema.STATISTICS WHERE "
+                + (filterDb.isEmpty()
+                ? "TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') "
+                : "TABLE_SCHEMA = ? ")
+                + "ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
+        Map<String, List<String>> idxColsMap = new LinkedHashMap<>();
+        Map<String, boolean[]> idxFlagsMap = new LinkedHashMap<>(); // [unique, primary]
+        Map<String, String[]> idxHeaderMap = new LinkedHashMap<>(); // [db, table, index]
+        Set<String> uniqueOrPrimaryKeys = new HashSet<>();
+
+        try (PreparedStatement ps = conn.prepareStatement(statSql)) {
+            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+            if (!filterDb.isEmpty()) ps.setString(1, filterDb);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String db = safeString(rs.getString(1));
+                    String tbl = safeString(rs.getString(2));
+                    String idx = safeString(rs.getString(3));
+                    boolean unique = rs.getInt(4) == 0;
+                    boolean primary = "PRIMARY".equalsIgnoreCase(idx);
+                    String col = safeString(rs.getString(5));
+                    String key = (db + "." + tbl + "." + idx).toLowerCase(Locale.ROOT);
+                    idxColsMap.computeIfAbsent(key, k -> new ArrayList<>()).add(col);
+                    idxFlagsMap.putIfAbsent(key, new boolean[]{unique, primary});
+                    idxHeaderMap.putIfAbsent(key, new String[]{db, tbl, idx});
+                    if (unique || primary) {
+                        uniqueOrPrimaryKeys.add(key);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("采集 MySQL STATISTICS 跳过: {}", e.getMessage());
+        }
+        for (Map.Entry<String, List<String>> e : idxColsMap.entrySet()) {
+            String[] hdr = idxHeaderMap.get(e.getKey());
+            boolean[] flags = idxFlagsMap.get(e.getKey());
+            indexDefs.add(new IndexDefinitionMeta(hdr[0], hdr[1], hdr[2], flags[0], flags[1], e.getValue()));
+        }
+
+        // 3. performance_schema.table_io_waits_summary_by_index_usage -> 0-hit 未使用索引
+        String usageSql = "SELECT OBJECT_SCHEMA, OBJECT_NAME, INDEX_NAME, COUNT_STAR, COUNT_READ, COUNT_WRITE "
+                + "FROM performance_schema.table_io_waits_summary_by_index_usage "
+                + "WHERE INDEX_NAME IS NOT NULL AND INDEX_NAME <> 'PRIMARY' "
+                + (filterDb.isEmpty()
+                ? "AND OBJECT_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') "
+                : "AND OBJECT_SCHEMA = ? ")
+                + "LIMIT 500";
+        try (PreparedStatement ps = conn.prepareStatement(usageSql)) {
+            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+            if (!filterDb.isEmpty()) ps.setString(1, filterDb);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String db = safeString(rs.getString(1));
+                    String tbl = safeString(rs.getString(2));
+                    String idx = safeString(rs.getString(3));
+                    String key = (db + "." + tbl + "." + idx).toLowerCase(Locale.ROOT);
+                    indexUsages.add(new IndexUsageMetric(
+                            db, tbl, idx,
+                            rs.getLong(4),
+                            rs.getLong(5),
+                            rs.getLong(6),
+                            0L,
+                            uniqueOrPrimaryKeys.contains(key)));
+                }
+            }
+        } catch (Exception e) {
+            log.debug("采集 MySQL performance_schema 索引命中统计跳过: {}", e.getMessage());
+        }
+    }
+
+    private void collectPostgresStorageAndIndexMetrics(Connection conn,
+                                                       String filterSchema,
+                                                       List<TableStorageMetric> tableMetrics,
+                                                       List<IndexUsageMetric> indexUsages,
+                                                       List<IndexDefinitionMeta> indexDefs) throws Exception {
+        // 1. pg_stat_user_tables + pg_relation_size / pg_indexes_size
+        String tblSql = "SELECT s.schemaname, s.relname, COALESCE(s.n_live_tup, 0), COALESCE(s.n_dead_tup, 0), "
+                + "COALESCE(pg_relation_size(s.relid), 0), COALESCE(pg_indexes_size(s.relid), 0) "
+                + "FROM pg_stat_user_tables s "
+                + (filterSchema.isEmpty() ? "" : "WHERE s.schemaname = ? ")
+                + "ORDER BY pg_total_relation_size(s.relid) DESC LIMIT 300";
+        try (PreparedStatement ps = conn.prepareStatement(tblSql)) {
+            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+            if (!filterSchema.isEmpty()) ps.setString(1, filterSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    long live = rs.getLong(3);
+                    long dead = rs.getLong(4);
+                    tableMetrics.add(new TableStorageMetric(
+                            safeString(rs.getString(1)),
+                            safeString(rs.getString(2)),
+                            "heap",
+                            live,
+                            rs.getLong(5),
+                            rs.getLong(6),
+                            0L,
+                            live,
+                            dead,
+                            null));
+                }
+            }
+        }
+
+        // 2. pg_stat_user_indexes -> idx_scan = 0 零命中索引
+        String idxUsageSql = "SELECT s.schemaname, s.relname, s.indexrelname, COALESCE(s.idx_scan, 0), "
+                + "COALESCE(s.idx_tup_read, 0), COALESCE(pg_relation_size(s.indexrelid), 0), "
+                + "COALESCE(i.indisprimary, false), COALESCE(i.indisunique, false) "
+                + "FROM pg_stat_user_indexes s JOIN pg_index i ON s.indexrelid = i.indexrelid "
+                + (filterSchema.isEmpty() ? "" : "WHERE s.schemaname = ? ")
+                + "ORDER BY pg_relation_size(s.indexrelid) DESC LIMIT 500";
+        try (PreparedStatement ps = conn.prepareStatement(idxUsageSql)) {
+            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+            if (!filterSchema.isEmpty()) ps.setString(1, filterSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    boolean isPriOrUniq = rs.getBoolean(7) || rs.getBoolean(8);
+                    indexUsages.add(new IndexUsageMetric(
+                            safeString(rs.getString(1)),
+                            safeString(rs.getString(2)),
+                            safeString(rs.getString(3)),
+                            rs.getLong(4),
+                            rs.getLong(5),
+                            0L,
+                            rs.getLong(6),
+                            isPriOrUniq));
+                }
+            }
+        } catch (Exception e) {
+            log.debug("采集 PostgreSQL pg_stat_user_indexes 跳过: {}", e.getMessage());
+        }
+
+        // 3. pg_index + pg_attribute 索引列定义（用于左前缀冗余检测）
+        String defSql = "SELECT ns.nspname, t.relname, idx.relname, i.indisunique, i.indisprimary, "
+                + "array_to_string(array_agg(a.attname ORDER BY ord.n), ',') AS cols "
+                + "FROM pg_index i "
+                + "JOIN pg_class t ON t.oid = i.indrelid "
+                + "JOIN pg_class idx ON idx.oid = i.indexrelid "
+                + "JOIN pg_namespace ns ON ns.oid = t.relnamespace "
+                + "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS ord(attnum, n) ON TRUE "
+                + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ord.attnum "
+                + "WHERE ns.nspname NOT IN ('pg_catalog', 'information_schema') "
+                + (filterSchema.isEmpty() ? "" : "AND ns.nspname = ? ")
+                + "GROUP BY ns.nspname, t.relname, idx.relname, i.indisunique, i.indisprimary LIMIT 500";
+        try (PreparedStatement ps = conn.prepareStatement(defSql)) {
+            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
+            if (!filterSchema.isEmpty()) ps.setString(1, filterSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String colsCsv = safeString(rs.getString(6));
+                    List<String> cols = colsCsv.isEmpty() ? Collections.emptyList()
+                            : Arrays.stream(colsCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+                    indexDefs.add(new IndexDefinitionMeta(
+                            safeString(rs.getString(1)),
+                            safeString(rs.getString(2)),
+                            safeString(rs.getString(3)),
+                            rs.getBoolean(4),
+                            rs.getBoolean(5),
+                            cols));
+                }
+            }
+        } catch (Exception e) {
+            log.debug("采集 PostgreSQL 索引列清单跳过: {}", e.getMessage());
+        }
+    }
+
+    private static double bytesToMb(long bytes) {
+        return round2(Math.max(0L, bytes) / (1024.0d * 1024.0d));
     }
 
     // =========================================================================

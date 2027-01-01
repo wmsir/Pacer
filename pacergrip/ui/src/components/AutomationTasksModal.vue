@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import {
+  automationCatchUpMissedRuns,
   automationDeleteTask,
   automationListLogs,
   automationListTasks,
@@ -13,6 +14,7 @@ import {
   pickSaveFilePath,
   pickSaveSqlDumpPath,
   pickSqlScriptFile,
+  type AutomationCatchUpResultDto,
   type AutomationRunLogDto,
   type AutomationTaskDto,
   type ConnectionProfile,
@@ -89,6 +91,57 @@ const logsLoading = ref(false);
 const logScope = ref<'selected' | 'all'>('selected');
 const testingWebhook = ref(false);
 const webhookTestResult = ref<WebhookTestResultDto | null>(null);
+
+// Tray Daemon Silent Resident Toggle & Missed-Schedule Catch-Up
+const TRAY_DAEMON_LS_KEY = 'pacer.automation.trayDaemonSilent';
+const trayDaemonSilent = ref<boolean>(
+  typeof localStorage !== 'undefined' && localStorage.getItem(TRAY_DAEMON_LS_KEY) === '1',
+);
+const catchUpPolicy = ref<'run_latest_once' | 'skip'>('run_latest_once');
+const catchUpBusy = ref(false);
+const catchUpResult = ref<AutomationCatchUpResultDto | null>(null);
+
+function toggleTrayDaemonSilent() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(TRAY_DAEMON_LS_KEY, trayDaemonSilent.value ? '1' : '0');
+    }
+  } catch {
+    // ignore
+  }
+  emit(
+    'notify',
+    trayDaemonSilent.value
+      ? '已开启托盘静默常驻守护：关闭主窗口时将在系统托盘静默运行 Cron 定时任务'
+      : '已关闭托盘静默常驻守护',
+  );
+}
+
+async function runMissedCatchUp(dryRun: boolean) {
+  catchUpBusy.value = true;
+  errorMsg.value = '';
+  try {
+    const res = await automationCatchUpMissedRuns({
+      nowEpochMs: Date.now(),
+      policy: catchUpPolicy.value,
+      dryRun,
+    });
+    catchUpResult.value = res;
+    if (!dryRun) {
+      await loadTasks();
+    }
+    emit(
+      'notify',
+      dryRun
+        ? `错失计划预检完成：扫描 ${res.checkedTasks} 项，发现 ${res.missedTasks} 项错失`
+        : `错失计划补跑完成：执行 ${res.executedCount} 项任务（${res.summary}）`,
+    );
+  } catch (err) {
+    errorMsg.value = `错失计划补跑检查失败：${String(err)}`;
+  } finally {
+    catchUpBusy.value = false;
+  }
+}
 
 const WEBHOOK_KIND_OPTIONS: Array<{
   value: NonNullable<AutomationTaskDto['webhookKind']>;
@@ -909,6 +962,55 @@ watch(
                 </label>
               </div>
             </template>
+          </div>
+
+          <!-- Tray Daemon & Missed Schedule Catch-Up Card -->
+          <div class="auto-card">
+            <div class="auto-card-head">
+              <strong>托盘静默常驻与错失计划补跑检查</strong>
+              <label class="commercial-check" title="开启后主窗口最小化/隐藏时在系统托盘静默维持定时调度">
+                <input v-model="trayDaemonSilent" type="checkbox" @change="toggleTrayDaemonSilent" />
+                <span>{{ trayDaemonSilent ? '托盘静默常驻已开启' : '启用托盘静默常驻守护' }}</span>
+              </label>
+            </div>
+            <div class="auto-inline-row" style="flex-wrap: wrap">
+              <span class="auto-muted">休眠/离线唤醒补跑策略:</span>
+              <select v-model="catchUpPolicy" class="field" style="width: 175px">
+                <option value="run_latest_once">补跑最近一次 (run_latest_once)</option>
+                <option value="skip">跳过历史错失 (skip)</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="catchUpBusy"
+                @click="runMissedCatchUp(true)"
+              >
+                {{ catchUpBusy ? '检查中...' : '预检错失任务' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="catchUpBusy"
+                @click="runMissedCatchUp(false)"
+              >
+                立即补跑错失计划
+              </button>
+            </div>
+            <div v-if="catchUpResult" class="auto-catchup-summary">
+              <div class="auto-muted" style="margin-bottom: 4px">
+                {{ catchUpResult.summary }}（已检 {{ catchUpResult.checkedTasks }} · 错失 {{ catchUpResult.missedTasks }} · 执行 {{ catchUpResult.executedCount }}）
+              </div>
+              <div
+                v-for="entry in catchUpResult.entries"
+                :key="entry.taskId"
+                class="auto-log-row"
+              >
+                <span class="pill pill-neutral">{{ entry.taskName }}</span>
+                <span class="mono auto-muted">{{ entry.cronExpr }}</span>
+                <span class="auto-muted">错失 {{ entry.missedSlots }} 次</span>
+                <span class="auto-log-msg">{{ entry.actionTaken }}</span>
+              </div>
+            </div>
           </div>
 
           <!-- Webhook Alert Settings -->

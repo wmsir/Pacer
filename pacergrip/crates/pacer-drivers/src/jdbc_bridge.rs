@@ -26,6 +26,7 @@ use crate::ssh_tunnel::{open_ssh_tunnel, SshTunnelHandle};
 use crate::{build_connection_init_stmts, validate_explain_sql};
 
 const BRIDGE_JAVA_SOURCE: &str = include_str!("PacerJdbcBridge.java");
+const PRECOMPILED_BRIDGE_JAR: &[u8] = include_bytes!("PacerJdbcBridge.jar");
 const BRIDGE_CACHE_SUBDIR: &str = ".bridge-cache";
 const BRIDGE_MAIN_CLASS: &str = "PacerJdbcBridge";
 
@@ -34,7 +35,10 @@ static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn bridge_source_hash_prefix() -> String {
     use std::fmt::Write as _;
-    let digest = Sha256::digest(BRIDGE_JAVA_SOURCE.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(BRIDGE_JAVA_SOURCE.as_bytes());
+    hasher.update(PRECOMPILED_BRIDGE_JAR);
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
         let _ = write!(hex, "{b:02x}");
@@ -48,13 +52,87 @@ pub(crate) fn bridge_cache_dir(drivers_dir: &Path) -> PathBuf {
         .join(bridge_source_hash_prefix())
 }
 
+pub(crate) fn has_precompiled_bridge() -> bool {
+    PRECOMPILED_BRIDGE_JAR.len() >= 4 && PRECOMPILED_BRIDGE_JAR[..4] == [0x50, 0x4B, 0x03, 0x04]
+}
+
 pub(crate) fn is_bridge_compiled(drivers_dir: &Path) -> bool {
     bridge_cache_dir(drivers_dir)
         .join(format!("{BRIDGE_MAIN_CLASS}.class"))
         .is_file()
 }
 
-/// Ensures `PacerJdbcBridge.class` is compiled and cached under `<drivers_dir>/.bridge-cache/<hash>/`.
+fn extract_precompiled_bridge_to(cache_dir: &Path) -> CoreResult<usize> {
+    let cursor = std::io::Cursor::new(PRECOMPILED_BRIDGE_JAR);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| {
+        CoreError::ExecutionFailed(format!("读取内置预编译 JDBC 桥接包失败: {e}"))
+    })?;
+    std::fs::create_dir_all(cache_dir).map_err(|e| {
+        CoreError::Transport(format!("创建桥接缓存目录失败: {e}"))
+    })?;
+
+    let mut extracted = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| {
+            CoreError::ExecutionFailed(format!("读取预编译 JDBC 桥接条目失败: {e}"))
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().replace('\\', "/");
+        if !name.ends_with(".class")
+            || name.starts_with('/')
+            || name.contains("..")
+            || name.contains('\0')
+            || name.contains(':')
+        {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
+        entry.read_to_end(&mut buf).map_err(|e| {
+            CoreError::Transport(format!("解压预编译 JDBC 字节码失败 ({name}): {e}"))
+        })?;
+        let dst_p = cache_dir.join(&name);
+        if let Some(parent) = dst_p.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CoreError::Transport(format!("创建桥接字节码子目录失败: {e}"))
+            })?;
+        }
+        let fname = dst_p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "bridge.class".to_string());
+        let tmp_dst = dst_p
+            .parent()
+            .unwrap_or(cache_dir)
+            .join(format!(".{fname}.{}.tmp", Uuid::new_v4()));
+        std::fs::write(&tmp_dst, &buf).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_dst);
+            CoreError::Transport(format!("写入桥接字节码临时文件失败: {e}"))
+        })?;
+        if let Err(err) = std::fs::rename(&tmp_dst, &dst_p) {
+            let _ = std::fs::remove_file(&tmp_dst);
+            if !dst_p.is_file() {
+                return Err(CoreError::Transport(format!(
+                    "原子落盘桥接字节码失败 ({name}): {err}"
+                )));
+            }
+        }
+        extracted += 1;
+    }
+
+    let main_class_file = cache_dir.join(format!("{BRIDGE_MAIN_CLASS}.class"));
+    if extracted == 0 || !main_class_file.is_file() {
+        return Err(CoreError::ExecutionFailed(
+            "内置预编译 JDBC 桥接包缺少主类字节码".to_string(),
+        ));
+    }
+    Ok(extracted)
+}
+
+/// Ensures `PacerJdbcBridge.class` is ready under `<drivers_dir>/.bridge-cache/<hash>/`.
+/// Extracts embedded Java 11 precompiled bytecode directly (Zero-JDK, JRE-only compatible!),
+/// falling back to `javac_bin` only when extraction fails.
 pub(crate) fn ensure_bridge_compiled(
     drivers_dir: &Path,
     javac_bin: Option<&Path>,
@@ -73,9 +151,13 @@ pub(crate) fn ensure_bridge_compiled(
         return Ok(cache_dir);
     }
 
+    if has_precompiled_bridge() && extract_precompiled_bridge_to(&cache_dir).is_ok() {
+        return Ok(cache_dir);
+    }
+
     let javac = javac_bin.ok_or_else(|| {
         CoreError::Unsupported(
-            "首次启用本地 JDBC 桥接需要本地 JDK 编译器 (javac)，请安装 JDK 11+ 或在「本地驱动目录」中指定 JDK 安装路径"
+            "预编译本地 JDBC 桥接解压失败，且未检测到本地 JDK 编译器 (javac)，请检查目录写权限或指定 JDK 11+ 目录"
                 .to_string(),
         )
     })?;
@@ -501,6 +583,10 @@ pub fn resolve_effective_jdbc_url(config: &DirectConfig) -> CoreResult<String> {
 
     let url = match &config.db_type {
         DbEngineType::MySql | DbEngineType::TiDb => match db {
+            Some(d) => format!("jdbc:mysql://{host}:{port}/{d}"),
+            None => format!("jdbc:mysql://{host}:{port}"),
+        },
+        other if other.is_mpp_olap_engine() => match db {
             Some(d) => format!("jdbc:mysql://{host}:{port}/{d}"),
             None => format!("jdbc:mysql://{host}:{port}"),
         },
@@ -1455,6 +1541,45 @@ pub async fn test_local_jdbc_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ensure_bridge_compiled_zero_jdk_extracts_valid_java11_bytecode() {
+        let tmp_dir = std::env::temp_dir().join(format!("pacer_zero_jdk_bridge_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cache_dir = ensure_bridge_compiled(&tmp_dir, None)
+            .expect("ensure_bridge_compiled must succeed without javac");
+        let main_class = cache_dir.join("PacerJdbcBridge.class");
+        assert!(main_class.is_file(), "PacerJdbcBridge.class must exist");
+        assert!(is_bridge_compiled(&tmp_dir));
+
+        let bytes = std::fs::read(&main_class).unwrap();
+        assert!(bytes.len() > 16, "class file must be non-empty");
+        assert_eq!(&bytes[0..4], &[0xCA, 0xFE, 0xBA, 0xBE], "invalid JVM magic");
+        let major_version = u16::from_be_bytes([bytes[6], bytes[7]]);
+        assert_eq!(major_version, 55, "expected Java 11 bytecode (major version 55)");
+
+        let class_count = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext == "class")
+            })
+            .count();
+        assert!(
+            class_count >= 5,
+            "expected at least 5 extracted bridge .class files, got {class_count}"
+        );
+
+        // Idempotent second call returns identical cache directory cleanly
+        let cache_dir2 = ensure_bridge_compiled(&tmp_dir, None).unwrap();
+        assert_eq!(cache_dir, cache_dir2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 
     #[test]
     fn test_rewrite_jdbc_url_host_port_across_engines() {

@@ -47,11 +47,26 @@ typedef GovInspectionGenerator = Future<MobileInspectionReportItem> Function(
 typedef GovDriftRecordsLoader = Future<List<MobileDriftAlertItem>> Function({
   int limit,
 });
+typedef GovCdcPipelinesLoader = Future<List<MobileCdcPipelineItem>> Function({
+  int? instanceId,
+});
+typedef GovOpsActionCardsLoader = Future<List<MobileOpsActionCard>> Function();
+typedef GovOpsActionCardExecutor = Future<OpsActionExecutionResult> Function(
+  int cardId,
+  Map<String, dynamic> params,
+);
+typedef GovAiRcaDiagnoser = Future<AiRcaSummary> Function({
+  required int instanceId,
+  String? dbName,
+  String? sql,
+  String? question,
+});
 
-/// 3 合 1 移动端治理与应急台：
+/// 4 合 1 移动端治理与应急台：
 /// - Tab 1: 授权与导出审批（临时库表查询权限 + 异步数据导出工单）
 /// - Tab 2: 受控脱敏应急点查（单条只读 SELECT · 强制 LIMIT <= 20 · 卡片流动态脱敏展示）
 /// - Tab 3: 巡检与漂移告警（实例健康评分巡检 + OUT_OF_BAND_UNAUTHORIZED 计划外漂移高危告警）
+/// - Tab 4: CDC 延迟告警 · 运营零 SQL 快捷卡片 · AI 排障根因摘要
 class GovernanceGuardScreen extends StatefulWidget {
   final int initialTabIndex;
   final int? initialInstanceId;
@@ -68,6 +83,10 @@ class GovernanceGuardScreen extends StatefulWidget {
   final GovInspectionReportsLoader? inspectionReportsLoader;
   final GovInspectionGenerator? inspectionGenerator;
   final GovDriftRecordsLoader? driftRecordsLoader;
+  final GovCdcPipelinesLoader? cdcPipelinesLoader;
+  final GovOpsActionCardsLoader? opsActionCardsLoader;
+  final GovOpsActionCardExecutor? opsActionCardExecutor;
+  final GovAiRcaDiagnoser? aiRcaDiagnoser;
 
   const GovernanceGuardScreen({
     super.key,
@@ -86,6 +105,10 @@ class GovernanceGuardScreen extends StatefulWidget {
     this.inspectionReportsLoader,
     this.inspectionGenerator,
     this.driftRecordsLoader,
+    this.cdcPipelinesLoader,
+    this.opsActionCardsLoader,
+    this.opsActionCardExecutor,
+    this.aiRcaDiagnoser,
   });
 
   @override
@@ -131,16 +154,37 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   String? _healthError;
   bool _onlyUnauthorizedDrift = false;
 
+  // Tab 4: CDC 延迟告警 · 运营零 SQL 快捷卡片 · AI 排障根因摘要
+  List<MobileCdcPipelineItem> _cdcPipelines = [];
+  List<MobileOpsActionCard> _opsActionCards = [];
+  bool _loadingOpsAndCdc = false;
+  bool _opsAndCdcLoadedOnce = false;
+  String? _opsAndCdcError;
+  bool _onlyCdcAlerts = false;
+  final TextEditingController _aiRcaInputCtrl = TextEditingController();
+  bool _runningAiRca = false;
+  String? _aiRcaError;
+  AiRcaSummary? _aiRcaSummary;
+  OpsActionExecutionResult? _lastOpsCardResult;
+  String? _lastOpsCardTitle;
+
   @override
   void initState() {
     super.initState();
     _tabController = TabController(
-      length: 3,
+      length: 4,
       vsync: this,
-      initialIndex: widget.initialTabIndex.clamp(0, 2),
+      initialIndex: widget.initialTabIndex.clamp(0, 3),
     );
+    _tabController.addListener(_onTabChanged);
     LocaleController.instance.addListener(_onLocaleChanged);
     _bootstrap();
+  }
+
+  void _onTabChanged() {
+    if (_tabController.index == 3 && !_opsAndCdcLoadedOnce && !_loadingOpsAndCdc) {
+      _loadOpsAndCdc();
+    }
   }
 
   void _onLocaleChanged() {
@@ -149,6 +193,7 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
 
   @override
   void dispose() {
+    _tabController.removeListener(_onTabChanged);
     LocaleController.instance.removeListener(_onLocaleChanged);
     _tabController.dispose();
     _dbCtrl.dispose();
@@ -156,15 +201,22 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     _keyColCtrl.dispose();
     _keyValCtrl.dispose();
     _rawSqlCtrl.dispose();
+    _aiRcaInputCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _bootstrap() async {
-    await Future.wait([
+    final tasks = <Future<void>>[
       _loadInstances(),
       _loadApprovals(),
       _loadInspectionAndDrift(),
-    ]);
+    ];
+    if (widget.initialTabIndex == 3 ||
+        widget.cdcPipelinesLoader != null ||
+        widget.opsActionCardsLoader != null) {
+      tasks.add(_loadOpsAndCdc());
+    }
+    await Future.wait(tasks);
   }
 
   Future<void> _loadInstances() async {
@@ -301,6 +353,119 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     }
   }
 
+  Future<void> _loadOpsAndCdc() async {
+    setState(() {
+      _loadingOpsAndCdc = true;
+      _opsAndCdcLoadedOnce = true;
+      _opsAndCdcError = null;
+    });
+    try {
+      final cdcLoader = widget.cdcPipelinesLoader ??
+          ({int? instanceId}) =>
+              ApiService().fetchCdcPipelines(instanceId: instanceId);
+      final cardsLoader = widget.opsActionCardsLoader ??
+          () => ApiService().fetchOpsActionCards();
+      final results = await Future.wait([
+        cdcLoader(),
+        cardsLoader(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _cdcPipelines = results[0] as List<MobileCdcPipelineItem>;
+        _opsActionCards = results[1] as List<MobileOpsActionCard>;
+        _loadingOpsAndCdc = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingOpsAndCdc = false;
+        _opsAndCdcError = '拉取 CDC 链路与运营快捷卡片失败：$e';
+      });
+    }
+  }
+
+  Future<void> _handleRunOpsActionCard(MobileOpsActionCard card) async {
+    final params = await showDialog<Map<String, dynamic>>(
+      context: context,
+      builder: (_) => _OpsActionCardRunDialog(card: card),
+    );
+    if (!mounted || params == null) return;
+
+    try {
+      final executor =
+          widget.opsActionCardExecutor ?? ApiService().executeOpsActionCard;
+      final res = await executor(card.id, params);
+      if (!mounted) return;
+      setState(() {
+        _lastOpsCardTitle = card.title;
+        _lastOpsCardResult = res;
+      });
+      final toast = res.createdApprovalTicket
+          ? '已提交受审单行订正工单 ${res.ticketNo ?? '#${res.ticketId ?? ''}'}'
+          : (res.message.isNotEmpty
+              ? res.message
+              : '快捷卡片执行完成，返回 ${res.rows.length} 条记录');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(toast),
+          backgroundColor: res.success ? PacerTheme.riskLow : PacerTheme.riskHigh,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('执行运营快捷卡片失败：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    }
+  }
+
+  Future<void> _handleRunAiRca() async {
+    final instanceId = _selectedInstanceId;
+    if (instanceId == null || _runningAiRca) {
+      setState(() => _aiRcaError = '请先选择目标数据库实例');
+      return;
+    }
+
+    final rawInput = _aiRcaInputCtrl.text.trim();
+    final upper = rawInput.toUpperCase();
+    final looksLikeSql = upper.startsWith('SELECT') ||
+        upper.startsWith('UPDATE') ||
+        upper.startsWith('DELETE') ||
+        upper.startsWith('WITH') ||
+        upper.startsWith('ALTER');
+
+    setState(() {
+      _runningAiRca = true;
+      _aiRcaError = null;
+    });
+
+    try {
+      final diagnoser = widget.aiRcaDiagnoser ?? ApiService().runAiRcaDiagnosis;
+      final summary = await diagnoser(
+        instanceId: instanceId,
+        dbName: _dbCtrl.text.trim().isNotEmpty ? _dbCtrl.text.trim() : null,
+        sql: looksLikeSql ? rawInput : null,
+        question: looksLikeSql
+            ? '请针对该 SQL 结合实时慢查询、锁等待与索引元数据输出根因摘要'
+            : (rawInput.isNotEmpty ? rawInput : '请对该实例执行只读巡检与根因排障'),
+      );
+      if (!mounted) return;
+      setState(() {
+        _aiRcaSummary = summary;
+        _runningAiRca = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _runningAiRca = false;
+        _aiRcaError = 'AI 排障根因诊断失败：$e';
+      });
+    }
+  }
+
   Future<void> _refreshCurrentTab() async {
     switch (_tabController.index) {
       case 0:
@@ -313,8 +478,11 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
           await _loadInstances();
         }
         break;
-      default:
+      case 2:
         await _loadInspectionAndDrift();
+        break;
+      default:
+        await _loadOpsAndCdc();
         break;
     }
   }
@@ -584,6 +752,8 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   int get _unauthorizedDriftCount =>
       _driftRecords.where((d) => d.isOutOfBandUnauthorized).length;
 
+  int get _cdcAlertCount => _cdcPipelines.where((p) => p.hasAlert).length;
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -607,6 +777,8 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
         ],
         bottom: TabBar(
           controller: _tabController,
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
           labelColor: cs.primary,
           unselectedLabelColor: subtleText,
           indicatorColor: cs.primary,
@@ -637,6 +809,16 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
               ),
               text: appTr('govTabInspection'),
             ),
+            Tab(
+              key: const Key('gov_tab_ops_ai'),
+              icon: Badge(
+                isLabelVisible: _cdcAlertCount > 0,
+                label: Text('$_cdcAlertCount'),
+                backgroundColor: PacerTheme.riskHigh,
+                child: const Icon(Icons.auto_awesome_outlined, size: 18),
+              ),
+              text: appTr('govTabOpsAi'),
+            ),
           ],
         ),
       ),
@@ -646,6 +828,7 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
           _buildApprovalsTab(context, isDark, subtleText, borderColor),
           _buildEmergencyLookupTab(context, isDark, subtleText, borderColor),
           _buildInspectionAndDriftTab(context, isDark, subtleText, borderColor),
+          _buildCdcOpsAndAiRcaTab(context, isDark, subtleText, borderColor),
         ],
       ),
     );
@@ -2287,6 +2470,774 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   }
 
   // =========================================================================
+  // Tab 4: CDC 同步链路延迟告警 · 运营零 SQL 快捷卡片 · AI 排障根因摘要
+  // =========================================================================
+
+  Widget _buildCdcOpsAndAiRcaTab(
+    BuildContext context,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final visiblePipelines = _onlyCdcAlerts
+        ? _cdcPipelines.where((p) => p.hasAlert).toList()
+        : _cdcPipelines;
+
+    return RefreshIndicator(
+      onRefresh: _loadOpsAndCdc,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            children: [
+              _buildMetricPill(
+                'CDC 延迟告警',
+                '$_cdcAlertCount',
+                _cdcAlertCount > 0 ? PacerTheme.riskHigh : PacerTheme.riskLow,
+                isDark,
+              ),
+              const SizedBox(width: 8),
+              _buildMetricPill(
+                '同步链路数',
+                '${_cdcPipelines.length}',
+                PacerTheme.primaryBlue,
+                isDark,
+              ),
+              const SizedBox(width: 8),
+              _buildMetricPill(
+                '零 SQL 卡片',
+                '${_opsActionCards.length}',
+                PacerTheme.accentCyan,
+                isDark,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+
+          if (_loadingOpsAndCdc)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 32),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_opsAndCdcError != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 14),
+              child: _buildErrorBox(
+                _opsAndCdcError!,
+                onRetry: _loadOpsAndCdc,
+                isDark: isDark,
+              ),
+            )
+          else ...[
+            // Section 1: CDC 同步链路延迟告警
+            Row(
+              children: [
+                Expanded(
+                  child: _buildSectionHeader(
+                    icon: Icons.sync_problem_outlined,
+                    title: appTr('govCdcSectionTitle'),
+                    count: visiblePipelines.length,
+                    color: _cdcAlertCount > 0
+                        ? PacerTheme.riskHigh
+                        : PacerTheme.primaryBlue,
+                  ),
+                ),
+                ChoiceChip(
+                  key: const Key('gov_cdc_filter_alerts'),
+                  label: Text(
+                    appTr('govCdcOnlyAlerts'),
+                    style: const TextStyle(fontSize: 11.5),
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  selected: _onlyCdcAlerts,
+                  onSelected: (v) => setState(() => _onlyCdcAlerts = v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (visiblePipelines.isEmpty)
+              _buildEmptyBox(
+                icon: Icons.sync_alt_outlined,
+                title: appTr('govCdcEmpty'),
+                subtitle: '下拉刷新同步实时 CDC 链路位点与延迟指标',
+                borderColor: borderColor,
+                subtleText: subtleText,
+              )
+            else
+              ...visiblePipelines.map(
+                (pipe) => _buildCdcPipelineCard(
+                  context,
+                  pipe,
+                  isDark,
+                  subtleText,
+                  borderColor,
+                ),
+              ),
+            const SizedBox(height: 16),
+
+            // Section 2: 运营零 SQL 快捷卡片
+            _buildSectionHeader(
+              icon: Icons.bolt_outlined,
+              title: appTr('govOpsCardsSectionTitle'),
+              count: _opsActionCards.length,
+              color: PacerTheme.accentCyan,
+            ),
+            const SizedBox(height: 8),
+            if (_opsActionCards.isEmpty)
+              _buildEmptyBox(
+                icon: Icons.view_carousel_outlined,
+                title: appTr('govOpsCardsEmpty'),
+                subtitle: '管理员配置参数化运营卡片后，可在此零 SQL 一键填参执行',
+                borderColor: borderColor,
+                subtleText: subtleText,
+              )
+            else
+              ..._opsActionCards.map(
+                (card) => _buildOpsActionCardTile(
+                  context,
+                  card,
+                  isDark,
+                  subtleText,
+                  borderColor,
+                ),
+              ),
+
+            if (_lastOpsCardResult != null) ...[
+              const SizedBox(height: 8),
+              _buildOpsCardResultPanel(
+                context,
+                _lastOpsCardTitle ?? '快捷卡片结果',
+                _lastOpsCardResult!,
+                isDark,
+                subtleText,
+                borderColor,
+              ),
+            ],
+            const SizedBox(height: 16),
+          ],
+
+          // Section 3: AI 排障根因摘要
+          _buildSectionHeader(
+            icon: Icons.psychology_alt_outlined,
+            title: appTr('govAiRcaSectionTitle'),
+            count: _aiRcaSummary == null ? 0 : _aiRcaSummary!.rootCauses.length,
+            color: PacerTheme.primaryBlue,
+          ),
+          const SizedBox(height: 8),
+          Card(
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: borderColor),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildInstanceDropdown(
+                    key: const Key('gov_ai_rca_instance_selector'),
+                    subtleText: subtleText,
+                    onSelected: (newId) =>
+                        setState(() => _selectedInstanceId = newId),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: const Key('gov_ai_rca_input'),
+                    controller: _aiRcaInputCtrl,
+                    maxLines: 3,
+                    style: TextStyle(fontSize: 12.5, color: cs.onSurface),
+                    decoration: InputDecoration(
+                      labelText: appTr('govAiRcaSectionTitle'),
+                      hintText: appTr('govAiRcaInputHint'),
+                      hintStyle: const TextStyle(fontSize: 12),
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      key: const Key('gov_ai_rca_run_btn'),
+                      onPressed:
+                          (_selectedInstanceId == null || _runningAiRca)
+                              ? null
+                              : _handleRunAiRca,
+                      icon: _runningAiRca
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.auto_awesome, size: 18),
+                      label: Text(
+                        _runningAiRca
+                            ? '正在采集只读取证链路并生成根因摘要...'
+                            : appTr('govAiRcaRun'),
+                      ),
+                    ),
+                  ),
+                  if (_aiRcaError != null) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      _aiRcaError!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: PacerTheme.riskHigh,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          if (_aiRcaSummary != null) ...[
+            const SizedBox(height: 12),
+            _buildAiRcaSummaryCard(
+              context,
+              _aiRcaSummary!,
+              isDark,
+              subtleText,
+              borderColor,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCdcPipelineCard(
+    BuildContext context,
+    MobileCdcPipelineItem pipe,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final lagColor = pipe.hasAlert
+        ? PacerTheme.riskHigh
+        : (pipe.isWarningLag ? PacerTheme.riskMedium : PacerTheme.riskLow);
+
+    return Card(
+      key: Key('gov_cdc_card_${pipe.id}'),
+      margin: const EdgeInsets.only(bottom: 10),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: pipe.hasAlert
+              ? PacerTheme.riskHigh.withValues(alpha: 0.7)
+              : borderColor,
+          width: pipe.hasAlert ? 1.5 : 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    pipe.pipelineName,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                      color: cs.onSurface,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _buildTagChip(pipe.formattedLag, lagColor, monospace: true),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '${pipe.sourceInstanceName}/${pipe.sourceDbName}  →  ${pipe.targetInstanceName}/${pipe.targetDbName}',
+              style: TextStyle(fontSize: 12, color: subtleText),
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _buildTagChip(pipe.statusLabel, lagColor),
+                _buildTagChip('已同步 ${pipe.rowsSynced} 行', PacerTheme.primaryBlue),
+                _buildTagChip(
+                  '校验 ${pipe.checksumStatus}',
+                  pipe.isChecksumMismatch
+                      ? PacerTheme.riskHigh
+                      : PacerTheme.accentCyan,
+                ),
+                if (pipe.checkpointPos.isNotEmpty)
+                  _buildTagChip(
+                    pipe.checkpointPos,
+                    subtleText,
+                    monospace: true,
+                  ),
+              ],
+            ),
+            if (pipe.lastError != null && pipe.lastError!.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: PacerTheme.riskHigh.withValues(alpha: isDark ? 0.2 : 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  pipe.lastError!.trim(),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: PacerTheme.riskHigh,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOpsActionCardTile(
+    BuildContext context,
+    MobileOpsActionCard card,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final kindColor =
+        card.isApprovedPatch ? PacerTheme.riskMedium : PacerTheme.accentCyan;
+
+    return Card(
+      key: Key('gov_ops_card_${card.id}'),
+      margin: const EdgeInsets.only(bottom: 10),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: borderColor),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    card.title,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.bold,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                _buildTagChip(card.actionKindLabel, kindColor),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                _buildTagChip(card.cardCode, PacerTheme.primaryBlue, monospace: true),
+                _buildTagChip(card.dbName, subtleText, monospace: true),
+                _buildTagChip('${card.formFields.length} 个参数', subtleText),
+                _buildTagChip('已执行 ${card.runCount} 次', PacerTheme.riskLow),
+              ],
+            ),
+            if (card.description.trim().isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                card.description.trim(),
+                style: TextStyle(fontSize: 12, color: subtleText, height: 1.35),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerRight,
+              child: ElevatedButton.icon(
+                key: Key('gov_ops_card_run_${card.id}'),
+                style: ElevatedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                ),
+                onPressed: () => _handleRunOpsActionCard(card),
+                icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                label: Text(
+                  appTr('govOpsCardsRun'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOpsCardResultPanel(
+    BuildContext context,
+    String title,
+    OpsActionExecutionResult result,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      key: const Key('gov_ops_card_result_panel'),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: PacerTheme.riskLow.withValues(alpha: 0.55)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.check_circle_outline,
+                  size: 18,
+                  color: PacerTheme.riskLow,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '执行结果 · $title',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                if (result.durationMs > 0)
+                  Text(
+                    '${result.durationMs} ms',
+                    style: TextStyle(fontSize: 11, color: subtleText),
+                  ),
+              ],
+            ),
+            if (result.createdApprovalTicket) ...[
+              const SizedBox(height: 8),
+              _buildTagChip(
+                '审批工单：${result.ticketNo ?? '#${result.ticketId}'}',
+                PacerTheme.primaryBlue,
+                monospace: true,
+              ),
+            ],
+            if (result.message.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                result.message,
+                style: TextStyle(fontSize: 12, color: cs.onSurface),
+              ),
+            ],
+            if (result.rows.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              ...result.rows.take(5).map((row) {
+                return Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: row.entries
+                        .map(
+                          (e) => Text(
+                            '${e.key}: ${e.value ?? 'NULL'}',
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 11.5,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                );
+              }),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAiRcaSummaryCard(
+    BuildContext context,
+    AiRcaSummary rca,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final sevColor = rca.isHighSeverity
+        ? PacerTheme.riskHigh
+        : (rca.severity == 'MEDIUM' ? PacerTheme.riskMedium : PacerTheme.riskLow);
+    final codeBg = isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
+
+    return Card(
+      key: const Key('gov_ai_rca_result_card'),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: sevColor.withValues(alpha: 0.55)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                _buildTagChip('风险等级 ${rca.severity}', sevColor),
+                _buildTagChip('置信度 ${rca.confidence}%', PacerTheme.primaryBlue),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              rca.summary,
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.bold,
+                color: cs.onSurface,
+                height: 1.4,
+              ),
+            ),
+            if (rca.rootCauses.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(
+                appTr('govAiRcaRootCauses'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              ...rca.rootCauses.map(
+                (cause) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.chevron_right, size: 16, color: sevColor),
+                      const SizedBox(width: 4),
+                      Expanded(
+                        child: Text(
+                          cause,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurface.withValues(alpha: 0.9),
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            if (rca.evidenceChain.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(
+                appTr('govAiRcaEvidence'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              ...rca.evidenceChain.map(
+                (ev) => Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: codeBg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        ev.tool.isNotEmpty ? '${ev.title} (${ev.tool})' : ev.title,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      if (ev.detail.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          ev.detail,
+                          style: TextStyle(fontSize: 11.5, color: subtleText),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            if (rca.recommendedIndexes.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(
+                appTr('govAiRcaIndexes'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 6),
+              ...rca.recommendedIndexes.map(
+                (idx) => Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: codeBg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              idx.ddl,
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 11.5,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: appTr('oncallCopyDdl'),
+                            icon: const Icon(Icons.copy_outlined, size: 15),
+                            onPressed: () =>
+                                _copyText(idx.ddl, '已复制 AI 推荐索引 DDL'),
+                          ),
+                        ],
+                      ),
+                      if (idx.reason.isNotEmpty)
+                        Text(
+                          idx.reason,
+                          style: TextStyle(fontSize: 11, color: subtleText),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            if (rca.rewrittenSql != null && rca.rewrittenSql!.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: codeBg,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          '推荐改写 SQL',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: subtleText,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: const Size(0, 26),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: () =>
+                              _copyText(rca.rewrittenSql!, '已复制改写 SQL'),
+                          icon: const Icon(Icons.copy_outlined, size: 13),
+                          label: const Text('复制', style: TextStyle(fontSize: 11)),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      rca.rewrittenSql!,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (rca.safetyChecks.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Text(
+                appTr('govAiRcaSafetyChecks'),
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: cs.onSurface,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: rca.safetyChecks
+                    .map((chk) => _buildTagChip(chk, PacerTheme.riskLow))
+                    .toList(),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // =========================================================================
   // 公共组件
   // =========================================================================
 
@@ -2649,6 +3600,158 @@ class _ApprovalCommentDialogState extends State<_ApprovalCommentDialog> {
             Navigator.of(context).pop(text);
           },
           child: Text(widget.approve ? appTr('approve') : appTr('reject')),
+        ),
+      ],
+    );
+  }
+}
+
+class _OpsActionCardRunDialog extends StatefulWidget {
+  final MobileOpsActionCard card;
+
+  const _OpsActionCardRunDialog({required this.card});
+
+  @override
+  State<_OpsActionCardRunDialog> createState() => _OpsActionCardRunDialogState();
+}
+
+class _OpsActionCardRunDialogState extends State<_OpsActionCardRunDialog> {
+  final Map<String, TextEditingController> _controllers = {};
+  final Map<String, String> _enumValues = {};
+  String? _validationError;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final field in widget.card.formFields) {
+      if (field.isEnum) {
+        _enumValues[field.name] = field.defaultValue.isNotEmpty &&
+                field.options.contains(field.defaultValue)
+            ? field.defaultValue
+            : field.options.first;
+      } else {
+        _controllers[field.name] =
+            TextEditingController(text: field.defaultValue);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final ctrl in _controllers.values) {
+      ctrl.dispose();
+    }
+    super.dispose();
+  }
+
+  void _submit() {
+    final params = <String, dynamic>{};
+    for (final field in widget.card.formFields) {
+      if (field.isEnum) {
+        params[field.name] = _enumValues[field.name] ?? '';
+        continue;
+      }
+      final raw = (_controllers[field.name]?.text ?? '').trim();
+      if (field.required && raw.isEmpty) {
+        setState(() => _validationError = '请填写必填参数：${field.label}');
+        return;
+      }
+      if (raw.isNotEmpty && field.isNumber) {
+        final numVal = num.tryParse(raw);
+        if (numVal == null) {
+          setState(() => _validationError = '参数 ${field.label} 必须为有效数字');
+          return;
+        }
+        params[field.name] = numVal;
+      } else {
+        params[field.name] = raw;
+      }
+    }
+    Navigator.of(context).pop(params);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      title: Text(
+        widget.card.title,
+        style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold),
+      ),
+      content: SizedBox(
+        width: 360,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (widget.card.description.isNotEmpty) ...[
+                Text(
+                  widget.card.description,
+                  style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                ),
+                const SizedBox(height: 12),
+              ],
+              ...widget.card.formFields.map((field) {
+                if (field.isEnum) {
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: DropdownButtonFormField<String>(
+                      key: Key('gov_ops_param_${field.name}'),
+                      value: _enumValues[field.name],
+                      decoration: InputDecoration(
+                        labelText: field.label,
+                        isDense: true,
+                      ),
+                      items: field.options
+                          .map((opt) => DropdownMenuItem(
+                                value: opt,
+                                child: Text(opt),
+                              ))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) {
+                          setState(() => _enumValues[field.name] = v);
+                        }
+                      },
+                    ),
+                  );
+                }
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: TextField(
+                    key: Key('gov_ops_param_${field.name}'),
+                    controller: _controllers[field.name],
+                    keyboardType:
+                        field.isNumber ? TextInputType.number : TextInputType.text,
+                    decoration: InputDecoration(
+                      labelText: field.required ? '${field.label} *' : field.label,
+                      hintText: field.placeholder.isNotEmpty
+                          ? field.placeholder
+                          : '请输入 ${field.label}',
+                      isDense: true,
+                    ),
+                  ),
+                );
+              }),
+              if (_validationError != null)
+                Text(
+                  _validationError!,
+                  style: const TextStyle(fontSize: 12, color: PacerTheme.riskHigh),
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(appTr('cancel')),
+        ),
+        ElevatedButton(
+          key: const Key('gov_ops_card_confirm_run_btn'),
+          onPressed: _submit,
+          child: Text(appTr('govOpsCardsRun')),
         ),
       ],
     );

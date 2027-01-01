@@ -94,25 +94,44 @@ impl DbEngineType {
         }
     }
 
-    /// Returns true if the desktop client ships a built-in local direct driver for this engine.
-    pub fn has_native_direct_driver(&self) -> bool {
+    /// Returns true when this engine is an Apache Doris / StarRocks / SelectDB MPP OLAP engine
+    /// represented via `DbEngineType::Unknown(...)` without expanding the core enum.
+    pub fn is_mpp_olap_engine(&self) -> bool {
         matches!(
             self,
-            Self::Sqlite
-                | Self::MySql
-                | Self::MariaDb
-                | Self::TiDb
-                | Self::OceanBase
-                | Self::PostgreSql
-                | Self::OpenGauss
-                | Self::Kingbase
-                | Self::ClickHouse
-                | Self::SqlServer
-                | Self::Redis
-                | Self::MongoDb
-                | Self::DuckDb
-                | Self::Elasticsearch
+            Self::Unknown(s)
+                if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "doris"
+                        | "apache_doris"
+                        | "apachedoris"
+                        | "starrocks"
+                        | "star_rocks"
+                        | "selectdb"
+                )
         )
+    }
+
+    /// Returns true if the desktop client ships a built-in local direct driver for this engine.
+    pub fn has_native_direct_driver(&self) -> bool {
+        self.is_mpp_olap_engine()
+            || matches!(
+                self,
+                Self::Sqlite
+                    | Self::MySql
+                    | Self::MariaDb
+                    | Self::TiDb
+                    | Self::OceanBase
+                    | Self::PostgreSql
+                    | Self::OpenGauss
+                    | Self::Kingbase
+                    | Self::ClickHouse
+                    | Self::SqlServer
+                    | Self::Redis
+                    | Self::MongoDb
+                    | Self::DuckDb
+                    | Self::Elasticsearch
+            )
     }
 
     /// Returns the conventional default TCP port for this database engine, if applicable.
@@ -130,6 +149,7 @@ impl DbEngineType {
             Self::MongoDb => Some(27017),
             Self::Redis => Some(6379),
             Self::Elasticsearch => Some(9200),
+            Self::Unknown(_) if self.is_mpp_olap_engine() => Some(9030),
             Self::Sqlite | Self::DuckDb | Self::Unknown(_) => None,
         }
     }
@@ -1139,6 +1159,15 @@ mod tests {
         assert!(DbEngineType::MySql.has_native_direct_driver());
         assert_eq!(DbEngineType::MariaDb.as_pacer_db_type(), "mariadb");
         assert_eq!(DbEngineType::MariaDb.canonical_family(), "mysql");
+
+        for mpp in ["doris", "Doris", "starrocks", "StarRocks", "selectdb"] {
+            let eng = DbEngineType::from_str_loose(mpp);
+            assert!(matches!(eng, DbEngineType::Unknown(_)));
+            assert!(eng.is_mpp_olap_engine(), "{mpp} should be MPP OLAP");
+            assert!(eng.has_native_direct_driver());
+            assert_eq!(eng.default_port(), Some(9030));
+        }
+        assert!(!DbEngineType::from_str_loose("db2").is_mpp_olap_engine());
     }
 
     #[test]

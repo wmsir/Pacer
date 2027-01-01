@@ -39,6 +39,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
     description: '线上数据查询、脱敏规则配置与 SQL 审计合规大盘',
     children: [
       { id: '/data-query', name: '数据查询控制台', description: '在线 SQL 安全查询与大结果集分页浏览' },
+      { id: '/sql-notebook', name: 'SQL 笔记本与零 SQL 卡片', description: '交互式多块 SQL 分析笔记本、运营零 SQL 参数卡片与定时脱敏报表订阅' },
       { id: '/query-access', name: '查询权限申请', description: '按库或表申请限时只读查询权限，审批通过后生效、到期自动收回' },
       { id: '/data-export', name: '异步数据导出', description: '超过 1000 行的受控大数据导出工单，走审批流并自动脱敏加水印' },
       { id: '/data-archiving', name: '冷热数据归档', description: '大表冷热数据分层归档、分批限流迁移、SHA-256 校验清理与活跃锁熔断保护' },
@@ -187,6 +188,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ai-sql-review',
       '/sql-audit-rules',
       '/data-query',
+      '/sql-notebook',
       '/query-access',
       '/data-export',
       '/data-archiving',
@@ -219,6 +221,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ai-sql-review',
       '/sql-audit-rules',
       '/data-query',
+      '/sql-notebook',
       '/query-access',
       '/data-export',
       '/data-archiving',
@@ -235,7 +238,8 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ticket-list',
       '/ticket-create',
       '/ai-sql-review',
-      '/data-query'
+      '/data-query',
+      '/sql-notebook'
     ]
   },
   AUDITOR: {

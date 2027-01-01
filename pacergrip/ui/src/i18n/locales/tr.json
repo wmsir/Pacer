@@ -193,7 +193,17 @@
     "copySelectedNotice": "Seçili {count} satır kopyalandı ({format})",
     "copyAllNotice": "Tüm {count} satır kopyalandı ({format})",
     "langLabel": "Arayüz Dili",
-    "langAuto": "Sistemi İzle"
+    "langAuto": "Sistemi İzle",
+    "sqlNotebookTitle": "Etkileşimli SQL Defteri",
+    "workspaceGitTitle": "Çalışma Alanı Git Penceresi",
+    "mppLakeStreamTitle": "Veri Ambarı, Arama ve Akış",
+    "relatedRowsDrillDown": "İlişkili Satırlar (F4)",
+    "pinResultSnapshot": "Sonucu Sabitle",
+    "pinnedResultDiff": "Anlık Görüntü Farkı",
+    "payloadAutoInspector": "Yük Çözücü",
+    "plStepDebugger": "PL Adım Hata Ayıklayıcı",
+    "parallelChunkedBackup": "Paralel Parçalı Yedekleme",
+    "trayDaemonCatchUp": "Sistem Tepsisi ve Telafi"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## İşlevler / Yordamlar / Tetikleyiciler",
@@ -2004,6 +2014,14 @@
     "审计链同步已关闭": "Denetim Zinciri Eşitleme Kapalı",
     "未启用自动锁屏": "Otomatik Kilitleme Kapalı",
     "企业集中管控": "Kurumsal Merkezi Yönetim",
-    "单机自由模式": "Bağımsız Mod"
+    "单机自由模式": "Bağımsız Mod",
+    "钉住结果": "Sonucu Sabitle",
+    "快照对比": "Anlık Görüntü Farkı",
+    "载荷解码": "Yük Çözücü",
+    "断点单步调试": "PL Adım Hata Ayıklayıcı",
+    "交互式 SQL 笔记本": "Etkileşimli SQL Defteri",
+    "工作区 Git 工具窗": "Çalışma Alanı Git Penceresi",
+    "多表并行分块备份 (.pacer-bk)": "Paralel Parçalı Yedekleme",
+    "关联行钻取 F4": "İlişkili Satırlar (F4)"
   }
 }

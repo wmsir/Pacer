@@ -28,8 +28,10 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
     _tabController.addListener(() {
       setState(() {});
     });
-    TicketService().fetchTickets();
     TicketService().addListener(_onServiceUpdate);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) TicketService().fetchTickets();
+    });
   }
 
   void _onServiceUpdate() {
@@ -196,6 +198,29 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
           const Divider(height: 1, color: Color(0xFFE2E8F0)),
 
           // 工单列表区域
+          if (TicketService().errorMessage != null)
+            Container(
+              key: const Key('ticket_list_error_banner'),
+              width: double.infinity,
+              color: PacerTheme.riskHigh.withValues(alpha: 0.1),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.error_outline, size: 18, color: PacerTheme.riskHigh),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      TicketService().errorMessage!,
+                      style: const TextStyle(fontSize: 12, color: PacerTheme.riskHigh),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => TicketService().fetchTickets(forceRefresh: true),
+                    child: const Text('重试'),
+                  ),
+                ],
+              ),
+            ),
           Expanded(
             child: RefreshIndicator(
               onRefresh: () => TicketService().fetchTickets(forceRefresh: true),
@@ -240,7 +265,7 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
         decoration: BoxDecoration(
           color: isSelected
-              ? (color ?? PacerTheme.primaryBlue).withOpacity(0.12)
+              ? (color ?? PacerTheme.primaryBlue).withValues(alpha: 0.12)
               : const Color(0xFFF1F5F9),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
@@ -291,7 +316,7 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                     decoration: BoxDecoration(
-                      color: PacerTheme.primaryBlue.withOpacity(0.08),
+                      color: PacerTheme.primaryBlue.withValues(alpha: 0.08),
                       borderRadius: BorderRadius.circular(4),
                     ),
                     child: Text(
@@ -316,7 +341,7 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: ticket.statusColor.withOpacity(0.12),
+                      color: ticket.statusColor.withValues(alpha: 0.12),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Text(
@@ -378,9 +403,9 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: ticket.riskColor.withOpacity(0.1),
+                      color: ticket.riskColor.withValues(alpha: 0.1),
                       borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: ticket.riskColor.withOpacity(0.4)),
+                      border: Border.all(color: ticket.riskColor.withValues(alpha: 0.4)),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,

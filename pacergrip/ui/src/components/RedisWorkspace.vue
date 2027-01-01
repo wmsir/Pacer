@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
+  decodeBinaryPayload,
   executeSql,
   getDirectConfig,
   redisInspectClusterAndMemory,
+  type BinaryPayloadDecodeResultDto,
   type ConnectionProfile,
   type DatabaseMeta,
   type QueryChunk,
@@ -11,6 +13,10 @@ import {
   type RedisClusterAndMemoryDto,
   type TableMeta,
 } from '../api/ipc';
+import {
+  inspectEncodedPayloadInstant,
+  parseProtoFieldMap,
+} from '../utils/binaryPayloadTools';
 import {
   computeRedisHashSlot,
   parseSlotRangeString,
@@ -68,7 +74,7 @@ const emit = defineEmits<{
 }>();
 
 type WorkspaceSubTab = 'keys' | 'overview' | 'pubsub' | 'cluster' | 'memory' | 'cli';
-type StringViewMode = 'text' | 'json' | 'tree' | 'hex';
+type StringViewMode = 'text' | 'json' | 'tree' | 'hex' | 'payload';
 
 const activeSubTab = ref<WorkspaceSubTab>('keys');
 const currentDb = ref<string>(props.dbName || 'db0');
@@ -114,6 +120,10 @@ const stringDraft = ref('');
 const stringViewMode = ref<StringViewMode>('text');
 const jsonTreeExpanded = ref<Set<string>>(new Set(['$']));
 const jsonTreeSearch = ref('');
+const payloadProtoMapText = ref('');
+const payloadDeepLoading = ref(false);
+const payloadDeepError = ref('');
+const payloadDeepResult = ref<BinaryPayloadDecodeResultDto | null>(null);
 
 // Hash state
 const hashRows = ref<Array<{ field: string; value: string }>>([]);
@@ -599,6 +609,46 @@ const stringHexDump = computed(() => {
   if (stringViewMode.value !== 'hex') return '';
   return formatRedisHexDump(stringDraft.value);
 });
+
+const parsedRedisProtoMap = computed(() => parseProtoFieldMap(payloadProtoMapText.value));
+
+const stringInstantPayload = computed(() =>
+  inspectEncodedPayloadInstant(stringDraft.value, parsedRedisProtoMap.value),
+);
+
+const drawerInstantPayload = computed(() =>
+  valueDrawer.open
+    ? inspectEncodedPayloadInstant(valueDrawer.content, parsedRedisProtoMap.value)
+    : null,
+);
+
+async function runRedisDeepPayloadDecode(rawVal?: string) {
+  const target = rawVal ?? stringDraft.value;
+  if (!target.trim()) return;
+  payloadDeepLoading.value = true;
+  payloadDeepError.value = '';
+  try {
+    const map = parsedRedisProtoMap.value;
+    payloadDeepResult.value = await decodeBinaryPayload({
+      rawValue: target,
+      encodingHint: 'auto',
+      protoFieldMap: Object.keys(map).length > 0 ? map : undefined,
+    });
+  } catch (err) {
+    payloadDeepError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    payloadDeepLoading.value = false;
+  }
+}
+
+function copyRedisDecodedPayloadJson() {
+  const target =
+    payloadDeepResult.value?.finalPreview ||
+    stringInstantPayload.value.copyableJson ||
+    stringInstantPayload.value.finalPreview;
+  if (!target) return;
+  emit('copy-text', target);
+}
 
 const filteredHashRows = computed(() => {
   const q = hashFilter.value.trim().toLowerCase();
@@ -2209,6 +2259,21 @@ watch(activeSubTab, (tab) => {
                 >
                   Hex
                 </button>
+                <button
+                  class="apple-seg-btn"
+                  :class="{ active: stringViewMode === 'payload' }"
+                  title="自动识别 Base64 / JWT / Gzip / Zlib / Zstd / Snappy / MessagePack / Protobuf"
+                  @click="stringViewMode = 'payload'"
+                >
+                  载荷解码{{
+                    stringInstantPayload.jwt ||
+                    stringInstantPayload.compression ||
+                    stringInstantPayload.finalFormat === 'msgpack' ||
+                    stringInstantPayload.finalFormat === 'protobuf'
+                      ? ' ●'
+                      : ''
+                  }}
+                </button>
               </div>
 
               <div class="redis-subtoolbar-right">
@@ -2273,6 +2338,57 @@ watch(activeSubTab, (tab) => {
 
             <!-- Hex Dump Mode -->
             <pre v-else-if="stringViewMode === 'hex'" class="redis-hex-view">{{ stringHexDump }}</pre>
+
+            <!-- Encoded / Compressed / Serialized Payload Inspector -->
+            <div v-else-if="stringViewMode === 'payload'" class="redis-payload-panel">
+              <div class="redis-payload-head">
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <span
+                    v-for="step in (payloadDeepResult?.detectedChain ?? stringInstantPayload.detectedChain)"
+                    :key="`rp-${step}`"
+                    class="pill pill-accent"
+                  >
+                    {{ step.toUpperCase() }}
+                  </span>
+                  <span
+                    v-if="stringInstantPayload.jwt"
+                    class="pill"
+                    :class="stringInstantPayload.jwt.expired ? 'pill-prod' : 'pill-dev'"
+                  >
+                    JWT {{ stringInstantPayload.jwt.algorithm }} · {{ stringInstantPayload.jwt.expirySummary }}
+                  </span>
+                  <span v-if="stringInstantPayload.compression" class="pill pill-test">
+                    {{ stringInstantPayload.compression.label }}
+                  </span>
+                </div>
+                <div style="display: flex; gap: 6px">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="payloadDeepLoading"
+                    @click="runRedisDeepPayloadDecode()"
+                  >
+                    {{ payloadDeepLoading ? '解码中...' : '原生深度解码' }}
+                  </button>
+                  <button type="button" class="btn btn-sm btn-primary" @click="copyRedisDecodedPayloadJson">
+                    一键复制 JSON
+                  </button>
+                </div>
+              </div>
+              <div v-if="payloadDeepError" class="redis-error-text" style="font-size: 12px">{{ payloadDeepError }}</div>
+              <div class="redis-proto-map-row">
+                <label class="redis-muted-meta">自定义 .proto 字段映射（1=user_id 或 JSON）：</label>
+                <input
+                  v-model="payloadProtoMapText"
+                  class="field"
+                  style="flex: 1"
+                  placeholder="例如：1=user_id, 或留空按 wire tag 显示"
+                />
+              </div>
+              <pre class="redis-drawer-pre">{{
+                payloadDeepResult?.finalPreview || stringInstantPayload.finalPreview || '(空内容)'
+              }}</pre>
+            </div>
 
             <!-- Text / JSON Editor Mode -->
             <textarea
@@ -3427,7 +3543,37 @@ watch(activeSubTab, (tab) => {
           <button class="icon-btn compact" @click="valueDrawer.open = false">×</button>
         </div>
         <div class="modal-body">
-          <pre class="redis-drawer-pre">{{ valueDrawer.jsonPretty ?? valueDrawer.content }}</pre>
+          <div
+            v-if="drawerInstantPayload && (drawerInstantPayload.jwt || drawerInstantPayload.compression || drawerInstantPayload.finalFormat === 'msgpack' || drawerInstantPayload.finalFormat === 'protobuf')"
+            style="display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap"
+          >
+            <span
+              v-for="s in drawerInstantPayload.detectedChain"
+              :key="`dr-${s}`"
+              class="pill pill-accent"
+            >
+              {{ s.toUpperCase() }}
+            </span>
+            <span
+              v-if="drawerInstantPayload.jwt"
+              class="pill"
+              :class="drawerInstantPayload.jwt.expired ? 'pill-prod' : 'pill-dev'"
+            >
+              {{ drawerInstantPayload.jwt.expirySummary }}
+            </span>
+            <button
+              v-if="drawerInstantPayload.copyableJson"
+              type="button"
+              class="btn btn-sm"
+              style="margin-left: auto"
+              @click="emit('copy-text', drawerInstantPayload.copyableJson)"
+            >
+              一键复制解码 JSON
+            </button>
+          </div>
+          <pre class="redis-drawer-pre">{{
+            drawerInstantPayload?.copyableJson ?? valueDrawer.jsonPretty ?? valueDrawer.content
+          }}</pre>
         </div>
         <div class="modal-footer">
           <button
@@ -4595,5 +4741,24 @@ watch(activeSubTab, (tab) => {
   font-size: 10px;
   font-family: var(--font-mono);
   color: var(--text-muted);
+}
+
+.redis-payload-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.redis-payload-head,
+.redis-proto-map-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 </style>
