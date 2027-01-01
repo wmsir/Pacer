@@ -3,12 +3,18 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   executeSql,
   getDirectConfig,
+  redisInspectClusterAndMemory,
   type ConnectionProfile,
   type DatabaseMeta,
   type QueryChunk,
   type QuerySummary,
+  type RedisClusterAndMemoryDto,
   type TableMeta,
 } from '../api/ipc';
+import {
+  computeRedisHashSlot,
+  parseSlotRangeString,
+} from '../utils/competitorStudioTools';
 import { buildRedisNamespaceTree, type RedisNamespaceNode } from '../utils/commercialTools';
 import {
   buildRedisCreateKeyCommands,
@@ -61,7 +67,7 @@ const emit = defineEmits<{
   (e: 'copy-text', text: string): void;
 }>();
 
-type WorkspaceSubTab = 'keys' | 'overview' | 'cli';
+type WorkspaceSubTab = 'keys' | 'overview' | 'pubsub' | 'cluster' | 'memory' | 'cli';
 type StringViewMode = 'text' | 'json' | 'tree' | 'hex';
 
 const activeSubTab = ref<WorkspaceSubTab>('keys');
@@ -173,6 +179,216 @@ const slowlogRows = ref<Array<Record<string, unknown>>>([]);
 const activeInfoSection = ref('Server');
 const infoSearch = ref('');
 
+// ==================== Polish #7: Pub/Sub, Cluster Slots & Memory/BigKeys ====================
+const pubsubChannel = ref('app:events');
+const pubsubMessage = ref('{"event":"ping","ts":' + Date.now() + '}');
+const pubsubPublishing = ref(false);
+const pubsubPatternFilter = ref('*');
+const pubsubActiveChannels = ref<Array<{ channel: string; subscribers: number }>>([]);
+const pubsubNumPat = ref(0);
+const pubsubPolling = ref(false);
+const pubsubListenLog = ref<
+  Array<{ id: number; time: string; kind: 'publish' | 'snapshot'; channel: string; payload: string; receivers: number }>
+>([]);
+let pubsubPollTimer: number | null = null;
+let pubsubLogSeq = 1;
+
+const inspectLoading = ref(false);
+const inspectError = ref('');
+const clusterMemoryReport = ref<RedisClusterAndMemoryDto | null>(null);
+const memorySampleSize = ref(300);
+const slotCalcKeyInput = ref('user:{1001}:profile');
+
+const calculatedHashSlot = computed(() => computeRedisHashSlot(slotCalcKeyInput.value.trim() || 'sample'));
+
+const SLOT_NODE_COLORS = ['#3574f0', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#06b6d4', '#ef4444', '#84cc16'];
+
+const clusterSlotSegments = computed(() => {
+  const report = clusterMemoryReport.value;
+  if (!report || report.clusterNodes.length === 0) return [];
+  const masters = report.clusterNodes.filter((n) => n.role.toLowerCase().includes('master') || n.slotCount > 0);
+  const segs: Array<{
+    nodeId: string;
+    address: string;
+    start: number;
+    end: number;
+    leftPct: number;
+    widthPct: number;
+    color: string;
+  }> = [];
+  masters.forEach((node, idx) => {
+    const color = SLOT_NODE_COLORS[idx % SLOT_NODE_COLORS.length];
+    for (const r of parseSlotRangeString(node.slots)) {
+      const span = r.end - r.start + 1;
+      segs.push({
+        nodeId: node.nodeId,
+        address: node.address,
+        start: r.start,
+        end: r.end,
+        leftPct: Number(((r.start / 16384) * 100).toFixed(3)),
+        widthPct: Number(Math.max(0.35, (span / 16384) * 100).toFixed(3)),
+        color,
+      });
+    }
+  });
+  return segs;
+});
+
+const slotOwnerNode = computed(() => {
+  const slot = calculatedHashSlot.value;
+  const hit = clusterSlotSegments.value.find((s) => slot >= s.start && slot <= s.end);
+  return hit ? `${hit.address} (${hit.start}-${hit.end})` : null;
+});
+
+function currentDbIndexNum(): number {
+  const m = currentDb.value.match(/(\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
+function stopPubsubPolling() {
+  if (pubsubPollTimer !== null) {
+    window.clearInterval(pubsubPollTimer);
+    pubsubPollTimer = null;
+  }
+}
+
+async function refreshPubsubChannels(recordSnapshot = false) {
+  try {
+    const pat = pubsubPatternFilter.value.trim() || '*';
+    const chRes = await runRedisCmd(`PUBSUB CHANNELS ${quoteRedisToken(pat)}`, { limit: 200 });
+    const channels: string[] = [];
+    for (const row of chRes.rows) {
+      const val = row.value ?? row.channel ?? row.result ?? Object.values(row)[0];
+      if (val !== null && val !== undefined && String(val).trim()) {
+        channels.push(String(val).trim());
+      }
+    }
+    const items: Array<{ channel: string; subscribers: number }> = [];
+    if (channels.length > 0) {
+      try {
+        const subCmd = `PUBSUB NUMSUB ${channels.slice(0, 40).map(quoteRedisToken).join(' ')}`;
+        const subRes = await runRedisCmd(subCmd, { limit: 200 });
+        for (let i = 0; i < channels.length; i += 1) {
+          const chName = channels[i];
+          const matchRow = subRes.rows.find(
+            (r) => String(r.channel ?? r.field ?? r.key ?? '') === chName,
+          );
+          const countVal = matchRow
+            ? Number(matchRow.count ?? matchRow.value ?? matchRow.subscribers ?? 0)
+            : Number(subRes.rows[i * 2 + 1]?.value ?? 0);
+          items.push({
+            channel: chName,
+            subscribers: Number.isFinite(countVal) ? countVal : 0,
+          });
+        }
+      } catch {
+        for (const chName of channels) items.push({ channel: chName, subscribers: 0 });
+      }
+    }
+    pubsubActiveChannels.value = items;
+
+    try {
+      const patRes = await runRedisCmd('PUBSUB NUMPAT', { limit: 1 });
+      const n = Number(patRes.rows[0]?.result ?? 0);
+      pubsubNumPat.value = Number.isFinite(n) ? n : 0;
+    } catch {
+      pubsubNumPat.value = 0;
+    }
+
+    if (recordSnapshot) {
+      pubsubListenLog.value.unshift({
+        id: pubsubLogSeq++,
+        time: new Date().toLocaleTimeString(),
+        kind: 'snapshot',
+        channel: pat,
+        payload: `活跃频道 ${items.length} 个 · 模式订阅 ${pubsubNumPat.value} 个`,
+        receivers: items.reduce((a, b) => a + b.subscribers, 0),
+      });
+      if (pubsubListenLog.value.length > 100) pubsubListenLog.value.length = 100;
+    }
+  } catch (err) {
+    emit('notify', `刷新 Pub/Sub 活跃频道失败：${String(err)}`, true);
+  }
+}
+
+function togglePubsubPolling(enabled: boolean) {
+  pubsubPolling.value = enabled;
+  stopPubsubPolling();
+  if (enabled) {
+    void refreshPubsubChannels(true);
+    pubsubPollTimer = window.setInterval(() => {
+      if (activeSubTab.value === 'pubsub') {
+        void refreshPubsubChannels(false);
+      }
+    }, 3000);
+  }
+}
+
+function formatPubsubJson() {
+  try {
+    pubsubMessage.value = JSON.stringify(JSON.parse(pubsubMessage.value), null, 2);
+  } catch {
+    emit('notify', '消息负载不是合法 JSON，保持原文本发布');
+  }
+}
+
+async function publishToRedisChannel() {
+  const ch = pubsubChannel.value.trim();
+  if (!ch) {
+    emit('notify', '请填写目标 Pub/Sub 频道名', true);
+    return;
+  }
+  pubsubPublishing.value = true;
+  try {
+    const res = await redisInspectClusterAndMemory(
+      props.profile.id,
+      currentDbIndexNum(),
+      0,
+      ch,
+      pubsubMessage.value,
+    );
+    const receivers = res.publishedReceivers ?? 0;
+    pubsubListenLog.value.unshift({
+      id: pubsubLogSeq++,
+      time: new Date().toLocaleTimeString(),
+      kind: 'publish',
+      channel: ch,
+      payload: pubsubMessage.value,
+      receivers,
+    });
+    if (pubsubListenLog.value.length > 100) pubsubListenLog.value.length = 100;
+    emit('notify', `已向频道 ${ch} 发布消息（送达 ${receivers} 个订阅者）`);
+    void refreshPubsubChannels(false);
+  } catch (err) {
+    emit('notify', `发布 Pub/Sub 消息失败：${String(err)}`, true);
+  } finally {
+    pubsubPublishing.value = false;
+  }
+}
+
+async function inspectClusterAndMemory(sampleKeys = memorySampleSize.value) {
+  inspectLoading.value = true;
+  inspectError.value = '';
+  try {
+    clusterMemoryReport.value = await redisInspectClusterAndMemory(
+      props.profile.id,
+      currentDbIndexNum(),
+      sampleKeys,
+      null,
+      null,
+    );
+  } catch (err) {
+    inspectError.value = `分析集群拓扑与内存占用失败：${String(err)}`;
+  } finally {
+    inspectLoading.value = false;
+  }
+}
+
+function jumpToBigKey(keyName: string) {
+  activeSubTab.value = 'keys';
+  void selectAndLoadKey(keyName);
+}
+
 // ==================== Built-in Interactive CLI ====================
 const cliInput = ref('');
 const cliBusy = ref(false);
@@ -244,6 +460,7 @@ onBeforeUnmount(() => {
     window.clearInterval(ttlTimer);
     ttlTimer = null;
   }
+  stopPubsubPolling();
   stopSplitDrag();
 });
 
@@ -1450,6 +1667,10 @@ function stopSplitDrag() {
 function handleRefreshActiveTab() {
   if (activeSubTab.value === 'overview') {
     void loadServerOverview();
+  } else if (activeSubTab.value === 'pubsub') {
+    void refreshPubsubChannels(true);
+  } else if (activeSubTab.value === 'cluster' || activeSubTab.value === 'memory') {
+    void inspectClusterAndMemory(memorySampleSize.value);
   } else if (activeSubTab.value === 'keys') {
     void scanKeys(false);
     if (selectedKey.value) {
@@ -1509,8 +1730,15 @@ watch(
 );
 
 watch(activeSubTab, (tab) => {
+  if (tab !== 'pubsub' && pubsubPolling.value) {
+    togglePubsubPolling(false);
+  }
   if (tab === 'overview' && !serverOverview.value) {
     void loadServerOverview();
+  } else if (tab === 'pubsub') {
+    void refreshPubsubChannels(false);
+  } else if ((tab === 'cluster' || tab === 'memory') && !clusterMemoryReport.value) {
+    void inspectClusterAndMemory(memorySampleSize.value);
   }
 });
 </script>
@@ -1565,6 +1793,27 @@ watch(activeSubTab, (tab) => {
           @click="activeSubTab = 'overview'"
         >
           实例概览
+        </button>
+        <button
+          class="apple-seg-btn"
+          :class="{ active: activeSubTab === 'pubsub' }"
+          @click="activeSubTab = 'pubsub'"
+        >
+          Pub/Sub
+        </button>
+        <button
+          class="apple-seg-btn"
+          :class="{ active: activeSubTab === 'cluster' }"
+          @click="activeSubTab = 'cluster'"
+        >
+          集群 Slots
+        </button>
+        <button
+          class="apple-seg-btn"
+          :class="{ active: activeSubTab === 'memory' }"
+          @click="activeSubTab = 'memory'"
+        >
+          内存与大 Key
         </button>
         <button
           class="apple-seg-btn"
@@ -2731,6 +2980,347 @@ watch(activeSubTab, (tab) => {
               <tr v-for="item in activeInfoRows" :key="item.property">
                 <td class="redis-mono-cell">{{ item.property }}</td>
                 <td class="redis-mono-cell">{{ item.value }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </div>
+
+    <!-- ==================== Tab 2.1: Pub/Sub Publish & Channel Listener ==================== -->
+    <div v-else-if="activeSubTab === 'pubsub'" class="redis-overview-body">
+      <div class="redis-section-card">
+        <div class="redis-section-head">
+          <span class="redis-section-title">Pub/Sub 消息发布调试台</span>
+          <div style="display: flex; gap: 6px; align-items: center">
+            <button class="btn btn-sm" @click="formatPubsubJson">格式化 JSON</button>
+            <button
+              class="btn btn-sm btn-primary"
+              :disabled="pubsubPublishing || isReadOnly"
+              @click="publishToRedisChannel"
+            >
+              {{ pubsubPublishing ? '发布中...' : '发送 PUBLISH' }}
+            </button>
+          </div>
+        </div>
+        <div style="padding: 12px 14px; display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
+            <span class="redis-muted-meta">频道名</span>
+            <input
+              v-model="pubsubChannel"
+              class="field redis-mono-cell"
+              style="flex: 1; min-width: 220px"
+              placeholder="例如 orders:created 或 cache:invalidate"
+            />
+          </div>
+          <textarea
+            v-model="pubsubMessage"
+            class="field redis-mono-cell"
+            rows="4"
+            placeholder="输入要发布到该频道的消息负载（支持 JSON 或纯文本）..."
+          />
+        </div>
+      </div>
+
+      <div class="redis-section-card">
+        <div class="redis-section-head">
+          <span class="redis-section-title">
+            活跃频道与订阅监听监控 ({{ pubsubActiveChannels.length }} 频道 · 模式订阅 {{ pubsubNumPat }})
+          </span>
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
+            <input
+              v-model="pubsubPatternFilter"
+              class="field redis-mono-cell"
+              style="width: 140px"
+              placeholder="通配符 *"
+              @keydown.enter="refreshPubsubChannels(true)"
+            />
+            <label style="display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; cursor: pointer">
+              <input
+                type="checkbox"
+                :checked="pubsubPolling"
+                @change="togglePubsubPolling(($event.target as HTMLInputElement).checked)"
+              />
+              <span>每 3 秒监听刷新</span>
+            </label>
+            <button class="btn btn-sm" @click="refreshPubsubChannels(true)">立即探测频道</button>
+          </div>
+        </div>
+        <table class="redis-table">
+          <thead>
+            <tr>
+              <th>活跃频道名称</th>
+              <th style="width: 120px">订阅者数</th>
+              <th style="width: 140px">快捷操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="ch in pubsubActiveChannels" :key="ch.channel">
+              <td class="redis-mono-cell">{{ ch.channel }}</td>
+              <td class="redis-mono-cell redis-num-cell">{{ ch.subscribers }}</td>
+              <td>
+                <button class="btn btn-sm" @click="pubsubChannel = ch.channel">选为发布频道</button>
+              </td>
+            </tr>
+            <tr v-if="pubsubActiveChannels.length === 0">
+              <td colspan="3" class="redis-table-empty">当前未探测到活跃订阅频道</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="redis-section-card">
+        <div class="redis-section-head">
+          <span class="redis-section-title">发布与监听事件流 ({{ pubsubListenLog.length }})</span>
+          <button v-if="pubsubListenLog.length > 0" class="btn btn-sm" @click="pubsubListenLog = []">清空日志</button>
+        </div>
+        <table class="redis-table">
+          <thead>
+            <tr>
+              <th style="width: 90px">时间</th>
+              <th style="width: 76px">类型</th>
+              <th style="width: 180px">频道</th>
+              <th>消息负载 / 快照摘要</th>
+              <th style="width: 82px">送达数</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in pubsubListenLog" :key="item.id">
+              <td class="redis-mono-cell redis-num-cell">{{ item.time }}</td>
+              <td>
+                <span class="pill" :class="item.kind === 'publish' ? 'pill-dev' : 'pill-neutral'">
+                  {{ item.kind === 'publish' ? 'PUBLISH' : 'LISTEN' }}
+                </span>
+              </td>
+              <td class="redis-mono-cell">{{ item.channel }}</td>
+              <td class="redis-mono-cell redis-value-cell" :title="item.payload">{{ item.payload }}</td>
+              <td class="redis-mono-cell redis-num-cell">{{ item.receivers }}</td>
+            </tr>
+            <tr v-if="pubsubListenLog.length === 0">
+              <td colspan="5" class="redis-table-empty">发送消息或开启监听刷新后将在此记录事件流</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ==================== Tab 2.2: Cluster 0~16383 Hash Slots Topology ==================== -->
+    <div v-else-if="activeSubTab === 'cluster'" class="redis-overview-body">
+      <div v-if="inspectError" class="redis-pane-empty redis-error-text">{{ inspectError }}</div>
+      <div class="redis-section-card">
+        <div class="redis-section-head">
+          <span class="redis-section-title">Redis Cluster 0~16383 Hash Slots 分片健康拓扑</span>
+          <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
+            <span v-if="clusterMemoryReport" class="pill" :class="clusterMemoryReport.isCluster ? 'pill-dev' : 'pill-neutral'">
+              {{ clusterMemoryReport.isCluster ? 'Cluster 集群模式' : '单机 / 主从模式' }}
+            </span>
+            <span v-if="clusterMemoryReport" class="pill pill-neutral">
+              槽位覆盖：{{ clusterMemoryReport.totalSlotsCovered }} / 16384
+            </span>
+            <button
+              class="btn btn-sm btn-primary"
+              :disabled="inspectLoading"
+              @click="inspectClusterAndMemory(memorySampleSize)"
+            >
+              {{ inspectLoading ? '探测中...' : '刷新集群拓扑' }}
+            </button>
+          </div>
+        </div>
+
+        <div style="padding: 12px 14px; display: flex; flex-direction: column; gap: 10px">
+          <!-- Visual 0..16383 Slot Strip -->
+          <div class="redis-slot-bar-wrap">
+            <div class="redis-slot-bar-track">
+              <div
+                v-for="(seg, idx) in clusterSlotSegments"
+                :key="`${seg.nodeId}-${idx}`"
+                class="redis-slot-seg"
+                :style="{ left: `${seg.leftPct}%`, width: `${seg.widthPct}%`, background: seg.color }"
+                :title="`${seg.address} · Slots ${seg.start}–${seg.end}`"
+              />
+            </div>
+            <div class="redis-slot-axis">
+              <span>0</span>
+              <span>4096</span>
+              <span>8192</span>
+              <span>12288</span>
+              <span>16383</span>
+            </div>
+          </div>
+
+          <!-- CRC16 Key Slot Calculator -->
+          <div class="redis-inline-bar">
+            <span class="redis-inline-label">Key 槽位路由测算 (CRC16 % 16384)：</span>
+            <input
+              v-model="slotCalcKeyInput"
+              class="field redis-mono-cell"
+              style="width: 240px"
+              placeholder="支持 {hash_tag}，如 order:{88}:items"
+            />
+            <span class="pill pill-dev redis-mono-cell">Slot #{{ calculatedHashSlot }}</span>
+            <span v-if="slotOwnerNode" class="redis-muted-meta">命中分片：{{ slotOwnerNode }}</span>
+          </div>
+
+          <div v-if="clusterMemoryReport?.summary" class="redis-muted-meta">
+            {{ clusterMemoryReport.summary }}
+          </div>
+        </div>
+
+        <table class="redis-table">
+          <thead>
+            <tr>
+              <th>节点地址</th>
+              <th style="width: 110px">角色</th>
+              <th style="width: 110px">健康状态</th>
+              <th>负责槽位区间 (Slots)</th>
+              <th style="width: 96px">槽位数</th>
+              <th style="width: 160px">Node ID / Master</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="node in clusterMemoryReport?.clusterNodes ?? []" :key="node.nodeId">
+              <td class="redis-mono-cell"><strong>{{ node.address }}</strong></td>
+              <td>
+                <span class="pill" :class="node.role.toLowerCase().includes('master') ? 'pill-dev' : 'pill-neutral'">
+                  {{ node.role }}
+                </span>
+              </td>
+              <td>
+                <span class="pill" :class="node.status.toLowerCase().includes('fail') ? 'pill-prod' : 'pill-dev'">
+                  {{ node.status }}
+                </span>
+              </td>
+              <td class="redis-mono-cell">{{ node.slots || '-' }}</td>
+              <td class="redis-mono-cell redis-num-cell">{{ node.slotCount.toLocaleString() }}</td>
+              <td class="redis-mono-cell" :title="node.masterId ? `Master: ${node.masterId}` : node.nodeId">
+                {{ node.nodeId.slice(0, 12) }}<template v-if="node.masterId"> → {{ node.masterId.slice(0, 8) }}</template>
+              </td>
+            </tr>
+            <tr v-if="!clusterMemoryReport || clusterMemoryReport.clusterNodes.length === 0">
+              <td colspan="6" class="redis-table-empty">
+                {{ inspectLoading ? '正在获取集群分片拓扑...' : '当前实例非集群模式或尚未执行探测' }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ==================== Tab 2.3: Non-Blocking SCAN Prefix Memory & Top Big Keys ==================== -->
+    <div v-else-if="activeSubTab === 'memory'" class="redis-overview-body">
+      <div class="redis-section-card">
+        <div class="redis-section-head">
+          <span class="redis-section-title">非阻塞 SCAN 前缀内存占比与 Top 大 Key 诊断报告 ({{ currentDb }})</span>
+          <div style="display: flex; gap: 6px; align-items: center">
+            <span class="redis-muted-meta">采样规模</span>
+            <select v-model.number="memorySampleSize" class="field" style="width: 118px">
+              <option :value="100">100 Keys</option>
+              <option :value="300">300 Keys</option>
+              <option :value="500">500 Keys</option>
+              <option :value="1000">1,000 Keys</option>
+              <option :value="2000">2,000 Keys</option>
+            </select>
+            <button
+              class="btn btn-sm btn-primary"
+              :disabled="inspectLoading"
+              @click="inspectClusterAndMemory(memorySampleSize)"
+            >
+              {{ inspectLoading ? 'SCAN 分析中...' : '开始内存与大 Key 采样' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="inspectError" class="redis-pane-empty redis-error-text">{{ inspectError }}</div>
+
+      <template v-if="clusterMemoryReport">
+        <div class="redis-kpi-grid">
+          <div class="redis-kpi-card">
+            <div class="redis-kpi-label">非阻塞 SCAN 采样键数</div>
+            <div class="redis-kpi-value">{{ clusterMemoryReport.sampledKeyCount.toLocaleString() }}</div>
+            <div class="redis-kpi-sub">目标库 {{ currentDb }} · 零阻塞线上业务</div>
+          </div>
+          <div class="redis-kpi-card">
+            <div class="redis-kpi-label">采样总估算内存</div>
+            <div class="redis-kpi-value">{{ formatRedisBytes(clusterMemoryReport.totalEstimatedBytes) }}</div>
+            <div class="redis-kpi-sub">{{ clusterMemoryReport.summary }}</div>
+          </div>
+          <div class="redis-kpi-card">
+            <div class="redis-kpi-label">命名空间前缀分类</div>
+            <div class="redis-kpi-value">{{ clusterMemoryReport.prefixStats.length }} 类</div>
+            <div class="redis-kpi-sub">按冒号命名空间自动聚合占比</div>
+          </div>
+          <div class="redis-kpi-card">
+            <div class="redis-kpi-label">检出 Top 大 Key</div>
+            <div class="redis-kpi-value">{{ clusterMemoryReport.bigKeys.length }} 个</div>
+            <div class="redis-kpi-sub">按估算字节占用从高到低排序</div>
+          </div>
+        </div>
+
+        <div class="redis-section-card">
+          <div class="redis-section-head">
+            <span class="redis-section-title">命名空间前缀内存占比排行</span>
+          </div>
+          <table class="redis-table">
+            <thead>
+              <tr>
+                <th>Key 前缀</th>
+                <th style="width: 110px">Key 数量</th>
+                <th style="width: 130px">估算内存</th>
+                <th style="width: 240px">占比分布</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="pf in clusterMemoryReport.prefixStats" :key="pf.prefix">
+                <td class="redis-mono-cell"><strong>{{ pf.prefix }}</strong></td>
+                <td class="redis-mono-cell redis-num-cell">{{ pf.keyCount.toLocaleString() }}</td>
+                <td class="redis-mono-cell">{{ formatRedisBytes(pf.estimatedBytes) }}</td>
+                <td>
+                  <div style="display: flex; align-items: center; gap: 8px">
+                    <div class="redis-progress-track" style="flex: 1">
+                      <div class="redis-progress-fill" :style="{ width: `${Math.max(2, Math.min(100, pf.pct))}%` }" />
+                    </div>
+                    <span class="redis-mono-cell" style="width: 48px; text-align: right">{{ pf.pct.toFixed(1) }}%</span>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="clusterMemoryReport.prefixStats.length === 0">
+                <td colspan="4" class="redis-table-empty">暂无前缀统计数据</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="redis-section-card">
+          <div class="redis-section-head">
+            <span class="redis-section-title">Top 大 Key 诊断列表（点击可直达键值编辑器检视）</span>
+          </div>
+          <table class="redis-table">
+            <thead>
+              <tr>
+                <th>Key 名称</th>
+                <th style="width: 90px">类型</th>
+                <th style="width: 120px">估算大小</th>
+                <th style="width: 120px">TTL</th>
+                <th style="width: 110px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="bk in clusterMemoryReport.bigKeys" :key="bk.key">
+                <td class="redis-mono-cell redis-value-cell" :title="bk.key">{{ bk.key }}</td>
+                <td>
+                  <span class="redis-type-tag" :class="`type-${normalizeRedisKeyType(bk.keyType)}`">
+                    {{ redisTypeBadgeLabel(normalizeRedisKeyType(bk.keyType)) }}
+                  </span>
+                </td>
+                <td class="redis-mono-cell"><strong>{{ formatRedisBytes(bk.estimatedBytes) }}</strong></td>
+                <td class="redis-mono-cell">{{ formatRedisTtl(bk.ttlSeconds) }}</td>
+                <td>
+                  <button class="btn btn-sm" @click="jumpToBigKey(bk.key)">定位查看</button>
+                </td>
+              </tr>
+              <tr v-if="clusterMemoryReport.bigKeys.length === 0">
+                <td colspan="5" class="redis-table-empty">未检出明显大 Key</td>
               </tr>
             </tbody>
           </table>
@@ -3975,5 +4565,35 @@ watch(activeSubTab, (tab) => {
   word-break: break-all;
   max-height: 110px;
   overflow: auto;
+}
+
+.redis-slot-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.redis-slot-bar-track {
+  position: relative;
+  height: 18px;
+  border-radius: 6px;
+  background: var(--bg-control);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+.redis-slot-seg {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  opacity: 0.88;
+}
+
+.redis-slot-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
 }
 </style>

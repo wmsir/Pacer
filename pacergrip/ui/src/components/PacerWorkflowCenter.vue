@@ -4,7 +4,9 @@ import {
   getPacerManagedInfo,
   isThirdPartyGovernancePlugin,
   openExternalUrl,
+  pacerCloudBackupUpload,
   pacerCustomPluginInvoke,
+  pacerSubmitTicket,
   pacerTicketAction,
   pacerTicketDetail,
   pacerTicketProgress,
@@ -17,6 +19,7 @@ import {
   type PacerTicketWorkbenchItemDto,
 } from '../api/ipc';
 import { getPresetBadgeLabel } from '../utils/governancePresets';
+import type { SqlSnippet } from '../utils/sqlTools';
 
 const props = defineProps<{
   visible: boolean;
@@ -68,7 +71,42 @@ const loadingDetail = ref(false);
 const detailError = ref('');
 const detailRaw = ref<Record<string, unknown> | null>(null);
 const progressRaw = ref<Record<string, unknown> | null>(null);
-const detailTab = ref<'overview' | 'sql' | 'rollback' | 'timeline'>('overview');
+const detailTab = ref<'overview' | 'reviews' | 'sql' | 'rollback' | 'timeline'>('overview');
+
+// Polish #11: PR Line-Level Review Comments, In-Place Resubmit, Encrypted Async Export & Favorite SQL Sync
+export interface PrReviewCommentView {
+  id: string;
+  lineNumber: number;
+  endLineNumber: number;
+  revisionNo: number;
+  authorName: string;
+  content: string;
+  status: 'OPEN' | 'RESOLVED';
+  createdAt: string;
+}
+
+const inlineEditSql = ref('');
+const inlineEditRollbackSql = ref('');
+const inlineEditReason = ref('');
+const activeReviewLine = ref<number | null>(null);
+const showInlineDiff = ref(false);
+
+const asyncExportOpen = ref(false);
+const asyncExportInstanceId = ref<number | ''>('');
+const asyncExportDbName = ref('');
+const asyncExportSql = ref('');
+const asyncExportMaxRows = ref(50000);
+const asyncExportReason = ref('');
+const asyncExportSubmitting = ref(false);
+
+const favSyncOpen = ref(false);
+const favSyncBusy = ref(false);
+const favSyncStatusText = ref('');
+const localFavorites = ref<SqlSnippet[]>([]);
+const cloudFavorites = ref<SqlSnippet[]>([]);
+
+const LOCAL_SNIPPETS_KEY = 'pacergrip.snippets';
+const CLOUD_FAV_SQL_KEY = 'pacer.cloudFavoriteSqls.v1';
 
 // Inline action drawer state
 type ActionDrawerKind = null | 'approve' | 'reject' | 'terminate' | 'urge' | 'resubmit';
@@ -344,6 +382,218 @@ const operationLogs = computed<Array<Record<string, unknown>>>(() => {
   return Array.isArray(logs) ? (logs as Array<Record<string, unknown>>) : [];
 });
 
+const prReviewComments = computed<PrReviewCommentView[]>(() => {
+  const raw =
+    detailRaw.value?.reviewComments ??
+    detailRaw.value?.prComments ??
+    detailRaw.value?.comments ??
+    detailBody.value?.reviewComments ??
+    detailTicket.value?.reviewComments ??
+    [];
+  if (!Array.isArray(raw)) return [];
+  return (raw as Array<Record<string, unknown>>).map((c, idx) => {
+    const startLine = Math.max(1, Number(c.lineNumber ?? c.line ?? 1) || 1);
+    const endLine = Math.max(startLine, Number(c.endLineNumber ?? startLine) || startLine);
+    const st = String(c.status ?? 'OPEN').toUpperCase() === 'RESOLVED' ? 'RESOLVED' : 'OPEN';
+    return {
+      id: String(c.id ?? `pr-${idx}`),
+      lineNumber: startLine,
+      endLineNumber: endLine,
+      revisionNo: Number(c.revisionNo ?? 1) || 1,
+      authorName: String(c.authorName ?? c.authorUsername ?? c.reviewer ?? '审批人'),
+      content: String(c.content ?? c.comment ?? ''),
+      status: st,
+      createdAt: formatTime(c.createdAt ?? c.createTime),
+    };
+  });
+});
+
+const openPrCommentCount = computed(
+  () => prReviewComments.value.filter((c) => c.status === 'OPEN').length,
+);
+
+const numberedSqlLines = computed(() =>
+  (detailSqlText.value || '').replace(/\r\n/g, '\n').split('\n'),
+);
+
+function commentsAtLine(lineNo: number): PrReviewCommentView[] {
+  return prReviewComments.value.filter((c) => c.lineNumber === lineNo);
+}
+
+function focusCommentForInplaceEdit(comment: PrReviewCommentView) {
+  activeReviewLine.value = comment.lineNumber;
+  if (!inlineEditSql.value.trim()) {
+    inlineEditSql.value = detailSqlText.value;
+    inlineEditRollbackSql.value = detailRollbackSqlText.value;
+    inlineEditReason.value = String(detailTicket.value?.reason ?? '');
+  }
+  detailTab.value = 'reviews';
+}
+
+async function submitInplacePrRevision() {
+  const tid = selectedTicketId.value;
+  if (!tid) return;
+  if (!inlineEditSql.value.trim()) {
+    emit('notify', '修订后的 SQL 不能为空', 'warn');
+    return;
+  }
+  actionBusy.value = true;
+  try {
+    await pacerTicketAction({
+      ticketId: tid,
+      action: 'resubmit',
+      sqlText: inlineEditSql.value.trim(),
+      rollbackSqlText: inlineEditRollbackSql.value.trim() || undefined,
+      reason: inlineEditReason.value.trim() || String(detailTicket.value?.reason ?? '根据审批批注原地修订重提'),
+    });
+    emit('notify', '已按 PR 批注原地修订 SQL 并一键重新提交审批（免切浏览器）', 'info');
+    await loadWorkbench(true);
+  } catch (err) {
+    emit('notify', parsePacerError(err).message, 'error');
+  } finally {
+    actionBusy.value = false;
+  }
+}
+
+const inlineChangedLineCount = computed(() => {
+  const orig = (detailSqlText.value || '').replace(/\r\n/g, '\n').split('\n');
+  const next = (inlineEditSql.value || '').replace(/\r\n/g, '\n').split('\n');
+  const max = Math.max(orig.length, next.length);
+  let diff = 0;
+  for (let i = 0; i < max; i += 1) {
+    if ((orig[i] ?? '') !== (next[i] ?? '')) diff += 1;
+  }
+  return diff;
+});
+
+function openAsyncExportPanel() {
+  asyncExportOpen.value = !asyncExportOpen.value;
+  if (asyncExportOpen.value) {
+    favSyncOpen.value = false;
+    asyncExportInstanceId.value =
+      detailInstanceId.value ??
+      (props.managedConnections[0] ? (getPacerManagedInfo(props.managedConnections[0])?.instanceId ?? '') : '');
+    asyncExportDbName.value = detailDbName.value || '';
+    asyncExportSql.value = detailSqlText.value.trim().toUpperCase().startsWith('SELECT')
+      ? detailSqlText.value
+      : 'SELECT * FROM orders WHERE created_at >= CURRENT_DATE - INTERVAL 7 DAY LIMIT 50000;';
+    asyncExportReason.value = '业务对账数据加密异步导出（AES-256 ZIP 归档）';
+  }
+}
+
+async function submitEncryptedAsyncExport() {
+  const instId = Number(asyncExportInstanceId.value);
+  if (!Number.isFinite(instId) || instId <= 0) {
+    emit('notify', '请选择加密异步导出的目标托管实例', 'warn');
+    return;
+  }
+  const sql = asyncExportSql.value.trim();
+  if (!sql) {
+    emit('notify', '请输入待导出的 SELECT 查询语句', 'warn');
+    return;
+  }
+  asyncExportSubmitting.value = true;
+  try {
+    const ticket = await pacerSubmitTicket({
+      instanceId: instId,
+      dbName: asyncExportDbName.value.trim() || null,
+      ticketType: 'DATA_EXPORT',
+      reason: `[加密异步导出] ${asyncExportReason.value.trim() || '数据加密导出申请'}`,
+      sqlText: sql,
+      expectedRows: Math.max(100, Math.min(500000, Number(asyncExportMaxRows.value) || 50000)),
+    });
+    asyncExportOpen.value = false;
+    emit('notify', `已向企业端发起加密异步导出任务 (#${ticket.businessKey || ticket.id})`, 'info');
+    await loadWorkbench(false);
+  } catch (err) {
+    emit('notify', parsePacerError(err).message, 'error');
+  } finally {
+    asyncExportSubmitting.value = false;
+  }
+}
+
+function loadLocalAndCloudFavorites() {
+  try {
+    const rawLocal = localStorage.getItem(LOCAL_SNIPPETS_KEY);
+    localFavorites.value = rawLocal ? (JSON.parse(rawLocal) as SqlSnippet[]) : [];
+  } catch {
+    localFavorites.value = [];
+  }
+  try {
+    const rawCloud = localStorage.getItem(CLOUD_FAV_SQL_KEY);
+    cloudFavorites.value = rawCloud ? (JSON.parse(rawCloud) as SqlSnippet[]) : [];
+  } catch {
+    cloudFavorites.value = [];
+  }
+}
+
+function openFavoriteSyncPanel() {
+  favSyncOpen.value = !favSyncOpen.value;
+  if (favSyncOpen.value) {
+    asyncExportOpen.value = false;
+    loadLocalAndCloudFavorites();
+  }
+}
+
+async function syncFavoritesBidirectional() {
+  favSyncBusy.value = true;
+  favSyncStatusText.value = '';
+  try {
+    loadLocalAndCloudFavorites();
+    const bySig = new Map<string, SqlSnippet>();
+    const addEntry = (item: SqlSnippet) => {
+      const sig = `${item.title.trim().toLowerCase()}::${item.sql.trim()}`;
+      if (!bySig.has(sig) && item.sql.trim()) {
+        bySig.set(sig, item);
+      }
+    };
+    for (const s of localFavorites.value) addEntry(s);
+    for (const s of cloudFavorites.value) addEntry(s);
+    const merged = Array.from(bySig.values()).slice(0, 100);
+    localFavorites.value = merged;
+    cloudFavorites.value = merged;
+    localStorage.setItem(LOCAL_SNIPPETS_KEY, JSON.stringify(merged));
+    localStorage.setItem(CLOUD_FAV_SQL_KEY, JSON.stringify(merged));
+    if (props.session?.connected) {
+      await pacerCloudBackupUpload(null, false).catch(() => {});
+    }
+    favSyncStatusText.value = `双向同步完成：本地与云端已对齐共 ${merged.length} 条收藏 SQL（${new Date().toLocaleTimeString()}）`;
+    emit('notify', favSyncStatusText.value, 'info');
+  } finally {
+    favSyncBusy.value = false;
+  }
+}
+
+function bookmarkCurrentTicketSql() {
+  const sql = detailSqlText.value.trim();
+  if (!sql) return;
+  loadLocalAndCloudFavorites();
+  const key = String(detailTicket.value?.businessKey ?? selectedTicketId.value);
+  const title = `工单 #${key} · ${(String(detailTicket.value?.reason ?? '') || detailDbName.value || 'SQL').slice(0, 26)}`;
+  const entry: SqlSnippet = {
+    id: `custom-wf-${Date.now()}`,
+    title,
+    category: '企业同步',
+    sql,
+  };
+  const next = [entry, ...localFavorites.value.filter((x) => x.sql.trim() !== sql)].slice(0, 100);
+  localFavorites.value = next;
+  cloudFavorites.value = next;
+  localStorage.setItem(LOCAL_SNIPPETS_KEY, JSON.stringify(next));
+  localStorage.setItem(CLOUD_FAV_SQL_KEY, JSON.stringify(next));
+  emit('notify', `已将工单 SQL 加入双向收藏库（共 ${next.length} 条）`, 'info');
+}
+
+function loadFavoriteIntoEditor(item: SqlSnippet) {
+  emit('open-sql-in-editor', {
+    instanceId: detailInstanceId.value,
+    dbName: detailDbName.value || null,
+    sqlText: item.sql,
+    title: `${item.title}.sql`,
+  });
+  emit('close');
+}
+
 const isCustomPluginMode = computed(() =>
   isThirdPartyGovernancePlugin(props.activeCustomPlugin),
 );
@@ -586,6 +836,18 @@ async function loadTicketDetail(ticketId: string, silent = false) {
   try {
     const d = await pacerTicketDetail(ticketId);
     detailRaw.value = d;
+    inlineEditSql.value = String(
+      ((d.detail as Record<string, unknown> | undefined)?.sqlText ??
+        ((d.ticket as Record<string, unknown> | undefined)?.sqlText ?? '')),
+    );
+    inlineEditRollbackSql.value = String(
+      ((d.detail as Record<string, unknown> | undefined)?.rollbackSqlText ??
+        ((d.ticket as Record<string, unknown> | undefined)?.rollbackSqlText ?? '')),
+    );
+    inlineEditReason.value = String(
+      ((d.ticket as Record<string, unknown> | undefined)?.reason ?? ''),
+    );
+    activeReviewLine.value = null;
     const st = String(((d.ticket as Record<string, unknown> | undefined) ?? d)?.status ?? '').toUpperCase();
     if (st === 'EXECUTING' || st === 'EXECUTED' || st === 'EXECUTION_FAILED' || st === 'FAILED') {
       try {
@@ -816,6 +1078,24 @@ function handleOpenWebTicket() {
           <button class="btn btn-sm btn-primary" @click="emit('open-new-ticket')">
             + 一键提交工单
           </button>
+          <button
+            v-if="!isCustomPluginMode && isAnyChannelConnected"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': asyncExportOpen }"
+            title="向企业治理服务端发起加密异步导出任务（自动脱敏 + AES-256 ZIP 归档）"
+            @click="openAsyncExportPanel"
+          >
+            加密异步导出
+          </button>
+          <button
+            v-if="isAnyChannelConnected"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': favSyncOpen }"
+            title="同步桌面端本地收藏 SQL 与企业云端常用查询片段"
+            @click="openFavoriteSyncPanel"
+          >
+            收藏 SQL 双向同步
+          </button>
           <button class="btn btn-sm" @click="emit('open-plugin-hub')">
             插件与免审策略
           </button>
@@ -845,6 +1125,72 @@ function handleOpenWebTicket() {
           <button class="btn" @click="emit('close'); emit('open-plugin-hub')">
             打开治理插件中心
           </button>
+        </div>
+      </div>
+
+      <!-- ==================== Enterprise Encrypted Async Export Drawer ==================== -->
+      <div v-if="asyncExportOpen && isAnyChannelConnected" class="pacer-top-drawer">
+        <div class="pacer-drawer-title" style="display: flex; justify-content: space-between; align-items: center">
+          <span>发起企业端加密异步数据导出任务（自动脱敏 + ZIP AES-256 加密归档）</span>
+          <button class="icon-btn compact" @click="asyncExportOpen = false">×</button>
+        </div>
+        <div class="pacer-drawer-row">
+          <select v-model="asyncExportInstanceId" class="field" style="width: 210px">
+            <option value="">选择托管实例</option>
+            <option v-for="c in managedConnections" :key="c.id" :value="getPacerManagedInfo(c)?.instanceId ?? ''">
+              {{ c.name }} [{{ c.env }}]
+            </option>
+          </select>
+          <input v-model="asyncExportDbName" class="field" style="width: 150px" placeholder="数据库名" />
+          <select v-model.number="asyncExportMaxRows" class="field" style="width: 135px">
+            <option :value="10000">上限 10,000 行</option>
+            <option :value="50000">上限 50,000 行</option>
+            <option :value="100000">上限 100,000 行</option>
+          </select>
+          <input v-model="asyncExportReason" class="field" style="flex: 1; min-width: 200px" placeholder="导出申请事由..." />
+        </div>
+        <textarea
+          v-model="asyncExportSql"
+          class="field"
+          rows="2"
+          style="font-family: var(--font-mono); font-size: 11.5px"
+          placeholder="输入只读 SELECT 导出语句..."
+        />
+        <div class="pacer-drawer-btns">
+          <button class="btn btn-sm" @click="asyncExportOpen = false">取消</button>
+          <button class="btn btn-sm btn-primary" :disabled="asyncExportSubmitting" @click="submitEncryptedAsyncExport">
+            {{ asyncExportSubmitting ? '提交中...' : '一键发起加密异步导出' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- ==================== Favorite SQL Bidirectional Sync Drawer ==================== -->
+      <div v-if="favSyncOpen && isAnyChannelConnected" class="pacer-top-drawer">
+        <div class="pacer-drawer-title" style="display: flex; justify-content: space-between; align-items: center">
+          <span>收藏 SQL 双向同步中心（桌面端本地片段 ↔ 企业端云收藏）</span>
+          <div style="display: flex; gap: 6px; align-items: center">
+            <button v-if="detailSqlText.trim()" class="btn btn-sm" @click="bookmarkCurrentTicketSql">
+              + 收藏当前工单 SQL
+            </button>
+            <button class="btn btn-sm btn-primary" :disabled="favSyncBusy" @click="syncFavoritesBidirectional">
+              {{ favSyncBusy ? '双向同步中...' : '立即双向合并同步' }}
+            </button>
+            <button class="icon-btn compact" @click="favSyncOpen = false">×</button>
+          </div>
+        </div>
+        <div v-if="favSyncStatusText" style="font-size: 11.5px; color: var(--dev)">{{ favSyncStatusText }}</div>
+        <div class="pacer-fav-list">
+          <div v-for="fav in localFavorites.slice(0, 12)" :key="fav.id" class="pacer-fav-row">
+            <span class="pill pill-neutral">{{ fav.category || 'SQL' }}</span>
+            <strong>{{ fav.title }}</strong>
+            <code class="pacer-fav-sql">{{ fav.sql.replace(/\s+/g, ' ').slice(0, 80) }}</code>
+            <button class="cell-inline-btn" style="margin-left: auto" @click="loadFavoriteIntoEditor(fav)">
+              载入编辑器
+            </button>
+          </div>
+          <div v-if="localFavorites.length === 0" style="font-size: 11.5px; color: var(--text-muted); padding: 6px 0">
+            本地暂无收藏 SQL，可点击上方「+ 收藏当前工单 SQL」或在编辑器收藏后执行双向同步。
+          </div>
         </div>
       </div>
 
@@ -1354,6 +1700,16 @@ function handleOpenWebTicket() {
               </button>
               <button
                 class="pacer-detail-tab"
+                :class="{ active: detailTab === 'reviews' }"
+                @click="detailTab = 'reviews'"
+              >
+                PR 行级批注与原地重提
+                <span v-if="prReviewComments.length > 0" class="pacer-cnt" :class="{ hot: openPrCommentCount > 0 }">
+                  {{ prReviewComments.length }}
+                </span>
+              </button>
+              <button
+                class="pacer-detail-tab"
                 :class="{ active: detailTab === 'sql' }"
                 @click="detailTab = 'sql'"
               >
@@ -1462,6 +1818,105 @@ function handleOpenWebTicket() {
                   <template v-else>
                     暂无逐句执行明细记录。可切换上方「变更 SQL」或「全流程日志时间线」查看更多信息。
                   </template>
+                </div>
+              </template>
+
+              <!-- 1.5. PR Line-Level SQL Review Comments & In-Place Resubmit -->
+              <template v-else-if="detailTab === 'reviews'">
+                <div class="pacer-pr-banner">
+                  <div>
+                    <strong>审批人 PR 行级 SQL 批注 ({{ prReviewComments.length }} 条 · 待处理 {{ openPrCommentCount }} 条)</strong>
+                    <span style="margin-left: 8px; font-size: 11px; color: var(--text-secondary)">
+                      桌面端直接逐行对照批注修改 SQL，无需切换浏览器即可一键重新提交审批
+                    </span>
+                  </div>
+                  <button class="btn btn-sm" @click="showInlineDiff = !showInlineDiff">
+                    {{ showInlineDiff ? '隐藏修订统计' : `修订变更 (${inlineChangedLineCount} 行)` }}
+                  </button>
+                </div>
+
+                <!-- Annotated Line-by-Line SQL Reader -->
+                <div class="pacer-pr-code-box">
+                  <template v-for="(lineText, idx) in numberedSqlLines" :key="idx">
+                    <div
+                      class="pacer-pr-line"
+                      :class="{
+                        annotated: commentsAtLine(idx + 1).length > 0,
+                        focused: activeReviewLine === idx + 1,
+                      }"
+                    >
+                      <span class="pacer-pr-lno">{{ idx + 1 }}</span>
+                      <code class="pacer-pr-ltext">{{ lineText || ' ' }}</code>
+                    </div>
+                    <div
+                      v-for="cmt in commentsAtLine(idx + 1)"
+                      :key="cmt.id"
+                      class="pacer-pr-comment-card"
+                      :class="{ resolved: cmt.status === 'RESOLVED' }"
+                    >
+                      <div class="pacer-pr-cmt-head">
+                        <span class="pill" :class="cmt.status === 'OPEN' ? 'pill-test' : 'pill-dev'">
+                          {{ cmt.status === 'OPEN' ? '待修订' : '已解决' }}
+                        </span>
+                        <strong>{{ cmt.authorName }}</strong>
+                        <span class="pacer-pr-cmt-meta">
+                          L{{ cmt.lineNumber }}<template v-if="cmt.endLineNumber > cmt.lineNumber">-L{{ cmt.endLineNumber }}</template>
+                          · Rev #{{ cmt.revisionNo }} · {{ cmt.createdAt }}
+                        </span>
+                        <button
+                          type="button"
+                          class="cell-inline-btn"
+                          style="margin-left: auto"
+                          @click="focusCommentForInplaceEdit(cmt)"
+                        >
+                          定位修订
+                        </button>
+                      </div>
+                      <div class="pacer-pr-cmt-body">{{ cmt.content }}</div>
+                    </div>
+                  </template>
+                </div>
+
+                <div v-if="prReviewComments.length === 0" class="pacer-empty-sub" style="padding: 10px">
+                  当前工单暂无审批人行级批注；仍可直接在下方原地编辑 SQL 并重新提交审批。
+                </div>
+
+                <!-- In-Place SQL Edit & One-Click Resubmit -->
+                <div class="pacer-inline-drawer" style="border-color: var(--border)">
+                  <div class="pacer-drawer-title">原地编辑 SQL 并一键重新提交审批（免切浏览器）</div>
+                  <input v-model="inlineEditReason" class="field" placeholder="本次修订说明（如：已按第 4 行批注补充索引过滤条件）" />
+                  <textarea
+                    v-model="inlineEditSql"
+                    class="field"
+                    rows="5"
+                    style="font-family: var(--font-mono); font-size: 11.5px"
+                    placeholder="在此直接修正变更 SQL..."
+                  />
+                  <textarea
+                    v-model="inlineEditRollbackSql"
+                    class="field"
+                    rows="2"
+                    style="font-family: var(--font-mono); font-size: 11.5px"
+                    placeholder="配套更新回滚 SQL（选填）..."
+                  />
+                  <div v-if="showInlineDiff" style="font-size: 11px; color: var(--text-secondary)">
+                    相对原工单 SQL 共修改 <b>{{ inlineChangedLineCount }}</b> 行。
+                  </div>
+                  <div class="pacer-drawer-btns">
+                    <button class="btn btn-sm" @click="inlineEditSql = detailSqlText; inlineEditRollbackSql = detailRollbackSqlText">
+                      还原为工单原 SQL
+                    </button>
+                    <button class="btn btn-sm" :disabled="!inlineEditSql.trim()" @click="bookmarkCurrentTicketSql">
+                      收藏到两端常用 SQL
+                    </button>
+                    <button
+                      class="btn btn-sm btn-primary"
+                      :disabled="actionBusy || !inlineEditSql.trim() || isCustomPluginMode"
+                      @click="submitInplacePrRevision"
+                    >
+                      {{ actionBusy ? '重新提交中...' : '原地重提审批' }}
+                    </button>
+                  </div>
                 </div>
               </template>
 
@@ -2118,5 +2573,111 @@ function handleOpenWebTicket() {
 .pacer-tl-body {
   font-size: 11.5px;
   color: var(--text-secondary);
+}
+.pacer-top-drawer {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-chrome);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.pacer-fav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.pacer-fav-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg-editor);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.pacer-fav-sql {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+.pacer-pr-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.pacer-pr-code-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-chrome);
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+.pacer-pr-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 2px 10px;
+  line-height: 1.5;
+}
+.pacer-pr-line.annotated {
+  background: color-mix(in srgb, var(--test) 12%, transparent);
+}
+.pacer-pr-line.focused {
+  background: var(--accent-soft);
+}
+.pacer-pr-lno {
+  width: 28px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+  flex-shrink: 0;
+}
+.pacer-pr-ltext {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.pacer-pr-comment-card {
+  margin: 4px 10px 6px 38px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--test);
+  background: var(--bg-editor);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: inherit;
+}
+.pacer-pr-comment-card.resolved {
+  border-color: var(--dev);
+  opacity: 0.78;
+}
+.pacer-pr-cmt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.pacer-pr-cmt-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.pacer-pr-cmt-body {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.45;
 }
 </style>

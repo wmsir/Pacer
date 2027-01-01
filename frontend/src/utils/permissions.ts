@@ -43,6 +43,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
       { id: '/data-export', name: '异步数据导出', description: '超过 1000 行的受控大数据导出工单，走审批流并自动脱敏加水印' },
       { id: '/data-archiving', name: '冷热数据归档', description: '大表冷热数据分层归档、分批限流迁移、SHA-256 校验清理与活跃锁熔断保护' },
       { id: '/data-masking', name: '动态脱敏配置', description: '手机号、身份证、银行卡等脱敏规则策略配置' },
+      { id: '/enterprise-ops', name: '企业运维与安全总控', description: '时间点闪回回滚、全库敏感字段自动探测、分区表生命周期、真实巡检拓扑血缘与异构迁移评估' },
       { id: '/audit-dashboard', name: 'SQL 审计大盘', description: '全站 SQL 操作审计日志、拦截监控与合规看板' }
     ]
   },
@@ -190,6 +191,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-export',
       '/data-archiving',
       '/data-masking',
+      '/enterprise-ops',
       '/audit-dashboard',
       '/instance-list',
       '/resource-group-list',
@@ -197,6 +199,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/instance-accounts',
       '/instance-sessions',
       '/instance-params',
+      '/enterprise-ops',
       '/instance-config',
       '/schema-compare',
       '/workflow-designer',
@@ -244,6 +247,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/ticket-list',
       '/audit-dashboard',
       '/data-masking',
+      '/enterprise-ops',
       '/compliance-center'
     ]
   },
@@ -256,7 +260,8 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/instance-list',
       '/resource-group-list',
       '/instance-sessions',
-      '/instance-params'
+      '/instance-params',
+      '/enterprise-ops'
     ]
   }
 }

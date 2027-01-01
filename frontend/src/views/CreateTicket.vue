@@ -597,120 +597,38 @@
               </el-tag>
             </div>
 
-            <div class="input-mode-tabs" style="margin-top: 8px;">
-              <el-radio-group v-model="rollbackInputMode" size="default">
-                <el-radio-button value="TEXT">在线编写 / 粘贴回滚 SQL</el-radio-button>
-                <el-radio-button value="FILE">上传 .sql 备份附件</el-radio-button>
-              </el-radio-group>
-
-              <div class="quick-tools" v-if="rollbackInputMode === 'TEXT'">
-                <el-button size="small" type="success" plain :icon="DocumentCopy" @click="insertRollbackSample">
-                  插入标准回滚 SQL 范例
-                </el-button>
-                <el-button size="small" link @click="confirmClearRollbackText">清空</el-button>
-              </div>
-            </div>
-
-            <!-- 在线回滚 SQL 输入框 -->
-            <div v-if="rollbackInputMode === 'TEXT'" class="editor-workbench-container rollback-workbench">
-              <MonacoSqlEditor
-                v-model="form.rollbackSqlText"
-                height="170px"
-                :instance-id="form.instanceId"
-                :db-name="form.dbName"
-                placeholder="在此输入反向回滚 SQL 脚本（如对应 UPDATE 的旧值恢复语句或 DELETE 的补偿插入语句）..."
-              />
-
-              <!-- 编辑器底部信息状态栏 -->
-              <div class="editor-status-bar" style="background: var(--c-success-soft); border-color: var(--c-success-border);">
-                <div class="status-left">
-                  <span class="status-chip">
-                    <el-icon style="vertical-align: middle; margin-right: 2px;"><Tickets /></el-icon>
-                    行数: <b>{{ rollbackStats.lineCount }}</b> 行
-                  </span>
-                  <span class="status-chip">
-                    <el-icon style="vertical-align: middle; margin-right: 2px;"><Document /></el-icon>
-                    字符数: <b>{{ rollbackStats.charCount }}</b> 字符
-                  </span>
-                  <span class="status-chip">
-                    <el-icon style="vertical-align: middle; margin-right: 2px;"><Check /></el-icon>
-                    语句数: <b>{{ rollbackStats.stmtCount }}</b> 条
-                  </span>
-                </div>
-                <div class="status-right">
-                  <el-tag
-                    v-if="rollbackStats.invalidStatements.length === 0 && form.rollbackSqlText.trim()"
-                    size="small"
-                    type="success"
-                    effect="light"
-                  >
-                    回滚 SQL 语法合规
-                  </el-tag>
-                  <el-tag
-                    v-else-if="rollbackStats.invalidStatements.length > 0"
-                    size="small"
-                    type="danger"
-                    effect="dark"
-                  >
-                    存在 {{ rollbackStats.invalidStatements.length }} 处非 SQL 文本
-                  </el-tag>
-                </div>
-              </div>
-            </div>
-
-            <!-- 回滚真实性与关联性智能分析看板 -->
-            <div v-if="form.rollbackSqlText && form.rollbackSqlText.trim()" class="rollback-correlation-card" style="margin-top: 10px;">
-              <el-alert
-                :type="rollbackCorrelation.type"
-                show-icon
-                :closable="false"
-              >
-                <template #title>
-                  <div style="font-weight: 700; font-size: 13px;">
-                    {{ rollbackCorrelation.title }}
-                  </div>
-                </template>
-                <template #default>
-                  <div style="font-size: 12px; line-height: 1.6; margin-top: 4px;">
-                    <div>{{ rollbackCorrelation.desc }}</div>
-                    <div style="display: flex; gap: 14px; margin-top: 6px; flex-wrap: wrap; align-items: center;">
-                      <span style="color: var(--c-text-2);">
-                        执行脚本涉及表：
-                        <el-tag v-for="t in rollbackCorrelation.execTables" :key="t" size="small" type="primary" effect="plain" style="margin-right: 4px;">{{ t }}</el-tag>
-                        <span v-if="rollbackCorrelation.execTables.length === 0" style="color: var(--c-text-4);">暂未解析到表名</span>
-                      </span>
-                      <span style="color: var(--c-text-2);">
-                        回滚方案目标表：
-                        <el-tag v-for="t in rollbackCorrelation.rollbackTables" :key="t" size="small" :type="rollbackCorrelation.matched ? 'success' : 'danger'" effect="plain" style="margin-right: 4px;">{{ t }}</el-tag>
-                        <span v-if="rollbackCorrelation.rollbackTables.length === 0" style="color: var(--c-text-4);">暂未解析到表名</span>
-                      </span>
-                    </div>
-                  </div>
-                </template>
-              </el-alert>
-            </div>
-
-            <!-- 回滚/备份文件上传 -->
-            <div v-if="rollbackInputMode === 'FILE'" class="upload-wrapper">
-              <el-upload
-                ref="rollbackUploadRef"
-                class="upload-box"
-                drag
-                action="#"
-                :auto-upload="false"
-                :on-change="handleRollbackFileChange"
-                :on-exceed="handleRollbackFileExceed"
-                :on-remove="handleRollbackFileRemove"
-                :limit="1"
-                accept=".sql,.txt,.gz,.dump"
-              >
-                <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
-                <div class="el-upload__text">将备份/回滚 .sql 附件拖拽到此处，或 <em>点击上传</em></div>
-                <template #tip>
-                  <div class="el-upload__tip">支持上传预先导出的业务快照 .sql 或 mysqldump 备份包</div>
-                </template>
-              </el-upload>
-            </div>
+            <TicketFlashbackQuickCard
+              mode="create"
+              :instance-id="form.instanceId"
+              :db-name="form.dbName"
+              v-model:rollback-input-mode="rollbackInputMode"
+              v-model:rollback-sql-text="form.rollbackSqlText"
+              :rollback-stats="rollbackStats"
+              :rollback-correlation="rollbackCorrelation"
+              @insert-sample="insertRollbackSample"
+              @clear-rollback="confirmClearRollbackText"
+            >
+              <template #upload>
+                <el-upload
+                  ref="rollbackUploadRef"
+                  class="upload-box"
+                  drag
+                  action="#"
+                  :auto-upload="false"
+                  :on-change="handleRollbackFileChange"
+                  :on-exceed="handleRollbackFileExceed"
+                  :on-remove="handleRollbackFileRemove"
+                  :limit="1"
+                  accept=".sql,.txt,.gz,.dump"
+                >
+                  <el-icon class="el-icon--upload"><UploadFilled /></el-icon>
+                  <div class="el-upload__text">将备份/回滚 .sql 附件拖拽到此处，或 <em>点击上传</em></div>
+                  <template #tip>
+                    <div class="el-upload__tip">支持上传预先导出的业务快照 .sql 或 mysqldump 备份包</div>
+                  </template>
+                </el-upload>
+              </template>
+            </TicketFlashbackQuickCard>
 
             <!-- 若未开启第 4 步预执行校验，则在第 3 步底部展示提交栏 -->
             <div v-if="!isStep4Visible" class="submit-footer-bar">
@@ -894,7 +812,6 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useTicketSqlDraft } from '../composables/useTicketSqlDraft'
 import SqlMonacoWorkbench from '../components/SqlMonacoWorkbench.vue'
-import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import { useRouter, useRoute, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox, ElNotification, genFileId } from 'element-plus'
 import type { UploadInstance, UploadFile, UploadRawFile } from 'element-plus'
@@ -904,7 +821,7 @@ import {
   ArrowLeft, ArrowUp, ArrowDown, CopyDocument, Check, DocumentCopy,
   UploadFilled, VideoPlay,
   FullScreen, ScaleToOriginal,
-  Share, Refresh, Warning, Tickets, Document,
+  Share, Refresh, Warning,
   Setting
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
@@ -916,6 +833,7 @@ import MixedScriptSplitBanner from '../components/MixedScriptSplitBanner.vue'
 import BreakGlassModal from '../components/BreakGlassModal.vue'
 import TicketBpmnPreviewCard from '../components/TicketBpmnPreviewCard.vue'
 import TicketRiskSummaryStrip from '../components/ticket/TicketRiskSummaryStrip.vue'
+import TicketFlashbackQuickCard from '../components/ticket/TicketFlashbackQuickCard.vue'
 
 const ddlWizardVisible = ref(false)
 const breakGlassVisible = ref(false)
@@ -1502,7 +1420,15 @@ const rollbackStats = computed(() => {
   }
 })
 
-const rollbackCorrelation = computed(() => {
+const rollbackCorrelation = computed((): {
+  status: string
+  type: 'info' | 'error' | 'success' | 'warning'
+  title: string
+  desc: string
+  execTables: string[]
+  rollbackTables: string[]
+  matched: boolean
+} => {
   const execTables = extractTablesFromSql(form.value.sqlText || '')
   const rollbackTables = rollbackStats.value.tables
   const hasRollbackText = form.value.rollbackSqlText && form.value.rollbackSqlText.trim().length > 0
@@ -2647,8 +2573,15 @@ const loadTicketForClone = async (ticketId: number | string) => {
   }
 }
 
-// 由表结构对比、自动回滚脚本等页面带过来的预填内容
-const applyTicketPrefill = async (p: { instanceId: number | string; dbName: string; sqlText: string; reason?: string; type?: string }) => {
+// 由表结构对比、自动回滚脚本、时间点闪回等页面带过来的预填内容
+const applyTicketPrefill = async (p: {
+  instanceId: number | string
+  dbName: string
+  sqlText: string
+  rollbackSqlText?: string
+  reason?: string
+  type?: string
+}) => {
   form.value.instanceId = p.instanceId
   await loadDatabasesForInstance(p.instanceId)
   form.value.dbName = p.dbName || ''
@@ -2656,10 +2589,14 @@ const applyTicketPrefill = async (p: { instanceId: number | string; dbName: stri
   form.value.reason = p.reason || ''
   sqlInputMode.value = 'TEXT'
   form.value.sqlText = p.sqlText || ''
+  if (p.rollbackSqlText && p.rollbackSqlText.trim()) {
+    rollbackInputMode.value = 'TEXT'
+    form.value.rollbackSqlText = p.rollbackSqlText
+  }
   await fetchRoutingPreview()
   ElNotification({
     title: '已预填工单内容',
-    message: '请核对目标库与 SQL 后再提交审批。',
+    message: p.rollbackSqlText ? '已同步带入变更 SQL 与逆向回滚脚本，请核对后提交审批。' : '请核对目标库与 SQL 后再提交审批。',
     type: 'success',
     duration: 4000
   })

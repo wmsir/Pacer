@@ -1,26 +1,18 @@
 package com.wmdb.controller;
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import com.wmdb.common.Result;
 import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.DbInstanceService;
 import com.wmdb.service.ReleaseService;
 import lombok.Data;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
 
 /**
- * 数据库发布平台控制器
- *
- * @author wm
+ * 数据库发布平台与主从复制拓扑控制器
  */
-/* 预览功能：当前返回的是演示数据，默认不对外暴露。设置 wmdb.preview-features.enabled=true 才会注册这些接口。 */
-@ConditionalOnProperty(name = "wmdb.preview-features.enabled", havingValue = "true")
 @RestController
 @RequestMapping("/api/v1/release")
 public class ReleaseController {
@@ -49,8 +41,8 @@ public class ReleaseController {
         return Result.success(releaseService.blueGreenDeployment(request.getTicketId(), request.getTargetEnv()));
     }
 
-    @org.springframework.web.bind.annotation.GetMapping("/topology")
-    public Result<Map<String, Object>> getTopology(@org.springframework.web.bind.annotation.RequestParam("instanceId") Long instanceId) {
+    @GetMapping("/topology")
+    public Result<Map<String, Object>> getTopology(@RequestParam("instanceId") Long instanceId) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         dbInstanceService.requireInstanceAccess(instanceId, user);
         return Result.success(releaseService.getReplicationTopology(instanceId));

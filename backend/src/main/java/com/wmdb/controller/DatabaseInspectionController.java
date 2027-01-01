@@ -1,20 +1,22 @@
 package com.wmdb.controller;
 
 import com.wmdb.common.Result;
+import com.wmdb.exception.BusinessException;
+import com.wmdb.model.SysUser;
 import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.DatabaseInspectionService;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 
 /**
- * 数据库巡检控制器
- *
- * @author wm
+ * 数据库真实健康巡检控制器
  */
-/* 预览功能：当前返回的是演示数据，默认不对外暴露。设置 wmdb.preview-features.enabled=true 才会注册这些接口。 */
-@ConditionalOnProperty(name = "wmdb.preview-features.enabled", havingValue = "true")
 @RestController
 @RequestMapping("/api/v1/inspection")
 public class DatabaseInspectionController {
@@ -29,8 +31,36 @@ public class DatabaseInspectionController {
     }
 
     @PostMapping("/generate")
-    public Result<Map<String, Object>> generateReport(@RequestParam("instanceId") Long instanceId) {
-        privilegeGuard.requireAdminOrDba();
-        return Result.success(inspectionService.generateInspectionReport(instanceId));
+    public Result<Map<String, Object>> generateReport(
+            @RequestParam(value = "instanceId", required = false) Long instanceId,
+            @RequestBody(required = false) Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        Long resolvedId = instanceId;
+        if (resolvedId == null && body != null && body.get("instanceId") != null) {
+            try {
+                resolvedId = Long.parseLong(String.valueOf(body.get("instanceId")).trim());
+            } catch (NumberFormatException ex) {
+                throw new BusinessException("A0400", "目标实例 ID 格式无效");
+            }
+        }
+        return Result.success(inspectionService.generateInspectionReport(user, resolvedId));
+    }
+
+    @GetMapping("/reports")
+    public Result<List<Map<String, Object>>> listReports(
+            @RequestParam(value = "instanceId", required = false) Long instanceId,
+            @RequestParam(value = "limit", defaultValue = "30") int limit) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(inspectionService.listInspectionReports(user, instanceId, limit));
+    }
+
+    @GetMapping("/reports/{id:\\d+}/export-html")
+    public ResponseEntity<String> exportReportHtml(@PathVariable("id") Long id) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        String html = inspectionService.exportReportHtml(user, id);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"inspection-report-" + id + ".html\"")
+                .contentType(new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8))
+                .body(html);
     }
 }

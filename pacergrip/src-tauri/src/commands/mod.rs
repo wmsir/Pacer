@@ -2075,3 +2075,121 @@ pub async fn run_large_sql_script_stream_cmd(
     )
     .await
 }
+
+// ============================================================================
+// v0.10.25 Full Competitor Parity Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn profile_table_data_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    sql_or_table: String,
+    is_table: Option<bool>,
+    sample_limit: Option<usize>,
+) -> Result<pacer_runtime::competitor_power::TableDataProfileResultDto, String> {
+    pacer_runtime::competitor_power::profile_table_data(
+        &state,
+        profile_id,
+        db_name,
+        sql_or_table,
+        is_table.unwrap_or(true),
+        sample_limit.unwrap_or(5000),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn analyze_lock_blocking_tree_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<pacer_runtime::competitor_power::LockBlockingAnalysisDto, String> {
+    pacer_runtime::competitor_power::analyze_lock_blocking_tree(&state, profile_id).await
+}
+
+#[tauri::command]
+pub async fn execute_cross_instance_federated_sql_cmd(
+    state: State<'_, AppState>,
+    sources: Vec<pacer_runtime::competitor_power::FederationSourceSpecDto>,
+    federated_sql: String,
+    limit: Option<usize>,
+) -> Result<pacer_runtime::competitor_power::FederatedQueryOutputDto, String> {
+    pacer_runtime::competitor_power::execute_cross_instance_federated_sql(
+        &state,
+        sources,
+        federated_sql,
+        limit.unwrap_or(1000),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn assess_sql_migration_compatibility_cmd(
+    state: State<'_, AppState>,
+    source_dialect: String,
+    target_dialect: String,
+    sql_or_ddl_batch: String,
+    profile_id: Option<String>,
+    db_name: Option<String>,
+) -> Result<pacer_runtime::competitor_power::MigrationAssessmentReportDto, String> {
+    pacer_runtime::competitor_power::assess_sql_migration_compatibility(
+        &state,
+        source_dialect,
+        target_dialect,
+        sql_or_ddl_batch,
+        profile_id,
+        db_name,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn seed_multi_table_fk_data_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    tables: Vec<pacer_runtime::competitor_power::MultiTableSeedTableSpecDto>,
+    rows_per_root: Option<usize>,
+    distribution: Option<String>,
+    dry_run: Option<bool>,
+) -> Result<pacer_runtime::competitor_power::MultiTableSeedResultDto, String> {
+    pacer_runtime::competitor_power::seed_multi_table_fk_data(
+        &state,
+        profile_id,
+        db_name,
+        tables,
+        rows_per_root.unwrap_or(50),
+        distribution.unwrap_or_else(|| "pareto".to_string()),
+        dry_run.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn query_serverless_or_remote_lakehouse_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::competitor_power::ServerlessOrRemoteParquetRequest,
+) -> Result<pacer_runtime::competitor_power::RemoteQueryOutputDto, String> {
+    pacer_runtime::competitor_power::query_serverless_or_remote_lakehouse(&state, request).await
+}
+
+#[tauri::command]
+pub async fn redis_inspect_cluster_and_memory_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_index: Option<u32>,
+    sample_keys: Option<usize>,
+    publish_channel: Option<String>,
+    publish_message: Option<String>,
+) -> Result<pacer_runtime::competitor_power::RedisClusterAndMemoryDto, String> {
+    pacer_runtime::competitor_power::redis_inspect_cluster_and_memory(
+        &state,
+        profile_id,
+        db_index.unwrap_or(0),
+        sample_keys.unwrap_or(300),
+        publish_channel,
+        publish_message,
+    )
+    .await
+}

@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "تشخيص الفهارس الذكي",
   "oncallCopyDdl": "نسخ DDL",
   "oncallQuickAction": "طوارئ / إنهاء الجلسات",
-  "oncallBlockingTag": "محجوب / انتظار قفل"
+  "oncallBlockingTag": "محجوب / انتظار قفل",
+  "navGovernance": "الحوكمة",
+  "govGuardTitle": "وحدة الحوكمة والطوارئ",
+  "govGuardSubtitle": "اعتماد الوصول والتصدير · استعلام مقنّع · فحص الصحة وانحراف البنية",
+  "govTabApprovals": "الاعتمادات",
+  "govTabLookup": "استعلام مقنّع",
+  "govTabInspection": "الصحة والانحراف",
+  "govQueryAccessSection": "طلبات صلاحية الاستعلام المؤقتة",
+  "govDataExportSection": "مهام تصدير البيانات غير المتزامنة",
+  "govLookupExecute": "تنفيذ استعلام مقنّع (LIMIT <= 20)",
+  "govMaskedBadge": "مُقنّع",
+  "govTriggerInspection": "تشغيل فحص مباشر",
+  "govInspectionReports": "تقارير صحة المثيلات",
+  "govDriftAlerts": "تنبيهات انحراف البنية",
+  "govOutOfBandBadge": "انحراف غير مصرح به"
 }

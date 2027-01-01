@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Index-Diagnose",
   "oncallCopyDdl": "DDL kopieren",
   "oncallQuickAction": "Notfall / Sitzungen beenden",
-  "oncallBlockingTag": "Blockiert / Sperre"
+  "oncallBlockingTag": "Blockiert / Sperre",
+  "navGovernance": "Governance",
+  "govGuardTitle": "Governance- & Notfallkonsole",
+  "govGuardSubtitle": "Zugriffs- & Exportfreigaben · Maskierte Abfrage · Zustand & Drift",
+  "govTabApprovals": "Freigaben",
+  "govTabLookup": "Maskierte Suche",
+  "govTabInspection": "Zustand & Drift",
+  "govQueryAccessSection": "Temporäre Abfragezugriffsanträge",
+  "govDataExportSection": "Asynchrone Datenexport-Aufträge",
+  "govLookupExecute": "Maskierte Abfrage starten (LIMIT <= 20)",
+  "govMaskedBadge": "Maskiert",
+  "govTriggerInspection": "Live-Prüfung starten",
+  "govInspectionReports": "Instanz-Gesundheitsberichte",
+  "govDriftAlerts": "Schema-Drift-Warnungen",
+  "govOutOfBandBadge": "Unautorisierte Änderung"
 }

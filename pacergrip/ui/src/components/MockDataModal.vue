@@ -7,12 +7,15 @@ import {
   listForeignKeys,
   listTables,
   mockDataInsert,
+  seedMultiTableFkCoordinatedData,
   type ColumnMeta,
   type ConnectionProfile,
   type DatabaseMeta,
   type ForeignKeyMeta,
   type MockDataColumnRuleDto,
   type MockDataInsertResultDto,
+  type MultiTableSeedResultDto,
+  type MultiTableSeedTableSpecDto,
   type TableMeta,
 } from '../api/ipc';
 import {
@@ -83,7 +86,19 @@ const prodConfirmChecked = ref(false);
 const prodConfirmTableInput = ref('');
 const lastResult = ref<MockDataInsertResultDto | null>(null);
 
+// Flagship #9: Multi-Table FK Coordinated Seeding Mode
+const mockMode = ref<'single' | 'multi_fk'>('single');
+const multiTableSearch = ref('');
+const multiSelectedTables = reactive<Record<string, boolean>>({});
+const multiRowCountOverrides = reactive<Record<string, number | undefined>>({});
+const multiRowsPerRoot = ref(50);
+const multiDistribution = ref<'pareto' | 'uniform'>('pareto');
+const multiRunning = ref(false);
+const multiPreviewResult = ref<MultiTableSeedResultDto | null>(null);
+const multiFinalResult = ref<MultiTableSeedResultDto | null>(null);
+
 const ROW_COUNT_PRESETS = [10, 100, 1000, 10000, 50000, 100000];
+const MULTI_ROOT_PRESETS = [20, 50, 100, 500, 1000];
 
 function engineKeyOfProfile(prof: ConnectionProfile | undefined | null): string {
   if (!prof) return 'mysql';
@@ -104,11 +119,101 @@ const isProdTarget = computed(() => selectedProfile.value?.env === 'PROD');
 
 const prodGuardSatisfied = computed(() => {
   if (!isProdTarget.value) return true;
+  if (mockMode.value === 'multi_fk') {
+    return (
+      prodConfirmChecked.value &&
+      prodConfirmTableInput.value.trim() === selectedDbName.value.trim()
+    );
+  }
   return (
     prodConfirmChecked.value &&
     prodConfirmTableInput.value.trim() === selectedTableName.value.trim()
   );
 });
+
+const filteredMultiTables = computed(() => {
+  const q = multiTableSearch.value.trim().toLowerCase();
+  if (!q) return tableOptions.value;
+  return tableOptions.value.filter((t) => t.name.toLowerCase().includes(q));
+});
+
+const chosenMultiTableSpecs = computed<MultiTableSeedTableSpecDto[]>(() =>
+  tableOptions.value
+    .filter((t) => multiSelectedTables[t.name])
+    .map((t) => {
+      const ov = multiRowCountOverrides[t.name];
+      return {
+        tableName: t.name,
+        rowCount: ov && Number.isFinite(ov) && ov > 0 ? Math.floor(ov) : undefined,
+      };
+    }),
+);
+
+function selectAllMultiTables(checked: boolean) {
+  for (const t of filteredMultiTables.value) {
+    multiSelectedTables[t.name] = checked;
+  }
+}
+
+async function runMultiTableSeed(dryRun: boolean) {
+  errorMsg.value = '';
+  if (!selectedProfileId.value || !selectedDbName.value) {
+    errorMsg.value = '请先选择目标数据源与数据库';
+    return;
+  }
+  if (chosenMultiTableSpecs.value.length === 0) {
+    errorMsg.value = '请至少勾选 1 张需要协同造数的数据表';
+    return;
+  }
+  if (!dryRun && isReadOnlyTarget.value) {
+    errorMsg.value = '目标连接处于只读模式，无法写入多表仿真数据';
+    return;
+  }
+  if (!dryRun && !prodGuardSatisfied.value) {
+    errorMsg.value = `目标为生产环境 (PROD)，请勾选风险确认并准确输入数据库名「${selectedDbName.value}」`;
+    return;
+  }
+  multiRunning.value = true;
+  try {
+    const res = await seedMultiTableFkCoordinatedData(
+      selectedProfileId.value,
+      selectedDbName.value,
+      chosenMultiTableSpecs.value,
+      Math.max(5, Math.min(20000, Math.floor(Number(multiRowsPerRoot.value) || 50))),
+      multiDistribution.value,
+      dryRun,
+    );
+    if (dryRun) {
+      multiPreviewResult.value = res;
+      emit('notify', `已完成多表 FK 拓扑序预演：共 ${res.orderedTables.length} 张表`);
+    } else {
+      multiFinalResult.value = res;
+      const totalInserted = Object.values(res.insertedCounts).reduce((a, b) => a + b, 0);
+      emit(
+        'notify',
+        `多表外键协同造数完成：写入 ${res.orderedTables.length} 张表共 ${totalInserted.toLocaleString()} 行（${res.durationMs} ms）`,
+      );
+      emit(
+        'data-inserted',
+        selectedProfileId.value,
+        selectedDbName.value,
+        res.orderedTables[0] || selectedTableName.value,
+        totalInserted,
+      );
+    }
+  } catch (err) {
+    errorMsg.value = `${dryRun ? '拓扑序预演失败' : '多表协同造数失败'}：${String(err)}`;
+  } finally {
+    multiRunning.value = false;
+  }
+}
+
+function sendMultiPreviewSqlToEditor() {
+  const stmts = multiPreviewResult.value?.previewStatements ?? multiFinalResult.value?.previewStatements ?? [];
+  if (stmts.length === 0) return;
+  emit('send-sql-to-editor', `${stmts.join('\n')}\n`, selectedProfileId.value, selectedDbName.value);
+  emit('close');
+}
 
 const activeDtoRules = computed<MockDataColumnRuleDto[]>(() =>
   ruleRows.value
@@ -251,6 +356,12 @@ async function onSelectionChange(level: 'profile' | 'db' | 'table') {
     tableOptions.value = rawTables.filter(
       (t) => !(t.tableType ?? '').toUpperCase().includes('VIEW'),
     );
+    for (const k of Object.keys(multiSelectedTables)) delete multiSelectedTables[k];
+    for (const t of tableOptions.value.slice(0, 6)) {
+      multiSelectedTables[t.name] = true;
+    }
+    multiPreviewResult.value = null;
+    multiFinalResult.value = null;
     if (!tableOptions.value.some((t) => t.name === selectedTableName.value)) {
       selectedTableName.value = tableOptions.value[0]?.name ?? '';
     }
@@ -430,6 +541,24 @@ watch(
           <span v-if="selectedProfile" class="pill" :class="isProdTarget ? 'pill-prod' : 'pill-neutral'">
             {{ selectedProfile.name }} · {{ selectedProfile.env }}
           </span>
+          <div class="mock-mode-switch">
+            <button
+              type="button"
+              class="commercial-chip"
+              :class="{ active: mockMode === 'single' }"
+              @click="mockMode = 'single'"
+            >
+              单表造数
+            </button>
+            <button
+              type="button"
+              class="commercial-chip"
+              :class="{ active: mockMode === 'multi_fk' }"
+              @click="mockMode = 'multi_fk'"
+            >
+              多表外键拓扑协同造数
+            </button>
+          </div>
         </div>
         <button class="icon-btn compact" type="button" @click="emit('close')">×</button>
       </div>
@@ -450,13 +579,13 @@ watch(
             <option v-for="d in dbOptions" :key="d.name" :value="d.name">{{ d.name }}</option>
           </select>
         </div>
-        <div class="mock-picker-item">
+        <div v-if="mockMode === 'single'" class="mock-picker-item">
           <label>目标数据表</label>
           <select v-model="selectedTableName" class="field" @change="onSelectionChange('table')">
             <option v-for="t in tableOptions" :key="t.name" :value="t.name">{{ t.name }}</option>
           </select>
         </div>
-        <div class="mock-picker-actions">
+        <div v-if="mockMode === 'single'" class="mock-picker-actions">
           <button
             class="btn btn-sm"
             type="button"
@@ -479,6 +608,9 @@ watch(
       <div v-if="errorMsg" class="status-banner-error" style="margin-bottom: 10px">
         {{ errorMsg }}
       </div>
+
+      <!-- ==================== MODE A: SINGLE TABLE ==================== -->
+      <template v-if="mockMode === 'single'">
 
       <!-- Rules Table -->
       <div class="mock-section-head">
@@ -750,6 +882,190 @@ watch(
           </button>
         </div>
       </div>
+      </template>
+
+      <!-- ==================== MODE B: MULTI-TABLE FK COORDINATED SEEDING ==================== -->
+      <template v-else>
+        <div class="mock-section-head">
+          <strong>勾选关联数据表 ({{ chosenMultiTableSpecs.length }}/{{ tableOptions.length }} 已选)</strong>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <input
+              v-model="multiTableSearch"
+              class="field mock-compact-field"
+              style="width: 190px"
+              placeholder="筛选数据表..."
+            />
+            <button type="button" class="btn btn-sm" @click="selectAllMultiTables(true)">全选</button>
+            <button type="button" class="btn btn-sm" @click="selectAllMultiTables(false)">清空</button>
+          </div>
+        </div>
+
+        <div class="mock-rules-wrap" style="max-height: 210px">
+          <table class="designer-table">
+            <thead>
+              <tr>
+                <th style="width: 38px; text-align: center">勾选</th>
+                <th>数据表名</th>
+                <th style="width: 130px">估算行数</th>
+                <th style="width: 170px">独立造数行数（留空跟随根表）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="tbl in filteredMultiTables" :key="tbl.name">
+                <td style="text-align: center">
+                  <input v-model="multiSelectedTables[tbl.name]" type="checkbox" />
+                </td>
+                <td class="mono">{{ tbl.name }}</td>
+                <td class="mono mock-hint">{{ tbl.estimatedRows ?? '-' }}</td>
+                <td>
+                  <input
+                    v-model.number="multiRowCountOverrides[tbl.name]"
+                    type="number"
+                    min="1"
+                    max="50000"
+                    class="field mock-compact-field"
+                    style="width: 120px"
+                    :disabled="!multiSelectedTables[tbl.name]"
+                    :placeholder="`默认 ${multiRowsPerRoot}`"
+                  />
+                </td>
+              </tr>
+              <tr v-if="filteredMultiTables.length === 0">
+                <td colspan="4" class="mock-empty-cell">当前数据库无可造数数据表</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="mock-config-bar">
+          <div class="mock-param-inline" style="flex-wrap: wrap">
+            <label class="mock-inline-label">父表基准行数</label>
+            <input
+              v-model.number="multiRowsPerRoot"
+              type="number"
+              min="5"
+              max="20000"
+              class="field mock-compact-field"
+              style="width: 92px"
+            />
+            <button
+              v-for="p in MULTI_ROOT_PRESETS"
+              :key="p"
+              type="button"
+              class="commercial-chip"
+              :class="{ active: multiRowsPerRoot === p }"
+              @click="multiRowsPerRoot = p"
+            >
+              {{ p }}
+            </button>
+          </div>
+
+          <div class="mock-param-inline">
+            <label class="mock-inline-label">外键关联分布</label>
+            <button
+              type="button"
+              class="commercial-chip"
+              :class="{ active: multiDistribution === 'pareto' }"
+              @click="multiDistribution = 'pareto'"
+            >
+              帕累托二八分布 (80/20 热点仿真)
+            </button>
+            <button
+              type="button"
+              class="commercial-chip"
+              :class="{ active: multiDistribution === 'uniform' }"
+              @click="multiDistribution = 'uniform'"
+            >
+              均匀分布
+            </button>
+          </div>
+        </div>
+
+        <!-- Dry-Run Topological Preview Panel -->
+        <div v-if="multiPreviewResult" class="mock-multi-preview">
+          <div class="mock-section-head">
+            <strong>FK 依赖拓扑执行序（自动先写父表、再按外键主键池写子表）</strong>
+            <span class="mock-hint">{{ multiPreviewResult.summary }}</span>
+          </div>
+          <div class="mock-topo-chain">
+            <template v-for="(tbl, idx) in multiPreviewResult.orderedTables" :key="tbl">
+              <span v-if="idx > 0" class="mock-topo-arrow">→</span>
+              <span class="pill pill-neutral mono">
+                {{ idx + 1 }}. {{ tbl }} ({{ multiPreviewResult.insertedCounts[tbl] ?? multiRowsPerRoot }} 行)
+              </span>
+            </template>
+          </div>
+          <pre v-if="multiPreviewResult.previewStatements.length > 0" class="mock-multi-sql">{{ multiPreviewResult.previewStatements.join('\n') }}</pre>
+        </div>
+
+        <div v-if="isProdTarget" class="mock-prod-alert">
+          <div class="mock-prod-alert-title">
+            ⚠ 生产环境写入强提醒：当前连接「{{ selectedProfile?.name }}」标记为 PROD，请谨慎确认！
+          </div>
+          <div class="mock-prod-confirm-row">
+            <label class="commercial-check" style="color: var(--prod); font-weight: 600">
+              <input v-model="prodConfirmChecked" type="checkbox" />
+              <span>我已知晓风险并确认向生产库执行多表协同造数</span>
+            </label>
+            <input
+              v-model="prodConfirmTableInput"
+              type="text"
+              class="field mock-compact-field"
+              style="width: 210px"
+              :placeholder="`请输入库名 ${selectedDbName} 以解锁`"
+            />
+          </div>
+        </div>
+
+        <div v-if="multiFinalResult" class="mock-result-banner">
+          <strong>多表协同造数完成：</strong>{{ multiFinalResult.summary }}（耗时 {{ multiFinalResult.durationMs }} ms）
+          <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 5px">
+            <span v-for="(cnt, tbl) in multiFinalResult.insertedCounts" :key="tbl" class="pill pill-dev mono">
+              {{ tbl }}: +{{ cnt }} 行
+            </span>
+          </div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 12px">
+          <div style="display: flex; gap: 8px">
+            <button
+              class="btn btn-sm"
+              type="button"
+              :disabled="multiRunning || chosenMultiTableSpecs.length === 0"
+              @click="runMultiTableSeed(true)"
+            >
+              {{ multiRunning ? '预演中...' : '预演 FK 拓扑序与采样语句' }}
+            </button>
+            <button
+              v-if="multiPreviewResult?.previewStatements?.length"
+              class="btn btn-sm"
+              type="button"
+              @click="sendMultiPreviewSqlToEditor"
+            >
+              发送采样 SQL 到编辑器
+            </button>
+          </div>
+          <div style="display: flex; gap: 8px">
+            <button class="btn btn-sm" type="button" :disabled="multiRunning" @click="emit('close')">
+              关闭
+            </button>
+            <button
+              class="btn btn-sm btn-primary"
+              type="button"
+              :disabled="
+                multiRunning ||
+                busy ||
+                isReadOnlyTarget ||
+                chosenMultiTableSpecs.length === 0 ||
+                !prodGuardSatisfied
+              "
+              @click="runMultiTableSeed(false)"
+            >
+              {{ multiRunning ? '协同造数中...' : `一键协同造数 (${chosenMultiTableSpecs.length} 表)` }}
+            </button>
+          </div>
+        </div>
+      </template>
     </div>
   </div>
 </template>
@@ -766,6 +1082,50 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mock-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+}
+
+.mock-multi-preview {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-editor);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mock-topo-chain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mock-topo-arrow {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.mock-multi-sql {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 145px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
 }
 
 .mock-target-bar {

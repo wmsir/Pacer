@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Diagnostic d’index",
   "oncallCopyDdl": "Copier le DDL",
   "oncallQuickAction": "Urgence / Arrêter sessions",
-  "oncallBlockingTag": "Bloqué / Verrou"
+  "oncallBlockingTag": "Bloqué / Verrou",
+  "navGovernance": "Gouvernance",
+  "govGuardTitle": "Console Gouvernance et Urgence",
+  "govGuardSubtitle": "Approbations accès & export · Requête masquée · Santé & dérive",
+  "govTabApprovals": "Approbations",
+  "govTabLookup": "Requête masquée",
+  "govTabInspection": "Santé & Dérive",
+  "govQueryAccessSection": "Demandes d'accès temporaire",
+  "govDataExportSection": "Tâches d'export de données",
+  "govLookupExecute": "Exécuter la requête masquée (LIMIT <= 20)",
+  "govMaskedBadge": "Masqué",
+  "govTriggerInspection": "Lancer l'inspection",
+  "govInspectionReports": "Rapports de santé des instances",
+  "govDriftAlerts": "Alertes de dérive de schéma",
+  "govOutOfBandBadge": "Dérive non autorisée"
 }

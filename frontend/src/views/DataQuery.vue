@@ -157,6 +157,25 @@
           >
             AI 生成只读 SQL
           </el-button>
+          <el-button
+            type="primary"
+            plain
+            @click="openPowerDrawer('federated')"
+          >
+            跨库联邦 SQL
+          </el-button>
+          <el-button
+            plain
+            @click="openPowerDrawer('team-queries')"
+          >
+            团队共享库
+          </el-button>
+          <el-button
+            plain
+            @click="openPowerDrawer('data-profile')"
+          >
+            数据质量剖析
+          </el-button>
           <el-tooltip
             :disabled="isQueryExportSupported"
             content="当前数据库实例未开启【支持数据导出】权限，严禁导出脱库"
@@ -330,6 +349,22 @@
                 @click="handleFormatCurrentSql"
               >
                 格式化
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                title="将光标处表名/列名后缀 (.sel / .cnt / .nn / .desc / .grp) 快捷展开为 SQL"
+                @click="handleExpandPostfixAtCursor"
+              >
+                后缀展开
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                title="将 MyBatis / Hibernate 日志合并还原为可执行 SQL"
+                @click="openPowerDrawer('orm-log')"
+              >
+                ORM 日志还原
               </el-button>
               <el-button
                 size="small"
@@ -674,6 +709,52 @@
       :tables="tableList"
       @apply-sql="handleApplyGeneratedSql"
     />
+
+    <!-- P6: 跨库联邦 SQL / 团队参数化共享库与短链 / 数据质量剖析直方图 / ORM 日志还原 -->
+    <WebQueryPowerDrawers
+      :active-drawer="activePowerDrawer"
+      :instances="instances"
+      :selected-instance-id="selectedInstanceId"
+      :selected-db-name="selectedDbName"
+      :active-table-name="currentActiveTable"
+      :current-sql="currentTab?.sql || ''"
+      :local-columns="currentTab?.result?.columns || []"
+      :local-rows="currentTab?.result?.rows || []"
+      :permalink-code="activePermalinkCode"
+      @close="closePowerDrawer"
+      @apply-sql="handleApplyPowerSql"
+      @apply-result="handleApplyPowerResult"
+    />
+
+    <!-- P6: 子查询 / CTE 执行范围选择器 -->
+    <el-dialog
+      v-model="scopePickerVisible"
+      title="选择要执行的 SQL 范围（子查询 / CTE / 主语句）"
+      width="620px"
+      append-to-body
+    >
+      <div class="scope-picker-list">
+        <div
+          v-for="(item, idx) in scopeCandidates"
+          :key="item.id"
+          class="scope-picker-item"
+          @click="executeChosenScope(item)"
+        >
+          <div class="scope-item-head">
+            <span class="scope-item-idx">{{ idx + 1 }}</span>
+            <el-tag size="small" :type="item.kind === 'inner_subquery' ? 'success' : item.kind === 'cte_body' ? 'warning' : 'primary'">
+              {{ item.badge }}
+            </el-tag>
+            <strong>{{ item.label }}</strong>
+            <span class="scope-item-lines">第 {{ item.startLine }}~{{ item.endLine }} 行</span>
+          </div>
+          <code class="scope-item-preview">{{ item.preview }}</code>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="scopePickerVisible = false">取消</el-button>
+      </template>
+    </el-dialog>
 
     <!-- SQL 查询历史抽屉 -->
     <el-drawer
@@ -1042,6 +1123,11 @@ import WebVirtualResultGrid from '../components/query/WebVirtualResultGrid.vue'
 import TextToSqlDrawer from '../components/TextToSqlDrawer.vue'
 import DataQueryExplainDialog from '../components/DataQueryExplainDialog.vue'
 import DataQuerySchemaPane from '../components/DataQuerySchemaPane.vue'
+import WebQueryPowerDrawers, { type PowerDrawerKind } from '../components/query/WebQueryPowerDrawers.vue'
+import {
+  extractWebExecutableRanges,
+  type WebExecutableRange
+} from '../utils/webSqlIntel'
 import { embedBlindWatermark } from '../utils/blindWatermark'
 import {
   seedWebTablesCache,
@@ -1063,6 +1149,66 @@ const userStore = useUserStore()
 
 const showRestoredDraftBanner = ref(false)
 const textToSqlDrawerVisible = ref(false)
+const activePowerDrawer = ref<PowerDrawerKind>('none')
+const activePermalinkCode = ref('')
+const scopePickerVisible = ref(false)
+const scopeCandidates = ref<WebExecutableRange[]>([])
+
+const openPowerDrawer = (kind: PowerDrawerKind) => {
+  activePowerDrawer.value = kind
+}
+
+const closePowerDrawer = () => {
+  activePowerDrawer.value = 'none'
+}
+
+const handleApplyPowerSql = (sql: string) => {
+  if (!currentTab.value || !sql) return
+  currentTab.value.sql = sql
+  ElMessage.success('已填入主查询编辑器')
+}
+
+const handleApplyPowerResult = (payload: { sql: string; result: any; label?: string }) => {
+  if (!currentTab.value) return
+  currentTab.value.sql = payload.sql || currentTab.value.sql
+  if (payload.result) {
+    currentTab.value.result = markRaw(payload.result)
+    currentTab.value.resultVersion += 1
+    currentTab.value.resultTab = 'data_grid'
+  }
+}
+
+const handleExpandPostfixAtCursor = () => {
+  const res = sqlEditorRef.value?.expandPostfixAtCursor?.()
+  if (res?.expanded) {
+    ElMessage.success(`已展开后缀模板：${res.label || '快捷 SQL'}`)
+  } else {
+    ElMessage.info('请将光标置于后缀指令末尾（支持 .sel / .cnt / .nn / .desc / .grp），如 orders.sel')
+  }
+}
+
+const executeChosenScope = (item: WebExecutableRange) => {
+  scopePickerVisible.value = false
+  handleExecuteQuery(item.sql)
+}
+
+const tryRunWithScopePicker = (manualSql?: string, isSelection = false) => {
+  if (isSelection && manualSql && manualSql.trim()) {
+    handleExecuteQuery(manualSql)
+    return
+  }
+  const fullSql = currentTab.value?.sql || ''
+  const offset = sqlEditorRef.value?.getCursorOffset?.() ?? fullSql.length
+  const candidates = extractWebExecutableRanges(fullSql, offset)
+  const hasInnerScope = candidates.some((c) => c.kind === 'inner_subquery' || c.kind === 'cte_body')
+  if (hasInnerScope && candidates.length > 1) {
+    scopeCandidates.value = candidates
+    scopePickerVisible.value = true
+    return
+  }
+  handleExecuteQuery(manualSql || candidates[0]?.sql || fullSql)
+}
+
 const handleApplyGeneratedSql = (sql: string) => {
   if (!currentTab.value || !sql) return
   currentTab.value.sql = sql
@@ -2153,14 +2299,14 @@ const setSql = (sql: string) => {
   }
 }
 
-// Monaco 编辑器 Ctrl/Cmd + Enter 回调：仅执行选中片段或光标所在单条语句
+// 编辑器 Ctrl/Cmd + Enter 回调：有选区直接执行，位于子查询/CTE 内时弹出执行范围选择器
 const handleMonacoRunSql = (payload: { sql: string; isSelection: boolean }) => {
-  handleExecuteQuery(payload?.sql)
+  tryRunWithScopePicker(payload?.sql, Boolean(payload?.isSelection))
 }
 
 const handleExecuteCurrentStatement = () => {
   const picked = sqlEditorRef.value?.getSelectedOrCurrentStatement()
-  handleExecuteQuery(picked?.sql)
+  tryRunWithScopePicker(picked?.sql, Boolean(picked?.isSelection))
 }
 
 const handleExecuteAllSql = () => {
@@ -2799,11 +2945,28 @@ const handleDataQueryKeyDown = (e: KeyboardEvent) => {
   }
 }
 
+const checkPermalinkFromRoute = () => {
+  const raw = route.query.permalink
+  const code = Array.isArray(raw) ? raw[0] : raw
+  if (code && String(code).trim()) {
+    activePermalinkCode.value = String(code).trim()
+    activePowerDrawer.value = 'team-queries'
+  }
+}
+
+watch(
+  () => route.query.permalink,
+  () => {
+    checkPermalinkFromRoute()
+  }
+)
+
 onMounted(() => {
   window.addEventListener('beforeunload', persistNow)
   window.addEventListener('keydown', handleDataQueryKeyDown)
   loadInstances()
   void fetchMyRowBudgetStatus()
+  checkPermalinkFromRoute()
 })
 
 onBeforeUnmount(() => {
@@ -3471,5 +3634,59 @@ onBeforeUnmount(() => {
 
 .tab-pill-label:hover .tab-edit-icon {
   opacity: 1;
+}
+
+.scope-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scope-picker-item {
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--c-muted-bg);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.scope-picker-item:hover {
+  border-color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+
+.scope-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.scope-item-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  background: var(--c-accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.scope-item-lines {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--c-text-3);
+}
+
+.scope-item-preview {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  color: var(--c-text-2);
+  word-break: break-all;
 }
 </style>

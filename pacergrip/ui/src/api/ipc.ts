@@ -4975,3 +4975,278 @@ export async function runLargeSqlScriptStream(
     sessionId: sessionId ?? null,
   });
 }
+
+// ============================================================================
+// v0.10.25 Full Competitor Parity Power APIs
+// ============================================================================
+
+export interface ColumnProfileHistogramBinDto {
+  label: string;
+  count: number;
+  pct: number;
+}
+
+export interface ColumnDataProfileDto {
+  columnName: string;
+  inferredType: string;
+  totalRows: number;
+  nullCount: number;
+  nullPct: number;
+  distinctCount: number;
+  distinctPct: number;
+  minValue?: string | null;
+  maxValue?: string | null;
+  avgValue?: number | null;
+  p50Value?: number | null;
+  p95Value?: number | null;
+  minLen?: number | null;
+  maxLen?: number | null;
+  avgLen?: number | null;
+  topPattern?: string | null;
+  topValues: ColumnProfileHistogramBinDto[];
+}
+
+export interface TableDataProfileResultDto {
+  targetLabel: string;
+  sampledRows: number;
+  durationMs: number;
+  columns: ColumnDataProfileDto[];
+}
+
+export interface BlockingSessionNodeDto {
+  sessionId: string;
+  blockingSessionId?: string | null;
+  depth: number;
+  isRootBlocker: boolean;
+  downstreamBlockedCount: number;
+  userName?: string | null;
+  host?: string | null;
+  dbName?: string | null;
+  state?: string | null;
+  waitEvent?: string | null;
+  waitSeconds: number;
+  sqlPreview: string;
+}
+
+export interface DeadlockTransactionDto {
+  txId: string;
+  threadId?: string | null;
+  sqlText: string;
+  lockDetail: string;
+  isVictim: boolean;
+}
+
+export interface DeadlockCycleDto {
+  detectedAt?: string | null;
+  summary: string;
+  transactions: DeadlockTransactionDto[];
+}
+
+export interface LockBlockingAnalysisDto {
+  engine: string;
+  rootBlockerCount: number;
+  totalBlockedCount: number;
+  nodes: BlockingSessionNodeDto[];
+  deadlocks: DeadlockCycleDto[];
+  summary: string;
+}
+
+export interface FederationSourceSpecDto {
+  alias: string;
+  profileId: string;
+  dbName: string;
+  tableOrSql: string;
+  limit?: number;
+}
+
+export interface FederatedQueryOutputDto {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  sourceRowCounts: Record<string, number>;
+  durationMs: number;
+  summary: string;
+}
+
+export interface MigrationIssueItemDto {
+  severity: 'error' | 'warn' | 'info';
+  category: string;
+  construct: string;
+  line: number;
+  message: string;
+  suggestion: string;
+}
+
+export interface MigrationAssessmentReportDto {
+  sourceDialect: string;
+  targetDialect: string;
+  compatibilityScore: number;
+  totalStatements: number;
+  issues: MigrationIssueItemDto[];
+  rewrittenSql: string;
+  summary: string;
+}
+
+export interface MultiTableSeedTableSpecDto {
+  tableName: string;
+  rowCount?: number;
+}
+
+export interface MultiTableSeedResultDto {
+  orderedTables: string[];
+  insertedCounts: Record<string, number>;
+  previewStatements: string[];
+  dryRun: boolean;
+  durationMs: number;
+  summary: string;
+}
+
+export interface ServerlessOrRemoteParquetRequest {
+  provider: 'turso_libsql' | 'cloudflare_d1' | 'remote_parquet_http' | 'remote_csv_http';
+  endpointUrl: string;
+  authToken?: string | null;
+  accountId?: string | null;
+  databaseId?: string | null;
+  sql: string;
+  limit?: number;
+}
+
+export interface RemoteQueryOutputDto {
+  provider: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  durationMs: number;
+  summary: string;
+}
+
+export interface RedisClusterNodeSlotDto {
+  nodeId: string;
+  address: string;
+  role: 'master' | 'replica' | string;
+  masterId?: string | null;
+  slots: string;
+  slotCount: number;
+  status: string;
+}
+
+export interface RedisPrefixMemoryEntryDto {
+  prefix: string;
+  keyCount: number;
+  estimatedBytes: number;
+  pct: number;
+}
+
+export interface RedisBigKeyEntryDto {
+  key: string;
+  keyType: string;
+  estimatedBytes: number;
+  ttlSeconds: number;
+}
+
+export interface RedisClusterAndMemoryDto {
+  isCluster: boolean;
+  totalSlotsCovered: number;
+  clusterNodes: RedisClusterNodeSlotDto[];
+  sampledKeyCount: number;
+  totalEstimatedBytes: number;
+  prefixStats: RedisPrefixMemoryEntryDto[];
+  bigKeys: RedisBigKeyEntryDto[];
+  publishedReceivers?: number | null;
+  summary: string;
+}
+
+export async function profileTableOrQueryData(
+  profileId: string,
+  dbName: string,
+  sqlOrTable: string,
+  isTable = true,
+  sampleLimit = 5000,
+): Promise<TableDataProfileResultDto> {
+  assertTauri();
+  return invoke('profile_table_data_cmd', {
+    profileId,
+    dbName,
+    sqlOrTable,
+    isTable,
+    sampleLimit,
+  });
+}
+
+export async function analyzeLockBlockingTree(
+  profileId: string,
+): Promise<LockBlockingAnalysisDto> {
+  assertTauri();
+  return invoke('analyze_lock_blocking_tree_cmd', { profileId });
+}
+
+export async function executeCrossInstanceFederatedSql(
+  sources: FederationSourceSpecDto[],
+  federatedSql: string,
+  limit = 1000,
+): Promise<FederatedQueryOutputDto> {
+  assertTauri();
+  return invoke('execute_cross_instance_federated_sql_cmd', {
+    sources,
+    federatedSql,
+    limit,
+  });
+}
+
+export async function assessSqlMigrationCompatibility(
+  sourceDialect: string,
+  targetDialect: string,
+  sqlOrDdlBatch: string,
+  profileId?: string | null,
+  dbName?: string | null,
+): Promise<MigrationAssessmentReportDto> {
+  assertTauri();
+  return invoke('assess_sql_migration_compatibility_cmd', {
+    sourceDialect,
+    targetDialect,
+    sqlOrDdlBatch,
+    profileId: profileId ?? null,
+    dbName: dbName ?? null,
+  });
+}
+
+export async function seedMultiTableFkCoordinatedData(
+  profileId: string,
+  dbName: string,
+  tables: MultiTableSeedTableSpecDto[],
+  rowsPerRoot = 50,
+  distribution: 'uniform' | 'pareto' = 'pareto',
+  dryRun = false,
+): Promise<MultiTableSeedResultDto> {
+  assertTauri();
+  return invoke('seed_multi_table_fk_data_cmd', {
+    profileId,
+    dbName,
+    tables,
+    rowsPerRoot,
+    distribution,
+    dryRun,
+  });
+}
+
+export async function queryServerlessOrRemoteLakehouse(
+  request: ServerlessOrRemoteParquetRequest,
+): Promise<RemoteQueryOutputDto> {
+  assertTauri();
+  return invoke('query_serverless_or_remote_lakehouse_cmd', { request });
+}
+
+export async function redisInspectClusterAndMemory(
+  profileId: string,
+  dbIndex = 0,
+  sampleKeys = 300,
+  publishChannel?: string | null,
+  publishMessage?: string | null,
+): Promise<RedisClusterAndMemoryDto> {
+  assertTauri();
+  return invoke('redis_inspect_cluster_and_memory_cmd', {
+    profileId,
+    dbIndex,
+    sampleKeys,
+    publishChannel: publishChannel ?? null,
+    publishMessage: publishMessage ?? null,
+  });
+}

@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Chẩn đoán chỉ mục thông minh",
   "oncallCopyDdl": "Sao chép DDL",
   "oncallQuickAction": "Khẩn cấp / Dừng phiên",
-  "oncallBlockingTag": "Bị chặn / Chờ khóa"
+  "oncallBlockingTag": "Bị chặn / Chờ khóa",
+  "navGovernance": "Quản trị",
+  "govGuardTitle": "Bảng điều khiển Quản trị & Khẩn cấp",
+  "govGuardSubtitle": "Duyệt truy cập & xuất dữ liệu · Tra cứu che dữ liệu · Kiểm tra & sai lệch",
+  "govTabApprovals": "Phê duyệt",
+  "govTabLookup": "Tra cứu an toàn",
+  "govTabInspection": "Kiểm tra & Lệch",
+  "govQueryAccessSection": "Yêu cầu quyền truy vấn tạm thời",
+  "govDataExportSection": "Tác vụ xuất dữ liệu bất đồng bộ",
+  "govLookupExecute": "Chạy tra cứu che dữ liệu (LIMIT <= 20)",
+  "govMaskedBadge": "Đã che",
+  "govTriggerInspection": "Chạy kiểm tra trực tiếp",
+  "govInspectionReports": "Báo cáo điểm sức khỏe phiên bản",
+  "govDriftAlerts": "Cảnh báo sai lệch lược đồ",
+  "govOutOfBandBadge": "Sai lệch ngoài kế hoạch"
 }

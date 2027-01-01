@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * GitOps 仓库变更集成与 Webhook 接收控制器（F15）
+ * GitOps 变更集成、PR/MR SQL 自动审核与 Webhook 接收控制器
  */
 @RestController
 @RequestMapping("/api/v1/gitops")
@@ -37,6 +37,15 @@ public class GitOpsController {
         privilegeGuard.requireAnyRole("ADMIN", "SUPER_ADMIN", "DBA");
         gitOpsService.deleteConfig(id);
         return Result.success(null);
+    }
+
+    @PostMapping("/review-preview")
+    public Result<Map<String, Object>> previewSqlReview(@RequestBody Map<String, Object> body) {
+        privilegeGuard.requireAuthenticatedUser();
+        String sql = body != null && body.get("sqlText") != null ? String.valueOf(body.get("sqlText")) : "";
+        String dialect = body != null && body.get("dialect") != null ? String.valueOf(body.get("dialect")) : "mysql";
+        String env = body != null && body.get("env") != null ? String.valueOf(body.get("env")) : "PROD";
+        return Result.success(gitOpsService.reviewSql(sql, dialect, env));
     }
 
     @PostMapping("/webhook/github")

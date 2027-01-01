@@ -127,27 +127,59 @@
       <div v-else style="font-size: 13px; color: var(--c-text-3); padding: 6px 2px;">
         {{ queuePosition > 0 ? `工单已进入异步执行队列（第 ${queuePosition} 位），等待空闲线程调度...` : '暂无逐条语句执行记录（待开始执行或由历史版本执行）。' }}
       </div>
+
+      <!-- P6: Online DDL 运行时动态限流、暂停/恢复与人工 Cut-Over 控制闸门 -->
+      <TicketOnlineDdlControlCard
+        v-if="showOnlineDdlControl && ticketId"
+        :ticket-id="ticketId"
+        :instance-id="instanceId"
+        :db-name="dbName"
+        :sql-text="sqlText"
+        :can-control="canControl"
+        @updated="$emit('refresh')"
+      />
     </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Operation, Refresh } from '@element-plus/icons-vue'
+import TicketOnlineDdlControlCard from './ticket/TicketOnlineDdlControlCard.vue'
 
-defineProps<{
-  ticketStatus: string
-  statements: any[]
-  queuePosition: number
-  queue: any
-  canControl: boolean
-  loading: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    ticketStatus: string
+    statements: any[]
+    queuePosition: number
+    queue: any
+    canControl: boolean
+    loading: boolean
+    ticketId?: number | string | null
+    instanceId?: number | string | null
+    dbName?: string
+    sqlText?: string
+    hasDdl?: boolean
+  }>(),
+  {
+    ticketId: null,
+    instanceId: null,
+    dbName: '',
+    sqlText: '',
+    hasDdl: false
+  }
+)
 
 defineEmits<{
   (e: 'cancel'): void
   (e: 'resume', skipFailed: boolean): void
   (e: 'refresh'): void
 }>()
+
+const showOnlineDdlControl = computed(() => {
+  if (props.hasDdl) return true
+  return (props.statements || []).some((s) => String(s?.execMode || '').toUpperCase().startsWith('ONLINE_DDL'))
+})
 
 const formatExecModeLabel = (mode: string) => {
   const m = String(mode || '').toUpperCase()

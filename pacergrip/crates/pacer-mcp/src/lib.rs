@@ -9,22 +9,26 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub use policy_bridge::{
-    evaluate_and_gate_sql, McpApprovalOutcome, McpApprovalRequest, McpAuditRecord, McpHost,
-    PolicyGateOutcome, RawQueryOutput, SafeConnectionInfo, SandboxedExportOutcome,
-    MCP_DEFAULT_SAMPLE_ROWS, MCP_MAX_SAMPLE_ROWS, MCP_MAX_SELECT_ROWS, MCP_MAX_TIMEOUT_MS,
+    diff_table_schema_values, evaluate_and_gate_sql, McpApprovalOutcome, McpApprovalRequest,
+    McpAuditRecord, McpHost, PolicyGateOutcome, RawQueryOutput, SafeConnectionInfo,
+    SandboxedExportOutcome, MCP_DEFAULT_SAMPLE_ROWS, MCP_MAX_SAMPLE_ROWS, MCP_MAX_SELECT_ROWS,
+    MCP_MAX_TIMEOUT_MS,
 };
 pub use sanitizer::{
     build_isolated_query_response, redact_error_message, wrap_isolated_payload,
     IsolatedQueryResponse, McpColumnInfo, McpQueryMeta, UNTRUSTED_DATA_NOTICE,
 };
 pub use tools::{
-    build_sample_rows_sql, dispatch_tool_call, mcp_tool_definitions, ExecuteQueryInput,
-    ExplainQueryInput, InspectSchemaInput, ListConnectionsInput, SampleRowsInput,
+    build_sample_rows_sql, dispatch_tool_call, mcp_tool_definitions, AdviseSqlIndexesInput,
+    CompareTableSchemasInput, ExecuteQueryInput, ExplainQueryInput, ExplainVisualPlanInput,
+    FindObjectUsagesInput, InspectSchemaInput, ListConnectionsInput, SampleRowsInput,
     TriggerExportInput,
 };
 pub use transport::{
-    generate_ephemeral_bearer_token, handle_jsonrpc_value, run_stdio_io, run_stdio_transport,
-    start_streamable_http, StreamableHttpHandle, MAX_STDIO_LINE_BYTES,
+    generate_ephemeral_bearer_token, handle_jsonrpc_value, mcp_prompt_definitions,
+    mcp_resource_definitions, mcp_resource_template_definitions, parse_table_ddl_resource_uri,
+    render_mcp_prompt, run_stdio_io, run_stdio_transport, start_streamable_http,
+    StreamableHttpHandle, MAX_STDIO_LINE_BYTES,
 };
 
 /// Lifecycle controller for Pacer Studio's dedicated embedded MCP Server
@@ -430,8 +434,8 @@ mod tests {
                 .expect("expected response id")
         };
 
-        // 1. 6 tools registered
-        assert_eq!(by_id(1)["result"]["tools"].as_array().unwrap().len(), 6);
+        // 1. 10 tools registered (6 core + 4 read-only intelligence tools)
+        assert_eq!(by_id(1)["result"]["tools"].as_array().unwrap().len(), 10);
         // 4. SQLi table name rejected by whitelist and audited as ReadSchema (not DangerousAdminBulk)
         assert_eq!(by_id(4)["result"]["isError"], json!(true));
         // 5. Oracle sample_rows succeeds using ROWNUM, isolated & redacted
@@ -678,5 +682,204 @@ mod tests {
         let body_txt = res["content"][0]["text"].as_str().unwrap();
         assert!(body_txt.contains("timeout"));
         server.stop_http().await;
+    }
+
+    #[tokio::test]
+    async fn test_four_new_readonly_tools_resources_and_prompts() {
+        let host = Arc::new(MockHost::new(McpApprovalOutcome::ApprovedOnce));
+
+        // 1. explain_visual_plan works on DEV and blocks analyze=true on PROD
+        let vp_dev = dispatch_tool_call(
+            host.as_ref(),
+            "stdio:v2",
+            "explain_visual_plan",
+            json!({
+                "connection_id": "c-dev",
+                "database": "app",
+                "sql": "SELECT * FROM users WHERE id = 1",
+                "analyze": true
+            }),
+        )
+        .await;
+        assert_eq!(vp_dev["isError"], json!(false));
+        let vp_txt = vp_dev["content"][0]["text"].as_str().unwrap();
+        assert!(vp_txt.contains("\"untrusted_data\": true"));
+        assert!(vp_txt.contains("Index Scan using users_pkey"));
+
+        let vp_prod_blocked = dispatch_tool_call(
+            host.as_ref(),
+            "stdio:v2",
+            "explain_visual_plan",
+            json!({
+                "connection_id": "c-prod",
+                "sql": "SELECT * FROM users",
+                "analyze": true
+            }),
+        )
+        .await;
+        assert_eq!(vp_prod_blocked["isError"], json!(true));
+        assert!(vp_prod_blocked["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("PROD"));
+
+        // Non-read-only SQL blocked in explain_visual_plan & advise_sql_indexes
+        let write_blocked = dispatch_tool_call(
+            host.as_ref(),
+            "stdio:v2",
+            "advise_sql_indexes",
+            json!({
+                "connection_id": "c-dev",
+                "sql": "DELETE FROM users WHERE id = 1"
+            }),
+        )
+        .await;
+        assert_eq!(write_blocked["isError"], json!(true));
+
+        // 2. advise_sql_indexes & find_object_usages & compare_table_schemas
+        let advise = dispatch_tool_call(
+            host.as_ref(),
+            "stdio:v2",
+            "advise_sql_indexes",
+            json!({
+                "connection_id": "c-dev",
+                "database": "app",
+                "sql": "SELECT id FROM users WHERE id = 42"
+            }),
+        )
+        .await;
+        assert_eq!(advise["isError"], json!(false));
+        assert!(advise["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"analyzedTables\""));
+
+        let usages = dispatch_tool_call(
+            host.as_ref(),
+            "stdio:v2",
+            "find_object_usages",
+            json!({
+                "connection_id": "c-dev",
+                "database": "app",
+                "target_name": "users"
+            }),
+        )
+        .await;
+        assert_eq!(usages["isError"], json!(false));
+        assert!(usages["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"untrusted_data\": true"));
+
+        let cmp = dispatch_tool_call(
+            host.as_ref(),
+            "stdio:v2",
+            "compare_table_schemas",
+            json!({
+                "source_connection_id": "c-dev",
+                "source_database": "app",
+                "source_table": "users",
+                "target_connection_id": "c-prod",
+                "target_database": "app",
+                "target_table": "users"
+            }),
+        )
+        .await;
+        assert_eq!(cmp["isError"], json!(false));
+        assert!(cmp["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"isIdentical\": true"));
+
+        // 3. resources/list, resources/read (`pacer://connection/{id}/table/{db}/{table}/ddl`), prompts/list, prompts/get
+        let init_res = handle_jsonrpc_value(
+            host.as_ref(),
+            "stdio:v2",
+            json!({"jsonrpc":"2.0","id":10,"method":"initialize","params":{}}),
+        )
+        .await
+        .unwrap();
+        assert!(init_res["result"]["capabilities"]["resources"].is_object());
+        assert!(init_res["result"]["capabilities"]["prompts"].is_object());
+
+        let res_list = handle_jsonrpc_value(
+            host.as_ref(),
+            "stdio:v2",
+            json!({"jsonrpc":"2.0","id":11,"method":"resources/list"}),
+        )
+        .await
+        .unwrap();
+        assert!(res_list["result"]["resourceTemplates"]
+            .to_string()
+            .contains("pacer://connection/{id}/table/{db}/{table}/ddl"));
+
+        let ddl_res = handle_jsonrpc_value(
+            host.as_ref(),
+            "stdio:v2",
+            json!({
+                "jsonrpc":"2.0",
+                "id":12,
+                "method":"resources/read",
+                "params":{"uri":"pacer://connection/c-dev/table/app/users/ddl"}
+            }),
+        )
+        .await
+        .unwrap();
+        let ddl_text = ddl_res["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(ddl_text.contains("CREATE TABLE app.users"));
+        assert_eq!(
+            ddl_res["result"]["contents"][0]["_meta"]["untrusted_data"],
+            json!(true)
+        );
+
+        let prompts_list = handle_jsonrpc_value(
+            host.as_ref(),
+            "stdio:v2",
+            json!({"jsonrpc":"2.0","id":13,"method":"prompts/list"}),
+        )
+        .await
+        .unwrap();
+        let prompt_names: Vec<&str> = prompts_list["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(prompt_names.contains(&"slow_sql_tuning"));
+        assert!(prompt_names.contains(&"safe_ddl_migration"));
+        assert!(prompt_names.contains(&"data_quality_audit"));
+
+        for pname in ["slow_sql_tuning", "safe_ddl_migration", "data_quality_audit"] {
+            let pget = handle_jsonrpc_value(
+                host.as_ref(),
+                "stdio:v2",
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":14,
+                    "method":"prompts/get",
+                    "params":{
+                        "name": pname,
+                        "arguments": {
+                            "connection_id": "c-dev",
+                            "database": "app",
+                            "table": "users",
+                            "sql": "SELECT * FROM users WHERE note = 'TopSecretDbPwd!88'"
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            let msg_text = pget["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap();
+            assert!(!msg_text.is_empty());
+            assert!(!msg_text.contains("TopSecretDbPwd!88"));
+        }
+
+        // URI parser rejects traversal and malformed paths
+        assert!(parse_table_ddl_resource_uri("pacer://connection/c-dev/table/app/users/ddl").is_some());
+        assert!(parse_table_ddl_resource_uri("pacer://connection/../table/app/users/ddl").is_none());
+        assert!(parse_table_ddl_resource_uri("pacer://connection/c-dev/table/app/ddl").is_none());
     }
 }

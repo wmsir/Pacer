@@ -4,6 +4,7 @@ import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
 import 'dashboard_screen.dart';
 import 'db_instance_screen.dart';
+import 'governance_guard_screen.dart';
 import 'oncall_ops_screen.dart';
 import 'profile_screen.dart';
 import 'ticket_list_screen.dart';
@@ -18,10 +19,14 @@ class HomeNavigation extends StatefulWidget {
 class _HomeNavigationState extends State<HomeNavigation> {
   int _currentIndex = 0;
 
+  // 手机端 BottomNavigationBar 保持 5 项清晰不拥挤（治理应急台可通过宽屏 NavigationRail 或工作台顶部卡片一键进入）
+  static const List<int> _narrowScreenIndices = [0, 1, 2, 4, 5];
+
   final List<Widget> _screens = const [
     TicketListScreen(),
     DbInstanceScreen(),
     OnCallOpsScreen(),
+    GovernanceGuardScreen(),
     DashboardScreen(),
     ProfileScreen(),
   ];
@@ -103,6 +108,11 @@ class _HomeNavigationState extends State<HomeNavigation> {
                           label: Text(appTr('navOnCall')),
                         ),
                         NavigationRailDestination(
+                          icon: const Icon(Icons.verified_user_outlined),
+                          selectedIcon: const Icon(Icons.verified_user),
+                          label: Text(appTr('navGovernance')),
+                        ),
+                        NavigationRailDestination(
                           icon: const Icon(Icons.analytics_outlined),
                           selectedIcon: const Icon(Icons.analytics),
                           label: Text(appTr('navDashboard')),
@@ -130,8 +140,12 @@ class _HomeNavigationState extends State<HomeNavigation> {
           bottomNavigationBar: isWide
               ? null
               : BottomNavigationBar(
-                  currentIndex: _currentIndex,
-                  onTap: (index) => setState(() => _currentIndex = index),
+                  currentIndex: _narrowScreenIndices.contains(_currentIndex)
+                      ? _narrowScreenIndices.indexOf(_currentIndex)
+                      : 3,
+                  onTap: (index) => setState(
+                    () => _currentIndex = _narrowScreenIndices[index],
+                  ),
                   type: BottomNavigationBarType.fixed,
                   backgroundColor: surfaceColor,
                   selectedItemColor: PacerTheme.primaryBlue,

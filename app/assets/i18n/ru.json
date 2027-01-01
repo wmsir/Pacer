@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Анализ индексов",
   "oncallCopyDdl": "Копировать DDL",
   "oncallQuickAction": "Экстренно / Снять сессии",
-  "oncallBlockingTag": "Блокировка / Ожидание"
+  "oncallBlockingTag": "Блокировка / Ожидание",
+  "navGovernance": "Контроль",
+  "govGuardTitle": "Консоль управления и реагирования",
+  "govGuardSubtitle": "Согласование доступа и экспорта · Маскированный поиск · Проверки и дрейф",
+  "govTabApprovals": "Согласования",
+  "govTabLookup": "Маск. поиск",
+  "govTabInspection": "Проверки и дрейф",
+  "govQueryAccessSection": "Заявки на временный доступ к запросам",
+  "govDataExportSection": "Задачи асинхронного экспорта данных",
+  "govLookupExecute": "Выполнить маскированный поиск (LIMIT <= 20)",
+  "govMaskedBadge": "Скрыто",
+  "govTriggerInspection": "Запустить проверку",
+  "govInspectionReports": "Отчёты о состоянии инстансов",
+  "govDriftAlerts": "Оповещения о дрейфе схемы",
+  "govOutOfBandBadge": "Несанкционированный дрейф"
 }

@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "智能索引診斷",
   "oncallCopyDdl": "一鍵複製 DDL",
   "oncallQuickAction": "應急運維 / 查殺會話",
-  "oncallBlockingTag": "阻塞 / 鎖等待"
+  "oncallBlockingTag": "阻塞 / 鎖等待",
+  "navGovernance": "治理應急",
+  "govGuardTitle": "行動治理與應急台",
+  "govGuardSubtitle": "查詢與匯出審批 · 受控遮罩點查 · 巡檢與漂移告警",
+  "govTabApprovals": "授權與匯出審批",
+  "govTabLookup": "受控遮罩點查",
+  "govTabInspection": "巡檢與漂移告警",
+  "govQueryAccessSection": "臨時庫表查詢權限申請",
+  "govDataExportSection": "非同步資料匯出工單",
+  "govLookupExecute": "執行受控遮罩點查 (LIMIT ≤ 20)",
+  "govMaskedBadge": "已遮罩",
+  "govTriggerInspection": "觸發即時巡檢",
+  "govInspectionReports": "納管實例健康評分報告",
+  "govDriftAlerts": "結構漂移高危告警",
+  "govOutOfBandBadge": "計畫外未授權漂移"
 }

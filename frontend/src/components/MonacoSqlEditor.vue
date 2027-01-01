@@ -24,6 +24,7 @@ import {
   parseInsertStatements,
   type InsertStatementInfo,
 } from '../utils/insertHints'
+import { expandWebPostfixAtOffset } from '../utils/webSqlIntel'
 
 const props = withDefaults(
   defineProps<{
@@ -200,10 +201,56 @@ const getSelectedOrCurrentStatement = (): { sql: string; isSelection: boolean } 
   return { sql: full.trim(), isSelection: false }
 }
 
+const getCursorOffset = (): number => {
+  if (!editor) return (props.modelValue || '').length
+  const model = editor.getModel()
+  const pos = editor.getPosition()
+  if (!model || !pos) return (props.modelValue || '').length
+  return model.getOffsetAt(pos)
+}
+
+const getSelectedText = (): string => {
+  if (!editor) return ''
+  const model = editor.getModel()
+  const sel = editor.getSelection()
+  if (!model || !sel || sel.isEmpty()) return ''
+  return model.getValueInRange(sel).trim()
+}
+
+const expandPostfixAtCursor = (): { expanded: boolean; label?: string } => {
+  if (!editor || props.readOnly) return { expanded: false }
+  const model = editor.getModel()
+  if (!model) return { expanded: false }
+  const offset = getCursorOffset()
+  const fullText = model.getValue()
+  const hit = expandWebPostfixAtOffset(fullText, offset)
+  if (!hit) return { expanded: false }
+  const startPos = model.getPositionAt(hit.replacedFrom)
+  const endPos = model.getPositionAt(hit.replacedTo)
+  editor.executeEdits('pacer-postfix', [
+    {
+      range: new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column),
+      text: hit.expandedSnippet,
+      forceMoveMarkers: true
+    }
+  ])
+  const nextPos = model.getPositionAt(hit.newCursorOffset)
+  editor.setPosition(nextPos)
+  editor.focus()
+  return { expanded: true, label: hit.template.label }
+}
+
 const focus = () => editor?.focus()
 const layout = () => editor?.layout()
 
-defineExpose({ getSelectedOrCurrentStatement, focus, layout })
+defineExpose({
+  getSelectedOrCurrentStatement,
+  getCursorOffset,
+  getSelectedText,
+  expandPostfixAtCursor,
+  focus,
+  layout
+})
 
 onMounted(() => {
   ensureThemes()

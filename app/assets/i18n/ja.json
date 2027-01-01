@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "スマートインデックス診断",
   "oncallCopyDdl": "DDLをコピー",
   "oncallQuickAction": "緊急運用 / セッション終了",
-  "oncallBlockingTag": "ブロック / ロック待機"
+  "oncallBlockingTag": "ブロック / ロック待機",
+  "navGovernance": "ガバナンス",
+  "govGuardTitle": "モバイルガバナンス・緊急コンソール",
+  "govGuardSubtitle": "権限・エクスポート承認 · マスク点照会 · 健全性・ドリフト警告",
+  "govTabApprovals": "権限・出力承認",
+  "govTabLookup": "マスク点照会",
+  "govTabInspection": "巡回・ドリフト",
+  "govQueryAccessSection": "一時クエリ権限申請",
+  "govDataExportSection": "非同期データ出力チケット",
+  "govLookupExecute": "マスク点照会を実行 (LIMIT <= 20)",
+  "govMaskedBadge": "マスク済",
+  "govTriggerInspection": "リアルタイム巡回を実行",
+  "govInspectionReports": "インスタンス健全性レポート",
+  "govDriftAlerts": "スキーマドリフト警告",
+  "govOutOfBandBadge": "計画外・未承認ドリフト"
 }

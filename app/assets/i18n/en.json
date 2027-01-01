@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Smart Index Advisor",
   "oncallCopyDdl": "Copy DDL",
   "oncallQuickAction": "On-Call / Kill Sessions",
-  "oncallBlockingTag": "Blocked / Lock Wait"
+  "oncallBlockingTag": "Blocked / Lock Wait",
+  "navGovernance": "Governance",
+  "govGuardTitle": "Governance & Emergency Console",
+  "govGuardSubtitle": "Access & export approvals · Masked point lookup · Health & drift alerts",
+  "govTabApprovals": "Approvals",
+  "govTabLookup": "Masked Lookup",
+  "govTabInspection": "Health & Drift",
+  "govQueryAccessSection": "Temporary Query Access Requests",
+  "govDataExportSection": "Async Data Export Tasks",
+  "govLookupExecute": "Run Masked Lookup (LIMIT <= 20)",
+  "govMaskedBadge": "Masked",
+  "govTriggerInspection": "Run Live Inspection",
+  "govInspectionReports": "Instance Health Reports",
+  "govDriftAlerts": "Schema Drift Alerts",
+  "govOutOfBandBadge": "Unauthorized Out-of-Band Drift"
 }

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../config/app_config.dart';
 import '../models/compliance_models.dart';
+import '../models/governance_mobile_models.dart';
 import '../models/oncall_ops_models.dart';
 import 'fwpt_telemetry_service.dart';
 
@@ -15,6 +16,15 @@ export '../models/compliance_models.dart'
         StepUpVerifyResult,
         TicketReviewComment,
         isStepUpMfaRequiredError;
+export '../models/governance_mobile_models.dart'
+    show
+        DataExportApprovalItem,
+        EmergencyLookupResult,
+        EmergencyLookupSqlGuard,
+        InspectionFindingItem,
+        MobileDriftAlertItem,
+        MobileInspectionReportItem,
+        QueryAccessApprovalItem;
 
 class GatewayLatency {
   final GatewayNode node;
@@ -562,6 +572,277 @@ class ApiService {
       return IndexAdvisorResult.fromJson(Map<String, dynamic>.from(resp));
     }
     throw const ApiException(code: 'A0500', message: '智能索引诊断返回格式异常');
+  }
+
+  // =========================================================================
+  // P6 移动治理与应急台：库表权限/导出审批、受控脱敏点查、健康巡检与漂移告警
+  // =========================================================================
+
+  Future<dynamic> _getWithAliasFallback(
+    String primaryPath,
+    String fallbackPath,
+  ) async {
+    try {
+      return await get(primaryPath);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405) {
+        return get(fallbackPath);
+      }
+      rethrow;
+    } catch (_) {
+      return get(fallbackPath);
+    }
+  }
+
+  Future<dynamic> _postWithAliasFallback(
+    String primaryPath,
+    String fallbackPath,
+    Map<String, dynamic> body,
+  ) async {
+    try {
+      return await post(primaryPath, body);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405) {
+        return post(fallbackPath, body);
+      }
+      rethrow;
+    } catch (_) {
+      return post(fallbackPath, body);
+    }
+  }
+
+  /// 查询临时库表查询权限申请列表（兼容 /api/v1/query-access 与 /api/v1/query-access/list）
+  Future<List<QueryAccessApprovalItem>> fetchQueryAccessApprovals({
+    String? status,
+    bool onlyMine = false,
+  }) async {
+    final params = <String>['onlyMine=$onlyMine'];
+    if (status != null && status.trim().isNotEmpty) {
+      params.add('status=${Uri.encodeQueryComponent(status.trim())}');
+    }
+    final qs = '?${params.join('&')}';
+    final resp = await _getWithAliasFallback(
+      '/api/v1/query-access$qs',
+      '/api/v1/query-access/list$qs',
+    );
+    return _extractList(resp)
+        .map((item) => QueryAccessApprovalItem.fromJson(item))
+        .toList();
+  }
+
+  /// 审批通过临时库表查询权限申请
+  Future<QueryAccessApprovalItem> approveQueryAccess(
+    int requestId, {
+    String? comment,
+  }) async {
+    final resp = await post(
+      '/api/v1/query-access/$requestId/approve',
+      {'comment': (comment != null && comment.trim().isNotEmpty) ? comment.trim() : '同意临时查询授权'},
+    );
+    if (resp is Map) {
+      return QueryAccessApprovalItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '审批查询权限返回格式异常');
+  }
+
+  /// 驳回临时库表查询权限申请
+  Future<QueryAccessApprovalItem> rejectQueryAccess(
+    int requestId,
+    String comment,
+  ) async {
+    final trimmed = comment.trim();
+    if (trimmed.isEmpty) {
+      throw const ApiException(code: 'A0400', message: '请填写驳回原因');
+    }
+    final resp = await post(
+      '/api/v1/query-access/$requestId/reject',
+      {'comment': trimmed},
+    );
+    if (resp is Map) {
+      return QueryAccessApprovalItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '驳回查询权限返回格式异常');
+  }
+
+  /// 查询异步数据导出工单列表（兼容 /api/v1/data-export 与 /api/v1/data-export/list）
+  Future<List<DataExportApprovalItem>> fetchDataExportApprovals({
+    String? status,
+    bool onlyMine = false,
+  }) async {
+    final params = <String>['onlyMine=$onlyMine'];
+    if (status != null && status.trim().isNotEmpty) {
+      params.add('status=${Uri.encodeQueryComponent(status.trim())}');
+    }
+    final qs = '?${params.join('&')}';
+    final resp = await _getWithAliasFallback(
+      '/api/v1/data-export$qs',
+      '/api/v1/data-export/list$qs',
+    );
+    return _extractList(resp)
+        .map((item) => DataExportApprovalItem.fromJson(item))
+        .toList();
+  }
+
+  /// 审批通过异步数据导出工单并启动后台脱敏导出
+  Future<DataExportApprovalItem> approveDataExport(
+    int taskId, {
+    String? comment,
+  }) async {
+    final resp = await post(
+      '/api/v1/data-export/$taskId/approve',
+      {'comment': (comment != null && comment.trim().isNotEmpty) ? comment.trim() : '同意受控脱敏导出'},
+    );
+    if (resp is Map) {
+      return DataExportApprovalItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '审批导出工单返回格式异常');
+  }
+
+  /// 驳回异步数据导出工单
+  Future<DataExportApprovalItem> rejectDataExport(
+    int taskId,
+    String comment,
+  ) async {
+    final trimmed = comment.trim();
+    if (trimmed.isEmpty) {
+      throw const ApiException(code: 'A0400', message: '请填写驳回原因');
+    }
+    final resp = await post(
+      '/api/v1/data-export/$taskId/reject',
+      {'comment': trimmed},
+    );
+    if (resp is Map) {
+      return DataExportApprovalItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '驳回导出工单返回格式异常');
+  }
+
+  /// 查询实例下可用数据库列表（用于移动端应急点查库名联动）
+  Future<List<String>> fetchInstanceDatabases(int instanceId) async {
+    final resp = await get('/api/v1/instance/$instanceId/databases');
+    if (resp is List) {
+      return resp.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList();
+    }
+    if (resp is Map && resp['data'] is List) {
+      return (resp['data'] as List)
+          .map((e) => e.toString().trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+    }
+    return [];
+  }
+
+  /// 查询指定数据库下的数据表清单（用于移动端应急点查表名联动）
+  Future<List<String>> fetchDatabaseTables(int instanceId, String dbName) async {
+    final encodedDb = Uri.encodeComponent(dbName.trim());
+    final resp = await get('/api/v1/instance/$instanceId/databases/$encodedDb/tables');
+    final rawList = resp is List
+        ? resp
+        : (resp is Map && resp['data'] is List ? resp['data'] as List : const []);
+    final tables = <String>[];
+    for (final item in rawList) {
+      if (item is String && item.trim().isNotEmpty) {
+        tables.add(item.trim());
+      } else if (item is Map) {
+        final name = (item['tableName'] ?? item['name'] ?? '').toString().trim();
+        if (name.isNotEmpty) tables.add(name);
+      }
+    }
+    return tables;
+  }
+
+  /// 执行受控脱敏应急点查：
+  /// 客户端侧先通过 EmergencyLookupSqlGuard 强制校验单条只读 SELECT 且 LIMIT <= 20，
+  /// 再交由服务端执行 AST 动态脱敏与行配额管控（兼容 /api/v1/ticket/query 与 /api/v1/query/execute）。
+  Future<EmergencyLookupResult> executeEmergencyReadOnlyQuery({
+    required int instanceId,
+    required String dbName,
+    required String sql,
+    int limit = EmergencyLookupSqlGuard.maxEmergencyRows,
+  }) async {
+    final clampedLimit = limit.clamp(1, EmergencyLookupSqlGuard.maxEmergencyRows);
+    final guardedSql = EmergencyLookupSqlGuard.enforceReadOnlySelectLimit(
+      sql,
+      maxRows: clampedLimit,
+    );
+    final payload = <String, dynamic>{
+      'instanceId': instanceId,
+      'dbName': dbName.trim(),
+      'sql': guardedSql,
+      'limit': clampedLimit,
+      'page': 1,
+      'pageSize': clampedLimit,
+    };
+    final resp = await _postWithAliasFallback(
+      '/api/v1/ticket/query',
+      '/api/v1/query/execute',
+      payload,
+    );
+    if (resp is Map) {
+      return EmergencyLookupResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '应急点查返回格式异常');
+  }
+
+  /// 查询纳管实例健康巡检报告列表
+  Future<List<MobileInspectionReportItem>> fetchInspectionReports({
+    int? instanceId,
+    int limit = 20,
+  }) async {
+    final params = <String>['limit=$limit'];
+    if (instanceId != null) {
+      params.add('instanceId=$instanceId');
+    }
+    final resp = await get('/api/v1/inspection/reports?${params.join('&')}');
+    return _extractList(resp)
+        .map((item) => MobileInspectionReportItem.fromJson(item))
+        .toList();
+  }
+
+  /// 触发目标实例实时健康巡检并返回最新报告
+  Future<MobileInspectionReportItem> generateInspectionReport(int instanceId) async {
+    final resp = await post(
+      '/api/v1/inspection/generate?instanceId=$instanceId',
+      {'instanceId': instanceId},
+    );
+    if (resp is Map) {
+      return MobileInspectionReportItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '生成健康巡检报告返回格式异常');
+  }
+
+  /// 查询表结构漂移巡检告警记录列表
+  Future<List<MobileDriftAlertItem>> fetchSchemaDriftRecords({
+    int? baselineId,
+    int limit = 30,
+  }) async {
+    final params = <String>['limit=$limit'];
+    if (baselineId != null) {
+      params.add('baselineId=$baselineId');
+    }
+    final resp = await get('/api/v1/schema-drift/records?${params.join('&')}');
+    return _extractList(resp)
+        .map((item) => MobileDriftAlertItem.fromJson(item))
+        .toList();
+  }
+
+  List<Map<String, dynamic>> _extractList(dynamic resp) {
+    if (resp is List) {
+      return resp
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
+          .toList();
+    }
+    if (resp is Map) {
+      final candidate = resp['data'] ?? resp['items'] ?? resp['records'] ?? resp['list'];
+      if (candidate is List) {
+        return candidate
+            .whereType<Map>()
+            .map((item) => Map<String, dynamic>.from(item))
+            .toList();
+      }
+    }
+    return const [];
   }
 }
 

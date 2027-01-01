@@ -24,9 +24,15 @@ import {
   getEngineDisplayName,
   isConnectionProfileReadOnly,
 } from '../utils/sqlTools';
+import {
+  MONGO_AGG_STAGE_LIBRARY,
+  analyzeMongoCollectionSchema,
+  buildMongoStagePreviewPipeline,
+  type MongoCollectionSchemaAnalysis,
+} from '../utils/competitorStudioTools';
 
 type StudioMode = 'mongodb' | 'duckdb' | 'elasticsearch';
-type MongoSubTab = 'documents' | 'aggregate' | 'indexes' | 'gridfs' | 'changes';
+type MongoSubTab = 'documents' | 'aggregate' | 'schema' | 'indexes' | 'gridfs' | 'changes';
 type DocViewMode = 'json' | 'tree' | 'table';
 type AggOperator = '$match' | '$group' | '$sort' | '$project' | '$limit' | '$unwind' | '$lookup';
 
@@ -138,6 +144,156 @@ const aggError = ref('');
 const aggResults = ref<Record<string, unknown>[]>([]);
 const aggDurationMs = ref(0);
 const aggViewMode = ref<DocViewMode>('json');
+
+// Polish #8: Stage-by-Stage Intermediate Output Previews (Compass-grade)
+interface StagePreviewState {
+  loading: boolean;
+  error: string;
+  docs: Record<string, unknown>[];
+  durationMs: number;
+  expanded: boolean;
+}
+const stagePreviews = reactive<Record<string, StagePreviewState>>({});
+const autoPreviewingStages = ref(false);
+
+// Polish #8: Collection Schema Field Type Distribution Sampler
+const schemaSampleSize = ref(100);
+const schemaLoading = ref(false);
+const schemaError = ref('');
+const schemaSearch = ref('');
+const schemaAnalysis = ref<MongoCollectionSchemaAnalysis | null>(null);
+
+const BSON_TYPE_COLORS: Record<string, string> = {
+  String: '#3574f0',
+  Int32: '#10b981',
+  Int64: '#059669',
+  Double: '#14b8a6',
+  Decimal128: '#0d9488',
+  Boolean: '#8b5cf6',
+  ObjectId: '#f59e0b',
+  ISODate: '#ec4899',
+  Object: '#6366f1',
+  Array: '#06b6d4',
+  Null: '#9ca3af',
+};
+
+function bsonColorOf(bType: string): string {
+  return BSON_TYPE_COLORS[bType] || '#64748b';
+}
+
+const filteredSchemaFields = computed(() => {
+  const fields = schemaAnalysis.value?.fields ?? [];
+  const q = schemaSearch.value.trim().toLowerCase();
+  if (!q) return fields;
+  return fields.filter(
+    (f) =>
+      f.path.toLowerCase().includes(q) ||
+      f.types.some((t) => t.bsonType.toLowerCase().includes(q)),
+  );
+});
+
+function stageTemplateMeta(op: AggOperator) {
+  return MONGO_AGG_STAGE_LIBRARY.find((t) => t.operator === op);
+}
+
+function applyStagePreset(stage: AggStageItem, body: string) {
+  stage.bodyJson = body;
+}
+
+async function previewUpToAggStage(stageIdx: number) {
+  if (!props.profile || !selectedCollection.value) return;
+  const stage = aggStages.value[stageIdx];
+  if (!stage) return;
+  const built = buildMongoStagePreviewPipeline(aggStages.value, stageIdx, 10);
+  if (!stagePreviews[stage.id]) {
+    stagePreviews[stage.id] = { loading: false, error: '', docs: [], durationMs: 0, expanded: true };
+  }
+  const slot = stagePreviews[stage.id];
+  slot.expanded = true;
+  if (!built.ok) {
+    slot.error = built.error || '阶段语法错误';
+    slot.docs = [];
+    return;
+  }
+  slot.loading = true;
+  slot.error = '';
+  try {
+    const res = await mongoAggregate(
+      props.profile.id,
+      mongoDb.value,
+      selectedCollection.value,
+      built.pipelineJson,
+    );
+    slot.docs = res.documents.slice(0, 10);
+    slot.durationMs = res.durationMs;
+  } catch (err) {
+    slot.error = `阶段预览失败：${String(err)}`;
+  } finally {
+    slot.loading = false;
+  }
+}
+
+async function previewAllAggStagesSequentially() {
+  if (!props.profile || !selectedCollection.value) return;
+  autoPreviewingStages.value = true;
+  try {
+    for (let i = 0; i < aggStages.value.length; i += 1) {
+      if (aggStages.value[i].enabled) {
+        await previewUpToAggStage(i);
+      }
+    }
+    emit('notify', '已完成全部启用的聚合阶段前 10 条中间结果预览');
+  } finally {
+    autoPreviewingStages.value = false;
+  }
+}
+
+async function runSchemaSampling(useLoadedDocsOnly = false) {
+  schemaError.value = '';
+  if (useLoadedDocsOnly) {
+    if (docs.value.length === 0) {
+      schemaError.value = '当前列表暂无已加载文档，请先点击「在线采样分析 Schema」';
+      return;
+    }
+    schemaAnalysis.value = analyzeMongoCollectionSchema(docs.value);
+    return;
+  }
+  if (!props.profile || !selectedCollection.value) {
+    schemaError.value = '请先选择 MongoDB 数据源与集合';
+    return;
+  }
+  schemaLoading.value = true;
+  try {
+    const res = await mongoFindDocuments({
+      profileId: props.profile.id,
+      dbName: mongoDb.value,
+      collection: selectedCollection.value,
+      filterJson: '{}',
+      sortJson: '{"_id": -1}',
+      projectionJson: '{}',
+      skip: 0,
+      limit: Math.max(10, Math.min(1000, Number(schemaSampleSize.value) || 100)),
+    });
+    schemaAnalysis.value = analyzeMongoCollectionSchema(res.documents);
+    emit(
+      'notify',
+      `已完成 ${selectedCollection.value} Schema 采样：${schemaAnalysis.value.sampledDocs} 篇文档，${schemaAnalysis.value.totalFields} 个字段路径`,
+    );
+  } catch (err) {
+    schemaError.value = `采样分析集合 Schema 失败：${String(err)}`;
+  } finally {
+    schemaLoading.value = false;
+  }
+}
+
+function filterDocsBySchemaSample(fieldPath: string, sampleVal: string) {
+  const cleanField = fieldPath.replace(/\[\]/g, '');
+  const numeric = /^-?\d+(\.\d+)?$/.test(sampleVal) ? Number(sampleVal) : null;
+  const val = sampleVal === 'null' ? null : sampleVal === 'true' ? true : sampleVal === 'false' ? false : numeric !== null ? numeric : sampleVal;
+  filterJson.value = JSON.stringify({ [cleanField]: val });
+  mongoSubTab.value = 'documents';
+  void runMongoFind(true);
+}
 
 // Indexes
 const indexesLoading = ref(false);
@@ -950,6 +1106,12 @@ watch(mongoSubTab, (tab) => {
   }
   if (tab === 'indexes' && selectedCollection.value) {
     void loadMongoIndexes();
+  } else if (tab === 'schema' && selectedCollection.value && !schemaAnalysis.value) {
+    if (docs.value.length > 0) {
+      schemaAnalysis.value = analyzeMongoCollectionSchema(docs.value);
+    } else if (props.profile) {
+      void runSchemaSampling(false);
+    }
   } else if (tab === 'gridfs' && props.profile) {
     void loadMongoGridfsFiles();
   } else if (tab === 'changes' && props.profile) {
@@ -1079,6 +1241,15 @@ onBeforeUnmount(() => {
               @click="mongoSubTab = 'aggregate'"
             >
               聚合管道构建器 ({{ aggStages.length }})
+            </button>
+            <button
+              type="button"
+              class="mw-subtab-btn"
+              :class="{ active: mongoSubTab === 'schema' }"
+              @click="mongoSubTab = 'schema'"
+            >
+              Schema 字段分析
+              <template v-if="schemaAnalysis"> ({{ schemaAnalysis.totalFields }})</template>
             </button>
             <button
               type="button"
@@ -1278,29 +1449,40 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Mongo Subtab 2: Aggregation Pipeline Builder -->
+        <!-- Mongo Subtab 2: Compass-Grade Visual Stage-by-Stage Aggregation Pipeline Builder -->
         <div v-else-if="mongoSubTab === 'aggregate'" class="mw-pane">
           <div class="mw-agg-toolbar">
             <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap">
-              <span class="mw-muted">添加阶段：</span>
+              <span class="mw-muted">添加可视化阶段：</span>
               <button
-                v-for="op in (['$match', '$group', '$sort', '$project', '$limit', '$unwind', '$lookup'] as AggOperator[])"
-                :key="op"
+                v-for="tpl in MONGO_AGG_STAGE_LIBRARY"
+                :key="tpl.operator"
                 type="button"
                 class="commercial-chip"
-                @click="addAggStage(op)"
+                :title="tpl.summary"
+                @click="addAggStage(tpl.operator)"
               >
-                + {{ op }}
+                + {{ tpl.operator }} · {{ tpl.label }}
               </button>
             </div>
-            <button
-              type="button"
-              class="btn btn-sm btn-primary"
-              :disabled="aggRunning || !selectedCollection || !compiledPipeline.ok"
-              @click="runMongoAggregation"
-            >
-              {{ aggRunning ? '执行聚合中...' : '执行聚合管道' }}
-            </button>
+            <div style="display: flex; gap: 6px; margin-left: auto">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="autoPreviewingStages || !selectedCollection"
+                @click="previewAllAggStagesSequentially"
+              >
+                {{ autoPreviewingStages ? '逐阶段采样中...' : '逐阶段预览前 10 条' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="aggRunning || !selectedCollection || !compiledPipeline.ok"
+                @click="runMongoAggregation"
+              >
+                {{ aggRunning ? '执行聚合中...' : '执行完整聚合管道' }}
+              </button>
+            </div>
           </div>
 
           <div v-if="aggError || !compiledPipeline.ok" class="status-banner-error">
@@ -1313,23 +1495,72 @@ onBeforeUnmount(() => {
                 <div class="mw-stage-head">
                   <label class="commercial-check">
                     <input v-model="stage.enabled" type="checkbox" />
-                    <span class="mono">#{{ idx + 1 }}</span>
+                    <span class="mono">阶段 #{{ idx + 1 }}</span>
                   </label>
                   <select
                     :value="stage.operator"
                     class="field mono"
-                    style="width: 120px; height: 24px; padding: 1px 6px"
+                    style="width: 118px; height: 24px; padding: 1px 6px"
                     @change="onAggOpChange(stage, ($event.target as HTMLSelectElement).value as AggOperator)"
                   >
-                    <option v-for="op in Object.keys(AGG_STAGE_TEMPLATES)" :key="op" :value="op">{{ op }}</option>
+                    <option v-for="tpl in MONGO_AGG_STAGE_LIBRARY" :key="tpl.operator" :value="tpl.operator">
+                      {{ tpl.operator }}
+                    </option>
                   </select>
+                  <span class="mw-muted" style="font-size: 11px">{{ stageTemplateMeta(stage.operator)?.label }}</span>
                   <div style="margin-left: auto; display: flex; gap: 4px">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="!stage.enabled || !selectedCollection || stagePreviews[stage.id]?.loading"
+                      title="仅执行至此阶段并附带 $limit: 10 实时预览中间输出文档"
+                      @click="previewUpToAggStage(idx)"
+                    >
+                      {{ stagePreviews[stage.id]?.loading ? '预览中...' : '预览前 10 条' }}
+                    </button>
                     <button type="button" class="btn btn-sm" :disabled="idx === 0" @click="moveAggStage(idx, -1)">↑</button>
                     <button type="button" class="btn btn-sm" :disabled="idx === aggStages.length - 1" @click="moveAggStage(idx, 1)">↓</button>
                     <button type="button" class="btn btn-sm" @click="removeAggStage(idx)">移除</button>
                   </div>
                 </div>
+                <div v-if="stageTemplateMeta(stage.operator)?.presets?.length" class="mw-stage-presets">
+                  <span class="mw-muted">模板：</span>
+                  <button
+                    v-for="pr in stageTemplateMeta(stage.operator)!.presets"
+                    :key="pr.name"
+                    type="button"
+                    class="cell-inline-btn"
+                    @click="applyStagePreset(stage, pr.body)"
+                  >
+                    {{ pr.name }}
+                  </button>
+                </div>
                 <textarea v-model="stage.bodyJson" class="field mono mw-stage-editor" rows="3" />
+
+                <!-- Real-Time Per-Stage Intermediate Preview (Top 10 Docs) -->
+                <div v-if="stagePreviews[stage.id]" class="mw-stage-preview-box">
+                  <div class="mw-stage-preview-head">
+                    <span>
+                      阶段 #{{ idx + 1 }} 中间输出预览：
+                      <b>{{ stagePreviews[stage.id].docs.length }} 条</b>
+                      <template v-if="stagePreviews[stage.id].durationMs"> · {{ stagePreviews[stage.id].durationMs }} ms</template>
+                    </span>
+                    <button
+                      type="button"
+                      class="cell-inline-btn"
+                      @click="stagePreviews[stage.id].expanded = !stagePreviews[stage.id].expanded"
+                    >
+                      {{ stagePreviews[stage.id].expanded ? '收起' : '展开' }}
+                    </button>
+                  </div>
+                  <div v-if="stagePreviews[stage.id].error" class="status-banner-error" style="margin-top: 4px">
+                    {{ stagePreviews[stage.id].error }}
+                  </div>
+                  <pre
+                    v-else-if="stagePreviews[stage.id].expanded"
+                    class="mw-stage-preview-pre"
+                  >{{ JSON.stringify(stagePreviews[stage.id].docs, null, 2) }}</pre>
+                </div>
               </div>
               <details class="mw-pipeline-preview">
                 <summary>查看合成聚合管道 JSON</summary>
@@ -1372,6 +1603,109 @@ onBeforeUnmount(() => {
                   </tbody>
                 </table>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mongo Subtab 2.5: Collection Polymorphic Schema Field Type Sampler -->
+        <div v-else-if="mongoSubTab === 'schema'" class="mw-pane">
+          <div class="mw-index-create-bar">
+            <span class="mw-muted">采样文档数</span>
+            <select v-model.number="schemaSampleSize" class="field" style="width: 112px">
+              <option :value="50">50 篇文档</option>
+              <option :value="100">100 篇文档</option>
+              <option :value="200">200 篇文档</option>
+              <option :value="500">500 篇文档</option>
+            </select>
+            <input
+              v-model="schemaSearch"
+              class="field"
+              style="flex: 1; max-width: 260px"
+              placeholder="筛选字段路径或 BSON 类型..."
+            />
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="docs.length === 0"
+              @click="runSchemaSampling(true)"
+            >
+              分析已加载文档 ({{ docs.length }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="schemaLoading || !selectedCollection"
+              @click="runSchemaSampling(false)"
+            >
+              {{ schemaLoading ? '采样分析中...' : '在线采样分析 Schema' }}
+            </button>
+          </div>
+
+          <div v-if="schemaError" class="status-banner-error">{{ schemaError }}</div>
+
+          <div v-if="schemaAnalysis" class="mw-view-bar">
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center">
+              <span class="pill pill-neutral">已采样 {{ schemaAnalysis.sampledDocs }} 篇文档</span>
+              <span class="pill pill-neutral">发现 {{ schemaAnalysis.totalFields }} 个字段路径</span>
+              <span
+                class="pill"
+                :class="schemaAnalysis.polymorphicFieldCount > 0 ? 'pill-test' : 'pill-dev'"
+              >
+                多态异构字段 {{ schemaAnalysis.polymorphicFieldCount }} 个
+              </span>
+            </div>
+            <span class="mw-muted">点击任意采样值即可快速跳转到文档列表按该值筛选</span>
+          </div>
+
+          <div class="mw-doc-scroll">
+            <div v-if="!schemaAnalysis" class="mw-empty-main">
+              选择集合后点击「在线采样分析 Schema」自动统计各嵌套字段存在率与多态 BSON 类型分布。
+            </div>
+            <div v-else class="mw-schema-list">
+              <div
+                v-for="field in filteredSchemaFields"
+                :key="field.path"
+                class="mw-schema-row"
+                :style="{ marginLeft: `${Math.min(4, field.depth) * 16}px` }"
+              >
+                <div class="mw-schema-row-head">
+                  <strong class="mono">{{ field.path }}</strong>
+                  <span v-if="field.isPolymorphic" class="pill pill-test">多态类型</span>
+                  <span class="mw-muted" style="margin-left: auto">
+                    存在率 {{ field.presencePct }}% ({{ field.presentCount }}/{{ schemaAnalysis.sampledDocs }})
+                  </span>
+                </div>
+                <div class="mw-type-stack-bar">
+                  <div
+                    v-for="ts in field.types"
+                    :key="ts.bsonType"
+                    class="mw-type-seg"
+                    :style="{ width: `${Math.max(3, ts.pct)}%`, background: bsonColorOf(ts.bsonType) }"
+                    :title="`${ts.bsonType}: ${ts.pct}% (${ts.count})`"
+                  />
+                </div>
+                <div class="mw-schema-meta-row">
+                  <div class="mw-schema-type-badges">
+                    <span v-for="ts in field.types" :key="ts.bsonType" class="mw-schema-type-chip mono">
+                      <span class="mw-type-dot" :style="{ background: bsonColorOf(ts.bsonType) }" />
+                      {{ ts.bsonType }} {{ ts.pct }}%
+                    </span>
+                  </div>
+                  <div v-if="field.sampleValues.length > 0" class="mw-schema-samples">
+                    <button
+                      v-for="(sv, sIdx) in field.sampleValues"
+                      :key="sIdx"
+                      type="button"
+                      class="commercial-chip mono"
+                      :title="`点击以 { '${field.path}': ${sv} } 筛选文档`"
+                      @click="filterDocsBySchemaSample(field.path, sv)"
+                    >
+                      {{ sv }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div v-if="filteredSchemaFields.length === 0" class="mw-empty-main">无匹配的字段路径</div>
             </div>
           </div>
         </div>
@@ -2296,5 +2630,109 @@ onBeforeUnmount(() => {
 
 .mono {
   font-family: var(--font-mono);
+}
+
+.mw-stage-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+  font-size: 11px;
+}
+
+.mw-stage-preview-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-editor);
+}
+
+.mw-stage-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.mw-stage-preview-pre {
+  margin: 5px 0 0;
+  padding: 6px 8px;
+  max-height: 150px;
+  overflow: auto;
+  border-radius: 5px;
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mw-schema-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mw-schema-row {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mw-schema-row-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.mw-type-stack-bar {
+  display: flex;
+  height: 7px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--bg-control);
+}
+
+.mw-type-seg {
+  height: 100%;
+}
+
+.mw-schema-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mw-schema-type-badges,
+.mw-schema-samples {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.mw-schema-type-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.mw-type-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 </style>

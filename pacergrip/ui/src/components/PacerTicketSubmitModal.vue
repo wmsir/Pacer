@@ -11,6 +11,7 @@ import {
   pacerPreviewWorkflow,
   pacerRecordChange,
   pacerSubmitTicket,
+  pacerTicketAction,
   parsePacerError,
   saveGovernancePlugin,
   type ConnectionProfile,
@@ -33,6 +34,15 @@ import {
   resolvePluginFieldsForConnection,
 } from '../utils/governancePresets';
 
+export interface PacerTicketReviewCommentHint {
+  id?: string | number;
+  lineNumber?: number;
+  endLineNumber?: number;
+  authorName?: string;
+  content: string;
+  status?: string;
+}
+
 export interface PacerTicketDraftContext {
   profileId?: string;
   sourceProfile?: ConnectionProfile | null;
@@ -42,9 +52,12 @@ export interface PacerTicketDraftContext {
   sqlText: string;
   rollbackSqlText?: string;
   reason?: string;
-  ticketType?: 'SQL_AUDIT' | 'DML_CHANGE' | 'DDL_CHANGE';
+  ticketType?: 'SQL_AUDIT' | 'DML_CHANGE' | 'DDL_CHANGE' | 'DATA_EXPORT';
   interceptNotice?: string;
   recordOnly?: boolean;
+  resubmitTicketId?: string;
+  reviewComments?: PacerTicketReviewCommentHint[];
+  maxExportRows?: number;
 }
 
 const LOCAL_RECORD_SENTINEL = '__LOCAL_NON_PROD_RECORD__';
@@ -79,13 +92,14 @@ const emit = defineEmits<{
 
 const selectedProfileId = ref('');
 const dbName = ref('');
-const ticketType = ref<'SQL_AUDIT' | 'DML_CHANGE' | 'DDL_CHANGE'>('DML_CHANGE');
+const ticketType = ref<'SQL_AUDIT' | 'DML_CHANGE' | 'DDL_CHANGE' | 'DATA_EXPORT'>('DML_CHANGE');
 const reason = ref('');
 const sqlText = ref('');
 const rollbackSqlText = ref('');
 const expectedRows = ref<number | undefined>(undefined);
 const showRollback = ref(false);
 const recordOnly = ref(false);
+const syncToFavoriteSql = ref(false);
 
 const checking = ref(false);
 const submitting = ref(false);
@@ -405,7 +419,7 @@ watch(
     rollbackSqlText.value = d?.rollbackSqlText || '';
     showRollback.value = Boolean(d?.rollbackSqlText?.trim());
     reason.value = d?.reason || '';
-    expectedRows.value = undefined;
+    expectedRows.value = d?.maxExportRows ?? undefined;
     recordOnly.value = Boolean(
       !isCustomWebhookActive.value &&
         (d?.recordOnly ||
@@ -542,6 +556,24 @@ const canSubmit = computed(() => {
   return Boolean(selectedInstanceId.value);
 });
 
+function saveSubmittedSqlToFavorites(sql: string, titleHint: string) {
+  try {
+    const raw = localStorage.getItem('pacergrip.snippets');
+    const existing = raw ? (JSON.parse(raw) as Array<{ id: string; title: string; category: string; sql: string }>) : [];
+    const entry = {
+      id: `custom-ticket-${Date.now()}`,
+      title: titleHint.slice(0, 36) || '工单收藏 SQL',
+      category: ticketType.value === 'DATA_EXPORT' ? '异步导出' : '工单收藏',
+      sql,
+    };
+    const merged = [entry, ...existing.filter((x) => x.sql.trim() !== sql.trim())].slice(0, 100);
+    localStorage.setItem('pacergrip.snippets', JSON.stringify(merged));
+    localStorage.setItem('pacer.cloudFavoriteSqls.v1', JSON.stringify(merged));
+  } catch {
+    // Non-fatal storage error
+  }
+}
+
 async function handleSubmit() {
   const sql = sqlText.value.trim();
   if (!sql) {
@@ -556,6 +588,31 @@ async function handleSubmit() {
   submitting.value = true;
   errorMsg.value = '';
   try {
+    if (syncToFavoriteSql.value) {
+      saveSubmittedSqlToFavorites(sql, rsn);
+    }
+
+    // Path 0: In-place PR Resubmit when resubmitTicketId is supplied
+    if (props.draft?.resubmitTicketId && !isCustomWebhookActive.value) {
+      await pacerTicketAction({
+        ticketId: props.draft.resubmitTicketId,
+        action: 'resubmit',
+        sqlText: sql,
+        rollbackSqlText: rollbackSqlText.value.trim() || undefined,
+        reason: rsn,
+        expectedRows: expectedRows.value ?? undefined,
+      });
+      emit('notify', `工单 #${props.draft.resubmitTicketId} 已原地修订并重新提交审批`, 'info');
+      emit('submitted', {
+        id: props.draft.resubmitTicketId,
+        businessKey: props.draft.resubmitTicketId,
+        instanceId: selectedInstanceId.value,
+        status: 'AUDITING',
+        reason: rsn,
+        dbName: dbName.value.trim() || null,
+      });
+      return;
+    }
     // Path 1: Third-Party Declarative Governance Plugin (Archery / Yearning / SQLE / Bytebase / Custom HTTP)
     if (isCustomWebhookActive.value && props.activeCustomPlugin) {
       const useRecord =
@@ -809,7 +866,26 @@ async function handleSubmit() {
               <option value="DML_CHANGE">DML 数据变更</option>
               <option value="DDL_CHANGE">DDL 结构变更</option>
               <option value="SQL_AUDIT">SQL 审核发布</option>
+              <option value="DATA_EXPORT">加密异步数据导出</option>
             </select>
+          </div>
+        </div>
+
+        <div v-if="ticketType === 'DATA_EXPORT'" class="pacer-banner tone-info">
+          <strong>加密异步导出模式：</strong>提交审批通过后由企业端异步执行只读导出，自动应用敏感列动态脱敏并生成 AES-256 加密 ZIP 归档。
+        </div>
+
+        <div v-if="draft?.reviewComments && draft.reviewComments.length > 0" class="pacer-preflight-card">
+          <div class="pacer-preflight-head">
+            <strong>审批人 PR 行级 SQL 批注参考 ({{ draft.reviewComments.length }})</strong>
+            <span class="pill pill-test">原地修改后可直接重提审批</span>
+          </div>
+          <div class="pacer-violation-list">
+            <div v-for="(rc, idx) in draft.reviewComments" :key="String(rc.id ?? idx)" class="pacer-violation-row">
+              <span class="pill pill-test">L{{ rc.lineNumber ?? 1 }}</span>
+              <strong>{{ rc.authorName || '审批人' }}</strong>
+              <span style="color: var(--text-secondary)">{{ rc.content }}</span>
+            </div>
           </div>
         </div>
 
@@ -1098,6 +1174,10 @@ async function handleSubmit() {
       </div>
 
       <div class="modal-footer">
+        <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--text-secondary); cursor: pointer; margin-right: 10px">
+          <input v-model="syncToFavoriteSql" type="checkbox" />
+          <span>同时同步至收藏 SQL</span>
+        </label>
         <span style="margin-right: auto; font-size: 11.5px; color: var(--text-muted)">
           {{
             isCustomWebhookActive

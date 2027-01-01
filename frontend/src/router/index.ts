@@ -109,6 +109,11 @@ const routes = [
         component: () => import('../views/DataMaskingConfig.vue')
       },
       {
+        path: 'enterprise-ops',
+        name: 'EnterpriseOpsHub',
+        component: () => import('../views/EnterpriseOpsHub.vue')
+      },
+      {
         path: 'audit-dashboard',
         name: 'AuditDashboard',
         component: () => import('../views/AuditDashboard.vue')
@@ -338,7 +343,12 @@ router.beforeEach(async (to, _from, next) => {
     const hasRoutePermission =
       requiredPermissionPath === '/data-archiving'
         ? userStore.hasPermission('/data-archiving') || userStore.hasPermission('/data-export')
-        : userStore.hasPermission(requiredPermissionPath)
+        : requiredPermissionPath === '/enterprise-ops'
+          ? userStore.hasPermission('/enterprise-ops') ||
+            userStore.hasPermission('/schema-compare') ||
+            userStore.hasPermission('/data-masking') ||
+            userStore.hasPermission('/audit-dashboard')
+          : userStore.hasPermission(requiredPermissionPath)
 
     if (!hasRoutePermission) {
       ElMessage.warning({

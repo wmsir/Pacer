@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Akıllı İndeks Analizi",
   "oncallCopyDdl": "DDL Kopyala",
   "oncallQuickAction": "Acil İşlem / Oturum Sonlandır",
-  "oncallBlockingTag": "Engelli / Kilit Bekliyor"
+  "oncallBlockingTag": "Engelli / Kilit Bekliyor",
+  "navGovernance": "Yönetişim",
+  "govGuardTitle": "Yönetişim ve Acil Durum Konsolu",
+  "govGuardSubtitle": "Erişim ve dışa aktarma onayları · Maskeli sorgu · Sağlık ve kayma",
+  "govTabApprovals": "Onaylar",
+  "govTabLookup": "Maskeli Sorgu",
+  "govTabInspection": "Sağlık ve Kayma",
+  "govQueryAccessSection": "Geçici Sorgu Erişim Talepleri",
+  "govDataExportSection": "Asenkron Veri Dışa Aktarma İşleri",
+  "govLookupExecute": "Maskeli Sorguyu Çalıştır (LIMIT <= 20)",
+  "govMaskedBadge": "Maskeli",
+  "govTriggerInspection": "Canlı Denetim Başlat",
+  "govInspectionReports": "Örnek Sağlık Puanı Raporları",
+  "govDriftAlerts": "Şema Kayması Uyarıları",
+  "govOutOfBandBadge": "Yetkisiz Şema Kayması"
 }

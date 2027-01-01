@@ -280,6 +280,7 @@ import RoutineDesignerProfilerModal from './components/RoutineDesignerProfilerMo
 import VirtualFkDictModal from './components/VirtualFkDictModal.vue';
 import SqlFormatterProfileModal from './components/SqlFormatterProfileModal.vue';
 import DataGripPowerModals, { type DataGripPowerModalMode } from './components/DataGripPowerModals.vue';
+import CompetitorOmniModal, { type CompetitorOmniTab } from './components/CompetitorOmniModal.vue';
 import {
   addAttachedExternalDir,
   loadAttachedExternalDirs,
@@ -862,6 +863,30 @@ const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() => {
       label: '剪贴板历史 / 对比 / 终端表格转虚拟网格 (Ctrl+Shift+V)...',
       icon: 'copy',
       run: () => openDataGripPowerModal('clipboard-grid'),
+    },
+    {
+      id: 'subbar-data-profiling',
+      label: '一键表/结果集数据质量剖析与字段直方图...',
+      icon: 'plan',
+      run: () => openCompetitorOmniModal('profiling'),
+    },
+    {
+      id: 'subbar-federated-sql',
+      label: '跨实例异构数据库联邦 SQL 查询台...',
+      icon: 'database',
+      run: () => openCompetitorOmniModal('federated'),
+    },
+    {
+      id: 'subbar-migration-assess',
+      label: '异构数据库国产化迁移语法兼容性评估...',
+      icon: 'sliders',
+      run: () => openCompetitorOmniModal('migration'),
+    },
+    {
+      id: 'subbar-serverless-lakehouse',
+      label: 'Serverless (Turso/D1) 与远程 Parquet 湖仓直查...',
+      icon: 'external',
+      run: () => openCompetitorOmniModal('lakehouse'),
     },
     {
       id: 'subbar-local-history',
@@ -3182,6 +3207,41 @@ const datagripModalSql = ref('');
 const datagripModalScriptPath = ref('');
 const datagripModalSelectionText = ref('');
 
+// v0.10.25 Competitor Omni Workstation Modal State (Profiling, Federation, Migration, Lakehouse)
+const competitorOmniVisible = ref(false);
+const competitorOmniInitialTab = ref<CompetitorOmniTab>('profiling');
+const competitorOmniProfileId = ref('');
+const competitorOmniDbName = ref('');
+const competitorOmniTableName = ref('');
+const competitorOmniSql = ref('');
+const competitorOmniLocalColumns = ref<string[]>([]);
+const competitorOmniLocalRows = ref<Record<string, unknown>[]>([]);
+
+function openCompetitorOmniModal(
+  tab: CompetitorOmniTab,
+  opts?: {
+    profileId?: string;
+    dbName?: string;
+    tableName?: string;
+    sql?: string;
+    localColumns?: string[];
+    localRows?: Record<string, unknown>[];
+  },
+) {
+  const edTab = activeTab.value;
+  const activeRes = resultTabs.value.find((r) => r.id === activeResultTabId.value) ?? resultTabs.value[0];
+  competitorOmniInitialTab.value = tab;
+  competitorOmniProfileId.value = opts?.profileId ?? edTab?.profileId ?? activeProfile.value?.id ?? '';
+  competitorOmniDbName.value = opts?.dbName ?? edTab?.dbName ?? selectedDbName.value ?? '';
+  competitorOmniTableName.value =
+    opts?.tableName ?? activeRes?.sourceTable ?? inspectedTable.value?.tableName ?? '';
+  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
+  competitorOmniSql.value = opts?.sql ?? (selectedText || edTab?.content?.trim() || '');
+  competitorOmniLocalColumns.value = opts?.localColumns ?? activeRes?.columns ?? [];
+  competitorOmniLocalRows.value = opts?.localRows ?? activeRes?.rows ?? [];
+  competitorOmniVisible.value = true;
+}
+
 const localScratches = ref<ScratchFileMeta[]>(loadLocalScratches());
 const attachedExternalDirs = ref<AttachedExternalDirItem[]>(loadAttachedExternalDirs());
 const clipboardHistory = ref<ClipboardHistoryEntry[]>(loadClipboardHistory());
@@ -4160,6 +4220,10 @@ const commandPaletteActions = computed<CommandPaletteAction[]>(() => {
     { id: 'toggle-inlay-hints', label: editorInlayHints.value ? '隐藏 INSERT 行内列名提示标签' : '显示 INSERT 行内列名提示标签', group: '编辑与效率', keywords: ['inlay', 'hints', 'insert'] },
     { id: 'toggle-split-direction', label: splitEditorDirection.value === 'right' ? '切换编辑器为上下分屏 (Split Down)' : '切换编辑器为左右分屏 (Split Right)', group: '视图布局', keywords: ['split', 'fenping', 'down', 'right'] },
     { id: 'new-scratch-sql', label: '新建临时草稿 SQL (Scratch File)', group: '文件与草稿', shortcut: keymap.getDisplay('newScratch'), keywords: ['scratch', 'caogao', 'temp'] },
+    { id: 'data-profiling-omni', label: '一键表/结果集数据质量剖析与字段直方图 (Data Profiling)', group: '分析与治理', keywords: ['profile', 'histogram', 'quality', 'pouxi'] },
+    { id: 'federated-sql-omni', label: '跨实例异构数据库联邦 SQL 查询台 (Federated Query)', group: '分析与治理', keywords: ['federated', 'cross', 'join', 'lianbang'] },
+    { id: 'migration-assess-omni', label: '异构数据库迁移语法兼容性评估与改写报告', group: '分析与治理', keywords: ['migration', 'oracle', 'assess', 'qianyi'] },
+    { id: 'serverless-lakehouse-omni', label: 'Serverless (Turso/D1) & 远程 S3/MinIO Parquet 湖仓直查', group: '云与湖仓', keywords: ['turso', 'libsql', 'd1', 'parquet', 's3', 'minio'] },
   ];
 });
 
@@ -4285,6 +4349,18 @@ function handleExecuteCommandPaletteAction(actionId: string) {
       break;
     case 'new-scratch-sql':
       void handleCreateScratchFile();
+      break;
+    case 'data-profiling-omni':
+      openCompetitorOmniModal('profiling');
+      break;
+    case 'federated-sql-omni':
+      openCompetitorOmniModal('federated');
+      break;
+    case 'migration-assess-omni':
+      openCompetitorOmniModal('migration');
+      break;
+    case 'serverless-lakehouse-omni':
+      openCompetitorOmniModal('lakehouse');
       break;
     case 'user-privileges':
       openUserPrivilegeModal();
@@ -13177,6 +13253,17 @@ onBeforeUnmount(() => {
             :maximized="bottomVisible && editorCollapsed"
             :toggle-shortcut-hint="keymap.getDisplay('toggleBottomPanel')"
             @open-virtual-fk-modal="virtualFkModalVisible = true"
+            @open-data-profiling="
+              (tab) =>
+                openCompetitorOmniModal('profiling', {
+                  profileId: tab.profileId,
+                  dbName: tab.dbName,
+                  tableName: tab.sourceTable || '',
+                  sql: tab.sql,
+                  localColumns: tab.columns,
+                  localRows: tab.rows,
+                })
+            "
             @update:active-service-tab="openServiceTab($event)"
             @select-service-tab="handleSelectServiceTab"
             @toggle-minimize="toggleBottomMinimize"
@@ -14400,6 +14487,25 @@ onBeforeUnmount(() => {
       @paste-clipboard-text="handlePasteClipboardHistoryText"
       @open-virtual-result-tab="handleOpenVirtualResultTab"
       @sessions-changed="activeProfile && refreshTransactionStatus(activeProfile.id, activeTab?.id)"
+    />
+
+    <!-- ==================== v0.10.25 Full Competitor Parity Omni Modal ==================== -->
+    <CompetitorOmniModal
+      :visible="competitorOmniVisible"
+      :initial-tab="competitorOmniInitialTab"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :initial-profile-id="competitorOmniProfileId"
+      :initial-db-name="competitorOmniDbName"
+      :initial-table-name="competitorOmniTableName"
+      :initial-sql="competitorOmniSql"
+      :local-grid-columns="competitorOmniLocalColumns"
+      :local-grid-rows="competitorOmniLocalRows"
+      @close="competitorOmniVisible = false"
+      @notify="(msg, lvl) => setStatus(msg, lvl === 'error')"
+      @open-sql-in-console="(p) => { competitorOmniVisible = false; handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || ''); }"
+      @open-virtual-result-tab="(p) => { competitorOmniVisible = false; handleOpenVirtualResultTab(p); }"
     />
 
     <!-- ==================== v0.10.23 Competitive Parity Modals ==================== -->

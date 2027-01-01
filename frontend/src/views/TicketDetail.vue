@@ -721,7 +721,7 @@
       </div>
     </el-card>
 
-    <!-- 4.5 实时执行控制与逐条 SQL 执行进度面板 (S2 / S6 / F8 / B19 / S7 独立组件) -->
+    <!-- 4.5 实时执行控制与逐条 SQL 执行进度面板 (S2 / S6 / F8 / B19 / S7 / P6 Online DDL 独立组件) -->
     <ExecutionProgressPanel
       :ticket-status="ticketDetail?.ticket?.status || ''"
       :statements="executionProgress.statements"
@@ -729,10 +729,29 @@
       :queue="executionProgress.queue"
       :can-control="canControlExecution"
       :loading="execControlLoading"
+      :ticket-id="ticketDetail?.ticket?.id"
+      :instance-id="ticketDetail?.ticket?.instanceId"
+      :db-name="ticketDetail?.ticket?.dbName || ''"
+      :sql-text="ticketDetail?.detail?.sqlText || ''"
+      :has-ddl="ticketHasDdl"
       @cancel="handleCancelExecution"
       @resume="handleResumeExecution"
       @refresh="fetchExecutionProgress(getRouteTicketId() || '')"
     />
+
+    <!-- 4.6 审批待执行/定时窗口中的 DDL 工单亦可提前执行 Online DDL 磁盘 2.2x 预检与限流闸门配置 -->
+    <div
+      v-if="ticketHasDdl && ticketDetail?.ticket?.id && ['AUDITING', 'WAITING_EXECUTION', 'MANUAL_PROCESSING'].includes(ticketDetail?.ticket?.status || '')"
+      class="section-card-wrapper"
+    >
+      <TicketOnlineDdlControlCard
+        :ticket-id="ticketDetail.ticket.id"
+        :instance-id="ticketDetail.ticket.instanceId"
+        :db-name="ticketDetail.ticket.dbName || ''"
+        :sql-text="ticketDetail?.detail?.sqlText || ''"
+        :can-control="canControlExecution"
+      />
+    </div>
 
     <!-- 5. 执行结果与审计记录卡片 (当工单已执行 EXECUTED 或 失败 FAILED 或 取消 CANCELLED 时展示) -->
     <div v-if="['EXECUTED', 'FAILED', 'CANCELLED'].includes(ticketDetail?.ticket?.status)" class="section-card-wrapper">
@@ -1237,98 +1256,17 @@
       />
     </div>
 
-    <!-- 10. 数据备份与回滚方案 (Rollback & Backup Scheme - 支持超长折叠与多格式下载) -->
-
-    <div class="section-card-wrapper">
-      <el-card shadow="hover">
-        <template #header>
-          <div class="table-actions-bar">
-            <div class="section-title-wrap">
-              <el-icon style="color: var(--c-success);"><Check /></el-icon>
-              <span>数据备份与回滚方案 (Rollback & Backup Scheme)</span>
-              <el-tag
-                size="small"
-                :type="ticketDetail?.detail?.rollbackSqlText || ticketDetail?.detail?.rollbackOssKey ? 'success' : 'info'"
-                effect="light"
-                style="margin-left: 8px;"
-              >
-                {{ ticketDetail?.detail?.rollbackSqlText || ticketDetail?.detail?.rollbackOssKey ? '已附带应急回滚方案' : '未附带回滚方案' }}
-              </el-tag>
-            </div>
-            <div class="right-actions" v-if="ticketDetail?.detail?.rollbackSqlText">
-              <el-button size="small" type="primary" plain :icon="Download" @click="handleDownloadRollbackSql">
-                下载回滚 SQL 文件 (.sql)
-              </el-button>
-              <el-button size="small" :icon="CopyDocument" @click="copyRollbackSql">
-                复制回滚 SQL
-              </el-button>
-            </div>
-          </div>
-        </template>
-
-        <div v-if="ticketDetail?.detail?.rollbackSqlText" class="rollback-box-container">
-          <MonacoSqlEditor
-            :model-value="ticketDetail.detail.rollbackSqlText"
-            :read-only="true"
-            :height="isRollbackExpanded ? '420px' : '280px'"
-            :instance-id="ticketDetail?.ticket?.instanceId"
-            :db-name="ticketDetail?.ticket?.dbName"
-            :enable-insert-hints="true"
-          />
-
-          <!-- 折叠与展开控制条 -->
-          <div v-if="isRollbackLong" class="rollback-expand-bar" @click="isRollbackExpanded = !isRollbackExpanded">
-            <el-button type="primary" link size="small">
-              {{ isRollbackExpanded ? '▲ 收起回滚 SQL 预览高度' : '▼ 展开完整回滚脚本 (增高预览区域)' }}
-            </el-button>
-          </div>
-        </div>
-        <div v-else-if="ticketDetail?.detail?.rollbackOssKey" class="rollback-file-box">
-          <el-alert title="已上传数据备份/回滚文件" type="success" :closable="false" show-icon>
-            <template #default>
-              <div style="margin-top: 6px;">
-                <span>备份文件 Key：<code>{{ ticketDetail.detail.rollbackOssKey }}</code></span>
-                <el-button size="small" type="primary" :icon="Download" style="margin-left: 12px;" @click="downloadRollbackAttachment">
-                  下载回滚备份文件
-                </el-button>
-              </div>
-            </template>
-          </el-alert>
-        </div>
-        <div v-else class="text-muted" style="padding: 12px; color: var(--c-text-3);">
-          该工单提交时未提供独立回滚脚本。
-        </div>
-      </el-card>
-    </div>
-
-    <!-- 10.1 执行前自动备份生成的回滚脚本（专业版） -->
-    <div class="section-card-wrapper" v-if="ticketDetail?.detail?.autoRollbackSql">
-      <el-card shadow="hover">
-        <template #header>
-          <div class="table-actions-bar">
-            <div class="section-title-wrap">
-              <el-icon style="color: var(--c-success);"><Check /></el-icon>
-              <span>执行前自动备份的回滚脚本</span>
-              <el-tag size="small" type="success" effect="light" style="margin-left: 8px;">系统自动生成</el-tag>
-            </div>
-            <div class="right-actions">
-              <el-button size="small" type="primary" @click="submitAutoRollbackTicket">提交回滚工单</el-button>
-              <el-button size="small" plain :icon="Download" @click="downloadAutoRollbackSql">下载 .sql</el-button>
-              <el-button size="small" :icon="CopyDocument" @click="copyAutoRollbackSql">复制</el-button>
-            </div>
-          </div>
-        </template>
-        <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px;"
-          title="执行 UPDATE / DELETE 前，系统在同一事务里读取了改动前的数据。回滚前请确认这些行在变更后没有被其他业务再次修改。" />
-        <MonacoSqlEditor
-          :model-value="ticketDetail.detail.autoRollbackSql"
-          :read-only="true"
-          height="320px"
-          :instance-id="ticketDetail?.ticket?.instanceId"
-          :db-name="ticketDetail?.ticket?.dbName"
-        />
-      </el-card>
-    </div>
+    <!-- 10. 数据备份、回滚方案、自动回滚与时间点闪回恢复（P6 模块化独立组件） -->
+    <TicketFlashbackQuickCard
+      mode="detail"
+      :ticket-id="ticketDetail?.ticket?.id"
+      :instance-id="ticketDetail?.ticket?.instanceId"
+      :db-name="ticketDetail?.ticket?.dbName || ''"
+      :rollback-sql-text="ticketDetail?.detail?.rollbackSqlText || ''"
+      :rollback-oss-key="ticketDetail?.detail?.rollbackOssKey || ''"
+      :auto-rollback-sql="ticketDetail?.detail?.autoRollbackSql || ''"
+      @download-attachment="downloadRollbackAttachment"
+    />
 
     <!-- 11. 工单操作日志（P4 模块化子组件） -->
     <TicketOperationLogCard :logs="operationLogs" />
@@ -1600,8 +1538,9 @@ import TicketPrReviewPanel from '../components/TicketPrReviewPanel.vue'
 import TicketCustomFieldsCard from '../components/TicketCustomFieldsCard.vue'
 import TicketOperationLogCard from '../components/TicketOperationLogCard.vue'
 import TicketRiskSummaryStrip from '../components/ticket/TicketRiskSummaryStrip.vue'
+import TicketOnlineDdlControlCard from '../components/ticket/TicketOnlineDdlControlCard.vue'
+import TicketFlashbackQuickCard from '../components/ticket/TicketFlashbackQuickCard.vue'
 import { useRealtimeSse } from '../composables/useRealtimeSse'
-import { setTicketPrefill } from '../utils/ticketPrefill'
 import {
   getHarmonyServerOrigin,
   isHarmonyRuntime,
@@ -2814,12 +2753,9 @@ const loadInstances = async () => {
   }
 }
 
-const isRollbackExpanded = ref(false)
-
-const isRollbackLong = computed(() => {
-  const text = ticketDetail.value?.detail?.rollbackSqlText || ''
-  const lineCount = text.split('\n').length
-  return lineCount > 6 || text.length > 300
+const ticketHasDdl = computed(() => {
+  if (ticketDetail.value?.ticket?.type === 'DDL_CHANGE') return true
+  return sqlList.value.some((item: any) => item.isDdl)
 })
 
 const getInstanceObj = (id: number | string) => {
@@ -2876,88 +2812,6 @@ const formatExecutionWindow = (win?: string) => {
   if (win.includes('canary')) return `🚦 灰度分批流式执行 (${win})`
   if (win.includes('manual')) return '🛠️ 转交核心 DBA 线下安全执行'
   return win
-}
-
-const handleDownloadRollbackSql = async () => {
-  const sql = ticketDetail.value?.detail?.rollbackSqlText
-  if (!sql) {
-    ElMessage.warning('暂无回滚 SQL 脚本可下载')
-    return
-  }
-  const ticketId = ticketDetail.value?.ticket?.id || 'ticket'
-  const filename = `ticket_${ticketId}_rollback_${new Date().toISOString().slice(0, 10)}.sql`
-  const header = `-- ================================================================\n-- 工单编号: #${ticketId}\n-- 目标数据库: ${ticketDetail.value?.ticket?.dbName || 'default'}\n-- 导出时间: ${new Date().toLocaleString()}\n-- 说明: 生产应急回滚与数据备份脚本\n-- ================================================================\n\n`
-  if (isHarmonyRuntime()) {
-    const saved = await saveFileViaHarmony(filename, header + sql, 'application/sql;charset=utf-8')
-    if (saved) ElMessage.success(`回滚脚本文件【${filename}】已保存`)
-    return
-  }
-  const blob = new Blob([header + sql], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-  ElMessage.success(`回滚脚本文件【${filename}】已开始下载`)
-}
-
-const copyRollbackSql = async () => {
-  if (!ticketDetail.value?.detail?.rollbackSqlText) {
-    ElMessage.warning('暂无回滚 SQL 可复制')
-    return
-  }
-  const ok = await copyTextToClipboard(ticketDetail.value.detail.rollbackSqlText)
-  if (ok) {
-    ElMessage.success('数据回滚与备份 SQL 脚本已复制至剪贴板！')
-  } else {
-    ElMessage.error('复制失败：浏览器拒绝访问剪贴板，请手动选择文本复制')
-  }
-}
-
-const downloadAutoRollbackSql = async () => {
-  const sql = ticketDetail.value?.detail?.autoRollbackSql
-  if (!sql) return
-  const ticketId = ticketDetail.value?.ticket?.id || 'ticket'
-  const filename = `ticket_${ticketId}_auto_rollback.sql`
-  if (isHarmonyRuntime()) {
-    const saved = await saveFileViaHarmony(filename, sql, 'application/sql;charset=utf-8')
-    if (saved) ElMessage.success(`已保存【${filename}】`)
-    return
-  }
-  const blob = new Blob([sql], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-}
-
-const copyAutoRollbackSql = async () => {
-  const sql = ticketDetail.value?.detail?.autoRollbackSql
-  if (!sql) return
-  const ok = await copyTextToClipboard(sql)
-  if (ok) ElMessage.success('回滚脚本已复制')
-  else ElMessage.error('复制失败：浏览器拒绝访问剪贴板，请手动选择文本复制')
-}
-
-const submitAutoRollbackTicket = () => {
-  const t = ticketDetail.value?.ticket
-  const sql = ticketDetail.value?.detail?.autoRollbackSql
-  if (!t || !sql) return
-  setTicketPrefill({
-    instanceId: t.instanceId,
-    dbName: t.dbName || '',
-    sqlText: sql,
-    type: 'DML_CHANGE',
-    reason: `回滚工单 #${t.id} 的数据变更`
-  })
-  router.push({ path: '/ticket-create', query: { prefill: '1' } })
 }
 
 const isSafeDownloadUrl = (rawUrl: unknown): rawUrl is string => {

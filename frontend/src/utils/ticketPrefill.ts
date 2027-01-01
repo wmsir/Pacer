@@ -8,6 +8,7 @@ export interface TicketPrefill {
   instanceId: number | string
   dbName: string
   sqlText: string
+  rollbackSqlText?: string
   reason?: string
   /** DDL_CHANGE / DML_CHANGE：预选 SQL 子类型 */
   type?: 'DDL_CHANGE' | 'DML_CHANGE'

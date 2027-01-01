@@ -22,6 +22,16 @@ import {
   type FkCascadeAction,
 } from '../utils/erdForwardDdl';
 import { loadVirtualFkRules } from '../utils/virtualFkAndDict';
+import {
+  exportErToDbml,
+  getCrowsFootMarkerDefs,
+  inferEdgeCardinality,
+  parseDbmlToErModel,
+  resolveCrowsFootEdgeMarkers,
+  type CrowsFootCardinality,
+  type ErStickyNote,
+  type ErSubjectArea,
+} from '../utils/competitorStudioTools';
 
 const props = defineProps<{
   visible: boolean;
@@ -69,12 +79,31 @@ const editedCommentByTable = reactive<Record<string, string>>({});
 const draftForeignKeys = ref<ErdForeignKeyModel[]>([]);
 
 // Interactive panels / modes
-const sidePanelMode = ref<'none' | 'new-table' | 'edit-table' | 'add-fk' | 'export'>('none');
-const exportTab = ref<'ddl' | 'mermaid' | 'plantuml'>('ddl');
+const sidePanelMode = ref<'none' | 'new-table' | 'edit-table' | 'add-fk' | 'export' | 'dbml' | 'annotations'>('none');
+const exportTab = ref<'ddl' | 'mermaid' | 'plantuml' | 'dbml'>('ddl');
 const ddlDropIfExists = ref(false);
 const ddlIncludeFks = ref(true);
 const ddlIncludeComments = ref(true);
 const ddlDialectOverride = ref('');
+
+// Polish #9: Crow's Foot / Logical-Physical View / Subject Areas / Sticky Notes / DBML Bidirectional
+const edgeStyle = ref<'standard' | 'crows-foot'>('crows-foot');
+const modelViewMode = ref<'physical' | 'logical'>('physical');
+const subjectAreas = ref<ErSubjectArea[]>([]);
+const stickyNotes = ref<ErStickyNote[]>([]);
+const edgeCardinalityOverrides = reactive<Record<string, CrowsFootCardinality>>({});
+const dbmlEditorText = ref('');
+const dbmlParseWarnings = ref<string[]>([]);
+
+const SUBJECT_AREA_COLORS = ['#3574f0', '#2ea043', '#d29922', '#8b5cf6', '#ec4899', '#06b6d4'];
+const STICKY_NOTE_COLORS = ['#fef3c7', '#dbeafe', '#dcfce7', '#fce7f3', '#ede9fe'];
+
+const newAreaDraft = reactive({ name: '核心交易域', color: '#3574f0', width: 580, height: 340 });
+const newNoteDraft = reactive({ title: '架构说明', content: '记录关键索引策略或拆分边界说明', color: '#fef3c7' });
+
+const crowsFootMarkers = computed(() =>
+  getCrowsFootMarkerDefs({ normal: '#6f737a', highlight: '#3574f0', draft: '#338555' }),
+);
 
 // Connect-to-create-FK mode on canvas
 const fkLinkMode = ref(false);
@@ -92,6 +121,7 @@ const fkDraft = reactive<{
   fromColumn: string;
   toTable: string;
   toColumn: string;
+  cardinality: CrowsFootCardinality;
   onDelete: FkCascadeAction;
   onUpdate: FkCascadeAction;
 }>({
@@ -100,17 +130,19 @@ const fkDraft = reactive<{
   fromColumn: '',
   toTable: '',
   toColumn: '',
+  cardinality: '1:N',
   onDelete: 'RESTRICT',
   onUpdate: 'CASCADE',
 });
 
 const dragState = ref<{
-  mode: 'pan' | 'node';
+  mode: 'pan' | 'node' | 'area' | 'note';
   startX: number;
   startY: number;
   origX: number;
   origY: number;
   tableName?: string;
+  itemId?: string;
 } | null>(null);
 
 const activeEngineKey = computed(
@@ -391,12 +423,88 @@ function isEdgeHighlighted(edge: ErdForeignKeyModel): boolean {
   return edge.fromTable === selectedTable.value || edge.toTable === selectedTable.value;
 }
 
+function getEdgeCardinality(edge: ErdForeignKeyModel): CrowsFootCardinality {
+  const override = edgeCardinalityOverrides[edge.id];
+  if (override) return override;
+  return inferEdgeCardinality(edge, mergedModels.value.tables);
+}
+
+function getEdgeTone(edge: ErdForeignKeyModel): 'normal' | 'highlight' | 'draft' {
+  if (edge.isDraft) return 'draft';
+  if (isEdgeHighlighted(edge)) return 'highlight';
+  return 'normal';
+}
+
+function getEdgeMarkerStart(edge: ErdForeignKeyModel): string | undefined {
+  if (edgeStyle.value !== 'crows-foot') return undefined;
+  return resolveCrowsFootEdgeMarkers(getEdgeCardinality(edge), getEdgeTone(edge)).markerStart;
+}
+
+function getEdgeMarkerEnd(edge: ErdForeignKeyModel): string {
+  const tone = getEdgeTone(edge);
+  if (edgeStyle.value === 'crows-foot') {
+    return resolveCrowsFootEdgeMarkers(getEdgeCardinality(edge), tone).markerEnd;
+  }
+  if (tone === 'draft') return 'url(#pacer-er-arrow-draft)';
+  if (tone === 'highlight') return 'url(#pacer-er-arrow-hi)';
+  return 'url(#pacer-er-arrow)';
+}
+
+function edgeMidpoint(edge: ErdForeignKeyModel): { x: number; y: number } | null {
+  const from = nodeMap.value.get(edge.fromTable);
+  const to = nodeMap.value.get(edge.toTable);
+  if (!from || !to) return null;
+  if (from.tableName === to.tableName) {
+    return { x: from.x + from.width + 44, y: from.y + 52 };
+  }
+  const fromRight = from.x + from.width / 2 < to.x + to.width / 2;
+  const x1 = fromRight ? from.x + from.width : from.x;
+  const y1 = from.y + Math.min(from.height / 2, 70);
+  const x2 = fromRight ? to.x : to.x + to.width;
+  const y2 = to.y + Math.min(to.height / 2, 70);
+  return { x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) - 5 };
+}
+
+function logicalTableTitle(node: CanvasNode): string {
+  if (modelViewMode.value === 'logical' && node.comment?.trim()) {
+    return node.comment.trim().slice(0, 22);
+  }
+  return node.tableName;
+}
+
+function logicalColName(col: ColumnMeta): string {
+  if (modelViewMode.value === 'logical' && col.comment?.trim()) {
+    return col.comment.trim().slice(0, 18);
+  }
+  return col.name;
+}
+
+function logicalColType(col: ColumnMeta): string {
+  if (modelViewMode.value !== 'logical') return col.dataType;
+  const dt = (col.dataType || '').toLowerCase();
+  if (dt.includes('int') || dt.includes('serial')) return '整数';
+  if (dt.includes('dec') || dt.includes('num') || dt.includes('float') || dt.includes('double')) return '数值';
+  if (dt.includes('date') || dt.includes('time')) return '日期时间';
+  if (dt.includes('bool') || dt.includes('bit')) return '布尔';
+  if (dt.includes('json')) return '结构文档';
+  if (dt.includes('text') || dt.includes('char') || dt.includes('clob')) return '文本';
+  return col.dataType;
+}
+
 const canvasExtent = computed(() => {
   let maxX = 1140;
   let maxY = 740;
   for (const n of positionedNodes.value) {
     maxX = Math.max(maxX, n.x + n.width + 96);
     maxY = Math.max(maxY, n.y + n.height + 96);
+  }
+  for (const a of subjectAreas.value) {
+    maxX = Math.max(maxX, a.x + a.width + 80);
+    maxY = Math.max(maxY, a.y + a.height + 80);
+  }
+  for (const note of stickyNotes.value) {
+    maxX = Math.max(maxX, note.x + note.width + 80);
+    maxY = Math.max(maxY, note.y + note.height + 80);
   }
   return { width: maxX, height: maxY };
 });
@@ -587,8 +695,10 @@ function commitNewForeignKey() {
     return;
   }
   const fkName = fkDraft.name.trim() || `fk_${fkDraft.fromTable}_${fkDraft.fromColumn}`;
+  const fkId = `draft-fk:${Date.now()}:${fkName}`;
+  edgeCardinalityOverrides[fkId] = fkDraft.cardinality;
   draftForeignKeys.value.push({
-    id: `draft-fk:${Date.now()}:${fkName}`,
+    id: fkId,
     name: fkName,
     fromTable: fkDraft.fromTable,
     fromColumn: fkDraft.fromColumn,
@@ -596,7 +706,7 @@ function commitNewForeignKey() {
     toColumn: fkDraft.toColumn,
     onDelete: fkDraft.onDelete,
     onUpdate: fkDraft.onUpdate,
-    inferredReason: `模型外键 ${fkName} (ON DELETE ${fkDraft.onDelete})`,
+    inferredReason: `模型外键 ${fkName} [${fkDraft.cardinality}] (ON DELETE ${fkDraft.onDelete})`,
     isDraft: true,
   });
   // Ensure the child table actually contains the FK column if it didn't exist yet
@@ -662,19 +772,178 @@ function startNodeDrag(ev: MouseEvent, node: CanvasNode) {
   };
 }
 
+function startAreaDrag(ev: MouseEvent, area: ErSubjectArea) {
+  dragState.value = {
+    mode: 'area',
+    itemId: area.id,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    origX: area.x,
+    origY: area.y,
+  };
+}
+
+function startNoteDrag(ev: MouseEvent, note: ErStickyNote) {
+  dragState.value = {
+    mode: 'note',
+    itemId: note.id,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    origX: note.x,
+    origY: note.y,
+  };
+}
+
 function onPointerMove(ev: MouseEvent) {
   const st = dragState.value;
   if (!st) return;
+  const scale = Math.max(0.25, zoom.value);
   if (st.mode === 'pan') {
     panX.value = st.origX + (ev.clientX - st.startX);
     panY.value = st.origY + (ev.clientY - st.startY);
   } else if (st.mode === 'node' && st.tableName) {
-    const scale = Math.max(0.25, zoom.value);
     customPositions[st.tableName] = {
       x: Math.round(st.origX + (ev.clientX - st.startX) / scale),
       y: Math.round(st.origY + (ev.clientY - st.startY) / scale),
     };
+  } else if (st.mode === 'area' && st.itemId) {
+    const target = subjectAreas.value.find((a) => a.id === st.itemId);
+    if (target) {
+      target.x = Math.round(st.origX + (ev.clientX - st.startX) / scale);
+      target.y = Math.round(st.origY + (ev.clientY - st.startY) / scale);
+    }
+  } else if (st.mode === 'note' && st.itemId) {
+    const target = stickyNotes.value.find((n) => n.id === st.itemId);
+    if (target) {
+      target.x = Math.round(st.origX + (ev.clientX - st.startX) / scale);
+      target.y = Math.round(st.origY + (ev.clientY - st.startY) / scale);
+    }
   }
+}
+
+function addSubjectArea() {
+  const name = newAreaDraft.name.trim() || `业务域 ${subjectAreas.value.length + 1}`;
+  const idx = subjectAreas.value.length;
+  subjectAreas.value.push({
+    id: `area-${Date.now()}-${idx}`,
+    name,
+    color: newAreaDraft.color || SUBJECT_AREA_COLORS[idx % SUBJECT_AREA_COLORS.length],
+    x: 24 + (idx % 3) * 60,
+    y: 24 + Math.floor(idx / 3) * 60,
+    width: Math.max(260, Number(newAreaDraft.width) || 580),
+    height: Math.max(180, Number(newAreaDraft.height) || 340),
+  });
+  emit('notify', `已在画布添加业务主题域「${name}」（拖拽标题栏可调整位置）`);
+}
+
+function removeSubjectArea(id: string) {
+  subjectAreas.value = subjectAreas.value.filter((a) => a.id !== id);
+}
+
+function addStickyNote() {
+  const title = newNoteDraft.title.trim() || `架构便签 #${stickyNotes.value.length + 1}`;
+  const idx = stickyNotes.value.length;
+  stickyNotes.value.push({
+    id: `note-${Date.now()}-${idx}`,
+    title,
+    content: newNoteDraft.content.trim() || '在此记录模型设计决策...',
+    color: newNoteDraft.color || STICKY_NOTE_COLORS[idx % STICKY_NOTE_COLORS.length],
+    x: 680 + (idx % 3) * 32,
+    y: 52 + idx * 36,
+    width: 220,
+    height: 112,
+  });
+  emit('notify', `已添加架构便签「${title}」（可在画布中自由拖动）`);
+}
+
+function removeStickyNote(id: string) {
+  stickyNotes.value = stickyNotes.value.filter((n) => n.id !== id);
+}
+
+function openDbmlDrawer() {
+  dbmlEditorText.value = dbmlText.value;
+  dbmlParseWarnings.value = [];
+  sidePanelMode.value = 'dbml';
+}
+
+function importDbmlToCanvas() {
+  const parsed = parseDbmlToErModel(dbmlEditorText.value);
+  dbmlParseWarnings.value = parsed.warnings;
+  if (parsed.tables.length === 0 && parsed.refs.length === 0) {
+    emit('notify', '未从 DBML 中解析出任何数据表或关联关系，请检查语法');
+    return;
+  }
+  const existingLower = new Set(mergedModels.value.tables.map((t) => t.tableName.toLowerCase()));
+  let addedTables = 0;
+  for (const tbl of parsed.tables) {
+    if (existingLower.has(tbl.tableName.toLowerCase())) {
+      editedColumnsByTable[tbl.tableName] = tbl.columns.map((c) => ({ ...c }));
+      if (tbl.comment) editedCommentByTable[tbl.tableName] = tbl.comment;
+    } else {
+      draftTables.value.push({
+        tableName: tbl.tableName,
+        comment: tbl.comment ?? '',
+        columns: tbl.columns.map((c) => ({ ...c })),
+        isDraft: true,
+      });
+      existingLower.add(tbl.tableName.toLowerCase());
+      addedTables += 1;
+    }
+  }
+  let addedRefs = 0;
+  for (const refItem of parsed.refs) {
+    const id = `dbml-${Date.now()}-${addedRefs}`;
+    if (refItem.cardinality) edgeCardinalityOverrides[id] = refItem.cardinality;
+    draftForeignKeys.value.push({
+      id,
+      name: refItem.name,
+      fromTable: refItem.fromTable,
+      fromColumn: refItem.fromColumn,
+      toTable: refItem.toTable,
+      toColumn: refItem.toColumn,
+      onDelete: (refItem.onDelete as FkCascadeAction) || 'RESTRICT',
+      onUpdate: (refItem.onUpdate as FkCascadeAction) || 'CASCADE',
+      inferredReason: `DBML 导入外键 (${refItem.cardinality || '1:N'})`,
+      isDraft: true,
+    });
+    addedRefs += 1;
+  }
+  for (const grp of parsed.subjectAreas) {
+    if (!subjectAreas.value.some((a) => a.name === grp.name)) {
+      const idx = subjectAreas.value.length;
+      subjectAreas.value.push({
+        id: `area-dbml-${Date.now()}-${idx}`,
+        name: grp.name,
+        color: SUBJECT_AREA_COLORS[idx % SUBJECT_AREA_COLORS.length],
+        x: 32 + idx * 45,
+        y: 32 + idx * 45,
+        width: 560,
+        height: 320,
+        tables: grp.tables,
+      });
+    }
+  }
+  for (const nt of parsed.notes) {
+    const idx = stickyNotes.value.length;
+    stickyNotes.value.push({
+      id: `note-dbml-${Date.now()}-${idx}`,
+      title: nt.title,
+      content: nt.content,
+      color: STICKY_NOTE_COLORS[idx % STICKY_NOTE_COLORS.length],
+      x: 680 + idx * 24,
+      y: 60 + idx * 32,
+      width: 230,
+      height: 112,
+    });
+  }
+  applyLayeredLayout();
+  emit('notify', `DBML 导入成功：同步 ${parsed.tables.length} 张表（新增 ${addedTables}）、${addedRefs} 条关系`);
+}
+
+function downloadDbmlFile() {
+  const base = props.dbName || 'er-model';
+  downloadTextFile(`${base}.dbml`, dbmlEditorText.value || dbmlText.value, 'text/plain;charset=utf-8');
+  emit('notify', `已导出 ${base}.dbml`);
 }
 
 function stopDrag() {
@@ -706,13 +975,47 @@ const plantUmlText = computed(() =>
   generateErdPlantUml(mergedModels.value.tables, mergedModels.value.fks),
 );
 
+const dbmlText = computed(() =>
+  exportErToDbml(
+    mergedModels.value.tables.map((t) => ({
+      tableName: t.tableName,
+      comment: t.comment,
+      columns: t.columns.map((c) => ({
+        name: c.name,
+        dataType: c.dataType,
+        nullable: c.nullable,
+        isPrimaryKey: c.isPrimaryKey,
+        autoIncrement: c.autoIncrement,
+        defaultValue: c.defaultValue,
+        comment: c.comment,
+      })),
+    })),
+    mergedModels.value.fks.map((fk) => ({
+      id: fk.id,
+      name: fk.name,
+      fromTable: fk.fromTable,
+      fromColumn: fk.fromColumn,
+      toTable: fk.toTable,
+      toColumn: fk.toColumn,
+      cardinality: getEdgeCardinality(fk),
+      onDelete: fk.onDelete,
+      onUpdate: fk.onUpdate,
+    })),
+    {
+      subjectAreas: subjectAreas.value.map((a) => ({ name: a.name, tables: a.tables })),
+      stickyNotes: stickyNotes.value.map((n) => ({ title: n.title, content: n.content })),
+    },
+  ),
+);
+
 const currentExportText = computed(() => {
   if (exportTab.value === 'ddl') return forwardDdlResult.value.sql;
   if (exportTab.value === 'mermaid') return mermaidText.value;
+  if (exportTab.value === 'dbml') return dbmlText.value;
   return plantUmlText.value;
 });
 
-function openExportDrawer(tab: 'ddl' | 'mermaid' | 'plantuml') {
+function openExportDrawer(tab: 'ddl' | 'mermaid' | 'plantuml' | 'dbml') {
   exportTab.value = tab;
   sidePanelMode.value = 'export';
 }
@@ -732,6 +1035,8 @@ function downloadExportText() {
     downloadTextFile(`${base}-forward-ddl.sql`, currentExportText.value, 'text/sql;charset=utf-8');
   } else if (exportTab.value === 'mermaid') {
     downloadTextFile(`${base}-erd.mmd`, currentExportText.value, 'text/plain;charset=utf-8');
+  } else if (exportTab.value === 'dbml') {
+    downloadTextFile(`${base}-erd.dbml`, currentExportText.value, 'text/plain;charset=utf-8');
   } else {
     downloadTextFile(`${base}-erd.puml`, currentExportText.value, 'text/plain;charset=utf-8');
   }
@@ -929,9 +1234,39 @@ watch(
             力导向布局
           </button>
           <button type="button" class="btn btn-sm" @click="resetView">重置</button>
+          <span class="er-tb-sep" />
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': edgeStyle === 'crows-foot' }"
+            title="切换标准箭头连线或 Crow's Foot 乌鸦脚基数连线 (1:1 / 1:N / 0..N)"
+            @click="edgeStyle = edgeStyle === 'crows-foot' ? 'standard' : 'crows-foot'"
+          >
+            {{ edgeStyle === 'crows-foot' ? '乌鸦脚 (1:1·1:N·0..N)' : '标准连线' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': modelViewMode === 'logical' }"
+            title="切换物理字段视图与业务注释逻辑模型视图"
+            @click="modelViewMode = modelViewMode === 'physical' ? 'logical' : 'physical'"
+          >
+            {{ modelViewMode === 'logical' ? '逻辑模型视图' : '物理模型视图' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': sidePanelMode === 'annotations' }"
+            @click="sidePanelMode = sidePanelMode === 'annotations' ? 'none' : 'annotations'"
+          >
+            主题域 / 便签 ({{ subjectAreas.length + stickyNotes.length }})
+          </button>
         </div>
 
         <div class="er-tb-group">
+          <button type="button" class="btn btn-sm btn-primary" @click="openDbmlDrawer">
+            DBML 双向导入导出
+          </button>
           <button type="button" class="btn btn-sm" @click="openExportDrawer('ddl')">
             导出建表与外键 DDL
           </button>
@@ -1024,35 +1359,112 @@ watch(
               >
                 <path d="M0,1 L7,4 L0,7 Z" fill="#338555" />
               </marker>
+              <!-- Standard Crow's Foot Markers (1:1 / 1:N / 0..N) -->
+              <marker
+                v-for="mk in crowsFootMarkers"
+                :id="mk.id"
+                :key="mk.id"
+                :markerWidth="mk.markerWidth"
+                :markerHeight="mk.markerHeight"
+                :refX="mk.refX"
+                :refY="mk.refY"
+                :orient="mk.orient"
+                markerUnits="userSpaceOnUse"
+              >
+                <path
+                  v-for="(p, pi) in mk.paths"
+                  :key="pi"
+                  :d="p"
+                  fill="none"
+                  :stroke="mk.color"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                />
+                <circle
+                  v-for="(c, ci) in mk.circles"
+                  :key="ci"
+                  :cx="c.cx"
+                  :cy="c.cy"
+                  :r="c.r"
+                  :fill="c.fill"
+                  :stroke="mk.color"
+                  stroke-width="1.5"
+                />
+              </marker>
             </defs>
 
             <g :transform="`translate(${panX}, ${panY}) scale(${zoom})`">
-              <!-- Relationship Edges -->
-              <path
-                v-for="edge in baseGraph.edges"
-                :key="edge.id"
-                :d="edgePathD(edge)"
-                fill="none"
-                :stroke="
-                  edge.isDraft
-                    ? '#338555'
-                    : isEdgeHighlighted(edge)
-                      ? '#3574f0'
-                      : '#6f737a'
-                "
-                :stroke-width="edge.isDraft || isEdgeHighlighted(edge) ? 2.2 : 1.3"
-                :stroke-dasharray="edge.isDraft ? '6 3' : undefined"
-                :stroke-opacity="selectedTable && !isEdgeHighlighted(edge) && !edge.isDraft ? 0.25 : 0.85"
-                :marker-end="
-                  edge.isDraft
-                    ? 'url(#pacer-er-arrow-draft)'
-                    : isEdgeHighlighted(edge)
-                      ? 'url(#pacer-er-arrow-hi)'
-                      : 'url(#pacer-er-arrow)'
-                "
+              <!-- Subject Area Swimlane Boxes (Behind Tables) -->
+              <g
+                v-for="area in subjectAreas"
+                :key="area.id"
+                :transform="`translate(${area.x}, ${area.y})`"
+                style="cursor: move"
+                @mousedown.stop="startAreaDrag($event, area)"
               >
-                <title>{{ edge.inferredReason || `${edge.fromTable}.${edge.fromColumn} -> ${edge.toTable}.${edge.toColumn}` }}</title>
-              </path>
+                <rect
+                  :width="area.width"
+                  :height="area.height"
+                  rx="10"
+                  ry="10"
+                  :fill="area.color"
+                  fill-opacity="0.09"
+                  :stroke="area.color"
+                  stroke-width="1.6"
+                  stroke-dasharray="6 4"
+                />
+                <rect
+                  :width="Math.min(area.width, 210)"
+                  height="24"
+                  rx="6"
+                  ry="6"
+                  :fill="area.color"
+                  fill-opacity="0.88"
+                />
+                <text
+                  x="10"
+                  y="16"
+                  fill="#ffffff"
+                  font-size="11.5"
+                  font-weight="700"
+                >
+                  业务域 · {{ area.name }}
+                </text>
+              </g>
+
+              <!-- Relationship Edges -->
+              <g v-for="edge in baseGraph.edges" :key="edge.id">
+                <path
+                  :d="edgePathD(edge)"
+                  fill="none"
+                  :stroke="
+                    edge.isDraft
+                      ? '#338555'
+                      : isEdgeHighlighted(edge)
+                        ? '#3574f0'
+                        : '#6f737a'
+                  "
+                  :stroke-width="edge.isDraft || isEdgeHighlighted(edge) ? 2.2 : 1.4"
+                  :stroke-dasharray="edge.isDraft ? '6 3' : undefined"
+                  :stroke-opacity="selectedTable && !isEdgeHighlighted(edge) && !edge.isDraft ? 0.25 : 0.88"
+                  :marker-start="getEdgeMarkerStart(edge)"
+                  :marker-end="getEdgeMarkerEnd(edge)"
+                >
+                  <title>{{ edge.inferredReason || `${edge.fromTable}.${edge.fromColumn} -> ${edge.toTable}.${edge.toColumn}` }} [{{ getEdgeCardinality(edge) }}]</title>
+                </path>
+                <text
+                  v-if="edgeStyle === 'crows-foot' && edgeMidpoint(edge)"
+                  :x="edgeMidpoint(edge)!.x"
+                  :y="edgeMidpoint(edge)!.y"
+                  text-anchor="middle"
+                  font-size="9.5"
+                  font-weight="600"
+                  font-family="JetBrains Mono, Consolas, monospace"
+                  :fill="isEdgeHighlighted(edge) ? '#3574f0' : 'var(--text-secondary, #868a91)'"
+                >
+                  {{ getEdgeCardinality(edge) }}
+                </text>
+              </g>
 
               <!-- Table Entity Cards -->
               <g
@@ -1095,7 +1507,7 @@ watch(
                   font-weight="700"
                   font-family="JetBrains Mono, Consolas, monospace"
                 >
-                  {{ node.isDraft ? '★ ' : '' }}{{ node.tableName }}
+                  {{ node.isDraft ? '★ ' : '' }}{{ logicalTableTitle(node) }}
                 </text>
 
                 <g
@@ -1110,7 +1522,7 @@ watch(
                     font-size="11"
                     font-family="JetBrains Mono, Consolas, monospace"
                   >
-                    {{ col.isPrimaryKey ? 'PK ' : '' }}{{ col.name }}
+                    {{ col.isPrimaryKey ? 'PK ' : '' }}{{ logicalColName(col) }}
                   </text>
                   <text
                     :x="node.width - 10"
@@ -1120,7 +1532,7 @@ watch(
                     font-size="10.5"
                     font-family="JetBrains Mono, Consolas, monospace"
                   >
-                    {{ col.dataType }}
+                    {{ logicalColType(col) }}
                   </text>
                 </g>
                 <text
@@ -1131,6 +1543,37 @@ watch(
                   font-size="10"
                 >
                   + 还有 {{ node.columns.length - displayedColumns(node).length }} 个字段...
+                </text>
+              </g>
+
+              <!-- Architecture Sticky Notes -->
+              <g
+                v-for="note in stickyNotes"
+                :key="note.id"
+                :transform="`translate(${note.x}, ${note.y})`"
+                style="cursor: move"
+                @mousedown.stop="startNoteDrag($event, note)"
+              >
+                <rect
+                  :width="note.width"
+                  :height="note.height"
+                  rx="6"
+                  ry="6"
+                  :fill="note.color"
+                  stroke="#d97706"
+                  stroke-width="1.2"
+                />
+                <text x="10" y="18" fill="#1f2937" font-size="11.5" font-weight="700">
+                  📌 {{ note.title }}
+                </text>
+                <text x="10" y="38" fill="#374151" font-size="10.5">
+                  {{ note.content.slice(0, 26) }}
+                </text>
+                <text v-if="note.content.length > 26" x="10" y="56" fill="#374151" font-size="10.5">
+                  {{ note.content.slice(26, 52) }}
+                </text>
+                <text v-if="note.content.length > 52" x="10" y="74" fill="#374151" font-size="10.5">
+                  {{ note.content.slice(52, 78) }}
                 </text>
               </g>
             </g>
@@ -1296,6 +1739,14 @@ watch(
               </div>
               <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px">
                 <div class="form-field">
+                  <label>基数关系 (Crow's Foot)</label>
+                  <select v-model="fkDraft.cardinality" class="field">
+                    <option value="1:N">1 : N (一对多)</option>
+                    <option value="0..N">0..N (零或多)</option>
+                    <option value="1:1">1 : 1 (一对一)</option>
+                  </select>
+                </div>
+                <div class="form-field">
                   <label>ON DELETE</label>
                   <select v-model="fkDraft.onDelete" class="field">
                     <option value="RESTRICT">RESTRICT</option>
@@ -1304,15 +1755,15 @@ watch(
                     <option value="NO ACTION">NO ACTION</option>
                   </select>
                 </div>
-                <div class="form-field">
-                  <label>ON UPDATE</label>
-                  <select v-model="fkDraft.onUpdate" class="field">
-                    <option value="CASCADE">CASCADE</option>
-                    <option value="RESTRICT">RESTRICT</option>
-                    <option value="SET NULL">SET NULL</option>
-                    <option value="NO ACTION">NO ACTION</option>
-                  </select>
-                </div>
+              </div>
+              <div class="form-field" style="margin-bottom: 8px">
+                <label>ON UPDATE</label>
+                <select v-model="fkDraft.onUpdate" class="field">
+                  <option value="CASCADE">CASCADE</option>
+                  <option value="RESTRICT">RESTRICT</option>
+                  <option value="SET NULL">SET NULL</option>
+                  <option value="NO ACTION">NO ACTION</option>
+                </select>
               </div>
 
               <div v-if="draftForeignKeys.length > 0" style="margin-top: 8px">
@@ -1350,6 +1801,9 @@ watch(
                 <button type="button" class="conn-tab" :class="{ active: exportTab === 'plantuml' }" @click="exportTab = 'plantuml'">
                   PlantUML
                 </button>
+                <button type="button" class="conn-tab" :class="{ active: exportTab === 'dbml' }" @click="exportTab = 'dbml'">
+                  DBML
+                </button>
               </div>
 
               <div v-if="exportTab === 'ddl'" class="er-ddl-opts">
@@ -1382,6 +1836,88 @@ watch(
               <button v-if="exportTab === 'ddl'" type="button" class="btn btn-primary btn-sm" @click="executeForwardDdl">
                 执行建表 DDL
               </button>
+            </div>
+          </template>
+
+          <!-- 5. DBML Bidirectional Import / Export Drawer -->
+          <template v-else-if="sidePanelMode === 'dbml'">
+            <div class="er-drawer-head">
+              <span>DBML (dbdiagram.io) 双向导入导出</span>
+              <button class="icon-btn compact" @click="sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <div style="font-size: 11px; color: var(--text-secondary); margin-bottom: 6px">
+                支持直接编辑或粘贴 DBML（含 <code>Table</code> / <code>Ref</code> / <code>TableGroup</code> / <code>Note</code>），一键导入渲染至画布，或反向导出标准 DBML。
+              </div>
+              <textarea
+                v-model="dbmlEditorText"
+                class="field"
+                rows="16"
+                style="width: 100%; font-family: var(--font-mono); font-size: 11px; line-height: 1.45"
+                placeholder="Table users { id bigint [pk] }"
+              />
+              <div v-if="dbmlParseWarnings.length > 0" class="diff-warning-box" style="margin-top: 6px">
+                <div v-for="(w, wi) in dbmlParseWarnings" :key="wi">{{ w }}</div>
+              </div>
+            </div>
+            <div class="er-drawer-foot" style="flex-wrap: wrap">
+              <button type="button" class="btn btn-sm" @click="dbmlEditorText = dbmlText">刷新当前模型 DBML</button>
+              <button type="button" class="btn btn-sm" @click="downloadDbmlFile">下载 .dbml</button>
+              <button type="button" class="btn btn-primary btn-sm" @click="importDbmlToCanvas">
+                解析并导入画布
+              </button>
+            </div>
+          </template>
+
+          <!-- 6. Subject Areas & Architecture Sticky Notes Drawer -->
+          <template v-else-if="sidePanelMode === 'annotations'">
+            <div class="er-drawer-head">
+              <span>业务主题域泳道与架构便签</span>
+              <button class="icon-btn compact" @click="sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <div style="font-size: 11.5px; font-weight: 700; margin-bottom: 5px">业务主题域色块框 (Subject Areas)</div>
+              <div class="form-field" style="margin-bottom: 5px">
+                <label>域名称</label>
+                <input v-model="newAreaDraft.name" class="field" placeholder="如：用户权限域 / 订单交易域" />
+              </div>
+              <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 5px; margin-bottom: 6px">
+                <select v-model="newAreaDraft.color" class="field">
+                  <option value="#3574f0">主题蓝</option>
+                  <option value="#2ea043">业务绿</option>
+                  <option value="#d29922">琥珀黄</option>
+                  <option value="#8b5cf6">架构紫</option>
+                  <option value="#ec4899">运营粉</option>
+                </select>
+                <input v-model.number="newAreaDraft.width" type="number" class="field" placeholder="宽" />
+                <input v-model.number="newAreaDraft.height" type="number" class="field" placeholder="高" />
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" style="width: 100%; margin-bottom: 8px" @click="addSubjectArea">
+                + 添加业务主题域框
+              </button>
+              <div v-for="a in subjectAreas" :key="a.id" class="er-fk-chip" :style="{ background: 'var(--bg-raised)', color: 'var(--text-primary)' }">
+                <span>{{ a.name }} ({{ a.width }}×{{ a.height }})</span>
+                <button type="button" class="icon-btn compact" @click="removeSubjectArea(a.id)">×</button>
+              </div>
+
+              <hr style="border: none; border-top: 1px solid var(--border-subtle); margin: 10px 0" />
+
+              <div style="font-size: 11.5px; font-weight: 700; margin-bottom: 5px">架构便签 (Sticky Notes)</div>
+              <div class="form-field" style="margin-bottom: 5px">
+                <label>便签标题</label>
+                <input v-model="newNoteDraft.title" class="field" placeholder="如：分表策略说明" />
+              </div>
+              <div class="form-field" style="margin-bottom: 6px">
+                <label>便签内容</label>
+                <textarea v-model="newNoteDraft.content" class="field" rows="3" />
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" style="width: 100%; margin-bottom: 8px" @click="addStickyNote">
+                + 添加架构便签
+              </button>
+              <div v-for="nt in stickyNotes" :key="nt.id" class="er-fk-chip" :style="{ background: 'var(--bg-raised)', color: 'var(--text-primary)' }">
+                <span>📌 {{ nt.title }}</span>
+                <button type="button" class="icon-btn compact" @click="removeStickyNote(nt.id)">×</button>
+              </div>
             </div>
           </template>
         </div>

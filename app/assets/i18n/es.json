@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Diagnóstico de índices",
   "oncallCopyDdl": "Copiar DDL",
   "oncallQuickAction": "Emergencia / Cerrar sesiones",
-  "oncallBlockingTag": "Bloqueado / Espera de bloqueo"
+  "oncallBlockingTag": "Bloqueado / Espera de bloqueo",
+  "navGovernance": "Gobierno",
+  "govGuardTitle": "Consola de Gobierno y Emergencia",
+  "govGuardSubtitle": "Aprobaciones de acceso y exportación · Consulta enmascarada · Salud y deriva",
+  "govTabApprovals": "Aprobaciones",
+  "govTabLookup": "Consulta segura",
+  "govTabInspection": "Salud y Deriva",
+  "govQueryAccessSection": "Solicitudes de acceso temporal",
+  "govDataExportSection": "Tareas de exportación de datos",
+  "govLookupExecute": "Ejecutar consulta enmascarada (LIMIT <= 20)",
+  "govMaskedBadge": "Enmascarado",
+  "govTriggerInspection": "Ejecutar inspección en vivo",
+  "govInspectionReports": "Informes de salud de instancias",
+  "govDriftAlerts": "Alertas de deriva de esquema",
+  "govOutOfBandBadge": "Deriva no autorizada"
 }

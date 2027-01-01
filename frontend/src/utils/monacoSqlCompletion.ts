@@ -1,5 +1,6 @@
 import { monaco } from './monacoSql'
 import request from './request'
+import { matchWebPostfixSuggestions } from './webSqlIntel'
 import {
   COMPLETION_CACHE_TTL_MS,
   MAX_CACHED_INSTANCES_DBS,
@@ -380,6 +381,24 @@ function ensureGlobalSqlCompletionProvider() {
         }
       }
 
+      // 0. Postfix suffix quick-expand completions (`.sel`, `.cnt`, `.nn`, `.desc`, `.grp`, etc.)
+      const postfixHits = matchWebPostfixSuggestions(lineBefore)
+      const postfixSuggestions: monaco.languages.CompletionItem[] = postfixHits.map((hit, idx) => ({
+        label: `${hit.expression}${hit.template.suffix}`,
+        kind: monaco.languages.CompletionItemKind.Snippet,
+        insertText: hit.expanded,
+        detail: `${hit.template.label} · ${hit.template.description}`,
+        documentation: { value: `\`${hit.expanded}\`` },
+        sortText: `0_pf_${idx}_${hit.template.suffix}`,
+        filterText: `${hit.expression}${hit.template.suffix}`,
+        range: {
+          startLineNumber: position.lineNumber,
+          endLineNumber: position.lineNumber,
+          startColumn: Math.max(1, position.column - hit.replaceLen),
+          endColumn: position.column
+        }
+      }))
+
       // 1. Qualified `alias.` or `table.` column completion (require unquoted qualifier to start with [A-Za-z_] so decimals like `10.` never trigger)
       const qualMatch =
         /(?:^|[^A-Za-z0-9_$])(?:`([^`]+)`|"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*))\.\s*([A-Za-z0-9_$]*)$/.exec(
@@ -396,11 +415,17 @@ function ensureGlobalSqlCompletionProvider() {
             const cols = await fetchWebColumnsCached(instanceId!, dbName!, targetTable)
             if (cols.length > 0) {
               return {
-                suggestions: cols.map((c) => buildColSuggestion(targetTable, c, '0')),
+                suggestions: [
+                  ...cols.map((c) => buildColSuggestion(targetTable, c, '0')),
+                  ...postfixSuggestions
+                ],
               }
             }
           }
         }
+      }
+      if (postfixSuggestions.length > 0 && /\.[A-Za-z]{2,8}$/.test(lineBefore)) {
+        return { suggestions: postfixSuggestions }
       }
 
       // 2. Table completion directly after FROM / JOIN / INTO / UPDATE / TABLE / DESCRIBE

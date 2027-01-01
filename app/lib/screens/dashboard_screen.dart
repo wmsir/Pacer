@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import '../l10n/app_localizations.dart';
 import '../models/ticket_model.dart';
 import '../services/cluster_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
 import 'break_glass_screen.dart';
+import 'governance_guard_screen.dart';
 import 'ticket_detail_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -19,6 +21,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.initState();
     TicketService().addListener(_onUpdate);
     ClusterService().addListener(_onUpdate);
+    LocaleController.instance.addListener(_onUpdate);
     TicketService().fetchTickets();
     ClusterService().fetchInstances();
   }
@@ -31,6 +34,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void dispose() {
     TicketService().removeListener(_onUpdate);
     ClusterService().removeListener(_onUpdate);
+    LocaleController.instance.removeListener(_onUpdate);
     super.dispose();
   }
 
@@ -73,6 +77,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // 顶部移动治理与应急台醒目快捷入口卡片
+              _buildGovernanceGuardHeroCard(context),
+              const SizedBox(height: 16),
+
               // 4大核心指标卡片
               Row(
                 children: [
@@ -313,6 +321,161 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGovernanceGuardHeroCard(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      key: const Key('dashboard_governance_guard_card'),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: isDark
+              ? const [Color(0xFF0E2A5C), Color(0xFF172554)]
+              : const [PacerTheme.primaryBlue, PacerTheme.primaryContainer],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () => _openGovernanceGuard(context, initialTabIndex: 0),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: const Icon(
+                        Icons.verified_user_outlined,
+                        color: Colors.white,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            appTr('govGuardTitle'),
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            appTr('govGuardSubtitle'),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: Colors.white.withValues(alpha: 0.86),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(
+                      Icons.arrow_forward_ios,
+                      size: 14,
+                      color: Colors.white70,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _buildGovernanceQuickPill(
+                      context,
+                      key: const Key('dashboard_gov_pill_approvals'),
+                      icon: Icons.fact_check_outlined,
+                      label: appTr('govTabApprovals'),
+                      tabIndex: 0,
+                    ),
+                    _buildGovernanceQuickPill(
+                      context,
+                      key: const Key('dashboard_gov_pill_lookup'),
+                      icon: Icons.manage_search_outlined,
+                      label: appTr('govTabLookup'),
+                      tabIndex: 1,
+                    ),
+                    _buildGovernanceQuickPill(
+                      context,
+                      key: const Key('dashboard_gov_pill_inspection'),
+                      icon: Icons.health_and_safety_outlined,
+                      label: appTr('govTabInspection'),
+                      tabIndex: 2,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGovernanceQuickPill(
+    BuildContext context, {
+    required Key key,
+    required IconData icon,
+    required String label,
+    required int tabIndex,
+  }) {
+    return InkWell(
+      key: key,
+      borderRadius: BorderRadius.circular(20),
+      onTap: () => _openGovernanceGuard(context, initialTabIndex: tabIndex),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.16),
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.24)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: Colors.white),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: Colors.white,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openGovernanceGuard(
+    BuildContext context, {
+    int initialTabIndex = 0,
+  }) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => GovernanceGuardScreen(
+          initialTabIndex: initialTabIndex,
         ),
       ),
     );

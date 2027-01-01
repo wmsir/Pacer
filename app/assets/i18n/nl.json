@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Slimme indexdiagnose",
   "oncallCopyDdl": "DDL kopiëren",
   "oncallQuickAction": "Noodbeheer / Sessies stoppen",
-  "oncallBlockingTag": "Geblokkeerd / Lock"
+  "oncallBlockingTag": "Geblokkeerd / Lock",
+  "navGovernance": "Governance",
+  "govGuardTitle": "Governance- & Noodconsole",
+  "govGuardSubtitle": "Toegangs- & exportgoedkeuringen · Gemaskeerd zoeken · Status & drift",
+  "govTabApprovals": "Goedkeuringen",
+  "govTabLookup": "Gemaskeerd zoeken",
+  "govTabInspection": "Status & Drift",
+  "govQueryAccessSection": "Tijdelijke query-toegangsaanvragen",
+  "govDataExportSection": "Asynchrone gegevensexporttaken",
+  "govLookupExecute": "Gemaskeerde zoekopdracht starten (LIMIT <= 20)",
+  "govMaskedBadge": "Gemaskeerd",
+  "govTriggerInspection": "Live-inspectie starten",
+  "govInspectionReports": "Instantie-gezondheidsrapporten",
+  "govDriftAlerts": "Schemadrift-meldingen",
+  "govOutOfBandBadge": "Ongeautoriseerde drift"
 }

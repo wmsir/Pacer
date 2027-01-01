@@ -3,6 +3,7 @@ pub mod audit_store;
 pub mod bridge;
 pub mod cloud_backup;
 pub mod commands;
+pub mod competitor_power;
 pub mod datagrip_power;
 pub mod files;
 pub mod mcp_policy;

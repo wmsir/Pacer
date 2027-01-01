@@ -16,6 +16,7 @@ import EditCommitBar from './EditCommitBar.vue';
 import QueryHistoryPanel from './QueryHistoryPanel.vue';
 import ResultCompareModal from './ResultCompareModal.vue';
 import VirtualFkDictModal from './VirtualFkDictModal.vue';
+import GeoPreviewSvg, { type MultiGeoFeatureProp } from './GeoPreviewSvg.vue';
 import { useGridEditStore } from '../stores/gridEditStore';
 import {
   executeSql,
@@ -305,6 +306,7 @@ const emit = defineEmits<{
   ): void;
   (e: 'open-data-diff', tab: ResultTabItem): void;
   (e: 'open-virtual-fk-modal'): void;
+  (e: 'open-data-profiling', tab: ResultTabItem): void;
   (e: 'export-full-query', tab: ResultTabItem, format: 'xlsx' | 'csv' | 'json'): void;
   (e: 'toggle-history-pin', entry: QueryHistoryEntry): void;
   (e: 'delete-history-entry', entry: QueryHistoryEntry): void;
@@ -408,6 +410,44 @@ function openVirtualFkModal() {
   if (!hasParentHandler) {
     showLocalVirtualFkModal.value = true;
   }
+}
+
+const showMultiGeoLayerModal = ref(false);
+const multiGeoLayerFeatures = ref<MultiGeoFeatureProp[]>([]);
+const multiGeoLayerColName = ref('');
+
+function openMultiGeoLayerModal() {
+  const tab = currentResult.value;
+  if (!tab || tab.rows.length === 0) {
+    emit('notify', '当前结果集没有可叠加预览的行数据', 'warn');
+    return;
+  }
+  const geoRe = /^\s*(?:SRID=\d+;)?(?:POINT|LINESTRING|POLYGON|MULTIPOINT|MULTILINESTRING|MULTIPOLYGON|GEOMETRYCOLLECTION)\s*\(|\{\s*"type"\s*:\s*"(?:Point|LineString|Polygon|MultiPoint|MultiLineString|MultiPolygon|Feature|FeatureCollection)"/i;
+  let pickedCol = '';
+  for (const col of tab.columns) {
+    const sample = tab.rows.slice(0, 50).find((r) => typeof r[col] === 'string' && geoRe.test(r[col] as string));
+    if (sample) {
+      pickedCol = col;
+      break;
+    }
+  }
+  if (!pickedCol) {
+    emit('notify', '当前结果集中未检测到 WKT 或 GeoJSON 空间地理字段', 'warn');
+    return;
+  }
+  const feats: MultiGeoFeatureProp[] = [];
+  for (let i = 0; i < tab.rows.length && feats.length < 200; i += 1) {
+    const row = tab.rows[i];
+    const raw = row[pickedCol];
+    if (typeof raw === 'string' && geoRe.test(raw)) {
+      const labelCol = tab.columns.find((c) => c !== pickedCol && row[c] !== null && row[c] !== undefined);
+      const label = labelCol ? `${String(row[labelCol])} (#${i + 1})` : `要素 #${i + 1}`;
+      feats.push({ label, wktOrGeoJson: raw, row });
+    }
+  }
+  multiGeoLayerColName.value = pickedCol;
+  multiGeoLayerFeatures.value = feats;
+  showMultiGeoLayerModal.value = true;
 }
 
 interface FloatingCellEditorState {
@@ -6987,6 +7027,20 @@ function dismissAllGridPopups() {
               </button>
               <button
                 class="icon-btn compact"
+                title="一键数据质量剖析与全列分布直方图 (Data Profiling)"
+                @click="currentResult && emit('open-data-profiling', currentResult)"
+              >
+                数据剖析
+              </button>
+              <button
+                class="icon-btn compact"
+                title="将结果集中多行 WKT / GeoJSON 空间要素叠加渲染在同一缩放画布上并测距算面积"
+                @click="openMultiGeoLayerModal"
+              >
+                多行 GIS 图层
+              </button>
+              <button
+                class="icon-btn compact"
                 title="根据表头与样本单元格内容自适应全部可见列宽"
                 @click="autoFitAllColumns"
               >
@@ -10905,6 +10959,32 @@ function dismissAllGridPopups() {
         >
           管理虚拟外键关联...
         </button>
+      </div>
+    </div>
+
+    <!-- Multi-Row Spatial GIS Layer Overlay Modal -->
+    <div
+      v-if="!minimized && showMultiGeoLayerModal"
+      class="dg-modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="多行 GIS 空间要素叠加图层"
+      @click.self="showMultiGeoLayerModal = false"
+    >
+      <div class="dg-modal" style="width: min(820px, 94vw); max-height: 88vh; display: flex; flex-direction: column">
+        <div class="dg-modal-header">
+          <div style="display: flex; align-items: center; gap: 8px">
+            <strong>多行空间地理要素叠加图层 (GIS Layer)</strong>
+            <span class="pill pill-dev">{{ multiGeoLayerColName }} · {{ multiGeoLayerFeatures.length }} 个要素</span>
+          </div>
+          <button type="button" class="icon-btn compact" @click="showMultiGeoLayerModal = false">×</button>
+        </div>
+        <div style="padding: 12px; overflow: auto">
+          <GeoPreviewSvg
+            :multi-features="multiGeoLayerFeatures"
+            @notify="(m) => emit('notify', m, 'info')"
+          />
+        </div>
       </div>
     </div>
 

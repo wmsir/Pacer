@@ -1,0 +1,2656 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../l10n/app_localizations.dart';
+import '../models/compliance_models.dart';
+import '../models/db_instance_model.dart';
+import '../services/api_service.dart';
+import '../services/cluster_service.dart';
+import '../theme/pacer_theme.dart';
+
+export '../models/governance_mobile_models.dart';
+
+typedef GovInstancesLoader = Future<List<DbInstance>> Function();
+typedef GovDatabasesLoader = Future<List<String>> Function(int instanceId);
+typedef GovTablesLoader = Future<List<String>> Function(
+  int instanceId,
+  String dbName,
+);
+typedef GovQueryAccessLoader = Future<List<QueryAccessApprovalItem>> Function();
+typedef GovQueryAccessApprover = Future<QueryAccessApprovalItem> Function(
+  int requestId, {
+  String? comment,
+});
+typedef GovQueryAccessRejector = Future<QueryAccessApprovalItem> Function(
+  int requestId,
+  String comment,
+);
+typedef GovDataExportLoader = Future<List<DataExportApprovalItem>> Function();
+typedef GovDataExportApprover = Future<DataExportApprovalItem> Function(
+  int taskId, {
+  String? comment,
+});
+typedef GovDataExportRejector = Future<DataExportApprovalItem> Function(
+  int taskId,
+  String comment,
+);
+typedef GovEmergencyQueryExecutor = Future<EmergencyLookupResult> Function({
+  required int instanceId,
+  required String dbName,
+  required String sql,
+  int limit,
+});
+typedef GovInspectionReportsLoader = Future<List<MobileInspectionReportItem>>
+    Function({int? instanceId});
+typedef GovInspectionGenerator = Future<MobileInspectionReportItem> Function(
+  int instanceId,
+);
+typedef GovDriftRecordsLoader = Future<List<MobileDriftAlertItem>> Function({
+  int limit,
+});
+
+/// 3 合 1 移动端治理与应急台：
+/// - Tab 1: 授权与导出审批（临时库表查询权限 + 异步数据导出工单）
+/// - Tab 2: 受控脱敏应急点查（单条只读 SELECT · 强制 LIMIT <= 20 · 卡片流动态脱敏展示）
+/// - Tab 3: 巡检与漂移告警（实例健康评分巡检 + OUT_OF_BAND_UNAUTHORIZED 计划外漂移高危告警）
+class GovernanceGuardScreen extends StatefulWidget {
+  final int initialTabIndex;
+  final int? initialInstanceId;
+  final GovInstancesLoader? instancesLoader;
+  final GovDatabasesLoader? databasesLoader;
+  final GovTablesLoader? tablesLoader;
+  final GovQueryAccessLoader? queryAccessLoader;
+  final GovQueryAccessApprover? queryAccessApprover;
+  final GovQueryAccessRejector? queryAccessRejector;
+  final GovDataExportLoader? dataExportLoader;
+  final GovDataExportApprover? dataExportApprover;
+  final GovDataExportRejector? dataExportRejector;
+  final GovEmergencyQueryExecutor? emergencyQueryExecutor;
+  final GovInspectionReportsLoader? inspectionReportsLoader;
+  final GovInspectionGenerator? inspectionGenerator;
+  final GovDriftRecordsLoader? driftRecordsLoader;
+
+  const GovernanceGuardScreen({
+    super.key,
+    this.initialTabIndex = 0,
+    this.initialInstanceId,
+    this.instancesLoader,
+    this.databasesLoader,
+    this.tablesLoader,
+    this.queryAccessLoader,
+    this.queryAccessApprover,
+    this.queryAccessRejector,
+    this.dataExportLoader,
+    this.dataExportApprover,
+    this.dataExportRejector,
+    this.emergencyQueryExecutor,
+    this.inspectionReportsLoader,
+    this.inspectionGenerator,
+    this.driftRecordsLoader,
+  });
+
+  @override
+  State<GovernanceGuardScreen> createState() => _GovernanceGuardScreenState();
+}
+
+class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabController;
+
+  // 实例与库表上下文
+  List<DbInstance> _instances = [];
+  int? _selectedInstanceId;
+  bool _loadingInstances = true;
+  List<String> _databases = [];
+  List<String> _tables = [];
+
+  // Tab 1: 授权与导出审批
+  List<QueryAccessApprovalItem> _queryAccessItems = [];
+  List<DataExportApprovalItem> _dataExportItems = [];
+  bool _loadingApprovals = false;
+  String? _approvalsError;
+  String _approvalFilter = 'PENDING'; // ALL | PENDING | QUERY_ACCESS | DATA_EXPORT
+  final Set<String> _submittingApprovalKeys = {};
+
+  // Tab 2: 受控脱敏应急点查
+  bool _structuredMode = true;
+  final TextEditingController _dbCtrl = TextEditingController();
+  final TextEditingController _tableCtrl = TextEditingController();
+  final TextEditingController _keyColCtrl = TextEditingController(text: 'id');
+  final TextEditingController _keyValCtrl = TextEditingController();
+  final TextEditingController _rawSqlCtrl = TextEditingController();
+  int _lookupLimit = EmergencyLookupSqlGuard.maxEmergencyRows;
+  bool _executingLookup = false;
+  String? _lookupError;
+  EmergencyLookupResult? _lookupResult;
+
+  // Tab 3: 巡检与漂移告警
+  List<MobileInspectionReportItem> _inspectionReports = [];
+  List<MobileDriftAlertItem> _driftRecords = [];
+  bool _loadingHealthAndDrift = false;
+  bool _generatingInspection = false;
+  String? _healthError;
+  bool _onlyUnauthorizedDrift = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(
+      length: 3,
+      vsync: this,
+      initialIndex: widget.initialTabIndex.clamp(0, 2),
+    );
+    LocaleController.instance.addListener(_onLocaleChanged);
+    _bootstrap();
+  }
+
+  void _onLocaleChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    LocaleController.instance.removeListener(_onLocaleChanged);
+    _tabController.dispose();
+    _dbCtrl.dispose();
+    _tableCtrl.dispose();
+    _keyColCtrl.dispose();
+    _keyValCtrl.dispose();
+    _rawSqlCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _bootstrap() async {
+    await Future.wait([
+      _loadInstances(),
+      _loadApprovals(),
+      _loadInspectionAndDrift(),
+    ]);
+  }
+
+  Future<void> _loadInstances() async {
+    setState(() => _loadingInstances = true);
+    try {
+      List<DbInstance> loaded;
+      if (widget.instancesLoader != null) {
+        loaded = await widget.instancesLoader!();
+      } else {
+        if (ClusterService().instances.isEmpty) {
+          await ClusterService().fetchInstances();
+        }
+        loaded = List<DbInstance>.from(ClusterService().instances);
+      }
+      if (!mounted) return;
+      int? chosenId;
+      if (widget.initialInstanceId != null &&
+          loaded.any((i) => i.id == widget.initialInstanceId)) {
+        chosenId = widget.initialInstanceId;
+      } else if (loaded.isNotEmpty) {
+        chosenId = loaded.first.id;
+      }
+      setState(() {
+        _instances = loaded;
+        _selectedInstanceId = chosenId;
+        _loadingInstances = false;
+      });
+      if (chosenId != null) {
+        await _loadDatabasesForInstance(chosenId);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loadingInstances = false);
+    }
+  }
+
+  Future<void> _loadDatabasesForInstance(int instanceId) async {
+    try {
+      final loader =
+          widget.databasesLoader ?? ApiService().fetchInstanceDatabases;
+      final dbs = await loader(instanceId);
+      if (!mounted || _selectedInstanceId != instanceId) return;
+      setState(() {
+        _databases = dbs;
+        if (_dbCtrl.text.trim().isEmpty && dbs.isNotEmpty) {
+          _dbCtrl.text = dbs.first;
+        }
+      });
+      if (_dbCtrl.text.trim().isNotEmpty) {
+        await _loadTablesForDatabase(instanceId, _dbCtrl.text.trim());
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _databases = [];
+        _tables = [];
+      });
+    }
+  }
+
+  Future<void> _loadTablesForDatabase(int instanceId, String dbName) async {
+    if (dbName.trim().isEmpty) return;
+    try {
+      final loader = widget.tablesLoader ?? ApiService().fetchDatabaseTables;
+      final tbls = await loader(instanceId, dbName.trim());
+      if (!mounted || _selectedInstanceId != instanceId) return;
+      setState(() {
+        _tables = tbls;
+        if (_tableCtrl.text.trim().isEmpty && tbls.isNotEmpty) {
+          _tableCtrl.text = tbls.first;
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _tables = []);
+    }
+  }
+
+  Future<void> _loadApprovals() async {
+    setState(() {
+      _loadingApprovals = true;
+      _approvalsError = null;
+    });
+    try {
+      final qaLoader = widget.queryAccessLoader ??
+          () => ApiService().fetchQueryAccessApprovals();
+      final deLoader = widget.dataExportLoader ??
+          () => ApiService().fetchDataExportApprovals();
+      final results = await Future.wait([qaLoader(), deLoader()]);
+      if (!mounted) return;
+      setState(() {
+        _queryAccessItems = results[0] as List<QueryAccessApprovalItem>;
+        _dataExportItems = results[1] as List<DataExportApprovalItem>;
+        _loadingApprovals = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingApprovals = false;
+        _approvalsError = '加载待审查询授权与导出工单失败：$e';
+      });
+    }
+  }
+
+  Future<void> _loadInspectionAndDrift() async {
+    setState(() {
+      _loadingHealthAndDrift = true;
+      _healthError = null;
+    });
+    try {
+      final inspLoader = widget.inspectionReportsLoader ??
+          ({int? instanceId}) =>
+              ApiService().fetchInspectionReports(instanceId: instanceId);
+      final driftLoader = widget.driftRecordsLoader ??
+          ({int limit = 30}) =>
+              ApiService().fetchSchemaDriftRecords(limit: limit);
+
+      final results = await Future.wait([
+        inspLoader(),
+        driftLoader(limit: 30),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _inspectionReports = results[0] as List<MobileInspectionReportItem>;
+        _driftRecords = results[1] as List<MobileDriftAlertItem>;
+        _loadingHealthAndDrift = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingHealthAndDrift = false;
+        _healthError = '拉取巡检报告与结构漂移告警失败：$e';
+      });
+    }
+  }
+
+  Future<void> _refreshCurrentTab() async {
+    switch (_tabController.index) {
+      case 0:
+        await _loadApprovals();
+        break;
+      case 1:
+        if (_selectedInstanceId != null) {
+          await _loadDatabasesForInstance(_selectedInstanceId!);
+        } else {
+          await _loadInstances();
+        }
+        break;
+      default:
+        await _loadInspectionAndDrift();
+        break;
+    }
+  }
+
+  Future<void> _handleQueryAccessAction(
+    QueryAccessApprovalItem item, {
+    required bool approve,
+  }) async {
+    final actionKey = 'qa_${item.id}';
+    if (_submittingApprovalKeys.contains(actionKey)) return;
+
+    final comment = await _promptApprovalComment(
+      title: approve ? '批准临时库表查询授权' : '驳回查询权限申请',
+      summary:
+          '${item.displayApplicant} 申请访问 ${item.instanceName} / ${item.dbName}（表：${item.tablesDisplay}，有效期 ${item.expireHours}h）',
+      approve: approve,
+      defaultComment: approve ? '同意按最小范围限时只读查询' : '',
+    );
+    if (!mounted || comment == null) return;
+
+    setState(() => _submittingApprovalKeys.add(actionKey));
+    try {
+      final updated = approve
+          ? await (widget.queryAccessApprover ??
+              ApiService().approveQueryAccess)(item.id, comment: comment)
+          : await (widget.queryAccessRejector ??
+              ApiService().rejectQueryAccess)(item.id, comment);
+      if (!mounted) return;
+      setState(() {
+        _queryAccessItems = _queryAccessItems
+            .map((x) => x.id == item.id ? updated : x)
+            .toList();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            approve
+                ? '已批准 #${item.id} 临时查询授权，到期后系统将自动回收'
+                : '已驳回 #${item.id} 临时查询权限申请',
+          ),
+          backgroundColor: approve ? PacerTheme.riskLow : PacerTheme.riskMedium,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('操作失败：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _submittingApprovalKeys.remove(actionKey));
+    }
+  }
+
+  Future<void> _handleDataExportAction(
+    DataExportApprovalItem item, {
+    required bool approve,
+  }) async {
+    final actionKey = 'de_${item.id}';
+    if (_submittingApprovalKeys.contains(actionKey)) return;
+
+    final comment = await _promptApprovalComment(
+      title: approve ? '批准受控脱敏导出工单' : '驳回数据导出申请',
+      summary:
+          '${item.displayApplicant} 申请导出 ${item.instanceName} / ${item.dbName}（上限 ${item.maxRows} 行 · ${item.format}）',
+      approve: approve,
+      defaultComment: approve ? '同意执行服务端脱敏与水印导出' : '',
+    );
+    if (!mounted || comment == null) return;
+
+    setState(() => _submittingApprovalKeys.add(actionKey));
+    try {
+      final updated = approve
+          ? await (widget.dataExportApprover ??
+              ApiService().approveDataExport)(item.id, comment: comment)
+          : await (widget.dataExportRejector ??
+              ApiService().rejectDataExport)(item.id, comment);
+      if (!mounted) return;
+      setState(() {
+        _dataExportItems = _dataExportItems
+            .map((x) => x.id == item.id ? updated : x)
+            .toList();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            approve
+                ? '已批准导出工单 #${item.id}，后台已启动脱敏导出'
+                : '已驳回导出工单 #${item.id}',
+          ),
+          backgroundColor: approve ? PacerTheme.riskLow : PacerTheme.riskMedium,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('操作失败：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _submittingApprovalKeys.remove(actionKey));
+    }
+  }
+
+  Future<String?> _promptApprovalComment({
+    required String title,
+    required String summary,
+    required bool approve,
+    required String defaultComment,
+  }) {
+    return showDialog<String>(
+      context: context,
+      builder: (_) => _ApprovalCommentDialog(
+        title: title,
+        summary: summary,
+        approve: approve,
+        defaultComment: defaultComment,
+      ),
+    );
+  }
+
+  String _previewStructuredSql() {
+    try {
+      return EmergencyLookupSqlGuard.buildPointLookupSql(
+        tableName: _tableCtrl.text,
+        keyColumn: _keyColCtrl.text,
+        keyValue: _keyValCtrl.text,
+        limit: _lookupLimit,
+      );
+    } catch (_) {
+      return 'SELECT * FROM `<table_name>` WHERE `<index_col>` = \'<value>\' LIMIT $_lookupLimit';
+    }
+  }
+
+  Future<void> _handleExecuteEmergencyLookup() async {
+    final instanceId = _selectedInstanceId;
+    if (instanceId == null) {
+      setState(() => _lookupError = '请先选择已授权的目标数据库实例');
+      return;
+    }
+    final dbName = _dbCtrl.text.trim();
+    if (dbName.isEmpty) {
+      setState(() => _lookupError = '请填写目标数据库名称');
+      return;
+    }
+
+    String guardedSql;
+    try {
+      if (_structuredMode) {
+        guardedSql = EmergencyLookupSqlGuard.buildPointLookupSql(
+          tableName: _tableCtrl.text,
+          keyColumn: _keyColCtrl.text,
+          keyValue: _keyValCtrl.text,
+          limit: _lookupLimit,
+        );
+      } else {
+        guardedSql = EmergencyLookupSqlGuard.enforceReadOnlySelectLimit(
+          _rawSqlCtrl.text,
+          maxRows: _lookupLimit,
+        );
+      }
+    } on ApiException catch (e) {
+      setState(() => _lookupError = e.message);
+      return;
+    } catch (e) {
+      setState(() => _lookupError = 'SQL 安全校验未通过：$e');
+      return;
+    }
+
+    setState(() {
+      _executingLookup = true;
+      _lookupError = null;
+    });
+
+    try {
+      final executor = widget.emergencyQueryExecutor ??
+          ApiService().executeEmergencyReadOnlyQuery;
+      final res = await executor(
+        instanceId: instanceId,
+        dbName: dbName,
+        sql: guardedSql,
+        limit: _lookupLimit,
+      );
+      if (!mounted) return;
+      if (!res.success && (res.errorMessage?.isNotEmpty ?? false)) {
+        setState(() {
+          _executingLookup = false;
+          _lookupError = res.errorMessage;
+        });
+        return;
+      }
+      setState(() {
+        _executingLookup = false;
+        _lookupResult = res;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _executingLookup = false;
+        _lookupError = '执行受控脱敏点查失败：$e';
+      });
+    }
+  }
+
+  Future<void> _handleGenerateInspection() async {
+    final instanceId = _selectedInstanceId;
+    if (instanceId == null || _generatingInspection) return;
+
+    setState(() => _generatingInspection = true);
+    try {
+      final generator =
+          widget.inspectionGenerator ?? ApiService().generateInspectionReport;
+      final created = await generator(instanceId);
+      if (!mounted) return;
+      setState(() {
+        _inspectionReports = [
+          created,
+          ..._inspectionReports.where((r) => r.reportCode != created.reportCode),
+        ];
+        _generatingInspection = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '实时巡检完成：${created.instanceName} 健康评分 ${created.healthScore} 分（${created.gradeLabel}）',
+          ),
+          backgroundColor: created.isHealthy
+              ? PacerTheme.riskLow
+              : (created.isWarning
+                  ? PacerTheme.riskMedium
+                  : PacerTheme.riskHigh),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _generatingInspection = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('触发实时巡检失败：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    }
+  }
+
+  Future<void> _copyText(String text, String toast) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(toast),
+        backgroundColor: PacerTheme.riskLow,
+      ),
+    );
+  }
+
+  int get _pendingQueryAccessCount =>
+      _queryAccessItems.where((x) => x.isPending).length;
+
+  int get _pendingDataExportCount =>
+      _dataExportItems.where((x) => x.isPending).length;
+
+  int get _unauthorizedDriftCount =>
+      _driftRecords.where((d) => d.isOutOfBandUnauthorized).length;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final borderColor =
+        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
+    final subtleText =
+        isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    final totalPending = _pendingQueryAccessCount + _pendingDataExportCount;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(appTr('govGuardTitle')),
+        actions: [
+          IconButton(
+            tooltip: appTr('refresh'),
+            icon: const Icon(Icons.refresh),
+            onPressed: _refreshCurrentTab,
+          ),
+        ],
+        bottom: TabBar(
+          controller: _tabController,
+          labelColor: cs.primary,
+          unselectedLabelColor: subtleText,
+          indicatorColor: cs.primary,
+          labelStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+          tabs: [
+            Tab(
+              key: const Key('gov_tab_approvals'),
+              icon: Badge(
+                isLabelVisible: totalPending > 0,
+                label: Text('$totalPending'),
+                backgroundColor: PacerTheme.riskHigh,
+                child: const Icon(Icons.fact_check_outlined, size: 18),
+              ),
+              text: appTr('govTabApprovals'),
+            ),
+            Tab(
+              key: const Key('gov_tab_lookup'),
+              icon: const Icon(Icons.manage_search_outlined, size: 18),
+              text: appTr('govTabLookup'),
+            ),
+            Tab(
+              key: const Key('gov_tab_inspection'),
+              icon: Badge(
+                isLabelVisible: _unauthorizedDriftCount > 0,
+                label: Text('$_unauthorizedDriftCount'),
+                backgroundColor: PacerTheme.riskHigh,
+                child: const Icon(Icons.health_and_safety_outlined, size: 18),
+              ),
+              text: appTr('govTabInspection'),
+            ),
+          ],
+        ),
+      ),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          _buildApprovalsTab(context, isDark, subtleText, borderColor),
+          _buildEmergencyLookupTab(context, isDark, subtleText, borderColor),
+          _buildInspectionAndDriftTab(context, isDark, subtleText, borderColor),
+        ],
+      ),
+    );
+  }
+
+  // =========================================================================
+  // Tab 1: 授权与导出审批
+  // =========================================================================
+
+  Widget _buildApprovalsTab(
+    BuildContext context,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final showQa = _approvalFilter != 'DATA_EXPORT';
+    final showDe = _approvalFilter != 'QUERY_ACCESS';
+    final onlyPending = _approvalFilter == 'PENDING';
+
+    final visibleQa = showQa
+        ? _queryAccessItems
+            .where((x) => !onlyPending || x.isPending)
+            .toList()
+        : const <QueryAccessApprovalItem>[];
+    final visibleDe = showDe
+        ? _dataExportItems
+            .where((x) => !onlyPending || x.isPending)
+            .toList()
+        : const <DataExportApprovalItem>[];
+
+    return RefreshIndicator(
+      onRefresh: _loadApprovals,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            children: [
+              _buildMetricPill(
+                '待审查询授权',
+                '$_pendingQueryAccessCount',
+                PacerTheme.primaryBlue,
+                isDark,
+              ),
+              const SizedBox(width: 8),
+              _buildMetricPill(
+                '待审数据导出',
+                '$_pendingDataExportCount',
+                PacerTheme.riskMedium,
+                isDark,
+              ),
+              const SizedBox(width: 8),
+              _buildMetricPill(
+                '总待办审批',
+                '${_pendingQueryAccessCount + _pendingDataExportCount}',
+                (_pendingQueryAccessCount + _pendingDataExportCount) > 0
+                    ? PacerTheme.riskHigh
+                    : PacerTheme.riskLow,
+                isDark,
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                ChoiceChip(
+                  label: Text(
+                    '仅待审批 (${_pendingQueryAccessCount + _pendingDataExportCount})',
+                  ),
+                  selected: _approvalFilter == 'PENDING',
+                  onSelected: (_) => setState(() => _approvalFilter = 'PENDING'),
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: Text(
+                    '全部 (${_queryAccessItems.length + _dataExportItems.length})',
+                  ),
+                  selected: _approvalFilter == 'ALL',
+                  onSelected: (_) => setState(() => _approvalFilter = 'ALL'),
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: Text('查询授权 (${_queryAccessItems.length})'),
+                  selected: _approvalFilter == 'QUERY_ACCESS',
+                  onSelected: (_) =>
+                      setState(() => _approvalFilter = 'QUERY_ACCESS'),
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: Text('导出工单 (${_dataExportItems.length})'),
+                  selected: _approvalFilter == 'DATA_EXPORT',
+                  onSelected: (_) =>
+                      setState(() => _approvalFilter = 'DATA_EXPORT'),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+
+          if (_loadingApprovals)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 48),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_approvalsError != null)
+            _buildErrorBox(
+              _approvalsError!,
+              onRetry: _loadApprovals,
+              isDark: isDark,
+            )
+          else if (visibleQa.isEmpty && visibleDe.isEmpty)
+            _buildEmptyBox(
+              icon: Icons.verified_outlined,
+              title: '当前无匹配的查询授权或导出审批单',
+              subtitle: '下拉刷新可实时同步最新待审批任务',
+              borderColor: borderColor,
+              subtleText: subtleText,
+            )
+          else ...[
+            if (visibleQa.isNotEmpty) ...[
+              _buildSectionHeader(
+                icon: Icons.vpn_key_outlined,
+                title: appTr('govQueryAccessSection'),
+                count: visibleQa.length,
+                color: PacerTheme.primaryBlue,
+              ),
+              const SizedBox(height: 8),
+              ...visibleQa.map(
+                (item) => _buildQueryAccessCard(
+                  context,
+                  item,
+                  isDark,
+                  subtleText,
+                  borderColor,
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (visibleDe.isNotEmpty) ...[
+              _buildSectionHeader(
+                icon: Icons.file_download_outlined,
+                title: appTr('govDataExportSection'),
+                count: visibleDe.length,
+                color: PacerTheme.riskMedium,
+              ),
+              const SizedBox(height: 8),
+              ...visibleDe.map(
+                (item) => _buildDataExportCard(
+                  context,
+                  item,
+                  isDark,
+                  subtleText,
+                  borderColor,
+                ),
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQueryAccessCard(
+    BuildContext context,
+    QueryAccessApprovalItem item,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final busy = _submittingApprovalKeys.contains('qa_${item.id}');
+    final statusColor = _approvalStatusColor(item.status);
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: item.isPending
+              ? PacerTheme.primaryBlue.withValues(alpha: 0.45)
+              : borderColor,
+          width: item.isPending ? 1.3 : 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                _buildTagChip('#QA-${item.id}', cs.primary, monospace: true),
+                const SizedBox(width: 6),
+                _buildTagChip(item.statusLabel, statusColor),
+                const Spacer(),
+                _buildTagChip(
+                  '限时 ${item.expireHours}h',
+                  PacerTheme.accentCyan,
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(Icons.dns_outlined, size: 15, color: subtleText),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${item.instanceName} / ${item.dbName}',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                      color: cs.onSurface,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: item.tableNames.isEmpty
+                  ? [_buildTagChip('整库 (*)', PacerTheme.riskMedium)]
+                  : item.tableNames
+                      .map(
+                        (t) => _buildTagChip(
+                          t == '*' ? '整库 (*)' : t,
+                          t == '*'
+                              ? PacerTheme.riskMedium
+                              : PacerTheme.primaryBlue,
+                          monospace: t != '*',
+                        ),
+                      )
+                      .toList(),
+            ),
+            if (item.reason.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                item.reason,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: cs.onSurface.withValues(alpha: 0.85),
+                  height: 1.4,
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                Text(
+                  '申请人：${item.displayApplicant}',
+                  style: TextStyle(fontSize: 11.5, color: subtleText),
+                ),
+                if (item.createdAt != null)
+                  Text(
+                    '提交：${formatCompactTimestamp(item.createdAt)}',
+                    style: TextStyle(fontSize: 11.5, color: subtleText),
+                  ),
+              ],
+            ),
+            if (!item.isPending &&
+                (item.approveComment?.isNotEmpty == true ||
+                    item.displayApprover.isNotEmpty)) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: isDark ? 0.16 : 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '${item.displayApprover.isNotEmpty ? "${item.displayApprover} · " : ""}${item.approveComment ?? item.statusLabel}',
+                  style: TextStyle(fontSize: 11.5, color: statusColor),
+                ),
+              ),
+            ],
+            if (item.isPending) ...[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  OutlinedButton.icon(
+                    key: Key('gov_qa_reject_${item.id}'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: PacerTheme.riskHigh,
+                      side: const BorderSide(color: PacerTheme.riskHigh),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleQueryAccessAction(item, approve: false),
+                    icon: const Icon(Icons.close, size: 16),
+                    label: Text(appTr('reject')),
+                  ),
+                  const SizedBox(width: 10),
+                  ElevatedButton.icon(
+                    key: Key('gov_qa_approve_${item.id}'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: PacerTheme.riskLow,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleQueryAccessAction(item, approve: true),
+                    icon: busy
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.check, size: 16),
+                    label: Text(appTr('approve')),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDataExportCard(
+    BuildContext context,
+    DataExportApprovalItem item,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final busy = _submittingApprovalKeys.contains('de_${item.id}');
+    final statusColor = _approvalStatusColor(item.status);
+    final codeBg = isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: item.isPending
+              ? PacerTheme.riskMedium.withValues(alpha: 0.55)
+              : borderColor,
+          width: item.isPending ? 1.3 : 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                _buildTagChip(
+                  '#EXP-${item.id}',
+                  PacerTheme.riskMedium,
+                  monospace: true,
+                ),
+                const SizedBox(width: 6),
+                _buildTagChip(item.statusLabel, statusColor),
+                const Spacer(),
+                _buildTagChip(
+                  item.isEncryptedArchive ? '加密压缩包' : item.format,
+                  item.isEncryptedArchive
+                      ? PacerTheme.primaryBlue
+                      : PacerTheme.accentCyan,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  '≤ ${item.maxRows} 行',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: subtleText,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(Icons.storage_outlined, size: 15, color: subtleText),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${item.instanceName} / ${item.dbName}',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                      color: cs.onSurface,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            if (item.sqlText.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: codeBg,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Text(
+                  item.sqlText.trim(),
+                  maxLines: 4,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.5,
+                    color: cs.onSurface,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
+            if (item.reason.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                '导出用途：${item.reason}',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: cs.onSurface.withValues(alpha: 0.85),
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                Text(
+                  '申请人：${item.displayApplicant}',
+                  style: TextStyle(fontSize: 11.5, color: subtleText),
+                ),
+                if (item.createdAt != null)
+                  Text(
+                    '提交：${formatCompactTimestamp(item.createdAt)}',
+                    style: TextStyle(fontSize: 11.5, color: subtleText),
+                  ),
+              ],
+            ),
+            if (!item.isPending &&
+                (item.approveComment?.isNotEmpty == true ||
+                    item.displayApprover.isNotEmpty)) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: isDark ? 0.16 : 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '${item.displayApprover.isNotEmpty ? "${item.displayApprover} · " : ""}${item.approveComment ?? item.statusLabel}',
+                  style: TextStyle(fontSize: 11.5, color: statusColor),
+                ),
+              ),
+            ],
+            if (item.isPending) ...[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  OutlinedButton.icon(
+                    key: Key('gov_de_reject_${item.id}'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: PacerTheme.riskHigh,
+                      side: const BorderSide(color: PacerTheme.riskHigh),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleDataExportAction(item, approve: false),
+                    icon: const Icon(Icons.close, size: 16),
+                    label: Text(appTr('reject')),
+                  ),
+                  const SizedBox(width: 10),
+                  ElevatedButton.icon(
+                    key: Key('gov_de_approve_${item.id}'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: PacerTheme.riskLow,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                    ),
+                    onPressed: busy
+                        ? null
+                        : () => _handleDataExportAction(item, approve: true),
+                    icon: busy
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.check, size: 16),
+                    label: Text(appTr('approve')),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // =========================================================================
+  // Tab 2: 受控脱敏应急点查
+  // =========================================================================
+
+  Widget _buildEmergencyLookupTab(
+    BuildContext context,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final codeBg = isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        // 合规安全防护声明条
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: PacerTheme.primaryBlue.withValues(alpha: isDark ? 0.16 : 0.07),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: PacerTheme.primaryBlue.withValues(alpha: 0.3),
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Icon(
+                Icons.shield_outlined,
+                color: PacerTheme.primaryBlue,
+                size: 18,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '仅允许单条只读 SELECT · 强制 LIMIT ≤ 20 · 全程经服务端动态脱敏、行配额限制与审计留痕',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurface,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // 目标实例选择
+        _buildInstanceDropdown(
+          key: const Key('gov_lookup_instance_selector'),
+          subtleText: subtleText,
+          onSelected: (newId) {
+            setState(() {
+              _selectedInstanceId = newId;
+              _databases = [];
+              _tables = [];
+            });
+            _loadDatabasesForInstance(newId);
+          },
+        ),
+        const SizedBox(height: 12),
+
+        // 检索模式切换
+        Row(
+          children: [
+            ChoiceChip(
+              key: const Key('gov_lookup_mode_structured'),
+              label: const Text('主键 / 索引等值点查'),
+              selected: _structuredMode,
+              onSelected: (_) => setState(() {
+                _structuredMode = true;
+                _lookupError = null;
+              }),
+            ),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              key: const Key('gov_lookup_mode_sql'),
+              label: const Text('受控只读 SQL'),
+              selected: !_structuredMode,
+              onSelected: (_) => setState(() {
+                _structuredMode = false;
+                _lookupError = null;
+                if (_rawSqlCtrl.text.trim().isEmpty &&
+                    _tableCtrl.text.trim().isNotEmpty &&
+                    _keyValCtrl.text.trim().isNotEmpty) {
+                  _rawSqlCtrl.text = _previewStructuredSql();
+                }
+              }),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+
+        // 数据库名称 + 快捷候选
+        TextField(
+          key: const Key('gov_lookup_db_field'),
+          controller: _dbCtrl,
+          decoration: const InputDecoration(
+            labelText: '目标数据库名 (dbName)',
+            hintText: '如 shop_db',
+            prefixIcon: Icon(Icons.dataset_outlined, size: 18),
+            isDense: true,
+          ),
+          onSubmitted: (val) {
+            if (_selectedInstanceId != null && val.trim().isNotEmpty) {
+              _loadTablesForDatabase(_selectedInstanceId!, val.trim());
+            }
+          },
+        ),
+        if (_databases.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          SizedBox(
+            height: 32,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: _databases.length.clamp(0, 12),
+              separatorBuilder: (_, __) => const SizedBox(width: 6),
+              itemBuilder: (_, idx) {
+                final db = _databases[idx];
+                return ActionChip(
+                  label: Text(db, style: const TextStyle(fontSize: 11.5)),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () {
+                    setState(() => _dbCtrl.text = db);
+                    if (_selectedInstanceId != null) {
+                      _loadTablesForDatabase(_selectedInstanceId!, db);
+                    }
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+
+        if (_structuredMode) ...[
+          TextField(
+            key: const Key('gov_lookup_table_field'),
+            controller: _tableCtrl,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              labelText: '数据表名 (table)',
+              hintText: '如 orders / user_profile',
+              prefixIcon: Icon(Icons.table_chart_outlined, size: 18),
+              isDense: true,
+            ),
+          ),
+          if (_tables.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 32,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: _tables.length.clamp(0, 12),
+                separatorBuilder: (_, __) => const SizedBox(width: 6),
+                itemBuilder: (_, idx) {
+                  final tbl = _tables[idx];
+                  return ActionChip(
+                    label: Text(tbl, style: const TextStyle(fontSize: 11.5)),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => setState(() => _tableCtrl.text = tbl),
+                  );
+                },
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                flex: 4,
+                child: TextField(
+                  key: const Key('gov_lookup_key_col_field'),
+                  controller: _keyColCtrl,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: '主键 / 索引列',
+                    hintText: 'id / order_no',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 6,
+                child: TextField(
+                  key: const Key('gov_lookup_key_val_field'),
+                  controller: _keyValCtrl,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: '等值条件 (=)',
+                    hintText: '输入精确主键值或单号',
+                    isDense: true,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: codeBg,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: borderColor),
+            ),
+            child: Text(
+              _previewStructuredSql(),
+              style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 11.5,
+                color: cs.onSurface.withValues(alpha: 0.85),
+              ),
+            ),
+          ),
+        ] else ...[
+          TextField(
+            key: const Key('gov_lookup_sql_field'),
+            controller: _rawSqlCtrl,
+            maxLines: 4,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
+            decoration: const InputDecoration(
+              labelText: '单条只读 SELECT 语句（自动收敛 LIMIT ≤ 20）',
+              hintText: 'SELECT id, order_no, mobile FROM orders WHERE id = 1001',
+              alignLabelWithHint: true,
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
+
+        // 行数上限（硬锁 <= 20）
+        Row(
+          children: [
+            Text(
+              '返回行数上限：',
+              style: TextStyle(fontSize: 12, color: subtleText),
+            ),
+            const SizedBox(width: 8),
+            for (final n in const [5, 10, 20]) ...[
+              ChoiceChip(
+                label: Text('LIMIT $n', style: const TextStyle(fontSize: 11.5)),
+                selected: _lookupLimit == n,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => setState(() => _lookupLimit = n),
+              ),
+              const SizedBox(width: 6),
+            ],
+          ],
+        ),
+        const SizedBox(height: 12),
+
+        SizedBox(
+          width: double.infinity,
+          child: ElevatedButton.icon(
+            key: const Key('gov_lookup_execute_btn'),
+            onPressed: _executingLookup ? null : _handleExecuteEmergencyLookup,
+            icon: _executingLookup
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.search, size: 18),
+            label: Text(
+              _executingLookup ? '正在安全点查与动态脱敏...' : appTr('govLookupExecute'),
+            ),
+          ),
+        ),
+
+        if (_lookupError != null) ...[
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('gov_lookup_error_banner'),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: PacerTheme.riskHigh.withValues(alpha: isDark ? 0.18 : 0.08),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: PacerTheme.riskHigh.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(
+                  Icons.gpp_bad_outlined,
+                  color: PacerTheme.riskHigh,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _lookupError!,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: PacerTheme.riskHigh,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        if (_lookupResult != null) ...[
+          const SizedBox(height: 16),
+          _buildLookupResultStream(
+            context,
+            _lookupResult!,
+            isDark,
+            subtleText,
+            borderColor,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildLookupResultStream(
+    BuildContext context,
+    EmergencyLookupResult result,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final cols = result.effectiveColumns;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // 结果概览 + 脱敏列汇总徽标
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: cs.surface,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: borderColor),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  _buildTagChip(
+                    '命中 ${result.rows.length} 行',
+                    PacerTheme.primaryBlue,
+                  ),
+                  _buildTagChip(
+                    '${result.durationMs} ms',
+                    PacerTheme.accentCyan,
+                  ),
+                  _buildTagChip(
+                    result.routeNode.toUpperCase() == 'SLAVE'
+                        ? '只读从库路由'
+                        : result.routeNode,
+                    PacerTheme.riskLow,
+                  ),
+                  if (result.maskedColumnCount > 0)
+                    _buildTagChip(
+                      '${appTr('govMaskedBadge')} ${result.maskedColumnCount} 列',
+                      PacerTheme.riskMedium,
+                    ),
+                ],
+              ),
+              if (result.maskedColumnCount > 0) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: result.maskedColumns.entries
+                      .map(
+                        (e) => Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: PacerTheme.riskMedium
+                                .withValues(alpha: isDark ? 0.2 : 0.1),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(
+                              color: PacerTheme.riskMedium.withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.verified_user_outlined,
+                                size: 12,
+                                color: PacerTheme.riskMedium,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '${e.key} · ${e.value}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: PacerTheme.riskMedium,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        if (result.rows.isEmpty)
+          _buildEmptyBox(
+            icon: Icons.search_off_outlined,
+            title: '未查询到匹配记录',
+            subtitle: '请确认主键值或索引条件是否正确',
+            borderColor: borderColor,
+            subtleText: subtleText,
+          )
+        else
+          ...List.generate(result.rows.length, (idx) {
+            final row = result.rows[idx];
+            return Card(
+              key: Key('gov_lookup_row_card_$idx'),
+              margin: const EdgeInsets.only(bottom: 10),
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(color: borderColor),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        _buildTagChip(
+                          '记录 #${idx + 1}',
+                          cs.primary,
+                          monospace: true,
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${cols.length} 字段',
+                          style: TextStyle(fontSize: 11, color: subtleText),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ...cols.map((col) {
+                      final isMasked = result.isColumnMasked(col);
+                      final ruleName = result.maskRuleOf(col);
+                      final rawVal = row[col];
+                      final displayVal =
+                          rawVal == null ? 'NULL' : rawVal.toString();
+
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isMasked
+                              ? PacerTheme.riskMedium
+                                  .withValues(alpha: isDark ? 0.14 : 0.07)
+                              : (isDark
+                                  ? const Color(0xFF0F172A)
+                                  : const Color(0xFFF8FAFC)),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isMasked
+                                ? PacerTheme.riskMedium.withValues(alpha: 0.35)
+                                : borderColor.withValues(alpha: 0.7),
+                          ),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              flex: 4,
+                              child: Wrap(
+                                spacing: 5,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    col,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: subtleText,
+                                    ),
+                                  ),
+                                  if (isMasked)
+                                    Container(
+                                      key: Key('gov_masked_badge_${idx}_$col'),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: PacerTheme.riskMedium
+                                            .withValues(alpha: 0.16),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        ruleName != null && ruleName != '动态脱敏'
+                                            ? '${appTr('govMaskedBadge')}·$ruleName'
+                                            : appTr('govMaskedBadge'),
+                                        style: const TextStyle(
+                                          fontSize: 9.5,
+                                          fontWeight: FontWeight.bold,
+                                          color: PacerTheme.riskMedium,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              flex: 5,
+                              child: SelectableText(
+                                displayVal,
+                                textAlign: TextAlign.end,
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 12,
+                                  fontWeight: isMasked
+                                      ? FontWeight.w600
+                                      : FontWeight.normal,
+                                  color: rawVal == null
+                                      ? subtleText
+                                      : (isMasked
+                                          ? PacerTheme.riskMedium
+                                          : cs.onSurface),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  // =========================================================================
+  // Tab 3: 巡检与漂移告警
+  // =========================================================================
+
+  Widget _buildInspectionAndDriftTab(
+    BuildContext context,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final visibleDrifts = _onlyUnauthorizedDrift
+        ? _driftRecords.where((d) => d.isOutOfBandUnauthorized).toList()
+        : _driftRecords;
+
+    final authorizedCount =
+        _driftRecords.where((d) => d.isAuthorizedTicket).length;
+
+    return RefreshIndicator(
+      onRefresh: _loadInspectionAndDrift,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        children: [
+          // 实时巡检触发区
+          Card(
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: borderColor),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildInstanceDropdown(
+                    key: const Key('gov_insp_instance_selector'),
+                    subtleText: subtleText,
+                    onSelected: (newId) =>
+                        setState(() => _selectedInstanceId = newId),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      key: const Key('gov_insp_generate_btn'),
+                      onPressed:
+                          (_selectedInstanceId == null || _generatingInspection)
+                              ? null
+                              : _handleGenerateInspection,
+                      icon: _generatingInspection
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.radar_outlined, size: 18),
+                      label: Text(
+                        _generatingInspection
+                            ? '正在实时采集健康指标...'
+                            : appTr('govTriggerInspection'),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+
+          // 核心态势汇总条
+          Row(
+            children: [
+              _buildMetricPill(
+                '计划外高危漂移',
+                '$_unauthorizedDriftCount',
+                _unauthorizedDriftCount > 0
+                    ? PacerTheme.riskHigh
+                    : PacerTheme.riskLow,
+                isDark,
+              ),
+              const SizedBox(width: 8),
+              _buildMetricPill(
+                '工单合规变更',
+                '$authorizedCount',
+                PacerTheme.accentCyan,
+                isDark,
+              ),
+              const SizedBox(width: 8),
+              _buildMetricPill(
+                '巡检报告数',
+                '${_inspectionReports.length}',
+                PacerTheme.primaryBlue,
+                isDark,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+
+          if (_loadingHealthAndDrift)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 48),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_healthError != null)
+            _buildErrorBox(
+              _healthError!,
+              onRetry: _loadInspectionAndDrift,
+              isDark: isDark,
+            )
+          else ...[
+            // Section A: OUT_OF_BAND_UNAUTHORIZED 计划外漂移高危告警
+            Row(
+              children: [
+                Expanded(
+                  child: _buildSectionHeader(
+                    icon: Icons.warning_amber_rounded,
+                    title: appTr('govDriftAlerts'),
+                    count: visibleDrifts.length,
+                    color: PacerTheme.riskHigh,
+                  ),
+                ),
+                ChoiceChip(
+                  key: const Key('gov_drift_filter_unauthorized'),
+                  label: const Text(
+                    '仅看计划外高危',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  selected: _onlyUnauthorizedDrift,
+                  onSelected: (selected) =>
+                      setState(() => _onlyUnauthorizedDrift = selected),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (visibleDrifts.isEmpty)
+              _buildEmptyBox(
+                icon: Icons.verified_user_outlined,
+                title: _onlyUnauthorizedDrift
+                    ? '当前无计划外未授权结构漂移告警'
+                    : '暂无结构漂移巡检记录',
+                subtitle: '持续监听纳管库表结构基线变化',
+                borderColor: borderColor,
+                subtleText: subtleText,
+              )
+            else
+              ...visibleDrifts.map(
+                (item) => _buildDriftAlertCard(
+                  context,
+                  item,
+                  isDark,
+                  subtleText,
+                  borderColor,
+                ),
+              ),
+            const SizedBox(height: 16),
+
+            // Section B: 纳管实例健康评分报告
+            _buildSectionHeader(
+              icon: Icons.monitor_heart_outlined,
+              title: appTr('govInspectionReports'),
+              count: _inspectionReports.length,
+              color: PacerTheme.primaryBlue,
+            ),
+            const SizedBox(height: 8),
+            if (_inspectionReports.isEmpty)
+              _buildEmptyBox(
+                icon: Icons.assessment_outlined,
+                title: '暂无实例健康巡检报告',
+                subtitle: '选择上方纳管实例并点击「触发实时巡检」生成健康评分',
+                borderColor: borderColor,
+                subtleText: subtleText,
+              )
+            else
+              ..._inspectionReports.map(
+                (report) => _buildInspectionReportCard(
+                  context,
+                  report,
+                  isDark,
+                  subtleText,
+                  borderColor,
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDriftAlertCard(
+    BuildContext context,
+    MobileDriftAlertItem item,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final isUnauthorized = item.isOutOfBandUnauthorized;
+    final accent = isUnauthorized
+        ? PacerTheme.riskHigh
+        : (item.hasDrift ? PacerTheme.accentCyan : PacerTheme.riskLow);
+    final codeBg = isDark ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
+
+    return Card(
+      key: Key('gov_drift_card_${item.id}'),
+      margin: const EdgeInsets.only(bottom: 12),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: isUnauthorized
+              ? PacerTheme.riskHigh.withValues(alpha: 0.7)
+              : borderColor,
+          width: isUnauthorized ? 1.5 : 1,
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: isDark ? 0.22 : 0.12),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    isUnauthorized
+                        ? appTr('govOutOfBandBadge')
+                        : item.originLabel,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: accent,
+                    ),
+                  ),
+                ),
+                if (isUnauthorized)
+                  _buildTagChip(
+                    MobileDriftAlertItem.originOutOfBandUnauthorized,
+                    PacerTheme.riskHigh,
+                    monospace: true,
+                  ),
+                if (item.matchedTicketNo?.isNotEmpty == true)
+                  _buildTagChip(
+                    '关联工单 ${item.matchedTicketNo}',
+                    PacerTheme.accentCyan,
+                    monospace: true,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(Icons.dns_outlined, size: 15, color: subtleText),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${item.instanceName} / ${item.dbName}',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.bold,
+                      color: cs.onSurface,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            if (item.hasDrift) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  _buildTagChip('缺失表 ${item.addedTables}', PacerTheme.riskMedium),
+                  _buildTagChip('未登记新增 ${item.removedTables}', PacerTheme.riskHigh),
+                  _buildTagChip('结构变更 ${item.modifiedTables}', PacerTheme.primaryBlue),
+                ],
+              ),
+            ],
+            if (item.diffSummary.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                item.diffSummary.trim(),
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: cs.onSurface.withValues(alpha: 0.88),
+                  height: 1.4,
+                ),
+              ),
+            ],
+            if (item.diffDdl.trim().isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: codeBg,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: borderColor),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          '基线修复参考 DDL',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: subtleText,
+                          ),
+                        ),
+                        const Spacer(),
+                        TextButton.icon(
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            minimumSize: const Size(0, 26),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: () =>
+                              _copyText(item.diffDdl, '已复制结构修复 DDL'),
+                          icon: const Icon(Icons.copy_outlined, size: 13),
+                          label: const Text('复制 DDL', style: TextStyle(fontSize: 11)),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      item.diffDdl.trim(),
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                if (item.checkedBy.isNotEmpty)
+                  Text(
+                    '巡检来源：${item.checkedBy}',
+                    style: TextStyle(fontSize: 11, color: subtleText),
+                  ),
+                const Spacer(),
+                if (item.checkedAt != null)
+                  Text(
+                    formatCompactTimestamp(item.checkedAt),
+                    style: TextStyle(fontSize: 11, color: subtleText),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInspectionReportCard(
+    BuildContext context,
+    MobileInspectionReportItem report,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final scoreColor = report.isHealthy
+        ? PacerTheme.riskLow
+        : (report.isWarning ? PacerTheme.riskMedium : PacerTheme.riskHigh);
+
+    return Card(
+      key: Key('gov_insp_report_card_${report.reportCode}'),
+      margin: const EdgeInsets.only(bottom: 12),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(color: borderColor),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: scoreColor.withValues(alpha: isDark ? 0.2 : 0.12),
+                    border: Border.all(
+                      color: scoreColor.withValues(alpha: 0.6),
+                      width: 2,
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '${report.healthScore}',
+                        style: TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.bold,
+                          color: scoreColor,
+                          height: 1.0,
+                        ),
+                      ),
+                      Text(
+                        report.gradeLabel,
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                          color: scoreColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        report.instanceName,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                          color: cs.onSurface,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 3),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          Text(
+                            report.reportCode,
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 11,
+                              color: subtleText,
+                            ),
+                          ),
+                          if (report.createdAt != null)
+                            Text(
+                              formatCompactTimestamp(report.createdAt),
+                              style: TextStyle(fontSize: 11, color: subtleText),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              report.summaryText,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: cs.onSurface.withValues(alpha: 0.88),
+                height: 1.4,
+              ),
+            ),
+            if (report.findings.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              ...report.findings.take(5).map((f) {
+                final fColor = f.isHigh
+                    ? PacerTheme.riskHigh
+                    : (f.isMedium ? PacerTheme.riskMedium : PacerTheme.riskLow);
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        margin: const EdgeInsets.only(top: 2),
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: fColor,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${f.title}：${f.detail}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurface.withValues(alpha: 0.85),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // =========================================================================
+  // 公共组件
+  // =========================================================================
+
+  Widget _buildInstanceDropdown({
+    required Key key,
+    required Color subtleText,
+    required ValueChanged<int> onSelected,
+  }) {
+    if (_loadingInstances) {
+      return const Row(
+        children: [
+          SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          SizedBox(width: 8),
+          Text('正在加载纳管实例列表...', style: TextStyle(fontSize: 12.5)),
+        ],
+      );
+    }
+    if (_instances.isEmpty) {
+      return Row(
+        children: [
+          Icon(Icons.dns_outlined, size: 18, color: subtleText),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '暂无已授权实例，请刷新同步',
+              style: TextStyle(fontSize: 12.5, color: subtleText),
+            ),
+          ),
+          TextButton(onPressed: _loadInstances, child: Text(appTr('refresh'))),
+        ],
+      );
+    }
+    return DropdownButtonFormField<int>(
+      key: key,
+      value: _selectedInstanceId,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: appTr('oncallSelectInstance'),
+        prefixIcon: const Icon(Icons.dns_outlined, size: 18),
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      ),
+      items: _instances.map((inst) {
+        return DropdownMenuItem<int>(
+          value: inst.id,
+          child: Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: inst.statusColor,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '${inst.instanceName} (${inst.dbType})',
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 13),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _buildTagChip(
+                inst.env,
+                inst.env == 'PROD'
+                    ? PacerTheme.riskHigh
+                    : PacerTheme.accentCyan,
+              ),
+            ],
+          ),
+        );
+      }).toList(),
+      onChanged: (newId) {
+        if (newId != null && newId != _selectedInstanceId) {
+          onSelected(newId);
+        }
+      },
+    );
+  }
+
+  Widget _buildSectionHeader({
+    required IconData icon,
+    required String title,
+    required int count,
+    required Color color,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        Icon(icon, size: 18, color: color),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(
+            '$title ($count)',
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.bold,
+              color: cs.onSurface,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTagChip(String text, Color color, {bool monospace = false}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.13),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontFamily: monospace ? 'monospace' : null,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMetricPill(
+    String label,
+    String value,
+    Color accent,
+    bool isDark,
+  ) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: isDark ? 0.16 : 0.08),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: accent.withValues(alpha: 0.28)),
+        ),
+        child: Column(
+          children: [
+            Text(
+              value,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+                color: accent,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                color: isDark ? const Color(0xFFCBD5E1) : const Color(0xFF475569),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildErrorBox(
+    String message, {
+    required VoidCallback onRetry,
+    required bool isDark,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: PacerTheme.riskHigh.withValues(alpha: isDark ? 0.18 : 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: PacerTheme.riskHigh.withValues(alpha: 0.35)),
+      ),
+      child: Column(
+        children: [
+          Text(
+            message,
+            style: const TextStyle(fontSize: 13, color: PacerTheme.riskHigh),
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: onRetry,
+            icon: const Icon(Icons.refresh, size: 16),
+            label: Text(appTr('retry')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyBox({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required Color borderColor,
+    required Color subtleText,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 34, horizontal: 16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        children: [
+          Icon(icon, size: 38, color: subtleText),
+          const SizedBox(height: 8),
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              color: Theme.of(context).colorScheme.onSurface,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 11.5, color: subtleText),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Color _approvalStatusColor(String status) {
+    switch (status.trim().toUpperCase()) {
+      case 'PENDING':
+        return PacerTheme.riskMedium;
+      case 'APPROVED':
+      case 'COMPLETED':
+        return PacerTheme.riskLow;
+      case 'REJECTED':
+      case 'FAILED':
+        return PacerTheme.riskHigh;
+      default:
+        return PacerTheme.accentCyan;
+    }
+  }
+}
+
+class _ApprovalCommentDialog extends StatefulWidget {
+  final String title;
+  final String summary;
+  final bool approve;
+  final String defaultComment;
+
+  const _ApprovalCommentDialog({
+    required this.title,
+    required this.summary,
+    required this.approve,
+    required this.defaultComment,
+  });
+
+  @override
+  State<_ApprovalCommentDialog> createState() => _ApprovalCommentDialogState();
+}
+
+class _ApprovalCommentDialogState extends State<_ApprovalCommentDialog> {
+  late final TextEditingController _ctrl;
+  String? _errorMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.defaultComment);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return AlertDialog(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+      ),
+      title: Row(
+        children: [
+          Icon(
+            widget.approve ? Icons.check_circle_outline : Icons.block_outlined,
+            color: widget.approve ? PacerTheme.riskLow : PacerTheme.riskHigh,
+            size: 20,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              widget.title,
+              style: const TextStyle(
+                fontSize: 15.5,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 360,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                widget.summary,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: cs.onSurface.withValues(alpha: 0.78),
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('gov_approval_comment_field'),
+                controller: _ctrl,
+                maxLines: 3,
+                decoration: InputDecoration(
+                  labelText: widget.approve ? '审批意见（可选）' : '驳回原因（必填）',
+                  hintText: widget.approve ? '输入审批备注...' : '请说明驳回原因...',
+                  errorText: _errorMsg,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(appTr('cancel')),
+        ),
+        ElevatedButton(
+          key: const Key('gov_approval_confirm_btn'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor:
+                widget.approve ? PacerTheme.riskLow : PacerTheme.riskHigh,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () {
+            final text = _ctrl.text.trim();
+            if (!widget.approve && text.isEmpty) {
+              setState(() => _errorMsg = '驳回操作必须填写具体原因');
+              return;
+            }
+            Navigator.of(context).pop(text);
+          },
+          child: Text(widget.approve ? appTr('approve') : appTr('reject')),
+        ),
+      ],
+    );
+  }
+}

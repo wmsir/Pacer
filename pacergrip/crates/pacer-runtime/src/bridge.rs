@@ -2503,6 +2503,154 @@ async fn dispatch_command(
                 .await?,
             )
         }
+        "profile_table_data_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                sql_or_table: String,
+                #[serde(default)]
+                is_table: Option<bool>,
+                #[serde(default)]
+                sample_limit: Option<usize>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::profile_table_data(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.sql_or_table,
+                    a.is_table.unwrap_or(true),
+                    a.sample_limit.unwrap_or(5000),
+                )
+                .await?,
+            )
+        }
+        "analyze_lock_blocking_tree_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::analyze_lock_blocking_tree(state, a.profile_id).await?,
+            )
+        }
+        "execute_cross_instance_federated_sql_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                sources: Vec<crate::competitor_power::FederationSourceSpecDto>,
+                federated_sql: String,
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::execute_cross_instance_federated_sql(
+                    state,
+                    a.sources,
+                    a.federated_sql,
+                    a.limit.unwrap_or(1000),
+                )
+                .await?,
+            )
+        }
+        "assess_sql_migration_compatibility_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                source_dialect: String,
+                target_dialect: String,
+                sql_or_ddl_batch: String,
+                #[serde(default)]
+                profile_id: Option<String>,
+                #[serde(default)]
+                db_name: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::assess_sql_migration_compatibility(
+                    state,
+                    a.source_dialect,
+                    a.target_dialect,
+                    a.sql_or_ddl_batch,
+                    a.profile_id,
+                    a.db_name,
+                )
+                .await?,
+            )
+        }
+        "seed_multi_table_fk_data_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                tables: Vec<crate::competitor_power::MultiTableSeedTableSpecDto>,
+                #[serde(default)]
+                rows_per_root: Option<usize>,
+                #[serde(default)]
+                distribution: Option<String>,
+                #[serde(default)]
+                dry_run: Option<bool>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::seed_multi_table_fk_data(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.tables,
+                    a.rows_per_root.unwrap_or(50),
+                    a.distribution.unwrap_or_else(|| "pareto".to_string()),
+                    a.dry_run.unwrap_or(false),
+                )
+                .await?,
+            )
+        }
+        "query_serverless_or_remote_lakehouse_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::competitor_power::ServerlessOrRemoteParquetRequest,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::query_serverless_or_remote_lakehouse(state, a.request)
+                    .await?,
+            )
+        }
+        "redis_inspect_cluster_and_memory_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                #[serde(default)]
+                db_index: Option<u32>,
+                #[serde(default)]
+                sample_keys: Option<usize>,
+                #[serde(default)]
+                publish_channel: Option<String>,
+                #[serde(default)]
+                publish_message: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::competitor_power::redis_inspect_cluster_and_memory(
+                    state,
+                    a.profile_id,
+                    a.db_index.unwrap_or(0),
+                    a.sample_keys.unwrap_or(300),
+                    a.publish_channel,
+                    a.publish_message,
+                )
+                .await?,
+            )
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

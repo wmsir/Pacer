@@ -19,6 +19,7 @@ use pacer_core::{
     write_atomic_restricted_file, ConnectionMode, ConnectionProfile, DbEngineType, EnvLevel,
     QueryChunk,
 };
+use pacer_security::OutputRedactor;
 use pacer_sql_ast::{analyze_sql, SqlAccessKind};
 
 use crate::commands::{self, sanitize_sql_for_history, AppState, EventSink};
@@ -28,7 +29,7 @@ use crate::mcp_policy::{
     DEFAULT_MCP_HOST, MCP_AUDIT_FILE,
 };
 
-pub const MCP_TOOL_COUNT: usize = 9;
+pub const MCP_TOOL_COUNT: usize = 13;
 const MAX_AUDIT_IN_MEMORY: usize = 500;
 const MAX_AUDIT_ON_DISK: usize = 300;
 const MAX_SSE_SESSIONS: usize = 64;
@@ -1494,10 +1495,16 @@ async fn handle_single_jsonrpc(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => Ok(handle_tools_call(state, transport, &params).await),
-        "resources/list" => Ok(json!({ "resources": mcp_resource_definitions() })),
-        "resources/read" => handle_resources_read(state, &params),
+        "resources/list" => Ok(json!({
+            "resources": mcp_resource_definitions(),
+            "resourceTemplates": pacer_mcp::mcp_resource_template_definitions()
+        })),
+        "resources/templates/list" => Ok(json!({
+            "resourceTemplates": pacer_mcp::mcp_resource_template_definitions()
+        })),
+        "resources/read" => handle_resources_read(state, transport, &params).await,
         "prompts/list" => Ok(json!({ "prompts": mcp_prompt_definitions() })),
-        "prompts/get" => handle_prompts_get(&params),
+        "prompts/get" => handle_prompts_get(state, &params),
         other => Err((-32601, format!("不支持的 MCP 方法: {other}"))),
     };
 
@@ -1743,6 +1750,118 @@ fn mcp_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "explain_visual_plan",
+            "description": "生成结构化可视化执行计划算子树，自动识别瓶颈节点、预估与实际行数偏差以及全表扫描/临时排序告警（仅支持单条只读 SQL，生产环境禁止开启 analyze）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connectionId": {
+                        "type": "string",
+                        "description": "目标数据源连接 ID"
+                    },
+                    "database": {
+                        "type": "string",
+                        "description": "可选，数据库或 Schema 名称"
+                    },
+                    "sql": {
+                        "type": "string",
+                        "description": "待分析的单条只读 SQL 语句"
+                    },
+                    "analyze": {
+                        "type": "boolean",
+                        "description": "可选，是否执行实际耗时统计（默认 false；生产环境 PROD 强制禁止）"
+                    }
+                },
+                "required": ["connectionId", "sql"],
+                "additionalProperties": true
+            }
+        }),
+        json!({
+            "name": "advise_sql_indexes",
+            "description": "基于查询谓词、排序分组及现网表索引元数据生成最左前缀组合索引建议与冗余索引清理提示（严格只读）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connectionId": {
+                        "type": "string",
+                        "description": "目标数据源连接 ID"
+                    },
+                    "database": {
+                        "type": "string",
+                        "description": "可选，数据库或 Schema 名称"
+                    },
+                    "sql": {
+                        "type": "string",
+                        "description": "待分析的单条只读 SQL 查询语句"
+                    }
+                },
+                "required": ["connectionId", "sql"],
+                "additionalProperties": true
+            }
+        }),
+        json!({
+            "name": "find_object_usages",
+            "description": "检索目标表或列在数据库视图、存储过程、触发器与外键中的依赖引用，用于改表或重构前的影响面评估（只读）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connectionId": {
+                        "type": "string",
+                        "description": "目标数据源连接 ID"
+                    },
+                    "database": {
+                        "type": "string",
+                        "description": "可选，数据库或 Schema 名称"
+                    },
+                    "targetName": {
+                        "type": "string",
+                        "description": "要排查引用的表名或列名"
+                    },
+                    "parentTable": {
+                        "type": "string",
+                        "description": "可选，排查列引用时的所属表名"
+                    }
+                },
+                "required": ["connectionId", "targetName"],
+                "additionalProperties": true
+            }
+        }),
+        json!({
+            "name": "compare_table_schemas",
+            "description": "跨数据源或跨库对比两张表的字段类型、可空性、主键、默认值及索引差异（严格只读，双端均遵循连接白名单与企业受管策略锁）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sourceConnectionId": {
+                        "type": "string",
+                        "description": "源数据源连接 ID"
+                    },
+                    "sourceDatabase": {
+                        "type": "string",
+                        "description": "可选，源数据库或 Schema 名称"
+                    },
+                    "sourceTable": {
+                        "type": "string",
+                        "description": "源表名"
+                    },
+                    "targetConnectionId": {
+                        "type": "string",
+                        "description": "目标数据源连接 ID"
+                    },
+                    "targetDatabase": {
+                        "type": "string",
+                        "description": "可选，目标数据库或 Schema 名称"
+                    },
+                    "targetTable": {
+                        "type": "string",
+                        "description": "目标表名"
+                    }
+                },
+                "required": ["sourceConnectionId", "sourceTable", "targetConnectionId", "targetTable"],
+                "additionalProperties": true
+            }
+        }),
     ]
 }
 
@@ -1760,10 +1879,21 @@ fn mcp_resource_definitions() -> Vec<Value> {
             "description": "当前生效的 AI MCP 权限矩阵与高危操作拦截策略配置",
             "mimeType": "application/json"
         }),
+        json!({
+            "uri": "pacer://connection/{id}/table/{db}/{table}/ddl",
+            "name": "Table DDL Resource",
+            "description": "读取指定授权数据源连接下指定表的建表 DDL 结构（严格受连接授权与企业受管策略保护）",
+            "mimeType": "text/plain"
+        }),
     ]
 }
 
-fn handle_resources_read(state: &Arc<AppState>, params: &Value) -> Result<Value, (i64, String)> {
+async fn handle_resources_read(
+    state: &Arc<AppState>,
+    transport: &str,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
+    let started = Instant::now();
     let uri = params
         .get("uri")
         .and_then(Value::as_str)
@@ -1778,16 +1908,23 @@ fn handle_resources_read(state: &Arc<AppState>, params: &Value) -> Result<Value,
                 return Err((-32003, "当前 MCP 策略未开启元数据浏览权限".to_string()));
             }
             let conns = collect_authorized_connections(state, &cfg.policy, None, None);
-            let text = serde_json::to_string_pretty(&json!({
+            let mut payload = json!({
+                "untrusted_data": true,
+                "trust_notice": pacer_mcp::UNTRUSTED_DATA_NOTICE,
                 "total": conns.len(),
                 "connections": conns
-            }))
-            .unwrap_or_else(|_| "{}".to_string());
+            });
+            state.redactor.redact_json_value(&mut payload);
+            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
             Ok(json!({
                 "contents": [{
                     "uri": "pacer://connections",
                     "mimeType": "application/json",
-                    "text": text
+                    "text": text,
+                    "_meta": {
+                        "untrusted_data": true,
+                        "trust_notice": pacer_mcp::UNTRUSTED_DATA_NOTICE
+                    }
                 }]
             }))
         }
@@ -1802,12 +1939,116 @@ fn handle_resources_read(state: &Arc<AppState>, params: &Value) -> Result<Value,
                 }]
             }))
         }
-        other => Err((-32602, format!("未找到 MCP 资源 URI: {other}"))),
+        other => {
+            if let Some((conn_id, db_name, table_name)) =
+                pacer_mcp::parse_table_ddl_resource_uri(other)
+            {
+                if !cfg.policy.operations.allow_metadata {
+                    let msg = "当前 MCP 策略未开启元数据浏览权限（resources/read）".to_string();
+                    log_tool_audit(
+                        state,
+                        transport,
+                        "resources/read",
+                        None,
+                        Some(&conn_id),
+                        Some(&db_name),
+                        other,
+                        "BLOCKED",
+                        vec!["OPERATION_METADATA_DENIED".to_string()],
+                        msg.clone(),
+                        started,
+                        0,
+                    );
+                    return Err((-32003, msg));
+                }
+                let profile = match resolve_authorized_profile(state, &conn_id, &cfg.policy) {
+                    Ok(p) => p,
+                    Err((blocked, rule_ids, msg)) => {
+                        log_tool_audit(
+                            state,
+                            transport,
+                            "resources/read",
+                            None,
+                            Some(&conn_id),
+                            Some(&db_name),
+                            other,
+                            if blocked { "BLOCKED" } else { "ERROR" },
+                            rule_ids,
+                            msg.clone(),
+                            started,
+                            0,
+                        );
+                        return Err((if blocked { -32003 } else { -32602 }, msg));
+                    }
+                };
+                match commands::get_table_ddl_cmd(
+                    state,
+                    profile.id.clone(),
+                    db_name.clone(),
+                    table_name.clone(),
+                )
+                .await
+                {
+                    Ok(raw_ddl) => {
+                        let safe_ddl = state.redactor.redact_text(&raw_ddl);
+                        let annotated = format!(
+                            "-- [untrusted_data=true] {}\n{}",
+                            pacer_mcp::UNTRUSTED_DATA_NOTICE,
+                            safe_ddl
+                        );
+                        log_tool_audit(
+                            state,
+                            transport,
+                            "resources/read",
+                            Some(&profile),
+                            None,
+                            Some(&db_name),
+                            other,
+                            "ALLOWED",
+                            Vec::new(),
+                            format!("已读取表 {db_name}.{table_name} 的 DDL 资源"),
+                            started,
+                            1,
+                        );
+                        return Ok(json!({
+                            "contents": [{
+                                "uri": other,
+                                "mimeType": "text/plain",
+                                "text": annotated,
+                                "_meta": {
+                                    "untrusted_data": true,
+                                    "trust_notice": pacer_mcp::UNTRUSTED_DATA_NOTICE
+                                }
+                            }]
+                        }));
+                    }
+                    Err(err) => {
+                        let safe_err = state.redactor.redact_text(&err);
+                        log_tool_audit(
+                            state,
+                            transport,
+                            "resources/read",
+                            Some(&profile),
+                            None,
+                            Some(&db_name),
+                            other,
+                            "ERROR",
+                            Vec::new(),
+                            safe_err.clone(),
+                            started,
+                            0,
+                        );
+                        return Err((-32000, safe_err));
+                    }
+                }
+            }
+            Err((-32602, format!("未找到 MCP 资源 URI: {other}")))
+        }
     }
 }
 
 fn mcp_prompt_definitions() -> Vec<Value> {
-    vec![
+    let mut prompts = vec![
         json!({
             "name": "explore_database_schema",
             "description": "安全探索数据源库表结构并生成只读分析 SQL 的标准工作流提示词",
@@ -1835,10 +2076,12 @@ fn mcp_prompt_definitions() -> Vec<Value> {
                 }
             ]
         }),
-    ]
+    ];
+    prompts.extend(pacer_mcp::mcp_prompt_definitions());
+    prompts
 }
 
-fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
+fn handle_prompts_get(state: &Arc<AppState>, params: &Value) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1846,14 +2089,16 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
     let args = params.get("arguments").and_then(Value::as_object);
     match name {
         "explore_database_schema" => {
-            let conn_id = args
-                .and_then(|a| a.get("connectionId"))
-                .and_then(Value::as_str)
-                .unwrap_or("<connectionId>");
-            let question = args
-                .and_then(|a| a.get("question"))
-                .and_then(Value::as_str)
-                .unwrap_or("分析核心业务表结构");
+            let conn_id = state.redactor.redact_text(
+                args.and_then(|a| a.get("connectionId").or_else(|| a.get("connection_id")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("<connectionId>"),
+            );
+            let question = state.redactor.redact_text(
+                args.and_then(|a| a.get("question"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("分析核心业务表结构"),
+            );
             Ok(json!({
                 "description": "安全探索库表结构并生成只读查询",
                 "messages": [{
@@ -1868,10 +2113,11 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
             }))
         }
         "audit_sql_safety" => {
-            let sql = args
-                .and_then(|a| a.get("sql"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let sql = state.redactor.redact_text(
+                args.and_then(|a| a.get("sql"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             Ok(json!({
                 "description": "变更 SQL 安全预检与改写建议",
                 "messages": [{
@@ -1885,7 +2131,7 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
                 }]
             }))
         }
-        other => Err((-32602, format!("未找到提示词模板: {other}"))),
+        other => pacer_mcp::render_mcp_prompt(other, args, state.redactor.as_ref()),
     }
 }
 
@@ -1896,11 +2142,72 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i64, String)> {
 fn tool_ok(mut payload: Value) -> Value {
     let redactor = pacer_security::Redactor::global();
     redactor.redact_json_value(&mut payload);
+    if let Value::Object(ref mut map) = payload {
+        if !map.contains_key("meta") && !map.contains_key("untrusted_data") {
+            map.insert("untrusted_data".to_string(), json!(true));
+        }
+    }
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false
     })
+}
+
+fn tool_ok_isolated(state: &AppState, payload: Value, started: Instant) -> Value {
+    let wrapped = pacer_mcp::wrap_isolated_payload(
+        "allow_read_only",
+        payload,
+        started.elapsed().as_millis() as u64,
+        &state.redactor,
+    );
+    tool_ok(wrapped)
+}
+
+fn tool_err_state(state: &AppState, mut payload: Value) -> Value {
+    state.redactor.redact_json_value(&mut payload);
+    tool_err(payload)
+}
+
+fn req_str_arg_any<'a>(args: &'a Value, keys: &[&str]) -> Result<&'a str, String> {
+    for key in keys {
+        if let Some(val) = args
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(val);
+        }
+    }
+    Err(format!("缺少必需参数: {}", keys[0]))
+}
+
+fn opt_str_arg_any(args: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(val) = args
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn default_db_for_mcp_profile(profile: &ConnectionProfile) -> String {
+    match &profile.mode {
+        ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => d
+            .database
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        ConnectionMode::PacerManaged { .. } => profile.fingerprint.database.clone(),
+    }
+    .unwrap_or_else(|| "main".to_string())
 }
 
 fn tool_err(mut payload: Value) -> Value {
@@ -2951,6 +3258,595 @@ async fn handle_tools_call(state: &Arc<AppState>, transport: &str, params: &Valu
 
             tool_ok(serde_json::to_value(&eval).unwrap_or_else(|_| json!({})))
         }
+        "explain_visual_plan" => {
+            let conn_id = match req_str_arg_any(&args, &["connectionId", "connection_id"]) {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let sql = match req_str_arg(&args, "sql") {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let analyze = args.get("analyze").and_then(Value::as_bool).unwrap_or(false);
+            let profile = match resolve_authorized_profile(state, conn_id, &policy) {
+                Ok(p) => p,
+                Err((blocked, rule_ids, msg)) => {
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        None,
+                        Some(conn_id),
+                        None,
+                        sql,
+                        if blocked { "BLOCKED" } else { "ERROR" },
+                        rule_ids.clone(),
+                        msg.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(
+                        state,
+                        json!({ "blocked": blocked, "ruleIds": rule_ids, "message": msg }),
+                    );
+                }
+            };
+            let db_name = opt_str_arg_any(&args, &["database", "dbName", "db_name"])
+                .unwrap_or_else(|| default_db_for_mcp_profile(&profile));
+            let is_ro = is_profile_read_only(&profile);
+            let eval = evaluate_mcp_statement(sql, &profile.db_type, profile.env, is_ro, &policy);
+            if !eval.allowed {
+                let rule_ids: Vec<String> =
+                    eval.violations.iter().map(|v| v.rule_id.clone()).collect();
+                log_tool_audit(
+                    state,
+                    transport,
+                    tool_name,
+                    Some(&profile),
+                    None,
+                    Some(&db_name),
+                    sql,
+                    "BLOCKED",
+                    rule_ids.clone(),
+                    eval.summary.clone(),
+                    started,
+                    0,
+                );
+                return tool_err_state(
+                    state,
+                    json!({
+                        "blocked": true,
+                        "summary": eval.summary,
+                        "ruleIds": rule_ids,
+                        "violations": eval.violations
+                    }),
+                );
+            }
+            if analyze && profile.env == EnvLevel::Prod {
+                let msg =
+                    "安全保护：生产环境 (PROD) 禁止执行实际执行计划分析 (analyze=true)，避免影响线上性能"
+                        .to_string();
+                log_tool_audit(
+                    state,
+                    transport,
+                    tool_name,
+                    Some(&profile),
+                    None,
+                    Some(&db_name),
+                    sql,
+                    "BLOCKED",
+                    vec!["PROD_EXPLAIN_ANALYZE_BLOCKED".to_string()],
+                    msg.clone(),
+                    started,
+                    0,
+                );
+                return tool_err_state(
+                    state,
+                    json!({
+                        "blocked": true,
+                        "ruleIds": ["PROD_EXPLAIN_ANALYZE_BLOCKED"],
+                        "message": msg
+                    }),
+                );
+            }
+            match crate::datagrip_power::explain_visual_plan(
+                state,
+                profile.id.clone(),
+                db_name.clone(),
+                sql.to_string(),
+                analyze,
+            )
+            .await
+            {
+                Ok(plan) => {
+                    let node_cnt = plan.nodes.len();
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&profile),
+                        None,
+                        Some(&db_name),
+                        sql,
+                        "ALLOWED",
+                        Vec::new(),
+                        format!("可视化执行计划解析完成（共 {node_cnt} 个算子节点）"),
+                        started,
+                        node_cnt,
+                    );
+                    tool_ok_isolated(
+                        state,
+                        serde_json::to_value(plan).unwrap_or_else(|_| json!({})),
+                        started,
+                    )
+                }
+                Err(err) => {
+                    let safe_err = state.redactor.redact_text(&err);
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&profile),
+                        None,
+                        Some(&db_name),
+                        sql,
+                        "ERROR",
+                        Vec::new(),
+                        safe_err.clone(),
+                        started,
+                        0,
+                    );
+                    tool_err_state(state, json!({ "error": safe_err }))
+                }
+            }
+        }
+        "advise_sql_indexes" => {
+            let conn_id = match req_str_arg_any(&args, &["connectionId", "connection_id"]) {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let sql = match req_str_arg(&args, "sql") {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let profile = match resolve_authorized_profile(state, conn_id, &policy) {
+                Ok(p) => p,
+                Err((blocked, rule_ids, msg)) => {
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        None,
+                        Some(conn_id),
+                        None,
+                        sql,
+                        if blocked { "BLOCKED" } else { "ERROR" },
+                        rule_ids.clone(),
+                        msg.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(
+                        state,
+                        json!({ "blocked": blocked, "ruleIds": rule_ids, "message": msg }),
+                    );
+                }
+            };
+            let db_name = opt_str_arg_any(&args, &["database", "dbName", "db_name"])
+                .unwrap_or_else(|| default_db_for_mcp_profile(&profile));
+            let ast_check = analyze_sql(sql, &profile.db_type);
+            if ast_check.statements.len() != 1
+                || !matches!(ast_check.overall_kind, SqlAccessKind::ReadOnly)
+            {
+                let msg = "advise_sql_indexes 仅支持分析单条只读查询语句".to_string();
+                log_tool_audit(
+                    state,
+                    transport,
+                    tool_name,
+                    Some(&profile),
+                    None,
+                    Some(&db_name),
+                    sql,
+                    "BLOCKED",
+                    vec!["READONLY_TOOL_WRITE_DENIED".to_string()],
+                    msg.clone(),
+                    started,
+                    0,
+                );
+                return tool_err_state(
+                    state,
+                    json!({
+                        "blocked": true,
+                        "ruleIds": ["READONLY_TOOL_WRITE_DENIED"],
+                        "message": msg
+                    }),
+                );
+            }
+            match crate::studio_power::advise_sql_indexes(
+                state,
+                profile.id.clone(),
+                db_name.clone(),
+                sql.to_string(),
+            )
+            .await
+            {
+                Ok(advice) => {
+                    let cnt = advice.items.len();
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&profile),
+                        None,
+                        Some(&db_name),
+                        sql,
+                        "ALLOWED",
+                        Vec::new(),
+                        format!("索引顾问分析完成（生成 {cnt} 条建议）"),
+                        started,
+                        cnt,
+                    );
+                    tool_ok_isolated(
+                        state,
+                        serde_json::to_value(advice).unwrap_or_else(|_| json!({})),
+                        started,
+                    )
+                }
+                Err(err) => {
+                    let safe_err = state.redactor.redact_text(&err);
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&profile),
+                        None,
+                        Some(&db_name),
+                        sql,
+                        "ERROR",
+                        Vec::new(),
+                        safe_err.clone(),
+                        started,
+                        0,
+                    );
+                    tool_err_state(state, json!({ "error": safe_err }))
+                }
+            }
+        }
+        "find_object_usages" => {
+            let conn_id = match req_str_arg_any(&args, &["connectionId", "connection_id"]) {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let target_name = match req_str_arg_any(
+                &args,
+                &["targetName", "target_name", "objectName", "object_name"],
+            ) {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let parent_table = opt_str_arg_any(&args, &["parentTable", "parent_table"]);
+            if !policy.operations.allow_metadata {
+                let msg = "当前 MCP 策略未开启元数据浏览权限（find_object_usages）".to_string();
+                log_tool_audit(
+                    state,
+                    transport,
+                    tool_name,
+                    None,
+                    Some(conn_id),
+                    None,
+                    &format!("find_object_usages({target_name})"),
+                    "BLOCKED",
+                    vec!["OPERATION_METADATA_DENIED".to_string()],
+                    msg.clone(),
+                    started,
+                    0,
+                );
+                return tool_err_state(
+                    state,
+                    json!({ "blocked": true, "ruleIds": ["OPERATION_METADATA_DENIED"], "message": msg }),
+                );
+            }
+            let profile = match resolve_authorized_profile(state, conn_id, &policy) {
+                Ok(p) => p,
+                Err((blocked, rule_ids, msg)) => {
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        None,
+                        Some(conn_id),
+                        None,
+                        &format!("find_object_usages({target_name})"),
+                        if blocked { "BLOCKED" } else { "ERROR" },
+                        rule_ids.clone(),
+                        msg.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(
+                        state,
+                        json!({ "blocked": blocked, "ruleIds": rule_ids, "message": msg }),
+                    );
+                }
+            };
+            let db_name = opt_str_arg_any(&args, &["database", "dbName", "db_name"])
+                .unwrap_or_else(|| default_db_for_mcp_profile(&profile));
+            // Never pass arbitrary workspace_dir from MCP callers (strictly database metadata only).
+            match crate::datagrip_power::find_database_object_usages(
+                state,
+                profile.id.clone(),
+                db_name.clone(),
+                target_name.to_string(),
+                parent_table.clone(),
+                None,
+            )
+            .await
+            {
+                Ok(usages) => {
+                    let cnt = usages.len();
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&profile),
+                        None,
+                        Some(&db_name),
+                        &format!("find_object_usages({db_name}.{target_name})"),
+                        "ALLOWED",
+                        Vec::new(),
+                        format!("影响面排查完成（命中 {cnt} 处数据库对象依赖）"),
+                        started,
+                        cnt,
+                    );
+                    tool_ok_isolated(
+                        state,
+                        json!({
+                            "connectionId": profile.id,
+                            "database": db_name,
+                            "targetName": target_name,
+                            "parentTable": parent_table,
+                            "totalUsages": cnt,
+                            "usages": usages
+                        }),
+                        started,
+                    )
+                }
+                Err(err) => {
+                    let safe_err = state.redactor.redact_text(&err);
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&profile),
+                        None,
+                        Some(&db_name),
+                        &format!("find_object_usages({db_name}.{target_name})"),
+                        "ERROR",
+                        Vec::new(),
+                        safe_err.clone(),
+                        started,
+                        0,
+                    );
+                    tool_err_state(state, json!({ "error": safe_err }))
+                }
+            }
+        }
+        "compare_table_schemas" => {
+            let src_conn_id =
+                match req_str_arg_any(&args, &["sourceConnectionId", "source_connection_id"]) {
+                    Ok(v) => v,
+                    Err(e) => return tool_err_state(state, json!({ "error": e })),
+                };
+            let src_table = match req_str_arg_any(&args, &["sourceTable", "source_table"]) {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            let tgt_conn_id =
+                match req_str_arg_any(&args, &["targetConnectionId", "target_connection_id"]) {
+                    Ok(v) => v,
+                    Err(e) => return tool_err_state(state, json!({ "error": e })),
+                };
+            let tgt_table = match req_str_arg_any(&args, &["targetTable", "target_table"]) {
+                Ok(v) => v,
+                Err(e) => return tool_err_state(state, json!({ "error": e })),
+            };
+            if !policy.operations.allow_metadata {
+                let msg = "当前 MCP 策略未开启元数据浏览权限（compare_table_schemas）".to_string();
+                log_tool_audit(
+                    state,
+                    transport,
+                    tool_name,
+                    None,
+                    Some(src_conn_id),
+                    None,
+                    &format!("compare_table_schemas({src_table} vs {tgt_table})"),
+                    "BLOCKED",
+                    vec!["OPERATION_METADATA_DENIED".to_string()],
+                    msg.clone(),
+                    started,
+                    0,
+                );
+                return tool_err_state(
+                    state,
+                    json!({ "blocked": true, "ruleIds": ["OPERATION_METADATA_DENIED"], "message": msg }),
+                );
+            }
+            let src_profile = match resolve_authorized_profile(state, src_conn_id, &policy) {
+                Ok(p) => p,
+                Err((blocked, rule_ids, msg)) => {
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        None,
+                        Some(src_conn_id),
+                        None,
+                        &format!("compare_table_schemas({src_table} vs {tgt_table})"),
+                        if blocked { "BLOCKED" } else { "ERROR" },
+                        rule_ids.clone(),
+                        msg.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(
+                        state,
+                        json!({ "blocked": blocked, "ruleIds": rule_ids, "message": msg }),
+                    );
+                }
+            };
+            let tgt_profile = match resolve_authorized_profile(state, tgt_conn_id, &policy) {
+                Ok(p) => p,
+                Err((blocked, rule_ids, msg)) => {
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        None,
+                        Some(tgt_conn_id),
+                        None,
+                        &format!("compare_table_schemas({src_table} vs {tgt_table})"),
+                        if blocked { "BLOCKED" } else { "ERROR" },
+                        rule_ids.clone(),
+                        msg.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(
+                        state,
+                        json!({ "blocked": blocked, "ruleIds": rule_ids, "message": msg }),
+                    );
+                }
+            };
+            let src_db = opt_str_arg_any(
+                &args,
+                &["sourceDatabase", "source_database", "sourceDb", "source_db"],
+            )
+            .unwrap_or_else(|| default_db_for_mcp_profile(&src_profile));
+            let tgt_db = opt_str_arg_any(
+                &args,
+                &["targetDatabase", "target_database", "targetDb", "target_db"],
+            )
+            .unwrap_or_else(|| default_db_for_mcp_profile(&tgt_profile));
+
+            let src_cols = match commands::list_columns_cmd(
+                state,
+                src_profile.id.clone(),
+                src_db.clone(),
+                src_table.to_string(),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let safe_err = state.redactor.redact_text(&err);
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&src_profile),
+                        None,
+                        Some(&src_db),
+                        &format!("compare_table_schemas({src_table} vs {tgt_table})"),
+                        "ERROR",
+                        Vec::new(),
+                        safe_err.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(state, json!({ "error": safe_err }));
+                }
+            };
+            let src_idxs = commands::list_indexes_cmd(
+                state,
+                src_profile.id.clone(),
+                src_db.clone(),
+                src_table.to_string(),
+            )
+            .await
+            .unwrap_or_default();
+
+            let tgt_cols = match commands::list_columns_cmd(
+                state,
+                tgt_profile.id.clone(),
+                tgt_db.clone(),
+                tgt_table.to_string(),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let safe_err = state.redactor.redact_text(&err);
+                    log_tool_audit(
+                        state,
+                        transport,
+                        tool_name,
+                        Some(&tgt_profile),
+                        None,
+                        Some(&tgt_db),
+                        &format!("compare_table_schemas({src_table} vs {tgt_table})"),
+                        "ERROR",
+                        Vec::new(),
+                        safe_err.clone(),
+                        started,
+                        0,
+                    );
+                    return tool_err_state(state, json!({ "error": safe_err }));
+                }
+            };
+            let tgt_idxs = commands::list_indexes_cmd(
+                state,
+                tgt_profile.id.clone(),
+                tgt_db.clone(),
+                tgt_table.to_string(),
+            )
+            .await
+            .unwrap_or_default();
+
+            let src_info = pacer_mcp::SafeConnectionInfo {
+                connection_id: src_profile.id.clone(),
+                name: src_profile.name.clone(),
+                dialect: src_profile.db_type.as_pacer_db_type().to_string(),
+                env: src_profile.env.as_str().to_string(),
+                readonly_mode: is_profile_read_only(&src_profile),
+                policy_summary: format!("env={}", src_profile.env.as_str()),
+            };
+            let tgt_info = pacer_mcp::SafeConnectionInfo {
+                connection_id: tgt_profile.id.clone(),
+                name: tgt_profile.name.clone(),
+                dialect: tgt_profile.db_type.as_pacer_db_type().to_string(),
+                env: tgt_profile.env.as_str().to_string(),
+                readonly_mode: is_profile_read_only(&tgt_profile),
+                policy_summary: format!("env={}", tgt_profile.env.as_str()),
+            };
+            let diff = pacer_mcp::diff_table_schema_values(
+                &src_info,
+                &src_db,
+                src_table,
+                &json!({ "columns": src_cols, "indexes": src_idxs }),
+                &tgt_info,
+                &tgt_db,
+                tgt_table,
+                &json!({ "columns": tgt_cols, "indexes": tgt_idxs }),
+            );
+            log_tool_audit(
+                state,
+                transport,
+                tool_name,
+                Some(&src_profile),
+                None,
+                Some(&src_db),
+                &format!("compare_table_schemas({src_db}.{src_table} vs {tgt_db}.{tgt_table})"),
+                "ALLOWED",
+                Vec::new(),
+                diff.get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("结构对比完成")
+                    .to_string(),
+                started,
+                0,
+            );
+            tool_ok_isolated(state, diff, started)
+        }
         "inspect_schema" | "sample_rows" | "explain_query" | "trigger_export" => {
             pacer_mcp::dispatch_tool_call(state.as_ref(), transport, tool_name, args).await
         }
@@ -3210,7 +4106,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list_resp["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), MCP_TOOL_COUNT);
 
         // 4. tools/call -> list_connections + execute_query against real Demo SQLite.
         let conns_resp: Value = http
@@ -3437,6 +4333,246 @@ mod tests {
         let check_val: Value = serde_json::from_str(check_text).unwrap();
         assert_eq!(check_val["allowed"], json!(false));
         assert!(check_text.contains("TAUTOLOGY_WHERE"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_server_four_new_tools_ddl_resource_prompts_and_managed_lock() {
+        let (dir, state, profile) = setup_state_with_demo_sqlite().await;
+
+        // Add an enterprise PacerManaged connection to verify allow_local_mcp blocking
+        let managed = ConnectionProfile {
+            id: "managed-lock-test".to_string(),
+            project_id: None,
+            source_uuid: None,
+            name: "企业受管核心库".to_string(),
+            db_type: DbEngineType::MySql,
+            env: EnvLevel::Prod,
+            color: None,
+            comment: None,
+            tags: Vec::new(),
+            resource_groups: Vec::new(),
+            capabilities: pacer_core::CapabilityFlags::default(),
+            mode: ConnectionMode::PacerManaged {
+                workspace_url: "https://pacer.internal".to_string(),
+                instance_id: 77,
+                env: EnvLevel::Prod,
+            },
+            fingerprint: pacer_core::ConnectionFingerprint {
+                db_type: DbEngineType::MySql,
+                host: Some("db.internal".to_string()),
+                port: Some(3306),
+                database: Some("core".to_string()),
+            },
+        };
+        state.connections.write().unwrap().push(managed);
+
+        // 1. explain_visual_plan on Demo SQLite
+        let vp_resp = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "explain_visual_plan",
+                    "arguments": {
+                        "connectionId": profile.id,
+                        "database": "main",
+                        "sql": "SELECT id, full_name FROM customers WHERE id > 1"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(vp_resp["result"]["isError"], json!(false));
+        let vp_text = vp_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(vp_text.contains("\"untrusted_data\": true"));
+        assert!(vp_text.contains("\"nodes\""));
+
+        // 2. advise_sql_indexes on Demo SQLite
+        let idx_resp = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "advise_sql_indexes",
+                    "arguments": {
+                        "connectionId": profile.id,
+                        "database": "main",
+                        "sql": "SELECT * FROM orders WHERE customer_id = 1 AND status = 'PAID'"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(idx_resp["result"]["isError"], json!(false));
+        let idx_text = idx_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(idx_text.contains("\"untrusted_data\": true"));
+        assert!(idx_text.contains("\"analyzedTables\""));
+
+        // 3. find_object_usages on Demo SQLite
+        let usage_resp = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "find_object_usages",
+                    "arguments": {
+                        "connectionId": profile.id,
+                        "database": "main",
+                        "targetName": "customers"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage_resp["result"]["isError"], json!(false));
+        let usage_text = usage_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(usage_text.contains("\"untrusted_data\": true"));
+        assert!(usage_text.contains("\"usages\""));
+
+        // 4. compare_table_schemas across two tables in Demo SQLite
+        let cmp_resp = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "compare_table_schemas",
+                    "arguments": {
+                        "sourceConnectionId": profile.id,
+                        "sourceDatabase": "main",
+                        "sourceTable": "customers",
+                        "targetConnectionId": profile.id,
+                        "targetDatabase": "main",
+                        "targetTable": "orders"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp_resp["result"]["isError"], json!(false));
+        let cmp_text = cmp_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(cmp_text.contains("\"isIdentical\": false"));
+
+        // 5. resources/read for `pacer://connection/{id}/table/main/customers/ddl`
+        let ddl_uri = format!("pacer://connection/{}/table/main/customers/ddl", profile.id);
+        let ddl_resp = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "resources/read",
+                "params": { "uri": ddl_uri }
+            }),
+        )
+        .await
+        .unwrap();
+        let ddl_text = ddl_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(ddl_text.contains("CREATE TABLE"));
+        assert_eq!(
+            ddl_resp["result"]["contents"][0]["_meta"]["untrusted_data"],
+            json!(true)
+        );
+
+        // 6. Enterprise managed connection blocked on BOTH DDL resource & new tools
+        let blocked_ddl = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "resources/read",
+                "params": { "uri": "pacer://connection/managed-lock-test/table/core/users/ddl" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_ddl["error"]["code"], json!(-32003));
+
+        let blocked_cmp = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 107,
+                "method": "tools/call",
+                "params": {
+                    "name": "compare_table_schemas",
+                    "arguments": {
+                        "sourceConnectionId": profile.id,
+                        "sourceTable": "customers",
+                        "targetConnectionId": "managed-lock-test",
+                        "targetTable": "users"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked_cmp["result"]["isError"], json!(true));
+        assert!(blocked_cmp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("MANAGED_CONNECTION_MCP_BLOCKED"));
+
+        // 7. prompts/list & prompts/get include the 3 new standard workflow prompts
+        let plist = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({ "jsonrpc": "2.0", "id": 108, "method": "prompts/list" }),
+        )
+        .await
+        .unwrap();
+        let pnames: Vec<&str> = plist["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(pnames.contains(&"slow_sql_tuning"));
+        assert!(pnames.contains(&"safe_ddl_migration"));
+        assert!(pnames.contains(&"data_quality_audit"));
+
+        let pget = handle_jsonrpc_payload(
+            &state,
+            "test",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 109,
+                "method": "prompts/get",
+                "params": {
+                    "name": "safe_ddl_migration",
+                    "arguments": {
+                        "connection_id": profile.id,
+                        "database": "main",
+                        "table": "customers"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let ptxt = pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(ptxt.contains("find_object_usages"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

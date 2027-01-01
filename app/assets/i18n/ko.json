@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "스마트 인덱스 진단",
   "oncallCopyDdl": "DDL 복사",
   "oncallQuickAction": "긴급 운영 / 세션 종료",
-  "oncallBlockingTag": "차단 / 잠금 대기"
+  "oncallBlockingTag": "차단 / 잠금 대기",
+  "navGovernance": "거버넌스",
+  "govGuardTitle": "모바일 거버넌스 및 비상 콘솔",
+  "govGuardSubtitle": "권한·내보내기 승인 · 마스킹 단건 조회 · 상태 점검 및 드리프트 경보",
+  "govTabApprovals": "권한·출력 승인",
+  "govTabLookup": "마스킹 조회",
+  "govTabInspection": "점검 및 드리프트",
+  "govQueryAccessSection": "임시 쿼리 권한 신청",
+  "govDataExportSection": "비동기 데이터 내보내기 요청",
+  "govLookupExecute": "마스킹 단건 조회 실행 (LIMIT <= 20)",
+  "govMaskedBadge": "마스킹됨",
+  "govTriggerInspection": "실시간 점검 실행",
+  "govInspectionReports": "인스턴스 상태 점수 보고서",
+  "govDriftAlerts": "스키마 드리프트 경보",
+  "govOutOfBandBadge": "비인가 스키마 변경"
 }

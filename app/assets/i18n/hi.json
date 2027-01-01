@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "स्मार्ट इंडेक्स निदान",
   "oncallCopyDdl": "DDL कॉपी करें",
   "oncallQuickAction": "आपातकालीन संचालन / सत्र समाप्त",
-  "oncallBlockingTag": "अवरुद्ध / लॉक प्रतीक्षा"
+  "oncallBlockingTag": "अवरुद्ध / लॉक प्रतीक्षा",
+  "navGovernance": "शासन",
+  "govGuardTitle": "मोबाइल शासन और आपातकालीन कंसोल",
+  "govGuardSubtitle": "पहुंच व निर्यात अनुमोदन · मास्क बिंदु खोज · स्वास्थ्य व ड्रिफ्ट अलर्ट",
+  "govTabApprovals": "अनुमोदन",
+  "govTabLookup": "मास्क खोज",
+  "govTabInspection": "स्वास्थ्य व ड्रिफ्ट",
+  "govQueryAccessSection": "अस्थायी क्वेरी पहुंच अनुरोध",
+  "govDataExportSection": "असिंक डेटा निर्यात कार्य",
+  "govLookupExecute": "मास्क खोज चलाएँ (LIMIT <= 20)",
+  "govMaskedBadge": "मास्क किया गया",
+  "govTriggerInspection": "लाइव निरीक्षण चलाएँ",
+  "govInspectionReports": "इंस्टेंस स्वास्थ्य रिपोर्ट",
+  "govDriftAlerts": "स्कीमा ड्रिफ्ट अलर्ट",
+  "govOutOfBandBadge": "अनधिकृत स्कीमा बदलाव"
 }

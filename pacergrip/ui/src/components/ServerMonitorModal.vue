@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
+  analyzeLockBlockingTree,
   executeSql,
   getPacerManagedInfo,
   isNativeRuntime,
@@ -9,13 +10,14 @@ import {
   parsePacerError,
   serverMonitorSnapshot,
   type ConnectionProfile,
+  type LockBlockingAnalysisDto,
   type ServerLockWaitDto,
   type ServerMonitorSnapshotDto,
   type ServerVariableDto,
 } from '../api/ipc';
 import { getEngineDisplayName, isConnectionProfileReadOnly } from '../utils/sqlTools';
 
-type MonitorTab = 'sessions' | 'trends' | 'locks' | 'variables';
+type MonitorTab = 'sessions' | 'trends' | 'locks' | 'blocking-tree' | 'variables';
 
 const MAX_TREND_SAMPLES = 60;
 
@@ -50,6 +52,25 @@ const activeRedisTab = ref<'clients' | 'slowlog'>('clients');
 
 const trendHistory = ref<ServerMonitorSnapshotDto[]>([]);
 const latestSnapshot = ref<ServerMonitorSnapshotDto | null>(null);
+
+// Flagship #6: Indented Lock Blocking Tree & Deadlock Replay
+const blockingAnalysis = ref<LockBlockingAnalysisDto | null>(null);
+const blockingLoading = ref(false);
+const blockingError = ref('');
+
+async function loadBlockingTreeAnalysis() {
+  const prof = props.profile;
+  if (!prof || !isNativeRuntime()) return;
+  blockingLoading.value = true;
+  blockingError.value = '';
+  try {
+    blockingAnalysis.value = await analyzeLockBlockingTree(prof.id);
+  } catch (err) {
+    blockingError.value = `分析锁等待阻塞树与死锁日志失败：${String(err)}`;
+  } finally {
+    blockingLoading.value = false;
+  }
+}
 
 let timerHandle: number | null = null;
 let refreshInFlight = false;
@@ -288,6 +309,9 @@ async function refreshMonitor(silent = false) {
       errorMsg.value = `暂不支持对 ${getEngineDisplayName(engineKey())} 执行自动化服务器监控探测。`;
     }
     await snapTask;
+    if (activeTab.value === 'blocking-tree') {
+      await loadBlockingTreeAnalysis();
+    }
     lastRefreshedAt.value = new Date().toLocaleTimeString();
   } catch (err) {
     errorMsg.value = String(err);
@@ -542,10 +566,18 @@ watch(
   () => {
     trendHistory.value = [];
     latestSnapshot.value = null;
+    blockingAnalysis.value = null;
+    blockingError.value = '';
     snapshotNotice.value = '';
     varCategoryFilter.value = 'ALL';
   },
 );
+
+watch(activeTab, (tab) => {
+  if (tab === 'blocking-tree' && props.visible && props.profile) {
+    void loadBlockingTreeAnalysis();
+  }
+});
 
 watch(
   () => [props.visible, props.profile?.id],
@@ -628,6 +660,20 @@ watch(
           >
             锁等待与阻塞链
             <span v-if="lockWaits.length > 0" class="sm-alert-badge">{{ lockWaits.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="sm-tab-btn"
+            :class="{ active: activeTab === 'blocking-tree' }"
+            @click="activeTab = 'blocking-tree'"
+          >
+            锁等待阻塞树与死锁复盘
+            <span
+              v-if="(blockingAnalysis?.rootBlockerCount ?? 0) > 0 || (blockingAnalysis?.deadlocks?.length ?? 0) > 0"
+              class="sm-alert-badge"
+            >
+              {{ (blockingAnalysis?.rootBlockerCount ?? 0) + (blockingAnalysis?.deadlocks?.length ?? 0) }}
+            </span>
           </button>
           <button
             type="button"
@@ -858,6 +904,115 @@ watch(
               </div>
             </div>
           </div>
+        </div>
+      </template>
+
+      <!-- TAB 3.5: LOCK BLOCKING TOPOLOGY TREE & DEADLOCK REPLAY -->
+      <template v-else-if="activeTab === 'blocking-tree'">
+        <div class="sm-var-toolbar" style="justify-content: space-between">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span v-if="blockingAnalysis" class="pill pill-neutral">{{ blockingAnalysis.engine }}</span>
+            <span v-if="blockingAnalysis" class="pill" :class="blockingAnalysis.rootBlockerCount > 0 ? 'pill-prod' : 'pill-dev'">
+              Root Blocker: {{ blockingAnalysis.rootBlockerCount }}
+            </span>
+            <span v-if="blockingAnalysis" class="pill" :class="blockingAnalysis.totalBlockedCount > 0 ? 'pill-test' : 'pill-neutral'">
+              被阻塞会话: {{ blockingAnalysis.totalBlockedCount }}
+            </span>
+            <span v-if="blockingAnalysis" class="pill" :class="blockingAnalysis.deadlocks.length > 0 ? 'pill-prod' : 'pill-neutral'">
+              近期死锁环路: {{ blockingAnalysis.deadlocks.length }}
+            </span>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" :disabled="blockingLoading" @click="loadBlockingTreeAnalysis">
+            {{ blockingLoading ? '正在分析阻塞树...' : '重新扫描锁树与死锁' }}
+          </button>
+        </div>
+
+        <div v-if="blockingError" class="status-banner-error" style="margin-bottom: 8px">
+          {{ blockingError }}
+        </div>
+
+        <div v-if="blockingAnalysis" class="sm-blocking-scroll">
+          <div v-if="blockingAnalysis.summary" class="sm-notice-bar" style="color: var(--text-primary); background: var(--bg-editor); border: 1px solid var(--border-subtle)">
+            {{ blockingAnalysis.summary }}
+          </div>
+
+          <!-- Indented Lock Blocking Tree -->
+          <div class="sm-block-section-title">锁等待拓扑树（按层级缩进定位源头持锁会话）</div>
+          <div v-if="blockingAnalysis.nodes.length === 0" class="sm-empty-panel" style="padding: 20px">
+            当前无活跃锁等待阻塞树节点，事务并发畅通。
+          </div>
+          <div v-else class="sm-tree-list">
+            <div
+              v-for="(node, idx) in blockingAnalysis.nodes"
+              :key="`${node.sessionId}-${idx}`"
+              class="sm-tree-node"
+              :class="{ 'is-root': node.isRootBlocker }"
+              :style="{ marginLeft: `${Math.min(6, Math.max(0, node.depth)) * 22}px` }"
+            >
+              <div class="sm-tree-node-head">
+                <span v-if="node.depth > 0" class="sm-tree-branch mono">└─</span>
+                <span v-if="node.isRootBlocker" class="sm-root-blocker-badge">Root Blocker</span>
+                <strong class="mono">会话 #{{ node.sessionId }}</strong>
+                <span v-if="node.blockingSessionId" class="sm-muted mono">← 被 #{{ node.blockingSessionId }} 阻塞</span>
+                <span v-if="node.downstreamBlockedCount > 0" class="pill pill-prod">
+                  连带阻塞 {{ node.downstreamBlockedCount }} 个会话
+                </span>
+                <span v-if="node.waitSeconds > 0" class="pill pill-test">等待 {{ node.waitSeconds }}s</span>
+                <span v-if="node.userName || node.dbName" class="sm-muted">
+                  {{ node.userName || '-' }}<template v-if="node.dbName"> @ {{ node.dbName }}</template>
+                </span>
+                <span v-if="node.waitEvent || node.state" class="pill pill-neutral">
+                  {{ node.waitEvent || node.state }}
+                </span>
+                <button
+                  v-if="node.isRootBlocker"
+                  type="button"
+                  class="btn btn-sm sm-kill-btn"
+                  style="margin-left: auto"
+                  :disabled="busy || isReadOnlyProfile()"
+                  @click="killSessionById(node.sessionId)"
+                >
+                  强杀源头 #{{ node.sessionId }}
+                </button>
+              </div>
+              <pre class="sm-tree-sql">{{ node.sqlPreview || '(事务空闲持有未提交锁)' }}</pre>
+            </div>
+          </div>
+
+          <!-- Recent Deadlock Cycles Replay -->
+          <div class="sm-block-section-title" style="margin-top: 12px">最近死锁事务环路复盘 ({{ blockingAnalysis.deadlocks.length }})</div>
+          <div v-if="blockingAnalysis.deadlocks.length === 0" class="sm-empty-panel" style="padding: 18px">
+            未在实例最近死锁日志中发现死锁环路记录。
+          </div>
+          <div v-else class="sm-deadlock-list">
+            <div v-for="(cycle, cIdx) in blockingAnalysis.deadlocks" :key="cIdx" class="sm-deadlock-card">
+              <div class="sm-deadlock-head">
+                <strong>死锁环路 #{{ cIdx + 1 }}</strong>
+                <span v-if="cycle.detectedAt" class="sm-muted mono">{{ cycle.detectedAt }}</span>
+                <span class="sm-muted">{{ cycle.summary }}</span>
+              </div>
+              <div class="sm-deadlock-tx-grid">
+                <div
+                  v-for="(tx, tIdx) in cycle.transactions"
+                  :key="`${tx.txId}-${tIdx}`"
+                  class="sm-deadlock-tx"
+                  :class="{ victim: tx.isVictim }"
+                >
+                  <div class="sm-deadlock-tx-head">
+                    <strong class="mono">事务 {{ tx.txId }}</strong>
+                    <span v-if="tx.threadId" class="sm-muted mono">Thread #{{ tx.threadId }}</span>
+                    <span v-if="tx.isVictim" class="pill pill-prod">死锁牺牲回滚 (Victim)</span>
+                    <span v-else class="pill pill-test">持锁竞争方</span>
+                  </div>
+                  <div class="sm-muted" style="margin: 4px 0">{{ tx.lockDetail }}</div>
+                  <pre class="sm-tree-sql">{{ tx.sqlText || '(无 SQL 文本)' }}</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div v-else-if="!blockingLoading" class="sm-empty-panel">
+          点击右上角「重新扫描锁树与死锁」执行实例阻塞拓扑树与近期死锁环路分析。
         </div>
       </template>
 
@@ -1245,6 +1400,121 @@ watch(
 
 .mono {
   font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.sm-blocking-scroll {
+  max-height: 430px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sm-block-section-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.sm-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-tree-node {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-editor);
+}
+
+.sm-tree-node.is-root {
+  border-color: var(--prod);
+  background: color-mix(in srgb, var(--prod) 7%, var(--bg-editor));
+}
+
+.sm-tree-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  margin-bottom: 5px;
+}
+
+.sm-tree-branch {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.sm-root-blocker-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--prod);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.sm-tree-sql {
+  margin: 0;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.sm-deadlock-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sm-deadlock-card {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-editor);
+}
+
+.sm-deadlock-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  margin-bottom: 7px;
+}
+
+.sm-deadlock-tx-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.sm-deadlock-tx {
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.sm-deadlock-tx.victim {
+  border-color: var(--prod);
+}
+
+.sm-deadlock-tx-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 11.5px;
 }
 

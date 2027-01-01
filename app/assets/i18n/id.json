@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Diagnosis Indeks Cerdas",
   "oncallCopyDdl": "Salin DDL",
   "oncallQuickAction": "Darurat / Hentikan Sesi",
-  "oncallBlockingTag": "Terblokir / Tunggu Kunci"
+  "oncallBlockingTag": "Terblokir / Tunggu Kunci",
+  "navGovernance": "Tata Kelola",
+  "govGuardTitle": "Konsol Tata Kelola & Darurat",
+  "govGuardSubtitle": "Persetujuan akses & ekspor · Pencarian tersamar · Kesehatan & drift",
+  "govTabApprovals": "Persetujuan",
+  "govTabLookup": "Cari Tersamar",
+  "govTabInspection": "Kesehatan & Drift",
+  "govQueryAccessSection": "Permintaan Akses Kueri Sementara",
+  "govDataExportSection": "Tugas Ekspor Data Asinkron",
+  "govLookupExecute": "Jalankan Pencarian Tersamar (LIMIT <= 20)",
+  "govMaskedBadge": "Disamarkan",
+  "govTriggerInspection": "Jalankan Inspeksi Langsung",
+  "govInspectionReports": "Laporan Skor Kesehatan Instans",
+  "govDriftAlerts": "Peringatan Perubahan Skema",
+  "govOutOfBandBadge": "Perubahan Tidak Sah"
 }

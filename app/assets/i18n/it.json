@@ -61,5 +61,19 @@
   "oncallDiagnoseIndex": "Diagnosi indici",
   "oncallCopyDdl": "Copia DDL",
   "oncallQuickAction": "Emergenza / Termina sessioni",
-  "oncallBlockingTag": "Bloccato / Lock"
+  "oncallBlockingTag": "Bloccato / Lock",
+  "navGovernance": "Governance",
+  "govGuardTitle": "Console Governance ed Emergenza",
+  "govGuardSubtitle": "Approvazioni accessi & export · Ricerca mascherata · Salute & drift",
+  "govTabApprovals": "Approvazioni",
+  "govTabLookup": "Ricerca mascherata",
+  "govTabInspection": "Salute e Drift",
+  "govQueryAccessSection": "Richieste accesso query temporaneo",
+  "govDataExportSection": "Attività di esportazione dati",
+  "govLookupExecute": "Esegui ricerca mascherata (LIMIT <= 20)",
+  "govMaskedBadge": "Mascherato",
+  "govTriggerInspection": "Avvia ispezione live",
+  "govInspectionReports": "Report salute istanze",
+  "govDriftAlerts": "Avvisi drift dello schema",
+  "govOutOfBandBadge": "Drift non autorizzato"
 }

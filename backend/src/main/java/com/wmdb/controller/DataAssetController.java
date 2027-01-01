@@ -1,37 +1,57 @@
 package com.wmdb.controller;
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import com.wmdb.common.Result;
+import com.wmdb.model.SysUser;
+import com.wmdb.security.PrivilegeGuard;
 import com.wmdb.service.DataAssetService;
+import com.wmdb.service.DbInstanceService;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.List;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 数据资产控制器
- *
- * @author wm
+ * 数据资产与表级血缘图谱控制器
  */
-/* 预览功能：当前返回的是演示数据，默认不对外暴露。设置 wmdb.preview-features.enabled=true 才会注册这些接口。 */
-@ConditionalOnProperty(name = "wmdb.preview-features.enabled", havingValue = "true")
 @RestController
 @RequestMapping("/api/v1/asset")
 public class DataAssetController {
 
     private final DataAssetService dataAssetService;
+    private final PrivilegeGuard privilegeGuard;
+    private final DbInstanceService dbInstanceService;
 
-    public DataAssetController(DataAssetService dataAssetService) {
+    public DataAssetController(DataAssetService dataAssetService,
+                               PrivilegeGuard privilegeGuard,
+                               DbInstanceService dbInstanceService) {
         this.dataAssetService = dataAssetService;
+        this.privilegeGuard = privilegeGuard;
+        this.dbInstanceService = dbInstanceService;
     }
 
     @GetMapping("/overview")
     public Result<Map<String, Object>> getOverview() {
-        return Result.success(dataAssetService.getAssetOverview());
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(dataAssetService.getAssetOverview(user));
     }
 
     @GetMapping("/lineage")
-    public Result<List<Map<String, String>>> getLineage(@RequestParam("tableName") String tableName) {
-        return Result.success(dataAssetService.analyzeDataLineage(tableName));
+    public Result<Map<String, Object>> getLineage(
+            @RequestParam(value = "instanceId", required = false) Long instanceId,
+            @RequestParam(value = "dbName", required = false) String dbName,
+            @RequestParam(value = "tableName", required = false) String tableName) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        if (instanceId != null) {
+            dbInstanceService.requireInstanceAccess(instanceId, user);
+            return Result.success(dataAssetService.getLineage(user, instanceId, dbName, tableName));
+        }
+        Map<String, Object> empty = new LinkedHashMap<>();
+        empty.put("nodes", Collections.emptyList());
+        empty.put("edges", Collections.emptyList());
+        empty.put("items", dataAssetService.analyzeDataLineage(tableName));
+        empty.put("probeStatus", "INSTANCE_REQUIRED");
+        empty.put("probeMessage", "请选择目标数据库实例与库名以加载表级血缘图谱");
+        return Result.success(empty);
     }
 }
