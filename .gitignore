@@ -65,3 +65,4 @@ key.properties
 local.properties
 .flutter-plugins
 .flutter-plugins-dependencies
+!pacergrip/crates/pacer-drivers/src/PacerJdbcBridge.jar
