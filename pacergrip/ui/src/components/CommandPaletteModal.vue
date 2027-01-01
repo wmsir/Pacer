@@ -197,22 +197,47 @@ export function scoreCommandPaletteAction(action: CommandPaletteAction, rawQuery
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
+import {
+  scoreCamelSnakeFuzzy,
+  type SearchEverywhereFileItem,
+  type SearchEverywhereScope,
+  type SearchEverywhereSymbolItem,
+} from '../utils/datagripWorkbenchTools';
 
 const RECENT_STORAGE_KEY = 'pacer_command_palette_recent_v1';
 const MAX_RECENT = 8;
+const MAX_SYMBOL_ITEMS_PER_QUERY = 80;
 
 const props = defineProps<{
   visible: boolean;
   actions: CommandPaletteAction[];
+  symbols?: SearchEverywhereSymbolItem[];
+  files?: SearchEverywhereFileItem[];
+  initialScope?: SearchEverywhereScope;
   placeholder?: string;
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'execute', actionId: string): void;
+  (
+    e: 'select-symbol',
+    payload: { item: SearchEverywhereSymbolItem; intent: 'open-data' | 'view-ddl' },
+  ): void;
+  (e: 'select-file', item: SearchEverywhereFileItem): void;
 }>();
 
+const SCOPE_TABS: Array<{ id: SearchEverywhereScope; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'tables', label: '表与视图' },
+  { id: 'columns', label: '字段列' },
+  { id: 'routines', label: '函数过程' },
+  { id: 'files', label: '脚本文件' },
+  { id: 'actions', label: '功能动作' },
+];
+
 const query = ref('');
+const activeScope = ref<SearchEverywhereScope>('all');
 const activeIndex = ref(0);
 const inputRef = ref<HTMLInputElement | null>(null);
 const listRef = ref<HTMLElement | null>(null);
@@ -242,52 +267,240 @@ function recordRecentId(actionId: string) {
   }
 }
 
-interface PaletteRowItem {
-  action: CommandPaletteAction;
-  section: string;
-  isRecent: boolean;
+type UnifiedRow =
+  | {
+      rowKind: 'action';
+      key: string;
+      section: string;
+      score: number;
+      disabled?: boolean;
+      isRecent: boolean;
+      action: CommandPaletteAction;
+    }
+  | {
+      rowKind: 'symbol';
+      key: string;
+      section: string;
+      score: number;
+      disabled?: boolean;
+      symbol: SearchEverywhereSymbolItem;
+    }
+  | {
+      rowKind: 'file';
+      key: string;
+      section: string;
+      score: number;
+      disabled?: boolean;
+      file: SearchEverywhereFileItem;
+    };
+
+function symbolKindBucket(kind: SearchEverywhereSymbolItem['kind']): 'tables' | 'columns' | 'routines' {
+  if (kind === 'column') return 'columns';
+  if (kind === 'routine' || kind === 'trigger' || kind === 'sequence') return 'routines';
+  return 'tables';
 }
 
-const displayItems = computed<PaletteRowItem[]>(() => {
+function symbolKindLabel(kind: SearchEverywhereSymbolItem['kind']): string {
+  if (kind === 'table') return '表';
+  if (kind === 'view') return '视图';
+  if (kind === 'materialized_view') return '物化视图';
+  if (kind === 'column') return '字段';
+  if (kind === 'routine') return '过程/函数';
+  if (kind === 'trigger') return '触发器';
+  if (kind === 'sequence') return '序列';
+  return '同义词';
+}
+
+const allSymbols = computed(() => props.symbols ?? []);
+const allFiles = computed(() => props.files ?? []);
+
+const scopeCounts = computed<Record<SearchEverywhereScope, number>>(() => {
+  const syms = allSymbols.value;
+  let tables = 0;
+  let columns = 0;
+  let routines = 0;
+  for (const s of syms) {
+    const b = symbolKindBucket(s.kind);
+    if (b === 'tables') tables += 1;
+    else if (b === 'columns') columns += 1;
+    else routines += 1;
+  }
+  const files = allFiles.value.length;
+  const actions = props.actions.length;
+  return {
+    all: tables + columns + routines + files + actions,
+    tables,
+    columns,
+    routines,
+    files,
+    actions,
+  };
+});
+
+const displayItems = computed<UnifiedRow[]>(() => {
   const q = query.value.trim();
+  const scope = activeScope.value;
   const actionMap = new Map(props.actions.map((a) => [a.id, a]));
 
-  if (!q) {
-    const out: PaletteRowItem[] = [];
-    const addedRecent = new Set<string>();
-    for (const rid of recentIds.value) {
-      const found = actionMap.get(rid);
-      if (found) {
-        out.push({ action: found, section: '最近使用', isRecent: true });
-        addedRecent.add(found.id);
+  const collectActions = (): UnifiedRow[] => {
+    if (!q) {
+      const out: UnifiedRow[] = [];
+      const addedRecent = new Set<string>();
+      for (const rid of recentIds.value) {
+        const found = actionMap.get(rid);
+        if (found) {
+          out.push({
+            rowKind: 'action',
+            key: `act-rec-${found.id}`,
+            section: '最近使用',
+            score: 500,
+            disabled: found.disabled,
+            isRecent: true,
+            action: found,
+          });
+          addedRecent.add(found.id);
+        }
       }
-    }
-    for (const act of props.actions) {
-      if (!addedRecent.has(act.id)) {
-        out.push({ action: act, section: act.group || '通用', isRecent: false });
+      const actionLimit = scope === 'all' && (allSymbols.value.length > 0 || allFiles.value.length > 0) ? 16 : props.actions.length;
+      let added = 0;
+      for (const act of props.actions) {
+        if (addedRecent.has(act.id)) continue;
+        if (added >= actionLimit) break;
+        out.push({
+          rowKind: 'action',
+          key: `act-${act.id}`,
+          section: act.group || '功能动作',
+          score: 100,
+          disabled: act.disabled,
+          isRecent: false,
+          action: act,
+        });
+        added += 1;
       }
+      return out;
     }
-    return out;
+
+    return props.actions
+      .map((action) => {
+        const base = scoreCommandPaletteAction(action, q);
+        const camel = scoreCamelSnakeFuzzy(
+          q,
+          action.label,
+          [action.id, action.group, ...(action.keywords ?? [])].join(' '),
+        ).score;
+        const rawScore = Math.max(base, Math.round(camel * 0.72));
+        const recentBoost = recentIds.value.includes(action.id) ? 12 : 0;
+        return {
+          rowKind: 'action' as const,
+          key: `act-${action.id}`,
+          section: scope === 'all' ? '功能动作' : action.group || '功能动作',
+          score: rawScore > 0 ? rawScore + recentBoost : 0,
+          disabled: action.disabled,
+          isRecent: recentIds.value.includes(action.id),
+          action,
+        };
+      })
+      .filter((item) => item.score > 0);
+  };
+
+  const collectSymbols = (allowedBucket: 'all' | 'tables' | 'columns' | 'routines'): UnifiedRow[] => {
+    const src = allSymbols.value.filter(
+      (s) => allowedBucket === 'all' || symbolKindBucket(s.kind) === allowedBucket,
+    );
+    if (src.length === 0) return [];
+    if (!q) {
+      const cap = scope === 'all' ? 12 : 60;
+      return src.slice(0, cap).map((symbol) => {
+        const b = symbolKindBucket(symbol.kind);
+        const section = b === 'tables' ? '表与视图' : b === 'columns' ? '字段列' : '函数过程';
+        return {
+          rowKind: 'symbol',
+          key: `sym-${symbol.id}`,
+          section,
+          score: 120,
+          symbol,
+        };
+      });
+    }
+
+    const scored: UnifiedRow[] = [];
+    for (const symbol of src) {
+      const extra = [symbol.tableName, symbol.dbName, symbol.profileName, symbol.comment]
+        .filter(Boolean)
+        .join(' ');
+      const res = scoreCamelSnakeFuzzy(q, symbol.name, extra);
+      if (res.score <= 0) continue;
+      const b = symbolKindBucket(symbol.kind);
+      const section = b === 'tables' ? '表与视图' : b === 'columns' ? '字段列' : '函数过程';
+      const kindBonus = b === 'tables' ? 18 : b === 'routines' ? 10 : 4;
+      scored.push({
+        rowKind: 'symbol',
+        key: `sym-${symbol.id}`,
+        section,
+        score: res.score + kindBonus,
+        symbol,
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, MAX_SYMBOL_ITEMS_PER_QUERY);
+  };
+
+  const collectFiles = (): UnifiedRow[] => {
+    if (allFiles.value.length === 0) return [];
+    if (!q) {
+      const cap = scope === 'all' ? 8 : 50;
+      return allFiles.value.slice(0, cap).map((file) => ({
+        rowKind: 'file',
+        key: `file-${file.path}`,
+        section: file.isScratch ? '临时草稿' : '脚本文件',
+        score: 110,
+        file,
+      }));
+    }
+    const scored: UnifiedRow[] = [];
+    for (const file of allFiles.value) {
+      const res = scoreCamelSnakeFuzzy(q, file.name, `${file.dirLabel ?? ''} ${file.path}`);
+      if (res.score <= 0) continue;
+      scored.push({
+        rowKind: 'file',
+        key: `file-${file.path}`,
+        section: file.isScratch ? '临时草稿' : '脚本文件',
+        score: res.score + 8,
+        file,
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 40);
+  };
+
+  if (scope === 'actions') {
+    const list = collectActions();
+    if (q) {
+      list.sort((a, b) => {
+        if (Boolean(a.disabled) !== Boolean(b.disabled)) return a.disabled ? 1 : -1;
+        return b.score - a.score;
+      });
+    }
+    return list;
+  }
+  if (scope === 'tables' || scope === 'columns' || scope === 'routines') {
+    return collectSymbols(scope);
+  }
+  if (scope === 'files') {
+    return collectFiles();
   }
 
-  const scored = props.actions
-    .map((action) => {
-      const base = scoreCommandPaletteAction(action, q);
-      const recentBoost = recentIds.value.includes(action.id) ? 12 : 0;
-      return { action, score: base > 0 ? base + recentBoost : 0 };
-    })
-    .filter((item) => item.score > 0)
-    .sort((a, b) => {
-      if (a.action.disabled !== b.action.disabled) return a.action.disabled ? 1 : -1;
-      if (b.score !== a.score) return b.score - a.score;
-      return a.action.label.localeCompare(b.action.label);
-    });
+  // Unified 'all' scope
+  if (!q) {
+    return [...collectActions(), ...collectSymbols('tables'), ...collectFiles()];
+  }
 
-  return scored.map((item) => ({
-    action: item.action,
-    section: item.action.group || '通用',
-    isRecent: recentIds.value.includes(item.action.id),
-  }));
+  const combined = [...collectSymbols('all'), ...collectFiles(), ...collectActions()];
+  combined.sort((a, b) => {
+    if (Boolean(a.disabled) !== Boolean(b.disabled)) return a.disabled ? 1 : -1;
+    return b.score - a.score;
+  });
+  return combined.slice(0, 120);
 });
 
 function splitShortcutKeys(shortcut?: string): string[] {
@@ -313,21 +526,47 @@ function moveSelection(delta: number) {
   let next = activeIndex.value;
   for (let step = 0; step < len; step += 1) {
     next = (next + delta + len) % len;
-    if (!displayItems.value[next].action.disabled) break;
+    if (!displayItems.value[next].disabled) break;
   }
   activeIndex.value = next;
   scrollActiveIntoView();
 }
 
-function runAction(action: CommandPaletteAction) {
-  if (action.disabled) return;
-  recordRecentId(action.id);
-  emit('execute', action.id);
+function cycleScope(delta: number) {
+  const idx = SCOPE_TABS.findIndex((t) => t.id === activeScope.value);
+  const nextIdx = (idx + delta + SCOPE_TABS.length) % SCOPE_TABS.length;
+  activeScope.value = SCOPE_TABS[nextIdx].id;
+  activeIndex.value = 0;
+}
+
+function setScope(scope: SearchEverywhereScope) {
+  activeScope.value = scope;
+  activeIndex.value = 0;
+  inputRef.value?.focus();
+}
+
+function activateRow(row: UnifiedRow, intent: 'open-data' | 'view-ddl' = 'open-data') {
+  if (row.disabled) return;
+  if (row.rowKind === 'action') {
+    recordRecentId(row.action.id);
+    emit('execute', row.action.id);
+    emit('close');
+    return;
+  }
+  if (row.rowKind === 'symbol') {
+    emit('select-symbol', { item: row.symbol, intent });
+    emit('close');
+    return;
+  }
+  emit('select-file', row.file);
   emit('close');
 }
 
 function onInputKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'ArrowDown') {
+  if (ev.key === 'Tab') {
+    ev.preventDefault();
+    cycleScope(ev.shiftKey ? -1 : 1);
+  } else if (ev.key === 'ArrowDown') {
     ev.preventDefault();
     moveSelection(1);
   } else if (ev.key === 'ArrowUp') {
@@ -341,10 +580,16 @@ function onInputKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     activeIndex.value = Math.max(0, displayItems.value.length - 1);
     scrollActiveIntoView();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'b') {
+    const current = displayItems.value[activeIndex.value];
+    if (current && current.rowKind === 'symbol') {
+      ev.preventDefault();
+      activateRow(current, 'view-ddl');
+    }
   } else if (ev.key === 'Enter') {
     ev.preventDefault();
     const current = displayItems.value[activeIndex.value];
-    if (current) runAction(current.action);
+    if (current) activateRow(current, 'open-data');
   } else if (ev.key === 'Escape') {
     ev.preventDefault();
     emit('close');
@@ -356,6 +601,7 @@ watch(
   (vis) => {
     if (!vis) return;
     query.value = '';
+    activeScope.value = props.initialScope ?? 'all';
     activeIndex.value = 0;
     recentIds.value = loadRecentIds();
     void nextTick(() => {
@@ -375,33 +621,56 @@ watch(displayItems, (items) => {
 
 <template>
   <div v-if="visible" class="modal-backdrop cp-backdrop" @click.self="emit('close')">
-    <div class="search-modal cp-modal" role="dialog" aria-modal="true" aria-label="全局动作命令面板">
+    <div class="search-modal cp-modal" role="dialog" aria-modal="true" aria-label="Search Everywhere 全局搜索">
+      <!-- Scope Classification Tabs -->
+      <div class="cp-scope-bar" role="tablist" aria-label="搜索分类">
+        <button
+          v-for="tab in SCOPE_TABS"
+          :key="tab.id"
+          type="button"
+          role="tab"
+          class="cp-scope-tab"
+          :class="{ active: activeScope === tab.id }"
+          :aria-selected="activeScope === tab.id"
+          @click="setScope(tab.id)"
+        >
+          <span>{{ tab.label }}</span>
+          <span v-if="scopeCounts[tab.id] > 0" class="cp-scope-cnt">{{ scopeCounts[tab.id] }}</span>
+        </button>
+      </div>
+
       <div class="search-input-bar cp-input-bar">
         <span class="cp-search-glyph" aria-hidden="true">⌘</span>
         <input
           ref="inputRef"
           v-model="query"
           type="text"
-          :placeholder="placeholder || '输入动作名称、英文关键词或拼音首字母（如 bfhy、sjzd、fzss）...'"
+          :placeholder="
+            placeholder ||
+            '全局搜索表、字段、过程、脚本或动作（支持驼峰/下划线首字母如 oi -> order_items, pno -> policy_no）...'
+          "
           @keydown="onInputKeydown"
         />
         <span class="cp-kbd">Esc</span>
       </div>
 
       <div ref="listRef" class="search-results cp-results">
-        <template v-for="(item, idx) in displayItems" :key="`${item.section}-${item.action.id}`">
+        <template v-for="(item, idx) in displayItems" :key="item.key">
           <div
             v-if="idx === 0 || displayItems[idx - 1].section !== item.section"
             class="cp-section-header"
           >
             {{ item.section }}
           </div>
+
+          <!-- Action Row -->
           <div
+            v-if="item.rowKind === 'action'"
             :data-cmd-idx="idx"
             class="search-row cp-row"
             :class="{ active: idx === activeIndex, disabled: item.action.disabled }"
             @mouseenter="activeIndex = idx"
-            @click="runAction(item.action)"
+            @click="activateRow(item)"
           >
             <div class="cp-row-left">
               <div class="cp-row-title-line">
@@ -421,18 +690,89 @@ watch(displayItems, (items) => {
               </kbd>
             </div>
           </div>
+
+          <!-- Database Symbol Row -->
+          <div
+            v-else-if="item.rowKind === 'symbol'"
+            :data-cmd-idx="idx"
+            class="search-row cp-row"
+            :class="{ active: idx === activeIndex }"
+            @mouseenter="activeIndex = idx"
+            @click="activateRow(item, 'open-data')"
+          >
+            <div class="cp-row-left">
+              <div class="cp-row-title-line">
+                <span class="cp-kind-pill" :class="`kind-${item.symbol.kind}`">
+                  {{ symbolKindLabel(item.symbol.kind) }}
+                </span>
+                <span class="cp-row-label cp-mono">{{ item.symbol.name }}</span>
+                <span v-if="item.symbol.dataType" class="cp-group-pill cp-mono">
+                  {{ item.symbol.dataType }}
+                </span>
+                <span v-if="item.symbol.badge" class="cp-badge-pill">{{ item.symbol.badge }}</span>
+              </div>
+              <div class="cp-row-desc">
+                {{
+                  [
+                    item.symbol.profileName,
+                    item.symbol.dbName,
+                    item.symbol.tableName,
+                    item.symbol.comment,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                }}
+              </div>
+            </div>
+
+            <div class="cp-symbol-actions" @click.stop>
+              <button
+                type="button"
+                class="cp-mini-btn"
+                title="查看对象 DDL (Ctrl+B)"
+                @click="activateRow(item, 'view-ddl')"
+              >
+                DDL
+              </button>
+              <kbd class="cp-kbd">Enter</kbd>
+            </div>
+          </div>
+
+          <!-- Script / Scratch File Row -->
+          <div
+            v-else
+            :data-cmd-idx="idx"
+            class="search-row cp-row"
+            :class="{ active: idx === activeIndex }"
+            @mouseenter="activeIndex = idx"
+            @click="activateRow(item)"
+          >
+            <div class="cp-row-left">
+              <div class="cp-row-title-line">
+                <span class="cp-kind-pill kind-file">
+                  {{ item.file.isScratch ? '草稿' : '文件' }}
+                </span>
+                <span class="cp-row-label cp-mono">{{ item.file.name }}</span>
+                <span v-if="item.file.dirLabel" class="cp-group-pill">{{ item.file.dirLabel }}</span>
+              </div>
+              <div class="cp-row-desc cp-mono">{{ item.file.path }}</div>
+            </div>
+            <kbd class="cp-kbd">Enter</kbd>
+          </div>
         </template>
 
         <div v-if="displayItems.length === 0" class="cp-empty">
-          未找到与「{{ query }}」匹配的动作，可尝试英文关键词或拼音首字母检索
+          未找到与「{{ query }}」匹配的结果，可按 Tab 切换作用域或尝试驼峰/下划线首字母（如 oi、pno）
         </div>
       </div>
 
       <div class="cp-footer">
         <span>↑ ↓ 选择</span>
-        <span>Enter 直达执行</span>
+        <span>Tab 切换分类</span>
+        <span>Enter 打开 / 执行</span>
+        <span>Ctrl+B 查看对象 DDL</span>
         <span>Esc 关闭</span>
-        <span style="margin-left: auto">共 {{ displayItems.length }} 项动作</span>
+        <span style="margin-left: auto">共 {{ displayItems.length }} 项</span>
       </div>
     </div>
   </div>
@@ -441,17 +781,66 @@ watch(displayItems, (items) => {
 <style scoped>
 .cp-backdrop {
   align-items: flex-start;
-  padding-top: 11vh;
+  padding-top: 9vh;
 }
 
 .cp-modal {
-  width: min(680px, 94vw);
+  width: min(760px, 95vw);
   display: flex;
   flex-direction: column;
 }
 
+.cp-scope-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 7px 12px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  overflow-x: auto;
+}
+
+.cp-scope-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cp-scope-tab:hover {
+  color: var(--text-primary);
+}
+
+.cp-scope-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+
+.cp-scope-cnt {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-control);
+  color: var(--text-muted);
+}
+
+.cp-scope-tab.active .cp-scope-cnt {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .cp-input-bar {
-  padding: 12px 15px;
+  padding: 11px 15px;
 }
 
 .cp-search-glyph {
@@ -461,7 +850,7 @@ watch(displayItems, (items) => {
 }
 
 .cp-results {
-  max-height: min(430px, 58dvh);
+  max-height: min(440px, 56dvh);
 }
 
 .cp-section-header {
@@ -506,6 +895,37 @@ watch(displayItems, (items) => {
   white-space: nowrap;
 }
 
+.cp-mono {
+  font-family: var(--font-mono);
+}
+
+.cp-kind-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cp-kind-pill.kind-column {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.cp-kind-pill.kind-routine,
+.cp-kind-pill.kind-trigger,
+.cp-kind-pill.kind-sequence {
+  background: var(--test-bg);
+  color: var(--test);
+}
+
+.cp-kind-pill.kind-file {
+  background: var(--bg-control);
+  color: var(--text-secondary);
+}
+
 .cp-group-pill {
   font-size: 10.5px;
   padding: 1px 6px;
@@ -544,14 +964,33 @@ watch(displayItems, (items) => {
 
 .cp-row.active .cp-row-desc {
   color: var(--text-on-selection);
-  opacity: 0.8;
+  opacity: 0.85;
 }
 
-.cp-shortcut-keys {
+.cp-shortcut-keys,
+.cp-symbol-actions {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 5px;
   flex-shrink: 0;
+}
+
+.cp-mini-btn {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cp-mini-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .cp-kbd {
@@ -580,7 +1019,8 @@ watch(displayItems, (items) => {
 .cp-footer {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
+  flex-wrap: wrap;
   padding: 7px 14px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-raised);

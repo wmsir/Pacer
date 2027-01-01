@@ -27,10 +27,8 @@ import {
   type RedisEditableType,
 } from '../utils/sqlTools';
 import {
-  buildFullAlterTableDdl,
   splitDdlStatements,
   type DesignerCheckSpec,
-  type DesignerColumnSpec,
   type DesignerForeignKeySpec,
   type DesignerIndexKind,
   type DesignerIndexMethod,
@@ -40,6 +38,10 @@ import {
   type DesignerTriggerSpec,
   type FkCascadeAction,
 } from '../utils/erdForwardDdl';
+import {
+  buildEnhancedAlterTableDdl,
+  type EnhancedAlterColumnSpec,
+} from '../utils/datagripWorkbenchTools';
 
 export type AdvancedModalKind =
   | 'none'
@@ -399,7 +401,7 @@ const alterEngineKey = computed(() => engineKeyOfProfile(alterProfile.value));
 const alterOrigCols = ref<ColumnMeta[]>([]);
 const alterOrigIndexes = ref<IndexMeta[]>([]);
 const alterOrigFks = ref<ForeignKeyMeta[]>([]);
-const alterDraftCols = ref<DesignerColumnSpec[]>([]);
+const alterDraftCols = ref<EnhancedAlterColumnSpec[]>([]);
 const alterDraftIndexes = ref<DesignerIndexSpec[]>([]);
 const alterDraftFks = ref<DesignerForeignKeySpec[]>([]);
 const alterDraftChecks = ref<DesignerCheckSpec[]>([]);
@@ -460,6 +462,8 @@ async function loadAlterMetadata() {
       unsigned: /\bunsigned\b/i.test(c.dataType),
       defaultValue: c.defaultValue ?? '',
       comment: c.comment ?? '',
+      generatedExpr: '',
+      generatedKind: '',
       isNew: false,
       deleted: false,
     }));
@@ -557,9 +561,20 @@ function addAlterColumn() {
     unsigned: false,
     defaultValue: '',
     comment: '',
+    generatedExpr: '',
+    generatedKind: '',
     isNew: true,
     deleted: false,
   });
+}
+
+function moveAlterColumn(index: number, delta: -1 | 1) {
+  const target = index + delta;
+  if (target < 0 || target >= alterDraftCols.value.length) return;
+  const list = [...alterDraftCols.value];
+  const [moved] = list.splice(index, 1);
+  list.splice(target, 0, moved);
+  alterDraftCols.value = list;
 }
 
 function addAlterIndex() {
@@ -620,7 +635,7 @@ function addAlterPartitionDef() {
 }
 
 const alterDdlResult = computed(() =>
-  buildFullAlterTableDdl(
+  buildEnhancedAlterTableDdl(
     {
       dbName: props.initialDbName,
       tableName: props.initialTableName,
@@ -1174,21 +1189,23 @@ watch(
       <div v-if="alterTab === 'columns'" class="alter-tab-panel">
         <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
           <span style="font-size: 12px; font-weight: 600">
-            字段列表 ({{ alterDraftCols.filter((c) => !c.deleted).length }})
+            字段列表 ({{ alterDraftCols.filter((c) => !c.deleted).length }}) · 支持上下移位排序 (AFTER/FIRST) 与虚拟/存储生成列
           </span>
           <button type="button" class="btn btn-sm" @click="addAlterColumn">+ 新增字段</button>
         </div>
-        <div class="designer-scroll" style="max-height: 245px">
+        <div class="designer-scroll" style="max-height: 255px">
           <table class="designer-table">
             <thead>
               <tr>
+                <th style="width: 58px; text-align: center">顺序</th>
                 <th>字段名</th>
                 <th>数据类型</th>
-                <th style="width: 54px; text-align: center">可空</th>
-                <th style="width: 54px; text-align: center">无符号</th>
+                <th style="width: 44px; text-align: center">可空</th>
+                <th style="width: 48px; text-align: center">无符号</th>
                 <th>默认值</th>
+                <th>生成列表达式 (Generated)</th>
                 <th>注释</th>
-                <th style="width: 68px; text-align: center">操作</th>
+                <th style="width: 60px; text-align: center">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1197,6 +1214,26 @@ watch(
                 :key="idx"
                 :class="{ 'diff-row-removed': col.deleted, 'diff-row-added': col.isNew && !col.deleted }"
               >
+                <td style="text-align: center; white-space: nowrap">
+                  <button
+                    type="button"
+                    class="cell-inline-btn"
+                    title="上移字段（MySQL/TiDB 自动生成 FIRST / AFTER）"
+                    :disabled="idx === 0 || col.deleted"
+                    @click="moveAlterColumn(idx, -1)"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    class="cell-inline-btn"
+                    title="下移字段（MySQL/TiDB 自动生成 AFTER）"
+                    :disabled="idx === alterDraftCols.length - 1 || col.deleted"
+                    @click="moveAlterColumn(idx, 1)"
+                  >
+                    ↓
+                  </button>
+                </td>
                 <td>
                   <input
                     v-model="col.name"
@@ -1215,13 +1252,40 @@ watch(
                   />
                 </td>
                 <td style="text-align: center">
-                  <input v-model="col.nullable" type="checkbox" :disabled="col.deleted" />
+                  <input v-model="col.nullable" type="checkbox" :disabled="col.deleted || Boolean(col.generatedExpr)" />
                 </td>
                 <td style="text-align: center">
                   <input v-model="col.unsigned" type="checkbox" :disabled="col.deleted" />
                 </td>
                 <td>
-                  <input v-model="col.defaultValue" class="field" :disabled="col.deleted" style="padding: 2px 5px" />
+                  <input
+                    v-model="col.defaultValue"
+                    class="field"
+                    :disabled="col.deleted || Boolean(col.generatedExpr)"
+                    style="padding: 2px 5px"
+                  />
+                </td>
+                <td>
+                  <div style="display: flex; gap: 3px; align-items: center">
+                    <input
+                      v-model="col.generatedExpr"
+                      class="field"
+                      :disabled="col.deleted"
+                      placeholder="如 price * qty"
+                      style="flex: 1; min-width: 90px; font-family: var(--font-mono); padding: 2px 5px; font-size: 11px"
+                    />
+                    <select
+                      v-model="col.generatedKind"
+                      class="field"
+                      :disabled="col.deleted || !col.generatedExpr"
+                      style="width: 72px; padding: 2px 3px; font-size: 10.5px"
+                      title="生成列存储方式"
+                    >
+                      <option value="">自动</option>
+                      <option value="VIRTUAL">VIRTUAL</option>
+                      <option value="STORED">STORED</option>
+                    </select>
+                  </div>
                 </td>
                 <td>
                   <input v-model="col.comment" class="field" :disabled="col.deleted" style="padding: 2px 5px" />
@@ -1329,14 +1393,14 @@ watch(
                 :key="i"
                 :class="{ 'diff-row-removed': fk.deleted, 'diff-row-added': fk.isNew && !fk.deleted }"
               >
-                <td><input v-model="fk.name" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
-                <td><input v-model="fk.columns" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="fk.name" class="field" :disabled="fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="fk.columns" class="field" :disabled="fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
                 <td>
-                  <input v-model="fk.refTable" list="pacer-alter-fk-tables" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" />
+                  <input v-model="fk.refTable" list="pacer-alter-fk-tables" class="field" :disabled="fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" />
                 </td>
-                <td><input v-model="fk.refColumns" class="field" :disabled="!fk.isNew || fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
+                <td><input v-model="fk.refColumns" class="field" :disabled="fk.deleted" style="font-family: var(--font-mono); padding: 2px 5px" /></td>
                 <td>
-                  <select v-model="fk.onDelete" class="field" :disabled="!fk.isNew || fk.deleted" style="padding: 2px 4px">
+                  <select v-model="fk.onDelete" class="field" :disabled="fk.deleted" style="padding: 2px 4px">
                     <option value="RESTRICT">RESTRICT</option>
                     <option value="CASCADE">CASCADE</option>
                     <option value="SET NULL">SET NULL</option>
@@ -1344,7 +1408,7 @@ watch(
                   </select>
                 </td>
                 <td>
-                  <select v-model="fk.onUpdate" class="field" :disabled="!fk.isNew || fk.deleted" style="padding: 2px 4px">
+                  <select v-model="fk.onUpdate" class="field" :disabled="fk.deleted" style="padding: 2px 4px">
                     <option value="CASCADE">CASCADE</option>
                     <option value="RESTRICT">RESTRICT</option>
                     <option value="SET NULL">SET NULL</option>
@@ -1516,21 +1580,27 @@ watch(
             <input v-model="alterDraftOptions.autoIncrementStart" class="field" style="font-family: var(--font-mono)" placeholder="留空表示不变更" />
           </div>
           <div class="form-field">
-            <label>字符集</label>
+            <label>字符集 (Charset)</label>
             <select v-model="alterDraftOptions.charset" class="field" style="font-family: var(--font-mono)">
               <option value="utf8mb4">utf8mb4</option>
+              <option value="utf8mb3">utf8mb3</option>
               <option value="utf8">utf8</option>
-              <option value="latin1">latin1</option>
               <option value="gbk">gbk</option>
+              <option value="gb18030">gb18030</option>
+              <option value="latin1">latin1</option>
+              <option value="ascii">ascii</option>
             </select>
           </div>
           <div class="form-field">
-            <label>排序规则</label>
+            <label>排序规则 (Collation)</label>
             <select v-model="alterDraftOptions.collation" class="field" style="font-family: var(--font-mono)">
               <option value="utf8mb4_unicode_ci">utf8mb4_unicode_ci</option>
               <option value="utf8mb4_0900_ai_ci">utf8mb4_0900_ai_ci</option>
               <option value="utf8mb4_general_ci">utf8mb4_general_ci</option>
               <option value="utf8mb4_bin">utf8mb4_bin</option>
+              <option value="gbk_chinese_ci">gbk_chinese_ci</option>
+              <option value="gb18030_chinese_ci">gb18030_chinese_ci</option>
+              <option value="latin1_swedish_ci">latin1_swedish_ci</option>
             </select>
           </div>
           <div class="form-field" style="grid-column: span 2">
@@ -1544,8 +1614,25 @@ watch(
         <div v-for="(w, wi) in alterDdlResult.warnings" :key="wi">{{ w }}</div>
       </div>
 
-      <div style="font-size: 11.5px; font-weight: 600; margin: 6px 0 4px">
-        增量 ALTER DDL 预览（{{ getEngineDisplayName(alterEngineKey) }} 方言）
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 6px 0 4px">
+        <span style="font-size: 11.5px; font-weight: 600">
+          最小无损增量 ALTER TABLE Diff 预览（{{ getEngineDisplayName(alterEngineKey) }} 方言）
+        </span>
+        <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap">
+          <span class="pill pill-accent">共 {{ alterDdlResult.statements.length }} 条语句</span>
+          <span v-if="alterDdlResult.summary.reorderedColumns > 0" class="pill pill-dev">
+            列排序 {{ alterDdlResult.summary.reorderedColumns }}
+          </span>
+          <span v-if="alterDdlResult.summary.fkChanges > 0" class="pill pill-test">
+            外键 {{ alterDdlResult.summary.fkChanges }}
+          </span>
+          <span v-if="alterDdlResult.summary.checkChanges > 0" class="pill pill-test">
+            检查约束 {{ alterDdlResult.summary.checkChanges }}
+          </span>
+          <span v-if="alterDdlResult.summary.optionChanges > 0" class="pill pill-neutral">
+            表选项 {{ alterDdlResult.summary.optionChanges }}
+          </span>
+        </div>
       </div>
       <pre class="code-viewer" style="max-height: 155px">{{
         alterDdlResult.statements.length > 0

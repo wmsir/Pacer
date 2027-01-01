@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useI18n } from '../i18n';
 import {
   getLocalDriverBadgeInfo,
@@ -28,8 +28,23 @@ import {
   formatApproxRowCount,
   resolveProfileColorTag,
 } from '../utils/erdForwardDdl';
+import {
+  TREE_OBJECT_COLOR_PRESETS,
+  groupTablesByPrefix,
+  loadTreeObjectColors,
+  resolveTreeObjectColor,
+  saveTreeObjectColor,
+  scoreSpeedSearchCandidate,
+  type TablePrefixGroupNode,
+  type TreeObjectColorPreset,
+} from '../utils/datagripWorkbenchTools';
 import IdeIcon from './IdeIcon.vue';
 import ActionMenu, { type ActionMenuEntry } from './ActionMenu.vue';
+
+type DbExtraObjectsExtended = DbExtraObjectsDto & {
+  materializedViews?: Array<{ name: string; definition?: string | null; comment?: string | null }>;
+  synonyms?: Array<{ name: string; targetObject?: string | null; targetSchema?: string | null }>;
+};
 
 export interface ConnectionHealthInfo {
   status: 'ok' | 'error' | 'testing';
@@ -152,6 +167,11 @@ const emit = defineEmits<{
   (e: 'redis-prefix-action', action: 'unlink' | 'expire' | 'bigkeys', profile: ConnectionProfile, dbName: string, prefix: string): void;
   (e: 'copy-text', text: string): void;
   (e: 'minimize-panel'): void;
+  (e: 'refresh-materialized-view', profile: ConnectionProfile, dbName: string, viewName: string): void;
+  (e: 'open-sql-generator', profile: ConnectionProfile, dbName: string, tableName?: string): void;
+  (e: 'find-object-usages', profile: ConnectionProfile, dbName: string, objectName: string, parentTable?: string): void;
+  (e: 'open-safe-rename', profile: ConnectionProfile, dbName: string, targetKind: 'table' | 'column', tableName: string, oldName: string): void;
+  (e: 'inspect-synonym', payload: { profile: ConnectionProfile; dbName: string; name: string; target?: string | null }): void;
 }>();
 
 function connStatusClass(profileId: string): 'ok' | 'error' | 'testing' | 'unknown' {
@@ -198,10 +218,171 @@ onBeforeUnmount(() => {
   }
 });
 const objectFilter = ref<'all' | 'table' | 'view'>('all');
+const PREFIX_GROUPING_STORAGE_KEY = 'pacer.treePrefixGrouping.v1';
+const prefixGroupingEnabled = ref<boolean>(
+  typeof localStorage !== 'undefined' && localStorage.getItem(PREFIX_GROUPING_STORAGE_KEY) === '1',
+);
+const expandedPrefixGroups = ref<Record<string, boolean>>({});
+const objectColorMap = ref<Record<string, string>>(loadTreeObjectColors());
+
+// DataGrip-style Focus Blind-Type Speed Search
+const treeBodyRef = ref<HTMLElement | null>(null);
+const speedSearchQuery = ref('');
+const speedMatchNodes = ref<HTMLElement[]>([]);
+const speedMatchIndex = ref(0);
+
+function togglePrefixGrouping() {
+  prefixGroupingEnabled.value = !prefixGroupingEnabled.value;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(PREFIX_GROUPING_STORAGE_KEY, prefixGroupingEnabled.value ? '1' : '0');
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
+function isPrefixGroupExpanded(key: string): boolean {
+  return expandedPrefixGroups.value[key] === true;
+}
+
+function togglePrefixGroup(key: string) {
+  expandedPrefixGroups.value[key] = !isPrefixGroupExpanded(key);
+}
+
+function dbColorKey(profileId: string, dbName: string): string {
+  return `db:${profileId}:${dbName}`;
+}
+
+function tableColorKey(profileId: string, dbName: string, tableName: string): string {
+  return `tbl:${profileId}:${dbName}:${tableName}`;
+}
+
+function objectColorPresetFor(key: string): TreeObjectColorPreset | null {
+  return resolveTreeObjectColor(objectColorMap.value[key]);
+}
+
+function applyObjectColor(key: string, colorId: string | null) {
+  objectColorMap.value = saveTreeObjectColor(key, colorId);
+}
+
+function clearSpeedSearch() {
+  speedSearchQuery.value = '';
+  for (const el of speedMatchNodes.value) {
+    el.classList.remove('speed-match', 'speed-match-current');
+  }
+  speedMatchNodes.value = [];
+  speedMatchIndex.value = 0;
+}
+
+function refreshSpeedSearchMatches() {
+  for (const el of speedMatchNodes.value) {
+    el.classList.remove('speed-match', 'speed-match-current');
+  }
+  const q = speedSearchQuery.value.trim();
+  const container = treeBodyRef.value;
+  if (!q || !container) {
+    speedMatchNodes.value = [];
+    speedMatchIndex.value = 0;
+    return;
+  }
+  const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-speed-label]'));
+  const hits: Array<{ el: HTMLElement; score: number }> = [];
+  for (const row of rows) {
+    const label = row.dataset.speedLabel ?? '';
+    const score = scoreSpeedSearchCandidate(q, label);
+    if (score > 0) {
+      row.classList.add('speed-match');
+      hits.push({ el: row, score });
+    }
+  }
+  speedMatchNodes.value = hits.map((h) => h.el);
+  if (hits.length > 0) {
+    speedMatchIndex.value = Math.min(speedMatchIndex.value, hits.length - 1);
+    highlightCurrentSpeedMatch();
+  } else {
+    speedMatchIndex.value = 0;
+  }
+}
+
+function highlightCurrentSpeedMatch() {
+  for (const el of speedMatchNodes.value) {
+    el.classList.remove('speed-match-current');
+  }
+  const cur = speedMatchNodes.value[speedMatchIndex.value];
+  if (!cur) return;
+  cur.classList.add('speed-match-current');
+  const nodeKey = cur.dataset.nodeKey;
+  if (nodeKey) {
+    selectedNodeKey.value = nodeKey;
+  }
+  cur.scrollIntoView({ block: 'nearest' });
+}
+
+function stepSpeedMatch(delta: number) {
+  const len = speedMatchNodes.value.length;
+  if (len === 0) return;
+  speedMatchIndex.value = (speedMatchIndex.value + delta + len) % len;
+  highlightCurrentSpeedMatch();
+}
+
+function handleTreeKeydown(ev: KeyboardEvent) {
+  const target = ev.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+  if (ev.key === 'Escape' && speedSearchQuery.value) {
+    ev.preventDefault();
+    clearSpeedSearch();
+    return;
+  }
+  if (speedSearchQuery.value) {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      stepSpeedMatch(1);
+      return;
+    }
+    if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      stepSpeedMatch(-1);
+      return;
+    }
+    if (ev.key === 'Backspace') {
+      ev.preventDefault();
+      speedSearchQuery.value = speedSearchQuery.value.slice(0, -1);
+      speedMatchIndex.value = 0;
+      void nextTick(refreshSpeedSearchMatches);
+      return;
+    }
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const cur = speedMatchNodes.value[speedMatchIndex.value];
+      cur?.click();
+      return;
+    }
+  }
+  if (ev.key.length === 1 && /[A-Za-z0-9_.\-$]/.test(ev.key)) {
+    ev.preventDefault();
+    speedSearchQuery.value += ev.key;
+    speedMatchIndex.value = 0;
+    void nextTick(refreshSpeedSearchMatches);
+  }
+}
+
 const TABLE_PAGE_STEP = 200;
 const visibleTableLimitByDb = ref<Record<string, number>>({});
 const expandedTablesGroup = ref<Record<string, boolean>>({});
 const expandedViewsGroup = ref<Record<string, boolean>>({});
+const expandedMatViewsGroup = ref<Record<string, boolean>>({});
+const expandedSynonymsGroup = ref<Record<string, boolean>>({});
 const expandedRoutinesGroup = ref<Record<string, boolean>>({});
 const expandedTriggersGroup = ref<Record<string, boolean>>({});
 const expandedEventsGroup = ref<Record<string, boolean>>({});
@@ -263,9 +444,103 @@ watch(
   { immediate: true },
 );
 
-function extraObjectsForDb(profileId: string, dbName: string): DbExtraObjectsDto | null {
+function extraObjectsForDb(profileId: string, dbName: string): DbExtraObjectsExtended | null {
   const key = `${profileId}:${dbName}`;
-  return props.extraObjectsByKey?.[key] ?? localExtraObjectsByKey[key] ?? null;
+  return (props.extraObjectsByKey?.[key] ?? localExtraObjectsByKey[key] ?? null) as DbExtraObjectsExtended | null;
+}
+
+interface TreeMaterializedViewItem {
+  name: string;
+  comment?: string | null;
+  definition?: string | null;
+}
+
+interface TreeSynonymItem {
+  name: string;
+  target?: string | null;
+}
+
+function isSynonymTable(tbl: TableMeta): boolean {
+  return (tbl.tableType ?? '').toUpperCase().includes('SYNONYM');
+}
+
+function filterRegularViewTables(profileId: string, dbName: string): TableMeta[] {
+  return filterViewTables(profileId, dbName).filter((t) => !isMaterializedView(t));
+}
+
+function materializedViewsForDb(profileId: string, dbName: string): TreeMaterializedViewItem[] {
+  const q = debouncedSearch.value.trim().toLowerCase();
+  const out: TreeMaterializedViewItem[] = [];
+  const seen = new Set<string>();
+  for (const tbl of props.tablesByKey[`${profileId}:${dbName}`] ?? []) {
+    if (!isMaterializedView(tbl)) continue;
+    const low = tbl.name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (q && !low.includes(q) && !(tbl.comment ?? '').toLowerCase().includes(q)) continue;
+    out.push({ name: tbl.name, comment: tbl.comment });
+  }
+  const extra = extraObjectsForDb(profileId, dbName);
+  for (const mv of extra?.materializedViews ?? []) {
+    const low = mv.name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (q && !low.includes(q) && !(mv.comment ?? '').toLowerCase().includes(q)) continue;
+    out.push({ name: mv.name, comment: mv.comment, definition: mv.definition });
+  }
+  return out;
+}
+
+function synonymsForDb(profileId: string, dbName: string): TreeSynonymItem[] {
+  const q = debouncedSearch.value.trim().toLowerCase();
+  const out: TreeSynonymItem[] = [];
+  const seen = new Set<string>();
+  for (const tbl of props.tablesByKey[`${profileId}:${dbName}`] ?? []) {
+    if (!isSynonymTable(tbl)) continue;
+    const low = tbl.name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (q && !low.includes(q)) continue;
+    out.push({ name: tbl.name, target: tbl.comment });
+  }
+  const extra = extraObjectsForDb(profileId, dbName);
+  for (const syn of extra?.synonyms ?? []) {
+    const low = syn.name.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    if (q && !low.includes(q) && !(syn.targetObject ?? '').toLowerCase().includes(q)) continue;
+    const target = [syn.targetSchema, syn.targetObject].filter(Boolean).join('.');
+    out.push({ name: syn.name, target: target || null });
+  }
+  return out;
+}
+
+function groupedBaseTableNodes(profileId: string, dbName: string): TablePrefixGroupNode<TableMeta>[] {
+  const visible = visibleBaseTables(profileId, dbName);
+  if (!prefixGroupingEnabled.value) {
+    return visible.map((table) => ({
+      kind: 'table',
+      id: `table:${table.name}`,
+      label: table.name,
+      table,
+    }));
+  }
+  return groupTablesByPrefix(visible, 2);
+}
+
+function handleFavoriteClick(fav: FavoriteTableEntry) {
+  const prof = profileOfFavorite(fav.profileId);
+  if (prof) emit('select-table', prof, fav.dbName, fav.tableName);
+}
+
+function handleFavoriteDblClick(fav: FavoriteTableEntry) {
+  const prof = profileOfFavorite(fav.profileId);
+  if (prof) emit('query-top100', prof, fav.dbName, fav.tableName);
+}
+
+function handleFavoriteToggle(fav: FavoriteTableEntry) {
+  const prof = profileOfFavorite(fav.profileId);
+  if (prof) emit('toggle-favorite', prof, fav.dbName, fav.tableName);
 }
 
 function tableStatsFor(profileId: string, dbName: string, tableName: string) {
@@ -521,6 +796,7 @@ const ctxMenu = ref<{
   dbName?: string;
   tableName?: string;
   isView?: boolean;
+  isMaterializedView?: boolean;
   redisPrefix?: string;
   routine?: RoutineMeta;
   extraObj?: {
@@ -529,6 +805,7 @@ const ctxMenu = ref<{
     definition?: string | null;
     tableName?: string;
   };
+  synonymObj?: TreeSynonymItem;
 }>({
   visible: false,
   x: 0,
@@ -646,6 +923,7 @@ const filteredDbObjectsMap = computed<Record<string, FilteredDbObjects>>(() => {
     const all: TableMeta[] = [];
     for (let i = 0; i < rawList.length; i += 1) {
       const tb = rawList[i];
+      if (isSynonymTable(tb)) continue;
       const isV = isViewTable(tb);
       if (q && !ancestorHit) {
         const hit =
@@ -784,9 +1062,12 @@ function openTableContext(
   profile: ConnectionProfile,
   dbName: string,
   tableName: string,
+  forceMaterializedView = false,
 ) {
   ev.preventDefault();
-  const pos = clampContextPos(ev, 480);
+  const pos = clampContextPos(ev, 520);
+  const meta = findTableMeta(profile.id, dbName, tableName);
+  const isMview = forceMaterializedView || Boolean(meta && isMaterializedView(meta));
   ctxMenu.value = {
     visible: true,
     x: pos.x,
@@ -795,7 +1076,27 @@ function openTableContext(
     profile,
     dbName,
     tableName,
-    isView: !isRedisProfile(profile) && isViewByName(profile.id, dbName, tableName),
+    isView: !isRedisProfile(profile) && (isMview || isViewByName(profile.id, dbName, tableName)),
+    isMaterializedView: isMview,
+  };
+}
+
+function openSynonymContext(
+  ev: MouseEvent,
+  profile: ConnectionProfile,
+  dbName: string,
+  syn: TreeSynonymItem,
+) {
+  ev.preventDefault();
+  const pos = clampContextPos(ev, 180);
+  ctxMenu.value = {
+    visible: true,
+    x: pos.x,
+    y: pos.y,
+    kind: 'extra-object',
+    profile,
+    dbName,
+    synonymObj: syn,
   };
 }
 
@@ -940,7 +1241,13 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
 </script>
 
 <template>
-  <div style="display: flex; flex-direction: column; width: 100%; height: 100%" @click="closeContext">
+  <div
+    class="db-tree-root"
+    tabindex="0"
+    style="display: flex; flex-direction: column; width: 100%; height: 100%; outline: none"
+    @click="closeContext"
+    @keydown="handleTreeKeydown"
+  >
     <div class="tw-header">
       <span class="tw-title" :title="t('toolDatabase')">
         <span class="tw-title-text">数据源</span>
@@ -1031,10 +1338,54 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         >
           {{ t('treeFilterView') }}
         </button>
+        <button
+          type="button"
+          class="tree-filter-chip tree-prefix-toggle"
+          :class="{ active: prefixGroupingEnabled }"
+          title="按表名前缀自动折叠归组（共享 prefix_ 的 2 张及以上表归入虚拟文件夹）"
+          @click="togglePrefixGrouping"
+        >
+          前缀分组
+        </button>
       </div>
     </div>
 
-    <div class="tw-body">
+    <!-- Floating DataGrip-style Focus Blind-Type Speed Search Bar -->
+    <div v-if="speedSearchQuery" class="tree-speed-search-bar" role="status" aria-live="polite">
+      <span class="tree-speed-tag">Speed Search</span>
+      <span class="tree-speed-query">{{ speedSearchQuery }}</span>
+      <span class="tree-speed-count" :class="{ empty: speedMatchNodes.length === 0 }">
+        {{ speedMatchNodes.length > 0 ? `${speedMatchIndex + 1} / ${speedMatchNodes.length}` : '0 命中' }}
+      </span>
+      <button
+        type="button"
+        class="icon-btn compact"
+        title="上一个匹配节点 (↑)"
+        :disabled="speedMatchNodes.length === 0"
+        @click.stop="stepSpeedMatch(-1)"
+      >
+        ↑
+      </button>
+      <button
+        type="button"
+        class="icon-btn compact"
+        title="下一个匹配节点 (↓)"
+        :disabled="speedMatchNodes.length === 0"
+        @click.stop="stepSpeedMatch(1)"
+      >
+        ↓
+      </button>
+      <button
+        type="button"
+        class="icon-btn compact"
+        title="清除 Speed Search (Esc)"
+        @click.stop="clearSpeedSearch"
+      >
+        ×
+      </button>
+    </div>
+
+    <div ref="treeBodyRef" class="tw-body">
       <!-- Pinned Favorite Tables / Keys -->
       <div v-if="favorites && favorites.length > 0" class="favorites-section">
         <div
@@ -1052,18 +1403,9 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
             class="tree-row favorite-row"
             style="padding-left: 22px"
             :title="`${profileOfFavorite(fav.profileId)?.name || fav.profileId} / ${fav.dbName}.${fav.tableName}`"
-            @click="
-              (() => {
-                const prof = profileOfFavorite(fav.profileId);
-                if (prof) emit('select-table', prof, fav.dbName, fav.tableName);
-              })()
-            "
-            @dblclick="
-              (() => {
-                const prof = profileOfFavorite(fav.profileId);
-                if (prof) emit('query-top100', prof, fav.dbName, fav.tableName);
-              })()
-            "
+            :data-speed-label="fav.tableName"
+            @click="handleFavoriteClick(fav)"
+            @dblclick="handleFavoriteDblClick(fav)"
           >
             <span class="tree-label">{{ fav.tableName }}</span>
             <span
@@ -1077,24 +1419,14 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
               <button
                 class="icon-btn compact"
                 title="查询前100行 / 读取 Key"
-                @click="
-                  (() => {
-                    const prof = profileOfFavorite(fav.profileId);
-                    if (prof) emit('query-top100', prof, fav.dbName, fav.tableName);
-                  })()
-                "
+                @click="handleFavoriteDblClick(fav)"
               >
                 查表
               </button>
               <button
                 class="icon-btn compact"
                 title="取消收藏"
-                @click="
-                  (() => {
-                    const prof = profileOfFavorite(fav.profileId);
-                    if (prof) emit('toggle-favorite', prof, fav.dbName, fav.tableName);
-                  })()
-                "
+                @click="handleFavoriteToggle(fav)"
               >
                 ×
               </button>
@@ -1286,7 +1618,15 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
               <div v-for="db in databasesByProfile[p.id]" :key="db.name">
                 <div
                   class="tree-row"
-                  style="padding-left: 34px"
+                  :data-speed-label="db.name"
+                  :data-node-key="`d:${p.id}:${db.name}`"
+                  :style="{
+                    paddingLeft: '34px',
+                    borderLeft: objectColorPresetFor(dbColorKey(p.id, db.name))
+                      ? `3px solid ${objectColorPresetFor(dbColorKey(p.id, db.name))?.color}`
+                      : undefined,
+                    background: objectColorPresetFor(dbColorKey(p.id, db.name))?.bg,
+                  }"
                   :class="{
                     selected:
                       selectedNodeKey === `d:${p.id}:${db.name}` ||
@@ -1299,6 +1639,11 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                   @contextmenu="openDatabaseContext($event, p, db.name)"
                 >
                   <span class="tree-chevron">{{ expandedDatabases[`${p.id}:${db.name}`] ? '▾' : '›' }}</span>
+                  <span
+                    v-if="objectColorPresetFor(dbColorKey(p.id, db.name))"
+                    class="tree-obj-color-dot"
+                    :style="{ background: objectColorPresetFor(dbColorKey(p.id, db.name))?.color }"
+                  />
                   <span class="tree-label">{{ db.name }}</span>
                   <span class="tree-meta">{{ db.tableCount ?? '' }}</span>
                   <span class="tree-hover-actions" @click.stop>
@@ -1431,124 +1776,259 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                         >
                           <span>暂无数据表</span>
                         </div>
-                        <div v-for="tbl in visibleBaseTables(p.id, db.name)" :key="`tbl-${tbl.name}`">
-                          <div
-                            class="tree-row"
-                            style="padding-left: 58px"
-                            :class="{
-                              selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}`,
-                              'tree-row-pinned': isFavorited(p.id, db.name, tbl.name),
-                            }"
-                            :draggable="!isRedisProfile(p)"
-                            :title="
-                              [
-                                tbl.name,
-                                tableDisplayComment(p.id, db.name, tbl),
-                                tableDisplayRows(p.id, db.name, tbl) ? `估算行数: ${tableDisplayRows(p.id, db.name, tbl)}` : '',
-                                !isRedisProfile(p) ? '可拖拽到 SQL 编辑器插入表名（按住 Shift 插入 SELECT *）' : '',
-                              ]
-                                .filter(Boolean)
-                                .join(' · ')
-                            "
-                            @dragstart="!isRedisProfile(p) && onDragTableStart($event, p, db.name, tbl.name)"
-                            @click="
-                              selectedNodeKey = `t:${p.id}:${db.name}:${tbl.name}`;
-                              emit('select-table', p, db.name, tbl.name);
-                              emit('toggle-table', p, db.name, tbl.name);
-                            "
-                            @dblclick="emit('query-top100', p, db.name, tbl.name)"
-                            @contextmenu="openTableContext($event, p, db.name, tbl.name)"
-                          >
-                            <span class="tree-chevron">
-                              {{ expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? '▾' : '›' }}
-                            </span>
-                            <button
-                              type="button"
-                              class="tree-star-btn"
-                              :class="{ active: isFavorited(p.id, db.name, tbl.name) }"
-                              :title="isFavorited(p.id, db.name, tbl.name) ? '取消置顶收藏' : '星标置顶收藏'"
-                              @click.stop="emit('toggle-favorite', p, db.name, tbl.name)"
+
+                        <template v-for="node in groupedBaseTableNodes(p.id, db.name)" :key="node.id">
+                          <!-- Virtual Prefix Folder (e.g. sys_*, ord_*) -->
+                          <div v-if="node.kind === 'group' && node.tables">
+                            <div
+                              class="tree-row tree-prefix-folder-row"
+                              style="padding-left: 56px"
+                              :data-speed-label="node.label"
+                              :data-node-key="`pg:${p.id}:${db.name}:${node.id}`"
+                              @click="togglePrefixGroup(`${p.id}:${db.name}:${node.id}`)"
                             >
-                              {{ isFavorited(p.id, db.name, tbl.name) ? '★' : '☆' }}
-                            </button>
-                            <span class="tree-label">{{ tbl.name }}</span>
-                            <span
-                              v-if="tableDisplayComment(p.id, db.name, tbl) && !isRedisProfile(p)"
-                              class="tree-col-comment"
-                            >
-                              {{ tableDisplayComment(p.id, db.name, tbl) }}
-                            </span>
-                            <span class="tree-meta">
-                              {{
-                                isRedisProfile(p)
-                                  ? [tbl.tableType, tbl.engine].filter(Boolean).join(' · ')
-                                  : tableDisplayRows(p.id, db.name, tbl)
-                              }}
-                            </span>
-                            <span class="tree-hover-actions" @click.stop>
-                              <button
-                                class="icon-btn compact"
-                                :title="isRedisProfile(p) ? '读取键值 (GET / HGETALL / LRANGE ...)' : t('ctxQueryTop100')"
-                                @click="emit('query-top100', p, db.name, tbl.name)"
-                              >
-                                查表
-                              </button>
-                              <button
-                                class="icon-btn compact"
-                                :title="isRedisProfile(p) ? '查看 Key 详细信息与命令模板' : t('ctxViewDdl')"
-                                @click="emit('view-ddl', p, db.name, tbl.name)"
-                              >
-                                {{ isRedisProfile(p) ? 'INFO' : 'DDL' }}
-                              </button>
-                            </span>
+                              <span class="tree-chevron">
+                                {{ isPrefixGroupExpanded(`${p.id}:${db.name}:${node.id}`) ? '▾' : '›' }}
+                              </span>
+                              <span class="tree-prefix-badge">GRP</span>
+                              <span class="tree-label" style="font-weight: 600">{{ node.label }}</span>
+                              <span class="tree-meta">{{ node.tables.length }} 张表</span>
+                            </div>
+
+                            <div v-if="isPrefixGroupExpanded(`${p.id}:${db.name}:${node.id}`)">
+                              <div v-for="tbl in node.tables" :key="`ptbl-${tbl.name}`">
+                                <div
+                                  class="tree-row"
+                                  :data-speed-label="tbl.name"
+                                  :data-node-key="`t:${p.id}:${db.name}:${tbl.name}`"
+                                  :style="{
+                                    paddingLeft: '70px',
+                                    borderLeft: objectColorPresetFor(tableColorKey(p.id, db.name, tbl.name))
+                                      ? `3px solid ${objectColorPresetFor(tableColorKey(p.id, db.name, tbl.name))?.color}`
+                                      : undefined,
+                                    background: objectColorPresetFor(tableColorKey(p.id, db.name, tbl.name))?.bg,
+                                  }"
+                                  :class="{
+                                    selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}`,
+                                    'tree-row-pinned': isFavorited(p.id, db.name, tbl.name),
+                                  }"
+                                  :draggable="!isRedisProfile(p)"
+                                  :title="
+                                    [
+                                      tbl.name,
+                                      tableDisplayComment(p.id, db.name, tbl),
+                                      tableDisplayRows(p.id, db.name, tbl) ? `估算行数: ${tableDisplayRows(p.id, db.name, tbl)}` : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')
+                                  "
+                                  @dragstart="!isRedisProfile(p) && onDragTableStart($event, p, db.name, tbl.name)"
+                                  @click="
+                                    selectedNodeKey = `t:${p.id}:${db.name}:${tbl.name}`;
+                                    emit('select-table', p, db.name, tbl.name);
+                                    emit('toggle-table', p, db.name, tbl.name);
+                                  "
+                                  @dblclick="emit('query-top100', p, db.name, tbl.name)"
+                                  @contextmenu="openTableContext($event, p, db.name, tbl.name)"
+                                >
+                                  <span class="tree-chevron">
+                                    {{ expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? '▾' : '›' }}
+                                  </span>
+                                  <span
+                                    v-if="objectColorPresetFor(tableColorKey(p.id, db.name, tbl.name))"
+                                    class="tree-obj-color-dot"
+                                    :style="{ background: objectColorPresetFor(tableColorKey(p.id, db.name, tbl.name))?.color }"
+                                  />
+                                  <button
+                                    type="button"
+                                    class="tree-star-btn"
+                                    :class="{ active: isFavorited(p.id, db.name, tbl.name) }"
+                                    :title="isFavorited(p.id, db.name, tbl.name) ? '取消置顶收藏' : '星标置顶收藏'"
+                                    @click.stop="emit('toggle-favorite', p, db.name, tbl.name)"
+                                  >
+                                    {{ isFavorited(p.id, db.name, tbl.name) ? '★' : '☆' }}
+                                  </button>
+                                  <span class="tree-label">{{ tbl.name }}</span>
+                                  <span
+                                    v-if="tableDisplayComment(p.id, db.name, tbl) && !isRedisProfile(p)"
+                                    class="tree-col-comment"
+                                  >
+                                    {{ tableDisplayComment(p.id, db.name, tbl) }}
+                                  </span>
+                                  <span class="tree-meta">{{ tableDisplayRows(p.id, db.name, tbl) }}</span>
+                                  <span class="tree-hover-actions" @click.stop>
+                                    <button
+                                      class="icon-btn compact"
+                                      :title="t('ctxQueryTop100')"
+                                      @click="emit('query-top100', p, db.name, tbl.name)"
+                                    >
+                                      查表
+                                    </button>
+                                    <button
+                                      class="icon-btn compact"
+                                      :title="t('ctxViewDdl')"
+                                      @click="emit('view-ddl', p, db.name, tbl.name)"
+                                    >
+                                      DDL
+                                    </button>
+                                  </span>
+                                </div>
+
+                                <div v-if="expandedTables[`${p.id}:${db.name}:${tbl.name}`]">
+                                  <div
+                                    v-for="col in columnsByKey[`${p.id}:${db.name}:${tbl.name}`] ?? []"
+                                    :key="col.name"
+                                    class="tree-row"
+                                    style="padding-left: 88px"
+                                    :data-speed-label="`${tbl.name}.${col.name}`"
+                                    draggable="true"
+                                    @dragstart="onDragColumnStart($event, p, db.name, tbl.name, col.name)"
+                                    @dblclick="emit('copy-text', col.name)"
+                                  >
+                                    <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
+                                    <span class="tree-label">{{ col.name }}</span>
+                                    <span v-if="col.comment" class="tree-col-comment">{{ col.comment }}</span>
+                                    <span class="tree-meta">{{ col.dataType }}</span>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
                           </div>
 
-                          <!-- Columns, Indexes & Foreign Keys -->
-                          <div v-if="expandedTables[`${p.id}:${db.name}:${tbl.name}`]">
+                          <!-- Standard Flat Table Row -->
+                          <div v-else-if="node.table" :key="`tbl-${node.table.name}`">
                             <div
-                              v-for="col in columnsByKey[`${p.id}:${db.name}:${tbl.name}`] ?? []"
-                              :key="col.name"
                               class="tree-row"
-                              style="padding-left: 76px"
+                              :data-speed-label="node.table.name"
+                              :data-node-key="`t:${p.id}:${db.name}:${node.table.name}`"
+                              :style="{
+                                paddingLeft: '58px',
+                                borderLeft: objectColorPresetFor(tableColorKey(p.id, db.name, node.table.name))
+                                  ? `3px solid ${objectColorPresetFor(tableColorKey(p.id, db.name, node.table.name))?.color}`
+                                  : undefined,
+                                background: objectColorPresetFor(tableColorKey(p.id, db.name, node.table.name))?.bg,
+                              }"
+                              :class="{
+                                selected: selectedNodeKey === `t:${p.id}:${db.name}:${node.table.name}`,
+                                'tree-row-pinned': isFavorited(p.id, db.name, node.table.name),
+                              }"
                               :draggable="!isRedisProfile(p)"
-                              :title="[col.name, col.dataType, col.isPrimaryKey ? 'PK' : '', col.nullable ? 'NULL' : 'NOT NULL', col.comment ? `注释: ${col.comment}` : '', '双击复制 · 拖拽插入到 SQL 编辑器'].filter(Boolean).join('\n')"
-                              @dragstart="!isRedisProfile(p) && onDragColumnStart($event, p, db.name, tbl.name, col.name)"
-                              @dblclick="emit('copy-text', col.name)"
+                              :title="
+                                [
+                                  node.table.name,
+                                  tableDisplayComment(p.id, db.name, node.table),
+                                  tableDisplayRows(p.id, db.name, node.table) ? `估算行数: ${tableDisplayRows(p.id, db.name, node.table)}` : '',
+                                  !isRedisProfile(p) ? '可拖拽到 SQL 编辑器插入表名（按住 Shift 插入 SELECT *）' : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')
+                              "
+                              @dragstart="!isRedisProfile(p) && onDragTableStart($event, p, db.name, node.table.name)"
+                              @click="
+                                selectedNodeKey = `t:${p.id}:${db.name}:${node.table.name}`;
+                                emit('select-table', p, db.name, node.table.name);
+                                emit('toggle-table', p, db.name, node.table.name);
+                              "
+                              @dblclick="emit('query-top100', p, db.name, node.table.name)"
+                              @contextmenu="openTableContext($event, p, db.name, node.table.name)"
                             >
-                              <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
-                              <span class="tree-label">{{ col.name }}</span>
-                              <span v-if="col.comment" class="tree-col-comment">{{ col.comment }}</span>
-                              <span class="tree-meta">{{ col.dataType }}</span>
+                              <span class="tree-chevron">
+                                {{ expandedTables[`${p.id}:${db.name}:${node.table.name}`] ? '▾' : '›' }}
+                              </span>
+                              <span
+                                v-if="objectColorPresetFor(tableColorKey(p.id, db.name, node.table.name))"
+                                class="tree-obj-color-dot"
+                                :style="{ background: objectColorPresetFor(tableColorKey(p.id, db.name, node.table.name))?.color }"
+                              />
+                              <button
+                                type="button"
+                                class="tree-star-btn"
+                                :class="{ active: isFavorited(p.id, db.name, node.table.name) }"
+                                :title="isFavorited(p.id, db.name, node.table.name) ? '取消置顶收藏' : '星标置顶收藏'"
+                                @click.stop="emit('toggle-favorite', p, db.name, node.table.name)"
+                              >
+                                {{ isFavorited(p.id, db.name, node.table.name) ? '★' : '☆' }}
+                              </button>
+                              <span class="tree-label">{{ node.table.name }}</span>
+                              <span
+                                v-if="tableDisplayComment(p.id, db.name, node.table) && !isRedisProfile(p)"
+                                class="tree-col-comment"
+                              >
+                                {{ tableDisplayComment(p.id, db.name, node.table) }}
+                              </span>
+                              <span class="tree-meta">
+                                {{
+                                  isRedisProfile(p)
+                                    ? [node.table.tableType, node.table.engine].filter(Boolean).join(' · ')
+                                    : tableDisplayRows(p.id, db.name, node.table)
+                                }}
+                              </span>
+                              <span class="tree-hover-actions" @click.stop>
+                                <button
+                                  class="icon-btn compact"
+                                  :title="isRedisProfile(p) ? '读取键值 (GET / HGETALL / LRANGE ...)' : t('ctxQueryTop100')"
+                                  @click="emit('query-top100', p, db.name, node.table.name)"
+                                >
+                                  查表
+                                </button>
+                                <button
+                                  class="icon-btn compact"
+                                  :title="isRedisProfile(p) ? '查看 Key 详细信息与命令模板' : t('ctxViewDdl')"
+                                  @click="emit('view-ddl', p, db.name, node.table.name)"
+                                >
+                                  {{ isRedisProfile(p) ? 'INFO' : 'DDL' }}
+                                </button>
+                              </span>
                             </div>
 
-                            <div
-                              v-for="idx in indexesByKey[`${p.id}:${db.name}:${tbl.name}`] ?? []"
-                              :key="`idx-${idx.name}`"
-                              class="tree-row"
-                              style="padding-left: 76px"
-                            >
-                              <span class="tree-kind-tag idx">IDX</span>
-                              <span class="tree-label" style="color: var(--text-secondary)">
-                                {{ idx.name }}
-                              </span>
-                              <span class="tree-meta">{{ idx.columns.join(',') }}</span>
-                            </div>
+                            <!-- Columns, Indexes & Foreign Keys -->
+                            <div v-if="expandedTables[`${p.id}:${db.name}:${node.table.name}`]">
+                              <div
+                                v-for="col in columnsByKey[`${p.id}:${db.name}:${node.table.name}`] ?? []"
+                                :key="col.name"
+                                class="tree-row"
+                                style="padding-left: 76px"
+                                :data-speed-label="`${node.table.name}.${col.name}`"
+                                :draggable="!isRedisProfile(p)"
+                                :title="[col.name, col.dataType, col.isPrimaryKey ? 'PK' : '', col.nullable ? 'NULL' : 'NOT NULL', col.comment ? `注释: ${col.comment}` : '', '双击复制 · 拖拽插入到 SQL 编辑器'].filter(Boolean).join('\n')"
+                                @dragstart="!isRedisProfile(p) && onDragColumnStart($event, p, db.name, node.table.name, col.name)"
+                                @dblclick="emit('copy-text', col.name)"
+                              >
+                                <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
+                                <span class="tree-label">{{ col.name }}</span>
+                                <span v-if="col.comment" class="tree-col-comment">{{ col.comment }}</span>
+                                <span class="tree-meta">{{ col.dataType }}</span>
+                              </div>
 
-                            <div
-                              v-for="fk in foreignKeysByKey?.[`${p.id}:${db.name}:${tbl.name}`] ?? []"
-                              :key="`fk-${fk.name}-${fk.columnName}`"
-                              class="tree-row"
-                              style="padding-left: 76px"
-                              :title="`外键 ${fk.name}: ${fk.columnName} -> ${fk.referencedTable}.${fk.referencedColumn}`"
-                            >
-                              <span class="tree-kind-tag fk">FK</span>
-                              <span class="tree-label" style="color: var(--accent)">
-                                {{ fk.columnName }}
-                              </span>
-                              <span class="tree-meta">→ {{ fk.referencedTable }}.{{ fk.referencedColumn }}</span>
+                              <div
+                                v-for="idx in indexesByKey[`${p.id}:${db.name}:${node.table.name}`] ?? []"
+                                :key="`idx-${idx.name}`"
+                                class="tree-row"
+                                style="padding-left: 76px"
+                              >
+                                <span class="tree-kind-tag idx">IDX</span>
+                                <span class="tree-label" style="color: var(--text-secondary)">
+                                  {{ idx.name }}
+                                </span>
+                                <span class="tree-meta">{{ idx.columns.join(',') }}</span>
+                              </div>
+
+                              <div
+                                v-for="fk in foreignKeysByKey?.[`${p.id}:${db.name}:${node.table.name}`] ?? []"
+                                :key="`fk-${fk.name}-${fk.columnName}`"
+                                class="tree-row"
+                                style="padding-left: 76px"
+                                :title="`外键 ${fk.name}: ${fk.columnName} -> ${fk.referencedTable}.${fk.referencedColumn}`"
+                              >
+                                <span class="tree-kind-tag fk">FK</span>
+                                <span class="tree-label" style="color: var(--accent)">
+                                  {{ fk.columnName }}
+                                </span>
+                                <span class="tree-meta">→ {{ fk.referencedTable }}.{{ fk.referencedColumn }}</span>
+                              </div>
                             </div>
                           </div>
-                        </div>
+                        </template>
                         <div
                           v-if="filterBaseTables(p.id, db.name).length > tableLimitForDb(`${p.id}:${db.name}`)"
                           style="display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px 60px"
@@ -1573,7 +2053,7 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                     <div
                       v-if="
                         objectFilter !== 'table' &&
-                        (filterViewTables(p.id, db.name).length > 0 || objectFilter === 'view')
+                        (filterRegularViewTables(p.id, db.name).length > 0 || objectFilter === 'view')
                       "
                     >
                       <div
@@ -1586,25 +2066,27 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                           {{ isViewsGroupExpanded(`${p.id}:${db.name}`) ? '▾' : '›' }}
                         </span>
                         <span class="tree-label">
-                          视图 ({{ filterViewTables(p.id, db.name).length }})
+                          视图 ({{ filterRegularViewTables(p.id, db.name).length }})
                         </span>
                       </div>
 
                       <div v-if="isViewsGroupExpanded(`${p.id}:${db.name}`)">
                         <div
-                          v-if="filterViewTables(p.id, db.name).length === 0"
+                          v-if="filterRegularViewTables(p.id, db.name).length === 0"
                           class="tree-row"
                           style="padding-left: 62px; color: var(--text-muted); font-size: 11.5px"
                         >
                           <span>暂无视图</span>
                         </div>
-                        <div v-for="tbl in filterViewTables(p.id, db.name)" :key="`view-${tbl.name}`">
+                        <div v-for="tbl in filterRegularViewTables(p.id, db.name)" :key="`view-${tbl.name}`">
                           <div
                             class="tree-row tree-row-view"
                             style="padding-left: 58px"
+                            :data-speed-label="tbl.name"
+                            :data-node-key="`t:${p.id}:${db.name}:${tbl.name}`"
                             :class="{ selected: selectedNodeKey === `t:${p.id}:${db.name}:${tbl.name}` }"
                             draggable="true"
-                            :title="`${tbl.name}（${isMaterializedView(tbl) ? '物化视图' : '视图'} · 只读 · 可拖拽到编辑器）${tbl.comment ? ` — ${tbl.comment}` : ''}`"
+                            :title="`${tbl.name}（视图 · 只读 · 可拖拽到编辑器）${tbl.comment ? ` — ${tbl.comment}` : ''}`"
                             @dragstart="onDragTableStart($event, p, db.name, tbl.name)"
                             @click="
                               selectedNodeKey = `t:${p.id}:${db.name}:${tbl.name}`;
@@ -1618,9 +2100,7 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                               {{ expandedTables[`${p.id}:${db.name}:${tbl.name}`] ? '▾' : '›' }}
                             </span>
                             <span class="tree-label">{{ tbl.name }}</span>
-                            <span :class="isMaterializedView(tbl) ? 'tree-mview-badge' : 'tree-view-badge'">
-                              {{ isMaterializedView(tbl) ? '物化视图' : '视图' }}
-                            </span>
+                            <span class="tree-view-badge">视图</span>
                             <span class="tree-hover-actions" @click.stop>
                               <button
                                 class="icon-btn compact"
@@ -1646,6 +2126,7 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                               :key="col.name"
                               class="tree-row"
                               style="padding-left: 76px"
+                              :data-speed-label="`${tbl.name}.${col.name}`"
                               draggable="true"
                               title="双击复制 · 拖拽插入到 SQL 编辑器"
                               @dragstart="onDragColumnStart($event, p, db.name, tbl.name, col.name)"
@@ -1655,6 +2136,60 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                               <span class="tree-meta">{{ col.dataType }}</span>
                             </div>
                           </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Dedicated Materialized Views Group -->
+                    <div
+                      v-if="!isRedisProfile(p) && materializedViewsForDb(p.id, db.name).length > 0"
+                    >
+                      <div
+                        class="tree-row tree-group-row"
+                        style="padding-left: 46px"
+                        @click="expandedMatViewsGroup[`${p.id}:${db.name}`] = !expandedMatViewsGroup[`${p.id}:${db.name}`]"
+                      >
+                        <span class="tree-chevron">
+                          {{ expandedMatViewsGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
+                        </span>
+                        <span class="tree-label">
+                          物化视图 ({{ materializedViewsForDb(p.id, db.name).length }})
+                        </span>
+                      </div>
+                      <div v-if="expandedMatViewsGroup[`${p.id}:${db.name}`]">
+                        <div
+                          v-for="mv in materializedViewsForDb(p.id, db.name)"
+                          :key="`mv-${mv.name}`"
+                          class="tree-row tree-row-view"
+                          style="padding-left: 62px"
+                          :data-speed-label="mv.name"
+                          :data-node-key="`mv:${p.id}:${db.name}:${mv.name}`"
+                          :title="`物化视图 ${mv.name}${mv.comment ? ` — ${mv.comment}` : ''}（右键可一键刷新）`"
+                          @click="
+                            selectedNodeKey = `mv:${p.id}:${db.name}:${mv.name}`;
+                            emit('select-table', p, db.name, mv.name);
+                          "
+                          @dblclick="emit('query-top100', p, db.name, mv.name)"
+                          @contextmenu="openTableContext($event, p, db.name, mv.name, true)"
+                        >
+                          <span class="tree-mview-badge">MV</span>
+                          <span class="tree-label">{{ mv.name }}</span>
+                          <span class="tree-hover-actions" @click.stop>
+                            <button
+                              class="icon-btn compact"
+                              title="一键刷新物化视图 (REFRESH MATERIALIZED VIEW)"
+                              @click="emit('refresh-materialized-view', p, db.name, mv.name)"
+                            >
+                              刷新
+                            </button>
+                            <button
+                              class="icon-btn compact"
+                              title="查看物化视图 DDL"
+                              @click="emit('view-ddl', p, db.name, mv.name)"
+                            >
+                              DDL
+                            </button>
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -1891,6 +2426,47 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
                         <span class="tree-meta">
                           {{ [pt.method, formatApproxRowCount(pt.tableRows)].filter(Boolean).join(' · ') }}
                         </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Synonyms Group -->
+                  <div
+                    v-if="!isRedisProfile(p) && synonymsForDb(p.id, db.name).length > 0"
+                  >
+                    <div
+                      class="tree-row tree-group-row"
+                      style="padding-left: 46px"
+                      @click="expandedSynonymsGroup[`${p.id}:${db.name}`] = !expandedSynonymsGroup[`${p.id}:${db.name}`]"
+                    >
+                      <span class="tree-chevron">
+                        {{ expandedSynonymsGroup[`${p.id}:${db.name}`] ? '▾' : '›' }}
+                      </span>
+                      <span class="tree-label">
+                        同义词 ({{ synonymsForDb(p.id, db.name).length }})
+                      </span>
+                    </div>
+                    <div v-if="expandedSynonymsGroup[`${p.id}:${db.name}`]">
+                      <div
+                        v-for="syn in synonymsForDb(p.id, db.name)"
+                        :key="`syn-${syn.name}`"
+                        class="tree-row"
+                        style="padding-left: 66px"
+                        :data-speed-label="syn.name"
+                        :title="`同义词 ${syn.name}${syn.target ? ` -> ${syn.target}` : ''}`"
+                        @click="
+                          emit('inspect-synonym', {
+                            profile: p,
+                            dbName: db.name,
+                            name: syn.name,
+                            target: syn.target,
+                          })
+                        "
+                        @contextmenu="openSynonymContext($event, p, db.name, syn)"
+                      >
+                        <span class="tree-extra-tag syn">SYN</span>
+                        <span class="tree-label">{{ syn.name }}</span>
+                        <span class="tree-meta">{{ syn.target ? `→ ${syn.target}` : '' }}</span>
                       </div>
                     </div>
                   </div>
@@ -2142,10 +2718,37 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
           <button class="dropdown-item" @click="emit('export-db-ddl', ctxMenu.profile, ctxMenu.dbName)">
             <span>查看全库建表 DDL（新控制台）</span>
           </button>
+          <button class="dropdown-item" @click="emit('open-sql-generator', ctxMenu.profile, ctxMenu.dbName)">
+            <span>SQL 生成器 (Ctrl+Alt+G)...</span>
+          </button>
           <button class="dropdown-item" @click="emit('run-sql-file', ctxMenu.profile, ctxMenu.dbName)">
             <span>运行本地 SQL 文件...</span>
           </button>
         </template>
+        <div class="dropdown-sep" />
+        <div class="ctx-color-row" @click.stop>
+          <span class="ctx-color-label">对象标色</span>
+          <div class="ctx-color-swatches">
+            <button
+              v-for="preset in TREE_OBJECT_COLOR_PRESETS"
+              :key="`dbc-${preset.id}`"
+              type="button"
+              class="ctx-color-swatch"
+              :class="{ active: objectColorMap[dbColorKey(ctxMenu.profile.id, ctxMenu.dbName)] === preset.id }"
+              :style="{ background: preset.color }"
+              :title="`标记为${preset.label}`"
+              @click="applyObjectColor(dbColorKey(ctxMenu.profile.id, ctxMenu.dbName), preset.id); closeContext()"
+            />
+            <button
+              type="button"
+              class="ctx-color-clear"
+              title="清除标色"
+              @click="applyObjectColor(dbColorKey(ctxMenu.profile.id, ctxMenu.dbName), null); closeContext()"
+            >
+              ×
+            </button>
+          </div>
+        </div>
         <div class="dropdown-sep" />
         <button class="dropdown-item" @click="emit('copy-text', ctxMenu.dbName)">
           <span>{{ isRedisProfile(ctxMenu.profile) ? '复制逻辑库名称' : '复制数据库名' }}</span>
@@ -2232,11 +2835,38 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         <template v-else>
           <div class="dropdown-sep" />
           <button
+            v-if="ctxMenu.isMaterializedView"
+            class="dropdown-item"
+            @click="emit('refresh-materialized-view', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
+          >
+            <span>一键刷新物化视图 (REFRESH)...</span>
+          </button>
+          <button
+            class="dropdown-item"
+            @click="emit('open-sql-generator', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
+          >
+            <span>SQL 生成器 (Ctrl+Alt+G)...</span>
+          </button>
+          <button
+            class="dropdown-item"
+            @click="emit('find-object-usages', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
+          >
+            <span>查找引用 (Alt+F7)...</span>
+          </button>
+          <button
+            v-if="!ctxMenu.isView"
+            class="dropdown-item"
+            @click="emit('open-safe-rename', ctxMenu.profile, ctxMenu.dbName, 'table', ctxMenu.tableName, ctxMenu.tableName)"
+          >
+            <span>安全重命名重构 (Shift+F6)...</span>
+          </button>
+          <div class="dropdown-sep" />
+          <button
             v-if="!ctxMenu.isView"
             class="dropdown-item"
             @click="emit('open-alter-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>可视化修改表结构...</span>
+            <span>可视化修改表结构 (Ctrl+F6)...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
@@ -2354,6 +2984,30 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
           <span>{{ isRedisProfile(ctxMenu.profile) ? '复制 Key 名称' : ctxMenu.isView ? '复制视图名称' : t('ctxCopyName') }}</span>
         </button>
         <div class="dropdown-sep" />
+        <div class="ctx-color-row" @click.stop>
+          <span class="ctx-color-label">对象标色</span>
+          <div class="ctx-color-swatches">
+            <button
+              v-for="preset in TREE_OBJECT_COLOR_PRESETS"
+              :key="`tblc-${preset.id}`"
+              type="button"
+              class="ctx-color-swatch"
+              :class="{ active: objectColorMap[tableColorKey(ctxMenu.profile.id, ctxMenu.dbName, ctxMenu.tableName)] === preset.id }"
+              :style="{ background: preset.color }"
+              :title="`标记为${preset.label}`"
+              @click="applyObjectColor(tableColorKey(ctxMenu.profile.id, ctxMenu.dbName, ctxMenu.tableName), preset.id); closeContext()"
+            />
+            <button
+              type="button"
+              class="ctx-color-clear"
+              title="清除标色"
+              @click="applyObjectColor(tableColorKey(ctxMenu.profile.id, ctxMenu.dbName, ctxMenu.tableName), null); closeContext()"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+        <div class="dropdown-sep" />
         <button
           v-if="!isRedisProfile(ctxMenu.profile) && !ctxMenu.isView"
           class="dropdown-item"
@@ -2386,31 +3040,78 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         </button>
         <button
           class="dropdown-item"
+          @click="emit('find-object-usages', ctxMenu.profile, ctxMenu.dbName, ctxMenu.routine.name)"
+        >
+          <span>查找引用 (Alt+F7)...</span>
+        </button>
+        <button
+          class="dropdown-item"
+          @click="emit('open-sql-generator', ctxMenu.profile, ctxMenu.dbName, ctxMenu.routine.name)"
+        >
+          <span>SQL 生成器 (Ctrl+Alt+G)...</span>
+        </button>
+        <button
+          class="dropdown-item"
           @click="emit('copy-text', ctxMenu.routine.name)"
         >
           <span>复制名称 ({{ ctxMenu.routine.name }})</span>
         </button>
       </template>
 
-      <template v-else-if="ctxMenu.kind === 'extra-object' && ctxMenu.profile && ctxMenu.dbName && ctxMenu.extraObj">
-        <button
-          class="dropdown-item"
-          @click="
-            emit('inspect-extra-object', {
-              profile: ctxMenu.profile,
-              dbName: ctxMenu.dbName,
-              ...ctxMenu.extraObj,
-            })
-          "
-        >
-          <span>查看对象详情 / 定义</span>
-        </button>
-        <button
-          class="dropdown-item"
-          @click="emit('copy-text', ctxMenu.extraObj.name)"
-        >
-          <span>复制对象名称 ({{ ctxMenu.extraObj.name }})</span>
-        </button>
+      <template v-else-if="ctxMenu.kind === 'extra-object' && ctxMenu.profile && ctxMenu.dbName && (ctxMenu.extraObj || ctxMenu.synonymObj)">
+        <template v-if="ctxMenu.extraObj">
+          <button
+            class="dropdown-item"
+            @click="
+              emit('inspect-extra-object', {
+                profile: ctxMenu.profile,
+                dbName: ctxMenu.dbName,
+                ...ctxMenu.extraObj,
+              })
+            "
+          >
+            <span>查看对象详情 / 定义</span>
+          </button>
+          <button
+            class="dropdown-item"
+            @click="emit('find-object-usages', ctxMenu.profile, ctxMenu.dbName, ctxMenu.extraObj.name)"
+          >
+            <span>查找引用 (Alt+F7)...</span>
+          </button>
+          <button
+            class="dropdown-item"
+            @click="emit('copy-text', ctxMenu.extraObj.name)"
+          >
+            <span>复制对象名称 ({{ ctxMenu.extraObj.name }})</span>
+          </button>
+        </template>
+        <template v-else-if="ctxMenu.synonymObj">
+          <button
+            class="dropdown-item"
+            @click="
+              emit('inspect-synonym', {
+                profile: ctxMenu.profile,
+                dbName: ctxMenu.dbName,
+                name: ctxMenu.synonymObj.name,
+                target: ctxMenu.synonymObj.target,
+              })
+            "
+          >
+            <span>查看同义词目标</span>
+          </button>
+          <button
+            class="dropdown-item"
+            @click="emit('find-object-usages', ctxMenu.profile, ctxMenu.dbName, ctxMenu.synonymObj.name)"
+          >
+            <span>查找引用 (Alt+F7)...</span>
+          </button>
+          <button
+            class="dropdown-item"
+            @click="emit('copy-text', ctxMenu.synonymObj.name)"
+          >
+            <span>复制同义词名称 ({{ ctxMenu.synonymObj.name }})</span>
+          </button>
+        </template>
       </template>
 
       <template v-else-if="ctxMenu.kind === 'redis-folder' && ctxMenu.profile && ctxMenu.dbName && ctxMenu.redisPrefix">
@@ -2517,5 +3218,131 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
 .tree-extra-tag.part {
   background: var(--bg-control);
   color: var(--text-secondary);
+}
+
+.tree-extra-tag.syn {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.tree-prefix-toggle {
+  margin-left: auto;
+}
+
+.tree-prefix-badge {
+  font-size: 9px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.tree-obj-color-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.tree-speed-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  margin: 0 6px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated, var(--bg-island)));
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+  font-size: 11.5px;
+}
+
+.tree-speed-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.tree-speed-query {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.tree-speed-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.tree-speed-count.empty {
+  color: var(--prod);
+}
+
+:deep(.tree-row.speed-match) {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+:deep(.tree-row.speed-match-current) {
+  outline: 1.5px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.ctx-color-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+}
+
+.ctx-color-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.ctx-color-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ctx-color-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.ctx-color-swatch.active {
+  border-color: var(--text-primary);
+  transform: scale(1.15);
+}
+
+.ctx-color-clear {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--border-control, var(--border));
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
 }
 </style>

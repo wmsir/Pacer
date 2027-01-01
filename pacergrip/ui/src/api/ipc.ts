@@ -1156,29 +1156,39 @@ export async function listActiveConnections(): Promise<string[]> {
   return invoke('list_active_connections_cmd');
 }
 
-export async function getTransactionStatus(profileId: string): Promise<TransactionStatus> {
+export async function getTransactionStatus(
+  profileId: string,
+  sessionId?: string | null,
+): Promise<TransactionStatus> {
   if (!isTauriRuntime()) {
     return { supported: false, manualMode: false, inTransaction: false, pendingStatements: 0 };
   }
-  return invoke('get_transaction_status_cmd', { profileId });
+  return invoke('get_transaction_status_cmd', { profileId, sessionId: sessionId ?? null });
 }
 
 export async function setTransactionMode(
   profileId: string,
   manual: boolean,
+  sessionId?: string | null,
 ): Promise<TransactionStatus> {
   assertTauri();
-  return invoke('set_transaction_mode_cmd', { profileId, manual });
+  return invoke('set_transaction_mode_cmd', { profileId, manual, sessionId: sessionId ?? null });
 }
 
-export async function commitTransaction(profileId: string): Promise<TransactionStatus> {
+export async function commitTransaction(
+  profileId: string,
+  sessionId?: string | null,
+): Promise<TransactionStatus> {
   assertTauri();
-  return invoke('commit_transaction_cmd', { profileId });
+  return invoke('commit_transaction_cmd', { profileId, sessionId: sessionId ?? null });
 }
 
-export async function rollbackTransaction(profileId: string): Promise<TransactionStatus> {
+export async function rollbackTransaction(
+  profileId: string,
+  sessionId?: string | null,
+): Promise<TransactionStatus> {
   assertTauri();
-  return invoke('rollback_transaction_cmd', { profileId });
+  return invoke('rollback_transaction_cmd', { profileId, sessionId: sessionId ?? null });
 }
 
 export async function getTableDdl(
@@ -1199,6 +1209,7 @@ export async function executeSql(
   queryId?: string,
   timeoutSec?: number | null,
   skipHistory?: boolean,
+  sessionId?: string | null,
 ): Promise<QuerySummary> {
   assertTauri();
   if (isOhosRuntime()) {
@@ -1212,6 +1223,7 @@ export async function executeSql(
         queryId: queryId ?? null,
         timeoutSec: timeoutSec ?? null,
         skipHistory: skipHistory ?? false,
+        sessionId: sessionId ?? null,
       },
       (chunk) => {
         if (chunk) {
@@ -1246,6 +1258,7 @@ export async function executeSql(
     queryId: queryId ?? null,
     timeoutSec: timeoutSec ?? null,
     skipHistory: skipHistory ?? false,
+    sessionId: sessionId ?? null,
     onChunk,
   });
 
@@ -4745,5 +4758,220 @@ export async function inspectOlapClusterMetadata(
   return invoke('inspect_olap_cluster_metadata_cmd', {
     profileId,
     dbName: dbName || null,
+  });
+}
+
+// ============================================================================
+// v0.10.24 DataGrip Parity Power APIs
+// ============================================================================
+
+export interface ConsoleSessionInfoDto {
+  sessionKey: string;
+  profileId: string;
+  profileName: string;
+  sessionId: string;
+  inTransaction: boolean;
+  manualMode: boolean;
+  pendingStatements: number;
+  searchPath: string[];
+  lastUsedSecsAgo: number;
+}
+
+export interface VisualExplainNodeDto {
+  id: string;
+  parentId?: string | null;
+  operation: string;
+  objectName?: string | null;
+  indexName?: string | null;
+  totalCost: number;
+  selfCost: number;
+  costPct: number;
+  actualTimeMs?: number | null;
+  estRows: number;
+  actualRows?: number | null;
+  rowSkewRatio?: number | null;
+  warnings: string[];
+  filter?: string | null;
+  rawAttributes: Record<string, unknown>;
+}
+
+export interface VisualExplainPlanDto {
+  dialect: string;
+  totalCost: number;
+  totalTimeMs?: number | null;
+  nodes: VisualExplainNodeDto[];
+  bottleneckNodeId?: string | null;
+  summaryWarnings: string[];
+  rawFormat: string;
+}
+
+export interface DbObjectUsageHitDto {
+  sourceKind: 'view' | 'routine' | 'trigger' | 'foreign_key' | 'script_file';
+  objectName: string;
+  schemaName: string;
+  filePath?: string | null;
+  line: number;
+  snippet: string;
+}
+
+export interface SafeRenameRefactorPlanDto {
+  targetKind: 'table' | 'column';
+  schemaName: string;
+  tableName: string;
+  oldName: string;
+  newName: string;
+  ddlStatements: string[];
+  dependentUsages: DbObjectUsageHitDto[];
+  warnings: string[];
+}
+
+export interface SchemaCacheSnapshotDto {
+  profileId: string;
+  updatedAtEpochMs: number;
+  signature: string;
+  databases: DatabaseMeta[];
+  tablesByDb: Record<string, TableMeta[]>;
+  columnsByTable: Record<string, ColumnMeta[]>;
+  extraObjectsByDb?: Record<string, DbExtraObjectsDto>;
+}
+
+export interface StreamingSqlScriptProgressDto {
+  jobId: string;
+  filePath: string;
+  bytesProcessed: number;
+  totalBytes: number;
+  statementsExecuted: number;
+  statementsFailed: number;
+  durationMs: number;
+  state: 'running' | 'completed' | 'failed' | 'cancelled';
+  lastError?: string | null;
+  errorsSample: string[];
+}
+
+export async function listConsoleSessions(
+  profileId?: string | null,
+): Promise<ConsoleSessionInfoDto[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke('list_console_sessions_cmd', { profileId: profileId || null });
+}
+
+export async function closeConsoleSession(
+  profileId: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke('close_console_session_cmd', { profileId, sessionId });
+}
+
+export async function setSessionSearchPath(
+  profileId: string,
+  dbName: string,
+  schemas: string[],
+  sessionId?: string | null,
+): Promise<string[]> {
+  assertTauri();
+  return invoke('set_session_search_path_cmd', {
+    profileId,
+    dbName,
+    schemas,
+    sessionId: sessionId ?? null,
+  });
+}
+
+export async function explainVisualPlan(
+  profileId: string,
+  dbName: string,
+  sql: string,
+  analyze = false,
+): Promise<VisualExplainPlanDto> {
+  assertTauri();
+  return invoke('explain_visual_plan_cmd', { profileId, dbName, sql, analyze });
+}
+
+export async function findDatabaseObjectUsages(
+  profileId: string,
+  dbName: string,
+  targetName: string,
+  parentTable?: string | null,
+  workspaceDir?: string | null,
+): Promise<DbObjectUsageHitDto[]> {
+  assertTauri();
+  return invoke('find_database_object_usages_cmd', {
+    profileId,
+    dbName,
+    targetName,
+    parentTable: parentTable ?? null,
+    workspaceDir: workspaceDir ?? null,
+  });
+}
+
+export async function previewSafeRenameRefactor(
+  profileId: string,
+  dbName: string,
+  targetKind: 'table' | 'column',
+  tableName: string,
+  oldName: string,
+  newName: string,
+  workspaceDir?: string | null,
+): Promise<SafeRenameRefactorPlanDto> {
+  assertTauri();
+  return invoke('preview_safe_rename_refactor_cmd', {
+    profileId,
+    dbName,
+    targetKind,
+    tableName,
+    oldName,
+    newName,
+    workspaceDir: workspaceDir ?? null,
+  });
+}
+
+const SCHEMA_CACHE_LS_PREFIX = 'pacer.schemaCache.v1.';
+
+export async function loadSchemaCacheSnapshot(
+  profileId: string,
+): Promise<SchemaCacheSnapshotDto | null> {
+  if (!isTauriRuntime()) {
+    try {
+      const raw = globalThis.localStorage?.getItem(`${SCHEMA_CACHE_LS_PREFIX}${profileId}`);
+      return raw ? (JSON.parse(raw) as SchemaCacheSnapshotDto) : null;
+    } catch {
+      return null;
+    }
+  }
+  return invoke('load_schema_cache_snapshot_cmd', { profileId });
+}
+
+export async function saveSchemaCacheSnapshot(
+  snapshot: SchemaCacheSnapshotDto,
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    try {
+      globalThis.localStorage?.setItem(
+        `${SCHEMA_CACHE_LS_PREFIX}${snapshot.profileId}`,
+        JSON.stringify(snapshot),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return invoke('save_schema_cache_snapshot_cmd', { snapshot });
+}
+
+export async function runLargeSqlScriptStream(
+  profileId: string,
+  dbName: string,
+  filePath: string,
+  continueOnError = false,
+  sessionId?: string | null,
+): Promise<StreamingSqlScriptProgressDto> {
+  assertTauri();
+  return invoke('run_large_sql_script_stream_cmd', {
+    profileId,
+    dbName,
+    filePath,
+    continueOnError,
+    sessionId: sessionId ?? null,
   });
 }

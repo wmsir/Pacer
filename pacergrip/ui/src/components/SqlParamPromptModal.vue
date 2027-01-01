@@ -3,11 +3,17 @@ import { computed, nextTick, ref, watch } from 'vue';
 import {
   applySqlParameters,
   clearParamHistory,
+  deleteParamProfileForSql,
   loadParamHistory,
+  loadParamProfilesForSql,
+  parseOrmSqlLog,
   parseSqlParameters,
   saveParamHistory,
+  saveParamProfileForSql,
+  type OrmLogRestoreResult,
   type SqlParamBindingValue,
   type SqlParamHistoryEntry,
+  type SqlParamProfileSnapshot,
   type SqlParameterDescriptor,
   type SqlParamValueType,
 } from '../utils/sqlParams';
@@ -28,6 +34,17 @@ const emit = defineEmits<{
 
 const bindings = ref<Record<string, SqlParamBindingValue>>({});
 const historyMap = ref<Record<string, SqlParamHistoryEntry>>({});
+const savedProfiles = ref<SqlParamProfileSnapshot[]>([]);
+const activeProfileId = ref('');
+const newProfileName = ref('');
+const showSaveProfileInput = ref(false);
+
+// ORM Log Restore panel state
+const showOrmLogBar = ref(false);
+const ormLogInput = ref('');
+const ormLogResult = ref<OrmLogRestoreResult | null>(null);
+const ormFeedback = ref('');
+
 const firstInputRef = ref<HTMLInputElement | null>(null);
 const copiedPreview = ref(false);
 
@@ -49,6 +66,13 @@ const canExecute = computed(
 function initBindings() {
   const hist = loadParamHistory();
   historyMap.value = hist;
+  savedProfiles.value = loadParamProfilesForSql(props.sql);
+  activeProfileId.value = '';
+  showSaveProfileInput.value = false;
+  newProfileName.value = '';
+  ormLogResult.value = null;
+  ormFeedback.value = '';
+
   const next: Record<string, SqlParamBindingValue> = {};
   for (const p of parameters.value) {
     const remembered = hist[p.key];
@@ -79,24 +103,130 @@ watch(
 
 function syntaxLabel(param: SqlParameterDescriptor): string {
   if (param.syntax === 'colon') return `:${param.name}`;
-  if (param.syntax === 'mybatis') return `#{${param.name}}`;
+  if (param.syntax === 'mybatis') {
+    return param.jdbcType ? `#{${param.name}, jdbcType=${param.jdbcType}}` : `#{${param.name}}`;
+  }
   if (param.syntax === 'dollar') return `\${${param.name}}`;
+  if (param.syntax === 'pg_positional') return param.name;
+  if (param.syntax === 'mssql_at') return param.name;
   return `? (#${param.position ?? 1})`;
+}
+
+function inputPlaceholder(type?: SqlParamValueType): string {
+  if (type === 'number') return '输入数字，如 1001';
+  if (type === 'list') return '输入逗号分隔值，如 101, 102, 103 或 PAID, SHIPPED';
+  if (type === 'raw') return '输入 SQL 片段，如 1, 2, 3 或 NOW()';
+  return '输入字符串值（自动转义单引号）';
 }
 
 function updateValue(key: string, value: string) {
   const cur = bindings.value[key] ?? { value: '', type: 'string' as SqlParamValueType };
   bindings.value = { ...bindings.value, [key]: { ...cur, value } };
+  activeProfileId.value = '';
 }
 
 function updateType(key: string, type: SqlParamValueType) {
   const cur = bindings.value[key] ?? { value: '', type: 'string' as SqlParamValueType };
   const nextValue = type === 'boolean' && !cur.value ? 'true' : cur.value;
   bindings.value = { ...bindings.value, [key]: { value: nextValue, type } };
+  activeProfileId.value = '';
 }
 
 function applyRecentValue(key: string, val: string) {
   updateValue(key, val);
+}
+
+function applySavedProfile(profile: SqlParamProfileSnapshot) {
+  const next: Record<string, SqlParamBindingValue> = { ...bindings.value };
+  for (const p of parameters.value) {
+    const saved = profile.bindings[p.key];
+    if (saved) {
+      next[p.key] = { value: saved.value, type: saved.type };
+    }
+  }
+  bindings.value = next;
+  activeProfileId.value = profile.id;
+}
+
+function openSaveProfilePrompt() {
+  showSaveProfileInput.value = true;
+  newProfileName.value = `参数集 ${savedProfiles.value.length + 1}`;
+}
+
+function confirmSaveProfile() {
+  const name = newProfileName.value.trim();
+  if (!name) return;
+  savedProfiles.value = saveParamProfileForSql(props.sql, name, bindings.value);
+  activeProfileId.value = savedProfiles.value[0]?.id ?? '';
+  showSaveProfileInput.value = false;
+  newProfileName.value = '';
+}
+
+function removeSavedProfile(profileId: string) {
+  savedProfiles.value = deleteParamProfileForSql(props.sql, profileId);
+  if (activeProfileId.value === profileId) {
+    activeProfileId.value = '';
+  }
+}
+
+function toggleOrmLogBar() {
+  showOrmLogBar.value = !showOrmLogBar.value;
+  ormFeedback.value = '';
+}
+
+async function pasteClipboardIntoOrmLog() {
+  try {
+    const txt = await navigator.clipboard?.readText();
+    if (txt) {
+      ormLogInput.value = txt;
+      handleParseOrmLog();
+    }
+  } catch {
+    ormFeedback.value = '请直接粘贴 MyBatis / Hibernate 日志到下方输入框';
+  }
+}
+
+function handleParseOrmLog() {
+  const res = parseOrmSqlLog(ormLogInput.value, { engineKey: props.engineKey });
+  ormLogResult.value = res;
+  if (!res.matched) {
+    ormFeedback.value = res.warnings[0] || '未能识别 ORM 日志格式';
+    return;
+  }
+
+  // Bind parsed parameters onto current SQL parameter slots by order
+  if (parameters.value.length > 0 && res.parameters.length > 0) {
+    const next: Record<string, SqlParamBindingValue> = { ...bindings.value };
+    let filled = 0;
+    parameters.value.forEach((param, idx) => {
+      const ormParam = res.parameters[idx];
+      if (!ormParam) return;
+      next[param.key] = { value: ormParam.rawValue, type: ormParam.inferredType };
+      filled += 1;
+    });
+    bindings.value = next;
+    ormFeedback.value = `已识别 ${res.framework.toUpperCase()} 日志并自动填充 ${filled} 个参数`;
+  } else if (res.restoredSql) {
+    ormFeedback.value = `已还原完整可执行 SQL（共 ${res.parameters.length} 个参数），可直接复制或执行`;
+  }
+}
+
+async function copyRestoredOrmSql() {
+  const sql = ormLogResult.value?.restoredSql;
+  if (!sql) return;
+  try {
+    await navigator.clipboard?.writeText(sql);
+  } catch {
+    // Fallback
+  }
+  emit('copy', sql);
+  ormFeedback.value = '已复制还原后的完整 SQL';
+}
+
+function executeRestoredOrmSql() {
+  const sql = ormLogResult.value?.restoredSql;
+  if (!sql) return;
+  emit('execute', { sql, bindings: { ...bindings.value } });
 }
 
 function handleClearHistory() {
@@ -152,7 +282,7 @@ function setFirstInputEl(el: unknown, index: number) {
     class="sp-backdrop"
     role="dialog"
     aria-modal="true"
-    aria-label="SQL 参数填充"
+    aria-label="SQL 参数填充与 ORM 日志还原"
     @keydown="handleKeydown"
     @mousedown.self="emit('close')"
   >
@@ -163,6 +293,14 @@ function setFirstInputEl(el: unknown, index: number) {
           <span class="sp-count-pill">{{ parameters.length }} 个参数</span>
         </div>
         <div class="sp-header-right">
+          <button
+            type="button"
+            class="sp-ghost-btn"
+            :class="{ active: showOrmLogBar }"
+            @click="toggleOrmLogBar"
+          >
+            粘贴 MyBatis / Hibernate 日志一键还原
+          </button>
           <button
             v-if="Object.keys(historyMap).length > 0"
             type="button"
@@ -179,8 +317,94 @@ function setFirstInputEl(el: unknown, index: number) {
       </header>
 
       <div class="sp-body">
+        <!-- ORM Log One-Click Restore Bar (MyBatis Preparing+Parameters / Hibernate binding parameter) -->
+        <section v-if="showOrmLogBar" class="sp-orm-panel">
+          <div class="sp-orm-head">
+            <span class="sp-orm-title">粘贴 MyBatis / Hibernate 日志一键还原</span>
+            <div class="sp-orm-actions">
+              <button type="button" class="sp-mini-btn" @click="pasteClipboardIntoOrmLog">
+                读取剪贴板
+              </button>
+              <button type="button" class="sp-mini-btn primary" @click="handleParseOrmLog">
+                解析并填充
+              </button>
+            </div>
+          </div>
+          <textarea
+            v-model="ormLogInput"
+            class="sp-orm-textarea"
+            rows="3"
+            placeholder="示例：&#10;==>  Preparing: SELECT * FROM orders WHERE user_id = ? AND status = ?&#10;==> Parameters: 10086(Long), PAID(String)"
+          />
+          <div v-if="ormFeedback" class="sp-orm-feedback">
+            <span>{{ ormFeedback }}</span>
+            <div v-if="ormLogResult?.restoredSql" class="sp-orm-actions">
+              <button type="button" class="sp-mini-btn" @click="copyRestoredOrmSql">
+                复制还原 SQL
+              </button>
+              <button type="button" class="sp-mini-btn primary" @click="executeRestoredOrmSql">
+                直接执行还原 SQL
+              </button>
+            </div>
+          </div>
+          <pre v-if="ormLogResult?.restoredSql" class="sp-orm-preview">{{ ormLogResult.restoredSql }}</pre>
+        </section>
+
+        <!-- Named Parameter Profile Snapshots Strip -->
+        <section v-if="parameters.length > 0" class="sp-profiles-bar">
+          <span class="sp-profiles-label">参数快照集:</span>
+          <div class="sp-profiles-list">
+            <div
+              v-for="prof in savedProfiles"
+              :key="prof.id"
+              class="sp-profile-chip"
+              :class="{ active: activeProfileId === prof.id }"
+            >
+              <button
+                type="button"
+                class="sp-profile-chip-main"
+                :title="`切换至参数集：${prof.name}`"
+                @click="applySavedProfile(prof)"
+              >
+                {{ prof.name }}
+              </button>
+              <button
+                type="button"
+                class="sp-profile-chip-del"
+                title="删除此参数快照"
+                @click="removeSavedProfile(prof.id)"
+              >
+                ×
+              </button>
+            </div>
+            <span v-if="savedProfiles.length === 0 && !showSaveProfileInput" class="sp-profiles-empty">
+              暂无已保存快照，可将当前参数存为命名配置以便一键切换
+            </span>
+          </div>
+
+          <div v-if="showSaveProfileInput" class="sp-profile-save-inline">
+            <input
+              v-model="newProfileName"
+              class="sp-profile-name-input"
+              placeholder="输入快照名称，如：测试用户A"
+              @keydown.enter.prevent="confirmSaveProfile"
+              @keydown.esc.prevent="showSaveProfileInput = false"
+            />
+            <button type="button" class="sp-mini-btn primary" @click="confirmSaveProfile">保存</button>
+            <button type="button" class="sp-mini-btn" @click="showSaveProfileInput = false">取消</button>
+          </div>
+          <button
+            v-else
+            type="button"
+            class="sp-mini-btn"
+            @click="openSaveProfilePrompt"
+          >
+            + 保存当前快照
+          </button>
+        </section>
+
         <div v-if="parameters.length === 0" class="sp-empty">
-          当前 SQL 中未检测到参数占位符（支持 <code>:name</code>、<code>#{name}</code>、<code>${name}</code>、<code>?</code>）。
+          当前 SQL 中未检测到参数占位符（支持 <code>:name</code>、<code>#{name,jdbcType=...}</code>、<code>${name}</code>、<code>$1</code>、<code>@p1</code>、<code>?</code> 及 <code>IN (:ids)</code>）。
         </div>
 
         <div v-else class="sp-param-list">
@@ -195,6 +419,7 @@ function setFirstInputEl(el: unknown, index: number) {
           >
             <div class="sp-param-meta">
               <span class="sp-param-token">{{ syntaxLabel(param) }}</span>
+              <span v-if="param.isInClause" class="sp-in-badge">IN 数组展开</span>
               <span v-if="param.occurrences.length > 1" class="sp-occ-badge">
                 ×{{ param.occurrences.length }}
               </span>
@@ -209,6 +434,7 @@ function setFirstInputEl(el: unknown, index: number) {
               >
                 <option value="string">字符串 (string)</option>
                 <option value="number">数值 (number)</option>
+                <option value="list">数组展开 (IN list)</option>
                 <option value="boolean">布尔 (boolean)</option>
                 <option value="null">空值 (NULL)</option>
                 <option value="raw">原始片段 (raw)</option>
@@ -241,16 +467,10 @@ function setFirstInputEl(el: unknown, index: number) {
                 v-else
                 :ref="(el) => setFirstInputEl(el, idx)"
                 class="sp-input"
-                :type="bindings[param.key]?.type === 'number' ? 'text' : 'text'"
+                type="text"
                 :inputmode="bindings[param.key]?.type === 'number' ? 'decimal' : 'text'"
                 :value="bindings[param.key]?.value ?? ''"
-                :placeholder="
-                  bindings[param.key]?.type === 'number'
-                    ? '输入数字，如 1001'
-                    : bindings[param.key]?.type === 'raw'
-                      ? '输入 SQL 片段，如 1, 2, 3 或 NOW()'
-                      : '输入字符串值（自动转义单引号）'
-                "
+                :placeholder="inputPlaceholder(bindings[param.key]?.type)"
                 @input="updateValue(param.key, ($event.target as HTMLInputElement).value)"
               />
             </div>
@@ -297,7 +517,7 @@ function setFirstInputEl(el: unknown, index: number) {
       </div>
 
       <footer class="sp-footer">
-        <span class="sp-shortcut-hint">提示：已按参数名自动记忆常用值 · 按 Ctrl+Enter 立即执行</span>
+        <span class="sp-shortcut-hint">支持 :name / $1 / #{param} / @p1 / IN (:ids) · 按 Ctrl+Enter 立即执行</span>
         <div class="sp-footer-actions">
           <button type="button" class="sp-btn" @click="emit('close')">取消</button>
           <button
@@ -327,8 +547,8 @@ function setFirstInputEl(el: unknown, index: number) {
 }
 
 .sp-modal {
-  width: min(760px, 94vw);
-  max-height: 86vh;
+  width: min(820px, 95vw);
+  max-height: 88vh;
   display: flex;
   flex-direction: column;
   border-radius: 10px;
@@ -346,6 +566,7 @@ function setFirstInputEl(el: unknown, index: number) {
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-raised, var(--bg-chrome));
+  gap: 8px;
 }
 
 .sp-header-left,
@@ -353,6 +574,7 @@ function setFirstInputEl(el: unknown, index: number) {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .sp-title {
@@ -390,10 +612,183 @@ function setFirstInputEl(el: unknown, index: number) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 16px;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
+}
+
+.sp-orm-panel {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-raised));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sp-orm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sp-orm-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.sp-orm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sp-orm-textarea {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-editor);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.sp-orm-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.sp-orm-preview {
+  margin: 0;
+  padding: 7px 9px;
+  max-height: 96px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--bg-editor);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sp-profiles-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.sp-profiles-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.sp-profiles-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.sp-profiles-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sp-profile-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-surface, var(--bg-editor));
+  overflow: hidden;
+}
+
+.sp-profile-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.sp-profile-chip-main {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.sp-profile-chip.active .sp-profile-chip-main {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sp-profile-chip-del {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 0 5px 0 2px;
+  cursor: pointer;
+}
+
+.sp-profile-chip-del:hover {
+  color: var(--prod);
+}
+
+.sp-profile-save-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sp-profile-name-input {
+  width: 150px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-editor);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.sp-mini-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-surface, var(--bg-island));
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sp-mini-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
 }
 
 .sp-empty {
@@ -408,11 +803,11 @@ function setFirstInputEl(el: unknown, index: number) {
 .sp-param-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
 .sp-param-row {
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 8px;
   border: 1px solid var(--border-control, var(--border));
   background: var(--bg-surface, var(--bg-editor));
@@ -443,6 +838,15 @@ function setFirstInputEl(el: unknown, index: number) {
   color: var(--accent);
 }
 
+.sp-in-badge {
+  font-size: 10px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--dev-bg);
+  color: var(--dev);
+  font-weight: 600;
+}
+
 .sp-occ-badge {
   font-size: 11px;
   padding: 0 6px;
@@ -458,7 +862,7 @@ function setFirstInputEl(el: unknown, index: number) {
 }
 
 .sp-select {
-  width: 150px;
+  width: 158px;
   flex-shrink: 0;
   height: 30px;
   padding: 0 8px;
@@ -612,7 +1016,7 @@ function setFirstInputEl(el: unknown, index: number) {
 .sp-preview-code {
   margin: 0;
   padding: 10px 12px;
-  max-height: 190px;
+  max-height: 180px;
   overflow: auto;
   border-radius: 8px;
   border: 1px solid var(--border-control, var(--border));
@@ -656,9 +1060,10 @@ function setFirstInputEl(el: unknown, index: number) {
   cursor: pointer;
 }
 
-.sp-ghost-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.sp-ghost-btn:hover,
+.sp-ghost-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .sp-btn {

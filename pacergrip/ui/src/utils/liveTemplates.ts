@@ -485,9 +485,104 @@ export function resolveLiveTemplateForContext(
   return resolved;
 }
 
+export interface SqlPostfixTemplateDoc {
+  trigger: string;
+  target: 'table' | 'column';
+  exampleInput: string;
+  exampleOutput: string;
+  description: string;
+}
+
+export const BUILTIN_POSTFIX_TEMPLATE_DOCS: ReadonlyArray<SqlPostfixTemplateDoc> = [
+  {
+    trigger: 'sel',
+    target: 'table',
+    exampleInput: 'orders.sel',
+    exampleOutput: 'SELECT * FROM orders WHERE ',
+    description: '快速展开为 SELECT * FROM <表> WHERE',
+  },
+  {
+    trigger: 'cnt',
+    target: 'table',
+    exampleInput: 'orders.cnt',
+    exampleOutput: 'SELECT COUNT(*) FROM orders',
+    description: '快速展开为 SELECT COUNT(*) FROM <表>',
+  },
+  {
+    trigger: 'dist',
+    target: 'table',
+    exampleInput: 'orders.dist',
+    exampleOutput: 'SELECT DISTINCT  FROM orders',
+    description: '快速展开为 SELECT DISTINCT ... FROM <表>',
+  },
+  {
+    trigger: 'wh',
+    target: 'table',
+    exampleInput: 'orders.wh',
+    exampleOutput: 'SELECT * FROM orders WHERE ',
+    description: '快速展开为带 WHERE 的查询语句',
+  },
+  {
+    trigger: 'ins',
+    target: 'table',
+    exampleInput: 'orders.ins',
+    exampleOutput: 'INSERT INTO orders () VALUES ()',
+    description: '快速展开为 INSERT INTO 模板',
+  },
+  {
+    trigger: 'upd',
+    target: 'table',
+    exampleInput: 'orders.upd',
+    exampleOutput: 'UPDATE orders SET  WHERE ',
+    description: '快速展开为带 WHERE 的 UPDATE 模板',
+  },
+  {
+    trigger: 'del',
+    target: 'table',
+    exampleInput: 'orders.del',
+    exampleOutput: 'DELETE FROM orders WHERE ',
+    description: '快速展开为带 WHERE 的 DELETE 模板',
+  },
+  {
+    trigger: 'nn',
+    target: 'column',
+    exampleInput: 'user_id.nn',
+    exampleOutput: 'user_id IS NOT NULL',
+    description: '快速展开为非空判定 IS NOT NULL',
+  },
+  {
+    trigger: 'null',
+    target: 'column',
+    exampleInput: 'user_id.null',
+    exampleOutput: 'user_id IS NULL',
+    description: '快速展开为空值判定 IS NULL',
+  },
+  {
+    trigger: 'ord',
+    target: 'column',
+    exampleInput: 'created_at.ord',
+    exampleOutput: 'ORDER BY created_at',
+    description: '快速展开为 ORDER BY 排序子句',
+  },
+  {
+    trigger: 'desc',
+    target: 'column',
+    exampleInput: 'created_at.desc',
+    exampleOutput: 'ORDER BY created_at DESC',
+    description: '快速展开为倒序 ORDER BY ... DESC',
+  },
+  {
+    trigger: 'grp',
+    target: 'column',
+    exampleInput: 'status.grp',
+    exampleOutput: 'GROUP BY status',
+    description: '快速展开为 GROUP BY 分组子句',
+  },
+];
+
 /**
- * Normalizes either CodeMirror (`${1:table}`, `${0}`) or JetBrains-style (`$table$`, `$END$`)
- * placeholder variables into valid CodeMirror snippet templates.
+ * Normalizes standard (`${1:table}`, `${0}`) or IDE-style (`$table$`, `$END$`)
+ * placeholder variables into valid snippet templates.
  */
 export function normalizeLiveTemplate(raw: string): string {
   if (!raw) return '';

@@ -5,11 +5,23 @@ import {
   gitWorkspaceCommit,
   gitWorkspaceDiff,
   gitWorkspaceStatus,
+  isNativeRuntime,
+  pickDirectoryToMount,
   type GitWorkspaceFileDto,
   type GitWorkspaceStatusDto,
   type WorkspaceFileEntry,
   type WorkspaceProject,
 } from '../api/ipc';
+import {
+  addAttachedExternalDir,
+  loadAttachedExternalDirs,
+  loadLocalScratches,
+  removeAttachedExternalDir,
+  saveLocalScratches,
+  suggestNextScratchName,
+  type AttachedExternalDirItem,
+  type ScratchFileMeta,
+} from '../utils/datagripWorkbenchTools';
 import { FILE_MANAGER_LABEL } from '../utils/keymap';
 import {
   buildStarterFileContent,
@@ -37,6 +49,8 @@ const props = defineProps<{
   dockSide: 'left' | 'right';
   workspaceDir?: string;
   showDemoManual?: boolean;
+  scratches?: ScratchFileMeta[];
+  attachedDirs?: Array<{ path: string; name?: string }>;
 }>();
 
 const emit = defineEmits<{
@@ -67,6 +81,13 @@ const emit = defineEmits<{
   (e: 'duplicate-file', sourcePath: string): void;
   (e: 'delete-entry', payload: { targetPath: string; isDir: boolean; recursive: boolean }): void;
   (e: 'copy-path', path: string): void;
+  (e: 'create-scratch', payload: { fileName: string; initialContent: string }): void;
+  (e: 'open-scratch', scratch: ScratchFileMeta): void;
+  (e: 'delete-scratch', id: string): void;
+  (e: 'attach-external-dir', dirPath?: string): void;
+  (e: 'detach-external-dir', dirPath: string): void;
+  (e: 'open-attached-dir', dirPath: string): void;
+  (e: 'run-sql-script-stream', filePath: string): void;
 }>();
 
 const { t } = useI18n();
@@ -76,6 +97,108 @@ const bodyEl = ref<HTMLDivElement | null>(null);
 const selectedDirPath = ref<string>('');
 const optionsMenuOpen = ref(false);
 const optionsBtnRef = ref<HTMLButtonElement | null>(null);
+
+// ==================== Scratches & Attached External Dirs ====================
+const scratchesCollapsed = ref(false);
+const attachedDirsCollapsed = ref(false);
+const localScratches = ref<ScratchFileMeta[]>(loadLocalScratches());
+const localAttachedDirs = ref<AttachedExternalDirItem[]>(loadAttachedExternalDirs());
+
+const effectiveScratches = computed<ScratchFileMeta[]>(() => {
+  const src = props.scratches ?? localScratches.value;
+  const q = filterText.value.trim().toLowerCase();
+  if (!q) return src;
+  return src.filter((s) => s.name.toLowerCase().includes(q));
+});
+
+const effectiveAttachedDirs = computed<AttachedExternalDirItem[]>(() => {
+  const merged = new Map<string, AttachedExternalDirItem>();
+  for (const d of localAttachedDirs.value) {
+    merged.set(normalizeFsPath(d.path).toLowerCase(), d);
+  }
+  for (const d of props.attachedDirs ?? []) {
+    const key = normalizeFsPath(d.path).toLowerCase();
+    if (!merged.has(key)) {
+      merged.set(key, {
+        path: d.path,
+        name: d.name || baseName(d.path),
+        addedAt: Date.now(),
+      });
+    }
+  }
+  const list = Array.from(merged.values());
+  const q = filterText.value.trim().toLowerCase();
+  if (!q) return list;
+  return list.filter(
+    (d) => d.name.toLowerCase().includes(q) || d.path.toLowerCase().includes(q),
+  );
+});
+
+function isSqlScriptFile(filePath: string): boolean {
+  return /\.(?:sql|ddl|dml|psql)$/i.test(filePath.trim());
+}
+
+function handleCreateScratch() {
+  const existingNames = (props.scratches ?? localScratches.value).map((s) => s.name);
+  const fileName = suggestNextScratchName(existingNames);
+  const initialContent = `-- 临时草稿 ${fileName}（独立存放，不污染项目 Git 仓库）\nSELECT 1 AS ok;\n`;
+  if (props.scratches === undefined) {
+    const next: ScratchFileMeta[] = [
+      {
+        id: `scratch_${Date.now().toString(36)}`,
+        name: fileName,
+        updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+      },
+      ...localScratches.value,
+    ];
+    localScratches.value = next;
+    saveLocalScratches(next);
+  }
+  scratchesCollapsed.value = false;
+  emit('create-scratch', { fileName, initialContent });
+}
+
+function handleOpenScratch(item: ScratchFileMeta) {
+  if (item.path) {
+    emit('open-file', item.path);
+  }
+  emit('open-scratch', item);
+}
+
+function handleDeleteScratch(id: string) {
+  if (props.scratches === undefined) {
+    localScratches.value = localScratches.value.filter((s) => s.id !== id);
+    saveLocalScratches(localScratches.value);
+  }
+  emit('delete-scratch', id);
+}
+
+async function handleAttachExternalDir() {
+  if (isNativeRuntime()) {
+    try {
+      const picked = await pickDirectoryToMount();
+      if (picked) {
+        localAttachedDirs.value = addAttachedExternalDir(picked);
+        attachedDirsCollapsed.value = false;
+        emit('attach-external-dir', picked);
+        return;
+      }
+      return;
+    } catch {
+      // Fall back to parent handler
+    }
+  }
+  emit('attach-external-dir');
+}
+
+function handleDetachExternalDir(dirPath: string) {
+  localAttachedDirs.value = removeAttachedExternalDir(dirPath);
+  emit('detach-external-dir', dirPath);
+}
+
+function handleOpenAttachedDir(dirPath: string) {
+  emit('open-attached-dir', dirPath);
+}
 
 // ==================== Workspace Git Integration State ====================
 const gitStatus = ref<GitWorkspaceStatusDto>({
@@ -731,6 +854,16 @@ const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
       icon: 'file-plus',
       run: () => emit('open-file', entry.path),
     },
+  ];
+  if (isSqlScriptFile(entry.path)) {
+    fileItems.push({
+      id: 'ctx-run-sql-stream',
+      label: '流式执行大脚本 (Run SQL Script...)',
+      icon: 'play-all',
+      run: () => emit('run-sql-script-stream', entry.path),
+    });
+  }
+  fileItems.push(
     {
       id: 'ctx-rename-file',
       label: '重命名',
@@ -743,7 +876,7 @@ const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
       icon: 'copy',
       run: () => emit('duplicate-file', entry.path),
     },
-  ];
+  );
   if (gitStatus.value.isGitRepo) {
     const absLow = normalizeFsPath(entry.path).toLowerCase();
     const hit = gitStatusByAbsPath.value.get(absLow);
@@ -1133,6 +1266,123 @@ defineExpose({ scrollToActiveFile, refreshGitStatus, openGitDiffModal });
             打开单个文件
           </button>
         </div>
+      </div>
+
+      <!-- Global Scratches Section (Isolated from Project Git Repo) -->
+      <div class="fe-extra-section">
+        <div class="recent-files-header" @click="scratchesCollapsed = !scratchesCollapsed">
+          <span style="display: inline-flex; align-items: center; gap: 5px">
+            <span class="tree-chevron">{{ scratchesCollapsed ? '›' : '▾' }}</span>
+            <span>临时草稿 (Scratches)</span>
+            <span class="pill pill-neutral">{{ effectiveScratches.length }}</span>
+          </span>
+          <span style="display: inline-flex; align-items: center; gap: 2px" @click.stop>
+            <button
+              type="button"
+              class="oi-chip-btn is-accent"
+              title="新建独立 SQL 临时草稿（不污染当前项目 Git 仓库）"
+              @click="handleCreateScratch"
+            >
+              + 新建草稿
+            </button>
+          </span>
+        </div>
+
+        <template v-if="!scratchesCollapsed">
+          <div v-if="effectiveScratches.length === 0" class="fe-section-empty">
+            暂无临时草稿，点击「+ 新建草稿」快速创建 scratch_1.sql
+          </div>
+          <div
+            v-for="sc in effectiveScratches"
+            :key="sc.id"
+            class="tree-row"
+            style="padding-left: 14px"
+            :class="{ selected: Boolean(sc.path && activeFilePath && pathsEqual(sc.path, activeFilePath)) }"
+            :title="sc.path || `${sc.name}（独立草稿，不进入 Git 变更）`"
+            @click="handleOpenScratch(sc)"
+          >
+            <span class="fe-scratch-pill">SQL</span>
+            <span class="tree-label">{{ sc.name }}</span>
+            <span class="oi-row-actions" @click.stop>
+              <button
+                v-if="sc.path && isSqlScriptFile(sc.path)"
+                type="button"
+                class="oi-icon-btn xs"
+                title="流式执行大脚本"
+                @click="emit('run-sql-script-stream', sc.path)"
+              >
+                <IdeIcon name="play-all" :size="12" />
+              </button>
+              <button
+                type="button"
+                class="oi-icon-btn xs"
+                title="删除此草稿"
+                @click="handleDeleteScratch(sc.id)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+        </template>
+      </div>
+
+      <!-- Attached External Directories Section (Persisted to localStorage) -->
+      <div class="fe-extra-section">
+        <div class="recent-files-header" @click="attachedDirsCollapsed = !attachedDirsCollapsed">
+          <span style="display: inline-flex; align-items: center; gap: 5px">
+            <span class="tree-chevron">{{ attachedDirsCollapsed ? '›' : '▾' }}</span>
+            <span>已挂载外部目录 (Attached Dirs)</span>
+            <span class="pill pill-neutral">{{ effectiveAttachedDirs.length }}</span>
+          </span>
+          <span style="display: inline-flex; align-items: center; gap: 2px" @click.stop>
+            <button
+              type="button"
+              class="oi-chip-btn"
+              title="挂载外部本地脚本目录（持久化记忆，多目录快速切换）"
+              @click="handleAttachExternalDir"
+            >
+              + 挂载目录
+            </button>
+          </span>
+        </div>
+
+        <template v-if="!attachedDirsCollapsed">
+          <div v-if="effectiveAttachedDirs.length === 0" class="fe-section-empty">
+            可挂载多个外部 SQL 目录以便跨项目快速切换
+          </div>
+          <div
+            v-for="adir in effectiveAttachedDirs"
+            :key="adir.path"
+            class="tree-row"
+            style="padding-left: 14px"
+            :class="{ selected: Boolean(mountedDir && pathsEqual(adir.path, mountedDir)) }"
+            :title="adir.path"
+            @click="handleOpenAttachedDir(adir.path)"
+          >
+            <span class="script-folder-glyph" aria-hidden="true">
+              <IdeIcon name="folder" :size="13" />
+            </span>
+            <span class="tree-label">{{ adir.name }}</span>
+            <span class="oi-row-actions" @click.stop>
+              <button
+                type="button"
+                class="oi-icon-btn xs"
+                :title="`在${FILE_MANAGER_LABEL}中显示`"
+                @click="emit('reveal-path', adir.path)"
+              >
+                <IdeIcon name="external" :size="12" />
+              </button>
+              <button
+                type="button"
+                class="oi-icon-btn xs"
+                title="移除此挂载目录"
+                @click="handleDetachExternalDir(adir.path)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+        </template>
       </div>
 
       <div v-if="showRecentFiles && recentFiles.length > 0" style="margin-top: 10px">
@@ -1789,5 +2039,28 @@ defineExpose({ scrollToActiveFile, refreshGitStatus, openGitDiffModal });
 .git-m-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.fe-extra-section {
+  margin-top: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.fe-section-empty {
+  padding: 5px 14px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.fe-scratch-pill {
+  font-size: 9px;
+  font-family: var(--font-mono);
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
 }
 </style>

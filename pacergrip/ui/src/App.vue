@@ -18,6 +18,7 @@ import {
   bindProjectRootDir,
   cancelQuery,
   checkAppUpdate,
+  closeConsoleSession,
   commitTransaction,
   consumeOhosPendingOpenFile,
   createDemoMarkdownFile,
@@ -75,6 +76,7 @@ import {
   listRoutines,
   listTables,
   listWorkspaceFiles,
+  loadSchemaCacheSnapshot,
   mcpGetStatus,
   normalizeLocalDbType,
   openDetachedEditorWindow,
@@ -112,9 +114,11 @@ import {
   saveConnection,
   saveConsoleScratch,
   saveProject,
+  saveSchemaCacheSnapshot,
   saveTextFile,
   setOhosCanConsumeBack,
   setProfileProxyMode,
+  setSessionSearchPath,
   setTransactionMode,
   subscribeHostEvent,
   syncOhosWindowTheme,
@@ -126,6 +130,7 @@ import {
   type ConnectionDraft,
   type ConnectionProfile,
   type DatabaseMeta,
+  type DbObjectUsageHitDto,
   type DirectConfig,
   type ExtensionMeta,
   type ForeignKeyMeta,
@@ -133,6 +138,7 @@ import {
   type LocalPluginManifest,
   type MarkdownSqlBlock,
   type McpStatusDto,
+  type SchemaCacheSnapshotDto,
   type NonProdGovernancePolicyDto,
   type OpenedFileDto,
   type PacerClientPrefsDto,
@@ -273,6 +279,23 @@ import BiDashboardModal from './components/BiDashboardModal.vue';
 import RoutineDesignerProfilerModal from './components/RoutineDesignerProfilerModal.vue';
 import VirtualFkDictModal from './components/VirtualFkDictModal.vue';
 import SqlFormatterProfileModal from './components/SqlFormatterProfileModal.vue';
+import DataGripPowerModals, { type DataGripPowerModalMode } from './components/DataGripPowerModals.vue';
+import {
+  addAttachedExternalDir,
+  loadAttachedExternalDirs,
+  loadClipboardHistory,
+  loadLocalScratches,
+  pushClipboardHistoryEntry,
+  removeAttachedExternalDir,
+  saveLocalScratches,
+  suggestNextScratchName,
+  type AttachedExternalDirItem,
+  type ClipboardHistoryEntry,
+  type ScratchFileMeta,
+  type SearchEverywhereFileItem,
+  type SearchEverywhereSymbolItem,
+} from './utils/datagripWorkbenchTools';
+import type { VimMode } from './utils/datagripEditorIntel';
 import {
   formatSqlWithProfile,
   loadSqlFormatterProfile,
@@ -803,6 +826,42 @@ const subbarMoreMenuItems = computed<ActionMenuEntry[]>(() => {
       icon: 'split',
       checked: Boolean(splitTab.value),
       run: () => toggleSplitEditor(),
+    },
+    {
+      id: 'subbar-split-direction',
+      label: splitEditorDirection.value === 'right' ? '切换为上下分屏 (Split Down)' : '切换为左右分屏 (Split Right)',
+      icon: 'split',
+      run: () => toggleSplitEditorDirection(),
+    },
+    {
+      id: 'subbar-visual-explain',
+      label: '图形化执行计划与火焰图 (Visual Explain)...',
+      icon: 'plan',
+      run: () => openDataGripPowerModal('explain'),
+    },
+    {
+      id: 'subbar-find-usages',
+      label: '查找数据库与脚本引用 (Alt+F7)...',
+      icon: 'search',
+      run: () => openDataGripPowerModal('usages-rename'),
+    },
+    {
+      id: 'subbar-sql-generator',
+      label: '多对象 DDL SQL 生成器 (Ctrl+Alt+G)...',
+      icon: 'file-sql',
+      run: () => openDataGripPowerModal('sql-generator'),
+    },
+    {
+      id: 'subbar-sessions-stream',
+      label: '控制台独立会话管理与大脚本流式执行...',
+      icon: 'sliders',
+      run: () => openDataGripPowerModal('sessions-stream'),
+    },
+    {
+      id: 'subbar-clipboard-grid',
+      label: '剪贴板历史 / 对比 / 终端表格转虚拟网格 (Ctrl+Shift+V)...',
+      icon: 'copy',
+      run: () => openDataGripPowerModal('clipboard-grid'),
     },
     {
       id: 'subbar-local-history',
@@ -2745,7 +2804,10 @@ const commercialTableName = ref('');
 const activeTxStatus = computed<TransactionStatus>(() => {
   const pid = activeProfile.value?.id;
   if (!pid) return { supported: false, manualMode: false, inTransaction: false, pendingStatements: 0 };
+  const sid = getEffectiveSessionId(activeTab.value?.id);
+  const key = getTxStatusKey(pid, sid);
   return (
+    txStatusBySession[key] ??
     txStatusByProfile[pid] ?? {
       supported: false,
       manualMode: false,
@@ -3096,6 +3158,541 @@ const routineProfilerInitialTab = ref<'routine' | 'profiler' | 'index' | 'olap'>
 const routineProfilerInitialSql = ref('');
 const virtualFkModalVisible = ref(false);
 const sqlFormatterProfileVisible = ref(false);
+
+// v0.10.24 Full DataGrip Parity State (Sessions, Split Direction, Vim, Inlay Hints, Cache, Power Modals, Scratches)
+const splitEditorDirection = ref<'right' | 'down'>(
+  localStorage.getItem('pacer.splitEditorDirection') === 'down' ? 'down' : 'right',
+);
+const editorVimMode = ref<boolean>(localStorage.getItem('pacer.editor.vimMode') === '1');
+const vimModeStatus = ref<VimMode | null>(null);
+const editorInlayHints = ref<boolean>(localStorage.getItem('pacer.editor.inlayHints') !== '0');
+const sessionIsolationMode = ref<'single' | 'per-console'>(
+  localStorage.getItem('pacer.sessionIsolationMode') === 'single' ? 'single' : 'per-console',
+);
+const txStatusBySession = reactive<Record<string, TransactionStatus>>({});
+const searchPathBySession = reactive<Record<string, string[]>>({});
+
+const datagripModalMode = ref<DataGripPowerModalMode>('none');
+const datagripModalProfileId = ref('');
+const datagripModalDbName = ref('');
+const datagripModalTableName = ref('');
+const datagripModalObjectName = ref('');
+const datagripModalColumnName = ref('');
+const datagripModalSql = ref('');
+const datagripModalScriptPath = ref('');
+const datagripModalSelectionText = ref('');
+
+const localScratches = ref<ScratchFileMeta[]>(loadLocalScratches());
+const attachedExternalDirs = ref<AttachedExternalDirItem[]>(loadAttachedExternalDirs());
+const clipboardHistory = ref<ClipboardHistoryEntry[]>(loadClipboardHistory());
+const hydratedSchemaProfiles = new Set<string>();
+const schemaPersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function getEffectiveSessionId(tabId?: string | null): string | null {
+  if (sessionIsolationMode.value !== 'per-console') return null;
+  const id = (tabId ?? activeTab.value?.id ?? '').trim();
+  return id || null;
+}
+
+function getTxStatusKey(profileId: string, sessionId?: string | null): string {
+  return sessionId ? `${profileId}::${sessionId}` : profileId;
+}
+
+function toggleSessionIsolationMode() {
+  sessionIsolationMode.value =
+    sessionIsolationMode.value === 'per-console' ? 'single' : 'per-console';
+  try {
+    localStorage.setItem('pacer.sessionIsolationMode', sessionIsolationMode.value);
+  } catch {
+    // ignore
+  }
+  if (activeProfile.value) {
+    void refreshTransactionStatus(activeProfile.value.id, activeTab.value?.id);
+  }
+  setStatus(
+    sessionIsolationMode.value === 'per-console'
+      ? '已切换为「控制台独立会话隔离 (Per-Console Session)」：各标签页拥有独立事务上下文'
+      : '已切换为「单连接共享会话 (Single Session)」模式',
+  );
+}
+
+function toggleSplitEditorDirection() {
+  splitEditorDirection.value = splitEditorDirection.value === 'right' ? 'down' : 'right';
+  try {
+    localStorage.setItem('pacer.splitEditorDirection', splitEditorDirection.value);
+  } catch {
+    // ignore
+  }
+  if (!splitTabId.value) {
+    toggleSplitEditor();
+  }
+}
+
+function toggleEditorVimMode() {
+  editorVimMode.value = !editorVimMode.value;
+  if (!editorVimMode.value) vimModeStatus.value = null;
+  try {
+    localStorage.setItem('pacer.editor.vimMode', editorVimMode.value ? '1' : '0');
+  } catch {
+    // ignore
+  }
+  setStatus(editorVimMode.value ? '已开启编辑器 Vim 模态编辑模式' : '已关闭编辑器 Vim 模式');
+}
+
+function toggleEditorInlayHints() {
+  editorInlayHints.value = !editorInlayHints.value;
+  try {
+    localStorage.setItem('pacer.editor.inlayHints', editorInlayHints.value ? '1' : '0');
+  } catch {
+    // ignore
+  }
+  setStatus(editorInlayHints.value ? '已开启 INSERT 行内列名胶囊提示' : '已隐藏 INSERT 行内列名胶囊提示');
+}
+
+const activeSessionSearchPath = computed<string[]>(() => {
+  const pid = activeProfile.value?.id;
+  if (!pid) return [];
+  const key = getTxStatusKey(pid, getEffectiveSessionId(activeTab.value?.id));
+  return searchPathBySession[key] ?? [];
+});
+
+async function handlePromptSessionSearchPath() {
+  const prof = activeProfile.value;
+  if (!prof || isRedisProfile(prof)) return;
+  const dbName = activeTab.value?.dbName || selectedDbName.value || '';
+  const current = activeSessionSearchPath.value.join(', ') || dbName || 'public';
+  const raw = window.prompt(
+    '设置当前会话的多 Schema 搜索路径（逗号分隔，如 tenant_a, public）：',
+    current,
+  );
+  if (raw === null) return;
+  const schemas = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (schemas.length === 0) return;
+  try {
+    const sid = getEffectiveSessionId(activeTab.value?.id);
+    const applied = await setSessionSearchPath(prof.id, dbName, schemas, sid);
+    searchPathBySession[getTxStatusKey(prof.id, sid)] = applied;
+    setStatus(`已切换当前会话 search_path: ${applied.join(', ')}`);
+  } catch (err) {
+    setStatus(`切换 search_path 失败: ${String(err)}`, true);
+  }
+}
+
+async function hydrateSchemaCacheForProfile(profileId: string) {
+  if (!profileId || hydratedSchemaProfiles.has(profileId)) return;
+  hydratedSchemaProfiles.add(profileId);
+  try {
+    const snap = await loadSchemaCacheSnapshot(profileId);
+    if (!snap) return;
+    if ((!databasesByProfile[profileId] || databasesByProfile[profileId].length === 0) && snap.databases?.length) {
+      databasesByProfile[profileId] = snap.databases;
+      rawDatabasesByProfile[profileId] = snap.databases;
+    }
+    if (snap.tablesByDb) {
+      for (const [db, list] of Object.entries(snap.tablesByDb)) {
+        const key = db.includes(':') ? db : `${profileId}:${db}`;
+        if (!tablesByKey[key] || tablesByKey[key].length === 0) {
+          tablesByKey[key] = list;
+        }
+      }
+    }
+    if (snap.columnsByTable) {
+      for (const [tk, cols] of Object.entries(snap.columnsByTable)) {
+        const key = tk.startsWith(`${profileId}:`) ? tk : `${profileId}:${tk}`;
+        if (!columnsByKey[key] || columnsByKey[key].length === 0) {
+          columnsByKey[key] = cols;
+        }
+      }
+    }
+  } catch {
+    // non-fatal disk cache hydrate failure
+  }
+}
+
+function schedulePersistSchemaCache(profileId: string) {
+  if (!profileId) return;
+  const prev = schemaPersistTimers.get(profileId);
+  if (prev) clearTimeout(prev);
+  schemaPersistTimers.set(
+    profileId,
+    setTimeout(() => {
+      schemaPersistTimers.delete(profileId);
+      const dbs = databasesByProfile[profileId] ?? [];
+      if (dbs.length === 0) return;
+      const tablesByDb: Record<string, TableMeta[]> = {};
+      const columnsByTable: Record<string, ColumnMeta[]> = {};
+      const prefix = `${profileId}:`;
+      for (const [k, v] of Object.entries(tablesByKey)) {
+        if (k.startsWith(prefix)) tablesByDb[k.slice(prefix.length)] = v;
+      }
+      for (const [k, v] of Object.entries(columnsByKey)) {
+        if (k.startsWith(prefix)) columnsByTable[k.slice(prefix.length)] = v;
+      }
+      const snapshot: SchemaCacheSnapshotDto = {
+        profileId,
+        updatedAtEpochMs: Date.now(),
+        signature: `${dbs.length}:${Object.keys(tablesByDb).length}:${Object.keys(columnsByTable).length}`,
+        databases: dbs,
+        tablesByDb,
+        columnsByTable,
+      };
+      void saveSchemaCacheSnapshot(snapshot).catch(() => {});
+    }, 1200),
+  );
+}
+
+function openDataGripPowerModal(
+  mode: DataGripPowerModalMode,
+  opts?: {
+    profileId?: string;
+    dbName?: string;
+    tableName?: string;
+    objectName?: string;
+    columnName?: string;
+    sql?: string;
+    scriptPath?: string;
+    selectionText?: string;
+  },
+) {
+  const tab = activeTab.value;
+  datagripModalProfileId.value = opts?.profileId ?? tab?.profileId ?? activeProfile.value?.id ?? '';
+  datagripModalDbName.value = opts?.dbName ?? tab?.dbName ?? selectedDbName.value ?? '';
+  datagripModalTableName.value = opts?.tableName ?? inspectedTable.value?.tableName ?? '';
+  datagripModalObjectName.value = opts?.objectName ?? inspectedTable.value?.tableName ?? '';
+  datagripModalColumnName.value = opts?.columnName ?? '';
+  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
+  datagripModalSql.value = opts?.sql ?? (selectedText || tab?.content?.trim() || '');
+  datagripModalScriptPath.value = opts?.scriptPath ?? '';
+  datagripModalSelectionText.value = opts?.selectionText ?? (selectedText || tab?.content || '');
+  datagripModalMode.value = mode;
+}
+
+function handleJumpToUsageHit(hit: DbObjectUsageHitDto) {
+  datagripModalMode.value = 'none';
+  if (hit.filePath) {
+    void openLocalFileByPath(hit.filePath).then(() => {
+      if (hit.line > 0) {
+        void nextTick(() => editorRef.value?.jumpToLine?.(hit.line));
+      }
+    });
+    return;
+  }
+  const prof = connections.value.find((c) => c.id === datagripModalProfileId.value) ?? activeProfile.value;
+  if (prof && hit.objectName) {
+    void handleViewDdl(prof, hit.schemaName || datagripModalDbName.value, hit.objectName);
+  }
+}
+
+async function handleExecuteRefactorSql(payload: {
+  profileId: string;
+  dbName: string;
+  statements: string[];
+  title: string;
+}) {
+  const prof = connections.value.find((c) => c.id === payload.profileId) ?? activeProfile.value;
+  if (!prof || payload.statements.length === 0) return;
+  datagripModalMode.value = 'none';
+  await runStatementsWithGuard(payload.statements, payload.title, prof, payload.dbName, false);
+}
+
+function handleOpenVirtualResultTab(payload: {
+  title: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  format: string;
+}) {
+  datagripModalMode.value = 'none';
+  const tabId = `vgrid-${Date.now()}`;
+  const item: ResultTabItem = {
+    id: tabId,
+    title: payload.title || `虚拟网格 (${payload.format.toUpperCase()})`,
+    sql: `-- 虚拟结果网格 (${payload.format.toUpperCase()}, ${payload.rows.length} 行)`,
+    profileId: activeProfile.value?.id ?? 'virtual',
+    profileName: '本地虚拟网格',
+    profileEnv: 'DEV',
+    engineKey: activeEngineKey.value,
+    dbName: 'virtual',
+    readOnly: true,
+    sourceTable: null,
+    availableTables: [],
+    primaryKeys: [],
+    columns: payload.columns,
+    rows: payload.rows,
+    summary: {
+      success: true,
+      database: 'virtual',
+      totalRows: payload.rows.length,
+      affectedRows: null,
+      isDmlOrDdl: false,
+      durationMs: 0,
+      maskedColumns: {},
+      errorMessage: null,
+    },
+  };
+  resultTabs.value = mergeResultTabsWithPins([item]);
+  activeResultTabId.value = tabId;
+  openServiceTab('result');
+  setStatus(`已将 ${payload.format.toUpperCase()} 文本解析为交互式结果网格（${payload.rows.length} 行 × ${payload.columns.length} 列）`);
+}
+
+function handlePasteClipboardHistoryText(text: string) {
+  datagripModalMode.value = 'none';
+  if (activeTab.value && !activeTab.value.readOnly) {
+    const base = activeTab.value.content;
+    updateTabContent(base ? `${base}\n${text}` : text);
+    setStatus('已将剪贴板历史条目插入当前编辑器');
+  } else {
+    void copyText(text);
+  }
+}
+
+async function handleNavigateRelatedRows(payload: {
+  tab: ResultTabItem;
+  direction: 'parent' | 'child';
+  sourceTable: string;
+  sourceColumn: string;
+  targetTable: string;
+  targetColumn: string;
+  value: unknown;
+  origin: 'physical' | 'virtual' | 'convention';
+}) {
+  const prof = connections.value.find((c) => c.id === payload.tab.profileId);
+  if (!prof) {
+    setStatus('未找到当前结果集的数据源', true);
+    return;
+  }
+  const whereClause = `${quoteIdentifier(payload.targetColumn, payload.tab.engineKey)} = ${formatSqlLiteral(payload.value)}`;
+  const sql = `${buildTablePageQuerySql({
+    dbName: payload.tab.dbName,
+    tableName: payload.targetTable,
+    engineKey: payload.tab.engineKey,
+    whereClause,
+    limit: 100,
+    offset: 0,
+  })};`;
+  const arrow = payload.direction === 'parent' ? '↑' : '↓';
+  await executeStatementsBatch(
+    [sql],
+    `${arrow} ${payload.targetTable} (${payload.targetColumn})`,
+    prof,
+    payload.tab.dbName,
+    payload.targetTable,
+  );
+}
+
+async function handleRefreshMaterializedView(
+  profile: ConnectionProfile,
+  dbName: string,
+  viewName: string,
+) {
+  const eng = engineKeyOf(profile);
+  const qName = quoteIdentifier(viewName, eng);
+  const sql = `REFRESH MATERIALIZED VIEW ${qName};`;
+  await runStatementsWithGuard([sql], `刷新物化视图 ${viewName}`, profile, dbName, false);
+}
+
+async function handleRunGutterPinned(
+  targetTab: EditorTab | null | undefined,
+  payload: { sql: string; from: number; to: number },
+) {
+  const prevIds = new Set(resultTabs.value.map((r) => r.id));
+  await handleRunGutterStatement(targetTab, payload);
+  const created = resultTabs.value.find((r) => !prevIds.has(r.id));
+  if (created && !created.pinned) {
+    togglePinResultTab(created.id);
+  }
+}
+
+async function handleCreateScratchFile(payload?: { fileName?: string; initialContent?: string }) {
+  const name =
+    payload?.fileName?.trim() || suggestNextScratchName(localScratches.value.map((s) => s.name));
+  const content = payload?.initialContent ?? `-- 临时草稿 ${name}（不污染项目 Git 目录）\n`;
+  let savedPath: string | undefined;
+  if (isTauriRuntime()) {
+    try {
+      const p = await saveConsoleScratch(name, content);
+      if (p) savedPath = p;
+    } catch {
+      // fallback to memory console tab
+    }
+  }
+  const meta: ScratchFileMeta = {
+    id: `scratch-${Date.now()}`,
+    name,
+    path: savedPath,
+    updatedAt: new Date().toISOString(),
+  };
+  localScratches.value = [meta, ...localScratches.value.filter((s) => s.name !== name)].slice(0, 50);
+  saveLocalScratches(localScratches.value);
+  if (savedPath) {
+    await openLocalFileByPath(savedPath);
+  } else {
+    createNewConsoleTab(content);
+  }
+  setStatus(`已新建临时草稿「${name}」`);
+}
+
+async function handleOpenScratchFile(scratch: ScratchFileMeta) {
+  if (scratch.path) {
+    await openLocalFileByPath(scratch.path);
+  } else {
+    createNewConsoleTab(`-- 临时草稿 ${scratch.name}\n`);
+  }
+}
+
+function handleDeleteScratchFile(id: string) {
+  localScratches.value = localScratches.value.filter((s) => s.id !== id);
+  saveLocalScratches(localScratches.value);
+  setStatus('已移除临时草稿记录');
+}
+
+async function handleAttachExternalDir(dirPath?: string) {
+  let target = dirPath?.trim() || '';
+  if (!target && isTauriRuntime()) {
+    try {
+      target = (await pickDirectoryToMount()) || '';
+    } catch {
+      return;
+    }
+  }
+  if (!target) return;
+  attachedExternalDirs.value = addAttachedExternalDir(target);
+  await loadDirectory(target);
+  setStatus(`已挂载外部脚本目录: ${target}`);
+}
+
+function handleDetachExternalDir(dirPath: string) {
+  attachedExternalDirs.value = removeAttachedExternalDir(dirPath);
+  setStatus(`已取消挂载外部目录: ${dirPath}`);
+}
+
+async function handleOpenAttachedDir(dirPath: string) {
+  if (!dirPath) return;
+  mountedDir.value = dirPath;
+  await loadDirectory(dirPath);
+  setStatus(`已切换到外部脚本目录: ${dirPath}`);
+}
+
+const searchEverywhereSymbols = computed<SearchEverywhereSymbolItem[]>(() => {
+  const out: SearchEverywhereSymbolItem[] = [];
+  const profileNameMap = new Map(connections.value.map((c) => [c.id, c.name]));
+  for (const [key, list] of Object.entries(tablesByKey)) {
+    const idx = key.indexOf(':');
+    if (idx < 0) continue;
+    const profileId = key.slice(0, idx);
+    const dbName = key.slice(idx + 1);
+    const profileName = profileNameMap.get(profileId);
+    for (const tb of list) {
+      out.push({
+        id: `tb:${profileId}:${dbName}:${tb.name}`,
+        kind: isViewTableType(tb.tableType) ? 'view' : 'table',
+        name: tb.name,
+        profileId,
+        profileName,
+        dbName,
+        tableName: tb.name,
+        comment: tb.comment ?? null,
+      });
+    }
+  }
+  for (const [key, cols] of Object.entries(columnsByKey)) {
+    const parts = key.split(':');
+    if (parts.length < 3) continue;
+    const [profileId, dbName, ...rest] = parts;
+    const tableName = rest.join(':');
+    const profileName = profileNameMap.get(profileId);
+    for (const col of cols) {
+      out.push({
+        id: `col:${profileId}:${dbName}:${tableName}:${col.name}`,
+        kind: 'column',
+        name: col.name,
+        profileId,
+        profileName,
+        dbName,
+        tableName,
+        dataType: col.dataType,
+        comment: col.comment ?? null,
+      });
+    }
+  }
+  for (const [key, routines] of Object.entries(routinesByKey)) {
+    const idx = key.indexOf(':');
+    if (idx < 0) continue;
+    const profileId = key.slice(0, idx);
+    const dbName = key.slice(idx + 1);
+    const profileName = profileNameMap.get(profileId);
+    for (const rt of routines) {
+      out.push({
+        id: `rt:${profileId}:${dbName}:${rt.name}`,
+        kind: 'routine',
+        name: rt.name,
+        profileId,
+        profileName,
+        dbName,
+        badge: rt.kind,
+      });
+    }
+  }
+  return out;
+});
+
+const searchEverywhereFiles = computed<SearchEverywhereFileItem[]>(() => {
+  const seen = new Set<string>();
+  const out: SearchEverywhereFileItem[] = [];
+  const pushFile = (path: string, name: string, dirLabel?: string, isScratch?: boolean) => {
+    if (!path || seen.has(path)) return;
+    seen.add(path);
+    const dot = name.lastIndexOf('.');
+    out.push({
+      id: path,
+      path,
+      name,
+      dirLabel,
+      isScratch,
+      extension: dot > 0 ? name.slice(dot + 1).toLowerCase() : null,
+    });
+  };
+  for (const s of localScratches.value) {
+    if (s.path) pushFile(s.path, s.name, '临时草稿', true);
+  }
+  for (const ent of workspaceEntries.value) {
+    if (!ent.isDir) pushFile(ent.path, ent.name, mountedDir.value || '工作区');
+  }
+  for (const p of recentFiles.value) {
+    pushFile(p, extractFileName(p), '最近打开');
+  }
+  return out;
+});
+
+async function handleSelectSearchEverywhereSymbol(payload: {
+  item: SearchEverywhereSymbolItem;
+  intent: 'open-data' | 'view-ddl';
+}) {
+  commandPaletteVisible.value = false;
+  const prof = connections.value.find((c) => c.id === payload.item.profileId);
+  if (!prof) return;
+  const targetTable = payload.item.tableName || payload.item.name;
+  if (payload.intent === 'view-ddl') {
+    await handleViewDdl(prof, payload.item.dbName, targetTable);
+  } else {
+    const sql = `${buildTablePageQuerySql({
+      dbName: payload.item.dbName,
+      tableName: targetTable,
+      engineKey: engineKeyOf(prof),
+      limit: 100,
+      offset: 0,
+    })};`;
+    await executeStatementsBatch([sql], targetTable, prof, payload.item.dbName, targetTable);
+  }
+}
+
+async function handleSelectSearchEverywhereFile(item: SearchEverywhereFileItem) {
+  commandPaletteVisible.value = false;
+  await openLocalFileByPath(item.path);
+}
 
 const TAB_COLOR_SWATCHES = [
   { label: '无色', value: '' },
@@ -3554,6 +4151,15 @@ const commandPaletteActions = computed<CommandPaletteAction[]>(() => {
     { id: 'theme-light', label: '切换外观主题：明亮浅色', group: '视图布局', keywords: ['theme', 'light', 'qianse'] },
     { id: 'theme-dark', label: '切换外观主题：深邃暗黑', group: '视图布局', keywords: ['theme', 'dark', 'anhei'] },
     { id: 'theme-eyecare', label: '切换外观主题：清新护眼', group: '视图布局', keywords: ['theme', 'eyecare', 'huyan'] },
+    { id: 'visual-explain-dag', label: '图形化执行计划算子树与火焰图 (Visual Explain)', group: '性能与诊断', keywords: ['explain', 'dag', 'flamegraph', 'zhixingjihua'] },
+    { id: 'find-db-usages', label: '查找跨库对象与脚本引用 (Find Usages)', group: '重构与血缘', shortcut: keymap.getDisplay('findUsages'), keywords: ['usages', 'reference', 'yinyong', 'alt+f7'] },
+    { id: 'sql-generator-ddl', label: '多对象 DDL SQL 生成器 (拓扑排序)', group: '结构与建模', shortcut: keymap.getDisplay('sqlGenerator'), keywords: ['generator', 'ddl', 'export', 'ctrl+alt+g'] },
+    { id: 'session-stream-mgr', label: '控制台独立会话管理与大脚本流式执行', group: '执行与会话', keywords: ['session', 'stream', 'transaction', 'huihua'] },
+    { id: 'clipboard-virtual-grid', label: '剪贴板历史 / 选区对比 / 终端表格转虚拟网格', group: '编辑与效率', shortcut: keymap.getDisplay('clipboardHistory'), keywords: ['clipboard', 'ascii', 'virtual', 'diff', 'jianqieban'] },
+    { id: 'toggle-vim-mode', label: editorVimMode.value ? '关闭编辑器 Vim 模态编辑模式' : '开启编辑器 Vim 模态编辑模式', group: '编辑与效率', keywords: ['vim', 'ideavim', 'modal'] },
+    { id: 'toggle-inlay-hints', label: editorInlayHints.value ? '隐藏 INSERT 行内列名提示标签' : '显示 INSERT 行内列名提示标签', group: '编辑与效率', keywords: ['inlay', 'hints', 'insert'] },
+    { id: 'toggle-split-direction', label: splitEditorDirection.value === 'right' ? '切换编辑器为上下分屏 (Split Down)' : '切换编辑器为左右分屏 (Split Right)', group: '视图布局', keywords: ['split', 'fenping', 'down', 'right'] },
+    { id: 'new-scratch-sql', label: '新建临时草稿 SQL (Scratch File)', group: '文件与草稿', shortcut: keymap.getDisplay('newScratch'), keywords: ['scratch', 'caogao', 'temp'] },
   ];
 });
 
@@ -3652,6 +4258,33 @@ function handleExecuteCommandPaletteAction(actionId: string) {
       break;
     case 'automation-tasks':
       openAutomationTasksModal();
+      break;
+    case 'visual-explain-dag':
+      openDataGripPowerModal('explain');
+      break;
+    case 'find-db-usages':
+      openDataGripPowerModal('usages-rename');
+      break;
+    case 'sql-generator-ddl':
+      openDataGripPowerModal('sql-generator');
+      break;
+    case 'session-stream-mgr':
+      openDataGripPowerModal('sessions-stream');
+      break;
+    case 'clipboard-virtual-grid':
+      openDataGripPowerModal('clipboard-grid');
+      break;
+    case 'toggle-vim-mode':
+      toggleEditorVimMode();
+      break;
+    case 'toggle-inlay-hints':
+      toggleEditorInlayHints();
+      break;
+    case 'toggle-split-direction':
+      toggleSplitEditorDirection();
+      break;
+    case 'new-scratch-sql':
+      void handleCreateScratchFile();
       break;
     case 'user-privileges':
       openUserPrivilegeModal();
@@ -4189,6 +4822,7 @@ const tableLoadSeqByKey = new Map<string, number>();
 const tableMetaLoadSeqByKey = new Map<string, number>();
 
 async function loadDatabasesForProfile(profile: ConnectionProfile, autoSelectFirst = false) {
+  void hydrateSchemaCacheForProfile(profile.id);
   const reqSeq = (dbLoadSeqByProfile.get(profile.id) ?? 0) + 1;
   dbLoadSeqByProfile.set(profile.id, reqSeq);
   setConnHealth(profile.id, 'testing', '正在加载数据库列表...');
@@ -4206,6 +4840,7 @@ async function loadDatabasesForProfile(profile: ConnectionProfile, autoSelectFir
         })()
       : rawDbs;
     databasesByProfile[profile.id] = dbs;
+    schedulePersistSchemaCache(profile.id);
     expandedProfiles[profile.id] = true;
     const defaultDb =
       (preferredDb ? dbs.find((d) => d.name === preferredDb)?.name : undefined) ??
@@ -4337,6 +4972,7 @@ async function ensureDbTablesMeta(
       : rawTables;
     if (tableLoadSeqByKey.get(key) === reqSeq) {
       tablesByKey[key] = filtered;
+      schedulePersistSchemaCache(profile.id);
     }
     return filtered;
   } catch {
@@ -4619,12 +5255,14 @@ async function selectTableNode(profile: ConnectionProfile, dbName: string, table
   await loadTableMetadata(profile, dbName, tableName);
 }
 
-async function refreshTransactionStatus(profileId: string) {
+async function refreshTransactionStatus(profileId: string, tabId?: string | null) {
   const prof = connections.value.find((c) => c.id === profileId);
   if (!prof || isRedisProfile(prof) || !isTauriRuntime()) return;
   try {
-    const st = await getTransactionStatus(profileId);
-    txStatusByProfile[profileId] = st;
+    const sid = getEffectiveSessionId(tabId);
+    const st = await getTransactionStatus(profileId, sid);
+    txStatusBySession[getTxStatusKey(profileId, sid)] = st;
+    if (!sid) txStatusByProfile[profileId] = st;
     syncTxHoldClock(profileId, st);
   } catch {
     // non-fatal
@@ -6696,6 +7334,7 @@ async function executeStatementsBatch(
         detail: sql,
       });
 
+      const effectiveSid = getEffectiveSessionId(trackTabId);
       let summary = await executeSql(
         profile.id,
         effectiveDb || null,
@@ -6711,14 +7350,18 @@ async function executeStatementsBatch(
         },
         queryId,
         queryTimeoutSec.value > 0 ? queryTimeoutSec.value : undefined,
+        false,
+        effectiveSid,
       );
 
       // Silent idle-disconnect auto-reconnect (safe read-only queries only, outside active transactions)
+      const activeTxForSession =
+        txStatusBySession[getTxStatusKey(profile.id, effectiveSid)] ?? txStatusByProfile[profile.id];
       if (
         !summary.success &&
         summary.errorMessage &&
         !isWriteOrDdlStatement(sql) &&
-        !txStatusByProfile[profile.id]?.inTransaction &&
+        !activeTxForSession?.inTransaction &&
         looksLikeTransientIdleDisconnect(summary.errorMessage)
       ) {
         pushProjectLog({
@@ -6730,7 +7373,11 @@ async function executeStatementsBatch(
           summary: '检测到空闲连接断开，正在静默重连并自动重试查询...',
           detail: summary.errorMessage,
         });
-        await disconnectConnection(profile.id).catch(() => {});
+        if (effectiveSid) {
+          await closeConsoleSession(profile.id, effectiveSid).catch(() => {});
+        } else {
+          await disconnectConnection(profile.id).catch(() => {});
+        }
         rawColumns.length = 0;
         rawRows.length = 0;
         summary = await executeSql(
@@ -6748,6 +7395,8 @@ async function executeStatementsBatch(
           },
           queryId,
           queryTimeoutSec.value > 0 ? queryTimeoutSec.value : undefined,
+          false,
+          effectiveSid,
         );
       }
 
@@ -7179,15 +7828,17 @@ async function handleToggleTransactionMode() {
   const prof = activeProfile.value;
   if (!prof || isRedisProfile(prof)) return;
   const nextManual = !activeTxStatus.value.manualMode;
+  const sid = getEffectiveSessionId(activeTab.value?.id);
   busy.value = true;
   try {
-    const st = await setTransactionMode(prof.id, nextManual);
-    txStatusByProfile[prof.id] = st;
+    const st = await setTransactionMode(prof.id, nextManual, sid);
+    txStatusBySession[getTxStatusKey(prof.id, sid)] = st;
+    if (!sid) txStatusByProfile[prof.id] = st;
     syncTxHoldClock(prof.id, st);
     setStatus(
       nextManual
-        ? `已为「${prof.name}」开启手动事务模式 (Manual Tx)`
-        : `已为「${prof.name}」恢复自动提交模式 (Auto-Commit)`,
+        ? `已为「${prof.name}」${sid ? '当前独立控制台会话' : ''}开启手动事务模式 (Manual Tx)`
+        : `已为「${prof.name}」${sid ? '当前独立控制台会话' : ''}恢复自动提交模式 (Auto-Commit)`,
     );
   } catch (err) {
     setStatus(`切换事务模式失败: ${String(err)}`, true);
@@ -7199,10 +7850,12 @@ async function handleToggleTransactionMode() {
 async function handleCommitTransaction() {
   const prof = activeProfile.value;
   if (!prof || isRedisProfile(prof)) return;
+  const sid = getEffectiveSessionId(activeTab.value?.id);
   busy.value = true;
   try {
-    const st = await commitTransaction(prof.id);
-    txStatusByProfile[prof.id] = st;
+    const st = await commitTransaction(prof.id, sid);
+    txStatusBySession[getTxStatusKey(prof.id, sid)] = st;
+    if (!sid) txStatusByProfile[prof.id] = st;
     syncTxHoldClock(prof.id, st);
     setStatus(`事务已提交 (COMMIT) · ${prof.name}`);
     pushProjectLog({
@@ -7222,10 +7875,12 @@ async function handleCommitTransaction() {
 async function handleRollbackTransaction() {
   const prof = activeProfile.value;
   if (!prof || isRedisProfile(prof)) return;
+  const sid = getEffectiveSessionId(activeTab.value?.id);
   busy.value = true;
   try {
-    const st = await rollbackTransaction(prof.id);
-    txStatusByProfile[prof.id] = st;
+    const st = await rollbackTransaction(prof.id, sid);
+    txStatusBySession[getTxStatusKey(prof.id, sid)] = st;
+    if (!sid) txStatusByProfile[prof.id] = st;
     syncTxHoldClock(prof.id, st);
     setStatus(`事务已回滚 (ROLLBACK) · ${prof.name}`);
     pushProjectLog({
@@ -8317,6 +8972,11 @@ function closeEditorTab(id: string, force = false) {
     return;
   }
   pushClosedTabs([closing]);
+  if (sessionIsolationMode.value === 'per-console' && closing.profileId) {
+    delete txStatusBySession[getTxStatusKey(closing.profileId, closing.id)];
+    delete searchPathBySession[getTxStatusKey(closing.profileId, closing.id)];
+    void closeConsoleSession(closing.profileId, closing.id).catch(() => {});
+  }
   tabs.value = tabs.value.filter((t) => t.id !== id);
   if (splitTabId.value === id) {
     splitTabId.value = null;
@@ -9648,6 +10308,30 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return;
   }
 
+  if (matchesCombo(e, keymap.getCombo('findUsages'))) {
+    e.preventDefault();
+    openDataGripPowerModal('usages-rename');
+    return;
+  }
+
+  if (matchesCombo(e, keymap.getCombo('sqlGenerator'))) {
+    e.preventDefault();
+    openDataGripPowerModal('sql-generator');
+    return;
+  }
+
+  if (matchesCombo(e, keymap.getCombo('clipboardHistory'))) {
+    e.preventDefault();
+    openDataGripPowerModal('clipboard-grid');
+    return;
+  }
+
+  if (matchesCombo(e, keymap.getCombo('newScratch'))) {
+    e.preventDefault();
+    void handleCreateScratchFile();
+    return;
+  }
+
   if (matchesCombo(e, keymap.getCombo('cancelQuery'))) {
     if (queryExecuting.value) {
       e.preventDefault();
@@ -9839,6 +10523,7 @@ function onGlobalClick() {
 async function copyText(text: string) {
   try {
     await navigator.clipboard.writeText(text);
+    clipboardHistory.value = pushClipboardHistoryEntry(text, 'Pacer Studio');
     setStatus(t('copiedNotice'));
   } catch {
     setStatus('复制失败', true);
@@ -11427,6 +12112,11 @@ onBeforeUnmount(() => {
           @delete-profile="handleDeleteProfile"
           @copy-text="copyText"
           @minimize-panel="leftTool = null"
+          @refresh-materialized-view="handleRefreshMaterializedView"
+          @open-sql-generator="(p, d, tb) => openDataGripPowerModal('sql-generator', { profileId: p.id, dbName: d, tableName: tb || '' })"
+          @find-object-usages="(p, d, obj, parentTb) => openDataGripPowerModal('usages-rename', { profileId: p.id, dbName: d, tableName: parentTb || obj, objectName: obj })"
+          @open-safe-rename="(p, d, _kind, tb, oldName) => openDataGripPowerModal('usages-rename', { profileId: p.id, dbName: d, tableName: tb, objectName: oldName, columnName: _kind === 'column' ? oldName : '' })"
+          @inspect-synonym="(s) => setStatus(`同义词 ${s.name}${s.target ? ` -> ${s.target}` : ''}`)"
         />
 
         <FileExplorer
@@ -11445,6 +12135,8 @@ onBeforeUnmount(() => {
           :dock-side="filesDockSide"
           :workspace-dir="workspaceInfo?.workspaceDir ?? ''"
           :show-demo-manual="showDemoManual"
+          :scratches="localScratches"
+          :attached-dirs="attachedExternalDirs"
           @mount-folder="mountFolderDialog"
           @bind-project-folder="handleBindProjectFolder"
           @init-project-scripts-dir="handleInitProjectScriptsDir"
@@ -11472,6 +12164,13 @@ onBeforeUnmount(() => {
           @duplicate-file="handleDuplicateWorkspaceFile"
           @delete-entry="handleDeleteWorkspaceEntry"
           @copy-path="copyText"
+          @create-scratch="handleCreateScratchFile"
+          @open-scratch="handleOpenScratchFile"
+          @delete-scratch="handleDeleteScratchFile"
+          @attach-external-dir="handleAttachExternalDir"
+          @detach-external-dir="handleDetachExternalDir"
+          @open-attached-dir="handleOpenAttachedDir"
+          @run-sql-script-stream="(fp) => openDataGripPowerModal('sessions-stream', { scriptPath: fp })"
         />
 
         <!-- SQL Snippets Tool Window -->
@@ -12049,6 +12748,22 @@ onBeforeUnmount(() => {
             >
               <button
                 class="icon-btn compact"
+                :class="{ active: sessionIsolationMode === 'per-console' }"
+                title="切换连接会话模式：独立会话（每控制台独立事务与连接）/ 共享会话"
+                @click="toggleSessionIsolationMode"
+              >
+                {{ sessionIsolationMode === 'per-console' ? '独立会话' : '共享会话' }}
+              </button>
+              <button
+                v-if="activeSessionSearchPath.length > 0 || activeEngineKey === 'postgres' || activeEngineKey === 'oracle'"
+                class="icon-btn compact"
+                title="设置当前会话的多 Schema 搜索路径 (search_path)"
+                @click="handlePromptSessionSearchPath"
+              >
+                路径: {{ activeSessionSearchPath.length > 0 ? activeSessionSearchPath.join(',') : (activeTab?.dbName || 'public') }}
+              </button>
+              <button
+                class="icon-btn compact"
                 :class="{ active: activeTxStatus.manualMode }"
                 title="切换当前连接会话的事务模式：自动提交 (Auto) / 手动提交 (Manual)"
                 @click="handleToggleTransactionMode"
@@ -12139,7 +12854,11 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- Split Editor + Safe Markdown Preview -->
-        <div v-if="activeTab" class="editor-split-area">
+        <div
+          v-if="activeTab"
+          class="editor-split-area"
+          :style="splitTab && splitEditorDirection === 'down' ? { flexDirection: 'column' } : undefined"
+        >
           <div
             v-show="!isMarkdownTab || activeTab.mdViewMode !== 'preview'"
             class="editor-pane"
@@ -12155,6 +12874,8 @@ onBeforeUnmount(() => {
               :font-size="editorFontSize"
               :word-wrap="editorWordWrap"
               :insert-hints="editorInsertHints"
+              :show-inlay-hints="editorInlayHints"
+              :vim-mode="editorVimMode"
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
               :table-comment-map="activeTableCommentMap"
@@ -12167,6 +12888,11 @@ onBeforeUnmount(() => {
               @cursor-change="handleCursorChange"
               @run-shortcut="runActiveEditor"
               @run-statement="handleRunGutterStatement(activeTab, $event)"
+              @run-pinned="handleRunGutterPinned(activeTab, $event)"
+              @visual-explain="(p) => openDataGripPowerModal('explain', { sql: p.sql })"
+              @find-usages="(p) => openDataGripPowerModal('usages-rename', { objectName: p.symbolName || '', tableName: p.tableName || p.symbolName || '' })"
+              @safe-rename-db="(p) => openDataGripPowerModal('usages-rename', { objectName: p.symbolName || '', tableName: p.tableName || p.symbolName || '', columnName: p.symbolKind === 'column' ? (p.symbolName || '') : '' })"
+              @vim-mode-status="(m) => { vimModeStatus = m; }"
               @goto-table="handleGotoTableFromEditor"
               @goto-definition="handleGotoDefinitionFromEditor"
               @open-ai-assistant="(p) => openAiSqlAssistant(p.mode, p)"
@@ -12314,6 +13040,13 @@ onBeforeUnmount(() => {
               </div>
               <div style="display: flex; align-items: center; gap: 4px">
                 <button
+                  class="icon-btn compact"
+                  :title="splitEditorDirection === 'right' ? '切换为上下分屏 (Split Down)' : '切换为左右分屏 (Split Right)'"
+                  @click="toggleSplitEditorDirection"
+                >
+                  {{ splitEditorDirection === 'right' ? '上下分屏' : '左右分屏' }}
+                </button>
+                <button
                   class="btn btn-sm"
                   :disabled="busy"
                   title="执行分屏编辑器当前 SQL"
@@ -12341,6 +13074,8 @@ onBeforeUnmount(() => {
               :font-size="editorFontSize"
               :word-wrap="editorWordWrap"
               :insert-hints="editorInsertHints"
+              :show-inlay-hints="editorInlayHints"
+              :vim-mode="editorVimMode"
               :schema-map="activeSchemaMap"
               :column-meta-map="activeColumnMetaMap"
               :table-comment-map="activeTableCommentMap"
@@ -12462,6 +13197,7 @@ onBeforeUnmount(() => {
             @server-query-page="handleServerQueryPage"
             @server-count-rows="handleServerCountRows"
             @jump-foreign-key="handleJumpForeignKey"
+            @navigate-related-rows="handleNavigateRelatedRows"
             @open-data-diff="
               (tab) => {
                 const p = connections.find((c) => c.id === tab.profileId);
@@ -12510,6 +13246,8 @@ onBeforeUnmount(() => {
           :dock-side="filesDockSide"
           :workspace-dir="workspaceInfo?.workspaceDir ?? ''"
           :show-demo-manual="showDemoManual"
+          :scratches="localScratches"
+          :attached-dirs="attachedExternalDirs"
           @mount-folder="mountFolderDialog"
           @bind-project-folder="handleBindProjectFolder"
           @init-project-scripts-dir="handleInitProjectScriptsDir"
@@ -12537,6 +13275,13 @@ onBeforeUnmount(() => {
           @duplicate-file="handleDuplicateWorkspaceFile"
           @delete-entry="handleDeleteWorkspaceEntry"
           @copy-path="copyText"
+          @create-scratch="handleCreateScratchFile"
+          @open-scratch="handleOpenScratchFile"
+          @delete-scratch="handleDeleteScratchFile"
+          @attach-external-dir="handleAttachExternalDir"
+          @detach-external-dir="handleDetachExternalDir"
+          @open-attached-dir="handleOpenAttachedDir"
+          @run-sql-script-stream="(fp) => openDataGripPowerModal('sessions-stream', { scriptPath: fp })"
         />
 
         <!-- Structure & Indexes Inspector -->
@@ -13245,6 +13990,30 @@ onBeforeUnmount(() => {
 
         <span class="status-divider status-secondary" />
 
+        <!-- Inlay Hints Toggle -->
+        <button
+          class="status-widget status-secondary"
+          :style="editorInlayHints ? 'color: var(--accent)' : undefined"
+          title="切换 INSERT 行内参数列名提示标签"
+          @click="toggleEditorInlayHints"
+        >
+          Hints
+        </button>
+
+        <span class="status-divider status-secondary" />
+
+        <!-- Vim Modal Editing Toggle -->
+        <button
+          class="status-widget"
+          :style="editorVimMode ? 'color: var(--dev); font-weight: 600' : undefined"
+          title="切换 Vim 模态编辑模式 (Normal / Insert / Visual)"
+          @click="toggleEditorVimMode"
+        >
+          {{ editorVimMode ? `Vim · ${(vimModeStatus || 'NORMAL').toUpperCase()}` : 'Vim' }}
+        </button>
+
+        <span class="status-divider status-secondary" />
+
         <!-- Indentation -->
         <span class="status-widget status-secondary" style="cursor: default">
           {{ t('statusSpaces') }}
@@ -13595,8 +14364,42 @@ onBeforeUnmount(() => {
     <CommandPaletteModal
       :visible="commandPaletteVisible"
       :actions="commandPaletteActions"
+      :symbols="searchEverywhereSymbols"
+      :files="searchEverywhereFiles"
       @close="commandPaletteVisible = false"
       @execute="handleExecuteCommandPaletteAction"
+      @select-symbol="handleSelectSearchEverywhereSymbol"
+      @select-file="handleSelectSearchEverywhereFile"
+    />
+
+    <!-- ==================== v0.10.24 Full DataGrip Parity Workstation Modal ==================== -->
+    <DataGripPowerModals
+      :mode="datagripModalMode"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :columns-by-key="columnsByKey"
+      :indexes-by-key="indexesByKey"
+      :foreign-keys-by-key="foreignKeysByKey"
+      :routines-by-key="routinesByKey"
+      :initial-profile-id="datagripModalProfileId"
+      :initial-db-name="datagripModalDbName"
+      :initial-table-name="datagripModalTableName"
+      :initial-object-name="datagripModalObjectName"
+      :initial-column-name="datagripModalColumnName"
+      :initial-sql="datagripModalSql"
+      :initial-script-path="datagripModalScriptPath"
+      :initial-selection-text="datagripModalSelectionText"
+      :workspace-dir="workspaceInfo?.workspaceDir ?? ''"
+      :clipboard-entries="clipboardHistory"
+      @close="datagripModalMode = 'none'"
+      @notify="(msg, lvl) => setStatus(msg, lvl === 'error')"
+      @jump-to-usage="handleJumpToUsageHit"
+      @execute-refactor-sql="handleExecuteRefactorSql"
+      @open-sql-in-console="(p) => { datagripModalMode = 'none'; handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || ''); }"
+      @paste-clipboard-text="handlePasteClipboardHistoryText"
+      @open-virtual-result-tab="handleOpenVirtualResultTab"
+      @sessions-changed="activeProfile && refreshTransactionStatus(activeProfile.id, activeTab?.id)"
     />
 
     <!-- ==================== v0.10.23 Competitive Parity Modals ==================== -->

@@ -1,4 +1,66 @@
-import { extractMarkdownSqlBlocksLocal } from './sqlTools';
+const SQL_FENCE_LANGS_LOCAL = new Set([
+  'sql',
+  'mysql',
+  'mariadb',
+  'postgresql',
+  'postgres',
+  'pgsql',
+  'plpgsql',
+  'sqlite',
+  'sqlite3',
+  'oracle',
+  'plsql',
+  'tsql',
+  'mssql',
+  'sqlserver',
+  'dm',
+  'dameng',
+  'kingbase',
+  'opengauss',
+  'tidb',
+  'oceanbase',
+  'clickhouse',
+  'ddl',
+  'dml',
+]);
+
+function extractMarkdownSqlBlocksForInsert(
+  markdown: string,
+): Array<{ language: string; contentStartLine: number; contentEndLine: number }> {
+  const lines = markdown.split(/\r?\n/);
+  const blocks: Array<{ language: string; contentStartLine: number; contentEndLine: number }> = [];
+  for (let i = 0; i < lines.length; ) {
+    const trimmed = lines[i].trimStart();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const fence = fenceMatch[1];
+      const fenceChar = fence[0];
+      const lang = fenceMatch[2].trim().split(/[\s,{]/)[0]?.toLowerCase() ?? '';
+      const contentStartLine = i + 2;
+      const body: string[] = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const closeLine = lines[j].trim();
+        if (
+          closeLine.startsWith(fenceChar.repeat(fence.length)) &&
+          closeLine.replace(new RegExp(`^\\${fenceChar}+`), '').trim() === ''
+        ) {
+          break;
+        }
+        body.push(lines[j]);
+        j += 1;
+      }
+      const contentEndLine = body.length === 0 ? contentStartLine : contentStartLine + body.length - 1;
+      if (SQL_FENCE_LANGS_LOCAL.has(lang) && body.join('\n').trim()) {
+        blocks.push({ language: lang, contentStartLine, contentEndLine });
+      }
+      i = j + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return blocks;
+}
 
 export interface InsertColumnSpan {
   /** Clean unquoted column name (e.g. `NAME1`, `user_id`). */
@@ -118,6 +180,35 @@ export interface ParseInsertOptions {
 
 /** Max single-pass full-document parse budget (~400 KB keeps typing sub-5ms). */
 export const MAX_FULL_PARSE_CHARS = 400_000;
+
+/** Default max visible characters for an inline INSERT column capsule before truncation. */
+export const MAX_INLAY_HINT_LABEL_LEN = 22;
+
+/** Upper bound on simultaneously materialized INSERT inlay capsules per viewport render pass. */
+export const MAX_INLAY_WIDGETS_PER_RENDER = 240;
+
+/**
+ * Formats an inline INSERT parameter capsule label (e.g. `user_id:`, `status:`),
+ * safely truncating overly long column names so wide tables never jitter or lag.
+ */
+export function formatInsertInlayLabel(
+  columnName: string | null,
+  columnIndex: number,
+  maxLen: number = MAX_INLAY_HINT_LABEL_LEN,
+): string {
+  const safeMax = Math.max(4, Math.trunc(maxLen));
+  if (!columnName) {
+    return `⚠ #${columnIndex + 1}:`;
+  }
+  const clean = columnName.trim();
+  if (!clean) {
+    return `#${columnIndex + 1}:`;
+  }
+  if (clean.length > safeMax) {
+    return `${clean.slice(0, safeMax - 1)}…:`;
+  }
+  return `${clean}:`;
+}
 
 function usesBackslashStringEscapes(engineKey?: string): boolean {
   if (!engineKey) return true;
@@ -1172,7 +1263,7 @@ export function parseInsertStatements(docText: string, options: ParseInsertOptio
   const baseOffset = options.baseOffset ?? 0;
 
   if (options.fileKind === 'markdown') {
-    const blocks = extractMarkdownSqlBlocksLocal(docText);
+    const blocks = extractMarkdownSqlBlocksForInsert(docText);
     if (blocks.length === 0) return [];
 
     // Precompute line start offsets (1-based line numbers)

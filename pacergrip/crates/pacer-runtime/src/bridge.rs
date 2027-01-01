@@ -334,6 +334,8 @@ struct SaveConnectionArgs {
 #[serde(rename_all = "camelCase")]
 struct ProfileIdArgs {
     profile_id: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -445,6 +447,8 @@ struct ExecuteSqlArgs {
     timeout_sec: Option<u32>,
     #[serde(default)]
     skip_history: Option<bool>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -473,6 +477,8 @@ struct QueryIdArgs {
 struct SetTxModeArgs {
     profile_id: String,
     manual: bool,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -822,7 +828,7 @@ async fn dispatch_command(
                 Ok(())
             });
             to_value(
-                commands::execute_sql_cmd(
+                commands::execute_sql_for_session_cmd(
                     state,
                     a.profile_id,
                     a.db_name,
@@ -832,6 +838,7 @@ async fn dispatch_command(
                     a.timeout_sec,
                     a.skip_history,
                     sink,
+                    a.session_id,
                 )
                 .await?,
             )
@@ -902,19 +909,36 @@ async fn dispatch_command(
         }
         "get_transaction_status_cmd" => {
             let a: ProfileIdArgs = parse_args(payload_json)?;
-            to_value(commands::get_transaction_status_cmd(state, a.profile_id).await?)
+            to_value(
+                commands::get_transaction_status_for_session_cmd(state, a.profile_id, a.session_id)
+                    .await?,
+            )
         }
         "set_transaction_mode_cmd" => {
             let a: SetTxModeArgs = parse_args(payload_json)?;
-            to_value(commands::set_transaction_mode_cmd(state, a.profile_id, a.manual).await?)
+            to_value(
+                commands::set_transaction_mode_for_session_cmd(
+                    state,
+                    a.profile_id,
+                    a.manual,
+                    a.session_id,
+                )
+                .await?,
+            )
         }
         "commit_transaction_cmd" => {
             let a: ProfileIdArgs = parse_args(payload_json)?;
-            to_value(commands::commit_transaction_cmd(state, a.profile_id).await?)
+            to_value(
+                commands::commit_transaction_for_session_cmd(state, a.profile_id, a.session_id)
+                    .await?,
+            )
         }
         "rollback_transaction_cmd" => {
             let a: ProfileIdArgs = parse_args(payload_json)?;
-            to_value(commands::rollback_transaction_cmd(state, a.profile_id).await?)
+            to_value(
+                commands::rollback_transaction_for_session_cmd(state, a.profile_id, a.session_id)
+                    .await?,
+            )
         }
         "explain_sql_cmd" => {
             let a: ExplainSqlArgs = parse_args(payload_json)?;
@@ -2312,6 +2336,171 @@ async fn dispatch_command(
             to_value(
                 crate::studio_power::inspect_olap_cluster_metadata(state, a.profile_id, a.db_name)
                     .await?,
+            )
+        }
+        "list_console_sessions_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                #[serde(default)]
+                profile_id: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::datagrip_power::list_console_sessions(state, a.profile_id).await?)
+        }
+        "close_console_session_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                session_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::close_console_session(state, a.profile_id, a.session_id)
+                    .await?,
+            )
+        }
+        "set_session_search_path_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                schemas: Vec<String>,
+                #[serde(default)]
+                session_id: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::set_session_search_path(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.schemas,
+                    a.session_id,
+                )
+                .await?,
+            )
+        }
+        "explain_visual_plan_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                sql: String,
+                #[serde(default)]
+                analyze: bool,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::explain_visual_plan(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.sql,
+                    a.analyze,
+                )
+                .await?,
+            )
+        }
+        "find_database_object_usages_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                target_name: String,
+                #[serde(default)]
+                parent_table: Option<String>,
+                #[serde(default)]
+                workspace_dir: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::find_database_object_usages(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.target_name,
+                    a.parent_table,
+                    a.workspace_dir,
+                )
+                .await?,
+            )
+        }
+        "preview_safe_rename_refactor_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                target_kind: String,
+                table_name: String,
+                old_name: String,
+                new_name: String,
+                #[serde(default)]
+                workspace_dir: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::preview_safe_rename_refactor(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.target_kind,
+                    a.table_name,
+                    a.old_name,
+                    a.new_name,
+                    a.workspace_dir,
+                )
+                .await?,
+            )
+        }
+        "load_schema_cache_snapshot_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::load_schema_cache_snapshot(state, a.profile_id).await?,
+            )
+        }
+        "save_schema_cache_snapshot_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                snapshot: crate::datagrip_power::SchemaCacheSnapshotDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::datagrip_power::save_schema_cache_snapshot(state, a.snapshot).await?)
+        }
+        "run_large_sql_script_stream_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                profile_id: String,
+                db_name: String,
+                file_path: String,
+                #[serde(default)]
+                continue_on_error: bool,
+                #[serde(default)]
+                session_id: Option<String>,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::datagrip_power::run_large_sql_script_stream(
+                    state,
+                    a.profile_id,
+                    a.db_name,
+                    a.file_path,
+                    a.continue_on_error,
+                    a.session_id,
+                )
+                .await?,
             )
         }
         other => Err(format!("未知原生命令: {other}")),

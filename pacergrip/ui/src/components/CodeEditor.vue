@@ -101,15 +101,28 @@ import {
   applyRenameSymbol,
   getSqlIntentionActions,
   prepareRenameSymbol,
+  resolveDbSymbolAtOffset,
   type RenameSymbolContext,
   type SqlDiagnosticItem,
   type SqlIntentionAction,
+  type SqlIntentionEventPayload,
 } from '../utils/sqlDiagnostics';
+import {
+  buildPostfixCompletions,
+  createVimModeExtension,
+  extractExecutableRangesAtOffset,
+  getFunctionParameterInfoAtOffset,
+  type ActiveFunctionParamInfo,
+  type ExecutableSqlCandidate,
+  type VimMode,
+} from '../utils/datagripEditorIntel';
 import { useI18n } from '../i18n';
 import { extractMarkdownSqlBlocksLocal } from '../utils/sqlTools';
 import {
   MAX_FULL_PARSE_CHARS,
+  MAX_INLAY_WIDGETS_PER_RENDER,
   findActiveInsertPair,
+  formatInsertInlayLabel,
   getPairedJumpRange,
   parseInsertStatements,
   type ActiveInsertPair,
@@ -207,36 +220,53 @@ const recomputeInsertHintsEffect = StateEffect.define<void>();
 const setDiagnosticsEffect = StateEffect.define<SqlDiagnosticItem[]>();
 const toggleBookmarkLineEffect = StateEffect.define<number>();
 const clearBookmarksEffect = StateEffect.define<void>();
+const setRunScopeHighlightEffect = StateEffect.define<{ from: number; to: number } | null>();
 
-const props = defineProps<{
-  modelValue: string;
-  fileKind: string;
-  engineKey: string;
-  theme: 'dark' | 'light' | 'eyecare';
-  readOnly?: boolean;
-  fontSize?: number;
-  wordWrap?: boolean;
-  insertHints?: boolean;
-  schemaMap?: Record<string, string[]>;
-  columnMetaMap?: Record<string, ColumnMeta[]>;
-  tableCommentMap?: Record<string, string>;
-  foreignKeyMap?: Record<string, ForeignKeyMeta[]>;
-  errorDiagnostic?: SqlErrorDiagnostic | null;
-  maxRowsLimit?: number | null;
-  runLabel?: string;
-  explainLabel?: string;
-  copyConsoleLabel?: string;
-  diagnosticsEnabled?: boolean;
-  filePath?: string | null;
-  totalBytes?: number | null;
-  largeFileThresholdBytes?: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    modelValue: string;
+    fileKind: string;
+    engineKey: string;
+    theme: 'dark' | 'light' | 'eyecare';
+    readOnly?: boolean;
+    fontSize?: number;
+    wordWrap?: boolean;
+    insertHints?: boolean;
+    showInlayHints?: boolean;
+    vimMode?: boolean;
+    schemaMap?: Record<string, string[]>;
+    columnMetaMap?: Record<string, ColumnMeta[]>;
+    tableCommentMap?: Record<string, string>;
+    foreignKeyMap?: Record<string, ForeignKeyMeta[]>;
+    errorDiagnostic?: SqlErrorDiagnostic | null;
+    maxRowsLimit?: number | null;
+    runLabel?: string;
+    explainLabel?: string;
+    copyConsoleLabel?: string;
+    diagnosticsEnabled?: boolean;
+    filePath?: string | null;
+    totalBytes?: number | null;
+    largeFileThresholdBytes?: number;
+  }>(),
+  {
+    showInlayHints: true,
+    vimMode: false,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void;
   (e: 'cursor-change', telemetry: EditorCursorTelemetry): void;
   (e: 'run-shortcut', all: boolean): void;
   (e: 'run-statement', payload: { sql: string; from: number; to: number }): void;
+  (e: 'run-pinned', payload: { sql: string; from: number; to: number }): void;
+  (e: 'visual-explain', payload: { sql: string; from: number; to: number }): void;
+  (
+    e: 'find-usages',
+    payload: SqlIntentionEventPayload & { sql?: string },
+  ): void;
+  (e: 'safe-rename-db', payload: SqlIntentionEventPayload): void;
+  (e: 'vim-mode-status', mode: VimMode | null): void;
   (e: 'goto-table', tableName: string): void;
   (e: 'goto-definition', payload: GotoDefinitionPayload): void;
   (e: 'explain-shortcut'): void;
@@ -318,6 +348,53 @@ const renameBar = ref<{
 const intentionMenuRef = ref<HTMLDivElement | null>(null);
 const renameInputRef = ref<HTMLInputElement | null>(null);
 const quickDocCardRef = ref<HTMLDivElement | null>(null);
+const runScopeMenuRef = ref<HTMLDivElement | null>(null);
+const gutterRunMenuRef = ref<HTMLDivElement | null>(null);
+
+const runScopeMenu = ref<{
+  open: boolean;
+  x: number;
+  y: number;
+  candidates: ExecutableSqlCandidate[];
+  activeIdx: number;
+}>({
+  open: false,
+  x: 16,
+  y: 16,
+  candidates: [],
+  activeIdx: 0,
+});
+
+const gutterRunMenu = ref<{
+  open: boolean;
+  x: number;
+  y: number;
+  stmt: SqlStatementRange | null;
+  activeIdx: number;
+}>({
+  open: false,
+  x: 16,
+  y: 16,
+  stmt: null,
+  activeIdx: 0,
+});
+
+const paramInfoPopup = ref<{
+  open: boolean;
+  x: number;
+  y: number;
+  info: ActiveFunctionParamInfo | null;
+}>({
+  open: false,
+  x: 16,
+  y: 16,
+  info: null,
+});
+
+const activeVimMode = ref<VimMode | null>(null);
+const inlayHintsEnabled = computed(
+  () => props.showInlayHints !== false && props.insertHints !== false,
+);
 
 interface QuickDocColumnRow {
   name: string;
@@ -460,6 +537,7 @@ const lensCompartment = new Compartment();
 const keymapCompartment = new Compartment();
 const fontCompartment = new Compartment();
 const wrapCompartment = new Compartment();
+const vimCompartment = new Compartment();
 
 class MarkdownSqlLensWidget extends WidgetType {
   constructor(
@@ -801,6 +879,127 @@ const updateStatementsField = StateField.define<UpdateStatementInfo[]>({
   },
 });
 
+function buildActiveStatementFrameDecorations(state: EditorState): DecorationSet {
+  if (props.fileKind === 'markdown') return Decoration.none;
+  const sqlStmtsState = state.field(sqlStatementsField, false);
+  const activeStmt = sqlStmtsState?.activeStmt ?? null;
+  if (!activeStmt || state.doc.lines === 0) return Decoration.none;
+
+  const isMulti = (sqlStmtsState?.statements.length ?? 0) >= 2;
+  const sLine = Math.max(1, Math.min(activeStmt.startLine, state.doc.lines));
+  const eLine = Math.max(sLine, Math.min(activeStmt.endLine, state.doc.lines));
+  // Show subtle frame whenever there are multiple statements or a multi-line active statement
+  if (!isMulti && eLine === sLine && state.doc.lines <= 1) {
+    // Still render soft left accent bar so Ctrl+Enter boundary is clear
+  }
+
+  const builder = new RangeSetBuilder<Decoration>();
+  for (let ln = sLine; ln <= eLine; ln += 1) {
+    const lineInfo = state.doc.line(ln);
+    let cls = isMulti ? 'cm-active-stmt-line is-multi-stmt' : 'cm-active-stmt-line';
+    if (ln === sLine) cls += ' cm-active-stmt-first';
+    if (ln === eLine) cls += ' cm-active-stmt-last';
+    builder.add(lineInfo.from, lineInfo.from, Decoration.line({ class: cls }));
+  }
+  return builder.finish();
+}
+
+const activeStatementFrameField = StateField.define<DecorationSet>({
+  create(state) {
+    return buildActiveStatementFrameDecorations(state);
+  },
+  update(prev, tr) {
+    const forced = tr.effects.some((e) => e.is(recomputeInsertHintsEffect));
+    if (tr.docChanged || tr.selection || forced) {
+      return buildActiveStatementFrameDecorations(tr.state);
+    }
+    return prev;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+function buildRunScopeHighlightDecorations(
+  state: EditorState,
+  range: { from: number; to: number } | null,
+): DecorationSet {
+  if (!range || state.doc.length === 0) return Decoration.none;
+  const docLen = state.doc.length;
+  const from = Math.max(0, Math.min(range.from, docLen));
+  const to = Math.max(from, Math.min(range.to, docLen));
+  if (to <= from) return Decoration.none;
+
+  const entries: Array<{ from: number; to: number; side: number; deco: Decoration }> = [];
+  const startLine = state.doc.lineAt(from).number;
+  const endLine = state.doc.lineAt(Math.max(from, to - 1)).number;
+
+  for (let ln = startLine; ln <= endLine; ln += 1) {
+    const lineInfo = state.doc.line(ln);
+    let cls = 'cm-run-scope-line';
+    if (ln === startLine) cls += ' is-first';
+    if (ln === endLine) cls += ' is-last';
+    entries.push({
+      from: lineInfo.from,
+      to: lineInfo.from,
+      side: -500,
+      deco: Decoration.line({ class: cls }),
+    });
+  }
+
+  entries.push({
+    from,
+    to,
+    side: 2,
+    deco: Decoration.mark({ class: 'cm-run-scope-highlight' }),
+  });
+
+  entries.sort((a, b) => a.from - b.from || a.side - b.side || a.to - b.to);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const e of entries) {
+    builder.add(e.from, e.to, e.deco);
+  }
+  return builder.finish();
+}
+
+const runScopeHighlightField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(prev, tr) {
+    for (const ef of tr.effects) {
+      if (ef.is(setRunScopeHighlightEffect)) {
+        return buildRunScopeHighlightDecorations(tr.state, ef.value);
+      }
+    }
+    if (tr.docChanged) {
+      return Decoration.none;
+    }
+    return prev;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+function openGutterRunMenuForStmt(stmt: SqlStatementRange, clientX: number, clientY: number) {
+  const shell = shellEl.value;
+  let x = 24;
+  let y = 24;
+  if (shell) {
+    const rect = shell.getBoundingClientRect();
+    x = Math.max(12, Math.min(clientX - rect.left + 8, Math.max(12, rect.width - 250)));
+    y = Math.max(12, Math.min(clientY - rect.top + 4, Math.max(12, rect.height - 180)));
+  }
+  closeAllPopups();
+  gutterRunMenu.value = {
+    open: true,
+    x,
+    y,
+    stmt,
+    activeIdx: 0,
+  };
+  void nextTick(() => {
+    gutterRunMenuRef.value?.focus();
+  });
+}
+
 class RunStatementGutterMarker extends GutterMarker {
   constructor(
     private readonly stmt: SqlStatementRange,
@@ -823,17 +1022,28 @@ class RunStatementGutterMarker extends GutterMarker {
     btn.type = 'button';
     btn.className = `cm-run-gutter-btn${this.active ? ' is-active' : ''}`;
     btn.textContent = '▶';
-    btn.title = `执行此 SQL 语句 (L${this.stmt.startLine}${this.stmt.endLine > this.stmt.startLine ? `-${this.stmt.endLine}` : ''})`;
+    btn.title = `执行选项菜单 (L${this.stmt.startLine}${this.stmt.endLine > this.stmt.startLine ? `-${this.stmt.endLine}` : ''} · 点击或右键展开)`;
     btn.addEventListener('mousedown', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       const clamped = Math.max(0, Math.min(this.stmt.from, editorView.state.doc.length));
       editorView.dispatch({ selection: { anchor: clamped } });
-      emit('run-statement', {
-        sql: this.stmt.sql,
-        from: this.stmt.from,
-        to: this.stmt.to,
-      });
+      if (ev.shiftKey && ev.button === 0) {
+        emit('run-statement', {
+          sql: this.stmt.sql,
+          from: this.stmt.from,
+          to: this.stmt.to,
+        });
+        return;
+      }
+      openGutterRunMenuForStmt(this.stmt, ev.clientX, ev.clientY);
+    });
+    btn.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const clamped = Math.max(0, Math.min(this.stmt.from, editorView.state.doc.length));
+      editorView.dispatch({ selection: { anchor: clamped } });
+      openGutterRunMenuForStmt(this.stmt, ev.clientX, ev.clientY);
     });
     return btn;
   }
@@ -1008,6 +1218,24 @@ const runStatementGutter = gutter({
       return prevIdx !== nextIdx;
     }
     return false;
+  },
+  domEventHandlers: {
+    contextmenu(editorView, line, ev) {
+      if (props.fileKind === 'markdown') return false;
+      const stmtsState = editorView.state.field(sqlStatementsField, false);
+      if (!stmtsState || stmtsState.statements.length === 0) return false;
+      const lineNum = editorView.state.doc.lineAt(line.from).number;
+      const stmt =
+        stmtsState.byStartLine.get(lineNum) ??
+        stmtsState.statements.find((s) => lineNum >= s.startLine && lineNum <= s.endLine) ??
+        null;
+      if (!stmt) return false;
+      const mouseEv = ev as MouseEvent;
+      mouseEv.preventDefault();
+      mouseEv.stopPropagation();
+      openGutterRunMenuForStmt(stmt, mouseEv.clientX, mouseEv.clientY);
+      return true;
+    },
   },
   initialSpacer() {
     return runGutterSpacer;
@@ -1430,44 +1658,16 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
   const state = editorView.state;
   const stmts = state.field(insertStatementsField, false) ?? [];
   const updateStmts = state.field(updateStatementsField, false) ?? [];
-  const sqlStmtsState = state.field(sqlStatementsField, false);
-  const sqlStmts = sqlStmtsState?.statements ?? [];
 
   const sel = state.selection.main;
   const activePair = stmts.length > 0 ? findActiveInsertPair(stmts, sel.from, sel.to) : null;
   const activeUpdatePair =
     !activePair && updateStmts.length > 0 ? findActiveUpdatePair(updateStmts, sel.from, sel.to) : null;
-  const showInlineHints = props.insertHints !== false;
+  const showInlineHints = inlayHintsEnabled.value;
 
   const entries: Array<{ from: number; to: number; side: number; deco: Decoration }> = [];
   const docLen = state.doc.length;
   const visible = editorView.visibleRanges;
-
-  // 0a. Active SQL statement line highlight (when document contains 2+ statements so Ctrl+Enter scope is unmistakable)
-  if (sqlStmts.length >= 2) {
-    const activeStmt = sqlStmtsState?.activeStmt ?? null;
-    if (activeStmt) {
-      const sLine = Math.max(1, Math.min(activeStmt.startLine, state.doc.lines));
-      const eLine = Math.max(sLine, Math.min(activeStmt.endLine, state.doc.lines));
-      for (let ln = sLine; ln <= eLine; ln += 1) {
-        const lineInfo = state.doc.line(ln);
-        let inVis = false;
-        for (const vr of visible) {
-          if (lineInfo.to >= vr.from && lineInfo.from <= vr.to) {
-            inVis = true;
-            break;
-          }
-        }
-        if (!inVis) continue;
-        entries.push({
-          from: lineInfo.from,
-          to: lineInfo.from,
-          side: -1000,
-          deco: Decoration.line({ class: 'cm-active-stmt-line' }),
-        });
-      }
-    }
-  }
 
   // 0b. Execution error diagnostic underline + error line tint
   const errDiag = props.errorDiagnostic;
@@ -1519,9 +1719,10 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
     });
   }
 
-  // 1. Inline column-name pills before each value inside visible viewport ranges
+  // 1. Inline column-name capsules before each VALUES literal inside visible viewport ranges
   if (showInlineHints && stmts.length > 0) {
-    for (const stmt of stmts) {
+    let renderedInlayCount = 0;
+    outerInsert: for (const stmt of stmts) {
       let stmtVisible = false;
       for (const vr of visible) {
         if (stmt.to >= vr.from && stmt.from <= vr.to) {
@@ -1546,6 +1747,9 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
         if (!rowVisible) continue;
 
         for (const val of row.values) {
+          if (renderedInlayCount >= MAX_INLAY_WIDGETS_PER_RENDER) {
+            break outerInsert;
+          }
           if (val.from < 0 || val.from > docLen) continue;
           const isActiveVal =
             activePair !== null &&
@@ -1569,8 +1773,7 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
           }
           if (!inVisibleRange) continue;
 
-          const rawLabel = val.columnName ?? `⚠ #${val.index + 1}`;
-          const label = rawLabel.length > 28 ? `${rawLabel.slice(0, 27)}…` : rawLabel;
+          const label = formatInsertInlayLabel(val.columnName, val.index);
           const meta = lookupColumnMeta(stmt.tableName, stmt.schemaName, val.columnName);
           const metaParts: string[] = [];
           if (meta?.dataType) metaParts.push(meta.dataType);
@@ -1587,6 +1790,7 @@ function buildInsertDecorations(editorView: EditorView): DecorationSet {
                     : ''
               }`;
 
+          renderedInlayCount += 1;
           entries.push({
             from: val.from,
             to: val.from,
@@ -2128,8 +2332,7 @@ function buildCustomKeymapExtension() {
     if (cmKey) entries.push({ key: cmKey, run });
   };
   add(b.runCurrent, () => {
-    emit('run-shortcut', false);
-    return true;
+    return handleRunCurrentCommand();
   });
   add(b.runAll, () => {
     emit('run-shortcut', true);
@@ -2169,6 +2372,18 @@ function buildFontExtension() {
 
 function buildWrapExtension() {
   return props.wordWrap ? EditorView.lineWrapping : [];
+}
+
+function buildVimExtension() {
+  if (!props.vimMode) {
+    activeVimMode.value = null;
+    emit('vim-mode-status', null);
+    return [];
+  }
+  return createVimModeExtension((mode) => {
+    activeVimMode.value = mode;
+    emit('vim-mode-status', mode);
+  });
 }
 
 const TABLE_PLACEHOLDER_RE = /^(table\d*|tbl\d*|table_name)$/i;
@@ -2411,7 +2626,7 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
     return null;
   }
 
-  // 2. Qualified `alias.` or `table.` column completion
+  // 2. Qualified `alias.` / `table.` column completion + DataGrip Postfix templates (`orders.sel`, `user_id.nn`, etc.)
   const qualifierMatch = context.matchBefore(/(?:[`"]?([A-Za-z0-9_$]+)[`"]?)\.\s*([A-Za-z0-9_$]*)$/);
   if (qualifierMatch) {
     const inner = /(?:[`"]?([A-Za-z0-9_$]+)[`"]?)\.\s*([A-Za-z0-9_$]*)$/.exec(
@@ -2423,10 +2638,34 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
       const { aliases } = extractReferencedTablesInStatement(docWindow, relPos);
       const resolvedTable = aliases[targetAliasOrTable.toLowerCase()] ?? targetAliasOrTable;
       const colOpts = buildColumnCompletionsForTables(schema, [resolvedTable], 90);
-      if (colOpts.length > 0) {
+
+      const postfixCandidates = buildPostfixCompletions(docWindow, relPos, {
+        engineKey: props.engineKey,
+        schemaMap: schema,
+      });
+      const postfixOpts: Completion[] = postfixCandidates.map((pf) => ({
+        label: pf.trigger,
+        detail: pf.detail,
+        info: pf.preview,
+        type: 'template',
+        boost: pf.boost,
+        apply: (v, completion) => {
+          const absFrom = Math.max(0, Math.min(winStart + pf.replaceFrom, v.state.doc.length));
+          const absTo = Math.max(absFrom, Math.min(winStart + pf.replaceTo, v.state.doc.length));
+          const nextCursor = absFrom + pf.cursorOffset;
+          v.dispatch({
+            changes: { from: absFrom, to: absTo, insert: pf.insertText },
+            selection: EditorSelection.cursor(nextCursor),
+            annotations: pickedCompletion.of(completion),
+          });
+        },
+      }));
+
+      const combinedOpts = colOpts.length > 0 ? [...colOpts, ...postfixOpts] : postfixOpts;
+      if (combinedOpts.length > 0) {
         return {
           from: context.pos - typedCol.length,
-          options: colOpts,
+          options: combinedOpts,
           validFor: /^[A-Za-z0-9_$]*$/,
         };
       }
@@ -2587,7 +2826,40 @@ function tryHandleEditorTab(v: EditorView): boolean {
   const state = v.state;
   const sel = state.selection.main;
 
-  // 1. Live Template abbreviation right before cursor (`sel` + Tab -> expands template + opens table picker)
+  // 1a. Postfix template exact match right before cursor (`orders.sel` + Tab, `user_id.nn` + Tab)
+  if (sel.empty && isCursorInSqlContext(state, sel.head)) {
+    const winStart = Math.max(0, sel.head - 256);
+    const slice = state.sliceDoc(winStart, sel.head);
+    const relPos = sel.head - winStart;
+    const postfixList = buildPostfixCompletions(slice, relPos, {
+      engineKey: props.engineKey,
+      schemaMap: props.schemaMap,
+    });
+    const dotPos = slice.lastIndexOf('.');
+    const typedSuffix = dotPos >= 0 ? slice.slice(dotPos + 1).toLowerCase() : '';
+    const exactPf = typedSuffix
+      ? postfixList.find((p) => p.trigger === typedSuffix)
+      : undefined;
+    if (exactPf) {
+      // Do not hijack Tab if `expr` is a table whose real column matches `typedSuffix`
+      const resolvedTbl = resolveTableInSchema(exactPf.expr.replace(/^[`"\[]|[`"\]]$/g, ''));
+      const realCols = resolvedTbl ? metadataIndex.value.columnsByTable.get(resolvedTbl) ?? [] : [];
+      const isRealCol = realCols.some((c) => c.toLowerCase() === typedSuffix);
+      if (!isRealCol) {
+        closeCompletion(v);
+        const absFrom = winStart + exactPf.replaceFrom;
+        const absTo = winStart + exactPf.replaceTo;
+        v.dispatch({
+          changes: { from: absFrom, to: absTo, insert: exactPf.insertText },
+          selection: EditorSelection.cursor(absFrom + exactPf.cursorOffset),
+        });
+        v.focus();
+        return true;
+      }
+    }
+  }
+
+  // 1b. Live Template abbreviation right before cursor (`sel` + Tab -> expands template + opens table picker)
   if (sel.empty && isCursorInSqlContext(state, sel.head)) {
     const lineInfo = state.doc.lineAt(sel.head);
     const lineBefore = state.sliceDoc(lineInfo.from, sel.head);
@@ -2662,10 +2934,350 @@ function computePopupCoords(pos: number, estWidth = 340, estHeight = 240): { x: 
   };
 }
 
+function clearRunScopeHighlight() {
+  if (!view) return;
+  view.dispatch({ effects: setRunScopeHighlightEffect.of(null) });
+}
+
+function previewRunScopeCandidate(idx: number) {
+  const list = runScopeMenu.value.candidates;
+  if (list.length === 0) return;
+  const safeIdx = ((idx % list.length) + list.length) % list.length;
+  runScopeMenu.value.activeIdx = safeIdx;
+  const cand = list[safeIdx];
+  if (view && cand) {
+    const docLen = view.state.doc.length;
+    const from = Math.max(0, Math.min(cand.from, docLen));
+    const to = Math.max(from, Math.min(cand.to, docLen));
+    view.dispatch({
+      effects: [
+        setRunScopeHighlightEffect.of({ from, to }),
+        EditorView.scrollIntoView(from, { y: 'nearest' }),
+      ],
+    });
+  }
+}
+
+function closeRunScopeMenu(refocus = true) {
+  if (runScopeMenu.value.open) {
+    runScopeMenu.value.open = false;
+    runScopeMenu.value.candidates = [];
+  }
+  clearRunScopeHighlight();
+  if (refocus) view?.focus();
+}
+
+function executeRunScopeCandidate(cand: ExecutableSqlCandidate) {
+  closeRunScopeMenu(true);
+  if (cand.kind === 'full_script') {
+    emit('run-shortcut', true);
+    return;
+  }
+  emit('run-statement', {
+    sql: cand.executableSql,
+    from: cand.from,
+    to: cand.to,
+  });
+}
+
+function openRunScopeChooser(): boolean {
+  if (!view) return false;
+  const text = getDocString(view.state.doc);
+  const head = view.state.selection.main.head;
+  const candidates = extractExecutableRangesAtOffset(text, head, {
+    engineKey: props.engineKey,
+  });
+  if (candidates.length <= 1) return false;
+
+  closeAllPopups();
+  const pt = computePopupCoords(head, 420, 260);
+  runScopeMenu.value = {
+    open: true,
+    x: pt.x,
+    y: pt.y,
+    candidates,
+    activeIdx: 0,
+  };
+  previewRunScopeCandidate(0);
+  void nextTick(() => {
+    runScopeMenuRef.value?.focus();
+  });
+  return true;
+}
+
+function handleRunCurrentCommand(): boolean {
+  if (!view) {
+    emit('run-shortcut', false);
+    return true;
+  }
+  const sel = view.state.selection.main;
+  if (!sel.empty || props.fileKind === 'markdown') {
+    emit('run-shortcut', false);
+    return true;
+  }
+  const text = getDocString(view.state.doc);
+  const candidates = extractExecutableRangesAtOffset(text, sel.head, {
+    engineKey: props.engineKey,
+  });
+  if (candidates.length > 1) {
+    closeAllPopups();
+    const pt = computePopupCoords(sel.head, 420, 260);
+    runScopeMenu.value = {
+      open: true,
+      x: pt.x,
+      y: pt.y,
+      candidates,
+      activeIdx: 0,
+    };
+    previewRunScopeCandidate(0);
+    void nextTick(() => {
+      runScopeMenuRef.value?.focus();
+    });
+    return true;
+  }
+  emit('run-shortcut', false);
+  return true;
+}
+
+function handleRunScopeKeydown(ev: KeyboardEvent) {
+  if (!runScopeMenu.value.open) return;
+  const total = runScopeMenu.value.candidates.length;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    closeRunScopeMenu(true);
+    return;
+  }
+  if (total === 0) return;
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    previewRunScopeCandidate(runScopeMenu.value.activeIdx + 1);
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    previewRunScopeCandidate(runScopeMenu.value.activeIdx - 1);
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    const chosen = runScopeMenu.value.candidates[runScopeMenu.value.activeIdx];
+    if (chosen) executeRunScopeCandidate(chosen);
+  } else if (/^[1-9]$/.test(ev.key)) {
+    const idx = parseInt(ev.key, 10) - 1;
+    if (idx < total) {
+      ev.preventDefault();
+      executeRunScopeCandidate(runScopeMenu.value.candidates[idx]);
+    }
+  }
+}
+
+function resolveGutterUsagePayload(stmt: SqlStatementRange): SqlIntentionEventPayload & { sql?: string } {
+  const { tables } = extractReferencedTablesInStatement(stmt.sql, 0);
+  if (tables.length > 0) {
+    const canonical = resolveTableInSchema(tables[0]) ?? tables[0];
+    return {
+      objectName: canonical,
+      objectKind: 'table',
+      tableName: canonical,
+      sql: stmt.sql,
+    };
+  }
+  if (view) {
+    const sym = resolveDbSymbolAtOffset(
+      getDocString(view.state.doc),
+      view.state.selection.main.head,
+      props.schemaMap,
+      props.engineKey,
+    );
+    if (sym) return { ...sym, sql: stmt.sql };
+  }
+  return {
+    objectName: stmt.sql.slice(0, 48).trim(),
+    objectKind: 'symbol',
+    sql: stmt.sql,
+  };
+}
+
+function executeGutterRunAction(action: 'run' | 'run-pinned' | 'visual-explain' | 'find-usages') {
+  const stmt = gutterRunMenu.value.stmt;
+  gutterRunMenu.value.open = false;
+  gutterRunMenu.value.stmt = null;
+  if (!stmt) return;
+
+  if (action === 'run') {
+    emit('run-statement', { sql: stmt.sql, from: stmt.from, to: stmt.to });
+  } else if (action === 'run-pinned') {
+    emit('run-pinned', { sql: stmt.sql, from: stmt.from, to: stmt.to });
+  } else if (action === 'visual-explain') {
+    emit('visual-explain', { sql: stmt.sql, from: stmt.from, to: stmt.to });
+  } else if (action === 'find-usages') {
+    emit('find-usages', resolveGutterUsagePayload(stmt));
+  }
+  view?.focus();
+}
+
+function handleGutterRunKeydown(ev: KeyboardEvent) {
+  if (!gutterRunMenu.value.open) return;
+  const actions: Array<'run' | 'run-pinned' | 'visual-explain' | 'find-usages'> = [
+    'run',
+    'run-pinned',
+    'visual-explain',
+    'find-usages',
+  ];
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    gutterRunMenu.value.open = false;
+    view?.focus();
+    return;
+  }
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    gutterRunMenu.value.activeIdx = (gutterRunMenu.value.activeIdx + 1) % actions.length;
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    gutterRunMenu.value.activeIdx = (gutterRunMenu.value.activeIdx - 1 + actions.length) % actions.length;
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    executeGutterRunAction(actions[gutterRunMenu.value.activeIdx] ?? 'run');
+  }
+}
+
+function computeAbovePopupCoords(pos: number, estWidth = 420, estHeight = 110): { x: number; y: number } {
+  const shell = shellEl.value;
+  if (!view || !shell) return { x: 24, y: 12 };
+  const shellRect = shell.getBoundingClientRect();
+  const coords = view.coordsAtPos(Math.max(0, Math.min(pos, view.state.doc.length)));
+  if (!coords) return { x: 24, y: 12 };
+  const rawX = coords.left - shellRect.left;
+  const aboveY = coords.top - shellRect.top - estHeight - 8;
+  const belowY = coords.bottom - shellRect.top + 8;
+  const maxX = Math.max(12, shellRect.width - estWidth - 12);
+  const maxY = Math.max(12, shellRect.height - estHeight - 12);
+  const chosenY = aboveY >= 8 ? aboveY : Math.min(belowY, maxY);
+  return {
+    x: Math.max(12, Math.min(rawX, maxX)),
+    y: Math.max(8, chosenY),
+  };
+}
+
+function refreshParameterInfo(openIfFound: boolean): boolean {
+  if (!view) return false;
+  const state = view.state;
+  const head = state.selection.main.head;
+  if (!isCursorInSqlContext(state, head)) {
+    paramInfoPopup.value.open = false;
+    return false;
+  }
+  const text = getDocString(state.doc);
+  const info = getFunctionParameterInfoAtOffset(text, head, { engineKey: props.engineKey });
+  if (!info) {
+    paramInfoPopup.value.open = false;
+    paramInfoPopup.value.info = null;
+    return false;
+  }
+  if (!openIfFound && !paramInfoPopup.value.open) {
+    return false;
+  }
+  const pt = computeAbovePopupCoords(info.openParenPos, 430, 108);
+  paramInfoPopup.value = {
+    open: true,
+    x: pt.x,
+    y: pt.y,
+    info,
+  };
+  return true;
+}
+
+function showParameterInfo(): boolean {
+  return refreshParameterInfo(true);
+}
+
+function triggerFindUsages(): boolean {
+  if (!view) return false;
+  const text = getDocString(view.state.doc);
+  const head = view.state.selection.main.head;
+  const sym = resolveDbSymbolAtOffset(text, head, props.schemaMap, props.engineKey);
+  if (!sym) return false;
+  emit('find-usages', { ...sym, sql: text });
+  return true;
+}
+
+function handleEscapeInEditor(): boolean {
+  if (
+    runScopeMenu.value.open ||
+    gutterRunMenu.value.open ||
+    paramInfoPopup.value.open ||
+    intentionMenu.value.open ||
+    renameBar.value.open ||
+    quickDoc.value.open
+  ) {
+    closeAllPopups();
+    return true;
+  }
+  return false;
+}
+
 function closeAllPopups() {
   intentionMenu.value.open = false;
   renameBar.value.open = false;
   quickDoc.value.open = false;
+  gutterRunMenu.value.open = false;
+  paramInfoPopup.value.open = false;
+  if (runScopeMenu.value.open) {
+    runScopeMenu.value.open = false;
+    runScopeMenu.value.candidates = [];
+    clearRunScopeHighlight();
+  }
+}
+
+function handleShellMousedown(ev: MouseEvent) {
+  const target = ev.target as HTMLElement | null;
+  if (intentionMenu.value.open && !target?.closest?.('.ce-intention-menu')) {
+    intentionMenu.value.open = false;
+  }
+  if (quickDoc.value.open && !target?.closest?.('.ce-quickdoc-card')) {
+    quickDoc.value.open = false;
+  }
+  if (runScopeMenu.value.open && !target?.closest?.('.ce-run-scope-menu')) {
+    closeRunScopeMenu(false);
+  }
+  if (gutterRunMenu.value.open && !target?.closest?.('.ce-gutter-run-menu') && !target?.closest?.('.cm-run-gutter')) {
+    gutterRunMenu.value.open = false;
+  }
+  if (paramInfoPopup.value.open && !target?.closest?.('.ce-param-info-card')) {
+    paramInfoPopup.value.open = false;
+  }
+}
+
+function handleIntentionFormat() {
+  intentionMenu.value.open = false;
+  formatWithActiveProfile();
+}
+
+function handleIntentionOpenFormatterProfile() {
+  intentionMenu.value.open = false;
+  emit('open-formatter-profile');
+}
+
+function closeRenameBar() {
+  renameBar.value.open = false;
+  view?.focus();
+}
+
+function closeQuickDoc() {
+  quickDoc.value.open = false;
+  view?.focus();
+}
+
+function handleQuickDocGotoTable() {
+  emit('goto-definition', {
+    kind: 'table',
+    tableName: quickDoc.value.tableName,
+    aliasName: quickDoc.value.aliasName,
+  });
+  emit('goto-table', quickDoc.value.tableName);
+  quickDoc.value.open = false;
+}
+
+function closeParamInfoPopup() {
+  paramInfoPopup.value.open = false;
+  view?.focus();
 }
 
 function scheduleDiagnosticsRun(immediate = false) {
@@ -2693,6 +3305,7 @@ function scheduleDiagnosticsRun(immediate = false) {
     const items = analyzeSqlDiagnostics(text, {
       engineKey: props.engineKey,
       schemaColumns: props.schemaMap,
+      columnMetaMap: props.columnMetaMap,
     });
     liveDiagnostics.value = items;
     view.dispatch({ effects: setDiagnosticsEffect.of(items) });
@@ -2714,10 +3327,10 @@ function openIntentionsMenu(): boolean {
   const actions = getSqlIntentionActions(text, head, {
     engineKey: props.engineKey,
     schemaColumns: props.schemaMap,
+    columnMetaMap: props.columnMetaMap,
   });
-  quickDoc.value.open = false;
-  renameBar.value.open = false;
-  const pt = computePopupCoords(head, 360, 260);
+  closeAllPopups();
+  const pt = computePopupCoords(head, 380, 280);
   intentionMenu.value = {
     open: true,
     x: pt.x,
@@ -2737,6 +3350,18 @@ function executeIntentionAction(action: SqlIntentionAction) {
 
   if (action.kind === 'rename-symbol' && action.renameContext) {
     openRenameBarWithContext(action.renameContext);
+    return;
+  }
+
+  if (action.kind === 'find-usages' && action.eventPayload) {
+    emit('find-usages', { ...action.eventPayload, sql: getDocString(view.state.doc) });
+    view.focus();
+    return;
+  }
+
+  if (action.kind === 'safe-rename-db' && action.eventPayload) {
+    emit('safe-rename-db', action.eventPayload);
+    view.focus();
     return;
   }
 
@@ -2800,9 +3425,16 @@ function openRenameSymbol(): boolean {
   const text = getDocString(view.state.doc);
   const head = view.state.selection.main.head;
   const ctx = prepareRenameSymbol(text, head, props.engineKey);
-  if (!ctx) return false;
-  void openRenameBarWithContext(ctx);
-  return true;
+  if (ctx) {
+    void openRenameBarWithContext(ctx);
+    return true;
+  }
+  const dbSym = resolveDbSymbolAtOffset(text, head, props.schemaMap, props.engineKey);
+  if (dbSym && (dbSym.objectKind === 'table' || dbSym.objectKind === 'column')) {
+    emit('safe-rename-db', dbSym);
+    return true;
+  }
+  return false;
 }
 
 function confirmRenameSymbol() {
@@ -3162,12 +3794,16 @@ onMounted(() => {
           { key: 'Alt-j', run: selectNextOccurrence },
           { key: 'Alt-Enter', run: () => openIntentionsMenu() },
           { key: 'Shift-F6', run: () => openRenameSymbol() },
+          { key: 'Alt-F7', run: () => triggerFindUsages() },
+          { key: 'Ctrl-p', run: () => showParameterInfo() },
           { key: 'Ctrl-q', run: () => showQuickDoc() },
+          { key: 'Escape', run: () => handleEscapeInEditor() },
           { key: 'F11', run: () => toggleBookmark() },
           { key: 'Shift-F11', run: () => jumpNextBookmark() },
           { key: 'Alt-F11', run: () => jumpPrevBookmark() },
         ]),
       ),
+      vimCompartment.of(buildVimExtension()),
       lineNumbers(),
       bookmarkGutter,
       runStatementGutter,
@@ -3207,6 +3843,8 @@ onMounted(() => {
       wrapCompartment.of(buildWrapExtension()),
       insertStatementsField,
       sqlStatementsField,
+      activeStatementFrameField,
+      runScopeHighlightField,
       updateStatementsField,
       sqlDiagnosticsField,
       bookmarksField,
@@ -3220,6 +3858,20 @@ onMounted(() => {
           lastEmittedDoc = nextText;
           emit('update:modelValue', nextText);
           scheduleDiagnosticsRun(false);
+
+          // Auto-open Ctrl+P parameter info when typing `,` or `(` inside a SQL function call
+          let typedTrigger = false;
+          update.changes.iterChanges((_fA, _tA, _fB, _tB, inserted) => {
+            const s = inserted.toString();
+            if (s === ',' || s === '(' || s === '()') typedTrigger = true;
+          });
+          if (typedTrigger) {
+            refreshParameterInfo(true);
+          } else if (paramInfoPopup.value.open) {
+            refreshParameterInfo(false);
+          }
+        } else if (update.selectionSet && paramInfoPopup.value.open) {
+          refreshParameterInfo(false);
         }
         if (update.docChanged || update.selectionSet) {
           emitCursorTelemetry(update.state);
@@ -3309,11 +3961,21 @@ watch(
 );
 
 watch(
-  [() => props.insertHints, () => props.errorDiagnostic],
+  [() => props.insertHints, () => props.showInlayHints, () => props.errorDiagnostic],
   () => {
     if (!view) return;
     view.dispatch({
       effects: recomputeInsertHintsEffect.of(undefined),
+    });
+  },
+);
+
+watch(
+  () => props.vimMode,
+  () => {
+    if (!view) return;
+    view.dispatch({
+      effects: vimCompartment.reconfigure(buildVimExtension()),
     });
   },
 );
@@ -3506,6 +4168,9 @@ defineExpose({
   getStatements,
   openIntentionsMenu,
   openRenameSymbol,
+  openRunScopeChooser,
+  showParameterInfo,
+  triggerFindUsages,
   showQuickDoc,
   toggleBookmark,
   jumpNextBookmark,
@@ -3542,20 +4207,7 @@ onBeforeUnmount(() => {
     @dragover="handleShellDragOver"
     @dragleave="handleShellDragLeave"
     @drop="handleShellDrop"
-    @mousedown="
-      if (
-        intentionMenu.open &&
-        !($event.target as HTMLElement)?.closest?.('.ce-intention-menu')
-      ) {
-        intentionMenu.open = false;
-      }
-      if (
-        quickDoc.open &&
-        !($event.target as HTMLElement)?.closest?.('.ce-quickdoc-card')
-      ) {
-        quickDoc.open = false;
-      }
-    "
+    @mousedown="handleShellMousedown"
   >
     <!-- Large File Read-Only Slice Viewer Banner -->
     <div v-if="isLargeFileActive" class="ce-large-slice-bar" role="status">
@@ -3641,24 +4293,181 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="ce-intention-foot-btn"
-          @click="
-            intentionMenu.open = false;
-            formatWithActiveProfile();
-          "
+          @click="handleIntentionFormat"
         >
           按当前规范格式化 SQL
         </button>
         <button
           type="button"
           class="ce-intention-foot-btn is-accent"
-          @click="
-            intentionMenu.open = false;
-            emit('open-formatter-profile');
-          "
+          @click="handleIntentionOpenFormatterProfile"
         >
           SQL 格式化规范…
         </button>
       </div>
+    </div>
+
+    <!-- Nested Subquery / CTE Smart Execution Scope Chooser -->
+    <div
+      v-if="runScopeMenu.open"
+      ref="runScopeMenuRef"
+      class="ce-run-scope-menu"
+      :style="{ left: `${runScopeMenu.x}px`, top: `${runScopeMenu.y}px` }"
+      tabindex="-1"
+      role="menu"
+      aria-label="选择要执行的语句范围"
+      @keydown="handleRunScopeKeydown"
+    >
+      <div class="ce-popup-head is-emerald">
+        <span>选择要执行的语句范围</span>
+        <span class="ce-kbd">↑↓ / Enter / Esc</span>
+      </div>
+      <button
+        v-for="(cand, idx) in runScopeMenu.candidates"
+        :key="cand.id"
+        type="button"
+        role="menuitem"
+        class="ce-scope-item"
+        :class="{ active: idx === runScopeMenu.activeIdx }"
+        @mouseenter="previewRunScopeCandidate(idx)"
+        @click="executeRunScopeCandidate(cand)"
+      >
+        <div class="ce-scope-row">
+          <span class="ce-scope-index">{{ idx + 1 }}</span>
+          <span class="ce-scope-label">{{ cand.label }}</span>
+          <span class="ce-scope-kind">
+            {{
+              cand.kind === 'inner_subquery'
+                ? '子查询'
+                : cand.kind === 'cte_body'
+                  ? 'CTE'
+                  : cand.kind === 'top_statement'
+                    ? '当前语句'
+                    : '整脚本'
+            }}
+          </span>
+        </div>
+        <div class="ce-scope-preview">{{ cand.preview }}</div>
+      </button>
+    </div>
+
+    <!-- Gutter Run Triangle Rich Context Menu -->
+    <div
+      v-if="gutterRunMenu.open && gutterRunMenu.stmt"
+      ref="gutterRunMenuRef"
+      class="ce-gutter-run-menu"
+      :style="{ left: `${gutterRunMenu.x}px`, top: `${gutterRunMenu.y}px` }"
+      tabindex="-1"
+      role="menu"
+      aria-label="语句执行菜单"
+      @keydown="handleGutterRunKeydown"
+    >
+      <div class="ce-popup-head">
+        <span>语句快捷操作 (L{{ gutterRunMenu.stmt.startLine }})</span>
+        <span class="ce-kbd">Esc</span>
+      </div>
+      <button
+        type="button"
+        role="menuitem"
+        class="ce-gutter-item"
+        :class="{ active: gutterRunMenu.activeIdx === 0 }"
+        @mouseenter="gutterRunMenu.activeIdx = 0"
+        @click="executeGutterRunAction('run')"
+      >
+        <span class="ce-gutter-icon is-run">▶</span>
+        <span class="ce-gutter-label">执行语句</span>
+        <span class="ce-kbd">Ctrl+Enter</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="ce-gutter-item"
+        :class="{ active: gutterRunMenu.activeIdx === 1 }"
+        @mouseenter="gutterRunMenu.activeIdx = 1"
+        @click="executeGutterRunAction('run-pinned')"
+      >
+        <span class="ce-gutter-icon">📌</span>
+        <span class="ce-gutter-label">在新固定结果页执行</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="ce-gutter-item"
+        :class="{ active: gutterRunMenu.activeIdx === 2 }"
+        @mouseenter="gutterRunMenu.activeIdx = 2"
+        @click="executeGutterRunAction('visual-explain')"
+      >
+        <span class="ce-gutter-icon">⚡</span>
+        <span class="ce-gutter-label">图形化执行计划</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="ce-gutter-item"
+        :class="{ active: gutterRunMenu.activeIdx === 3 }"
+        @mouseenter="gutterRunMenu.activeIdx = 3"
+        @click="executeGutterRunAction('find-usages')"
+      >
+        <span class="ce-gutter-icon">🔎</span>
+        <span class="ce-gutter-label">查找数据库引用</span>
+        <span class="ce-kbd">Alt+F7</span>
+      </button>
+    </div>
+
+    <!-- Ctrl+P SQL Function Parameter Signature Info Popup -->
+    <div
+      v-if="paramInfoPopup.open && paramInfoPopup.info"
+      class="ce-param-info-card"
+      :style="{ left: `${paramInfoPopup.x}px`, top: `${paramInfoPopup.y}px` }"
+      role="status"
+      aria-label="函数参数签名信息"
+    >
+      <div class="ce-param-sig-line">
+        <span class="ce-param-fn-name">{{ paramInfoPopup.info.signature.name }}</span>
+        <span class="ce-param-paren">(</span>
+        <template v-for="(p, pIdx) in paramInfoPopup.info.signature.params" :key="`${p.name}-${pIdx}`">
+          <span v-if="pIdx > 0" class="ce-param-comma">, </span>
+          <span
+            class="ce-param-token"
+            :class="{ 'is-active-param': pIdx === paramInfoPopup.info.displayParamIndex }"
+          >
+            {{ p.optional ? `[${p.name}]` : p.name }}<span v-if="p.type" class="ce-param-type">: {{ p.type }}</span>
+          </span>
+        </template>
+        <span class="ce-param-paren">)</span>
+        <span class="ce-param-ret">→ {{ paramInfoPopup.info.signature.returnType }}</span>
+        <button
+          type="button"
+          class="ce-param-close"
+          aria-label="关闭参数提示"
+          @click="closeParamInfoPopup"
+        >
+          ×
+        </button>
+      </div>
+      <div class="ce-param-desc-line">
+        <span
+          v-if="paramInfoPopup.info.signature.params[paramInfoPopup.info.displayParamIndex]?.description"
+          class="ce-param-active-desc"
+        >
+          当前参数：{{ paramInfoPopup.info.signature.params[paramInfoPopup.info.displayParamIndex]?.description }}
+        </span>
+        <span class="ce-param-summary">{{ paramInfoPopup.info.signature.summary }}</span>
+      </div>
+      <div v-if="paramInfoPopup.info.signature.example" class="ce-param-example">
+        示例：<code>{{ paramInfoPopup.info.signature.example }}</code>
+      </div>
+    </div>
+
+    <!-- Modal Vim Mode Status Indicator -->
+    <div
+      v-if="props.vimMode && activeVimMode"
+      class="ce-vim-badge"
+      :class="`is-${activeVimMode.toLowerCase().replace(/\s+/g, '-')}`"
+      role="status"
+      aria-label="Vim 编辑模式状态"
+    >
+      -- {{ activeVimMode }} --
     </div>
 
     <!-- Shift+F6 Inline Rename Symbol Floating Bar -->
@@ -3684,10 +4493,10 @@ onBeforeUnmount(() => {
           placeholder="输入新名称..."
           @input="renameBar.error = ''"
           @keydown.enter.prevent="confirmRenameSymbol"
-          @keydown.esc.prevent="renameBar.open = false; view?.focus()"
+          @keydown.esc.prevent="closeRenameBar"
         />
         <button type="button" class="ce-mini-btn primary" @click="confirmRenameSymbol">应用</button>
-        <button type="button" class="ce-mini-btn" @click="renameBar.open = false; view?.focus()">
+        <button type="button" class="ce-mini-btn" @click="closeRenameBar">
           取消
         </button>
       </div>
@@ -3703,7 +4512,7 @@ onBeforeUnmount(() => {
       :style="{ left: `${quickDoc.x}px`, top: `${quickDoc.y}px` }"
       role="dialog"
       aria-label="数据表快速文档"
-      @keydown.esc.prevent="quickDoc.open = false; view?.focus()"
+      @keydown.esc.prevent="closeQuickDoc"
     >
       <div class="ce-qd-header">
         <div class="ce-qd-title-group">
@@ -3716,7 +4525,7 @@ onBeforeUnmount(() => {
           type="button"
           class="ce-qd-close"
           aria-label="关闭文档卡"
-          @click="quickDoc.open = false; view?.focus()"
+          @click="closeQuickDoc"
         >
           ×
         </button>
@@ -3765,15 +4574,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="ce-mini-btn primary"
-            @click="
-              emit('goto-definition', {
-                kind: 'table',
-                tableName: quickDoc.tableName,
-                aliasName: quickDoc.aliasName,
-              });
-              emit('goto-table', quickDoc.tableName);
-              quickDoc.open = false;
-            "
+            @click="handleQuickDocGotoTable"
           >
             定位表结构
           </button>
@@ -4270,5 +5071,322 @@ onBeforeUnmount(() => {
 :deep(.cm-sql-hover-badge.is-diag-info) {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* ==================== DataGrip Pro Overlays & Editor Decorations ==================== */
+.ce-run-scope-menu,
+.ce-gutter-run-menu,
+.ce-param-info-card {
+  position: absolute;
+  z-index: 58;
+  border-radius: 8px;
+  background: var(--bg-popup, var(--bg-island));
+  border: 1px solid var(--border-popup, var(--border));
+  box-shadow: var(--shadow-popup);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.ce-run-scope-menu {
+  width: min(440px, calc(100% - 24px));
+  max-height: 290px;
+  overflow-y: auto;
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.ce-popup-head.is-emerald {
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+  border-bottom-color: rgba(16, 185, 129, 0.28);
+}
+
+.ce-scope-item {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: transparent;
+  padding: 7px 10px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: var(--text-primary);
+}
+
+.ce-scope-item:last-child {
+  border-bottom: none;
+}
+
+.ce-scope-item.active,
+.ce-scope-item:hover {
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.ce-scope-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ce-scope-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(16, 185, 129, 0.18);
+  color: #059669;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ce-scope-label {
+  font-size: 12px;
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ce-scope-kind {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ce-scope-preview {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 23px;
+}
+
+.ce-gutter-run-menu {
+  width: 242px;
+}
+
+.ce-gutter-item {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: transparent;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ce-gutter-item:last-child {
+  border-bottom: none;
+}
+
+.ce-gutter-item.active,
+.ce-gutter-item:hover {
+  background: var(--accent-soft);
+}
+
+.ce-gutter-icon {
+  width: 15px;
+  text-align: center;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.ce-gutter-icon.is-run {
+  color: #10b981;
+}
+
+.ce-gutter-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.ce-param-info-card {
+  max-width: min(560px, calc(100% - 24px));
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  z-index: 60;
+}
+
+.ce-param-sig-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ce-param-fn-name {
+  font-weight: 700;
+  color: var(--accent, #3871e1);
+}
+
+.ce-param-paren,
+.ce-param-comma {
+  color: var(--text-secondary);
+}
+
+.ce-param-token {
+  padding: 0 3px;
+  border-radius: 3px;
+  color: var(--text-primary);
+}
+
+.ce-param-token.is-active-param {
+  font-weight: 700;
+  background: var(--accent-soft);
+  color: var(--accent, #3871e1);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #3871e1) 35%, transparent);
+}
+
+.ce-param-type {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.ce-param-ret {
+  margin-left: 8px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.ce-param-close {
+  margin-left: auto;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ce-param-desc-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ce-param-active-desc {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.ce-param-example {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.ce-param-example code {
+  font-family: var(--font-mono);
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-control);
+  color: var(--text-primary);
+}
+
+.ce-vim-badge {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  z-index: 42;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--accent);
+  color: #ffffff;
+  pointer-events: none;
+  opacity: 0.9;
+}
+
+.ce-vim-badge.is-insert {
+  background: #10b981;
+}
+
+.ce-vim-badge.is-visual,
+.ce-vim-badge.is-visual-line {
+  background: #d97706;
+}
+
+/* Active statement real-time visual bounding box */
+:deep(.cm-active-stmt-line) {
+  box-shadow: inset 2px 0 0 rgba(53, 116, 240, 0.45);
+  background: rgba(53, 116, 240, 0.032);
+}
+
+:deep(.cm-active-stmt-line.is-multi-stmt) {
+  box-shadow: inset 3px 0 0 rgba(53, 116, 240, 0.62);
+  background: rgba(53, 116, 240, 0.048);
+}
+
+:deep(.cm-active-stmt-first) {
+  border-top: 1px solid rgba(53, 116, 240, 0.14);
+}
+
+:deep(.cm-active-stmt-last) {
+  border-bottom: 1px solid rgba(53, 116, 240, 0.14);
+}
+
+/* Emerald live preview range highlight for execution scope chooser */
+:deep(.cm-run-scope-line) {
+  box-shadow: inset 3px 0 0 #10b981;
+  background: rgba(16, 185, 129, 0.09) !important;
+}
+
+:deep(.cm-run-scope-line.is-first) {
+  border-top: 1px solid rgba(16, 185, 129, 0.55);
+}
+
+:deep(.cm-run-scope-line.is-last) {
+  border-bottom: 1px solid rgba(16, 185, 129, 0.55);
+}
+
+:deep(.cm-run-scope-highlight) {
+  background: rgba(16, 185, 129, 0.18);
+  outline: 1px solid rgba(16, 185, 129, 0.65);
+  border-radius: 2px;
+}
+
+/* Read-only gray micro-capsule for INSERT VALUES inlay parameter hints */
+:deep(.cm-insert-col-hint) {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(127, 136, 153, 0.16);
+  color: var(--text-secondary, #6b7280);
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  line-height: 1.35;
+  user-select: none;
+  vertical-align: baseline;
+  cursor: pointer;
 }
 </style>

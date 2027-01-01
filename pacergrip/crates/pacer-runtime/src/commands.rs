@@ -158,12 +158,65 @@ impl CachedBackend {
         }
     }
 
-    fn idle_secs(&self) -> u64 {
+    pub(crate) fn idle_secs(&self) -> u64 {
         self.last_used
             .lock()
             .map(|g| g.elapsed().as_secs())
             .unwrap_or(0)
     }
+}
+
+pub const SESSION_KEY_SEPARATOR: &str = "@@session@@";
+
+fn is_in_memory_sqlite_profile(profile: &ConnectionProfile) -> bool {
+    if !matches!(profile.db_type, DbEngineType::Sqlite) {
+        return false;
+    }
+    let direct = match &profile.mode {
+        ConnectionMode::Direct(d) | ConnectionMode::Hybrid { direct: d, .. } => d,
+        _ => return false,
+    };
+    let raw_db = direct
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            let u = direct.jdbc_url.trim();
+            let stripped = u
+                .strip_prefix("jdbc:sqlite:")
+                .or_else(|| u.strip_prefix("sqlite://"))
+                .or_else(|| u.strip_prefix("sqlite:"))
+                .unwrap_or(u);
+            let without_query = stripped.split('?').next().unwrap_or(stripped).trim();
+            if without_query.is_empty() {
+                None
+            } else {
+                Some(without_query.to_string())
+            }
+        });
+    match raw_db {
+        Some(s) => {
+            let low = s.to_ascii_lowercase();
+            low == ":memory:" || low.starts_with("file::memory:")
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn build_session_cache_key(
+    profile: &ConnectionProfile,
+    session_id: Option<&str>,
+) -> String {
+    let trimmed = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(sid) = trimmed else {
+        return profile.id.clone();
+    };
+    if sid.eq_ignore_ascii_case("default") || is_in_memory_sqlite_profile(profile) {
+        return profile.id.clone();
+    }
+    format!("{}{SESSION_KEY_SEPARATOR}{sid}", profile.id)
 }
 
 pub struct RunningQueryHandle {
@@ -191,6 +244,7 @@ pub struct AppStateInner {
     /// While set, `persist_vault()` refuses to overwrite `credentials.dat` to prevent silent data loss.
     pub vault_locked_error: RwLock<Option<String>>,
     pub active_backends: AsyncRwLock<HashMap<String, CachedBackend>>,
+    pub session_search_paths: RwLock<HashMap<String, Vec<String>>>,
     pub connect_locks: AsyncRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub running_queries: AsyncRwLock<HashMap<String, RunningQueryHandle>>,
     pub history: RwLock<Vec<QueryHistoryEntry>>,
@@ -336,6 +390,7 @@ impl AppState {
             persisted_passwords: RwLock::new(persisted),
             vault_locked_error: RwLock::new(vault_locked_error),
             active_backends: AsyncRwLock::new(HashMap::new()),
+            session_search_paths: RwLock::new(HashMap::new()),
             connect_locks: AsyncRwLock::new(HashMap::new()),
             running_queries: AsyncRwLock::new(HashMap::new()),
             history: RwLock::new(history),
@@ -443,7 +498,7 @@ impl AppState {
             .collect()
     }
 
-    fn is_protected_storage_target(&self, canonical_target: &Path) -> bool {
+    pub(crate) fn is_protected_storage_target(&self, canonical_target: &Path) -> bool {
         if let Ok(base) = canonicalize_existing_path(&self.storage_dir) {
             if canonical_target == base {
                 return true;
@@ -740,7 +795,7 @@ impl AppState {
         ))
     }
 
-    fn canonical_readable_dirs(&self) -> Vec<PathBuf> {
+    pub(crate) fn canonical_readable_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = self.canonical_writable_dirs();
         if let Ok(c) = canonicalize_existing_path(&self.storage_dir.join("plugins")) {
             dirs.push(c);
@@ -899,12 +954,29 @@ impl AppState {
             0
         } else {
             let mut removed = Vec::new();
+            let mut evicted_keys = Vec::new();
             {
                 let mut guard = self.active_backends.write().await;
-                for id in &direct_ids {
-                    if let Some(entry) = guard.remove(id) {
+                let matching_keys: Vec<String> = guard
+                    .keys()
+                    .filter(|k| {
+                        direct_ids.iter().any(|id| {
+                            k.as_str() == id.as_str()
+                                || k.starts_with(&format!("{id}{SESSION_KEY_SEPARATOR}"))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                for key in matching_keys {
+                    if let Some(entry) = guard.remove(&key) {
+                        evicted_keys.push(key);
                         removed.push(entry);
                     }
+                }
+            }
+            if let Ok(mut sp) = self.session_search_paths.write() {
+                for key in &evicted_keys {
+                    sp.remove(key);
                 }
             }
             let count = removed.len();
@@ -1002,7 +1074,7 @@ impl AppState {
         ))
     }
 
-    fn validate_dir_path(&self, raw: &str, for_write: bool) -> Result<PathBuf, String> {
+    pub(crate) fn validate_dir_path(&self, raw: &str, for_write: bool) -> Result<PathBuf, String> {
         let canon = canonicalize_existing_path(Path::new(raw)).map_err(map_err)?;
         if !canon.is_dir() {
             return Err(format!("目录不存在: {raw}"));
@@ -1356,11 +1428,14 @@ impl AppState {
         stripped
     }
 
-    async fn remove_active_backend(&self, profile_id: &str) -> bool {
+    pub(crate) async fn remove_exact_active_backend_key(&self, cache_key: &str) -> bool {
         let removed = {
             let mut guard = self.active_backends.write().await;
-            guard.remove(profile_id)
+            guard.remove(cache_key)
         };
+        if let Ok(mut sp) = self.session_search_paths.write() {
+            sp.remove(cache_key);
+        }
         let existed = removed.is_some();
         if let Some(handle) = removed {
             let _ = tokio::task::spawn_blocking(move || drop(handle)).await;
@@ -1368,14 +1443,54 @@ impl AppState {
         existed
     }
 
-    async fn remove_active_backends(&self, profile_ids: &[String]) {
+    async fn remove_active_backend(&self, profile_id: &str) -> bool {
+        let session_prefix = format!("{profile_id}{SESSION_KEY_SEPARATOR}");
         let removed: Vec<CachedBackend> = {
             let mut guard = self.active_backends.write().await;
-            profile_ids
-                .iter()
-                .filter_map(|id| guard.remove(id))
+            let keys: Vec<String> = guard
+                .keys()
+                .filter(|k| k.as_str() == profile_id || k.starts_with(&session_prefix))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k))
                 .collect()
         };
+        if let Ok(mut sp) = self.session_search_paths.write() {
+            sp.retain(|k, _| k.as_str() != profile_id && !k.starts_with(&session_prefix));
+        }
+        let existed = !removed.is_empty();
+        if !removed.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
+        }
+        existed
+    }
+
+    async fn remove_active_backends(&self, profile_ids: &[String]) {
+        let prefixes: Vec<String> = profile_ids
+            .iter()
+            .map(|id| format!("{id}{SESSION_KEY_SEPARATOR}"))
+            .collect();
+        let removed: Vec<CachedBackend> = {
+            let mut guard = self.active_backends.write().await;
+            let keys: Vec<String> = guard
+                .keys()
+                .filter(|k| {
+                    profile_ids.iter().any(|id| k.as_str() == id.as_str())
+                        || prefixes.iter().any(|p| k.starts_with(p))
+                })
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| guard.remove(&k))
+                .collect()
+        };
+        if let Ok(mut sp) = self.session_search_paths.write() {
+            sp.retain(|k, _| {
+                !profile_ids.iter().any(|id| k.as_str() == id.as_str())
+                    && !prefixes.iter().any(|p| k.starts_with(p))
+            });
+        }
         if !removed.is_empty() {
             let _ = tokio::task::spawn_blocking(move || drop(removed)).await;
         }
@@ -1828,14 +1943,31 @@ impl AppState {
         }
     }
 
+    pub async fn evict_backend_key_if_error_msg(&self, cache_key: &str, msg: &str) {
+        if looks_like_broken_transport_error(msg) {
+            self.remove_exact_active_backend_key(cache_key).await;
+        }
+    }
+
     async fn resolve_backend(
         &self,
         profile_id: &str,
         password_override: Option<String>,
     ) -> Result<(ConnectionProfile, Arc<dyn DbBackend>), String> {
+        self.resolve_backend_for_session(profile_id, None, password_override)
+            .await
+    }
+
+    pub(crate) async fn resolve_backend_for_session(
+        &self,
+        profile_id: &str,
+        session_id: Option<&str>,
+        password_override: Option<String>,
+    ) -> Result<(ConnectionProfile, Arc<dyn DbBackend>), String> {
         self.check_and_enforce_idle_vault_lock().await;
         self.touch_activity();
         let profile = self.get_profile(profile_id)?;
+        let cache_key = build_session_cache_key(&profile, session_id);
         let mdm = self.effective_mdm_policy();
 
         if mdm.enforce_managed_gateway {
@@ -1880,7 +2012,7 @@ impl AppState {
                     .pacer_server
                     .resolve_proxy_backend_with_hint(inst_id, Some(&profile.db_type))?;
                 self.insert_active_backend(
-                    profile_id.to_string(),
+                    cache_key,
                     CachedBackend::new(Arc::clone(&backend), 1800),
                 )
                 .await;
@@ -1896,13 +2028,13 @@ impl AppState {
         }
 
         if password_override.is_none() {
-            if let Some(cached) = self.active_backends.read().await.get(profile_id).cloned() {
+            if let Some(cached) = self.active_backends.read().await.get(&cache_key).cloned() {
                 cached.touch();
                 return Ok((profile, Arc::clone(&cached.backend)));
             }
         }
 
-        let connect_lock = self.profile_connect_lock(profile_id).await;
+        let connect_lock = self.profile_connect_lock(&cache_key).await;
         let _connect_guard = connect_lock.lock().await;
 
         let mut transient_override: Option<String> = None;
@@ -1918,7 +2050,7 @@ impl AppState {
                 guard.insert(profile_id.to_string(), pwd);
             }
             self.remove_active_backend(profile_id).await;
-        } else if let Some(cached) = self.active_backends.read().await.get(profile_id).cloned() {
+        } else if let Some(cached) = self.active_backends.read().await.get(&cache_key).cloned() {
             cached.touch();
             return Ok((profile, Arc::clone(&cached.backend)));
         }
@@ -1948,7 +2080,7 @@ impl AppState {
                         .pacer_server
                         .resolve_proxy_backend_with_hint(*pacer_instance_id, Some(&profile.db_type))?;
                     self.insert_active_backend(
-                        profile_id.to_string(),
+                        cache_key,
                         CachedBackend::new(Arc::clone(&backend), 1800),
                     )
                     .await;
@@ -1976,7 +2108,7 @@ impl AppState {
                         .pacer_server
                         .resolve_proxy_backend_with_hint(*instance_id, Some(&profile.db_type))?;
                     self.insert_active_backend(
-                        profile_id.to_string(),
+                        cache_key,
                         CachedBackend::new(Arc::clone(&backend), 1800),
                     )
                     .await;
@@ -2035,7 +2167,7 @@ impl AppState {
             Err(err) => return Err(map_err(err)),
         };
         self.insert_active_backend(
-            profile_id.to_string(),
+            cache_key,
             CachedBackend::new(Arc::clone(&backend), idle_evict_secs),
         )
         .await;
@@ -2065,6 +2197,13 @@ impl AppState {
                 if let Some(removed) = guard.remove(&key) {
                     evicted_ids.push(key);
                     evicted_backends.push(removed);
+                }
+            }
+        }
+        if !evicted_ids.is_empty() {
+            if let Ok(mut sp) = self.session_search_paths.write() {
+                for key in &evicted_ids {
+                    sp.remove(key);
                 }
             }
         }
@@ -4610,7 +4749,38 @@ pub async fn execute_sql_cmd(
     skip_history: Option<bool>,
     on_chunk: EventSink<QueryChunk>,
 ) -> Result<QuerySummary, String> {
-    let (profile, backend) = state.resolve_backend(&profile_id, None).await?;
+    execute_sql_for_session_cmd(
+        state,
+        profile_id,
+        db_name,
+        sql,
+        limit,
+        query_id,
+        timeout_sec,
+        skip_history,
+        on_chunk,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_sql_for_session_cmd(
+    state: &AppState,
+    profile_id: String,
+    db_name: Option<String>,
+    sql: String,
+    limit: Option<u32>,
+    query_id: Option<String>,
+    timeout_sec: Option<u32>,
+    skip_history: Option<bool>,
+    on_chunk: EventSink<QueryChunk>,
+    session_id: Option<String>,
+) -> Result<QuerySummary, String> {
+    let (profile, backend) = state
+        .resolve_backend_for_session(&profile_id, session_id.as_deref(), None)
+        .await?;
+    let cache_key = build_session_cache_key(&profile, session_id.as_deref());
 
     match state
         .extensions
@@ -4717,7 +4887,9 @@ pub async fn execute_sql_cmd(
         Ok(summary) => {
             if !summary.success {
                 if let Some(ref err_msg) = summary.error_message {
-                    state.evict_backend_if_error_msg(&profile_id, err_msg).await;
+                    state
+                        .evict_backend_key_if_error_msg(&cache_key, err_msg)
+                        .await;
                 }
             }
             if record_history {
@@ -4755,7 +4927,7 @@ pub async fn execute_sql_cmd(
         }
         Err(err) => {
             let msg = err.to_string();
-            state.evict_backend_if_error_msg(&profile_id, &msg).await;
+            state.evict_backend_key_if_error_msg(&cache_key, &msg).await;
             if record_history {
                 state.push_history(QueryHistoryEntry {
                     id: Uuid::new_v4().to_string(),
@@ -4919,7 +5091,17 @@ pub async fn get_transaction_status_cmd(
     state: &AppState,
     profile_id: String,
 ) -> Result<TransactionStatus, String> {
-    let (_, backend) = state.resolve_backend(&profile_id, None).await?;
+    get_transaction_status_for_session_cmd(state, profile_id, None).await
+}
+
+pub async fn get_transaction_status_for_session_cmd(
+    state: &AppState,
+    profile_id: String,
+    session_id: Option<String>,
+) -> Result<TransactionStatus, String> {
+    let (_, backend) = state
+        .resolve_backend_for_session(&profile_id, session_id.as_deref(), None)
+        .await?;
     backend.transaction_status().await.map_err(map_err)
 }
 
@@ -4928,7 +5110,18 @@ pub async fn set_transaction_mode_cmd(
     profile_id: String,
     manual: bool,
 ) -> Result<TransactionStatus, String> {
-    let (_, backend) = state.resolve_backend(&profile_id, None).await?;
+    set_transaction_mode_for_session_cmd(state, profile_id, manual, None).await
+}
+
+pub async fn set_transaction_mode_for_session_cmd(
+    state: &AppState,
+    profile_id: String,
+    manual: bool,
+    session_id: Option<String>,
+) -> Result<TransactionStatus, String> {
+    let (_, backend) = state
+        .resolve_backend_for_session(&profile_id, session_id.as_deref(), None)
+        .await?;
     backend
         .set_manual_transaction(manual)
         .await
@@ -4939,7 +5132,17 @@ pub async fn commit_transaction_cmd(
     state: &AppState,
     profile_id: String,
 ) -> Result<TransactionStatus, String> {
-    let (_, backend) = state.resolve_backend(&profile_id, None).await?;
+    commit_transaction_for_session_cmd(state, profile_id, None).await
+}
+
+pub async fn commit_transaction_for_session_cmd(
+    state: &AppState,
+    profile_id: String,
+    session_id: Option<String>,
+) -> Result<TransactionStatus, String> {
+    let (_, backend) = state
+        .resolve_backend_for_session(&profile_id, session_id.as_deref(), None)
+        .await?;
     backend.commit_transaction().await.map_err(map_err)
 }
 
@@ -4947,7 +5150,17 @@ pub async fn rollback_transaction_cmd(
     state: &AppState,
     profile_id: String,
 ) -> Result<TransactionStatus, String> {
-    let (_, backend) = state.resolve_backend(&profile_id, None).await?;
+    rollback_transaction_for_session_cmd(state, profile_id, None).await
+}
+
+pub async fn rollback_transaction_for_session_cmd(
+    state: &AppState,
+    profile_id: String,
+    session_id: Option<String>,
+) -> Result<TransactionStatus, String> {
+    let (_, backend) = state
+        .resolve_backend_for_session(&profile_id, session_id.as_deref(), None)
+        .await?;
     backend.rollback_transaction().await.map_err(map_err)
 }
 

@@ -356,10 +356,11 @@ pub async fn execute_sql_cmd(
     query_id: Option<String>,
     timeout_sec: Option<u32>,
     skip_history: Option<bool>,
+    session_id: Option<String>,
     on_chunk: Channel<QueryChunk>,
 ) -> Result<QuerySummary, String> {
     let sink = EventSink::new(move |chunk| on_chunk.send(chunk).map_err(|e| e.to_string()));
-    rt::execute_sql_cmd(
+    rt::execute_sql_for_session_cmd(
         &state,
         profile_id,
         db_name,
@@ -369,6 +370,7 @@ pub async fn execute_sql_cmd(
         timeout_sec,
         skip_history,
         sink,
+        session_id,
     )
     .await
 }
@@ -441,8 +443,9 @@ pub async fn list_routines_cmd(
 pub async fn get_transaction_status_cmd(
     state: State<'_, AppState>,
     profile_id: String,
+    session_id: Option<String>,
 ) -> Result<TransactionStatus, String> {
-    rt::get_transaction_status_cmd(&state, profile_id).await
+    rt::get_transaction_status_for_session_cmd(&state, profile_id, session_id).await
 }
 
 #[tauri::command]
@@ -450,24 +453,27 @@ pub async fn set_transaction_mode_cmd(
     state: State<'_, AppState>,
     profile_id: String,
     manual: bool,
+    session_id: Option<String>,
 ) -> Result<TransactionStatus, String> {
-    rt::set_transaction_mode_cmd(&state, profile_id, manual).await
+    rt::set_transaction_mode_for_session_cmd(&state, profile_id, manual, session_id).await
 }
 
 #[tauri::command]
 pub async fn commit_transaction_cmd(
     state: State<'_, AppState>,
     profile_id: String,
+    session_id: Option<String>,
 ) -> Result<TransactionStatus, String> {
-    rt::commit_transaction_cmd(&state, profile_id).await
+    rt::commit_transaction_for_session_cmd(&state, profile_id, session_id).await
 }
 
 #[tauri::command]
 pub async fn rollback_transaction_cmd(
     state: State<'_, AppState>,
     profile_id: String,
+    session_id: Option<String>,
 ) -> Result<TransactionStatus, String> {
-    rt::rollback_transaction_cmd(&state, profile_id).await
+    rt::rollback_transaction_for_session_cmd(&state, profile_id, session_id).await
 }
 
 #[tauri::command]
@@ -1934,4 +1940,138 @@ pub async fn inspect_olap_cluster_metadata_cmd(
     db_name: Option<String>,
 ) -> Result<pacer_runtime::studio_power::OlapClusterSnapshotDto, String> {
     pacer_runtime::studio_power::inspect_olap_cluster_metadata(&state, profile_id, db_name).await
+}
+
+// ============================================================================
+// v0.10.24 DataGrip Parity Commands (Sessions, Explain, Usages, Cache, Stream)
+// ============================================================================
+
+#[tauri::command]
+pub async fn list_console_sessions_cmd(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<Vec<pacer_runtime::datagrip_power::ConsoleSessionInfoDto>, String> {
+    pacer_runtime::datagrip_power::list_console_sessions(&state, profile_id).await
+}
+
+#[tauri::command]
+pub async fn close_console_session_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    session_id: String,
+) -> Result<bool, String> {
+    pacer_runtime::datagrip_power::close_console_session(&state, profile_id, session_id).await
+}
+
+#[tauri::command]
+pub async fn set_session_search_path_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    schemas: Vec<String>,
+    session_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    pacer_runtime::datagrip_power::set_session_search_path(
+        &state, profile_id, db_name, schemas, session_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn explain_visual_plan_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    sql: String,
+    analyze: Option<bool>,
+) -> Result<pacer_runtime::datagrip_power::VisualExplainPlanDto, String> {
+    pacer_runtime::datagrip_power::explain_visual_plan(
+        &state,
+        profile_id,
+        db_name,
+        sql,
+        analyze.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn find_database_object_usages_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    target_name: String,
+    parent_table: Option<String>,
+    workspace_dir: Option<String>,
+) -> Result<Vec<pacer_runtime::datagrip_power::DbObjectUsageHitDto>, String> {
+    pacer_runtime::datagrip_power::find_database_object_usages(
+        &state,
+        profile_id,
+        db_name,
+        target_name,
+        parent_table,
+        workspace_dir,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn preview_safe_rename_refactor_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    target_kind: String,
+    table_name: String,
+    old_name: String,
+    new_name: String,
+    workspace_dir: Option<String>,
+) -> Result<pacer_runtime::datagrip_power::SafeRenameRefactorPlanDto, String> {
+    pacer_runtime::datagrip_power::preview_safe_rename_refactor(
+        &state,
+        profile_id,
+        db_name,
+        target_kind,
+        table_name,
+        old_name,
+        new_name,
+        workspace_dir,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn load_schema_cache_snapshot_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<Option<pacer_runtime::datagrip_power::SchemaCacheSnapshotDto>, String> {
+    pacer_runtime::datagrip_power::load_schema_cache_snapshot(&state, profile_id).await
+}
+
+#[tauri::command]
+pub async fn save_schema_cache_snapshot_cmd(
+    state: State<'_, AppState>,
+    snapshot: pacer_runtime::datagrip_power::SchemaCacheSnapshotDto,
+) -> Result<bool, String> {
+    pacer_runtime::datagrip_power::save_schema_cache_snapshot(&state, snapshot).await
+}
+
+#[tauri::command]
+pub async fn run_large_sql_script_stream_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    db_name: String,
+    file_path: String,
+    continue_on_error: Option<bool>,
+    session_id: Option<String>,
+) -> Result<pacer_runtime::datagrip_power::StreamingSqlScriptProgressDto, String> {
+    pacer_runtime::datagrip_power::run_large_sql_script_stream(
+        &state,
+        profile_id,
+        db_name,
+        file_path,
+        continue_on_error.unwrap_or(false),
+        session_id,
+    )
+    .await
 }

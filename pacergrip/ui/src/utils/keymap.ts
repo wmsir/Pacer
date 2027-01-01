@@ -43,7 +43,12 @@ export type ShortcutActionId =
   | 'findReplace'
   | 'zoomIn'
   | 'zoomOut'
-  | 'zoomReset';
+  | 'zoomReset'
+  | 'columnStructure'
+  | 'findUsages'
+  | 'sqlGenerator'
+  | 'clipboardHistory'
+  | 'newScratch';
 
 export interface ShortcutActionDef {
   id: ShortcutActionId;
@@ -317,6 +322,41 @@ export const SHORTCUT_ACTIONS: ShortcutActionDef[] = [
     labelEn: 'Reset Editor Font Size',
     defaultCombo: 'Ctrl+0',
   },
+  {
+    id: 'columnStructure',
+    category: 'panels',
+    labelZh: '结果集列结构速跳 (Column List)',
+    labelEn: 'Column Structure Popup',
+    defaultCombo: 'Ctrl+F12',
+  },
+  {
+    id: 'findUsages',
+    category: 'editor',
+    labelZh: '查找数据库对象与脚本引用 (Find Usages)',
+    labelEn: 'Find Database Usages',
+    defaultCombo: 'Alt+F7',
+  },
+  {
+    id: 'sqlGenerator',
+    category: 'execution',
+    labelZh: '多对象 DDL SQL 生成器 (SQL Generator)',
+    labelEn: 'SQL Generator',
+    defaultCombo: 'Ctrl+Alt+G',
+  },
+  {
+    id: 'clipboardHistory',
+    category: 'editor',
+    labelZh: '剪贴板历史与文本对比 (Clipboard History)',
+    labelEn: 'Clipboard History & Diff',
+    defaultCombo: 'Ctrl+Shift+V',
+  },
+  {
+    id: 'newScratch',
+    category: 'files',
+    labelZh: '新建临时草稿 SQL (New Scratch)',
+    labelEn: 'New Scratch SQL File',
+    defaultCombo: 'Ctrl+Alt+Shift+Insert',
+  },
 ];
 
 export const KEYMAP_PRESETS: Record<'idea' | 'vscode', Record<ShortcutActionId, string>> = {
@@ -357,6 +397,11 @@ export const KEYMAP_PRESETS: Record<'idea' | 'vscode', Record<ShortcutActionId, 
     zoomIn: 'Ctrl+=',
     zoomOut: 'Ctrl+-',
     zoomReset: 'Ctrl+0',
+    columnStructure: 'Ctrl+F12',
+    findUsages: 'Alt+F7',
+    sqlGenerator: 'Ctrl+Alt+G',
+    clipboardHistory: 'Ctrl+Shift+V',
+    newScratch: 'Ctrl+Alt+Shift+Insert',
   },
   vscode: {
     runCurrent: 'Ctrl+Enter',
@@ -395,6 +440,11 @@ export const KEYMAP_PRESETS: Record<'idea' | 'vscode', Record<ShortcutActionId, 
     zoomIn: 'Ctrl+=',
     zoomOut: 'Ctrl+-',
     zoomReset: 'Ctrl+0',
+    columnStructure: 'Ctrl+F12',
+    findUsages: 'Alt+F7',
+    sqlGenerator: 'Ctrl+Alt+G',
+    clipboardHistory: 'Ctrl+Shift+V',
+    newScratch: 'Ctrl+Alt+Shift+Insert',
   },
 };
 

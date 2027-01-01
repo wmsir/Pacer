@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import {
-  compareResultSets,
   formatResultCompareMarkdown,
   formatResultCompareTsv,
   type ResultCompareMode,
   type ResultCompareRowDiff,
   type ResultCompareRowStatus,
 } from '../utils/gridPivotTools';
+import { compareResultSetsWithTolerance } from '../utils/datagripWorkbenchTools';
 import { downloadTextFile } from '../utils/sqlTools';
 
 export interface CompareResultTabLike {
@@ -24,6 +24,8 @@ const props = defineProps<{
   visible: boolean;
   resultTabs: CompareResultTabLike[];
   activeTabId: string;
+  initialLeftTabId?: string;
+  initialRightTabId?: string;
 }>();
 
 const emit = defineEmits<{
@@ -35,6 +37,8 @@ const leftTabId = ref('');
 const rightTabId = ref('');
 const compareMode = ref<ResultCompareMode>('key');
 const selectedKeyCols = ref<string[]>([]);
+const ignoredColumns = ref<string[]>([]);
+const numericToleranceInput = ref<string>('0');
 const onlyDiffs = ref(false);
 const looseCompare = ref(true);
 const searchText = ref('');
@@ -51,6 +55,24 @@ const commonColumns = computed(() => {
   if (!leftTab.value || !rightTab.value) return [];
   const rSet = new Set(rightTab.value.columns);
   return leftTab.value.columns.filter((c) => rSet.has(c));
+});
+
+const allUnionColumns = computed(() => {
+  if (!leftTab.value || !rightTab.value) return [];
+  const seen = new Set<string>(leftTab.value.columns);
+  const out = [...leftTab.value.columns];
+  for (const col of rightTab.value.columns) {
+    if (!seen.has(col)) {
+      seen.add(col);
+      out.push(col);
+    }
+  }
+  return out;
+});
+
+const numericToleranceValue = computed(() => {
+  const n = Number(numericToleranceInput.value.trim());
+  return Number.isFinite(n) && n > 0 ? n : 0;
 });
 
 function autoSelectKeyColumns() {
@@ -76,15 +98,28 @@ function autoSelectKeyColumns() {
 }
 
 watch(
-  () => props.visible,
-  (vis) => {
+  () => [props.visible, props.initialLeftTabId, props.initialRightTabId] as const,
+  ([vis]) => {
     if (!vis) return;
     maxRenderedRows.value = 300;
     searchText.value = '';
+    ignoredColumns.value = [];
     const tabs = props.resultTabs;
     if (tabs.length === 0) return;
-    const active = tabs.find((t) => t.id === props.activeTabId) ?? tabs[0];
-    const other = tabs.find((t) => t.id !== active.id) ?? active;
+
+    const initLeft = props.initialLeftTabId
+      ? tabs.find((t) => t.id === props.initialLeftTabId)
+      : null;
+    const active = initLeft ?? tabs.find((t) => t.id === props.activeTabId) ?? tabs[0];
+
+    const initRight = props.initialRightTabId
+      ? tabs.find((t) => t.id === props.initialRightTabId)
+      : null;
+    const other =
+      (initRight && initRight.id !== active.id ? initRight : null) ??
+      tabs.find((t) => t.id !== active.id) ??
+      active;
+
     leftTabId.value = active.id;
     rightTabId.value = other.id;
     autoSelectKeyColumns();
@@ -100,6 +135,8 @@ watch([leftTabId, rightTabId], () => {
   } else {
     selectedKeyCols.value = kept;
   }
+  const unionSet = new Set(allUnionColumns.value);
+  ignoredColumns.value = ignoredColumns.value.filter((c) => unionSet.has(c));
 });
 
 function swapSides() {
@@ -119,15 +156,44 @@ function toggleKeyColumn(col: string) {
   }
 }
 
+function toggleIgnoredColumn(col: string) {
+  if (ignoredColumns.value.includes(col)) {
+    ignoredColumns.value = ignoredColumns.value.filter((c) => c !== col);
+  } else {
+    ignoredColumns.value = [...ignoredColumns.value, col];
+  }
+}
+
+function ignoreAuditTimestampCols() {
+  const auditRe = /^(?:updated_at|created_at|update_time|create_time|modify_time|modified_at|gmt_modified|gmt_create|last_modified)$/i;
+  const hits = allUnionColumns.value.filter((c) => auditRe.test(c));
+  if (hits.length === 0) {
+    emit('notify', '未检测到常见审计时间戳列（如 updated_at / update_time）', 'info');
+    return;
+  }
+  const merged = new Set([...ignoredColumns.value, ...hits]);
+  ignoredColumns.value = Array.from(merged);
+}
+
+function clearIgnoredColumns() {
+  ignoredColumns.value = [];
+}
+
+function setTolerancePreset(val: string) {
+  numericToleranceInput.value = val;
+}
+
 const compareResult = computed(() => {
   if (!props.visible || !leftTab.value || !rightTab.value) return null;
-  return compareResultSets(
+  return compareResultSetsWithTolerance(
     { columns: leftTab.value.columns, rows: leftTab.value.rows },
     { columns: rightTab.value.columns, rows: rightTab.value.rows },
     {
       mode: compareMode.value,
       keyColumns: selectedKeyCols.value,
       looseCompare: looseCompare.value,
+      ignoredColumns: ignoredColumns.value,
+      numericTolerance: numericToleranceValue.value,
     },
   );
 });
@@ -219,7 +285,7 @@ function exportReport(format: 'markdown' | 'tsv') {
       <div class="rcm-header">
         <div class="rcm-title-wrap">
           <h3 class="rcm-title">结果集并排对比</h3>
-          <span class="rcm-subtitle">选择任意两个已打开的结果页，高亮定位行与单元格差异</span>
+          <span class="rcm-subtitle">支持忽略列勾选、数值容差阈值 (±) 与逐单元格差异高亮</span>
         </div>
         <button type="button" class="icon-btn compact" aria-label="关闭结果集对比弹窗" @click="emit('close')">
           ×
@@ -256,7 +322,7 @@ function exportReport(format: 'markdown' | 'tsv') {
           </div>
         </div>
 
-        <!-- Mode & Filter Options -->
+        <!-- Mode, Numeric Tolerance & Filter Options -->
         <div class="rcm-options-bar">
           <div class="rcm-mode-seg">
             <button
@@ -288,6 +354,21 @@ function exportReport(format: 'markdown' | 'tsv') {
             <span>忽略文本/数值类型差异</span>
           </label>
 
+          <div class="rcm-tol-group" title="当两数值差值的绝对值不超过此容差时视为相同">
+            <span class="rcm-tol-label">数值容差 (±):</span>
+            <input
+              v-model="numericToleranceInput"
+              type="number"
+              step="0.001"
+              min="0"
+              class="field rcm-tol-input"
+              aria-label="数值容差阈值"
+            />
+            <button type="button" class="rcm-mini-preset" @click="setTolerancePreset('0')">0</button>
+            <button type="button" class="rcm-mini-preset" @click="setTolerancePreset('0.001')">0.001</button>
+            <button type="button" class="rcm-mini-preset" @click="setTolerancePreset('0.01')">0.01</button>
+          </div>
+
           <input
             v-model="searchText"
             class="field rcm-search"
@@ -312,12 +393,49 @@ function exportReport(format: 'markdown' | 'tsv') {
           </div>
         </div>
 
+        <!-- Ignored Columns Picker -->
+        <div v-if="allUnionColumns.length > 0" class="rcm-keys-bar rcm-ignore-bar">
+          <span class="rcm-keys-label">忽略对比列 ({{ ignoredColumns.length }}):</span>
+          <div class="rcm-key-chips">
+            <button
+              v-for="col in allUnionColumns"
+              :key="`ign-${col}`"
+              type="button"
+              class="rcm-key-chip rcm-ignore-chip"
+              :class="{ ignored: ignoredColumns.includes(col) }"
+              :title="ignoredColumns.includes(col) ? `点击恢复对比 ${col}` : `点击忽略 ${col} 列差异`"
+              @click="toggleIgnoredColumn(col)"
+            >
+              {{ ignoredColumns.includes(col) ? `✕ ${col}` : col }}
+            </button>
+          </div>
+          <div class="rcm-ignore-actions">
+            <button type="button" class="rcm-mini-preset" @click="ignoreAuditTimestampCols">
+              忽略时间戳列
+            </button>
+            <button
+              v-if="ignoredColumns.length > 0"
+              type="button"
+              class="rcm-mini-preset"
+              @click="clearIgnoredColumns"
+            >
+              清空忽略
+            </button>
+          </div>
+        </div>
+
         <!-- Summary KPI Strip -->
         <div v-if="compareResult" class="rcm-stats-strip">
           <span class="pill pill-dev">相同行: {{ compareResult.sameCount }}</span>
           <span class="pill pill-test">修改行: {{ compareResult.modifiedCount }}（{{ compareResult.diffCellCount }} 格变化）</span>
           <span class="pill pill-prod">仅左侧: {{ compareResult.leftOnlyCount }}</span>
           <span class="pill pill-accent">仅右侧: {{ compareResult.rightOnlyCount }}</span>
+          <span v-if="numericToleranceValue > 0" class="pill pill-neutral">
+            容差 ±{{ numericToleranceValue }}
+          </span>
+          <span v-if="compareResult.ignoredColumns.length > 0" class="pill pill-neutral">
+            已忽略 {{ compareResult.ignoredColumns.length }} 列
+          </span>
           <span v-if="compareResult.leftOnlyColumns.length > 0" class="rcm-schema-note">
             仅左侧列: {{ compareResult.leftOnlyColumns.join(', ') }}
           </span>
@@ -329,16 +447,21 @@ function exportReport(format: 'markdown' | 'tsv') {
         <!-- Side-by-Side Diff Grid -->
         <div v-if="compareResult" class="rcm-table-scroll">
           <div v-if="filteredRows.length === 0" class="rcm-empty-inline">
-            {{ onlyDiffs ? '两个结果集在当前匹配模式下完全一致，无差异行。' : '当前筛选条件下暂无可显示的数据行。' }}
+            {{ onlyDiffs ? '两个结果集在当前匹配与容差模式下完全一致，无差异行。' : '当前筛选条件下暂无可显示的数据行。' }}
           </div>
           <table v-else class="dg-grid rcm-table">
             <thead>
               <tr>
                 <th style="width: 68px">状态</th>
                 <th style="width: 120px">匹配标识</th>
-                <th v-for="col in compareResult.columns" :key="`ch-${col}`">
+                <th
+                  v-for="col in compareResult.columns"
+                  :key="`ch-${col}`"
+                  :class="{ 'rcm-col-ignored': ignoredColumns.includes(col) }"
+                >
                   <span>{{ col }}</span>
-                  <span v-if="compareResult.leftOnlyColumns.includes(col)" class="rcm-col-tag left">仅左</span>
+                  <span v-if="ignoredColumns.includes(col)" class="rcm-col-tag ign">已忽略</span>
+                  <span v-else-if="compareResult.leftOnlyColumns.includes(col)" class="rcm-col-tag left">仅左</span>
                   <span v-else-if="compareResult.rightOnlyColumns.includes(col)" class="rcm-col-tag right">仅右</span>
                 </th>
               </tr>
@@ -360,6 +483,7 @@ function exportReport(format: 'markdown' | 'tsv') {
                   :key="`dc-${rIdx}-${col}`"
                   :class="{
                     'rcm-cell-diff': row.status === 'modified' && row.diffColumns.includes(col),
+                    'rcm-cell-ignored': ignoredColumns.includes(col),
                   }"
                 >
                   <template v-if="row.status === 'modified' && row.diffColumns.includes(col)">
@@ -419,11 +543,11 @@ function exportReport(format: 'markdown' | 'tsv') {
 }
 
 .rcm-card {
-  width: min(1140px, 95vw);
+  width: min(1160px, 95vw);
   max-height: 90dvh;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
   padding: 16px 18px;
   overflow: hidden;
 }
@@ -520,8 +644,43 @@ function exportReport(format: 'markdown' | 'tsv') {
   cursor: pointer;
 }
 
+.rcm-tol-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rcm-tol-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.rcm-tol-input {
+  width: 72px;
+  padding: 2px 6px;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+}
+
+.rcm-mini-preset {
+  border: 1px solid var(--border-control, var(--border));
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rcm-mini-preset:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .rcm-search {
-  width: 210px;
+  width: 190px;
   padding: 3px 8px;
   font-size: 12px;
   margin-left: auto;
@@ -531,7 +690,7 @@ function exportReport(format: 'markdown' | 'tsv') {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border-radius: 7px;
   background: var(--bg-chrome);
   border: 1px solid var(--border-subtle);
@@ -548,8 +707,16 @@ function exportReport(format: 'markdown' | 'tsv') {
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
-  max-height: 58px;
+  max-height: 54px;
   overflow-y: auto;
+  flex: 1;
+}
+
+.rcm-ignore-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .rcm-key-chip {
@@ -559,7 +726,7 @@ function exportReport(format: 'markdown' | 'tsv') {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
-  padding: 2px 9px;
+  padding: 1px 8px;
   cursor: pointer;
 }
 
@@ -568,6 +735,13 @@ function exportReport(format: 'markdown' | 'tsv') {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
+}
+
+.rcm-ignore-chip.ignored {
+  background: var(--prod-bg);
+  border-color: var(--prod);
+  color: var(--prod);
+  text-decoration: line-through;
 }
 
 .rcm-stats-strip {
@@ -598,6 +772,11 @@ function exportReport(format: 'markdown' | 'tsv') {
   border-collapse: collapse;
 }
 
+.rcm-col-ignored,
+.rcm-cell-ignored {
+  opacity: 0.45;
+}
+
 .rcm-col-tag {
   margin-left: 4px;
   font-size: 9.5px;
@@ -613,6 +792,11 @@ function exportReport(format: 'markdown' | 'tsv') {
 .rcm-col-tag.right {
   background: var(--dev-bg);
   color: var(--dev);
+}
+
+.rcm-col-tag.ign {
+  background: var(--bg-control);
+  color: var(--text-muted);
 }
 
 .rcm-status-badge {
