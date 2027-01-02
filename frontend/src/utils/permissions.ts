@@ -47,6 +47,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
       { id: '/enterprise-ops', name: '企业运维与安全总控', description: '时间点闪回回滚、全库敏感字段自动探测、分区表生命周期、真实巡检拓扑血缘与异构迁移评估' },
       { id: '/data-service-hub', name: '数据服务与血缘中心', description: '字段级数据血缘与爆炸半径评估、低代码受控 Data API 发布、内核参数基线对比、SQL 质量断言与脱敏子集导出' },
       { id: '/omni-flagship-hub', name: '全栈分片与治理旗舰中心', description: '逻辑分片广播查询与金丝雀波次、ASH 会话等待与假想索引、PII 敏感列自动探查与多角色脱敏预演、数据字典与统一闪回、动态数据接口与事件推送、事务回滚 SQL 单测与持续集成报告' },
+      { id: '/zenith-gov-hub', name: '智能治理与安全策略中心', description: '执行计划退化检测与 Hint 基线固钉、主从复制拓扑与切换就绪度体检、JIT 零常设特权临时授权与会话回放、企业变更日历与冲突热力图、自定义 SQL 审核规则 DSL 沙盒矩阵、PG 行级安全模拟与工单前镜像快照一键恢复' },
       { id: '/audit-dashboard', name: 'SQL 审计大盘', description: '全站 SQL 操作审计日志、拦截监控与合规看板' }
     ]
   },
@@ -198,6 +199,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/enterprise-ops',
       '/data-service-hub',
       '/omni-flagship-hub',
+      '/zenith-gov-hub',
       '/audit-dashboard',
       '/instance-list',
       '/resource-group-list',
@@ -233,6 +235,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-masking',
       '/data-service-hub',
       '/omni-flagship-hub',
+      '/zenith-gov-hub',
       '/resource-group-list',
       '/workflow-designer'
     ]
@@ -261,6 +264,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/enterprise-ops',
       '/data-service-hub',
       '/omni-flagship-hub',
+      '/zenith-gov-hub',
       '/compliance-center'
     ]
   },
@@ -276,7 +280,8 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/instance-params',
       '/enterprise-ops',
       '/data-service-hub',
-      '/omni-flagship-hub'
+      '/omni-flagship-hub',
+      '/zenith-gov-hub'
     ]
   }
 }

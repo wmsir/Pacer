@@ -32,6 +32,16 @@ import {
   type ErStickyNote,
   type ErSubjectArea,
 } from '../utils/competitorStudioTools';
+import {
+  deleteErModelSnapshot,
+  diffErModelWithSchema,
+  loadErModelSnapshots,
+  parseErModelSnapshot,
+  saveErModelSnapshot,
+  serializeErModelSnapshot,
+  type ErSchemaDiffResult,
+  type PacerErModelSnapshot,
+} from '../utils/zenithStudioTools';
 
 const props = defineProps<{
   visible: boolean;
@@ -80,12 +90,20 @@ const editedCommentByTable = reactive<Record<string, string>>({});
 const draftForeignKeys = ref<ErdForeignKeyModel[]>([]);
 
 // Interactive panels / modes
-const sidePanelMode = ref<'none' | 'new-table' | 'edit-table' | 'add-fk' | 'export' | 'dbml' | 'annotations'>('none');
+const sidePanelMode = ref<'none' | 'new-table' | 'edit-table' | 'add-fk' | 'export' | 'dbml' | 'annotations' | 'versions'>('none');
 const exportTab = ref<'ddl' | 'mermaid' | 'plantuml' | 'dbml'>('ddl');
 const ddlDropIfExists = ref(false);
 const ddlIncludeFks = ref(true);
 const ddlIncludeComments = ref(true);
 const ddlDialectOverride = ref('');
+
+// v0.10.29 Model-First .pacer-model.json snapshots & Model <-> Live two-way ALTER sync
+const modelSnapshots = ref<PacerErModelSnapshot[]>([]);
+const snapshotTagInput = ref('');
+const snapshotNotesInput = ref('');
+const compareSnapshotId = ref('');
+const twoWaySyncDirection = ref<'model_to_live' | 'live_to_model'>('model_to_live');
+const modelFileInputRef = ref<HTMLInputElement | null>(null);
 
 // Polish #9: Crow's Foot / Logical-Physical View / Subject Areas / Sticky Notes / DBML Bidirectional
 const edgeStyle = ref<'standard' | 'crows-foot'>('crows-foot');
@@ -1016,6 +1034,169 @@ const currentExportText = computed(() => {
   return plantUmlText.value;
 });
 
+const snapshotScopeKey = computed(() =>
+  `${props.profile?.id || 'local'}:${props.dbName || 'default'}`,
+);
+
+const liveDbTables = computed<ErdTableModel[]>(() => {
+  if (!props.profile || !props.dbName) return [];
+  return props.tables.slice(0, 48).map((tbl) => {
+    const rawCols =
+      props.columnsByKey[`${props.profile!.id}:${props.dbName}:${tbl.name}`] ?? [];
+    return {
+      tableName: tbl.name,
+      comment: tbl.comment,
+      estimatedRows: tbl.estimatedRows,
+      columns: rawCols.map((c) => ({
+        name: c.name,
+        dataType: c.dataType,
+        nullable: c.nullable,
+        isPrimaryKey: c.isPrimaryKey,
+        defaultValue: c.defaultValue,
+        comment: c.comment,
+      })),
+      isDraft: false,
+    };
+  });
+});
+
+const twoWayAlterDiff = computed<ErSchemaDiffResult>(() =>
+  diffErModelWithSchema(mergedModels.value.tables, liveDbTables.value, {
+    direction: twoWaySyncDirection.value,
+    dialect: activeEngineKey.value,
+  }),
+);
+
+const snapshotCompareDiff = computed<ErSchemaDiffResult | null>(() => {
+  if (!compareSnapshotId.value) return null;
+  const snap = modelSnapshots.value.find((s) => s.id === compareSnapshotId.value);
+  if (!snap) return null;
+  return diffErModelWithSchema(mergedModels.value.tables, snap.tables, {
+    direction: 'model_to_live',
+    dialect: activeEngineKey.value,
+  });
+});
+
+function openVersionsDrawer() {
+  modelSnapshots.value = loadErModelSnapshots(snapshotScopeKey.value);
+  sidePanelMode.value = sidePanelMode.value === 'versions' ? 'none' : 'versions';
+}
+
+function saveCurrentModelSnapshot() {
+  const snap = serializeErModelSnapshot({
+    versionTag: snapshotTagInput.value || `v${modelSnapshots.value.length + 1}.0`,
+    dbName: props.dbName || 'default',
+    dialect: activeEngineKey.value,
+    notes: snapshotNotesInput.value,
+    tables: mergedModels.value.tables,
+    foreignKeys: mergedModels.value.fks,
+    positions: { ...customPositions },
+  });
+  modelSnapshots.value = saveErModelSnapshot(snapshotScopeKey.value, snap);
+  snapshotTagInput.value = '';
+  snapshotNotesInput.value = '';
+  emit('notify', `已保存模型版本快照「${snap.versionTag}」(.pacer-model.json)`);
+}
+
+function downloadModelSnapshotFile(snap?: PacerErModelSnapshot) {
+  const target =
+    snap ??
+    serializeErModelSnapshot({
+      versionTag: snapshotTagInput.value || 'working-draft',
+      dbName: props.dbName || 'default',
+      dialect: activeEngineKey.value,
+      notes: snapshotNotesInput.value,
+      tables: mergedModels.value.tables,
+      foreignKeys: mergedModels.value.fks,
+      positions: { ...customPositions },
+    });
+  const base = (props.dbName || 'er-model').replace(/[^a-zA-Z0-9_-]/g, '_');
+  downloadTextFile(
+    `${base}-${target.versionTag}.pacer-model.json`,
+    JSON.stringify(target, null, 2),
+    'application/json;charset=utf-8',
+  );
+  emit('notify', `已导出 ${base}-${target.versionTag}.pacer-model.json`);
+}
+
+function restoreModelSnapshot(snap: PacerErModelSnapshot) {
+  const liveSet = new Set(props.tables.map((t) => t.name.toLowerCase()));
+  draftTables.value = [];
+  for (const k of Object.keys(editedColumnsByTable)) delete editedColumnsByTable[k];
+  for (const k of Object.keys(editedCommentByTable)) delete editedCommentByTable[k];
+  for (const t of snap.tables) {
+    if (liveSet.has(t.tableName.toLowerCase())) {
+      editedColumnsByTable[t.tableName] = t.columns.map((c) => ({ ...c }));
+      if (t.comment) editedCommentByTable[t.tableName] = t.comment;
+    } else {
+      draftTables.value.push({ ...t, isDraft: true });
+    }
+  }
+  draftForeignKeys.value = snap.foreignKeys.filter((f) => f.isDraft).map((f) => ({ ...f }));
+  if (snap.positions) {
+    for (const [k, pos] of Object.entries(snap.positions)) {
+      customPositions[k] = { ...pos };
+    }
+  }
+  emit('notify', `已还原版本快照「${snap.versionTag}」（${snap.tables.length} 张表）`);
+}
+
+function removeModelSnapshot(id: string) {
+  modelSnapshots.value = deleteErModelSnapshot(snapshotScopeKey.value, id);
+  if (compareSnapshotId.value === id) compareSnapshotId.value = '';
+  emit('notify', '已删除所选模型版本快照');
+}
+
+function triggerImportModelJson() {
+  modelFileInputRef.value?.click();
+}
+
+async function onModelJsonFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = parseErModelSnapshot(text);
+    if (!parsed) {
+      emit('notify', '无法解析 .pacer-model.json 快照文件');
+      return;
+    }
+    modelSnapshots.value = saveErModelSnapshot(snapshotScopeKey.value, parsed);
+    restoreModelSnapshot(parsed);
+  } catch (err) {
+    emit('notify', `导入模型快照失败：${String(err)}`);
+  }
+}
+
+function sendTwoWayAlterToEditor() {
+  if (!props.profile || !twoWayAlterDiff.value.fullSql) return;
+  emit('send-sql-to-editor', `${twoWayAlterDiff.value.fullSql}\n`, props.profile.id, props.dbName);
+  emit('close');
+}
+
+function executeTwoWayAlter() {
+  if (!props.profile || twoWayAlterDiff.value.statements.length === 0) return;
+  emit(
+    'run-statements',
+    twoWayAlterDiff.value.statements,
+    `ER 模型双向同步 (${twoWaySyncDirection.value})`,
+    props.profile.id,
+    props.dbName,
+    true,
+  );
+  emit('close');
+}
+
+function pullLiveSchemaToModel() {
+  draftTables.value = [];
+  draftForeignKeys.value = [];
+  for (const k of Object.keys(editedColumnsByTable)) delete editedColumnsByTable[k];
+  for (const k of Object.keys(editedCommentByTable)) delete editedCommentByTable[k];
+  emit('notify', '已将实时库最新表结构拉取覆盖至当前模型画布');
+}
+
 function openExportDrawer(tab: 'ddl' | 'mermaid' | 'plantuml' | 'dbml') {
   exportTab.value = tab;
   sidePanelMode.value = 'export';
@@ -1269,6 +1450,14 @@ watch(
         </div>
 
         <div class="er-tb-group">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': sidePanelMode === 'versions' }"
+            @click="openVersionsDrawer"
+          >
+            版本快照 (.pacer-model.json) &amp; 双向同步
+          </button>
           <button type="button" class="btn btn-sm btn-primary" @click="openDbmlDrawer">
             DBML 双向导入导出
           </button>
@@ -1922,6 +2111,123 @@ watch(
               <div v-for="nt in stickyNotes" :key="nt.id" class="er-fk-chip" :style="{ background: 'var(--bg-raised)', color: 'var(--text-primary)' }">
                 <span>📌 {{ nt.title }}</span>
                 <button type="button" class="icon-btn compact" @click="removeStickyNote(nt.id)">×</button>
+              </div>
+            </div>
+          </template>
+
+          <!-- 7. Model-First .pacer-model.json Version Snapshots & Two-Way ALTER Sync -->
+          <template v-else-if="sidePanelMode === 'versions'">
+            <div class="er-drawer-head">
+              <span>模型版本快照 (.pacer-model.json) &amp; 双向同步</span>
+              <button type="button" class="icon-btn compact" @click="sidePanelMode = 'none'">×</button>
+            </div>
+            <div class="er-drawer-body">
+              <input
+                ref="modelFileInputRef"
+                type="file"
+                accept=".json,.pacer-model.json"
+                style="display: none"
+                @change="onModelJsonFileSelected"
+              />
+              <div style="font-size: 11.5px; font-weight: 700; margin-bottom: 5px">保存 / 导入 .pacer-model.json 快照</div>
+              <div class="er-col-mini-row">
+                <input v-model="snapshotTagInput" class="field" style="flex: 1" placeholder="版本号 (如 v1.2-orders)" />
+                <button type="button" class="btn btn-sm btn-primary" @click="saveCurrentModelSnapshot">存快照</button>
+              </div>
+              <input v-model="snapshotNotesInput" class="field" style="margin-bottom: 6px" placeholder="版本变更说明（可选）" />
+              <div class="er-col-mini-row" style="margin-bottom: 8px">
+                <button type="button" class="btn btn-sm" @click="downloadModelSnapshotFile()">导出 .pacer-model.json</button>
+                <button type="button" class="btn btn-sm" @click="triggerImportModelJson">导入 .pacer-model.json</button>
+              </div>
+
+              <div v-if="modelSnapshots.length > 0" style="margin-bottom: 10px">
+                <div style="font-size: 11px; color: var(--text-secondary); margin-bottom: 4px">
+                  已存版本 ({{ modelSnapshots.length }}) · 点击对比查看差异
+                </div>
+                <div
+                  v-for="snap in modelSnapshots"
+                  :key="snap.id"
+                  class="er-fk-chip"
+                  style="flex-direction: column; align-items: stretch; gap: 4px; background: var(--bg-raised); color: var(--text-primary); padding: 6px"
+                >
+                  <div style="display: flex; justify-content: space-between; align-items: center">
+                    <strong>{{ snap.versionTag }}</strong>
+                    <span style="font-size: 10px; color: var(--text-muted)">{{ snap.tables.length }} 表</span>
+                  </div>
+                  <div style="display: flex; gap: 4px; flex-wrap: wrap">
+                    <button type="button" class="btn btn-sm" @click="restoreModelSnapshot(snap)">还原</button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :class="{ 'btn-primary': compareSnapshotId === snap.id }"
+                      @click="compareSnapshotId = compareSnapshotId === snap.id ? '' : snap.id"
+                    >
+                      差异对比
+                    </button>
+                    <button type="button" class="btn btn-sm" @click="downloadModelSnapshotFile(snap)">导出</button>
+                    <button type="button" class="btn btn-sm" @click="removeModelSnapshot(snap.id)">删</button>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="snapshotCompareDiff" style="margin-bottom: 10px; padding: 6px; border: 1px solid var(--border); border-radius: 5px">
+                <div style="font-size: 11px; font-weight: 600; margin-bottom: 4px">
+                  快照对比结果：{{ snapshotCompareDiff.summary }}
+                </div>
+                <pre class="code-viewer er-export-preview" style="max-height: 110px">{{ snapshotCompareDiff.fullSql || '-- 与所选快照结构完全一致' }}</pre>
+              </div>
+
+              <hr style="border: none; border-top: 1px solid var(--border-subtle); margin: 8px 0" />
+
+              <div style="font-size: 11.5px; font-weight: 700; margin-bottom: 5px">Model ↔ Live DB 双向 ALTER 同步</div>
+              <div class="er-col-mini-row" style="margin-bottom: 6px">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="{ 'btn-primary': twoWaySyncDirection === 'model_to_live' }"
+                  @click="twoWaySyncDirection = 'model_to_live'"
+                >
+                  模型 → 实时库
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :class="{ 'btn-primary': twoWaySyncDirection === 'live_to_model' }"
+                  @click="twoWaySyncDirection = 'live_to_model'"
+                >
+                  实时库 → 模型
+                </button>
+              </div>
+              <div style="font-size: 11px; color: var(--text-secondary); margin-bottom: 5px">
+                {{ twoWayAlterDiff.summary }}
+              </div>
+              <pre class="code-viewer er-export-preview" style="max-height: 165px">{{ twoWayAlterDiff.fullSql || '-- 当前模型与实时库结构一致，无需执行 ALTER' }}</pre>
+              <div class="er-col-mini-row" style="margin-top: 6px; flex-wrap: wrap">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!twoWayAlterDiff.fullSql"
+                  @click="sendTwoWayAlterToEditor"
+                >
+                  发送 ALTER 至编辑器
+                </button>
+                <button
+                  v-if="twoWaySyncDirection === 'model_to_live'"
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="twoWayAlterDiff.statements.length === 0"
+                  @click="executeTwoWayAlter"
+                >
+                  执行正向 ALTER
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  @click="pullLiveSchemaToModel"
+                >
+                  同步覆盖本地模型
+                </button>
               </div>
             </div>
           </template>

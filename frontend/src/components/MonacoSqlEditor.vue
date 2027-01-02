@@ -54,6 +54,8 @@ const emit = defineEmits<{
   (e: 'run-sql', payload: { sql: string; isSelection: boolean }): void
   (e: 'inline-ai', payload: { sql: string; isSelection: boolean }): void
   (e: 'cursor-change', payload: { lineNumber: number; column: number }): void
+  (e: 'open-outline'): void
+  (e: 'quick-doc', symbol: string): void
 }>()
 
 const hostRef = ref<HTMLElement | null>(null)
@@ -290,6 +292,23 @@ const replaceSelectionOrAll = (nextSql: string, replaceSelectionOnly = false) =>
   editor.focus()
 }
 
+const jumpToLine = (lineNumber: number) => {
+  if (!editor) return
+  const safeLine = Math.max(1, lineNumber)
+  editor.revealLineInCenter(safeLine)
+  editor.setPosition({ lineNumber: safeLine, column: 1 })
+  editor.focus()
+}
+
+const getWordAtCursor = (): string => {
+  if (!editor) return ''
+  const model = editor.getModel()
+  const pos = editor.getPosition()
+  if (!model || !pos) return ''
+  const word = model.getWordAtPosition(pos)
+  return word?.word || ''
+}
+
 const focus = () => editor?.focus()
 const layout = () => editor?.layout()
 
@@ -300,6 +319,8 @@ defineExpose({
   getSelectedText,
   replaceSelectionOrAll,
   expandPostfixAtCursor,
+  jumpToLine,
+  getWordAtCursor,
   focus,
   layout
 })
@@ -395,6 +416,16 @@ onMounted(() => {
     // Ctrl/Cmd + Period -> instant DataGrip-style postfix SQL expansion (.sel/.cnt/.nn/.null/.in/.join/.grp/.ord)
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Period, () => {
       expandPostfixAtCursor()
+    })
+
+    // Alt + 7 -> SQL AST Structure Outline & Single-CTE Runner
+    editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Digit7, () => {
+      emit('open-outline')
+    })
+
+    // Ctrl/Cmd + Q -> Quick Object Doc Popup
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyQ, () => {
+      emit('quick-doc', getWordAtCursor())
     })
 
     editor.onDidChangeModelContent(() => {

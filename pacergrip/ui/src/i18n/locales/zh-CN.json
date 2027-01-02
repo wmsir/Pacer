@@ -228,7 +228,21 @@
     "postfixCompletionHint": "后缀缩写模板展开",
     "paramProfilesLabel": "命名参数配置集",
     "logicalShardQueryTitle": "多库逻辑分片广播查询",
-    "sqlUnitTestSarifTitle": "事务沙盒单元测试与 SARIF 审查报告"
+    "sqlUnitTestSarifTitle": "事务沙盒单元测试与 SARIF 审查报告",
+    "transposedMatrixTitle": "行转列矩阵与多记录差异对比",
+    "customDataExtractorsTitle": "12 种高级数据提取器",
+    "jsonTreeSurgicalEditorTitle": "JSON 树形编辑与精准路径修补",
+    "liveTableTailTitle": "实时表变更流追踪 (Live Table Tail)",
+    "sqlOutlineTitle": "SQL 脚本结构大纲 (Alt+7)",
+    "quickObjectDocTitle": "快速对象文档速查 ({mod}+Q)",
+    "uncommittedTxGuardTitle": "未提交事务倒计时保护与自动回滚",
+    "planRegressionHintTitle": "执行计划退化监控与索引 Hint 固化",
+    "policyAsCodeDslTitle": "策略即代码自定义 SQL 审计 DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL 行级安全 (RLS) 沙盒模拟",
+    "connectionFolderOrganizerTitle": "多级连接文件夹分组与环境色带",
+    "redactedDiagBundleTitle": "一键脱敏诊断包 (.pacer-diag)",
+    "dirtyDataWranglerTitle": "脏数据导入清洗预处理",
+    "erModelSnapshotsTitle": "模型优先 ER 版本快照与双向同步"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 函数 / 存储过程 / 触发器",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "汇总与公式",
     "空间图层": "空间图层",
     "参数方案": "参数方案",
-    "逻辑分片直查": "逻辑分片直查"
+    "逻辑分片直查": "逻辑分片直查",
+    "行转列矩阵对比": "行转列矩阵对比",
+    "仅看差异字段": "仅看差异字段",
+    "12 种数据提取器": "12 种数据提取器",
+    "JSON 树修补": "JSON 树修补",
+    "热力色阶": "热力色阶",
+    "趋势迷你图": "趋势迷你图",
+    "实时流 Tail": "实时流 Tail",
+    "结构大纲 (Alt+7)": "结构大纲 (Alt+7)",
+    "对象速查 (Ctrl+Q)": "对象速查 (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "快速对象文档 (Ctrl+Q)...",
+    "目录分组": "目录分组",
+    "分组整理": "分组整理"
   }
 }

@@ -6533,3 +6533,463 @@ export async function logicalShardQueryStudio(
   }
   return invoke('logical_shard_query_studio_cmd', { request });
 }
+
+// ============================================================================
+// v0.10.29 Zenith Competitor Excellence APIs (Locked Shared Contract)
+// ============================================================================
+
+export interface ObjectQuickDocRequestDto {
+  profileId: string;
+  database: string;
+  objectName: string;
+  sampleLimit?: number;
+}
+
+export interface ObjectQuickDocColumnDto {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  isPrimaryKey: boolean;
+  defaultValue?: string | null;
+  comment?: string | null;
+}
+
+export interface ObjectQuickDocResultDto {
+  database: string;
+  objectName: string;
+  objectKind: string;
+  dialect: string;
+  estimatedRows: number;
+  comment?: string | null;
+  primaryKeys: string[];
+  indexes: string[];
+  foreignKeys: string[];
+  ddlPreview: string;
+  columns: ObjectQuickDocColumnDto[];
+  sampleColumns: string[];
+  sampleRows: (string | number | boolean | null)[][];
+  summary: string;
+}
+
+export interface SqlStructureOutlineRequestDto {
+  sql: string;
+  dialect?: string | null;
+}
+
+export interface SqlStructureCteNodeDto {
+  name: string;
+  startLine: number;
+  endLine: number;
+  dependencies: string[];
+  referencedTables: string[];
+  isolatedRunSql: string;
+}
+
+export interface SqlStructureStatementNodeDto {
+  index: number;
+  kind: string;
+  label: string;
+  startLine: number;
+  endLine: number;
+  referencedTables: string[];
+  subqueryDepth: number;
+  sqlPreview: string;
+}
+
+export interface SqlStructureOutlineResultDto {
+  statementCount: number;
+  statements: SqlStructureStatementNodeDto[];
+  ctes: SqlStructureCteNodeDto[];
+  allTables: string[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface SurgicalJsonPathUpdateRequestDto {
+  dialect: string;
+  database?: string | null;
+  tableName: string;
+  jsonColumn: string;
+  jsonPath: string;
+  operation: 'set' | 'remove';
+  newValueJson?: string | null;
+  expectedOldValueJson?: string | null;
+  pkColumns: string[];
+  pkValues: (string | number | boolean | null)[];
+}
+
+export interface SurgicalJsonPathUpdateResultDto {
+  dialect: string;
+  normalizedPath: string;
+  sql: string;
+  optimisticWhereApplied: boolean;
+  warnings: string[];
+  summary: string;
+}
+
+export interface LiveTableTailRequestDto {
+  profileId: string;
+  database: string;
+  tableName: string;
+  cursorColumn?: string | null;
+  lastCursorValue?: string | null;
+  filterKeyword?: string | null;
+  limit?: number;
+}
+
+export interface LiveTableTailResultDto {
+  tableName: string;
+  cursorColumn: string;
+  nextCursorValue?: string | null;
+  columns: string[];
+  rows: (string | number | boolean | null)[][];
+  newRowCount: number;
+  durationMs: number;
+  summary: string;
+}
+
+export interface DirtyImportCleanRulesDto {
+  trimWhitespace?: boolean;
+  emptyToNull?: boolean;
+  stripCurrencyThousands?: boolean;
+  normalizeIsoDates?: boolean;
+  caseMode?: 'none' | 'upper' | 'lower' | null;
+  regexPattern?: string | null;
+  regexReplacement?: string | null;
+  regexTargetColumns?: string[];
+  deduplicateColumns?: string[];
+  deduplicateKeep?: 'first' | 'last';
+}
+
+export interface DirtyImportCleanRequestDto {
+  filePath: string;
+  format?: IoFormat | null;
+  sheetName?: string | null;
+  hasHeaders?: boolean;
+  maxPreviewRows?: number;
+  rules: DirtyImportCleanRulesDto;
+  applyToFilePath?: string | null;
+}
+
+export interface DirtyImportCleanStatsDto {
+  inputRows: number;
+  outputRows: number;
+  trimmedCells: number;
+  nullifiedCells: number;
+  currencyNormalizedCells: number;
+  dateNormalizedCells: number;
+  caseChangedCells: number;
+  regexReplacedCells: number;
+  deduplicatedRows: number;
+}
+
+export interface DirtyImportCleanResultDto {
+  columns: string[];
+  beforeRows: (string | number | boolean | null)[][];
+  afterRows: (string | number | boolean | null)[][];
+  stats: DirtyImportCleanStatsDto;
+  savedCleanedPath?: string | null;
+  warnings: string[];
+  summary: string;
+}
+
+export interface PgRlsPersonaSpecDto {
+  label: string;
+  roleName?: string | null;
+  tenantId?: string | null;
+  userId?: string | null;
+  extraClaimsJson?: string | null;
+}
+
+export interface PgRlsPolicySimRequestDto {
+  profileId?: string | null;
+  database?: string | null;
+  schemaName?: string | null;
+  tableName: string;
+  policyName: string;
+  commandScope: 'ALL' | 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
+  targetRoles: string[];
+  usingExpr: string;
+  withCheckExpr?: string | null;
+  forceRls?: boolean;
+  personas: PgRlsPersonaSpecDto[];
+}
+
+export interface PgRlsPersonaOutcomeDto {
+  label: string;
+  roleName: string;
+  tenantId?: string | null;
+  visibleRows: number;
+  executedInSandbox: boolean;
+  sampleRows: (string | number | boolean | null)[][];
+  note: string;
+}
+
+export interface PgRlsPolicySimResultDto {
+  generatedDdl: string;
+  rolledBackCleanly: boolean;
+  outcomes: PgRlsPersonaOutcomeDto[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface StudioPlanRegressionRequestDto {
+  profileId: string;
+  database: string;
+  sql: string;
+  action: 'check' | 'save_baseline' | 'list' | 'pin_hint';
+  preferredIndex?: string | null;
+}
+
+export interface StudioPlanBaselineEntryDto {
+  fingerprint: string;
+  database: string;
+  sampleSql: string;
+  baselineAccessType: string;
+  baselineCost: number;
+  latestAccessType: string;
+  latestCost: number;
+  regressionType: 'NONE' | 'INDEX_TO_FULL_SCAN' | 'JOIN_ORDER_FLIP' | 'COST_SPIKE_3X';
+  pinnedHintSql?: string | null;
+  updatedAt: string;
+}
+
+export interface StudioPlanRegressionResultDto {
+  action: string;
+  currentFingerprint: string;
+  regressionType: 'NONE' | 'INDEX_TO_FULL_SCAN' | 'JOIN_ORDER_FLIP' | 'COST_SPIKE_3X';
+  baselineCost: number;
+  latestCost: number;
+  pinnedHintSql: string;
+  baselines: StudioPlanBaselineEntryDto[];
+  summary: string;
+}
+
+export interface StudioPolicyDslRuleSpecDto {
+  ruleCode: string;
+  title: string;
+  severity: 'BLOCK' | 'WARN' | 'INFO';
+  dslKind:
+    | 'TABLE_REQUIRED_COLUMNS'
+    | 'MAX_INDEX_COUNT'
+    | 'MAX_VARCHAR_LEN'
+    | 'MAX_IN_ITEMS'
+    | 'NAMING_REGEX'
+    | 'FORBIDDEN_AST_CLAUSE'
+    | 'REQUIRE_COMMENT';
+  configJson: string;
+}
+
+export interface StudioPolicyDslEvalRequestDto {
+  sql: string;
+  dialect?: string | null;
+  rules: StudioPolicyDslRuleSpecDto[];
+  positiveSamples?: string[];
+  negativeSamples?: string[];
+  includeSarif?: boolean;
+}
+
+export interface StudioPolicyDslViolationDto {
+  ruleCode: string;
+  title: string;
+  severity: 'BLOCK' | 'WARN' | 'INFO';
+  line: number;
+  message: string;
+}
+
+export interface StudioPolicyDslSandboxCaseDto {
+  kind: 'positive' | 'negative';
+  sql: string;
+  expectedPass: boolean;
+  actualPass: boolean;
+  matched: boolean;
+  detail: string;
+}
+
+export interface StudioPolicyDslEvalResultDto {
+  passed: boolean;
+  violations: StudioPolicyDslViolationDto[];
+  sandboxResults: StudioPolicyDslSandboxCaseDto[];
+  sarifJson?: string | null;
+  summary: string;
+}
+
+export interface DiagnosticBundleExportRequestDto {
+  outputPath?: string | null;
+  includeRecentErrors?: boolean;
+  includeDriverStatus?: boolean;
+}
+
+export interface DiagnosticBundleExportResultDto {
+  savedPath?: string | null;
+  bundleJson: string;
+  redactedSecretHits: number;
+  connectionCount: number;
+  recentErrorCount: number;
+  summary: string;
+}
+
+export async function inspectObjectQuickDoc(
+  request: ObjectQuickDocRequestDto,
+): Promise<ObjectQuickDocResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      database: request.database,
+      objectName: request.objectName,
+      objectKind: 'TABLE',
+      dialect: 'sql',
+      estimatedRows: 0,
+      comment: null,
+      primaryKeys: [],
+      indexes: [],
+      foreignKeys: [],
+      ddlPreview: '',
+      columns: [],
+      sampleColumns: [],
+      sampleRows: [],
+      summary: '仅桌面运行态支持实时对象速查',
+    };
+  }
+  return invoke('inspect_object_quick_doc_cmd', { request });
+}
+
+export async function parseSqlStructureOutline(
+  request: SqlStructureOutlineRequestDto,
+): Promise<SqlStructureOutlineResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      statementCount: 0,
+      statements: [],
+      ctes: [],
+      allTables: [],
+      warnings: [],
+      summary: '非桌面运行态使用本地脚本大纲',
+    };
+  }
+  return invoke('parse_sql_structure_outline_cmd', { request });
+}
+
+export async function buildSurgicalJsonPathUpdate(
+  request: SurgicalJsonPathUpdateRequestDto,
+): Promise<SurgicalJsonPathUpdateResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      dialect: request.dialect,
+      normalizedPath: request.jsonPath,
+      sql: '',
+      optimisticWhereApplied: false,
+      warnings: ['非桌面运行态'],
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('build_surgical_json_path_update_cmd', { request });
+}
+
+export async function tailTableLiveChanges(
+  request: LiveTableTailRequestDto,
+): Promise<LiveTableTailResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      tableName: request.tableName,
+      cursorColumn: request.cursorColumn ?? 'id',
+      nextCursorValue: request.lastCursorValue ?? null,
+      columns: [],
+      rows: [],
+      newRowCount: 0,
+      durationMs: 0,
+      summary: '仅桌面运行态支持表实时流式追踪',
+    };
+  }
+  return invoke('tail_table_live_changes_cmd', { request });
+}
+
+export async function cleanAndPreviewImportData(
+  request: DirtyImportCleanRequestDto,
+): Promise<DirtyImportCleanResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      columns: [],
+      beforeRows: [],
+      afterRows: [],
+      stats: {
+        inputRows: 0,
+        outputRows: 0,
+        trimmedCells: 0,
+        nullifiedCells: 0,
+        currencyNormalizedCells: 0,
+        dateNormalizedCells: 0,
+        caseChangedCells: 0,
+        regexReplacedCells: 0,
+        deduplicatedRows: 0,
+      },
+      savedCleanedPath: null,
+      warnings: ['仅桌面运行态支持本地导入数据清洗'],
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('clean_and_preview_import_data_cmd', { request });
+}
+
+export async function simulatePgRlsPolicy(
+  request: PgRlsPolicySimRequestDto,
+): Promise<PgRlsPolicySimResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      generatedDdl: '',
+      rolledBackCleanly: true,
+      outcomes: [],
+      warnings: ['仅桌面运行态支持实时行级安全策略模拟'],
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('simulate_pg_rls_policy_cmd', { request });
+}
+
+export async function detectPlanRegressionStudio(
+  request: StudioPlanRegressionRequestDto,
+): Promise<StudioPlanRegressionResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      action: request.action,
+      currentFingerprint: '',
+      regressionType: 'NONE',
+      baselineCost: 0,
+      latestCost: 0,
+      pinnedHintSql: '',
+      baselines: [],
+      summary: '仅桌面运行态支持本地执行计划退化对比',
+    };
+  }
+  return invoke('detect_plan_regression_studio_cmd', { request });
+}
+
+export async function evaluateCustomPolicyDslStudio(
+  request: StudioPolicyDslEvalRequestDto,
+): Promise<StudioPolicyDslEvalResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      passed: true,
+      violations: [],
+      sandboxResults: [],
+      sarifJson: null,
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('evaluate_custom_policy_dsl_studio_cmd', { request });
+}
+
+export async function exportRedactedDiagnosticBundle(
+  request: DiagnosticBundleExportRequestDto,
+): Promise<DiagnosticBundleExportResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      savedPath: null,
+      bundleJson: '{}',
+      redactedSecretHits: 0,
+      connectionCount: 0,
+      recentErrorCount: 0,
+      summary: '仅桌面运行态支持生成本地脱敏诊断包',
+    };
+  }
+  return invoke('export_redacted_diagnostic_bundle_cmd', { request });
+}

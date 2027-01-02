@@ -24,7 +24,10 @@ import GridServiceAuxTabs from './grid/GridServiceAuxTabs.vue';
 import RecordFormViewDrawer from './grid/RecordFormViewDrawer.vue';
 import GridTotalsAndFormulaBar from './grid/GridTotalsAndFormulaBar.vue';
 import SpatialLayerInspectorModal from './grid/SpatialLayerInspectorModal.vue';
+import TransposedMatrixView from './grid/TransposedMatrixView.vue';
+import LiveTableTailPanel from './grid/LiveTableTailPanel.vue';
 import { useResultGridOmniHelpers } from '../composables/useResultGridOmniHelpers';
+import { useResultGridZenithHelpers } from '../composables/useResultGridZenithHelpers';
 import {
   formatGridCell,
   formatGridWhitespaceHint,
@@ -2398,203 +2401,66 @@ function triggerPreviewMutations(opts?: {
   });
 }
 
-// ==================== Whole-Page / Range Batch Column Edit ====================
-const batchColModal = reactive<{
-  visible: boolean;
-  initialCol: string;
-  initialValue: string;
-  initialSetNull: boolean;
-  initialScope: 'page' | 'selected' | 'range';
-}>({
-  visible: false,
-  initialCol: '',
-  initialValue: '',
-  initialSetNull: false,
-  initialScope: 'page',
+// ==================== Whole-Page Batch Edit, Value Viewer & v0.10.29 Zenith Grid Helpers ====================
+const {
+  showHeatmap,
+  showSparklines,
+  showLiveTableTail,
+  numericColDistMap,
+  getCellHeatmapStyle,
+  runZenithStudioExtractor,
+  handleTransposedCellEdit,
+  batchColModal,
+  hasEditablePageRows,
+  batchEditablePageRows,
+  openBatchColumnEdit,
+  openBatchEditFromFloatingCell,
+  applyFloatingEditToSelectedRange,
+  handleApplyBatchColumnEdit,
+  triggerDirectBatchMutations,
+  copyMutationsSql,
+  revertCurrentDraft,
+  inspectedRawValue,
+  syncValueViewerDraft,
+  inspectedTimestampHint,
+  decodedBase64Result,
+  decodedUrlResult,
+  decodedJwtResult,
+  decodedHexResult,
+  decodedHexDumpText,
+  decodedImageUri,
+  formatValueViewerJson,
+  applyValueViewerEdit,
+} = useResultGridZenithHelpers({
+  currentResult,
+  activeDraft,
+  effectiveTargetTable,
+  isTargetView,
+  visibleColumns,
+  displayedRows,
+  deletedRowSet,
+  hasMultiCellRange: computed(() => hasMultiCellRange.value),
+  selectedIsInserted,
+  selectedRowOrigIdx,
+  selectedColName,
+  editingCell,
+  valueViewerDraft,
+  instantEditExecute,
+  ensureDraft,
+  runUndoableDraftMutation,
+  buildCurrentMutationPlan,
+  triggerPreviewMutations,
+  applyUniformValueToRange: (rawText, setNull, colTarget) =>
+    applyUniformValueToRange(rawText, setNull, colTarget),
+  stageCellChanges: (changes, prefix) => stageCellChanges(changes, prefix),
+  coerceInputValue,
+  triggerSavedFlash,
+  copyText: (text) => copyText(text),
+  notifyViewReadOnly,
+  notify: (msg, lvl) => emit('notify', msg, lvl),
+  emitResolveTableKeys: (tab, tbl) => emit('resolve-table-keys', tab, tbl),
+  emitExecuteGridSqlDirect: (payload, sql, opts) => emit('execute-grid-sql-direct', payload, sql, opts),
 });
-
-const hasEditablePageRows = computed<boolean>(() => {
-  const res = currentResult.value;
-  if (!res || displayedRows.value.length === 0) return false;
-  const delCount = activeDraft.value?.deleted.length ?? 0;
-  if (delCount === 0) return true;
-  const deletedSet = deletedRowSet.value;
-  return displayedRows.value.some((item) => !deletedSet.has(item.origIdx));
-});
-
-const batchEditablePageRows = computed<BatchColumnRowItem[]>(() => {
-  if (!batchColModal.visible) return [];
-  const res = currentResult.value;
-  if (!res) return [];
-  const deletedSet = deletedRowSet.value;
-  // 使用原始行数据作为 WHERE 锚点（保证主键/原值严格对应数据库当前记录）
-  return displayedRows.value
-    .filter((item) => !deletedSet.has(item.origIdx))
-    .map((item) => ({
-      origIdx: item.origIdx,
-      row: res.rows[item.origIdx] ?? item.row,
-    }));
-});
-
-function openBatchColumnEdit(opts?: {
-  col?: string;
-  value?: string;
-  setNull?: boolean;
-  scope?: 'page' | 'selected' | 'range';
-}) {
-  const res = currentResult.value;
-  if (!res) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly('批量修改数据');
-    return;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法修改结果集', 'warn');
-    return;
-  }
-  if (!hasEditablePageRows.value) {
-    emit('notify', '当前页没有可修改的数据行', 'warn');
-    return;
-  }
-  const tableName = effectiveTargetTable.value.trim();
-  if (tableName && res.primaryKeys.length === 0) {
-    emit('resolve-table-keys', res, tableName);
-  }
-  const defaultScope =
-    opts?.scope ?? (hasMultiCellRange.value ? 'range' : 'page');
-  batchColModal.initialCol = opts?.col ?? (defaultScope === 'range' ? '' : selectedColName.value ?? '');
-  batchColModal.initialValue = opts?.value ?? '';
-  batchColModal.initialSetNull = Boolean(opts?.setNull);
-  batchColModal.initialScope = defaultScope;
-  batchColModal.visible = true;
-}
-
-function openBatchEditFromFloatingCell() {
-  const ed = editingCell.value;
-  if (!ed || ed.isInserted) return;
-  const col = ed.col;
-  const val = ed.draftText;
-  const isNull = ed.setNullFlag;
-  editingCell.value = null;
-  openBatchColumnEdit({
-    col,
-    value: val,
-    setNull: isNull,
-    scope: hasMultiCellRange.value ? 'range' : 'page',
-  });
-}
-
-function applyFloatingEditToSelectedRange() {
-  const ed = editingCell.value;
-  if (!ed || ed.isInserted || !hasMultiCellRange.value) return;
-  const valText = ed.draftText;
-  const isNull = ed.setNullFlag;
-  editingCell.value = null;
-  applyUniformValueToRange(valText, isNull, '__ALL__');
-}
-
-function handleApplyBatchColumnEdit(result: BatchColumnEditResult) {
-  const res = currentResult.value;
-  if (!res) return;
-  const cols =
-    result.targetColumns && result.targetColumns.length > 0
-      ? result.targetColumns
-      : [result.targetColumn];
-  let changedCells = 0;
-  runUndoableDraftMutation(`批量修改 ${cols.length > 1 ? `${cols.length} 列` : `[${cols[0]}]`}`, (draft) => {
-    if (result.preferredKeyColumns.length > 0) {
-      draft.preferredKeyColumns = [...result.preferredKeyColumns];
-    }
-    for (const rowIdx of result.targetRowIndices) {
-      const perRowMap =
-        result.newValuesByRow?.[rowIdx] ?? { [result.targetColumn]: result.newValueByRow[rowIdx] };
-      for (const [col, nextVal] of Object.entries(perRowMap)) {
-        const origVal = res.rows[rowIdx]?.[col];
-        if (nextVal === origVal) {
-          if (draft.modified[rowIdx]) {
-            delete draft.modified[rowIdx][col];
-            if (Object.keys(draft.modified[rowIdx]).length === 0) {
-              delete draft.modified[rowIdx];
-            }
-          }
-        } else {
-          if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
-          draft.modified[rowIdx][col] = nextVal;
-          changedCells += 1;
-        }
-      }
-    }
-  });
-  batchColModal.visible = false;
-  syncValueViewerDraft();
-
-  if (result.openPreviewModal) {
-    triggerPreviewMutations({
-      mergeMode: result.mergeMode,
-      preferredKeyColumns: result.preferredKeyColumns,
-    });
-  } else {
-    const colDesc = cols.length > 1 ? `${cols.length} 列（${changedCells} 格）` : `[${cols[0]}]`;
-    emit(
-      'notify',
-      `已将 ${result.targetRowIndices.length} 行的 ${colDesc} 批量暂存，点击「预览 / 编辑 SQL」即可核对每条主键 UPDATE`,
-    );
-  }
-}
-
-watch(
-  () => [currentResult.value?.id, activeDraft.value?.overrideTable] as const,
-  ([, overrideTbl]) => {
-    const res = currentResult.value;
-    const clean = (overrideTbl || '').trim();
-    if (res && !res.sourceTable && clean && res.dbName) {
-      emit('resolve-table-keys', res, clean);
-    }
-  },
-);
-
-function triggerDirectBatchMutations() {
-  const res = currentResult.value;
-  if (!res) return;
-  const plan = buildCurrentMutationPlan();
-  if (!plan) return;
-  if (res.profileEnv === 'PROD') {
-    triggerPreviewMutations();
-    return;
-  }
-  const sqlText = plan.statements.join('\n');
-  emit(
-    'execute-grid-sql-direct',
-    {
-      resultTabId: res.id,
-      profileId: res.profileId,
-      profileName: res.profileName,
-      profileEnv: res.profileEnv,
-      dbName: res.dbName,
-      tableName: effectiveTargetTable.value.trim(),
-      plan,
-    },
-    sqlText,
-  );
-}
-
-function copyMutationsSql() {
-  const plan = buildCurrentMutationPlan();
-  if (!plan) return;
-  void copyText(plan.statements.join('\n'));
-}
-
-function revertCurrentDraft() {
-  if (!currentResult.value) return;
-  runUndoableDraftMutation('清空全部未提交修改', (draft) => {
-    draft.modified = {};
-    draft.deleted = [];
-    draft.inserted = [];
-  });
-  editingCell.value = null;
-  syncValueViewerDraft();
-  emit('notify', '已撤销当前结果集的全部未提交修改（按 Ctrl+Z 可恢复）');
-}
 
 // ==================== Selection, Range Stats, Paste, Watch & Decoders ====================
 const orderedDisplayCols = computed(() => [
@@ -3112,150 +2978,6 @@ watch(
     sortSpecs.value = [];
   },
 );
-
-const inspectedRawValue = computed(() => {
-  const res = currentResult.value;
-  if (!res || !selectedColName.value) return undefined;
-  const draft = activeDraft.value;
-  if (selectedIsInserted.value) {
-    return draft?.inserted[selectedRowOrigIdx.value]?.[selectedColName.value];
-  }
-  if (draft?.modified[selectedRowOrigIdx.value] && Object.prototype.hasOwnProperty.call(draft.modified[selectedRowOrigIdx.value], selectedColName.value)) {
-    return draft.modified[selectedRowOrigIdx.value][selectedColName.value];
-  }
-  return res.rows[selectedRowOrigIdx.value]?.[selectedColName.value];
-});
-
-function syncValueViewerDraft() {
-  const val = inspectedRawValue.value;
-  if (val === null || val === undefined) {
-    valueViewerDraft.value = '';
-    return;
-  }
-  if (typeof val === 'object') {
-    valueViewerDraft.value = JSON.stringify(val, null, 2);
-    return;
-  }
-  const str = String(val);
-  if ((str.startsWith('{') && str.endsWith('}')) || (str.startsWith('[') && str.endsWith(']'))) {
-    try {
-      valueViewerDraft.value = JSON.stringify(JSON.parse(str), null, 2);
-      return;
-    } catch {
-      // fall through
-    }
-  }
-  valueViewerDraft.value = str;
-}
-
-const inspectedTimestampHint = computed(() => decodeUnixTimestampHint(inspectedRawValue.value));
-const decodedBase64Result = computed(() => decodeBase64Safe(valueViewerDraft.value));
-const decodedUrlResult = computed(() => decodeUrlSafe(valueViewerDraft.value));
-const decodedJwtResult = computed(() => decodeJwtToken(valueViewerDraft.value));
-const decodedHexResult = computed(() => decodeHexToUtf8(valueViewerDraft.value));
-const decodedHexDumpText = computed(() => formatHexDump(valueViewerDraft.value));
-const decodedImageUri = computed(() => detectImageDataUri(valueViewerDraft.value));
-
-function formatValueViewerJson(pretty: boolean) {
-  const text = valueViewerDraft.value.trim();
-  if (!text) return;
-  try {
-    const parsed = JSON.parse(text);
-    valueViewerDraft.value = pretty ? JSON.stringify(parsed, null, 2) : JSON.stringify(parsed);
-  } catch {
-    emit('notify', '当前值不是合法的 JSON 格式，无法格式化/压缩');
-  }
-}
-
-function applyValueViewerEdit(setNull = false) {
-  const res = currentResult.value;
-  if (!res || !selectedColName.value) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly(setNull ? '设为 NULL' : '修改数据');
-    return;
-  }
-  if (res.readOnly) return;
-  const draft = ensureDraft(res.id);
-  if (selectedIsInserted.value) {
-    runUndoableDraftMutation(`编辑新增行 [${selectedColName.value}]`, (d) => {
-      const row = d.inserted[selectedRowOrigIdx.value];
-      if (row) row[selectedColName.value] = setNull ? null : valueViewerDraft.value;
-    });
-    emit('notify', `已更新新增行单元格 [${selectedColName.value}]，确认后提交`);
-    return;
-  }
-
-  const origRow = res.rows[selectedRowOrigIdx.value];
-  const origVal = origRow?.[selectedColName.value];
-  const nextVal = setNull ? null : coerceInputValue(valueViewerDraft.value, origVal);
-  const tableName = effectiveTargetTable.value.trim();
-
-  if (instantEditExecute.value && tableName && origRow) {
-    const plan = generateSingleCellUpdatePlan({
-      tableName,
-      dbName: res.dbName,
-      engineKey: res.engineKey,
-      columns: res.columns,
-      primaryKeys: res.primaryKeys,
-      uniqueKeys: res.uniqueKeys,
-      preferredKeyColumns: activeDraft.value?.preferredKeyColumns,
-      originalRow: origRow,
-      targetColumn: selectedColName.value,
-      newValue: nextVal,
-    });
-    if (!plan) {
-      emit('notify', '当前值未发生变化，无需执行 SQL');
-      return;
-    }
-    const colName = selectedColName.value;
-    const rowIdx = selectedRowOrigIdx.value;
-    emit(
-      'execute-grid-sql-direct',
-      {
-        resultTabId: res.id,
-        profileId: res.profileId,
-        profileName: res.profileName,
-        profileEnv: res.profileEnv,
-        dbName: res.dbName,
-        tableName,
-        plan: {
-          statements: [plan.sql],
-          usedPrimaryKey: plan.usedPrimaryKey,
-          keyColumns: plan.keyColumns,
-          warning: plan.warning,
-        },
-      },
-      plan.sql,
-      {
-        inPlaceCell: { origIdx: rowIdx, col: colName, newVal: nextVal },
-        onDone: (ok, err) => {
-          if (ok) {
-            if (draft.modified[rowIdx]) {
-              delete draft.modified[rowIdx][colName];
-              if (Object.keys(draft.modified[rowIdx]).length === 0) {
-                delete draft.modified[rowIdx];
-              }
-            }
-            syncValueViewerDraft();
-            triggerSavedFlash(rowIdx, colName);
-          } else if (err) {
-            emit('notify', `SQL 执行失败: ${err}`);
-          }
-        },
-      },
-    );
-    return;
-  }
-
-  runUndoableDraftMutation(
-    setNull ? `置 NULL [${selectedColName.value}]` : `编辑单元格 [${selectedColName.value}]`,
-    (d) => {
-      if (!d.modified[selectedRowOrigIdx.value]) d.modified[selectedRowOrigIdx.value] = {};
-      d.modified[selectedRowOrigIdx.value][selectedColName.value] = nextVal;
-    },
-  );
-  emit('notify', `已更新单元格 [${selectedColName.value}]，可点击变更栏直接执行`);
-}
 
 watch(
   () => [props.activeResultTabId, currentResult.value?.serverWhere, currentResult.value?.serverOrderBy],
@@ -4799,6 +4521,9 @@ const {
       :instant-edit-execute="instantEditExecute"
       :transpose-mode="transposeMode"
       :show-data-bars="showDataBars"
+      :show-heatmap="showHeatmap"
+      :show-sparklines="showSparklines"
+      :show-live-table-tail="showLiveTableTail"
       :show-result-compare="showResultCompare"
       :show-column-filter-bar="showColumnFilterBar"
       :column-filters="columnFilters"
@@ -4866,6 +4591,9 @@ const {
       @toggle-instant-edit="toggleInstantEditExecute"
       @toggle-transpose="toggleTransposeMode"
       @toggle-data-bars="showDataBars = !showDataBars"
+      @toggle-heatmap="showHeatmap = !showHeatmap"
+      @toggle-sparklines="showSparklines = !showSparklines"
+      @toggle-live-tail="showLiveTableTail = !showLiveTableTail"
       @open-result-compare="openResultCompareModal"
       @toggle-visual-explain="toggleVisualExplainMode"
       @toggle-chart="toggleChartMode"
@@ -4894,6 +4622,7 @@ const {
       @copy-update-sql="doCopyUpdateSql"
       @copy-as-code="doCopyAsCode"
       @run-custom-extractor="runAndCopyCustomExtractor"
+      @run-zenith-extractor="(fmt) => void runZenithStudioExtractor(fmt)"
       @open-custom-extractor-modal="openCustomExtractorModal()"
       @copy-selected-rows-tsv="copySelectedRowsAsTsv"
       @copy-selected-rows-insert="copySelectedRowsAsInsert"
@@ -5481,117 +5210,26 @@ const {
                 @notify="(m, l) => emit('notify', m, l)"
               />
 
-              <!-- Enhanced Record Form / Transpose View -->
-              <div v-else-if="transposeMode && displayedRows[currentTransposeDisplayPos]" class="record-form-wrap">
-                <div class="record-form-nav">
-                  <div style="display: flex; align-items: center; gap: 6px">
-                    <button
-                      class="btn btn-sm"
-                      :disabled="currentTransposeDisplayPos <= 0"
-                      @click="stepTransposeRow(-1)"
-                    >
-                      ◀ 上一条
-                    </button>
-                    <span style="font-size: 11.5px; color: var(--text-secondary)">
-                      第 {{ currentTransposeDisplayPos + 1 }} / {{ displayedRows.length }} 条 (原行 #{{ displayedRows[currentTransposeDisplayPos].origIdx + 1 }})
-                    </span>
-                    <button
-                      class="btn btn-sm"
-                      :disabled="currentTransposeDisplayPos >= displayedRows.length - 1"
-                      @click="stepTransposeRow(1)"
-                    >
-                      下一条 ▶
-                    </button>
-                  </div>
-                  <div style="display: flex; align-items: center; gap: 6px">
-                    <input
-                      v-model="recordFieldFilter"
-                      class="field"
-                      style="width: 170px; padding: 2px 6px; font-size: 11.5px"
-                      placeholder="筛选字段名..."
-                    />
-                    <button
-                      v-if="!currentResult.readOnly"
-                      class="btn btn-sm"
-                      @click="duplicateRowsByIndices([displayedRows[currentTransposeDisplayPos].origIdx])"
-                    >
-                      复制为新增行
-                    </button>
-                    <button class="btn btn-sm" @click="transposeMode = false">返回表格</button>
-                  </div>
-                </div>
-                <table class="dg-grid">
-                  <thead>
-                    <tr>
-                      <th style="width: 240px">{{ t('columnsLabel') }}</th>
-                      <th>当前记录字段值（双击可修改）</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="col in recordFormColumns" :key="col">
-                      <td style="font-weight: 600">
-                        <span v-if="currentResult.primaryKeys.includes(col)" class="tree-kind-tag pk" style="margin-right: 5px">PK</span>
-                        <span>{{ col }}</span>
-                        <span
-                          v-if="getFkForCol(col)"
-                          class="fk-col-badge"
-                          :title="`外键 -> ${getFkForCol(col)?.referencedTable}.${getFkForCol(col)?.referencedColumn}`"
-                        >
-                          FK
-                        </span>
-                      </td>
-                      <td
-                        :class="{
-                          'selected-cell': selectedColName === col,
-                          'cell-dirty': isCellModified(displayedRows[currentTransposeDisplayPos].origIdx, col),
-                        }"
-                        @click="selectCell(false, displayedRows[currentTransposeDisplayPos].origIdx, col)"
-                        @dblclick="startEditCell(false, displayedRows[currentTransposeDisplayPos].origIdx, col)"
-                      >
-                        <div class="cell-value-wrap">
-                          <span
-                            v-if="
-                              displayedRows[currentTransposeDisplayPos].row[col] === null ||
-                              displayedRows[currentTransposeDisplayPos].row[col] === undefined
-                            "
-                            class="null-pill"
-                          >
-                            &lt;NULL&gt;
-                          </span>
-                          <span v-else class="cell-main-content">
-                            <span>{{ formatCell(displayedRows[currentTransposeDisplayPos].row[col]) }}</span>
-                            <span
-                              v-if="getEnumLabelForCell(col, displayedRows[currentTransposeDisplayPos].row[col])"
-                              class="enum-dict-pill"
-                            >
-                              {{ getEnumLabelForCell(col, displayedRows[currentTransposeDisplayPos].row[col]) }}
-                            </span>
-                          </span>
-                          <button
-                            v-if="
-                              getFkForCol(col) &&
-                              displayedRows[currentTransposeDisplayPos].row[col] !== null &&
-                              displayedRows[currentTransposeDisplayPos].row[col] !== undefined
-                            "
-                            class="cell-fk-jump-btn"
-                            :title="`跳转至 ${getFkForCol(col)?.referencedTable}`"
-                            @click.stop="
-                              emit(
-                                'jump-foreign-key',
-                                currentResult,
-                                getFkForCol(col)!,
-                                displayedRows[currentTransposeDisplayPos].row[col],
-                              )
-                            "
-                          >
-                            跳转
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
+              <!-- Enhanced Transposed Matrix View with Multi-Record Diff & 12 Extractors -->
+              <TransposedMatrixView
+                v-else-if="transposeMode && displayedRows.length > 0"
+                :columns="visibleColumns"
+                :rows="displayedRows"
+                :primary-keys="currentResult.primaryKeys"
+                :table-name="effectiveTargetTable || currentResult.sourceTable"
+                :read-only="currentResult.readOnly || isTargetView"
+                :selected-orig-idx="selectedRowOrigIdx"
+                :selected-col="selectedColName"
+                :dirty-cell-check="(idx, col) => isCellModified(idx, col)"
+                :enum-label-lookup="(col, val) => getEnumLabelForCell(col, val)"
+                :fk-lookup="(col) => getFkForCol(col)"
+                @close="transposeMode = false"
+                @select-cell="(idx, col) => selectCell(false, idx, col)"
+                @edit-cell="handleTransposedCellEdit"
+                @duplicate-row="(idx) => duplicateRowsByIndices([idx])"
+                @jump-fk="(fk, val) => emit('jump-foreign-key', currentResult, fk, val)"
+                @notify="(m, l) => emit('notify', m, l)"
+              />
 
               <!-- Standard 2D-Virtualized Editable Pacer Result Grid (with Left & Right Pinned Columns) -->
               <table
@@ -5722,6 +5360,21 @@ const {
                         脱敏
                       </span>
                       <span v-if="headerComment(rc.col)" class="col-header-comment">{{ headerComment(rc.col) }}</span>
+                      <svg
+                        v-if="showSparklines && numericColDistMap[rc.col]?.sparklinePoints"
+                        width="52"
+                        height="14"
+                        viewBox="0 0 76 20"
+                        style="vertical-align: middle; margin-left: 4px; flex-shrink: 0"
+                        :title="`趋势迷你图 · min=${numericColDistMap[rc.col].min} max=${numericColDistMap[rc.col].max}`"
+                      >
+                        <polyline
+                          :points="numericColDistMap[rc.col].sparklinePoints"
+                          fill="none"
+                          stroke="var(--accent, #3574f0)"
+                          stroke-width="1.8"
+                        />
+                      </svg>
                       <span
                         v-if="getFkForCol(rc.col)"
                         class="fk-col-badge"
@@ -5977,6 +5630,11 @@ const {
                         getCellRangeEdgeClasses(rowWindow.start + localIdx, rc.col),
                         getCellCondFormatClass(item.row, rc.col, item.row[rc.col]),
                       ]"
+                      :style="
+                        showHeatmap && getCellHeatmapStyle(rc.col, item.row[rc.col])
+                          ? { backgroundColor: getCellHeatmapStyle(rc.col, item.row[rc.col])!.background }
+                          : undefined
+                      "
                       @mousedown="onCellMouseDown($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
                       @mouseenter="onCellMouseEnter($event, item.origIdx, rc.col, rowWindow.start + localIdx)"
                       @dblclick="startEditCell(false, item.origIdx, rc.col, $event)"
@@ -6363,7 +6021,9 @@ const {
               :total-rows="displayedRows.length"
               :columns="currentResult.columns"
               :columns-meta="drawerColumnsMeta"
-              :table-name="currentResult.sourceTable"
+              :table-name="effectiveTargetTable || currentResult.sourceTable"
+              :database="currentResult.dbName"
+              :primary-keys="currentResult.primaryKeys"
               :engine-key="currentResult.engineKey"
               :editable="!currentResult.readOnly && !isTargetView"
               :dirty-columns="selectedRowDirtyColumns"
@@ -6372,6 +6032,7 @@ const {
               @edit-record-cell="handleDrawerEditRecordCell"
               @step-record-row="stepTransposeRow"
               @upload-cell-binary="handleDrawerUploadCellBinary"
+              @send-sql-to-editor="(sql) => emit('send-sql-to-editor', sql)"
             />
             <RecordFormViewDrawer
               :visible="showRecordFormDrawer"
@@ -6405,6 +6066,16 @@ const {
             :selected-row="activeDrawerRowValues"
             @close="showGridTotalsFooter = false"
             @open-virtual-result="(p) => emit('notify', `已生成含虚拟计算列的结果预览（${p.rows.length} 行）`)"
+            @notify="(m, l) => emit('notify', m, l)"
+          />
+
+          <LiveTableTailPanel
+            :visible="showLiveTableTail"
+            :profile-id="currentResult.profileId"
+            :database="currentResult.dbName"
+            :table-name="effectiveTargetTable || currentResult.sourceTable || ''"
+            :available-columns="currentResult.columns"
+            @close="showLiveTableTail = false"
             @notify="(m, l) => emit('notify', m, l)"
           />
 

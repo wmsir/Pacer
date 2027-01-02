@@ -228,7 +228,21 @@
     "postfixCompletionHint": "접미사 SQL 템플릿 확장",
     "paramProfilesLabel": "명명된 매개변수 프로필",
     "logicalShardQueryTitle": "논리 샤드 브로드캐스트 쿼리",
-    "sqlUnitTestSarifTitle": "트랜잭션 SQL 단위 테스트 및 SARIF 보고서"
+    "sqlUnitTestSarifTitle": "트랜잭션 SQL 단위 테스트 및 SARIF 보고서",
+    "transposedMatrixTitle": "행/열 전치 매트릭스 및 다중 레코드 비교",
+    "customDataExtractorsTitle": "12가지 고급 데이터 추출기",
+    "jsonTreeSurgicalEditorTitle": "JSON 트리 편집 및 정밀 경로 패치",
+    "liveTableTailTitle": "실시간 테이블 변경 스트림 추적",
+    "sqlOutlineTitle": "SQL 구조 아웃라인 (Alt+7)",
+    "quickObjectDocTitle": "빠른 객체 문서 조회 ({mod}+Q)",
+    "uncommittedTxGuardTitle": "미커밋 트랜잭션 보호 및 자동 롤백",
+    "planRegressionHintTitle": "실행 계획 저하 감지 및 Hint 고정",
+    "policyAsCodeDslTitle": "사용자 정의 SQL 감사 정책 DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL 행 수준 보안(RLS) 샌드박스",
+    "connectionFolderOrganizerTitle": "다단계 연결 폴더 그룹 관리",
+    "redactedDiagBundleTitle": "민감정보 제거 진단 번들 (.pacer-diag)",
+    "dirtyDataWranglerTitle": "가져오기 데이터 사전 정제",
+    "erModelSnapshotsTitle": "모델 우선 ER 스냅샷 및 양방향 동기화"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 함수 / 저장 프로시저 / 트리거",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "고정 집계 요약 바 및 가상 수식 열",
     "空间图层": "대화형 공간 GIS 레이어 검사기",
     "参数方案": "명명된 매개변수 프로필",
-    "逻辑分片直查": "논리 샤드 브로드캐스트 쿼리"
+    "逻辑分片直查": "논리 샤드 브로드캐스트 쿼리",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

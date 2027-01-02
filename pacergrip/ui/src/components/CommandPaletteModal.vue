@@ -123,6 +123,16 @@ export const OMNI_V01028_COMMAND_IDS = [
   'sql-unit-test-sarif',
 ] as const;
 
+export const ZENITH_V01029_COMMAND_IDS = [
+  'sql-structure-outline',
+  'quick-object-doc',
+  'plan-regression-hint',
+  'policy-as-code-dsl',
+  'pg-rls-simulator',
+  'connection-folder-organizer',
+  'export-redacted-diag',
+] as const;
+
 function charToPinyinInitial(ch: string): string {
   if (/[A-Za-z0-9]/.test(ch)) return ch.toLowerCase();
   if (POLYPHONIC_INITIALS[ch]) return POLYPHONIC_INITIALS[ch];

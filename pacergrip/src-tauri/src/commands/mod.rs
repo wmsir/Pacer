@@ -2432,3 +2432,76 @@ pub async fn logical_shard_query_studio_cmd(
 ) -> Result<pacer_runtime::omni_flagship::StudioLogicalShardQueryResultDto, String> {
     pacer_runtime::omni_flagship::logical_shard_query_studio(&state, request).await
 }
+
+// ============================================================================
+// v0.10.29 Zenith Competitor Excellence Commands (ALL async fn per gate)
+// ============================================================================
+
+#[tauri::command]
+pub async fn inspect_object_quick_doc_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::zenith_excellence::ObjectQuickDocRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::ObjectQuickDocResultDto, String> {
+    pacer_runtime::zenith_excellence::inspect_object_quick_doc(&state, request).await
+}
+
+#[tauri::command]
+pub async fn parse_sql_structure_outline_cmd(
+    request: pacer_runtime::zenith_excellence::SqlStructureOutlineRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::SqlStructureOutlineResultDto, String> {
+    pacer_runtime::zenith_excellence::parse_sql_structure_outline(request)
+}
+
+#[tauri::command]
+pub async fn build_surgical_json_path_update_cmd(
+    request: pacer_runtime::zenith_excellence::SurgicalJsonPathUpdateRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::SurgicalJsonPathUpdateResultDto, String> {
+    pacer_runtime::zenith_excellence::build_surgical_json_path_update(request)
+}
+
+#[tauri::command]
+pub async fn tail_table_live_changes_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::zenith_excellence::LiveTableTailRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::LiveTableTailResultDto, String> {
+    pacer_runtime::zenith_excellence::tail_table_live_changes(&state, request).await
+}
+
+#[tauri::command]
+pub async fn clean_and_preview_import_data_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::zenith_excellence::DirtyImportCleanRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::DirtyImportCleanResultDto, String> {
+    pacer_runtime::zenith_excellence::clean_and_preview_import_data(&state, request).await
+}
+
+#[tauri::command]
+pub async fn simulate_pg_rls_policy_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::zenith_excellence::PgRlsPolicySimRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::PgRlsPolicySimResultDto, String> {
+    pacer_runtime::zenith_excellence::simulate_pg_rls_policy(&state, request).await
+}
+
+#[tauri::command]
+pub async fn detect_plan_regression_studio_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::zenith_excellence::StudioPlanRegressionRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::StudioPlanRegressionResultDto, String> {
+    pacer_runtime::zenith_excellence::detect_plan_regression_studio(&state, request).await
+}
+
+#[tauri::command]
+pub async fn evaluate_custom_policy_dsl_studio_cmd(
+    request: pacer_runtime::zenith_excellence::StudioPolicyDslEvalRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::StudioPolicyDslEvalResultDto, String> {
+    pacer_runtime::zenith_excellence::evaluate_custom_policy_dsl_studio(request)
+}
+
+#[tauri::command]
+pub async fn export_redacted_diagnostic_bundle_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::zenith_excellence::DiagnosticBundleExportRequestDto,
+) -> Result<pacer_runtime::zenith_excellence::DiagnosticBundleExportResultDto, String> {
+    pacer_runtime::zenith_excellence::export_redacted_diagnostic_bundle(&state, request).await
+}

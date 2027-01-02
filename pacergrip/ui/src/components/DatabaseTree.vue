@@ -38,6 +38,13 @@ import {
   type TablePrefixGroupNode,
   type TreeObjectColorPreset,
 } from '../utils/datagripWorkbenchTools';
+import {
+  groupProfilesByFolderPath,
+  loadConnectionColorRibbonMap,
+  loadConnectionFolderMap,
+  resolveEnvRibbonColor,
+  type ConnectionFolderNode,
+} from '../utils/zenithStudioTools';
 import IdeIcon from './IdeIcon.vue';
 import ActionMenu, { type ActionMenuEntry } from './ActionMenu.vue';
 
@@ -83,6 +90,7 @@ const props = defineProps<{
   batchTesting?: boolean;
   pacerConnected?: boolean;
   localInstanceBindings?: Record<string, number>;
+  folderRevision?: number;
 }>();
 
 const emit = defineEmits<{
@@ -173,6 +181,8 @@ const emit = defineEmits<{
   (e: 'find-object-usages', profile: ConnectionProfile, dbName: string, objectName: string, parentTable?: string): void;
   (e: 'open-safe-rename', profile: ConnectionProfile, dbName: string, targetKind: 'table' | 'column', tableName: string, oldName: string): void;
   (e: 'inspect-synonym', payload: { profile: ConnectionProfile; dbName: string; name: string; target?: string | null }): void;
+  (e: 'open-quick-doc', profile: ConnectionProfile, dbName: string, objectName: string): void;
+  (e: 'open-folder-organizer'): void;
 }>();
 
 function connStatusClass(profileId: string): 'ok' | 'error' | 'testing' | 'unknown' {
@@ -225,6 +235,112 @@ const prefixGroupingEnabled = ref<boolean>(
 );
 const expandedPrefixGroups = ref<Record<string, boolean>>({});
 const objectColorMap = ref<Record<string, string>>(loadTreeObjectColors());
+
+// v0.10.29 Multi-Level Connection Folder Groups & Environment Color Ribbons
+const FOLDER_GROUP_STORAGE_KEY = 'pacer.treeConnectionFolderGrouping.v1';
+const folderGroupingEnabled = ref<boolean>(
+  typeof localStorage === 'undefined' || localStorage.getItem(FOLDER_GROUP_STORAGE_KEY) !== '0',
+);
+const connectionFolderMap = ref<Record<string, string>>(loadConnectionFolderMap());
+const connectionRibbonMap = ref<Record<string, string>>(loadConnectionColorRibbonMap());
+const collapsedConnectionFolders = reactive<Record<string, boolean>>({});
+
+watch(
+  () => props.folderRevision,
+  () => {
+    connectionFolderMap.value = loadConnectionFolderMap();
+    connectionRibbonMap.value = loadConnectionColorRibbonMap();
+  },
+);
+
+function toggleFolderGrouping() {
+  folderGroupingEnabled.value = !folderGroupingEnabled.value;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(FOLDER_GROUP_STORAGE_KEY, folderGroupingEnabled.value ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function isConnectionFolderExpanded(projId: string, folderPath: string): boolean {
+  return collapsedConnectionFolders[`${projId}:${folderPath}`] !== true;
+}
+
+function toggleConnectionFolder(projId: string, folderPath: string) {
+  const key = `${projId}:${folderPath}`;
+  collapsedConnectionFolders[key] = !collapsedConnectionFolders[key];
+}
+
+type ProjectTreeRenderEntry =
+  | {
+      kind: 'folder';
+      key: string;
+      path: string;
+      name: string;
+      depth: number;
+      totalCount: number;
+      ribbonColor: string;
+    }
+  | {
+      kind: 'profile';
+      key: string;
+      profile: ConnectionProfile;
+      depth: number;
+      ribbonColor: string;
+    };
+
+function projectTreeEntries(projId: string): ProjectTreeRenderEntry[] {
+  const list = connectionsInProject(projId);
+  if (!folderGroupingEnabled.value) {
+    return list.map((p) => ({
+      kind: 'profile',
+      key: `p:${p.id}`,
+      profile: p,
+      depth: 0,
+      ribbonColor: resolveEnvRibbonColor(p.env, connectionRibbonMap.value[p.id] ?? p.color),
+    }));
+  }
+  const tree = groupProfilesByFolderPath(list, connectionFolderMap.value, connectionRibbonMap.value);
+  const out: ProjectTreeRenderEntry[] = [];
+  function walk(nodes: ConnectionFolderNode[]) {
+    for (const node of nodes) {
+      out.push({
+        kind: 'folder',
+        key: `cf:${projId}:${node.path}`,
+        path: node.path,
+        name: node.name,
+        depth: node.depth,
+        totalCount: node.totalCount,
+        ribbonColor: node.envRibbonColor,
+      });
+      if (isConnectionFolderExpanded(projId, node.path)) {
+        if (node.children.length > 0) walk(node.children);
+        for (const p of node.profiles) {
+          out.push({
+            kind: 'profile',
+            key: `p:${p.id}`,
+            profile: p,
+            depth: node.depth + 1,
+            ribbonColor: tree.ribbonByProfileId[p.id],
+          });
+        }
+      }
+    }
+  }
+  walk(tree.folders);
+  for (const p of tree.rootProfiles) {
+    out.push({
+      kind: 'profile',
+      key: `p:${p.id}`,
+      profile: p,
+      depth: 0,
+      ribbonColor: tree.ribbonByProfileId[p.id],
+    });
+  }
+  return out;
+}
 
 // DataGrip-style Focus Blind-Type Speed Search
 const treeBodyRef = ref<HTMLElement | null>(null);
@@ -1354,6 +1470,23 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         >
           前缀分组
         </button>
+        <button
+          type="button"
+          class="tree-filter-chip"
+          :class="{ active: folderGroupingEnabled }"
+          title="按多级目录路径 (/) 折叠归组数据库连接"
+          @click="toggleFolderGrouping"
+        >
+          目录分组
+        </button>
+        <button
+          type="button"
+          class="tree-filter-chip"
+          title="整理多级连接目录与环境色标，或导出脱敏诊断包"
+          @click="emit('open-folder-organizer')"
+        >
+          分组整理
+        </button>
       </div>
     </div>
 
@@ -1514,10 +1647,32 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
             </button>
           </div>
 
-          <div v-for="p in connectionsInProject(proj.id)" :key="p.id">
+          <template v-for="entry in projectTreeEntries(proj.id)" :key="entry.key">
+            <div
+              v-if="entry.kind === 'folder'"
+              class="tree-row tree-conn-folder-row"
+              :style="{
+                paddingLeft: `${18 + entry.depth * 14}px`,
+                borderLeft: `3px solid ${entry.ribbonColor}`,
+              }"
+              :title="`连接目录：${entry.path}（${entry.totalCount} 个数据源）`"
+              @click="toggleConnectionFolder(proj.id, entry.path)"
+            >
+              <span class="tree-chevron">
+                {{ isConnectionFolderExpanded(proj.id, entry.path) ? '▾' : '›' }}
+              </span>
+              <span class="tree-prefix-badge">DIR</span>
+              <span class="tree-label" style="font-weight: 600">{{ entry.name }}</span>
+              <span class="tree-meta">{{ entry.totalCount }}</span>
+            </div>
+
+          <div v-else v-for="p in [entry.profile]" :key="p.id">
             <div
               class="tree-row"
-              style="padding-left: 18px"
+              :style="{
+                paddingLeft: `${18 + entry.depth * 14}px`,
+                borderLeft: `3px solid ${entry.ribbonColor}`,
+              }"
               :class="{ selected: selectedNodeKey === `p:${p.id}` || activeProfileId === p.id }"
               @click="
                 selectedNodeKey = `p:${p.id}`;
@@ -2481,6 +2636,7 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
               </div>
             </div>
           </div>
+          </template>
         </div>
       </div>
     </div>
@@ -2820,6 +2976,13 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
           @click="emit('select-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
         >
           <span>{{ isRedisProfile(ctxMenu.profile) ? '在右侧查看 Key 属性结构' : ctxMenu.isView ? '在右侧查看视图字段结构' : t('ctxViewStructure') }}</span>
+        </button>
+        <button
+          v-if="!isRedisProfile(ctxMenu.profile)"
+          class="dropdown-item"
+          @click="emit('open-quick-doc', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
+        >
+          <span>快速对象文档 (Ctrl+Q)...</span>
         </button>
         <button
           class="dropdown-item"

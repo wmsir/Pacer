@@ -56,8 +56,13 @@ export interface GlobalKeymapDispatcherDeps {
   visualModifyTableVisible?: Ref<boolean>;
   dataDictionaryVisible?: Ref<boolean>;
   dataSyncReconcilerVisible?: Ref<boolean>;
+  zenithPolicyRlsVisible?: Ref<boolean>;
+  connectionFolderDiagVisible?: Ref<boolean>;
+  sqlOutlineDrawerVisible?: Ref<boolean>;
   // Action callbacks
   openVisualModifyTable?: () => void;
+  toggleSqlOutline?: () => void;
+  openQuickObjectDoc?: () => void;
   setStatus: (msg: string, isError?: boolean) => void;
   t: (key: 'copiedNotice') => string;
   setEditorCollapsed: (collapsed: boolean) => void;
@@ -213,6 +218,22 @@ export function useGlobalKeymapDispatcher(deps: GlobalKeymapDispatcherDeps) {
       e.preventDefault();
       e.stopPropagation();
       deps.openVisualModifyTable?.();
+      return;
+    }
+
+    // SQL AST Structure Outline Drawer (Alt+7)
+    if (e.altKey && !mod && !e.shiftKey && (e.code === 'Digit7' || e.key === '7')) {
+      e.preventDefault();
+      e.stopPropagation();
+      deps.toggleSqlOutline?.();
+      return;
+    }
+
+    // Quick Object Documentation Popup (Ctrl+Q)
+    if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && keyLow === 'q') {
+      e.preventDefault();
+      e.stopPropagation();
+      deps.openQuickObjectDoc?.();
       return;
     }
 
@@ -428,6 +449,12 @@ export function useGlobalKeymapDispatcher(deps: GlobalKeymapDispatcherDeps) {
       deps.tabCtxMenu.visible = false;
       if (deps.inlineAiDiffVisible.value) {
         deps.inlineAiDiffVisible.value = false;
+      } else if (deps.zenithPolicyRlsVisible?.value) {
+        deps.zenithPolicyRlsVisible.value = false;
+      } else if (deps.connectionFolderDiagVisible?.value) {
+        deps.connectionFolderDiagVisible.value = false;
+      } else if (deps.sqlOutlineDrawerVisible?.value) {
+        deps.sqlOutlineDrawerVisible.value = false;
       } else if (deps.competitorMigrationVisible?.value) {
         deps.competitorMigrationVisible.value = false;
       } else if (deps.visualModifyTableVisible?.value) {

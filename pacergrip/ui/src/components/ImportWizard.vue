@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
+  cleanAndPreviewImportData,
   ioCancelJob,
   ioPreviewImport,
   ioStartImport,
   pickWizardImportFile,
   subscribeHostEvent,
   type ColumnMeta,
+  type DirtyImportCleanResultDto,
+  type DirtyImportCleanRulesDto,
   type ImportErrorStrategy,
   type ImportPreview,
   type IoFormat,
@@ -46,6 +49,77 @@ const activeJobId = ref<string | null>(null);
 const progress = ref<IoProgressEvent | null>(null);
 const startingJob = ref(false);
 let unlistenProgress: (() => void) | null = null;
+
+// v0.10.29 Dirty-Data Wrangler state
+const wranglerOpen = ref(false);
+const wranglerBusy = ref(false);
+const wranglerError = ref('');
+const wranglerResult = ref<DirtyImportCleanResultDto | null>(null);
+const useCleanedFileForImport = ref(false);
+const wranglerForm = reactive({
+  trimWhitespace: true,
+  emptyToNull: true,
+  stripCurrencyThousands: true,
+  normalizeIsoDates: true,
+  caseMode: 'none' as 'none' | 'upper' | 'lower',
+  regexPattern: '',
+  regexReplacement: '',
+  regexTargetColumnsText: '',
+  deduplicateColumnsText: '',
+  deduplicateKeep: 'first' as 'first' | 'last',
+});
+
+function buildWranglerRules(): DirtyImportCleanRulesDto {
+  const splitList = (raw: string) =>
+    raw
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  return {
+    trimWhitespace: wranglerForm.trimWhitespace,
+    emptyToNull: wranglerForm.emptyToNull,
+    stripCurrencyThousands: wranglerForm.stripCurrencyThousands,
+    normalizeIsoDates: wranglerForm.normalizeIsoDates,
+    caseMode: wranglerForm.caseMode,
+    regexPattern: wranglerForm.regexPattern.trim() || null,
+    regexReplacement: wranglerForm.regexPattern.trim() ? wranglerForm.regexReplacement : null,
+    regexTargetColumns: splitList(wranglerForm.regexTargetColumnsText),
+    deduplicateColumns: splitList(wranglerForm.deduplicateColumnsText),
+    deduplicateKeep: wranglerForm.deduplicateKeep,
+  };
+}
+
+async function runDirtyDataWrangler(saveCleanedFile = false) {
+  if (!filePath.value) {
+    emit('notify', '请先选择待导入数据文件后再执行脏数据清洗', 'warn');
+    return;
+  }
+  wranglerBusy.value = true;
+  wranglerError.value = '';
+  try {
+    const cleanedTarget = saveCleanedFile
+      ? filePath.value.replace(/(\.[^.\\/]+)?$/, '.cleaned.csv')
+      : null;
+    const res = await cleanAndPreviewImportData({
+      filePath: filePath.value,
+      format: format.value,
+      sheetName: sheetName.value || null,
+      hasHeaders: hasHeaders.value,
+      maxPreviewRows: 30,
+      rules: buildWranglerRules(),
+      applyToFilePath: cleanedTarget,
+    });
+    wranglerResult.value = res;
+    if (res.savedCleanedPath) {
+      useCleanedFileForImport.value = true;
+    }
+    emit('notify', res.summary || `清洗预览完成：${res.stats.inputRows} → ${res.stats.outputRows} 行`, 'info');
+  } catch (err) {
+    wranglerError.value = String(err);
+  } finally {
+    wranglerBusy.value = false;
+  }
+}
 
 function inferFormatFromPath(path: string): IoFormat {
   const lower = path.toLowerCase();
@@ -167,12 +241,16 @@ async function startImport() {
         targetColumn: columnMappings[c.name],
         targetSqlType: typeOverrides[c.name] || c.dialectSqlType,
       }));
+    const effectiveFilePath =
+      useCleanedFileForImport.value && wranglerResult.value?.savedCleanedPath
+        ? wranglerResult.value.savedCleanedPath
+        : filePath.value;
     const jobId = await ioStartImport({
       connectionId: props.connectionId,
       database: props.database || null,
       table: props.tableName,
-      filePath: filePath.value,
-      format: format.value,
+      filePath: effectiveFilePath,
+      format: useCleanedFileForImport.value && wranglerResult.value?.savedCleanedPath ? 'csv' : format.value,
       sheetName: sheetName.value || null,
       hasHeaders: hasHeaders.value,
       mappings,
@@ -308,7 +386,96 @@ function handleDialogClose() {
         </section>
 
         <section class="iw-section">
-          <h2 class="iw-sec-title">2. 首 {{ preview.previewRows.length }} 行数据预览</h2>
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+            <h2 class="iw-sec-title">2. 脏数据清洗预处理 (Dirty-Data Wrangler)</h2>
+            <button
+              type="button"
+              class="iw-btn"
+              :disabled="isRunning"
+              @click="wranglerOpen = !wranglerOpen"
+            >
+              {{ wranglerOpen ? '收起清洗规则' : '配置脏数据清洗规则...' }}
+            </button>
+          </div>
+          <div v-if="wranglerOpen" class="iw-wrangler-box">
+            <div class="iw-wrangler-checks">
+              <label class="iw-check"><input v-model="wranglerForm.trimWhitespace" type="checkbox" /><span>去除首尾空白 (Trim)</span></label>
+              <label class="iw-check"><input v-model="wranglerForm.emptyToNull" type="checkbox" /><span>空串转 NULL</span></label>
+              <label class="iw-check"><input v-model="wranglerForm.stripCurrencyThousands" type="checkbox" /><span>剥离货币符号与千分位 (¥/$,)</span></label>
+              <label class="iw-check"><input v-model="wranglerForm.normalizeIsoDates" type="checkbox" /><span>统一标准化为 ISO 日期</span></label>
+              <label class="iw-check">
+                <span>大小写规范</span>
+                <select v-model="wranglerForm.caseMode" class="iw-select">
+                  <option value="none">保持原样</option>
+                  <option value="upper">全部大写</option>
+                  <option value="lower">全部小写</option>
+                </select>
+              </label>
+            </div>
+            <div class="iw-wrangler-inputs">
+              <input v-model="wranglerForm.regexPattern" class="iw-input mono" placeholder="正则匹配表达式 (可选)" />
+              <input v-model="wranglerForm.regexReplacement" class="iw-input mono" placeholder="正则替换值" />
+              <input v-model="wranglerForm.regexTargetColumnsText" class="iw-input mono" placeholder="正则作用列 (逗号分隔，留空全列)" />
+              <input v-model="wranglerForm.deduplicateColumnsText" class="iw-input mono" placeholder="主键去重列 (逗号分隔，如 id)" />
+              <select v-model="wranglerForm.deduplicateKeep" class="iw-select">
+                <option value="first">去重保留首条</option>
+                <option value="last">去重保留末条</option>
+              </select>
+            </div>
+            <div class="iw-wrangler-actions">
+              <button type="button" class="iw-btn primary" :disabled="wranglerBusy || isRunning" @click="runDirtyDataWrangler(false)">
+                {{ wranglerBusy ? '清洗预览中...' : '运行清洗前后对比预览' }}
+              </button>
+              <button type="button" class="iw-btn" :disabled="wranglerBusy || isRunning" @click="runDirtyDataWrangler(true)">
+                生成清洗后文件并用于导入
+              </button>
+              <label v-if="wranglerResult?.savedCleanedPath" class="iw-check">
+                <input v-model="useCleanedFileForImport" type="checkbox" />
+                <span>导入时使用清洗后文件</span>
+              </label>
+            </div>
+            <div v-if="wranglerError" class="iw-error-box">{{ wranglerError }}</div>
+            <div v-if="wranglerResult" class="iw-wrangler-res">
+              <div class="iw-meta-strip">
+                <span>输入/输出行：<strong>{{ wranglerResult.stats.inputRows }} → {{ wranglerResult.stats.outputRows }}</strong></span>
+                <span>去空白：<strong>{{ wranglerResult.stats.trimmedCells }}</strong></span>
+                <span>转 NULL：<strong>{{ wranglerResult.stats.nullifiedCells }}</strong></span>
+                <span>货币/千分位：<strong>{{ wranglerResult.stats.currencyNormalizedCells }}</strong></span>
+                <span>ISO 日期：<strong>{{ wranglerResult.stats.dateNormalizedCells }}</strong></span>
+                <span>正则替换：<strong>{{ wranglerResult.stats.regexReplacedCells }}</strong></span>
+                <span>主键去重：<strong>{{ wranglerResult.stats.deduplicatedRows }}</strong></span>
+              </div>
+              <div v-if="wranglerResult.afterRows.length > 0" class="iw-table-wrap preview">
+                <table class="iw-table">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th v-for="col in wranglerResult.columns" :key="`w-${col}`">{{ col }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(afterRow, rIdx) in wranglerResult.afterRows.slice(0, 12)" :key="`wr-${rIdx}`">
+                      <td class="mono muted">{{ rIdx + 1 }}</td>
+                      <td v-for="(val, cIdx) in afterRow" :key="`wc-${cIdx}`" class="mono">
+                        <span
+                          v-if="wranglerResult.beforeRows[rIdx] && String(wranglerResult.beforeRows[rIdx][cIdx] ?? '') !== String(val ?? '')"
+                          class="iw-wrangler-diff"
+                          :title="`清洗前: ${String(wranglerResult.beforeRows[rIdx][cIdx] ?? 'NULL')}`"
+                        >
+                          {{ val === null ? 'NULL' : String(val) }}
+                        </span>
+                        <span v-else>{{ val === null ? 'NULL' : String(val) }}</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="iw-section">
+          <h2 class="iw-sec-title">3. 首 {{ preview.previewRows.length }} 行数据预览</h2>
           <div class="iw-table-wrap preview" tabindex="0" role="region" aria-label="前50行预览表">
             <table class="iw-table">
               <thead>
@@ -664,5 +831,43 @@ function handleDialogClose() {
 
 .muted {
   color: var(--text-muted);
+}
+
+.iw-wrangler-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-chrome);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.iw-wrangler-checks,
+.iw-wrangler-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.iw-wrangler-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 6px;
+}
+
+.iw-wrangler-res {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.iw-wrangler-diff {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--dev-bg);
+  color: var(--dev);
+  font-weight: 600;
 }
 </style>

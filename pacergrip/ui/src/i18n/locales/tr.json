@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Sonek SQL Şablon Genişletme",
     "paramProfilesLabel": "Adlandırılmış Parametre Profilleri",
     "logicalShardQueryTitle": "Mantıksal Parça Yayın Sorgusu",
-    "sqlUnitTestSarifTitle": "İşlemsel SQL Birim Testleri ve SARIF Raporu"
+    "sqlUnitTestSarifTitle": "İşlemsel SQL Birim Testleri ve SARIF Raporu",
+    "transposedMatrixTitle": "Transpoze Matris ve Çoklu Kayıt Farkı",
+    "customDataExtractorsTitle": "12 Özel Veri Çıkarıcı",
+    "jsonTreeSurgicalEditorTitle": "JSON Ağacı ve Nokta Atışı Yol Yaması",
+    "liveTableTailTitle": "Canlı Tablo Değişiklik Akışı İzleyici",
+    "sqlOutlineTitle": "SQL Yapı Anahattı (Alt+7)",
+    "quickObjectDocTitle": "Hızlı Nesne Dokümantasyonu ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Açık İşlem Koruması ve Otomatik Geri Alma",
+    "planRegressionHintTitle": "Sorgu Planı Gerileme ve Hint Sabitleme",
+    "policyAsCodeDslTitle": "Kod Olarak İlke Özel SQL Denetim DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL Satır Düzeyi Güvenlik (RLS) Kum Havuzu",
+    "connectionFolderOrganizerTitle": "Çok Düzeyli Bağlantı Klasör Grupları",
+    "redactedDiagBundleTitle": "Maskelenmiş Tanılama Paketi (.pacer-diag)",
+    "dirtyDataWranglerTitle": "İçe Aktarım Kirli Veri Temizleyici",
+    "erModelSnapshotsTitle": "ER Model Anlık Görüntüleri ve Çift Yönlü Eşitleme"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## İşlevler / Yordamlar / Tetikleyiciler",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Sabit Toplam Çubuğu ve Sanal Formül Sütunları",
     "空间图层": "Etkileşimli Mekânsal CBS Katman Denetçisi",
     "参数方案": "Adlandırılmış Parametre Profilleri",
-    "逻辑分片直查": "Mantıksal Parça Yayın Sorgusu"
+    "逻辑分片直查": "Mantıksal Parça Yayın Sorgusu",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

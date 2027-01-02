@@ -228,7 +228,21 @@
     "postfixCompletionHint": "ポストフィックスSQL展開",
     "paramProfilesLabel": "名前付きパラメータプロファイル",
     "logicalShardQueryTitle": "論理シャード一括ブロードキャスト検索",
-    "sqlUnitTestSarifTitle": "トランザクション単体テスト＆SARIFレポート"
+    "sqlUnitTestSarifTitle": "トランザクション単体テスト＆SARIFレポート",
+    "transposedMatrixTitle": "行列転置マトリクスと複数レコード差分",
+    "customDataExtractorsTitle": "12種類のカスタムデータ抽出器",
+    "jsonTreeSurgicalEditorTitle": "JSONツリー編集と精密パス更新",
+    "liveTableTailTitle": "ライブテーブル変更ストリーム追跡",
+    "sqlOutlineTitle": "SQL構造アウトライン (Alt+7)",
+    "quickObjectDocTitle": "クイックオブジェクト参照 ({mod}+Q)",
+    "uncommittedTxGuardTitle": "未コミット取引保護と自動ロールバック",
+    "planRegressionHintTitle": "実行計画劣化監視とHint固定",
+    "policyAsCodeDslTitle": "カスタムSQL監査ポリシーDSL",
+    "pgRlsSimulatorTitle": "PostgreSQL行レベルセキュリティ検証",
+    "connectionFolderOrganizerTitle": "多階層接続フォルダグループ管理",
+    "redactedDiagBundleTitle": "秘匿化済み診断バンドル (.pacer-diag)",
+    "dirtyDataWranglerTitle": "インポート前データクレンジング",
+    "erModelSnapshotsTitle": "ERモデル版スナップショットと双方向同期"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 関数 / ストアドプロシージャ / トリガー",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "固定集計フッター＆仮想計算カラム",
     "空间图层": "インタラクティブ空間GISレイヤー検査",
     "参数方案": "名前付きパラメータプロファイル",
-    "逻辑分片直查": "論理シャード一括ブロードキャスト検索"
+    "逻辑分片直查": "論理シャード一括ブロードキャスト検索",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

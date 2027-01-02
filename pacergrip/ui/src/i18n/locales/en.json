@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Postfix SQL Template Expansion",
     "paramProfilesLabel": "Named Parameter Profiles",
     "logicalShardQueryTitle": "Logical Shard Broadcast Query",
-    "sqlUnitTestSarifTitle": "Transactional SQL Unit Tests & SARIF Report"
+    "sqlUnitTestSarifTitle": "Transactional SQL Unit Tests & SARIF Report",
+    "transposedMatrixTitle": "Transposed Matrix & Multi-Record Diff",
+    "customDataExtractorsTitle": "12 Custom Data Extractors",
+    "jsonTreeSurgicalEditorTitle": "JSON Tree & Surgical Path Patch",
+    "liveTableTailTitle": "Live Table Tail Stream Watcher",
+    "sqlOutlineTitle": "SQL Structure Outline (Alt+7)",
+    "quickObjectDocTitle": "Quick Object Documentation ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Uncommitted Transaction Guard & Auto-Rollback",
+    "planRegressionHintTitle": "Query Plan Regression & Hint Pinning",
+    "policyAsCodeDslTitle": "Policy-as-Code Custom SQL Audit DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL Row-Level Security Sandbox",
+    "connectionFolderOrganizerTitle": "Multi-Level Connection Folder Groups",
+    "redactedDiagBundleTitle": "Redacted Diagnostic Bundle (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Dirty-Data Import Wrangler",
+    "erModelSnapshotsTitle": "Model-First ER Snapshots & Two-Way Sync"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functions / Procedures / Triggers",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Totals & Formulas",
     "空间图层": "GIS Layer",
     "参数方案": "Parameter Profiles",
-    "逻辑分片直查": "Logical Shard Query"
+    "逻辑分片直查": "Logical Shard Query",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

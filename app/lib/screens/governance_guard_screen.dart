@@ -4,15 +4,20 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../l10n/app_localizations.dart';
 import '../models/db_instance_model.dart';
+import '../models/governance_mobile_models.dart';
 import '../services/api_service.dart';
 import '../services/cluster_service.dart';
 import '../services/offline_push_gateway_service.dart';
 import '../theme/pacer_theme.dart';
 import '../widgets/governance/ash_wait_triage_card.dart';
+import '../widgets/governance/change_calendar_conflict_card.dart';
 import '../widgets/governance/compliance_param_push_cards.dart';
 import '../widgets/governance/data_api_watchlist_card.dart';
 import '../widgets/governance/emergency_lookup_card.dart';
+import '../widgets/governance/gov_approvals_and_ai_sections.dart';
+import '../widgets/governance/jit_ephemeral_access_card.dart';
 import '../widgets/governance/ops_lineage_cards.dart';
+import '../widgets/governance/replication_topology_lag_card.dart';
 import '../widgets/governance/shard_wave_control_card.dart';
 import '../widgets/step_up_mfa_dialog.dart';
 
@@ -106,6 +111,32 @@ typedef GovShardWaveController = Future<ShardWaveControlResult> Function({
 typedef GovDataApisLoader = Future<List<PublishedDataApiWatchItem>> Function({
   int? instanceId,
 });
+typedef GovJitGrantsLoader = Future<List<JitEphemeralGrantItem>> Function({
+  String? status,
+  int? instanceId,
+});
+typedef GovJitGrantApprover = Future<JitEphemeralGrantItem> Function(
+  int grantId, {
+  String? comment,
+});
+typedef GovJitGrantRejector = Future<JitEphemeralGrantItem> Function(
+  int grantId, {
+  String? comment,
+});
+typedef GovJitGrantRevoker = Future<JitEphemeralGrantItem> Function(
+  int grantId, {
+  String? reason,
+});
+typedef GovJitTranscriptLoader = Future<List<JitTranscriptEntry>> Function(
+  int grantId,
+);
+typedef GovChangeCalendarLoader = Future<ChangeCalendarSummary> Function({
+  String? startDate,
+  String? endDate,
+  int? instanceId,
+});
+typedef GovReplicationTopologyLoader = Future<ReplicationTopologySummary>
+    Function({int? instanceId});
 
 /// 4 合 1 移动端治理与应急台：
 /// - Tab 1: 授权与导出审批（临时库表查询权限 + 异步数据导出工单）
@@ -144,6 +175,13 @@ class GovernanceGuardScreen extends StatefulWidget {
   final GovDataApisLoader? dataApisLoader;
   final DataApiQuickQuerier? dataApiQuickQuerier;
   final OfflinePushGatewayService? pushGatewayService;
+  final GovJitGrantsLoader? jitGrantsLoader;
+  final GovJitGrantApprover? jitGrantApprover;
+  final GovJitGrantRejector? jitGrantRejector;
+  final GovJitGrantRevoker? jitGrantRevoker;
+  final GovJitTranscriptLoader? jitTranscriptLoader;
+  final GovChangeCalendarLoader? changeCalendarLoader;
+  final GovReplicationTopologyLoader? replicationTopologyLoader;
 
   const GovernanceGuardScreen({
     super.key,
@@ -178,6 +216,13 @@ class GovernanceGuardScreen extends StatefulWidget {
     this.dataApisLoader,
     this.dataApiQuickQuerier,
     this.pushGatewayService,
+    this.jitGrantsLoader,
+    this.jitGrantApprover,
+    this.jitGrantRejector,
+    this.jitGrantRevoker,
+    this.jitTranscriptLoader,
+    this.changeCalendarLoader,
+    this.replicationTopologyLoader,
   });
 
   @override
@@ -196,13 +241,18 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   List<String> _databases = [];
   List<String> _tables = [];
 
-  // Tab 1: 授权与导出审批
+  // Tab 1: 授权、导出审批与 JIT 零常设特权
   List<QueryAccessApprovalItem> _queryAccessItems = [];
   List<DataExportApprovalItem> _dataExportItems = [];
   bool _loadingApprovals = false;
   String? _approvalsError;
   String _approvalFilter = 'PENDING';
   final Set<String> _submittingApprovalKeys = {};
+  List<JitEphemeralGrantItem> _jitGrants = [];
+  bool _loadingJitGrants = false;
+  String? _jitGrantsError;
+  final Map<int, List<JitTranscriptEntry>> _jitTranscripts = {};
+  final Set<int> _loadingJitTranscriptIds = {};
 
   // Tab 2: 受控脱敏应急点查
   bool _structuredMode = true;
@@ -241,6 +291,13 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   bool _loadingShardGroups = false;
   String? _shardGroupsError;
   final Set<String> _controllingShardWaveKeys = {};
+
+  ReplicationTopologySummary? _replTopology;
+  bool _loadingReplTopology = false;
+  String? _replTopologyError;
+  ChangeCalendarSummary? _changeCalendar;
+  bool _loadingChangeCalendar = false;
+  String? _changeCalendarError;
 
   // Tab 4: CDC · 运营零 SQL 卡片 · AI 根因 · 数据服务看板 · 锁屏离线推送网关
   List<MobileCdcPipelineItem> _cdcPipelines = [];
@@ -321,10 +378,13 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     await _loadInstances();
     final tasks = <Future<void>>[
       _loadApprovals(),
+      _loadJitGrants(),
       _loadInspectionAndDrift(),
       _loadDbParamSnapshots(),
       _loadAshTimeline(),
       _loadShardGroups(),
+      _loadReplicationTopology(),
+      _loadChangeCalendar(),
     ];
     if (widget.initialTabIndex == 3 ||
         widget.cdcPipelinesLoader != null ||
@@ -1053,10 +1113,177 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     }
   }
 
+  Future<void> _loadJitGrants({bool manual = false}) async {
+    if (!manual &&
+        widget.jitGrantsLoader == null &&
+        (ApiService().isSandboxDemoMode ||
+            widget.queryAccessLoader != null ||
+            widget.inspectionReportsLoader != null)) {
+      return;
+    }
+    setState(() {
+      _loadingJitGrants = true;
+      _jitGrantsError = null;
+    });
+    try {
+      final loader = widget.jitGrantsLoader ??
+          ({String? status, int? instanceId}) => ApiService().fetchJitGrants(
+                status: status,
+                instanceId: instanceId,
+              );
+      final list = await loader();
+      if (!mounted) return;
+      setState(() {
+        _jitGrants = list;
+        _loadingJitGrants = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingJitGrants = false;
+        _jitGrantsError = '加载 JIT 临时特权授权失败：$e';
+      });
+    }
+  }
+
+  Future<void> _handleJitAction(
+    JitEphemeralGrantItem grant,
+    String action,
+  ) async {
+    final busyKey = 'jit_${grant.id}_$action';
+    if (_submittingApprovalKeys.contains(busyKey)) return;
+    setState(() => _submittingApprovalKeys.add(busyKey));
+    try {
+      late final JitEphemeralGrantItem updated;
+      if (action == 'APPROVE') {
+        final fn = widget.jitGrantApprover ?? ApiService().approveJitGrant;
+        updated = await fn(grant.id, comment: '移动端值班一键批准');
+      } else if (action == 'REJECT') {
+        final fn = widget.jitGrantRejector ?? ApiService().rejectJitGrant;
+        updated = await fn(grant.id, comment: '移动端值班驳回');
+      } else {
+        final fn = widget.jitGrantRevoker ?? ApiService().revokeJitGrantNow;
+        updated = await fn(grant.id, reason: '移动端值班一键紧急熔断吊销');
+      }
+      if (!mounted) return;
+      setState(() {
+        _jitGrants =
+            _jitGrants.map((g) => g.id == grant.id ? updated : g).toList();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            action == 'REVOKE'
+                ? appTr('govJitRevokedToast', {'id': '${grant.id}'})
+                : (action == 'APPROVE'
+                    ? '已批准 JIT 临时特权 #${grant.id}'
+                    : '已驳回 JIT 临时特权 #${grant.id}'),
+          ),
+          backgroundColor:
+              action == 'APPROVE' ? PacerTheme.riskLow : PacerTheme.riskHigh,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('JIT 临时特权操作失败：$e'),
+          backgroundColor: PacerTheme.riskHigh,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _submittingApprovalKeys.remove(busyKey));
+    }
+  }
+
+  Future<void> _handleLoadJitTranscript(JitEphemeralGrantItem grant) async {
+    if (_loadingJitTranscriptIds.contains(grant.id)) return;
+    setState(() => _loadingJitTranscriptIds.add(grant.id));
+    try {
+      final loader =
+          widget.jitTranscriptLoader ?? ApiService().fetchJitTranscript;
+      final entries = await loader(grant.id);
+      if (!mounted) return;
+      setState(() {
+        _jitTranscripts[grant.id] = entries;
+      });
+    } catch (_) {
+      // Keep existing inline transcript entries if fetch fails
+    } finally {
+      if (mounted) setState(() => _loadingJitTranscriptIds.remove(grant.id));
+    }
+  }
+
+  Future<void> _loadReplicationTopology({bool manual = false}) async {
+    if (!manual &&
+        widget.replicationTopologyLoader == null &&
+        (ApiService().isSandboxDemoMode ||
+            widget.inspectionReportsLoader != null ||
+            widget.queryAccessLoader != null)) {
+      return;
+    }
+    setState(() {
+      _loadingReplTopology = true;
+      _replTopologyError = null;
+    });
+    try {
+      final loader = widget.replicationTopologyLoader ??
+          ({int? instanceId}) =>
+              ApiService().fetchReplicationTopology(instanceId: instanceId);
+      final topo = await loader(instanceId: _selectedInstanceId);
+      if (!mounted) return;
+      setState(() {
+        _replTopology = topo;
+        _loadingReplTopology = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingReplTopology = false;
+        _replTopologyError = '探测主从复制拓扑失败：$e';
+      });
+    }
+  }
+
+  Future<void> _loadChangeCalendar({bool manual = false}) async {
+    if (!manual &&
+        widget.changeCalendarLoader == null &&
+        (ApiService().isSandboxDemoMode ||
+            widget.inspectionReportsLoader != null ||
+            widget.queryAccessLoader != null)) {
+      return;
+    }
+    setState(() {
+      _loadingChangeCalendar = true;
+      _changeCalendarError = null;
+    });
+    try {
+      final loader = widget.changeCalendarLoader ??
+          ({String? startDate, String? endDate, int? instanceId}) =>
+              ApiService().fetchChangeCalendar(
+                startDate: startDate,
+                endDate: endDate,
+                instanceId: instanceId,
+              );
+      final cal = await loader(instanceId: _selectedInstanceId);
+      if (!mounted) return;
+      setState(() {
+        _changeCalendar = cal;
+        _loadingChangeCalendar = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingChangeCalendar = false;
+        _changeCalendarError = '加载变更日历与冲突雷达失败：$e';
+      });
+    }
+  }
+
   Future<void> _refreshCurrentTab() async {
     switch (_tabController.index) {
       case 0:
-        await _loadApprovals();
+        await Future.wait([_loadApprovals(), _loadJitGrants(manual: true)]);
         break;
       case 1:
         if (_selectedInstanceId != null) {
@@ -1071,6 +1298,8 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
           _loadDbParamSnapshots(),
           _loadAshTimeline(),
           _loadShardGroups(),
+          _loadReplicationTopology(manual: true),
+          _loadChangeCalendar(manual: true),
         ]);
         break;
       default:
@@ -1330,6 +1559,9 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   int get _pendingDataExportCount =>
       _dataExportItems.where((x) => x.isPending).length;
 
+  int get _pendingJitGrantsCount =>
+      _jitGrants.where((g) => g.isPending).length;
+
   int get _unauthorizedDriftCount =>
       _driftRecords.where((d) => d.isOutOfBandUnauthorized).length;
 
@@ -1344,7 +1576,9 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
         isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
     final subtleText =
         isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
-    final totalPending = _pendingQueryAccessCount + _pendingDataExportCount;
+    final totalPending = _pendingQueryAccessCount +
+        _pendingDataExportCount +
+        _pendingJitGrantsCount;
 
     return Scaffold(
       appBar: AppBar(
@@ -1422,150 +1656,41 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     Color subtleText,
     Color borderColor,
   ) {
-    final showQa = _approvalFilter != 'DATA_EXPORT';
-    final showDe = _approvalFilter != 'QUERY_ACCESS';
-    final onlyPending = _approvalFilter == 'PENDING';
-
-    final visibleQa = showQa
-        ? _queryAccessItems.where((x) => !onlyPending || x.isPending).toList()
-        : const <QueryAccessApprovalItem>[];
-    final visibleDe = showDe
-        ? _dataExportItems.where((x) => !onlyPending || x.isPending).toList()
-        : const <DataExportApprovalItem>[];
-
     return RefreshIndicator(
-      onRefresh: _loadApprovals,
+      onRefresh: () => Future.wait([
+        _loadApprovals(),
+        _loadJitGrants(manual: true),
+      ]),
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: [
-          Row(
-            children: [
-              GovUiHelpers.metricPill(
-                '待审查询授权',
-                '$_pendingQueryAccessCount',
-                PacerTheme.primaryBlue,
-                isDark,
-              ),
-              const SizedBox(width: 8),
-              GovUiHelpers.metricPill(
-                '待审数据导出',
-                '$_pendingDataExportCount',
-                PacerTheme.riskMedium,
-                isDark,
-              ),
-              const SizedBox(width: 8),
-              GovUiHelpers.metricPill(
-                '总待办审批',
-                '${_pendingQueryAccessCount + _pendingDataExportCount}',
-                (_pendingQueryAccessCount + _pendingDataExportCount) > 0
-                    ? PacerTheme.riskHigh
-                    : PacerTheme.riskLow,
-                isDark,
-              ),
-            ],
+          GovApprovalsSummaryAndList(
+            queryAccessItems: _queryAccessItems,
+            dataExportItems: _dataExportItems,
+            loading: _loadingApprovals,
+            errorMessage: _approvalsError,
+            filter: _approvalFilter,
+            submittingKeys: _submittingApprovalKeys,
+            onRetry: _loadApprovals,
+            onFilterChanged: (next) => setState(() => _approvalFilter = next),
+            onQueryAccessAction: _handleQueryAccessAction,
+            onDataExportAction: _handleDataExportAction,
           ),
-          const SizedBox(height: 12),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                ChoiceChip(
-                  label: Text(
-                    '仅待审批 (${_pendingQueryAccessCount + _pendingDataExportCount})',
-                  ),
-                  selected: _approvalFilter == 'PENDING',
-                  onSelected: (_) => setState(() => _approvalFilter = 'PENDING'),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text(
-                    '全部 (${_queryAccessItems.length + _dataExportItems.length})',
-                  ),
-                  selected: _approvalFilter == 'ALL',
-                  onSelected: (_) => setState(() => _approvalFilter = 'ALL'),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text('查询授权 (${_queryAccessItems.length})'),
-                  selected: _approvalFilter == 'QUERY_ACCESS',
-                  onSelected: (_) =>
-                      setState(() => _approvalFilter = 'QUERY_ACCESS'),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: Text('导出工单 (${_dataExportItems.length})'),
-                  selected: _approvalFilter == 'DATA_EXPORT',
-                  onSelected: (_) =>
-                      setState(() => _approvalFilter = 'DATA_EXPORT'),
-                ),
-              ],
-            ),
+          const SizedBox(height: 16),
+          JitEphemeralAccessCard(
+            grants: _jitGrants,
+            loading: _loadingJitGrants,
+            errorMessage: _jitGrantsError,
+            busyActionKeys: _submittingApprovalKeys,
+            loadedTranscripts: _jitTranscripts,
+            loadingTranscriptIds: _loadingJitTranscriptIds,
+            onRefresh: () => _loadJitGrants(manual: true),
+            onApprove: (g) => _handleJitAction(g, 'APPROVE'),
+            onReject: (g) => _handleJitAction(g, 'REJECT'),
+            onRevokeNow: (g) => _handleJitAction(g, 'REVOKE'),
+            onLoadTranscript: _handleLoadJitTranscript,
           ),
-          const SizedBox(height: 14),
-          if (_loadingApprovals)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 48),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_approvalsError != null)
-            GovUiHelpers.errorBox(
-              _approvalsError!,
-              onRetry: _loadApprovals,
-              isDark: isDark,
-            )
-          else if (visibleQa.isEmpty && visibleDe.isEmpty)
-            GovUiHelpers.emptyBox(
-              context,
-              icon: Icons.verified_outlined,
-              title: '当前无匹配的查询授权或导出审批单',
-              subtitle: '下拉刷新可实时同步最新待审批任务',
-              borderColor: borderColor,
-              subtleText: subtleText,
-            )
-          else ...[
-            if (visibleQa.isNotEmpty) ...[
-              GovUiHelpers.sectionHeader(
-                context,
-                icon: Icons.vpn_key_outlined,
-                title: appTr('govQueryAccessSection'),
-                count: visibleQa.length,
-                color: PacerTheme.primaryBlue,
-              ),
-              const SizedBox(height: 8),
-              ...visibleQa.map(
-                (item) => GovQueryAccessApprovalCard(
-                  item: item,
-                  busy: _submittingApprovalKeys.contains('qa_${item.id}'),
-                  onApprove: () =>
-                      _handleQueryAccessAction(item, approve: true),
-                  onReject: () =>
-                      _handleQueryAccessAction(item, approve: false),
-                ),
-              ),
-              const SizedBox(height: 8),
-            ],
-            if (visibleDe.isNotEmpty) ...[
-              GovUiHelpers.sectionHeader(
-                context,
-                icon: Icons.file_download_outlined,
-                title: appTr('govDataExportSection'),
-                count: visibleDe.length,
-                color: PacerTheme.riskMedium,
-              ),
-              const SizedBox(height: 8),
-              ...visibleDe.map(
-                (item) => GovDataExportApprovalCard(
-                  item: item,
-                  busy: _submittingApprovalKeys.contains('de_${item.id}'),
-                  onApprove: () =>
-                      _handleDataExportAction(item, approve: true),
-                  onReject: () =>
-                      _handleDataExportAction(item, approve: false),
-                ),
-              ),
-            ],
-          ],
         ],
       ),
     );
@@ -1637,9 +1762,6 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     Color subtleText,
     Color borderColor,
   ) {
-    final visibleDrifts = _onlyUnauthorizedDrift
-        ? _driftRecords.where((d) => d.isOutOfBandUnauthorized).toList()
-        : _driftRecords;
     final authorizedCount =
         _driftRecords.where((d) => d.isAuthorizedTicket).length;
 
@@ -1650,6 +1772,8 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
           _loadDbParamSnapshots(),
           _loadAshTimeline(),
           _loadShardGroups(),
+          _loadReplicationTopology(manual: true),
+          _loadChangeCalendar(manual: true),
         ]);
       },
       child: ListView(
@@ -1674,6 +1798,8 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
                       setState(() => _selectedInstanceId = newId);
                       _loadAshTimeline();
                       _loadDbParamSnapshots();
+                      _loadReplicationTopology();
+                      _loadChangeCalendar();
                     },
                   ),
                   const SizedBox(height: 10),
@@ -1734,80 +1860,18 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
             ],
           ),
           const SizedBox(height: 14),
-          if (_loadingHealthAndDrift)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 48),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_healthError != null)
-            GovUiHelpers.errorBox(
-              _healthError!,
-              onRetry: _loadInspectionAndDrift,
-              isDark: isDark,
-            )
-          else ...[
-            Row(
-              children: [
-                Expanded(
-                  child: GovUiHelpers.sectionHeader(
-                    context,
-                    icon: Icons.warning_amber_rounded,
-                    title: appTr('govDriftAlerts'),
-                    count: visibleDrifts.length,
-                    color: PacerTheme.riskHigh,
-                  ),
-                ),
-                ChoiceChip(
-                  key: const Key('gov_drift_filter_unauthorized'),
-                  label: const Text(
-                    '仅看计划外高危',
-                    style: TextStyle(fontSize: 11.5),
-                  ),
-                  visualDensity: VisualDensity.compact,
-                  selected: _onlyUnauthorizedDrift,
-                  onSelected: (selected) =>
-                      setState(() => _onlyUnauthorizedDrift = selected),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            if (visibleDrifts.isEmpty)
-              GovUiHelpers.emptyBox(
-                context,
-                icon: Icons.verified_user_outlined,
-                title: _onlyUnauthorizedDrift
-                    ? '当前无计划外未授权结构漂移告警'
-                    : '暂无结构漂移巡检记录',
-                subtitle: '持续监听纳管库表结构基线变化',
-                borderColor: borderColor,
-                subtleText: subtleText,
-              )
-            else
-              ...visibleDrifts.map(
-                (item) => GovDriftAlertCard(item: item, onCopyText: _copyText),
-              ),
-            const SizedBox(height: 16),
-            GovUiHelpers.sectionHeader(
-              context,
-              icon: Icons.monitor_heart_outlined,
-              title: appTr('govInspectionReports'),
-              count: _inspectionReports.length,
-              color: PacerTheme.primaryBlue,
-            ),
-            const SizedBox(height: 8),
-            if (_inspectionReports.isEmpty)
-              GovUiHelpers.emptyBox(
-                context,
-                icon: Icons.assessment_outlined,
-                title: '暂无实例健康巡检报告',
-                subtitle: '选择上方纳管实例并点击「触发实时巡检」生成健康评分',
-                borderColor: borderColor,
-                subtleText: subtleText,
-              )
-            else
-              ..._inspectionReports.map(
-                (report) => GovInspectionReportCard(report: report),
-              ),
+          GovDriftAndInspectionSection(
+            driftRecords: _driftRecords,
+            inspectionReports: _inspectionReports,
+            loading: _loadingHealthAndDrift,
+            errorMessage: _healthError,
+            onlyUnauthorizedDrift: _onlyUnauthorizedDrift,
+            onRetry: _loadInspectionAndDrift,
+            onToggleUnauthorized: (selected) =>
+                setState(() => _onlyUnauthorizedDrift = selected),
+            onCopyText: _copyText,
+          ),
+          if (!_loadingHealthAndDrift && _healthError == null) ...[
             const SizedBox(height: 16),
             GovDbParamDriftSection(
               selectedInstanceId: _selectedInstanceId,
@@ -1840,6 +1904,20 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
               onRefresh: _loadShardGroups,
               onControlWave: _handleControlShardWave,
             ),
+            const SizedBox(height: 16),
+            ReplicationTopologyLagCard(
+              topology: _replTopology,
+              loading: _loadingReplTopology,
+              errorMessage: _replTopologyError,
+              onRefresh: () => _loadReplicationTopology(manual: true),
+            ),
+            const SizedBox(height: 16),
+            ChangeCalendarConflictCard(
+              calendar: _changeCalendar,
+              loading: _loadingChangeCalendar,
+              errorMessage: _changeCalendarError,
+              onRefresh: () => _loadChangeCalendar(manual: true),
+            ),
           ],
         ],
       ),
@@ -1852,11 +1930,6 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     Color subtleText,
     Color borderColor,
   ) {
-    final cs = Theme.of(context).colorScheme;
-    final visiblePipelines = _onlyCdcAlerts
-        ? _cdcPipelines.where((p) => p.hasAlert).toList()
-        : _cdcPipelines;
-
     return RefreshIndicator(
       onRefresh: () async {
         await Future.wait([_loadOpsAndCdc(), _loadDataApiWatchlist()]);
@@ -1865,199 +1938,33 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: [
-          Row(
-            children: [
-              GovUiHelpers.metricPill(
-                'CDC 延迟告警',
-                '$_cdcAlertCount',
-                _cdcAlertCount > 0 ? PacerTheme.riskHigh : PacerTheme.riskLow,
-                isDark,
-              ),
-              const SizedBox(width: 8),
-              GovUiHelpers.metricPill(
-                '同步链路数',
-                '${_cdcPipelines.length}',
-                PacerTheme.primaryBlue,
-                isDark,
-              ),
-              const SizedBox(width: 8),
-              GovUiHelpers.metricPill(
-                '零 SQL 卡片',
-                '${_opsActionCards.length}',
-                PacerTheme.accentCyan,
-                isDark,
-              ),
-            ],
+          GovCdcAndOpsCardsSection(
+            cdcPipelines: _cdcPipelines,
+            opsActionCards: _opsActionCards,
+            loading: _loadingOpsAndCdc,
+            errorMessage: _opsAndCdcError,
+            onlyCdcAlerts: _onlyCdcAlerts,
+            lastOpsCardResult: _lastOpsCardResult,
+            lastOpsCardTitle: _lastOpsCardTitle,
+            onRetry: _loadOpsAndCdc,
+            onToggleCdcAlerts: (v) => setState(() => _onlyCdcAlerts = v),
+            onRunCard: _handleRunOpsActionCard,
           ),
-          const SizedBox(height: 14),
-          if (_loadingOpsAndCdc)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 32),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (_opsAndCdcError != null)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 14),
-              child: GovUiHelpers.errorBox(
-                _opsAndCdcError!,
-                onRetry: _loadOpsAndCdc,
-                isDark: isDark,
-              ),
-            )
-          else ...[
-            Row(
-              children: [
-                Expanded(
-                  child: GovUiHelpers.sectionHeader(
-                    context,
-                    icon: Icons.sync_problem_outlined,
-                    title: appTr('govCdcSectionTitle'),
-                    count: visiblePipelines.length,
-                    color: _cdcAlertCount > 0
-                        ? PacerTheme.riskHigh
-                        : PacerTheme.primaryBlue,
-                  ),
-                ),
-                ChoiceChip(
-                  key: const Key('gov_cdc_filter_alerts'),
-                  label: Text(
-                    appTr('govCdcOnlyAlerts'),
-                    style: const TextStyle(fontSize: 11.5),
-                  ),
-                  visualDensity: VisualDensity.compact,
-                  selected: _onlyCdcAlerts,
-                  onSelected: (v) => setState(() => _onlyCdcAlerts = v),
-                ),
-              ],
+          GovAiRcaInputAndResultSection(
+            instanceDropdown: _buildInstanceDropdown(
+              key: const Key('gov_ai_rca_instance_selector'),
+              subtleText: subtleText,
+              onSelected: (newId) =>
+                  setState(() => _selectedInstanceId = newId),
             ),
-            const SizedBox(height: 8),
-            if (visiblePipelines.isEmpty)
-              GovUiHelpers.emptyBox(
-                context,
-                icon: Icons.sync_alt_outlined,
-                title: appTr('govCdcEmpty'),
-                subtitle: '下拉刷新同步实时 CDC 链路位点与延迟指标',
-                borderColor: borderColor,
-                subtleText: subtleText,
-              )
-            else
-              ...visiblePipelines.map((pipe) => GovCdcPipelineCard(pipe: pipe)),
-            const SizedBox(height: 16),
-            GovUiHelpers.sectionHeader(
-              context,
-              icon: Icons.bolt_outlined,
-              title: appTr('govOpsCardsSectionTitle'),
-              count: _opsActionCards.length,
-              color: PacerTheme.accentCyan,
-            ),
-            const SizedBox(height: 8),
-            if (_opsActionCards.isEmpty)
-              GovUiHelpers.emptyBox(
-                context,
-                icon: Icons.view_carousel_outlined,
-                title: appTr('govOpsCardsEmpty'),
-                subtitle: '管理员配置参数化运营卡片后，可在此零 SQL 一键填参执行',
-                borderColor: borderColor,
-                subtleText: subtleText,
-              )
-            else
-              ..._opsActionCards.map(
-                (card) => GovOpsActionCardTile(
-                  card: card,
-                  onRun: () => _handleRunOpsActionCard(card),
-                ),
-              ),
-            if (_lastOpsCardResult != null) ...[
-              const SizedBox(height: 8),
-              GovOpsCardResultPanel(
-                title: _lastOpsCardTitle ?? '快捷卡片结果',
-                result: _lastOpsCardResult!,
-              ),
-            ],
-            const SizedBox(height: 16),
-          ],
-          GovUiHelpers.sectionHeader(
-            context,
-            icon: Icons.psychology_alt_outlined,
-            title: appTr('govAiRcaSectionTitle'),
-            count: _aiRcaSummary == null ? 0 : _aiRcaSummary!.rootCauses.length,
-            color: PacerTheme.primaryBlue,
+            inputController: _aiRcaInputCtrl,
+            selectedInstanceId: _selectedInstanceId,
+            running: _runningAiRca,
+            errorMessage: _aiRcaError,
+            summary: _aiRcaSummary,
+            onRun: _handleRunAiRca,
+            onCopyText: _copyText,
           ),
-          const SizedBox(height: 8),
-          Card(
-            elevation: 0,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(color: borderColor),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _buildInstanceDropdown(
-                    key: const Key('gov_ai_rca_instance_selector'),
-                    subtleText: subtleText,
-                    onSelected: (newId) =>
-                        setState(() => _selectedInstanceId = newId),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    key: const Key('gov_ai_rca_input'),
-                    controller: _aiRcaInputCtrl,
-                    maxLines: 3,
-                    style: TextStyle(fontSize: 12.5, color: cs.onSurface),
-                    decoration: InputDecoration(
-                      labelText: appTr('govAiRcaSectionTitle'),
-                      hintText: appTr('govAiRcaInputHint'),
-                      hintStyle: const TextStyle(fontSize: 12),
-                      border: const OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      key: const Key('gov_ai_rca_run_btn'),
-                      onPressed:
-                          (_selectedInstanceId == null || _runningAiRca)
-                              ? null
-                              : _handleRunAiRca,
-                      icon: _runningAiRca
-                          ? const SizedBox(
-                              width: 15,
-                              height: 15,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.auto_awesome, size: 18),
-                      label: Text(
-                        _runningAiRca
-                            ? '正在采集只读取证链路并生成根因摘要...'
-                            : appTr('govAiRcaRun'),
-                      ),
-                    ),
-                  ),
-                  if (_aiRcaError != null) ...[
-                    const SizedBox(height: 10),
-                    Text(
-                      _aiRcaError!,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: PacerTheme.riskHigh,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          if (_aiRcaSummary != null) ...[
-            const SizedBox(height: 12),
-            GovAiRcaSummaryCard(rca: _aiRcaSummary!, onCopyText: _copyText),
-          ],
           const SizedBox(height: 16),
           GovOfflinePushGatewaySection(
             pushService: _pushService,

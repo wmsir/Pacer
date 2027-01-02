@@ -228,7 +228,21 @@
     "postfixCompletionHint": "後綴縮寫範本展開",
     "paramProfilesLabel": "命名參數設定集",
     "logicalShardQueryTitle": "多庫邏輯分片廣播查詢",
-    "sqlUnitTestSarifTitle": "交易沙盒單元測試與 SARIF 審查報告"
+    "sqlUnitTestSarifTitle": "交易沙盒單元測試與 SARIF 審查報告",
+    "transposedMatrixTitle": "欄列轉置矩陣與多筆紀錄差異對比",
+    "customDataExtractorsTitle": "12 種進階資料提取器",
+    "jsonTreeSurgicalEditorTitle": "JSON 樹狀編輯與精準路徑修補",
+    "liveTableTailTitle": "即時資料表變更串流追蹤 (Live Table Tail)",
+    "sqlOutlineTitle": "SQL 指令碼結構大綱 (Alt+7)",
+    "quickObjectDocTitle": "快速物件文件速查 ({mod}+Q)",
+    "uncommittedTxGuardTitle": "未提交交易倒數保護與自動回滾",
+    "planRegressionHintTitle": "執行計畫退化監控與索引 Hint 固化",
+    "policyAsCodeDslTitle": "策略即程式碼自訂 SQL 稽核 DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL 資料列層級安全性 (RLS) 沙盒模擬",
+    "connectionFolderOrganizerTitle": "多層連線資料夾分組與環境色帶",
+    "redactedDiagBundleTitle": "一鍵去敏診斷包 (.pacer-diag)",
+    "dirtyDataWranglerTitle": "髒資料匯入清洗前處理",
+    "erModelSnapshotsTitle": "模型優先 ER 版本快照與雙向同步"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 函式 / 預存程序 / 觸發程序",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "彙總與公式",
     "空间图层": "空間圖層",
     "参数方案": "參數方案",
-    "逻辑分片直查": "邏輯分片直查"
+    "逻辑分片直查": "邏輯分片直查",
+    "行转列矩阵对比": "欄列轉置矩陣對比",
+    "仅看差异字段": "僅看差異欄位",
+    "12 种数据提取器": "12 種資料提取器",
+    "JSON 树修补": "JSON 樹修補",
+    "热力色阶": "熱力色階",
+    "趋势迷你图": "趨勢迷你圖",
+    "实时流 Tail": "即時串流 Tail",
+    "结构大纲 (Alt+7)": "結構大綱 (Alt+7)",
+    "对象速查 (Ctrl+Q)": "物件速查 (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "快速物件文件 (Ctrl+Q)...",
+    "目录分组": "目錄分組",
+    "分组整理": "分組整理"
   }
 }

@@ -405,6 +405,14 @@ pub fn try_run_headless_cli(args: &[String]) -> Option<i32> {
                 {
                     "flag": "--data-sync <plan.json>",
                     "description": "执行跨库表级数据比对与可选脱敏同步计划 (preview / apply)"
+                },
+                {
+                    "flag": "--check-policy-dsl <plan.json>",
+                    "description": "执行自定义策略即代码 (Policy-as-Code) SQL 审计规则集与测试矩阵，可选输出 SARIF 2.1.0"
+                },
+                {
+                    "flag": "--diag-bundle [output.pacer-diag.json]",
+                    "description": "生成严格脱敏的本地支持诊断包 (.pacer-diag.json)"
                 }
             ]
         });
@@ -775,6 +783,84 @@ pub fn try_run_headless_cli(args: &[String]) -> Option<i32> {
                 serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
             )),
             Err(e) => Some(emit_headless_json_err("data-sync", &e)),
+        };
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--check-policy-dsl") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("check-policy-dsl", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "check-policy-dsl",
+                    &format!("读取策略 DSL 计划文件失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::zenith_excellence::StudioPolicyDslEvalRequestDto =
+            match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "check-policy-dsl",
+                        &format!("解析策略 DSL JSON 计划失败: {e}"),
+                    ))
+                }
+            };
+        return match pacer_runtime::zenith_excellence::evaluate_custom_policy_dsl_studio(req) {
+            Ok(res) => {
+                let passed = res.passed;
+                let val = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+                if passed {
+                    Some(emit_headless_json_ok("check-policy-dsl", val))
+                } else {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "command": "check-policy-dsl",
+                        "error": res.summary,
+                        "result": val,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    );
+                    Some(1)
+                }
+            }
+            Err(e) => Some(emit_headless_json_err("check-policy-dsl", &e)),
+        };
+    }
+
+    let has_diag_flag = args
+        .iter()
+        .any(|a| a == "--diag-bundle" || a.starts_with("--diag-bundle="));
+    if has_diag_flag {
+        let output_path = match extract_cli_flag_value(args, "--diag-bundle") {
+            Some(Ok(p)) => Some(p),
+            Some(Err(_)) | None => None,
+        };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("diag-bundle", &e)),
+        };
+        authorize_cli_output_file_parent(&state, output_path.as_deref());
+        let req = pacer_runtime::zenith_excellence::DiagnosticBundleExportRequestDto {
+            output_path,
+            include_recent_errors: Some(true),
+            include_driver_status: Some(true),
+        };
+        return match rt.block_on(
+            pacer_runtime::zenith_excellence::export_redacted_diagnostic_bundle(&state, req),
+        ) {
+            Ok(res) => Some(emit_headless_json_ok(
+                "diag-bundle",
+                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+            )),
+            Err(e) => Some(emit_headless_json_err("diag-bundle", &e)),
         };
     }
 
@@ -1235,6 +1321,15 @@ pub fn run() {
             commands::export_sql_lint_sarif_cmd,
             commands::lookup_fk_candidate_rows_cmd,
             commands::logical_shard_query_studio_cmd,
+            commands::inspect_object_quick_doc_cmd,
+            commands::parse_sql_structure_outline_cmd,
+            commands::build_surgical_json_path_update_cmd,
+            commands::tail_table_live_changes_cmd,
+            commands::clean_and_preview_import_data_cmd,
+            commands::simulate_pg_rls_policy_cmd,
+            commands::detect_plan_regression_studio_cmd,
+            commands::evaluate_custom_policy_dsl_studio_cmd,
+            commands::export_redacted_diagnostic_bundle_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

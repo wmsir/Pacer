@@ -249,8 +249,15 @@ import type { VectorGraphTab } from './components/VectorAndGraphStudio.vue';
 import DockedWorkspaceHost from './components/workspace/DockedWorkspaceHost.vue';
 import BottomDockedToolStrip from './components/workspace/BottomDockedToolStrip.vue';
 import StudioModalMountRegistry from './components/workspace/StudioModalMountRegistry.vue';
+import EditorTabContextMenu from './components/workspace/EditorTabContextMenu.vue';
+import MarkdownPreviewPane from './components/workspace/MarkdownPreviewPane.vue';
+import StudioEmptyEditorState from './components/workspace/StudioEmptyEditorState.vue';
+import StudioStatusBar from './components/workspace/StudioStatusBar.vue';
 import SplitEditorPane from './components/editor/SplitEditorPane.vue';
 import InlineAiSqlDiffBar from './components/editor/InlineAiSqlDiffBar.vue';
+import SqlOutlineAndQuickDocDrawer from './components/editor/SqlOutlineAndQuickDocDrawer.vue';
+import UncommittedTxGuardBanner from './components/editor/UncommittedTxGuardBanner.vue';
+import { useZenithStudioWorkspace } from './composables/useZenithStudioWorkspace';
 import {
   openDetachedToolWindow,
   useWorkspaceTabRouter,
@@ -5492,134 +5499,115 @@ const {
   onConsoleTabActivated: () => workspaceTabs.activateSqlConsole(),
 });
 
-// ==================== Search Everywhere (Ctrl+K) ====================
-
-const searchItems = computed<SearchEverywhereItem[]>(() => {
-  // Strictly lazy: skip building thousands of table/action entries when Search modal is closed.
-  if (activeModal.value !== 'search') return [];
-  const items: SearchEverywhereItem[] = buildAppSearchEverywhereBaseActions({
-    t,
-    filesDockSide: filesDockSide.value,
-    dialectLabel: activeExplainMeta.value.dialectLabel,
-    localeNativeName: getLocaleNativeName(locale.value),
-    getShortcut: (id: string) => keymap.getDisplay(id as any),
-  });
-
-  const connById = new Map<string, ConnectionProfile>();
-  for (const prof of connections.value) {
-    connById.set(prof.id, prof);
-    items.push({
-      id: `conn-${prof.id}`,
-      category: 'connection',
-      label: prof.name,
-      detail: `${prof.env} · ${prof.fingerprint.host ?? prof.fingerprint.database ?? ''}`,
-      badge: '数据源',
-      payload: prof,
-    });
-  }
-
-  for (const [k, tables] of Object.entries(tablesByKey)) {
-    const sepIdx = k.indexOf(':');
-    if (sepIdx < 0) continue;
-    const profileId = k.slice(0, sepIdx);
-    const dbName = k.slice(sepIdx + 1);
-    const prof = connById.get(profileId);
-    if (!prof) continue;
-    for (const tbl of tables) {
-      items.push({
-        id: `tbl-${k}-${tbl.name}`,
-        category: 'table',
-        label: tbl.name,
-        detail: `${prof.name} / ${dbName}`,
-        badge: '数据表',
-        payload: { profile: prof, dbName, tableName: tbl.name },
-      });
-    }
-  }
-
-  for (const tab of tabs.value) {
-    items.push({
-      id: `tab-${tab.id}`,
-      category: 'tab',
-      label: tab.title,
-      detail: tab.path ?? '查询控制台',
-      badge: tab.fileKind.toUpperCase(),
-      payload: tab.id,
-    });
-  }
-
-  for (const blk of activeMdBlocks.value) {
-    items.push({
-      id: `mdblk-${blk.index}`,
-      category: 'md-block',
-      label: `SQL 块 #${blk.index + 1}${blk.title ? ` · ${blk.title}` : ''}`,
-      detail: `第 ${blk.startLine}-${blk.endLine} 行 · ${blk.sql.slice(0, 60)}`,
-      badge: 'Markdown SQL',
-      payload: blk,
-    });
-  }
-
-  return items;
-});
-
-async function handleSelectSearchItem(item: SearchEverywhereItem) {
-  activeModal.value = 'none';
-  if (item.category === 'action') {
-    if (item.id === 'act-vector-graph-studio') openVectorGraphStudioFromWorkspace('vector');
-    else if (item.id === 'act-cloud-tunnel') openCloudTunnelModal();
-    else if (item.id === 'act-inline-ai-diff') openInlineAiDiffRewrite();
-    else if (item.id === 'act-sql-notebook') openSqlNotebookFromWorkspace();
-    else if (item.id === 'act-workspace-git') openWorkspaceGitFromWorkspace();
-    else if (item.id === 'act-mpp-workbench') openMppLakeStreamFromWorkspace('mpp');
-    else if (item.id === 'act-open-file') await openFileFromDialog();
-    else if (item.id === 'act-open-folder') await mountFolderDialog();
-    else if (item.id === 'act-demo-md') await openDemoMarkdownHandbook();
-    else if (item.id === 'act-new-project') openProjectModal(null);
-    else if (item.id === 'act-dock-files') toggleFilesDockSide();
-    else if (item.id === 'act-locate-file') await locateActiveFileInTree();
-    else if (item.id === 'act-new-conn') {
+// ==================== v0.10.29 Zenith Studio Workspace & Search Everywhere (Extracted Composable) ====================
+async function dispatchSearchAction(id: string) {
+  const map: Record<string, () => unknown> = {
+    'act-vector-graph-studio': () => openVectorGraphStudioFromWorkspace('vector'),
+    'act-cloud-tunnel': () => openCloudTunnelModal(),
+    'act-inline-ai-diff': () => openInlineAiDiffRewrite(),
+    'act-sql-notebook': () => openSqlNotebookFromWorkspace(),
+    'act-workspace-git': () => openWorkspaceGitFromWorkspace(),
+    'act-mpp-workbench': () => openMppLakeStreamFromWorkspace('mpp'),
+    'act-open-file': () => openFileFromDialog(),
+    'act-open-folder': () => mountFolderDialog(),
+    'act-demo-md': () => openDemoMarkdownHandbook(),
+    'act-new-project': () => openProjectModal(null),
+    'act-dock-files': () => toggleFilesDockSide(),
+    'act-locate-file': () => locateActiveFileInTree(),
+    'act-new-conn': () => {
       editingProfile.value = null;
       activeModal.value = 'connection';
-    } else if (item.id === 'act-open-datasources') openDataSourcesDialog(false);
-    else if (item.id === 'act-local-drivers') openLocalDriversModal(null);
-    else if (item.id === 'act-ai-mcp') openMcpServerModal();
-    else if (item.id === 'act-test-all-conn') await handleTestAllConnections();
-    else if (item.id === 'act-create-table') openCreateTableFromToolbar();
-    else if (item.id === 'act-object-search') handleOpenObjectSearch();
-    else if (item.id === 'act-schema-diff') handleOpenSchemaDiff();
-    else if (item.id === 'act-data-diff') handleOpenCommercialTool('data-diff');
-    else if (item.id === 'act-data-transfer') handleOpenCommercialTool('data-transfer');
-    else if (item.id === 'act-data-dict') handleOpenCommercialTool('data-dict');
-    else if (item.id === 'act-split-editor') toggleSplitEditor();
-    else if (item.id === 'act-er-diagram') await handleOpenErDiagram();
-    else if (item.id === 'act-server-monitor') handleOpenServerMonitor();
-    else if (item.id === 'act-import') activeModal.value = 'import';
-    else if (item.id === 'act-new-console') createNewConsoleTab('');
-    else if (item.id === 'act-gen-explain') await handleGenerateExplainPlan('standard', 'new-console');
-    else if (item.id === 'act-format') await formatActiveSql();
-    else if (item.id === 'act-minify-sql') handleMinifyActiveSql();
-    else if (item.id === 'act-copy-java-sql') await handleCopySqlAsCode('java');
-    else if (item.id === 'act-theme-dark') applyTheme('dark');
-    else if (item.id === 'act-theme-light') applyTheme('light');
-    else if (item.id === 'act-theme-eyecare') applyTheme('eyecare');
-    else if (item.id === 'act-lang') toggleLocale();
-    else if (item.id === 'act-encoding') activeModal.value = 'encoding';
-    else if (item.id === 'act-shortcuts') openShortcutsModal('keymap');
-    else if (item.id === 'act-live-templates') openShortcutsModal('templates');
-  } else if (item.category === 'connection' && item.payload) {
-    const prof = item.payload as ConnectionProfile;
-    await handleProfileSelectChange(prof.id);
+    },
+    'act-open-datasources': () => openDataSourcesDialog(false),
+    'act-local-drivers': () => openLocalDriversModal(null),
+    'act-ai-mcp': () => openMcpServerModal(),
+    'act-test-all-conn': () => handleTestAllConnections(),
+    'act-create-table': () => openCreateTableFromToolbar(),
+    'act-object-search': () => handleOpenObjectSearch(),
+    'act-schema-diff': () => handleOpenSchemaDiff(),
+    'act-data-diff': () => handleOpenCommercialTool('data-diff'),
+    'act-data-transfer': () => handleOpenCommercialTool('data-transfer'),
+    'act-data-dict': () => handleOpenCommercialTool('data-dict'),
+    'act-split-editor': () => toggleSplitEditor(),
+    'act-er-diagram': () => handleOpenErDiagram(),
+    'act-server-monitor': () => handleOpenServerMonitor(),
+    'act-import': () => {
+      activeModal.value = 'import';
+    },
+    'act-new-console': () => createNewConsoleTab(''),
+    'act-gen-explain': () => handleGenerateExplainPlan('standard', 'new-console'),
+    'act-format': () => formatActiveSql(),
+    'act-minify-sql': () => handleMinifyActiveSql(),
+    'act-copy-java-sql': () => handleCopySqlAsCode('java'),
+    'act-theme-dark': () => applyTheme('dark'),
+    'act-theme-light': () => applyTheme('light'),
+    'act-theme-eyecare': () => applyTheme('eyecare'),
+    'act-lang': () => toggleLocale(),
+    'act-encoding': () => {
+      activeModal.value = 'encoding';
+    },
+    'act-shortcuts': () => openShortcutsModal('keymap'),
+    'act-live-templates': () => openShortcutsModal('templates'),
+  };
+  await map[id]?.();
+}
+
+const {
+  sqlOutlineDrawerVisible,
+  sqlOutlineDrawerMode,
+  quickDocTargetObject,
+  toggleSqlOutline,
+  openQuickObjectDoc,
+  zenithPolicyRlsVisible,
+  connectionFolderDiagVisible,
+  connectionFolderRevision,
+  openConnectionFolderDiagModal,
+  zenithModalRegistryProps,
+  handleZenithCommandAction,
+  searchItems,
+  handleSelectSearchItem,
+} = useZenithStudioWorkspace({
+  activeModal,
+  connections,
+  activeProfile,
+  activeTab,
+  tabs,
+  activeTabId,
+  selectedDbName,
+  inspectedTable,
+  databasesByProfile,
+  tablesByKey,
+  activeMdBlocks,
+  filesDockSide,
+  activeExplainDialectLabel: computed(() => activeExplainMeta.value.dialectLabel),
+  localeNativeName: computed(() => getLocaleNativeName(locale.value)),
+  t,
+  getShortcut: (id: string) => keymap.getDisplay(id as any),
+  editorRef,
+  setStatus,
+  selectTableNode,
+  handleQueryTop100,
+  handleProfileSelectChange,
+  setLeftToolDatabase: () => {
     leftTool.value = 'database';
-  } else if (item.category === 'table' && item.payload) {
-    const p = item.payload as { profile: ConnectionProfile; dbName: string; tableName: string };
-    await selectTableNode(p.profile, p.dbName, p.tableName);
-    await handleQueryTop100(p.profile, p.dbName, p.tableName);
-  } else if (item.category === 'tab' && typeof item.payload === 'string') {
-    activeTabId.value = item.payload;
-  } else if (item.category === 'md-block' && item.payload) {
-    const blk = item.payload as MarkdownSqlBlock;
-    editorRef.value?.jumpToLine(blk.contentStartLine);
+  },
+  dispatchSearchAction,
+});
+
+function handleUnifiedCommandPaletteAction(actionId: string) {
+  commandPaletteVisible.value = false;
+  if (handleZenithCommandAction(actionId)) return;
+  handleExecuteCommandPaletteAction(actionId);
+}
+
+function handleRunIsolatedCteFromOutline(sql: string, label: string) {
+  const prof = activeProfile.value;
+  if (!prof) {
+    setStatus('请先选择目标数据源后再运行 CTE', true);
+    return;
   }
+  const db = activeTab.value?.dbName || selectedDbName.value || '';
+  void executeStatementsBatch([sql], label, prof, db);
 }
 
 // ==================== Configurable Keymap Global Dispatcher (Extracted Composable) ====================
@@ -5672,9 +5660,14 @@ const {
   visualModifyTableVisible,
   dataDictionaryVisible,
   dataSyncReconcilerVisible,
+  zenithPolicyRlsVisible,
+  connectionFolderDiagVisible,
+  sqlOutlineDrawerVisible,
   openVisualModifyTable: () => {
     void openVisualModifyTableModal();
   },
+  toggleSqlOutline,
+  openQuickObjectDoc: () => openQuickObjectDoc(),
   setStatus: (msg, isErr) => setStatus(msg, isErr),
   t: (key: 'copiedNotice') => t(key),
   setEditorCollapsed: (collapsed) => setEditorCollapsed(collapsed),
@@ -7227,6 +7220,7 @@ const modalRegistryHandlers = {
           :batch-testing="batchTesting"
           :pacer-connected="Boolean(pacerSession?.connected)"
           :local-instance-bindings="pacerClientPrefs.localInstanceBindings"
+          :folder-revision="connectionFolderRevision"
           @new-project="openProjectModal(null)"
           @edit-project="openProjectModal"
           @delete-project="handleDeleteProject"
@@ -7304,6 +7298,8 @@ const modalRegistryHandlers = {
           @find-object-usages="(p, d, obj, parentTb) => openDataGripPowerModal('usages-rename', { profileId: p.id, dbName: d, tableName: parentTb || obj, objectName: obj })"
           @open-safe-rename="(p, d, _kind, tb, oldName) => openDataGripPowerModal('usages-rename', { profileId: p.id, dbName: d, tableName: tb, objectName: oldName, columnName: _kind === 'column' ? oldName : '' })"
           @inspect-synonym="(s) => setStatus(`同义词 ${s.name}${s.target ? ` -> ${s.target}` : ''}`)"
+          @open-quick-doc="(p, d, obj) => { void handleProfileSelectChange(p.id); openQuickObjectDoc(obj, d); }"
+          @open-folder-organizer="openConnectionFolderDiagModal('folders')"
         />
 
         <FileExplorer
@@ -7969,6 +7965,21 @@ const modalRegistryHandlers = {
           <span style="opacity: 0.85">{{ activeTab.dbName ? `目标库: ${activeTab.dbName}` : '' }}</span>
         </div>
 
+        <!-- Uncommitted Manual Transaction Timer, Idle Auto-Rollback & PROD Safe-Mode Guard -->
+        <UncommittedTxGuardBanner
+          v-if="activeTab && activeProfile"
+          :in-transaction="activeTxStatus.inTransaction"
+          :profile-name="activeProfile.name"
+          :profile-env="activeProfile.env"
+          :database="activeTab.dbName || selectedDbName"
+          :started-at-ms="txStartedAtByProfile[activeProfile.id] ?? null"
+          :last-activity-ms="txStartedAtByProfile[activeProfile.id] ?? null"
+          :busy="busy"
+          @commit="handleCommitTransaction"
+          @rollback="handleRollbackTransaction"
+          @notify="(m, lvl) => showToast(m, lvl || 'info')"
+        />
+
         <!-- Split Editor + Safe Markdown Preview -->
         <div
           v-if="activeTab"
@@ -8039,114 +8050,25 @@ const modalRegistryHandlers = {
             />
           </div>
 
-          <!-- XSS-safe Interactive Markdown Preview Pane (zero v-html) -->
+          <!-- XSS-safe Interactive Markdown Preview Pane (Extracted Static Component) -->
           <div
             v-if="isMarkdownTab && activeTab.mdViewMode !== 'source'"
             ref="mdPreviewPaneRef"
             class="md-preview-pane"
           >
-            <template v-for="(seg, idx) in activeMdSegments" :key="idx">
-              <component
-                :is="`h${Math.min(seg.level, 4)}`"
-                v-if="seg.kind === 'heading'"
-                style="cursor: pointer"
-                :title="activeTab.mdViewMode === 'preview' ? '点击切至分屏并跳转到源码行' : '点击跳转到源码行'"
-                @click="handleMdHeadingClick(seg.line)"
-              >
-                {{ seg.text }}
-              </component>
-
-              <hr
-                v-else-if="seg.kind === 'hr'"
-                style="border: none; border-top: 1px solid var(--border); margin: 12px 0"
-              />
-
-              <blockquote v-else-if="seg.kind === 'blockquote'">
-                {{ seg.text }}
-              </blockquote>
-
-              <ul v-else-if="seg.kind === 'list'" style="margin: 6px 0; padding-left: 20px">
-                <li v-for="(item, liIdx) in seg.items" :key="liIdx">{{ item }}</li>
-              </ul>
-
-              <div v-else-if="seg.kind === 'table'" class="md-table-wrap">
-                <table class="md-preview-table">
-                  <thead>
-                    <tr>
-                      <th v-for="(hdr, hIdx) in seg.headers" :key="hIdx">{{ hdr }}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="(row, rIdx) in seg.rows" :key="rIdx">
-                      <td v-for="(cell, cIdx) in row" :key="cIdx">{{ cell }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <p v-else-if="seg.kind === 'paragraph'" style="margin: 6px 0; white-space: pre-wrap">
-                {{ seg.text }}
-              </p>
-
-              <!-- Interactive Runnable SQL Card -->
-              <div
-                v-else-if="seg.kind === 'sql-code'"
-                class="md-sql-card"
-                :class="{ 'md-sql-card-flash': highlightedMdBlockIdx === seg.block.index }"
-                :data-md-block-idx="seg.block.index"
-              >
-                <div class="md-sql-card-head">
-                  <span>
-                    SQL 块 #{{ seg.block.index + 1 }} · {{ seg.block.language.toUpperCase() }}
-                    · L{{ seg.block.startLine }}-L{{ seg.block.endLine }}
-                  </span>
-                  <div style="display: flex; gap: 5px">
-                    <button
-                      class="cm-md-sql-lens-btn"
-                      :disabled="busy || !activeProfile"
-                      @click="runMarkdownBlock(seg.block)"
-                    >
-                      {{ t('runBlock') }}
-                    </button>
-                    <button
-                      class="cm-md-sql-lens-btn secondary"
-                      :disabled="busy || !activeProfile"
-                      @click="explainMarkdownBlock(seg.block)"
-                    >
-                      EXPLAIN
-                    </button>
-                    <button
-                      class="cm-md-sql-lens-btn secondary"
-                      @click="openMarkdownBlockInConsole(seg.block)"
-                    >
-                      控制台打开
-                    </button>
-                    <button
-                      class="cm-md-sql-lens-btn secondary"
-                      title="复制此 SQL 块"
-                      @click="copyText(seg.block.sql)"
-                    >
-                      复制
-                    </button>
-                  </div>
-                </div>
-                <pre>{{ seg.block.sql }}</pre>
-              </div>
-
-              <div v-else-if="seg.kind === 'code'" class="md-sql-card">
-                <div class="md-sql-card-head">
-                  <span>{{ seg.language }}</span>
-                  <button
-                    class="cm-md-sql-lens-btn secondary"
-                    title="复制代码内容"
-                    @click="copyText(seg.text)"
-                  >
-                    复制
-                  </button>
-                </div>
-                <pre>{{ seg.text }}</pre>
-              </div>
-            </template>
+            <MarkdownPreviewPane
+              :segments="activeMdSegments"
+              :md-view-mode="activeTab.mdViewMode"
+              :highlighted-md-block-idx="highlightedMdBlockIdx"
+              :busy="busy"
+              :has-active-profile="Boolean(activeProfile)"
+              :run-block-label="t('runBlock')"
+              @heading-click="handleMdHeadingClick"
+              @run-block="runMarkdownBlock"
+              @explain-block="explainMarkdownBlock"
+              @open-block-console="openMarkdownBlockInConsole"
+              @copy-text="copyText"
+            />
           </div>
 
           <!-- Split Dual-Pane Secondary SQL Editor (Extracted SplitEditorPane) -->
@@ -8179,37 +8101,54 @@ const modalRegistryHandlers = {
             @goto-table="handleGotoTableFromEditor"
             @close="splitTabId = null"
           />
+
+          <!-- Alt+7 SQL AST Structure Outline & Ctrl+Q Quick Object Doc Drawer -->
+          <SqlOutlineAndQuickDocDrawer
+            :visible="sqlOutlineDrawerVisible"
+            :mode="sqlOutlineDrawerMode"
+            :sql="activeTab.content"
+            :dialect="activeEngineKey"
+            :profile-id="activeProfile?.id ?? ''"
+            :database="activeTab.dbName || selectedDbName"
+            :object-name="quickDocTargetObject"
+            :cached-columns="
+              activeProfile && (activeTab.dbName || selectedDbName) && quickDocTargetObject
+                ? (columnsByKey[`${activeProfile.id}:${activeTab.dbName || selectedDbName}:${quickDocTargetObject}`] ?? [])
+                : []
+            "
+            :cached-indexes="
+              activeProfile && (activeTab.dbName || selectedDbName) && quickDocTargetObject
+                ? (indexesByKey[`${activeProfile.id}:${activeTab.dbName || selectedDbName}:${quickDocTargetObject}`] ?? [])
+                : []
+            "
+            :cached-foreign-keys="
+              activeProfile && (activeTab.dbName || selectedDbName) && quickDocTargetObject
+                ? (foreignKeysByKey[`${activeProfile.id}:${activeTab.dbName || selectedDbName}:${quickDocTargetObject}`] ?? [])
+                : []
+            "
+            @close="sqlOutlineDrawerVisible = false"
+            @update:mode="(m) => { sqlOutlineDrawerMode = m; }"
+            @jump-to-line="(ln) => editorRef?.jumpToLine(ln)"
+            @run-isolated-sql="handleRunIsolatedCteFromOutline"
+            @inspect-object="(obj) => { quickDocTargetObject = obj; }"
+            @query-top100="(obj) => activeProfile && handleQueryTop100(activeProfile, activeTab?.dbName || selectedDbName, obj)"
+            @notify="(m, lvl) => showToast(m, lvl || 'info')"
+          />
         </div>
 
-        <!-- Empty Editor State (when all console / file tabs are closed) -->
-        <div v-else class="editor-empty-workspace">
-          <span class="editor-empty-title">没有打开的 SQL 控制台或文档</span>
-          <div class="editor-empty-shortcuts">
-            <span>新建查询控制台</span>
-            <span><kbd>{{ keymap.getDisplay('newConsole') }}</kbd></span>
-            <span>打开 .md / .sql 文件</span>
-            <span><kbd>{{ keymap.getDisplay('openFile') }}</kbd></span>
-            <span>恢复刚关闭的标签页</span>
-            <span><kbd>{{ keymap.getDisplay('reopenTab') }}</kbd></span>
-            <span>随处搜索 / 快捷键配置</span>
-            <span><kbd>{{ keymap.getDisplay('searchEverywhere') }}</kbd> / <kbd>{{ keymap.getDisplay('openKeymap') }}</kbd></span>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap">
-            <button class="btn btn-primary btn-sm" @click="createNewConsoleTab('')">
-              新建查询控制台
-            </button>
-            <button class="btn btn-sm" @click="openFileFromDialog">
-              打开本地文件
-            </button>
-            <button
-              v-if="closedTabsStack.length > 0"
-              class="btn btn-sm"
-              @click="reopenLastClosedTab"
-            >
-              恢复刚关闭的标签页
-            </button>
-          </div>
-        </div>
+        <!-- Empty Editor State (Extracted Static Component) -->
+        <StudioEmptyEditorState
+          v-else
+          :new-console-key="keymap.getDisplay('newConsole')"
+          :open-file-key="keymap.getDisplay('openFile')"
+          :reopen-tab-key="keymap.getDisplay('reopenTab')"
+          :search-everywhere-key="keymap.getDisplay('searchEverywhere')"
+          :open-keymap-key="keymap.getDisplay('openKeymap')"
+          :has-closed-tabs="closedTabsStack.length > 0"
+          @new-console="createNewConsoleTab('')"
+          @open-file="openFileFromDialog"
+          @reopen-tab="reopenLastClosedTab"
+        />
         </template>
         </div>
 
@@ -8548,276 +8487,44 @@ const modalRegistryHandlers = {
       </button>
     </nav>
 
-    <!-- ==================== 3. Bottom 26px Calm Status Bar ==================== -->
-    <footer class="ide-statusbar">
-      <div class="status-left">
-        <span
-          v-if="activeProfile"
-          class="pill"
-          :class="
-            activeProfile.env === 'PROD'
-              ? 'pill-prod'
-              : activeProfile.env === 'TEST'
-                ? 'pill-test'
-                : 'pill-dev'
-          "
-          style="margin-right: 6px"
-        >
-          {{ activeProfile.env }}
-        </span>
-        <button
-          v-if="activeProfile && isServerProxiedProfile(activeProfile)"
-          type="button"
-          class="pill"
-          style="
-            margin-right: 6px;
-            background: var(--accent-soft);
-            color: var(--accent);
-            border: none;
-            cursor: pointer;
-          "
-          title="当前连接通过 Pacer 服务端纳管代理执行（点击查看或热更新服务端驱动状态）"
-          @click="openPacerServerModal(null, null, 'drivers')"
-        >
-          服务端代理
-        </button>
-        <button
-          v-else-if="activeProfile && getLocalDriverBadgeInfo(activeProfile)"
-          type="button"
-          class="pill"
-          :style="
-            getLocalDriverBadgeInfo(activeProfile)?.mode === 'jdbc'
-              ? 'margin-right: 6px; background: var(--dev-bg); color: var(--dev); border: none; cursor: pointer'
-              : 'margin-right: 6px; background: var(--test-bg); color: var(--test); border: none; cursor: pointer'
-          "
-          :title="`${getLocalDriverBadgeInfo(activeProfile)?.detail}（点击管理本地驱动目录）`"
-          @click="openLocalDriversModal(normalizeLocalDbType(activeProfile.dbType))"
-        >
-          {{ getLocalDriverBadgeInfo(activeProfile)?.label }}
-        </button>
-        <span v-if="activeProject" class="oi-breadcrumb">
-          <IdeIcon name="folder" :size="12" />
-          <span>{{ activeProject.name }}</span>
-          <template v-if="activeTab">
-            <span class="oi-breadcrumb-sep">›</span>
-            <IdeIcon :name="activeTab.fileKind === 'markdown' ? 'file-md' : 'file-sql'" :size="12" />
-            <span>{{ activeTab.title }}</span>
-          </template>
-        </span>
-        <span v-if="statusMessage" class="status-divider" />
-        <span class="status-msg" :class="{ error: statusIsError }" :title="statusMessage">
-          {{ busy ? '正在执行... ' : '' }}{{ statusMessage }}
-        </span>
-        <button
-          v-if="ultimateWorkspace.frozenResultTabCount.value > 0"
-          type="button"
-          class="pill pill-neutral"
-          style="margin-left: 8px; border: none; cursor: pointer"
-          title="非活跃结果页已自动冻结以降低内存占用（点击立即重新整理离屏缓存）"
-          @click="handleManualFreezeInactiveTabs"
-        >
-          已冻结 {{ ultimateWorkspace.frozenResultTabCount.value }} 离屏页
-        </button>
-      </div>
-
-      <div v-if="activeTab" class="status-right">
-        <!-- Active INSERT Column Indicator (clickable to jump between value & column) -->
-        <template v-if="activeTab.cursor.insertPair">
-          <button
-            class="status-widget status-insert-field"
-            :class="{ 'is-overflow': activeTab.cursor.insertPair.isOverflow }"
-            :title="
-              activeTab.cursor.insertPair.isOverflow
-                ? `第 ${activeTab.cursor.insertPair.columnIndex} 项超出列数定义（共 ${activeTab.cursor.insertPair.columnCount} 列）`
-                : `INSERT 字段 ${activeTab.cursor.insertPair.columnIndex}/${activeTab.cursor.insertPair.columnCount}: ${activeTab.cursor.insertPair.tableName}.${activeTab.cursor.insertPair.columnName}${activeTab.cursor.insertPair.dataType ? ` (${activeTab.cursor.insertPair.dataType})` : ''}${activeTab.cursor.insertPair.comment ? ` · ${activeTab.cursor.insertPair.comment}` : ''}（点击跳转到${activeTab.cursor.insertPair.activeSide === 'value' ? '列定义' : '对应值'}）`
-            "
-            @click="jumpToActiveInsertPair"
-          >
-            <template v-if="activeTab.cursor.insertPair.isOverflow">
-              超出列数 #{{ activeTab.cursor.insertPair.columnIndex }}/{{ activeTab.cursor.insertPair.columnCount }}
-            </template>
-            <template v-else>
-              {{ activeTab.cursor.insertPair.tableName }}.{{ activeTab.cursor.insertPair.columnName }}
-              ({{ activeTab.cursor.insertPair.columnIndex }}/{{ activeTab.cursor.insertPair.columnCount }})
-            </template>
-          </button>
-          <span class="status-divider" />
-        </template>
-
-        <!-- Cursor Position, Total Lines & Selection -->
-        <button
-          class="status-widget"
-          title="光标位置、总行数与选区统计"
-          @click="editorRef?.focus()"
-        >
-          {{
-            t('statusLineCol', {
-              line: activeTab.cursor.line,
-              col: activeTab.cursor.col,
-            })
-          }}
-          · {{ t('statusTotalLines', { count: activeTab.cursor.lineCount }) }}
-          <template v-if="activeTab.cursor.selectedChars > 0">
-            ·
-            {{
-              t('statusSelection', {
-                chars: activeTab.cursor.selectedChars,
-                lines: activeTab.cursor.selectedLines,
-              })
-            }}
-          </template>
-        </button>
-
-        <span class="status-divider status-secondary" />
-
-        <!-- Byte Size -->
-        <span class="status-widget status-secondary" style="cursor: default" title="文件字节大小">
-          {{ formatBytes(activeTab.byteSize) }}
-        </span>
-
-        <span class="status-divider status-secondary" />
-
-        <!-- Line Ending Toggle -->
-        <button
-          class="status-widget status-secondary"
-          title="点击切换行尾换行符 (CRLF / LF)"
-          @click="toggleLineEndingQuick"
-        >
-          {{ activeTab.lineEnding }}
-        </button>
-
-        <span class="status-divider" />
-
-        <!-- File Encoding (Clickable -> Encoding Modal) -->
-        <button
-          class="status-widget"
-          title="点击切换文件解码编码或转换保存编码 (UTF-8 / UTF-8 BOM / GBK / UTF-16)"
-          @click="activeModal = 'encoding'"
-        >
-          {{ activeTab.encoding }}
-        </button>
-
-        <span class="status-divider status-secondary" />
-
-        <!-- Inlay Hints Toggle -->
-        <button
-          class="status-widget status-secondary"
-          :style="editorInlayHints ? 'color: var(--accent)' : undefined"
-          title="切换 INSERT 行内参数列名提示标签"
-          @click="toggleEditorInlayHints"
-        >
-          Hints
-        </button>
-
-        <span class="status-divider status-secondary" />
-
-        <!-- Vim Modal Editing Toggle -->
-        <button
-          class="status-widget"
-          :style="editorVimMode ? 'color: var(--dev); font-weight: 600' : undefined"
-          title="切换 Vim 模态编辑模式 (Normal / Insert / Visual)"
-          @click="toggleEditorVimMode"
-        >
-          {{ editorVimMode ? `Vim · ${(vimModeStatus || 'NORMAL').toUpperCase()}` : 'Vim' }}
-        </button>
-
-        <span class="status-divider status-secondary" />
-
-        <!-- Indentation -->
-        <span class="status-widget status-secondary" style="cursor: default">
-          {{ t('statusSpaces') }}
-        </span>
-
-        <span class="status-divider" />
-
-        <!-- Stop-on-error Toggle for multi-statement scripts -->
-        <button
-          class="status-widget"
-          :style="stopScriptOnError ? { color: 'var(--accent)', fontWeight: 600 } : { color: 'var(--test)' }"
-          title="执行多条语句/整个脚本时，遇到失败是否立即停止后续语句（点击切换）"
-          @click="toggleStopScriptOnError"
-        >
-          {{ stopScriptOnError ? t('statusStopOnError') : t('statusContinueOnError') }}
-        </button>
-
-        <span class="status-divider status-compact-hide" />
-
-        <!-- INSERT Column Inlay Hints Toggle -->
-        <button
-          class="status-widget status-compact-hide"
-          :style="editorInsertHints ? { color: 'var(--accent)', fontWeight: 600 } : undefined"
-          title="点击开启/关闭 INSERT 语句值前的字段名内联提示"
-          @click="toggleEditorInsertHints"
-        >
-          {{ editorInsertHints ? t('statusInsertHintsOn') : t('statusInsertHintsOff') }}
-        </button>
-
-        <span class="status-divider" />
-
-        <!-- Word Wrap Toggle -->
-        <button
-          class="status-widget"
-          :style="editorWordWrap ? { color: 'var(--accent)', fontWeight: 600 } : undefined"
-          title="点击切换编辑器自动换行"
-          @click="toggleEditorWordWrap"
-        >
-          {{ editorWordWrap ? t('statusWrapOn') : t('statusWrapOff') }}
-        </button>
-
-        <span class="status-divider status-compact-hide" />
-
-        <!-- Font Size Widget -->
-        <button
-          class="status-widget status-compact-hide"
-          :title="`编辑器字号（${keymap.getDisplay('zoomIn')} / ${keymap.getDisplay('zoomOut')} 调整，点击重置 13px）`"
-          @click="setEditorFontSize(13)"
-        >
-          {{ editorFontSize }}px
-        </button>
-
-        <span class="status-divider" />
-
-        <!-- Dialect / File Kind -->
-        <span class="status-widget" style="cursor: default">
-          {{ activeDialectLabel }}
-        </span>
-
-        <span class="status-divider status-secondary" />
-
-        <!-- Read-Only Toggle -->
-        <button
-          class="status-widget status-secondary"
-          title="点击切换当前标签页只读/可写状态"
-          @click="activeTab.readOnly = !activeTab.readOnly"
-        >
-          {{ activeTab.readOnly ? t('statusReadOnly') : t('statusEditable') }}
-        </button>
-
-        <span class="status-divider" />
-
-        <!-- App Version & Update Status Indicator -->
-        <button
-          class="status-widget"
-          :style="
-            updateCheckResult?.hasUpdate
-              ? { color: 'var(--accent)', fontWeight: 600 }
-              : undefined
-          "
-          :title="
-            updateCheckResult?.hasUpdate
-              ? `发现新版本 v${updateCheckResult.latestVersion}（点击查看详情并下载）`
-              : `当前 Pacer 版本 v${workspaceInfo?.appVersion || '0.10.18'}（点击检查更新与服务器上报状态）`
-          "
-          @click="handleOpenUpdateModal(true)"
-        >
-          <span v-if="checkingUpdate">检测更新中...</span>
-          <span v-else-if="updateCheckResult?.hasUpdate">
-            新版本 v{{ updateCheckResult.latestVersion }}
-          </span>
-          <span v-else>v{{ workspaceInfo?.appVersion || '0.10.18' }}</span>
-        </button>
-      </div>
-    </footer>
+    <!-- ==================== 3. Bottom 26px Calm Status Bar (Extracted Static Component) ==================== -->
+    <StudioStatusBar
+      :active-profile="activeProfile"
+      :active-project="activeProject"
+      :active-tab="activeTab"
+      :status-message="statusMessage"
+      :status-is-error="statusIsError"
+      :busy="busy"
+      :frozen-result-tab-count="ultimateWorkspace.frozenResultTabCount.value"
+      :editor-inlay-hints="editorInlayHints"
+      :editor-vim-mode="editorVimMode"
+      :vim-mode-status="vimModeStatus"
+      :stop-script-on-error="stopScriptOnError"
+      :editor-insert-hints="editorInsertHints"
+      :editor-word-wrap="editorWordWrap"
+      :editor-font-size="editorFontSize"
+      :zoom-in-shortcut="keymap.getDisplay('zoomIn')"
+      :zoom-out-shortcut="keymap.getDisplay('zoomOut')"
+      :active-dialect-label="activeDialectLabel"
+      :checking-update="checkingUpdate"
+      :update-check-result="updateCheckResult"
+      :workspace-info="workspaceInfo"
+      @open-server-drivers="openPacerServerModal(null, null, 'drivers')"
+      @open-local-drivers="(db) => openLocalDriversModal(db)"
+      @freeze-inactive-tabs="handleManualFreezeInactiveTabs"
+      @jump-insert-pair="jumpToActiveInsertPair"
+      @focus-editor="editorRef?.focus()"
+      @toggle-line-ending="toggleLineEndingQuick"
+      @open-encoding="activeModal = 'encoding'"
+      @toggle-inlay-hints="toggleEditorInlayHints"
+      @toggle-vim-mode="toggleEditorVimMode"
+      @toggle-stop-on-error="toggleStopScriptOnError"
+      @toggle-insert-hints="toggleEditorInsertHints"
+      @toggle-word-wrap="toggleEditorWordWrap"
+      @reset-font-size="setEditorFontSize(13)"
+      @toggle-read-only="activeTab && (activeTab.readOnly = !activeTab.readOnly)"
+      @open-update-modal="handleOpenUpdateModal(true)"
+    />
 
     <!-- ==================== Core & Governance Modal Mount Registry (100% Static Imports) ==================== -->
     <StudioModalMountRegistry
@@ -8915,6 +8622,7 @@ const modalRegistryHandlers = {
       :vector-graph-initial-sql="vectorGraphInitialSql"
       :vector-graph-initial-tab="vectorGraphInitialTab"
       :omni-modals="omniModalRegistryProps"
+      :zenith-modals="zenithModalRegistryProps"
       :handlers="modalRegistryHandlers"
     />
 
@@ -9050,7 +8758,7 @@ const modalRegistryHandlers = {
       :symbols="searchEverywhereSymbols"
       :files="searchEverywhereFiles"
       @close="commandPaletteVisible = false"
-      @execute="handleExecuteCommandPaletteAction"
+      @execute="handleUnifiedCommandPaletteAction"
       @select-symbol="handleSelectSearchEverywhereSymbol"
       @select-file="handleSelectSearchEverywhereFile"
     />
@@ -9208,171 +8916,35 @@ const modalRegistryHandlers = {
       @notify="setStatus($event)"
     />
 
-    <!-- Editor Tab Right-Click Context Menu -->
-    <div
-      v-if="tabCtxMenu.visible && tabCtxTab"
-      class="context-menu"
-      :style="{ left: `${tabCtxMenu.x}px`, top: `${tabCtxMenu.y}px`, zIndex: 95 }"
-      @click.stop
-    >
-      <button
-        class="dropdown-item"
-        @click="
-          tabCtxMenu.visible = false;
-          closeEditorTab(tabCtxTab.id);
-        "
-      >
-        <span>关闭</span>
-        <span class="shortcut-hint">{{ keymap.getDisplay('closeTab') }}</span>
-      </button>
-      <button
-        class="dropdown-item"
-        :disabled="tabs.length <= 1"
-        @click="
-          tabCtxMenu.visible = false;
-          closeOtherTabs(tabCtxTab.id);
-        "
-      >
-        <span>关闭其他标签页</span>
-      </button>
-      <button
-        class="dropdown-item"
-        @click="
-          tabCtxMenu.visible = false;
-          closeAllTabs();
-        "
-      >
-        <span>关闭所有标签页</span>
-      </button>
-      <button
-        class="dropdown-item"
-        :disabled="tabCtxIndex <= 0"
-        @click="
-          tabCtxMenu.visible = false;
-          closeTabsToLeft(tabCtxTab.id);
-        "
-      >
-        <span>关闭左侧标签页</span>
-      </button>
-      <button
-        class="dropdown-item"
-        :disabled="tabCtxIndex < 0 || tabCtxIndex >= tabs.length - 1"
-        @click="
-          tabCtxMenu.visible = false;
-          closeTabsToRight(tabCtxTab.id);
-        "
-      >
-        <span>关闭右侧标签页</span>
-      </button>
-      <button
-        class="dropdown-item"
-        :disabled="!tabs.some((t) => !isTabDirty(t))"
-        @click="
-          tabCtxMenu.visible = false;
-          closeUnmodifiedTabs();
-        "
-      >
-        <span>关闭未修改的标签页</span>
-      </button>
-      <button
-        class="dropdown-item"
-        @click="
-          tabCtxMenu.visible = false;
-          togglePinEditorTab(tabCtxTab);
-        "
-      >
-        <span>{{ tabCtxTab.pinned ? '取消固定标签页' : '固定标签页 (Pin Tab)' }}</span>
-      </button>
-      <div class="tab-color-swatches" title="为当前标签页设置自定义颜色标记">
-        <span style="font-size: 11px; color: var(--text-secondary)">颜色:</span>
-        <button
-          v-for="sw in TAB_COLOR_SWATCHES"
-          :key="sw.label"
-          type="button"
-          class="tab-color-swatch"
-          :class="{ active: (tabCtxTab.tabColor || '') === sw.value }"
-          :style="{ background: sw.value || 'transparent' }"
-          :title="sw.label"
-          @click="
-            setEditorTabColor(tabCtxTab, sw.value);
-            tabCtxMenu.visible = false;
-          "
-        />
-      </div>
-      <div class="dropdown-sep" />
-      <button
-        class="dropdown-item"
-        @click="
-          tabCtxMenu.visible = false;
-          void handleDetachTabToWindow(tabCtxTab);
-        "
-      >
-        <span>在独立窗口打开 (多屏对比)</span>
-      </button>
-      <button
-        class="dropdown-item"
-        @click="
-          tabCtxMenu.visible = false;
-          activeTabId = tabCtxTab.id;
-          openLocalHistoryForActiveTab();
-        "
-      >
-        <span>查看本地版本历史...</span>
-      </button>
-      <div class="dropdown-sep" />
-      <button
-        class="dropdown-item"
-        :disabled="closedTabsStack.length === 0"
-        @click="
-          tabCtxMenu.visible = false;
-          reopenLastClosedTab();
-        "
-      >
-        <span>恢复刚关闭的标签页</span>
-        <span class="shortcut-hint">{{ keymap.getDisplay('reopenTab') }}</span>
-      </button>
-      <template v-if="tabCtxTab.path">
-        <div class="dropdown-sep" />
-        <button
-          class="dropdown-item"
-          @click="
-            tabCtxMenu.visible = false;
-            locateFileInTreeByPath(tabCtxTab.path!);
-          "
-        >
-          <span>在文件树中定位</span>
-        </button>
-        <button
-          class="dropdown-item"
-          @click="
-            tabCtxMenu.visible = false;
-            handleRevealInExplorer(tabCtxTab.path!);
-          "
-        >
-          <span>在{{ FILE_MANAGER_LABEL }}中定位</span>
-        </button>
-        <button
-          class="dropdown-item"
-          @click="
-            tabCtxMenu.visible = false;
-            copyText(tabCtxTab.path!);
-          "
-        >
-          <span>复制文件路径</span>
-        </button>
-      </template>
-      <template v-else>
-        <div class="dropdown-sep" />
-        <button
-          class="dropdown-item"
-          @click="
-            tabCtxMenu.visible = false;
-            copyText(tabCtxTab.title);
-          "
-        >
-          <span>复制标签页名称</span>
-        </button>
-      </template>
-    </div>
+    <!-- Editor Tab Right-Click Context Menu (Extracted Static Component) -->
+    <EditorTabContextMenu
+      :visible="tabCtxMenu.visible"
+      :x="tabCtxMenu.x"
+      :y="tabCtxMenu.y"
+      :tab="tabCtxTab"
+      :tab-index="tabCtxIndex"
+      :total-tabs="tabs.length"
+      :has-unmodified-tabs="tabs.some((t) => !isTabDirty(t))"
+      :closed-tabs-count="closedTabsStack.length"
+      :close-tab-shortcut="keymap.getDisplay('closeTab')"
+      :reopen-tab-shortcut="keymap.getDisplay('reopenTab')"
+      :file-manager-label="FILE_MANAGER_LABEL"
+      :color-swatches="TAB_COLOR_SWATCHES"
+      @close-menu="tabCtxMenu.visible = false"
+      @close-tab="closeEditorTab"
+      @close-other="closeOtherTabs"
+      @close-all="closeAllTabs"
+      @close-left="closeTabsToLeft"
+      @close-right="closeTabsToRight"
+      @close-unmodified="closeUnmodifiedTabs"
+      @toggle-pin="(t) => togglePinEditorTab(t as EditorTab)"
+      @set-color="(t, col) => setEditorTabColor(t as EditorTab, col)"
+      @detach-window="(t) => void handleDetachTabToWindow(t as EditorTab)"
+      @open-local-history="(id) => { activeTabId = id; openLocalHistoryForActiveTab(); }"
+      @reopen-closed="reopenLastClosedTab"
+      @locate-in-tree="locateFileInTreeByPath"
+      @reveal-in-explorer="handleRevealInExplorer"
+      @copy-text="copyText"
+    />
   </div>
 </template>

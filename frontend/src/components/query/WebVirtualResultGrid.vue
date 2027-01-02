@@ -36,6 +36,16 @@
         </el-button>
 
         <el-button
+          size="small"
+          :type="showTransposePanel ? 'primary' : 'default'"
+          :plain="!showTransposePanel"
+          title="行列转置对比与差异字段高亮"
+          @click="toggleTransposePanel"
+        >
+          行列转置对比
+        </el-button>
+
+        <el-button
           v-if="enableRelatedRows"
           size="small"
           plain
@@ -128,6 +138,40 @@
         </el-tooltip>
 
         <el-tooltip
+          :disabled="exportAllowed"
+          content="当前数据库实例未开放数据导出或复制权限"
+          placement="top"
+        >
+          <span>
+            <el-dropdown
+              trigger="click"
+              :disabled="!exportAllowed || sortedRows.length === 0"
+              @command="handleCustomExtractorCommand"
+            >
+              <el-button
+                size="small"
+                plain
+                :disabled="!exportAllowed || sortedRows.length === 0"
+              >
+                12 种提取器
+                <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item
+                    v-for="spec in CUSTOM_DATA_EXTRACTOR_SPECS"
+                    :key="spec.format"
+                    :command="spec.format"
+                  >
+                    {{ spec.label }}
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </span>
+        </el-tooltip>
+
+        <el-tooltip
           content="剪贴板复制的结果文本会自动嵌入不可见溯源盲水印，不影响常规排版与代码粘贴"
           placement="top"
         >
@@ -200,8 +244,22 @@
       </div>
     </div>
 
+    <!-- P10: 行列转置对比矩阵与 12 种数据提取器视图 -->
+    <WebTransposedGridPanel
+      v-if="showTransposePanel"
+      :columns="columns"
+      :rows="sortedRows"
+      :table-name-hint="tableNameHint"
+      :export-allowed="exportAllowed"
+      :watermark-user="watermarkUser"
+      :watermark-tenant="watermarkTenant"
+      @close="showTransposePanel = false"
+      @inspect-origin="handleInspectFromTranspose"
+    />
+
     <!-- 双轴虚拟滚动视口 -->
     <div
+      v-else
       ref="scrollViewportRef"
       class="wvg-viewport"
       :style="{ maxHeight: `${maxHeight}px` }"
@@ -249,6 +307,16 @@
                     <span v-if="resolveMaskRule(item.name)" class="wvg-mask-chip">
                       {{ resolveMaskRule(item.name) }}
                     </span>
+                    <svg
+                      v-if="sparklineEnabled && columnSparklines[item.name]?.points"
+                      :viewBox="`0 0 ${columnSparklines[item.name].width} ${columnSparklines[item.name].height}`"
+                      width="48"
+                      height="16"
+                      class="wvg-header-spark"
+                      aria-hidden="true"
+                    >
+                      <polyline :points="columnSparklines[item.name].points" fill="none" stroke="var(--c-accent)" stroke-width="1.5" />
+                    </svg>
                   </span>
                   <span v-if="getSortBadge(item.name)" class="wvg-sort-badge" aria-hidden="true">
                     {{ getSortBadge(item.name) }}
@@ -294,6 +362,16 @@
                     <span v-if="resolveMaskRule(item.name)" class="wvg-mask-chip">
                       {{ resolveMaskRule(item.name) }}
                     </span>
+                    <svg
+                      v-if="sparklineEnabled && columnSparklines[item.name]?.points"
+                      :viewBox="`0 0 ${columnSparklines[item.name].width} ${columnSparklines[item.name].height}`"
+                      width="48"
+                      height="16"
+                      class="wvg-header-spark"
+                      aria-hidden="true"
+                    >
+                      <polyline :points="columnSparklines[item.name].points" fill="none" stroke="var(--c-accent)" stroke-width="1.5" />
+                    </svg>
                   </span>
                   <span v-if="getSortBadge(item.name)" class="wvg-sort-badge" aria-hidden="true">
                     {{ getSortBadge(item.name) }}
@@ -340,6 +418,16 @@
                     <span v-if="resolveMaskRule(item.name)" class="wvg-mask-chip">
                       {{ resolveMaskRule(item.name) }}
                     </span>
+                    <svg
+                      v-if="sparklineEnabled && columnSparklines[item.name]?.points"
+                      :viewBox="`0 0 ${columnSparklines[item.name].width} ${columnSparklines[item.name].height}`"
+                      width="48"
+                      height="16"
+                      class="wvg-header-spark"
+                      aria-hidden="true"
+                    >
+                      <polyline :points="columnSparklines[item.name].points" fill="none" stroke="var(--c-accent)" stroke-width="1.5" />
+                    </svg>
                   </span>
                   <span v-if="getSortBadge(item.name)" class="wvg-sort-badge" aria-hidden="true">
                     {{ getSortBadge(item.name) }}
@@ -386,13 +474,19 @@
               :key="`lc-${rowEntry.viewIndex}-${item.name}`"
               class="wvg-td wvg-sticky-left"
               :class="getCellClassList(rowEntry.viewIndex, item.displayIndex, item.name, getCellRaw(rowEntry.row, item), pIdx === leftPinnedColDescriptors.length - 1 ? 'left-edge' : '')"
-              :style="getLeftPinStyle(pIdx, item.width, false)"
+              :style="getLeftPinCellStyle(pIdx, item.width, item.name, getCellRaw(rowEntry.row, item))"
               @mousedown.left="handleCellMouseDown($event, rowEntry.viewIndex, item.displayIndex)"
               @mouseenter="handleCellMouseEnter(rowEntry.viewIndex, item.displayIndex)"
               @contextmenu.prevent="openCellMenu($event, rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
-              @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
+              @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
             >
               <div class="wvg-cell-content">
+                <span
+                  v-if="dataBarEnabled && getCellDataBarWidth(item.name, getCellRaw(rowEntry.row, item)) !== null"
+                  class="wvg-cell-databar"
+                  :style="{ width: `${getCellDataBarWidth(item.name, getCellRaw(rowEntry.row, item))}%` }"
+                  aria-hidden="true"
+                />
                 <span v-if="isCellNull(getCellRaw(rowEntry.row, item))" class="wvg-null-badge">&lt;NULL&gt;</span>
                 <span v-else-if="showWhitespace && isEmptyStr(getCellRaw(rowEntry.row, item))" class="wvg-empty-str-badge">""</span>
                 <span v-else class="wvg-cell-text">{{ renderCellText(getCellRaw(rowEntry.row, item)) }}</span>
@@ -404,9 +498,9 @@
                 <button
                   type="button"
                   class="wvg-inspect-btn"
-                  title="预览详情 / JSON / 空间矢量"
+                  title="预览详情 / JSON 树 / 空间矢量"
                   @mousedown.stop
-                  @click.stop="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
+                  @click.stop="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
                 >
                   ⤢
                 </button>
@@ -427,13 +521,19 @@
               :key="`mc-${rowEntry.viewIndex}-${item.name}`"
               class="wvg-td"
               :class="getCellClassList(rowEntry.viewIndex, item.displayIndex, item.name, getCellRaw(rowEntry.row, item), '')"
-              :style="{ width: `${item.width}px`, minWidth: `${item.width}px`, maxWidth: `${item.width}px` }"
+              :style="getMiddleCellStyle(item.width, item.name, getCellRaw(rowEntry.row, item))"
               @mousedown.left="handleCellMouseDown($event, rowEntry.viewIndex, item.displayIndex)"
               @mouseenter="handleCellMouseEnter(rowEntry.viewIndex, item.displayIndex)"
               @contextmenu.prevent="openCellMenu($event, rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
-              @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
+              @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
             >
               <div class="wvg-cell-content">
+                <span
+                  v-if="dataBarEnabled && getCellDataBarWidth(item.name, getCellRaw(rowEntry.row, item)) !== null"
+                  class="wvg-cell-databar"
+                  :style="{ width: `${getCellDataBarWidth(item.name, getCellRaw(rowEntry.row, item))}%` }"
+                  aria-hidden="true"
+                />
                 <span v-if="isCellNull(getCellRaw(rowEntry.row, item))" class="wvg-null-badge">&lt;NULL&gt;</span>
                 <span v-else-if="showWhitespace && isEmptyStr(getCellRaw(rowEntry.row, item))" class="wvg-empty-str-badge">""</span>
                 <span v-else class="wvg-cell-text">{{ renderCellText(getCellRaw(rowEntry.row, item)) }}</span>
@@ -445,9 +545,9 @@
                 <button
                   type="button"
                   class="wvg-inspect-btn"
-                  title="预览详情 / JSON / 空间矢量"
+                  title="预览详情 / JSON 树 / 空间矢量"
                   @mousedown.stop
-                  @click.stop="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
+                  @click.stop="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
                 >
                   ⤢
                 </button>
@@ -468,13 +568,19 @@
               :key="`rc-${rowEntry.viewIndex}-${item.name}`"
               class="wvg-td wvg-sticky-right"
               :class="getCellClassList(rowEntry.viewIndex, item.displayIndex, item.name, getCellRaw(rowEntry.row, item), pIdx === 0 ? 'right-edge' : '')"
-              :style="getRightPinStyle(pIdx, item.width, false)"
+              :style="getRightPinCellStyle(pIdx, item.width, item.name, getCellRaw(rowEntry.row, item))"
               @mousedown.left="handleCellMouseDown($event, rowEntry.viewIndex, item.displayIndex)"
               @mouseenter="handleCellMouseEnter(rowEntry.viewIndex, item.displayIndex)"
               @contextmenu.prevent="openCellMenu($event, rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
-              @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
+              @dblclick="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
             >
               <div class="wvg-cell-content">
+                <span
+                  v-if="dataBarEnabled && getCellDataBarWidth(item.name, getCellRaw(rowEntry.row, item)) !== null"
+                  class="wvg-cell-databar"
+                  :style="{ width: `${getCellDataBarWidth(item.name, getCellRaw(rowEntry.row, item))}%` }"
+                  aria-hidden="true"
+                />
                 <span v-if="isCellNull(getCellRaw(rowEntry.row, item))" class="wvg-null-badge">&lt;NULL&gt;</span>
                 <span v-else-if="showWhitespace && isEmptyStr(getCellRaw(rowEntry.row, item))" class="wvg-empty-str-badge">""</span>
                 <span v-else class="wvg-cell-text">{{ renderCellText(getCellRaw(rowEntry.row, item)) }}</span>
@@ -486,9 +592,9 @@
                 <button
                   type="button"
                   class="wvg-inspect-btn"
-                  title="预览详情 / JSON / 空间矢量"
+                  title="预览详情 / JSON 树 / 空间矢量"
                   @mousedown.stop
-                  @click.stop="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item))"
+                  @click.stop="openCellInspector(rowEntry.viewIndex, item.name, getCellRaw(rowEntry.row, item), rowEntry.row)"
                 >
                   ⤢
                 </button>
@@ -591,6 +697,9 @@
       </button>
       <button type="button" class="wvg-menu-item" @click="handleCellMenuInspect">
         大字段 / 二进制嗅探预览
+      </button>
+      <button type="button" class="wvg-menu-item" @click="handleCellMenuJsonTree">
+        JSON 树形浏览与精准更新 SQL
       </button>
       <button type="button" class="wvg-menu-item" :disabled="!exportAllowed" @click="handleCellMenuCopy">
         复制单元格值
@@ -759,6 +868,15 @@
             <el-radio-button value="raw">原始文本</el-radio-button>
           </el-radio-group>
           <el-button
+            v-if="inspectedCell.isJson"
+            size="small"
+            type="success"
+            plain
+            @click="openJsonTreeFromInspector"
+          >
+            JSON 树与精准局部更新 SQL
+          </el-button>
+          <el-button
             size="small"
             type="primary"
             plain
@@ -788,6 +906,18 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, CopyDocument, Search } from '@element-plus/icons-vue'
 import { embedBlindWatermark } from '../../utils/blindWatermark'
+import WebTransposedGridPanel from './WebTransposedGridPanel.vue'
+import {
+  CUSTOM_DATA_EXTRACTOR_SPECS,
+  buildInlineSparklineSvgPoints,
+  computeCellDataBarPct,
+  computeColumnHeatmapStyle,
+  computeColumnNumericRange,
+  extractDataWithFormat,
+  type ColumnNumericRange,
+  type CustomDataExtractorFormat,
+  type SparklineSvgResult
+} from '../../utils/zenithWorkbenchTools'
 import {
   inspectBinaryPayload,
   parseCustomProtoFieldMap,
@@ -853,6 +983,9 @@ const props = withDefaults(
     maxHeight?: number
     pinnedLabel?: string
     enableRelatedRows?: boolean
+    heatmapEnabled?: boolean
+    dataBarEnabled?: boolean
+    sparklineEnabled?: boolean
   }>(),
   {
     columnMetaMap: () => ({}),
@@ -864,7 +997,10 @@ const props = withDefaults(
     treatStringNull: true,
     maxHeight: 420,
     pinnedLabel: '',
-    enableRelatedRows: true
+    enableRelatedRows: true,
+    heatmapEnabled: false,
+    dataBarEnabled: false,
+    sparklineEnabled: false
   }
 )
 
@@ -872,6 +1008,7 @@ const emit = defineEmits<{
   (e: 'drill-related-rows', payload: { column: string; value: unknown; row: GridRow; rowIndex: number }): void
   (e: 'pin-result', payload: { columns: string[]; rows: GridRow[] }): void
   (e: 'open-pinned-diff'): void
+  (e: 'open-json-tree', payload: { column: string; rawValue: unknown; rowData: Record<string, unknown> | null }): void
 }>()
 
 const scrollViewportRef = ref<HTMLElement | null>(null)
@@ -882,6 +1019,8 @@ const viewportWidth = ref(960)
 const filterQuery = ref('')
 const showWhitespace = ref(false)
 const showPivotPanel = ref(false)
+const showTransposePanel = ref(false)
+const inspectedRowData = ref<Record<string, unknown> | null>(null)
 const pivotGroupCol = ref('')
 const pivotValueCol = ref('')
 const pivotAgg = ref<PivotAggregation>('count')
@@ -1178,6 +1317,66 @@ const getRightPinStyle = (pIdx: number, width: number, isHeader: boolean): Recor
   }
 }
 
+const columnNumericRanges = computed<Record<string, ColumnNumericRange>>(() => {
+  const out: Record<string, ColumnNumericRange> = {}
+  if (!props.heatmapEnabled && !props.dataBarEnabled) return out
+  for (let i = 0; i < props.columns.length; i += 1) {
+    const col = props.columns[i]
+    const range = computeColumnNumericRange(sortedRows.value, col, i)
+    if (range) out[col] = range
+  }
+  return out
+})
+
+const columnSparklines = computed<Record<string, SparklineSvgResult>>(() => {
+  const out: Record<string, SparklineSvgResult> = {}
+  if (!props.sparklineEnabled || sortedRows.value.length < 2) return out
+  const sampleRows = sortedRows.value.slice(0, 60)
+  for (let i = 0; i < props.columns.length; i += 1) {
+    const col = props.columns[i]
+    const vals = sampleRows.map((r) => getGridCellValue(r, col, i) as any)
+    const spark = buildInlineSparklineSvgPoints(vals, { width: 48, height: 16, padding: 2 })
+    if (spark.coords.length >= 2) out[col] = spark
+  }
+  return out
+})
+
+const getHeatmapBg = (colName: string, rawVal: unknown): string | undefined => {
+  if (!props.heatmapEnabled) return undefined
+  const range = columnNumericRanges.value[colName]
+  if (!range) return undefined
+  return computeColumnHeatmapStyle(rawVal, range.min, range.max)?.backgroundColor
+}
+
+const getCellDataBarWidth = (colName: string, rawVal: unknown): number | null => {
+  if (!props.dataBarEnabled) return null
+  const range = columnNumericRanges.value[colName]
+  if (!range) return null
+  return computeCellDataBarPct(rawVal, range.min, range.max)
+}
+
+const getLeftPinCellStyle = (pIdx: number, width: number, colName: string, rawVal: unknown) => {
+  const base = getLeftPinStyle(pIdx, width, false)
+  const bg = getHeatmapBg(colName, rawVal)
+  return bg ? { ...base, backgroundColor: bg } : base
+}
+
+const getMiddleCellStyle = (width: number, colName: string, rawVal: unknown) => {
+  const base: Record<string, string | number> = {
+    width: `${width}px`,
+    minWidth: `${width}px`,
+    maxWidth: `${width}px`
+  }
+  const bg = getHeatmapBg(colName, rawVal)
+  return bg ? { ...base, backgroundColor: bg } : base
+}
+
+const getRightPinCellStyle = (pIdx: number, width: number, colName: string, rawVal: unknown) => {
+  const base = getRightPinStyle(pIdx, width, false)
+  const bg = getHeatmapBg(colName, rawVal)
+  return bg ? { ...base, backgroundColor: bg } : base
+}
+
 const getCellRaw = (row: GridRow, desc: OrderedColumnDescriptor): unknown =>
   getGridCellValue(row, desc.name, desc.origIndex)
 
@@ -1372,12 +1571,74 @@ const handleCellMenuDrillRelated = () => {
   }
 }
 
+const toPlainRowRecord = (row?: GridRow | null): Record<string, unknown> | null => {
+  if (!row) return null
+  if (!Array.isArray(row) && typeof row === 'object') return row as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  props.columns.forEach((c, idx) => {
+    out[c] = Array.isArray(row) ? row[idx] : undefined
+  })
+  return out
+}
+
 const handleCellMenuInspect = () => {
   const idx = cellMenu.rowIndex
   const col = cellMenu.column
   const val = cellMenu.rawValue
+  const row = cellMenu.row
   closeHeaderMenu()
-  openCellInspector(idx, col, val)
+  openCellInspector(idx, col, val, row)
+}
+
+const handleCellMenuJsonTree = () => {
+  const col = cellMenu.column
+  const val = cellMenu.rawValue
+  const rowRec = toPlainRowRecord(cellMenu.row)
+  closeHeaderMenu()
+  emit('open-json-tree', { column: col, rawValue: val, rowData: rowRec })
+}
+
+const toggleTransposePanel = () => {
+  showTransposePanel.value = !showTransposePanel.value
+}
+
+const handleInspectFromTranspose = (payload: { originalRowIdx: number; colName: string; rawValue: unknown }) => {
+  const row = sortedRows.value[payload.originalRowIdx] || null
+  openCellInspector(payload.originalRowIdx, payload.colName, payload.rawValue, row)
+}
+
+const handleCustomExtractorCommand = async (cmd: string) => {
+  if (!props.exportAllowed) {
+    ElMessage.warning('当前实例未开放数据导出或复制权限')
+    return
+  }
+  const { cols, rows } = extractTargetSlice()
+  if (cols.length === 0 || rows.length === 0) return
+  const fmt = cmd as CustomDataExtractorFormat
+  const rawOutput = extractDataWithFormat(fmt, cols, rows, {
+    tableName: props.tableNameHint || 'QueryResult',
+    treatStringNull: props.treatStringNull
+  })
+  const watermarked = embedBlindWatermark(rawOutput, {
+    username: props.watermarkUser || 'anonymous',
+    tenantId: props.watermarkTenant || '1',
+    sourceTag: `web_grid_ext_${fmt}`
+  })
+  const ok = await writeClipboard(watermarked)
+  if (ok) {
+    const label = CUSTOM_DATA_EXTRACTOR_SPECS.find((s) => s.format === fmt)?.label || fmt
+    ElMessage.success(`已提取并复制为 ${label}（含溯源盲水印）`)
+  } else {
+    ElMessage.error('写入剪贴板失败')
+  }
+}
+
+const openJsonTreeFromInspector = () => {
+  if (!inspectedCell.value) return
+  const col = inspectedCell.value.column
+  const rawVal = inspectedRawValue.value
+  inspectorVisible.value = false
+  emit('open-json-tree', { column: col, rawValue: rawVal, rowData: inspectedRowData.value })
 }
 
 const handleCellMenuCopy = async () => {
@@ -1581,7 +1842,8 @@ const copyDecodedBinaryText = async () => {
   if (ok) ElMessage.success('已复制解码结果（含溯源盲水印）')
 }
 
-const openCellInspector = (rowIndex: number, column: string, rawVal: unknown) => {
+const openCellInspector = (rowIndex: number, column: string, rawVal: unknown, rowObj?: GridRow | null) => {
+  inspectedRowData.value = toPlainRowRecord(rowObj ?? sortedRows.value[rowIndex] ?? null)
   const wsInfo = inspectCellWhitespace(rawVal, nullOpts.value)
   inspectedBinary.value = null
   if (wsInfo.isNull) {
@@ -2061,6 +2323,7 @@ onBeforeUnmount(() => {
 }
 
 .wvg-cell-content {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2069,12 +2332,30 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.wvg-cell-databar {
+  position: absolute;
+  inset-block: 3px;
+  inset-inline-start: 0;
+  background: color-mix(in srgb, var(--c-accent) 18%, transparent);
+  border-radius: 3px;
+  pointer-events: none;
+  z-index: 0;
+}
+
 .wvg-cell-text {
+  position: relative;
+  z-index: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
   min-width: 0;
+}
+
+.wvg-header-spark {
+  flex-shrink: 0;
+  display: inline-block;
+  margin-left: 4px;
 }
 
 .wvg-null-badge {

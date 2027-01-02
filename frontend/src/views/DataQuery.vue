@@ -428,9 +428,29 @@
                 @run-sql="handleMonacoRunSql"
                 @inline-ai="handleOpenInlineAiFromMonaco"
                 @cursor-change="handleMonacoCursorChange"
+                @open-outline="sqlOutlineVisible = true"
+                @quick-doc="handleQuickDocSymbol"
               />
             </template>
           </SplitSqlEditorPane>
+
+          <!-- P10: Alt+7 SQL 结构大纲 / 单 CTE 独立运行 / Ctrl+Q 对象速查与条件视效控制 -->
+          <WebSqlOutlineAndQuickDoc
+            v-model:outline-visible="sqlOutlineVisible"
+            v-model:quick-doc-visible="quickDocVisible"
+            v-model:heatmap-enabled="gridHeatmapEnabled"
+            v-model:data-bar-enabled="gridDataBarEnabled"
+            v-model:sparkline-enabled="gridSparklineEnabled"
+            :sql="currentTab.sql"
+            :db-type="currentDbType"
+            :instance-id="selectedInstanceId"
+            :db-name="selectedDbName"
+            :tables="tableList"
+            :quick-doc-symbol="quickDocSymbol"
+            @jump-to-line="handleJumpToEditorLine"
+            @run-cte-sql="handleRunIsolatedCteSql"
+            @apply-sql="handleApplyPowerSql"
+          />
         </div>
 
         <!-- 结果展示 Tabs：数据结果集 vs 表结构定义 -->
@@ -507,6 +527,14 @@
                     <el-button size="small" plain @click="openRecordFormDrawer('form')">
                       单行表单
                     </el-button>
+                    <el-button
+                      size="small"
+                      :type="liveTailVisible ? 'success' : 'default'"
+                      plain
+                      @click="liveTailVisible = !liveTailVisible"
+                    >
+                      实时表尾 (Tail)
+                    </el-button>
                     <el-button size="small" type="primary" plain @click="spatialDrawerVisible = true">
                       GIS 空间图层
                     </el-button>
@@ -568,6 +596,19 @@
 
                 <!-- 动态表格（双轴高性能虚拟结果网格与经典分页双模式切换） -->
                 <div v-if="currentTab.result && currentTab.result.success" class="table-render-wrap">
+                  <!-- P10: Live Table Tail 实时表尾流监听控制条 -->
+                  <WebLiveTableTailBar
+                    :visible="liveTailVisible"
+                    :instance-id="selectedInstanceId"
+                    :db-name="selectedDbName"
+                    :table-name="currentTab.queriedTables?.[0] || currentActiveTable || ''"
+                    :db-type="currentDbType"
+                    :available-columns="displayColumns"
+                    :rows="displayAllRows"
+                    @close="liveTailVisible = false"
+                    @apply-sql="handleApplyPowerSql"
+                  />
+
                   <WebVirtualResultGrid
                     v-if="useVirtualGrid"
                     :columns="displayColumns"
@@ -580,10 +621,14 @@
                     :table-name-hint="currentActiveTable || selectedDbName || 'query_result'"
                     :pinned-label="pinnedResultSnapshot?.label || ''"
                     :enable-related-rows="true"
+                    :heatmap-enabled="gridHeatmapEnabled"
+                    :data-bar-enabled="gridDataBarEnabled"
+                    :sparkline-enabled="gridSparklineEnabled"
                     :max-height="410"
                     @drill-related-rows="handleDrillRelatedRows"
                     @pin-result="handlePinResultSnapshot"
                     @open-pinned-diff="pinnedDiffDialogVisible = true"
+                    @open-json-tree="handleOpenJsonTreeDrawer"
                   />
                   <DataQueryClassicTable
                     v-else
@@ -704,10 +749,14 @@
       :quick-access-form="quickAccessForm"
       v-model:shortcut-help-visible="shortcutHelpVisible"
       :shortcut-list="ideShortcutList"
+      v-model:quick-lineage-visible="quickLineageVisible"
+      :quick-lineage-edges="quickLineageEdges"
+      :quick-lineage-svg="quickLineageSvg"
       @choose-scope="executeChosenScope"
       @submit-save-query="submitSaveQuery"
       @submit-quick-access="submitQuickAccessRequest"
       @navigate-query-access="router.push('/query-access')"
+      @go-full-lineage="goToFullLineageHub"
     />
 
     <!-- SQL 查询历史与收藏抽屉 -->
@@ -771,51 +820,19 @@
       @apply-sql="handleApplyAndRunSpatialSql"
     />
 
-    <!-- P8: 当前 SQL 字段级血缘实时预览弹窗 -->
-    <el-dialog v-model="quickLineageVisible" title="当前 SQL 字段级数据血缘预览" width="860px" append-to-body>
-      <div class="lineage-dialog-top">
-        <span style="font-size: 12.5px; color: var(--c-text-3);">
-          已提取 <b>{{ quickLineageEdges.length }}</b> 条字段级映射边（含敏感脱敏级别继承标记）
-        </span>
-        <el-button size="small" type="primary" plain @click="goToFullLineageHub">
-          前往完整血缘与爆炸半径中心 →
-        </el-button>
-      </div>
-      <div v-if="quickLineageSvg.edges.length > 0" class="lineage-svg-box">
-        <svg :viewBox="`0 0 ${quickLineageSvg.width} ${quickLineageSvg.height}`" width="100%" :height="quickLineageSvg.height" role="img" aria-label="当前 SQL 字段血缘图">
-          <g v-for="edge in quickLineageSvg.edges" :key="edge.id">
-            <path :d="edge.pathD" fill="none" :stroke="edge.maskMeta.stroke" stroke-width="2" />
-          </g>
-          <g v-for="node in quickLineageSvg.sourceNodes" :key="node.id">
-            <rect :x="node.x" :y="node.y" :width="node.width" :height="node.height" rx="8" fill="var(--c-surface)" :stroke="node.maskMeta.stroke" stroke-width="1.5" />
-            <text :x="node.x + 12" :y="node.y + 21" font-size="11.5" font-weight="700" fill="var(--c-text)">{{ node.tableOrObject }}</text>
-            <text :x="node.x + 12" :y="node.y + 39" font-size="12" font-family="monospace" fill="var(--c-accent)">.{{ node.columnName }} ({{ node.maskMeta.level }})</text>
-          </g>
-          <g v-for="node in quickLineageSvg.targetNodes" :key="node.id">
-            <rect :x="node.x" :y="node.y" :width="node.width" :height="node.height" rx="8" fill="var(--c-surface)" :stroke="node.maskMeta.stroke" stroke-width="1.5" />
-            <text :x="node.x + 12" :y="node.y + 21" font-size="11.5" font-weight="700" fill="var(--c-text)">{{ node.tableOrObject }}</text>
-            <text :x="node.x + 12" :y="node.y + 39" font-size="12" font-family="monospace" fill="var(--c-success)">.{{ node.columnName }}</text>
-          </g>
-        </svg>
-      </div>
-      <el-table v-if="quickLineageEdges.length > 0" :data="quickLineageEdges" size="small" border stripe max-height="220">
-        <el-table-column label="源表字段" min-width="180">
-          <template #default="{ row }"><code>{{ row.sourceTable }}.{{ row.sourceColumn }}</code></template>
-        </el-table-column>
-        <el-table-column label="输出列" min-width="160">
-          <template #default="{ row }"><code>{{ row.targetName }}.{{ row.targetColumn }}</code></template>
-        </el-table-column>
-        <el-table-column prop="transformExpr" label="投影 / 转换表达式" min-width="190" show-overflow-tooltip />
-        <el-table-column label="继承敏感级别" width="110" align="center">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.inheritedMaskLevel === 'L4' ? 'danger' : (row.inheritedMaskLevel === 'L3' ? 'warning' : 'info')">
-              {{ row.inheritedMaskLevel || 'NONE' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-      </el-table>
-      <el-empty v-else description="未能从当前 SQL 中提取出表列投影血缘，请检查 SELECT 字段与 FROM 表名" :image-size="52" />
-    </el-dialog>
+    <!-- P10: JSON 树形浏览与精准局部更新 SQL 生成抽屉（静态同步引入） -->
+    <WebJsonTreeEditorDrawer
+      v-model="jsonTreeDrawerVisible"
+      :raw-value="jsonTreePayload.rawValue"
+      :column-name="jsonTreePayload.column"
+      :table-name="currentTab?.queriedTables?.[0] || currentActiveTable || 'target_table'"
+      :db-type="currentDbType"
+      :row-data="jsonTreePayload.rowData"
+      :primary-key-columns="detectedPrimaryKeyCols"
+      :export-allowed="isQueryExportSupported"
+      @apply-sql="handleApplyPowerSql"
+      @create-ticket="handleCreateTicketFromDrawer"
+    />
   </div>
 </template>
 
@@ -851,6 +868,9 @@ import WebRecordFormDrawer from '../components/query/WebRecordFormDrawer.vue'
 import WebSpatialLayerDrawer from '../components/query/WebSpatialLayerDrawer.vue'
 import WebGridSummaryFooter, { type VirtualFormulaColumnDef } from '../components/query/WebGridSummaryFooter.vue'
 import WebSqlParamProfileBar from '../components/query/WebSqlParamProfileBar.vue'
+import WebJsonTreeEditorDrawer from '../components/query/WebJsonTreeEditorDrawer.vue'
+import WebLiveTableTailBar from '../components/query/WebLiveTableTailBar.vue'
+import WebSqlOutlineAndQuickDoc from '../components/query/WebSqlOutlineAndQuickDoc.vue'
 import { useDataQueryHistoryAndSaved } from '../composables/useDataQueryHistoryAndSaved'
 import { useDataQueryExports } from '../composables/useDataQueryExports'
 import { compileVirtualFormula } from '../utils/omniFlagshipTools'
@@ -902,6 +922,47 @@ const spatialDrawerVisible = ref(false)
 const paramBarForceOpen = ref(false)
 const paramProfileBarRef = ref<InstanceType<typeof WebSqlParamProfileBar> | null>(null)
 const virtualFormulaColumns = ref<VirtualFormulaColumnDef[]>([])
+
+// P10: SQL 结构大纲 (Alt+7)、对象速查文档 (Ctrl+Q)、JSON 树精准更新、实时表尾流与热力图/数据条/迷你图开关
+const sqlOutlineVisible = ref(false)
+const quickDocVisible = ref(false)
+const quickDocSymbol = ref('')
+const liveTailVisible = ref(false)
+const gridHeatmapEnabled = ref(false)
+const gridDataBarEnabled = ref(false)
+const gridSparklineEnabled = ref(false)
+const jsonTreeDrawerVisible = ref(false)
+const jsonTreePayload = ref<{ column: string; rawValue: unknown; rowData: Record<string, unknown> | null }>({
+  column: '',
+  rawValue: null,
+  rowData: null
+})
+
+const detectedPrimaryKeyCols = computed(() =>
+  Object.values(columnMetaByName.value)
+    .filter((m) => m.columnKey === 'PRI')
+    .map((m) => m.columnName)
+)
+
+const handleOpenJsonTreeDrawer = (payload: { column: string; rawValue: unknown; rowData: Record<string, unknown> | null }) => {
+  jsonTreePayload.value = payload
+  jsonTreeDrawerVisible.value = true
+}
+
+const handleJumpToEditorLine = (lineNumber: number) => {
+  sqlEditorRef.value?.jumpToLine?.(lineNumber)
+}
+
+const handleQuickDocSymbol = (symbol: string) => {
+  quickDocSymbol.value = symbol || currentActiveTable.value || ''
+  quickDocVisible.value = true
+}
+
+const handleRunIsolatedCteSql = (payload: { cteName: string; sql: string; includedCtes: string[] }) => {
+  if (!payload?.sql) return
+  ElMessage.info(`正在独立运行 CTE [${payload.cteName}]（含上游依赖：${payload.includedCtes.join(' → ')}）`)
+  void handleExecuteQuery(payload.sql)
+}
 
 const openRecordFormDrawer = (mode: 'form' | 'paste', rowIdx = 0) => {
   recordFormInitialMode.value = mode
@@ -1233,6 +1294,8 @@ const ideShortcutList = [
   { keys: 'Ctrl / ⌘ + I', desc: '唤起 AI 内联改写绿/红差异预览（Tab 采纳 / Esc 放弃）' },
   { keys: 'Ctrl / ⌘ + .', desc: '展开光标处后缀快捷模板（.sel / .cnt / .nn / .null / .in / .join / .ord / .grp）' },
   { keys: 'Ctrl / ⌘ + Shift + F', desc: '一键规范格式化当前窗口 SQL' },
+  { keys: 'Alt + 7', desc: '打开 SQL 结构大纲与单 CTE 依赖隔离运行抽屉' },
+  { keys: 'Ctrl / ⌘ + Q', desc: '打开光标处数据表对象速查文档弹窗' },
   { keys: 'Alt + 1 ~ 9', desc: '快速切换第 1 至第 9 个查询标签页' },
   { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（跨工单、实例、库表检索）' },
   { keys: 'Shift + ?', desc: '打开 / 关闭快捷键速查面板（非编辑态）' }
@@ -2307,6 +2370,16 @@ const handleDataQueryKeyDown = (e: KeyboardEvent) => {
     handleFormatCurrentSql()
     return
   }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === '7') {
+    e.preventDefault()
+    sqlOutlineVisible.value = !sqlOutlineVisible.value
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'q') {
+    e.preventDefault()
+    handleQuickDocSymbol(sqlEditorRef.value?.getWordAtCursor?.() || currentActiveTable.value || '')
+    return
+  }
   if (e.altKey && !e.ctrlKey && !e.metaKey && e.key >= '1' && e.key <= '9') {
     const idx = parseInt(e.key, 10) - 1
     if (idx >= 0 && idx < queryTabs.value.length) {
@@ -2669,23 +2742,5 @@ onBeforeUnmount(() => {
 
 .tab-pill-label:hover .tab-edit-icon {
   opacity: 1;
-}
-
-.lineage-dialog-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.lineage-svg-box {
-  overflow-x: auto;
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  padding: 8px;
-  background: var(--c-muted-bg);
-  margin-bottom: 10px;
 }
 </style>

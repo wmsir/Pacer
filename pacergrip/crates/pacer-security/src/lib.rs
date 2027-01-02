@@ -69,3 +69,44 @@ pub fn base64_encode_standard(data: &[u8]) -> String {
 pub fn base64_encode_url_safe_no_pad(data: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
+
+/// Compile-size and DFA-bounded regular expression wrapper backed by linear-time matching,
+/// preventing ReDoS and oversized pattern compilation in user-supplied rules.
+pub struct BoundedRegex(regex::Regex);
+
+impl BoundedRegex {
+    const MAX_PATTERN_CHARS: usize = 512;
+    const MAX_COMPILED_SIZE_BYTES: usize = 2 * 1024 * 1024;
+
+    pub fn compile(pattern: &str) -> Result<Self, String> {
+        if pattern.is_empty() {
+            return Err("正则表达式不能为空".to_string());
+        }
+        if pattern.chars().count() > Self::MAX_PATTERN_CHARS {
+            return Err(format!(
+                "正则表达式过长（超过 {} 字符上限）",
+                Self::MAX_PATTERN_CHARS
+            ));
+        }
+        let compiled = regex::RegexBuilder::new(pattern)
+            .size_limit(Self::MAX_COMPILED_SIZE_BYTES)
+            .dfa_size_limit(Self::MAX_COMPILED_SIZE_BYTES)
+            .build()
+            .map_err(|e| format!("正则表达式语法无效或超出复杂度上限: {e}"))?;
+        Ok(Self(compiled))
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        self.0.is_match(text)
+    }
+
+    /// Replaces all matches in `text` with `replacement` and returns `(output, match_count)`.
+    pub fn replace_all_counted(&self, text: &str, replacement: &str) -> (String, usize) {
+        let count = self.0.find_iter(text).count();
+        if count == 0 {
+            return (text.to_string(), 0);
+        }
+        let replaced = self.0.replace_all(text, replacement).into_owned();
+        (replaced, count)
+    }
+}

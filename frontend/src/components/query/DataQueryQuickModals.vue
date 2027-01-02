@@ -135,6 +135,58 @@
       <el-table-column label="功能说明" prop="desc" />
     </el-table>
   </el-dialog>
+
+  <!-- 5. 当前 SQL 字段级血缘实时预览弹窗 -->
+  <el-dialog
+    :model-value="quickLineageVisible"
+    title="当前 SQL 字段级数据血缘预览"
+    width="860px"
+    append-to-body
+    @update:model-value="(v: boolean) => emit('update:quickLineageVisible', v)"
+  >
+    <div class="lineage-dialog-top">
+      <span class="history-stats">
+        已提取 <b>{{ quickLineageEdges.length }}</b> 条字段级映射边（含敏感脱敏级别继承标记）
+      </span>
+      <el-button size="small" type="primary" plain @click="emit('go-full-lineage')">
+        前往完整血缘与爆炸半径中心 →
+      </el-button>
+    </div>
+    <div v-if="quickLineageSvg && quickLineageSvg.edges.length > 0" class="lineage-svg-box">
+      <svg :viewBox="`0 0 ${quickLineageSvg.width} ${quickLineageSvg.height}`" width="100%" :height="quickLineageSvg.height" role="img" aria-label="当前 SQL 字段血缘图">
+        <g v-for="edge in quickLineageSvg.edges" :key="edge.id">
+          <path :d="edge.pathD" fill="none" :stroke="edge.maskMeta.stroke" stroke-width="2" />
+        </g>
+        <g v-for="node in quickLineageSvg.sourceNodes" :key="node.id">
+          <rect :x="node.x" :y="node.y" :width="node.width" :height="node.height" rx="8" fill="var(--c-surface)" :stroke="node.maskMeta.stroke" stroke-width="1.5" />
+          <text :x="node.x + 12" :y="node.y + 21" font-size="11.5" font-weight="700" fill="var(--c-text)">{{ node.tableOrObject }}</text>
+          <text :x="node.x + 12" :y="node.y + 39" font-size="12" font-family="monospace" fill="var(--c-accent)">.{{ node.columnName }} ({{ node.maskMeta.level }})</text>
+        </g>
+        <g v-for="node in quickLineageSvg.targetNodes" :key="node.id">
+          <rect :x="node.x" :y="node.y" :width="node.width" :height="node.height" rx="8" fill="var(--c-surface)" :stroke="node.maskMeta.stroke" stroke-width="1.5" />
+          <text :x="node.x + 12" :y="node.y + 21" font-size="11.5" font-weight="700" fill="var(--c-text)">{{ node.tableOrObject }}</text>
+          <text :x="node.x + 12" :y="node.y + 39" font-size="12" font-family="monospace" fill="var(--c-success)">.{{ node.columnName }}</text>
+        </g>
+      </svg>
+    </div>
+    <el-table v-if="quickLineageEdges.length > 0" :data="quickLineageEdges" size="small" border stripe max-height="220">
+      <el-table-column label="源表字段" min-width="180">
+        <template #default="{ row }"><code>{{ row.sourceTable }}.{{ row.sourceColumn }}</code></template>
+      </el-table-column>
+      <el-table-column label="输出列" min-width="160">
+        <template #default="{ row }"><code>{{ row.targetName }}.{{ row.targetColumn }}</code></template>
+      </el-table-column>
+      <el-table-column prop="transformExpr" label="投影 / 转换表达式" min-width="190" show-overflow-tooltip />
+      <el-table-column label="继承敏感级别" width="110" align="center">
+        <template #default="{ row }">
+          <el-tag size="small" :type="row.inheritedMaskLevel === 'L4' ? 'danger' : (row.inheritedMaskLevel === 'L3' ? 'warning' : 'info')">
+            {{ row.inheritedMaskLevel || 'NONE' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+    </el-table>
+    <el-empty v-else description="未能从当前 SQL 中提取出表列投影血缘，请检查 SELECT 字段与 FROM 表名" :image-size="52" />
+  </el-dialog>
 </template>
 
 <script setup lang="ts">
@@ -146,21 +198,31 @@ const EXPIRE_OPTS = [
   { label: '7 天 (168h)', hours: 168 }
 ]
 
-defineProps<{
-  scopePickerVisible: boolean
-  scopeCandidates: WebExecutableRange[]
-  saveQueryDialogVisible: boolean
-  saveQueryTitle: string
-  saveQuerySubmitting: boolean
-  currentSql: string
-  instanceLabel: string
-  dbName: string
-  quickAccessDrawerVisible: boolean
-  quickAccessSubmitting: boolean
-  quickAccessForm: { tablesText: string; expireHours: number; reason: string }
-  shortcutHelpVisible: boolean
-  shortcutList: Array<{ keys: string; desc: string }>
-}>()
+withDefaults(
+  defineProps<{
+    scopePickerVisible: boolean
+    scopeCandidates: WebExecutableRange[]
+    saveQueryDialogVisible: boolean
+    saveQueryTitle: string
+    saveQuerySubmitting: boolean
+    currentSql: string
+    instanceLabel: string
+    dbName: string
+    quickAccessDrawerVisible: boolean
+    quickAccessSubmitting: boolean
+    quickAccessForm: { tablesText: string; expireHours: number; reason: string }
+    shortcutHelpVisible: boolean
+    shortcutList: Array<{ keys: string; desc: string }>
+    quickLineageVisible?: boolean
+    quickLineageEdges?: any[]
+    quickLineageSvg?: any
+  }>(),
+  {
+    quickLineageVisible: false,
+    quickLineageEdges: () => [],
+    quickLineageSvg: null
+  }
+)
 
 const emit = defineEmits<{
   (e: 'update:scopePickerVisible', v: boolean): void
@@ -172,6 +234,8 @@ const emit = defineEmits<{
   (e: 'submit-quick-access'): void
   (e: 'navigate-query-access'): void
   (e: 'update:shortcutHelpVisible', v: boolean): void
+  (e: 'update:quickLineageVisible', v: boolean): void
+  (e: 'go-full-lineage'): void
 }>()
 
 const goToAllAccessRequests = () => {
@@ -191,4 +255,6 @@ const goToAllAccessRequests = () => {
 .history-stats { font-size: 12px; color: var(--c-text-3); }
 .history-card-sql { margin: 0; padding: 10px; border-radius: 6px; background: var(--c-muted-bg); border: 1px solid var(--c-border); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow: auto; }
 .kbd-chip { display: inline-block; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--c-border); background: var(--c-muted-bg); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; }
+.lineage-dialog-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.lineage-svg-box { overflow-x: auto; border: 1px solid var(--c-border); border-radius: 8px; padding: 8px; background: var(--c-muted-bg); margin-bottom: 10px; }
 </style>

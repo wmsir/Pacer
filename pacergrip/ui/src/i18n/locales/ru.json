@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Постфиксное раскрытие SQL-шаблонов",
     "paramProfilesLabel": "Именованные профили параметров",
     "logicalShardQueryTitle": "Широковещательный запрос по логическим шардам",
-    "sqlUnitTestSarifTitle": "Транзакционные SQL-тесты и отчёт SARIF"
+    "sqlUnitTestSarifTitle": "Транзакционные SQL-тесты и отчёт SARIF",
+    "transposedMatrixTitle": "Транспонированная матрица и сравнение записей",
+    "customDataExtractorsTitle": "12 пользовательских экстракторов данных",
+    "jsonTreeSurgicalEditorTitle": "Дерево JSON и точечное обновление путей",
+    "liveTableTailTitle": "Потоковое отслеживание изменений таблицы",
+    "sqlOutlineTitle": "Структура SQL-скрипта (Alt+7)",
+    "quickObjectDocTitle": "Быстрая справка по объекту ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Контроль незавершённой транзакции и авто-откат",
+    "planRegressionHintTitle": "Регрессия плана запроса и закрепление Hint",
+    "policyAsCodeDslTitle": "Политики аудита SQL (Policy DSL)",
+    "pgRlsSimulatorTitle": "Песочница PostgreSQL Row-Level Security",
+    "connectionFolderOrganizerTitle": "Многоуровневые папки подключений",
+    "redactedDiagBundleTitle": "Обезличенный пакет диагностики (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Очистка данных перед импортом",
+    "erModelSnapshotsTitle": "Снимки ER-модели и двусторонняя синхронизация"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Функции / Процедуры / Триггеры",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Строка итогов и виртуальные вычисляемые столбцы",
     "空间图层": "Интерактивный инспектор пространственных ГИС-слоёв",
     "参数方案": "Именованные профили параметров",
-    "逻辑分片直查": "Широковещательный запрос по логическим шардам"
+    "逻辑分片直查": "Широковещательный запрос по логическим шардам",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

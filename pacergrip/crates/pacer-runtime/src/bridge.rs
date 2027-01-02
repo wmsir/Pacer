@@ -242,20 +242,31 @@ impl BridgeRuntime {
 
     pub fn invoke_command_sync(&self, client_id: &str, cmd: &str, payload_json: &str) -> String {
         let cid = if client_id.trim().is_empty() {
-            "main"
+            "main".to_string()
         } else {
-            client_id.trim()
+            client_id.trim().to_string()
         };
+        let cmd_name = cmd.to_string();
+        let payload_str = payload_json.to_string();
         let state = Arc::clone(&self.state);
         let clients = Arc::clone(&self.clients);
-        let res = self.rt.block_on(Box::pin(dispatch_command(
-            &state,
-            &clients,
-            cid,
-            "sync",
-            cmd,
-            payload_json,
-        )));
+        // Dispatch on the runtime's 8 MiB worker thread stack so callers with smaller default
+        // OS stacks (e.g. Windows test / FFI threads) never hit stack overflow in debug builds.
+        let handle = self.rt.spawn(async move {
+            Box::pin(dispatch_command(
+                &state,
+                &clients,
+                &cid,
+                "sync",
+                &cmd_name,
+                &payload_str,
+            ))
+            .await
+        });
+        let res = match self.rt.block_on(handle) {
+            Ok(inner) => inner,
+            Err(join_err) => Err(format!("命令执行任务异常终止: {join_err}")),
+        };
         match res {
             Ok(data) => json!({ "ok": true, "data": data }).to_string(),
             Err(error) => json!({ "ok": false, "error": error }).to_string(),
@@ -2916,6 +2927,131 @@ async fn dispatch_flagship_tier_command(
             let a: A = parse_args(payload_json)?;
             to_value(crate::omni_flagship::logical_shard_query_studio(state, a.request).await?)
         }
+        other => Box::pin(dispatch_zenith_tier_command(state, other, payload_json)).await,
+    }
+}
+
+async fn dispatch_zenith_tier_command(
+    state: &AppState,
+    cmd: &str,
+    payload_json: &str,
+) -> Result<Value, String> {
+    match cmd {
+        "inspect_object_quick_doc_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::ObjectQuickDocRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                Box::pin(crate::zenith_excellence::inspect_object_quick_doc(
+                    state, a.request,
+                ))
+                .await?,
+            )
+        }
+        "parse_sql_structure_outline_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::SqlStructureOutlineRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::zenith_excellence::parse_sql_structure_outline(a.request)?)
+        }
+        "build_surgical_json_path_update_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::SurgicalJsonPathUpdateRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::zenith_excellence::build_surgical_json_path_update(
+                a.request,
+            )?)
+        }
+        "tail_table_live_changes_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::LiveTableTailRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                Box::pin(crate::zenith_excellence::tail_table_live_changes(
+                    state, a.request,
+                ))
+                .await?,
+            )
+        }
+        "clean_and_preview_import_data_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::DirtyImportCleanRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                Box::pin(crate::zenith_excellence::clean_and_preview_import_data(
+                    state, a.request,
+                ))
+                .await?,
+            )
+        }
+        "simulate_pg_rls_policy_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::PgRlsPolicySimRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                Box::pin(crate::zenith_excellence::simulate_pg_rls_policy(
+                    state, a.request,
+                ))
+                .await?,
+            )
+        }
+        "detect_plan_regression_studio_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::StudioPlanRegressionRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                Box::pin(crate::zenith_excellence::detect_plan_regression_studio(
+                    state, a.request,
+                ))
+                .await?,
+            )
+        }
+        "evaluate_custom_policy_dsl_studio_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::StudioPolicyDslEvalRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::zenith_excellence::evaluate_custom_policy_dsl_studio(
+                a.request,
+            )?)
+        }
+        "export_redacted_diagnostic_bundle_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::zenith_excellence::DiagnosticBundleExportRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                Box::pin(crate::zenith_excellence::export_redacted_diagnostic_bundle(
+                    state, a.request,
+                ))
+                .await?,
+            )
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }
@@ -3016,6 +3152,63 @@ mod tests {
         assert!(rt
             .approve_external_path("openTextFile", &cred.to_string_lossy())
             .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_bridge_runtime_zenith_tier_dispatch() {
+        let base = std::env::temp_dir().join(format!("pacer_zenith_bridge_{}", Uuid::new_v4()));
+        let exports = base.join("exports");
+        let cache = base.join("cache");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let rt = BridgeRuntime::new(base.clone(), exports, cache).expect("bridge runtime init");
+        rt.register_client("main");
+
+        let outline_raw = rt.invoke_command_sync(
+            "main",
+            "parse_sql_structure_outline_cmd",
+            &json!({
+                "request": {
+                    "sql": "WITH a AS (SELECT id FROM orders) SELECT * FROM a;",
+                    "dialect": "mysql"
+                }
+            })
+            .to_string(),
+        );
+        let outline: Value = serde_json::from_str(&outline_raw).unwrap();
+        assert_eq!(outline["ok"], json!(true), "outline failed: {outline_raw}");
+        assert_eq!(outline["data"]["ctes"].as_array().unwrap().len(), 1);
+
+        let patch_raw = rt.invoke_command_sync(
+            "main",
+            "build_surgical_json_path_update_cmd",
+            &json!({
+                "request": {
+                    "dialect": "postgresql",
+                    "tableName": "users",
+                    "jsonColumn": "profile",
+                    "jsonPath": "$.tier",
+                    "operation": "set",
+                    "newValueJson": "\"PRO\"",
+                    "pkColumns": ["id"],
+                    "pkValues": [1]
+                }
+            })
+            .to_string(),
+        );
+        let patch: Value = serde_json::from_str(&patch_raw).unwrap();
+        assert_eq!(patch["ok"], json!(true), "patch failed: {patch_raw}");
+        assert!(patch["data"]["sql"].as_str().unwrap().contains("jsonb_set"));
+
+        let diag_raw = rt.invoke_command_sync(
+            "main",
+            "export_redacted_diagnostic_bundle_cmd",
+            &json!({ "request": {} }).to_string(),
+        );
+        let diag: Value = serde_json::from_str(&diag_raw).unwrap();
+        assert_eq!(diag["ok"], json!(true), "diag failed: {diag_raw}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

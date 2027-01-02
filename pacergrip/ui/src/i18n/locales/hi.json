@@ -228,7 +228,21 @@
     "postfixCompletionHint": "पोस्टफ़िक्स SQL टेम्पलेट विस्तार",
     "paramProfilesLabel": "नामित पैरामीटर प्रोफ़ाइल",
     "logicalShardQueryTitle": "लॉजिकल शार्ड ब्रॉडकास्ट क्वेरी",
-    "sqlUnitTestSarifTitle": "ट्रांज़ैक्शनल SQL यूनिट टेस्ट और SARIF रिपोर्ट"
+    "sqlUnitTestSarifTitle": "ट्रांज़ैक्शनल SQL यूनिट टेस्ट और SARIF रिपोर्ट",
+    "transposedMatrixTitle": "ट्रांसपोज़्ड मैट्रिक्स और बहु-रिकॉर्ड अंतर",
+    "customDataExtractorsTitle": "12 कस्टम डेटा एक्सट्रैक्टर",
+    "jsonTreeSurgicalEditorTitle": "JSON ट्री संपादक और सटीक पथ पैच",
+    "liveTableTailTitle": "लाइव टेबल परिवर्तन स्ट्रीम मॉनिटर",
+    "sqlOutlineTitle": "SQL संरचना रूपरेखा (Alt+7)",
+    "quickObjectDocTitle": "त्वरित ऑब्जेक्ट दस्तावेज़ ({mod}+Q)",
+    "uncommittedTxGuardTitle": "असत्यापित लेनदेन सुरक्षा और ऑटो-रोलबैक",
+    "planRegressionHintTitle": "क्वेरी प्लान रिग्रेशन और हिंट पिनिंग",
+    "policyAsCodeDslTitle": "कस्टम SQL ऑडिट पॉलिसी DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL पंक्ति-स्तरीय सुरक्षा सैंडबॉक्स",
+    "connectionFolderOrganizerTitle": "बहु-स्तरीय कनेक्शन फ़ोल्डर समूह",
+    "redactedDiagBundleTitle": "संपादित निदान बंडल (.pacer-diag)",
+    "dirtyDataWranglerTitle": "आयात डेटा सफ़ाई प्रीप्रोसेसर",
+    "erModelSnapshotsTitle": "ER मॉडल स्नैपशॉट और दो-तरफ़ा सिंक"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## फ़ंक्शन / संग्रहीत प्रक्रियाएँ / ट्रिगर",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "लाइव सारांश फ़ुटर और वर्चुअल फ़ॉर्मूला कॉलम",
     "空间图层": "इंटरैक्टिव स्थानिक GIS लेयर इंस्पेक्टर",
     "参数方案": "नामित पैरामीटर प्रोफ़ाइल",
-    "逻辑分片直查": "लॉजिकल शार्ड ब्रॉडकास्ट क्वेरी"
+    "逻辑分片直查": "लॉजिकल शार्ड ब्रॉडकास्ट क्वेरी",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

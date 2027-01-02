@@ -1460,6 +1460,196 @@ class ApiService {
     throw const ApiException(code: 'A0500', message: '数据服务接口动态查询返回格式异常');
   }
 
+  // =========================================================================
+  // P10 Zenith 移动值班与治理增强：JIT 零常设特权、变更日历冲突、主从复制拓扑与工单回滚快照
+  // =========================================================================
+
+  /// 查询待审与生效中的 JIT 零常设特权临时授权列表 (/api/v1/zenith-gov/jit/grants)
+  Future<List<JitEphemeralGrantItem>> fetchJitGrants({
+    String? status,
+    int? instanceId,
+  }) async {
+    final params = <String>[];
+    if (status != null && status.trim().isNotEmpty) {
+      params.add('status=${Uri.encodeQueryComponent(status.trim().toUpperCase())}');
+    }
+    if (instanceId != null) {
+      params.add('instanceId=$instanceId');
+    }
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    final resp = await get('/api/v1/zenith-gov/jit/grants$qs');
+    return _extractList(resp)
+        .map((item) => JitEphemeralGrantItem.fromJson(item))
+        .toList();
+  }
+
+  /// 一键批准 JIT 临时特权授权 (/api/v1/zenith-gov/jit/grants/{id}/approve)
+  Future<JitEphemeralGrantItem> approveJitGrant(
+    int grantId, {
+    String? comment,
+  }) async {
+    final resp = await post(
+      '/api/v1/zenith-gov/jit/grants/$grantId/approve',
+      {
+        if (comment != null && comment.trim().isNotEmpty)
+          'comment': comment.trim(),
+      },
+    );
+    if (resp is Map) {
+      return JitEphemeralGrantItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '批准 JIT 临时特权返回格式异常');
+  }
+
+  /// 驳回 JIT 临时特权授权申请 (/api/v1/zenith-gov/jit/grants/{id}/reject)
+  Future<JitEphemeralGrantItem> rejectJitGrant(
+    int grantId, {
+    String? comment,
+  }) async {
+    final reason = (comment ?? '').trim();
+    final resp = await post(
+      '/api/v1/zenith-gov/jit/grants/$grantId/reject',
+      {
+        if (reason.isNotEmpty) 'comment': reason,
+        if (reason.isNotEmpty) 'reason': reason,
+      },
+    );
+    if (resp is Map) {
+      return JitEphemeralGrantItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '驳回 JIT 临时特权返回格式异常');
+  }
+
+  /// 一键紧急熔断吊销生效中的 JIT 临时特权 (/api/v1/zenith-gov/jit/grants/{id}/revoke)
+  Future<JitEphemeralGrantItem> revokeJitGrantNow(
+    int grantId, {
+    String? reason,
+  }) async {
+    final revokeReason = (reason ?? '移动端值班一键紧急熔断吊销').trim();
+    final resp = await post(
+      '/api/v1/zenith-gov/jit/grants/$grantId/revoke',
+      {'reason': revokeReason},
+    );
+    if (resp is Map) {
+      return JitEphemeralGrantItem.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '熔断吊销 JIT 临时特权返回格式异常');
+  }
+
+  /// 拉取 JIT 临时特权会话 SQL 执行回放轨迹 (/api/v1/zenith-gov/jit/grants/{id}/transcript)
+  Future<List<JitTranscriptEntry>> fetchJitTranscript(int grantId) async {
+    final resp = await get('/api/v1/zenith-gov/jit/grants/$grantId/transcript');
+    if (resp is List) {
+      return resp
+          .whereType<Map>()
+          .map((e) => JitTranscriptEntry.fromJson(Map<String, dynamic>.from(e)))
+          .where((e) => e.sql.trim().isNotEmpty)
+          .toList();
+    }
+    if (resp is Map) {
+      final map = Map<String, dynamic>.from(resp);
+      final raw = map['events'] ??
+          map['transcript'] ??
+          map['entries'] ??
+          map['sessionTranscript'] ??
+          map['items'] ??
+          map['data'];
+      if (raw is List) {
+        return raw
+            .whereType<Map>()
+            .map(
+              (e) => JitTranscriptEntry.fromJson(Map<String, dynamic>.from(e)),
+            )
+            .where((e) => e.sql.trim().isNotEmpty)
+            .toList();
+      }
+      if (raw is String && raw.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw.trim());
+          if (decoded is List) {
+            return decoded
+                .whereType<Map>()
+                .map(
+                  (e) =>
+                      JitTranscriptEntry.fromJson(Map<String, dynamic>.from(e)),
+                )
+                .where((e) => e.sql.trim().isNotEmpty)
+                .toList();
+          }
+        } catch (_) {}
+      }
+    }
+    return const [];
+  }
+
+  /// 拉取企业变更日历、同表碰撞与封网冲突雷达摘要 (/api/v1/zenith-gov/change-calendar)
+  Future<ChangeCalendarSummary> fetchChangeCalendar({
+    String? startDate,
+    String? endDate,
+    int? instanceId,
+  }) async {
+    final params = <String>[];
+    if (startDate != null && startDate.trim().isNotEmpty) {
+      params.add('startDate=${Uri.encodeQueryComponent(startDate.trim())}');
+    }
+    if (endDate != null && endDate.trim().isNotEmpty) {
+      params.add('endDate=${Uri.encodeQueryComponent(endDate.trim())}');
+    }
+    if (instanceId != null) {
+      params.add('instanceId=$instanceId');
+    }
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    final resp = await get('/api/v1/zenith-gov/change-calendar$qs');
+    if (resp is Map) {
+      return ChangeCalendarSummary.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '获取变更日历与冲突摘要返回格式异常');
+  }
+
+  /// 探测纳管集群主从复制拓扑、复制延迟与切换就绪度 (/api/v1/zenith-gov/replication/topology)
+  Future<ReplicationTopologySummary> fetchReplicationTopology({
+    int? instanceId,
+  }) async {
+    final payload = <String, dynamic>{
+      if (instanceId != null) 'instanceId': instanceId,
+    };
+    final resp = await post('/api/v1/zenith-gov/replication/topology', payload);
+    if (resp is Map) {
+      return ReplicationTopologySummary.fromJson(
+        Map<String, dynamic>.from(resp),
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '探测主从复制拓扑返回格式异常');
+  }
+
+  /// 查询工单变更前逆向回滚快照列表 (/api/v1/zenith-gov/rollback-snapshots)
+  Future<List<TicketRollbackSnapshotItem>> fetchTicketRollbackSnapshots(
+    int ticketId,
+  ) async {
+    final resp =
+        await get('/api/v1/zenith-gov/rollback-snapshots?ticketId=$ticketId');
+    return _extractList(resp)
+        .map((item) => TicketRollbackSnapshotItem.fromJson(item))
+        .toList();
+  }
+
+  /// 基于变更前快照一键生成逆向回滚工单 (/api/v1/zenith-gov/rollback-snapshots/{id}/create-restore-ticket)
+  Future<RollbackRestoreTicketResult> createRollbackRestoreTicket(
+    int snapshotId,
+  ) async {
+    final resp = await post(
+      '/api/v1/zenith-gov/rollback-snapshots/$snapshotId/create-restore-ticket',
+      {'snapshotId': snapshotId},
+    );
+    if (resp is Map) {
+      return RollbackRestoreTicketResult.fromJson(
+        Map<String, dynamic>.from(resp),
+        fallbackSnapshotId: snapshotId,
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '生成逆向回滚工单返回格式异常');
+  }
+
   List<Map<String, dynamic>> _extractList(dynamic resp) {
     if (resp is List) {
       return resp

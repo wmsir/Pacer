@@ -26,7 +26,7 @@ import {
 } from '../api/ipc';
 import { getEngineDisplayName, isRedisEngineKey } from '../utils/sqlTools';
 
-type TaskKind = AutomationTaskDto['kind'];
+type TaskKind = AutomationTaskDto['kind'] | 'data_sync' | 'data_dictionary';
 
 interface TaskConfigForm {
   // query_export
@@ -38,12 +38,16 @@ interface TaskConfigForm {
   gzip: boolean;
   includeDropTable: boolean;
   batchInsertSize: number;
-  // schema_diff / data_transfer
+  // schema_diff / data_transfer / data_sync
   targetProfileId: string;
   targetDbName: string;
   tablesText: string;
   includeIndexes: boolean;
   includeForeignKeys: boolean;
+  syncMode: 'diff_only' | 'upsert' | 'full_sync';
+  // data_dictionary
+  dictFormat: 'html' | 'markdown';
+  dictIncludePiiBadges: boolean;
   // sql_script
   scriptFilePath: string;
   continueOnError: boolean;
@@ -68,6 +72,8 @@ const TASK_KIND_META: Array<{ kind: TaskKind; label: string; desc: string }> = [
   { kind: 'sql_backup', label: '定时备份', desc: '按计划备份整库或指定表为 .sql / .sql.gz' },
   { kind: 'schema_diff', label: '整库结构巡检', desc: '定期对比源库与目标库表结构并生成差异报告' },
   { kind: 'data_transfer', label: '跨库数据同步', desc: '定时将源库表数据增量或全量同步至目标库' },
+  { kind: 'data_sync', label: '定时数据同步对账', desc: '按计划对比源库与目标库行级差异并执行增量 Upsert 或全量同步' },
+  { kind: 'data_dictionary', label: '定时数据字典归档', desc: '定时导出整库表、字段、索引与敏感字段标记的 HTML / Markdown 数据字典' },
   { kind: 'sql_script', label: 'SQL 脚本批处理', desc: '自动执行维护 SQL 脚本或本地脚本文件' },
 ];
 
@@ -249,6 +255,9 @@ const cfg = reactive<TaskConfigForm>({
   tablesText: '',
   includeIndexes: true,
   includeForeignKeys: true,
+  syncMode: 'upsert',
+  dictFormat: 'html',
+  dictIncludePiiBadges: true,
   scriptFilePath: '',
   continueOnError: false,
   useTransaction: true,
@@ -331,6 +340,9 @@ function resetConfigDefaults() {
   cfg.tablesText = '';
   cfg.includeIndexes = true;
   cfg.includeForeignKeys = true;
+  cfg.syncMode = 'upsert';
+  cfg.dictFormat = 'html';
+  cfg.dictIncludePiiBadges = true;
   cfg.scriptFilePath = '';
   cfg.continueOnError = false;
   cfg.useTransaction = true;
@@ -366,6 +378,15 @@ function applyConfigJson(raw: string) {
     if (typeof parsed.includeIndexes === 'boolean') cfg.includeIndexes = parsed.includeIndexes;
     if (typeof parsed.includeForeignKeys === 'boolean') {
       cfg.includeForeignKeys = parsed.includeForeignKeys;
+    }
+    if (parsed.syncMode === 'diff_only' || parsed.syncMode === 'upsert' || parsed.syncMode === 'full_sync') {
+      cfg.syncMode = parsed.syncMode;
+    }
+    if (parsed.dictFormat === 'html' || parsed.dictFormat === 'markdown') {
+      cfg.dictFormat = parsed.dictFormat;
+    }
+    if (typeof parsed.dictIncludePiiBadges === 'boolean') {
+      cfg.dictIncludePiiBadges = parsed.dictIncludePiiBadges;
     }
     if (typeof parsed.scriptFilePath === 'string') cfg.scriptFilePath = parsed.scriptFilePath;
     if (typeof parsed.continueOnError === 'boolean') cfg.continueOnError = parsed.continueOnError;
@@ -411,6 +432,24 @@ function serializeConfigJson(): string {
         targetDbName: cfg.targetDbName,
         tables,
         batchInsertSize: cfg.batchInsertSize,
+      });
+    case 'data_sync':
+      return JSON.stringify({
+        targetProfileId: cfg.targetProfileId,
+        targetDbName: cfg.targetDbName,
+        tables,
+        syncMode: cfg.syncMode,
+        batchInsertSize: cfg.batchInsertSize,
+        outputPath: cfg.outputPath.trim(),
+      });
+    case 'data_dictionary':
+      return JSON.stringify({
+        tables,
+        dictFormat: cfg.dictFormat,
+        dictIncludePiiBadges: cfg.dictIncludePiiBadges,
+        includeIndexes: cfg.includeIndexes,
+        includeForeignKeys: cfg.includeForeignKeys,
+        outputPath: cfg.outputPath.trim(),
       });
     case 'sql_script':
       return JSON.stringify({
@@ -574,6 +613,12 @@ async function pickTaskOutputPath() {
       picked = await pickSaveSqlDumpPath(
         `${draft.dbName || 'backup'}.${cfg.gzip ? 'sql.gz' : 'sql'}`,
       );
+    } else if (draft.kind === 'data_dictionary') {
+      picked = await pickSaveFilePath(
+        `${draft.dbName || 'dictionary'}.${cfg.dictFormat === 'html' ? 'html' : 'md'}`,
+      );
+    } else if (draft.kind === 'data_sync') {
+      picked = await pickSaveFilePath(`${draft.dbName || 'sync'}_reconcile_report.sql`);
     } else {
       picked = await pickSaveFilePath(`${draft.dbName || 'report'}_schema_diff.sql`);
     }
@@ -612,7 +657,7 @@ async function saveCurrentTask() {
     const payload: AutomationTaskDto = {
       id: draft.id || `task-${Date.now().toString(36)}`,
       name: draft.name.trim(),
-      kind: draft.kind,
+      kind: draft.kind as AutomationTaskDto['kind'],
       profileId: draft.profileId,
       dbName: draft.dbName || null,
       enabled: draft.enabled,
@@ -942,7 +987,7 @@ watch(
               </div>
             </template>
 
-            <template v-else-if="draft.kind === 'schema_diff' || draft.kind === 'data_transfer'">
+            <template v-else-if="draft.kind === 'schema_diff' || draft.kind === 'data_transfer' || draft.kind === 'data_sync'">
               <div class="auto-form-grid" style="margin-bottom: 8px">
                 <div class="form-field">
                   <label>目标数据库连接</label>
@@ -977,13 +1022,18 @@ watch(
                 />
                 <button type="button" class="btn btn-sm" @click="pickTaskOutputPath">浏览...</button>
               </div>
-              <div v-else class="auto-inline-row">
+              <div v-else class="auto-inline-row" style="flex-wrap: wrap">
                 <input
                   v-model="cfg.tablesText"
                   class="field"
                   style="flex: 1"
                   placeholder="同步表名（逗号分隔，留空默认同步全部表）"
                 />
+                <select v-if="draft.kind === 'data_sync'" v-model="cfg.syncMode" class="field" style="width: 155px">
+                  <option value="upsert">差异增量 Upsert</option>
+                  <option value="diff_only">仅对账并生成差异报告</option>
+                  <option value="full_sync">全量覆写同步</option>
+                </select>
                 <span class="auto-muted">批大小</span>
                 <input
                   v-model.number="cfg.batchInsertSize"
@@ -991,6 +1041,51 @@ watch(
                   class="field"
                   style="width: 78px"
                 />
+                <template v-if="draft.kind === 'data_sync'">
+                  <input
+                    v-model="cfg.outputPath"
+                    class="field"
+                    style="flex: 1; min-width: 180px"
+                    placeholder="对账差异 SQL 输出路径（可选）"
+                  />
+                  <button type="button" class="btn btn-sm" @click="pickTaskOutputPath">浏览...</button>
+                </template>
+              </div>
+            </template>
+
+            <template v-else-if="draft.kind === 'data_dictionary'">
+              <div class="auto-inline-row" style="margin-bottom: 8px; flex-wrap: wrap">
+                <select v-model="cfg.dictFormat" class="field" style="width: 175px">
+                  <option value="html">交互式 HTML 文档 (.html)</option>
+                  <option value="markdown">Markdown 文档 (.md)</option>
+                </select>
+                <label class="commercial-check">
+                  <input v-model="cfg.dictIncludePiiBadges" type="checkbox" />
+                  <span>自动标注 PII 敏感字段</span>
+                </label>
+                <label class="commercial-check">
+                  <input v-model="cfg.includeIndexes" type="checkbox" />
+                  <span>含索引清单</span>
+                </label>
+                <label class="commercial-check">
+                  <input v-model="cfg.includeForeignKeys" type="checkbox" />
+                  <span>含外键拓扑</span>
+                </label>
+              </div>
+              <div class="auto-inline-row" style="flex-wrap: wrap">
+                <input
+                  v-model="cfg.tablesText"
+                  class="field"
+                  style="flex: 1"
+                  placeholder="限定导出表名（逗号分隔，留空导出整库字典）"
+                />
+                <input
+                  v-model="cfg.outputPath"
+                  class="field"
+                  style="flex: 1"
+                  placeholder="数据字典归档输出路径..."
+                />
+                <button type="button" class="btn btn-sm" @click="pickTaskOutputPath">浏览...</button>
               </div>
             </template>
 

@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Mở rộng mẫu SQL hậu tố",
     "paramProfilesLabel": "Hồ sơ tham số đặt tên",
     "logicalShardQueryTitle": "Truy vấn quảng bá phân mảnh logic",
-    "sqlUnitTestSarifTitle": "Kiểm thử đơn vị SQL giao dịch & báo cáo SARIF"
+    "sqlUnitTestSarifTitle": "Kiểm thử đơn vị SQL giao dịch & báo cáo SARIF",
+    "transposedMatrixTitle": "Ma trận chuyển vị & so sánh nhiều bản ghi",
+    "customDataExtractorsTitle": "12 bộ trích xuất dữ liệu tùy chỉnh",
+    "jsonTreeSurgicalEditorTitle": "Cây JSON & vá đường dẫn chính xác",
+    "liveTableTailTitle": "Theo dõi luồng thay đổi bảng trực tiếp",
+    "sqlOutlineTitle": "Dàn ý cấu trúc SQL (Alt+7)",
+    "quickObjectDocTitle": "Tra cứu nhanh tài liệu đối tượng ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Bảo vệ giao dịch chưa xác nhận & tự động rollback",
+    "planRegressionHintTitle": "Giám sát suy giảm kế hoạch truy vấn & ghim Hint",
+    "policyAsCodeDslTitle": "DSL kiểm toán SQL tùy chỉnh Policy-as-Code",
+    "pgRlsSimulatorTitle": "Hộp cát bảo mật cấp dòng PostgreSQL (RLS)",
+    "connectionFolderOrganizerTitle": "Nhóm thư mục kết nối đa cấp",
+    "redactedDiagBundleTitle": "Gói chẩn đoán đã ẩn thông tin nhạy cảm (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Làm sạch dữ liệu bẩn trước khi nhập",
+    "erModelSnapshotsTitle": "Ảnh chụp mô hình ER & đồng bộ hai chiều"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Hàm / Thủ tục / Trigger",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Thanh tổng hợp cố định & cột công thức ảo",
     "空间图层": "Trình kiểm tra lớp không gian GIS tương tác",
     "参数方案": "Hồ sơ tham số đặt tên",
-    "逻辑分片直查": "Truy vấn quảng bá phân mảnh logic"
+    "逻辑分片直查": "Truy vấn quảng bá phân mảnh logic",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

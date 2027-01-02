@@ -14,8 +14,10 @@ pub mod omni_flagship;
 pub mod pacer_server;
 pub mod studio_features;
 pub mod studio_power;
+pub mod studio_power_helpers;
 pub mod ultimate_parity;
 pub mod updater;
+pub mod zenith_excellence;
 
 pub use approval::{
     ApprovalCoordinator, ApprovalRequestPayload, HostEventEmitter, DEFAULT_APPROVAL_TIMEOUT_SECS,

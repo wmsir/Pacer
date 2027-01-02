@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Espansione modello SQL postfisso",
     "paramProfilesLabel": "Profili parametri denominati",
     "logicalShardQueryTitle": "Query broadcast su partizioni logiche",
-    "sqlUnitTestSarifTitle": "Unit test SQL transazionali e report SARIF"
+    "sqlUnitTestSarifTitle": "Unit test SQL transazionali e report SARIF",
+    "transposedMatrixTitle": "Matrice trasposta e confronto multi-record",
+    "customDataExtractorsTitle": "12 estrattori dati personalizzati",
+    "jsonTreeSurgicalEditorTitle": "Albero JSON e patch mirata per percorso",
+    "liveTableTailTitle": "Monitoraggio live delle modifiche tabella",
+    "sqlOutlineTitle": "Struttura SQL (Alt+7)",
+    "quickObjectDocTitle": "Documentazione rapida oggetto ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Protezione transazioni aperte e rollback automatico",
+    "planRegressionHintTitle": "Regressione piani di esecuzione e blocco Hint",
+    "policyAsCodeDslTitle": "DSL personalizzato di audit SQL Policy-as-Code",
+    "pgRlsSimulatorTitle": "Sandbox sicurezza a livello riga PostgreSQL (RLS)",
+    "connectionFolderOrganizerTitle": "Cartelle multilivello delle connessioni",
+    "redactedDiagBundleTitle": "Pacchetto diagnostico anonimizzato (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Pulizia dati in importazione",
+    "erModelSnapshotsTitle": "Snapshot modello ER e sincronizzazione bidirezionale"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funzioni / Procedure / Trigger",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Barra totali fissi e colonne formula virtuali",
     "空间图层": "Ispettore interattivo livelli spaziali GIS",
     "参数方案": "Profili parametri denominati",
-    "逻辑分片直查": "Query broadcast su partizioni logiche"
+    "逻辑分片直查": "Query broadcast su partizioni logiche",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

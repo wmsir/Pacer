@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Expansión de plantillas SQL posfijas",
     "paramProfilesLabel": "Perfiles de parámetros con nombre",
     "logicalShardQueryTitle": "Consulta difundida en fragmentos lógicos",
-    "sqlUnitTestSarifTitle": "Pruebas unitarias SQL transaccionales e informe SARIF"
+    "sqlUnitTestSarifTitle": "Pruebas unitarias SQL transaccionales e informe SARIF",
+    "transposedMatrixTitle": "Matriz transpuesta y comparación multiregistro",
+    "customDataExtractorsTitle": "12 extractores de datos personalizados",
+    "jsonTreeSurgicalEditorTitle": "Árbol JSON y parche quirúrgico de ruta",
+    "liveTableTailTitle": "Monitor en vivo de cambios de tabla",
+    "sqlOutlineTitle": "Esquema de estructura SQL (Alt+7)",
+    "quickObjectDocTitle": "Documentación rápida de objeto ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Protección de transacción abierta y rollback automático",
+    "planRegressionHintTitle": "Regresión de plan de consulta y fijación de Hint",
+    "policyAsCodeDslTitle": "DSL personalizada de auditoría SQL Policy-as-Code",
+    "pgRlsSimulatorTitle": "Simulador PostgreSQL Row-Level Security (RLS)",
+    "connectionFolderOrganizerTitle": "Carpetas multinivel de conexiones",
+    "redactedDiagBundleTitle": "Paquete de diagnóstico anonimizado (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Limpieza de datos antes de importar",
+    "erModelSnapshotsTitle": "Instantáneas de modelo ER y sincronización bidireccional"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funciones / Procedimientos / Disparadores",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Totales fijos y columnas de fórmula virtual",
     "空间图层": "Inspector interactivo de capas espaciales SIG",
     "参数方案": "Perfiles de parámetros con nombre",
-    "逻辑分片直查": "Consulta difundida en fragmentos lógicos"
+    "逻辑分片直查": "Consulta difundida en fragmentos lógicos",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

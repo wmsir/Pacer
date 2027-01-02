@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Ekspansi Templat SQL Postfix",
     "paramProfilesLabel": "Profil Parameter Bernama",
     "logicalShardQueryTitle": "Kueri Siaran Shard Logis",
-    "sqlUnitTestSarifTitle": "Uji Unit SQL Transaksional & Laporan SARIF"
+    "sqlUnitTestSarifTitle": "Uji Unit SQL Transaksional & Laporan SARIF",
+    "transposedMatrixTitle": "Matriks Transpos & Pembanding Multi-Baris",
+    "customDataExtractorsTitle": "12 Ekstraktor Data Kustom",
+    "jsonTreeSurgicalEditorTitle": "Pohon JSON & Patch Jalur Presisi",
+    "liveTableTailTitle": "Pemantau Aliran Perubahan Tabel Langsung",
+    "sqlOutlineTitle": "Kerangka Struktur SQL (Alt+7)",
+    "quickObjectDocTitle": "Dokumentasi Cepat Objek ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Penjaga Transaksi Terbuka & Rollback Otomatis",
+    "planRegressionHintTitle": "Deteksi Regresi Rencana Kueri & Pin Hint",
+    "policyAsCodeDslTitle": "DSL Audit SQL Policy-as-Code Kustom",
+    "pgRlsSimulatorTitle": "Sandbox Keamanan Tingkat Baris PostgreSQL (RLS)",
+    "connectionFolderOrganizerTitle": "Grup Folder Koneksi Bertingkat",
+    "redactedDiagBundleTitle": "Paket Diagnostik Tersensor (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Pembersih Data Kotor Impor",
+    "erModelSnapshotsTitle": "Snapshot Model ER & Sinkronisasi Dua Arah"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Fungsi / Prosedur / Pemicu",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Baris Total & Kolom Rumus Virtual Aman",
     "空间图层": "Inspektur Lapisan Spasial GIS Interaktif",
     "参数方案": "Profil Parameter Bernama",
-    "逻辑分片直查": "Kueri Siaran Shard Logis"
+    "逻辑分片直查": "Kueri Siaran Shard Logis",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

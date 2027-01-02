@@ -77,7 +77,7 @@
           </el-sub-menu>
 
           <!-- 3. 数据操作与安全 -->
-          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/data-service-hub', '/omni-flagship-hub', '/audit-dashboard'])">
+          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/data-service-hub', '/omni-flagship-hub', '/zenith-gov-hub', '/audit-dashboard'])">
             <template #title>
               <el-icon class="menu-icon"><Search /></el-icon>
               <span>{{ $t('menu.dataSecurity') }}</span>
@@ -117,6 +117,10 @@
             <el-menu-item index="/omni-flagship-hub" v-if="userStore.hasPermission('/omni-flagship-hub') || userStore.hasPermission('/data-service-hub') || userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking')">
               <el-icon><Cpu /></el-icon>
               <template #title><span>全栈分片与治理旗舰</span></template>
+            </el-menu-item>
+            <el-menu-item index="/zenith-gov-hub" v-if="userStore.hasPermission('/zenith-gov-hub') || userStore.hasPermission('/omni-flagship-hub') || userStore.hasPermission('/data-service-hub') || userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking')">
+              <el-icon><Lock /></el-icon>
+              <template #title><span>智能治理与安全策略</span></template>
             </el-menu-item>
             <el-menu-item index="/audit-dashboard" v-if="userStore.hasPermission('/audit-dashboard')">
               <el-icon><DataAnalysis /></el-icon>
@@ -942,6 +946,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/enterprise-ops': { module: '数据操作与安全', page: '企业运维与安全总控' },
   '/data-service-hub': { module: '数据操作与安全', page: '数据服务与血缘中心' },
   '/omni-flagship-hub': { module: '数据操作与安全', page: '全栈分片与治理旗舰中心' },
+  '/zenith-gov-hub': { module: '数据操作与安全', page: '智能治理与安全策略中心' },
   '/audit-dashboard': { module: '数据操作与安全', page: 'SQL 审计大盘' },
   '/instance-list': { module: '实例与资源管理', page: '实例列表' },
   '/resource-group-list': { module: '实例与资源管理', page: '业务资源组' },
@@ -992,6 +997,7 @@ const quickNavItems = [
   { name: '企业运维与安全总控', desc: '时间点闪回回滚、全库敏感探测、分区生命周期、健康巡检主从拓扑血缘与异构迁移评估', path: '/enterprise-ops', icon: '🧭', category: '数据与安全' },
   { name: '数据服务与血缘中心', desc: '字段级数据血缘与爆炸半径、低代码脱敏 Data API、内核参数基线对比、SQL 质量断言与外键闭包子集导出', path: '/data-service-hub', icon: '🔗', category: '数据与安全' },
   { name: '全栈分片与治理旗舰中心', desc: '逻辑分片广播查询与金丝雀波次、ASH 会话等待时间轴、假想索引压测、PII 敏感列自动探查、数据字典导出、动态数据接口与事务 SQL 单测', path: '/omni-flagship-hub', icon: '🚀', category: '数据与安全' },
+  { name: '智能治理与安全策略中心', desc: '执行计划退化与 Hint 基线固钉、主从拓扑与切换就绪度、JIT 零常设特权临时授权与会话回放、变更日历冲突热力图、SQL 审核 DSL 沙盒、PG 行级安全与回滚快照恢复', path: '/zenith-gov-hub', icon: '🛡️', category: '数据与安全' },
   { name: 'SQL 审计大盘', desc: '操作流水日志、合规看板与风险拦截', path: '/audit-dashboard', icon: '📈', category: '数据与安全' },
   { name: '实例列表', desc: '数据库实例注册、连通性探测', path: '/instance-list', icon: '🗄️', category: '实例与资源' },
   { name: '业务资源组', desc: '业务线与实例绑定划分、多组归属', path: '/resource-group-list', icon: '💼', category: '实例与资源' },
@@ -1022,7 +1028,8 @@ const userAccessibleQuickNavItems = computed(() => {
     (item.path === '/sql-notebook' && userStore.hasPermission('/data-query')) ||
     (item.path === '/enterprise-ops' && (userStore.hasPermission('/schema-compare') || userStore.hasPermission('/data-masking'))) ||
     (item.path === '/data-service-hub' && (userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking') || userStore.hasPermission('/schema-compare'))) ||
-    (item.path === '/omni-flagship-hub' && (userStore.hasPermission('/data-service-hub') || userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking') || userStore.hasPermission('/schema-compare')))
+    (item.path === '/omni-flagship-hub' && (userStore.hasPermission('/data-service-hub') || userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking') || userStore.hasPermission('/schema-compare'))) ||
+    (item.path === '/zenith-gov-hub' && (userStore.hasPermission('/omni-flagship-hub') || userStore.hasPermission('/data-service-hub') || userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking') || userStore.hasPermission('/schema-compare')))
   )
 })
 
@@ -1088,7 +1095,7 @@ const shortcutLabel = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.us
 // 侧栏只展开当前页面所在的分组，菜单不再一眼望不到头
 const menuGroups: Record<string, string[]> = {
   '/tickets': ['/ticket-list', '/ticket-create', '/ai-sql-review', '/ticket/'],
-  '/data': ['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/data-service-hub', '/omni-flagship-hub', '/audit-dashboard'],
+  '/data': ['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/data-service-hub', '/omni-flagship-hub', '/zenith-gov-hub', '/audit-dashboard'],
   '/instances': ['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare', '/instance/'],
   '/perms': ['/user-list', '/role-list'],
   '/system': ['/workflow-designer', '/time-windows', '/compliance-center', '/ai-config', '/notification-config', '/license', '/settings']

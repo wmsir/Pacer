@@ -23,6 +23,7 @@ import {
   parseEnumDictFromComment,
 } from '../utils/virtualFkAndDict';
 import GeoPreviewSvg from './GeoPreviewSvg.vue';
+import JsonTreeSurgicalEditor from './grid/JsonTreeSurgicalEditor.vue';
 
 export interface DrawerColumnMetaItem {
   name: string;
@@ -43,6 +44,8 @@ const props = defineProps<{
   row: Record<string, unknown> | null;
   columns: string[];
   tableName?: string | null;
+  database?: string | null;
+  primaryKeys?: string[];
   engineKey?: string;
   rowValues?: Record<string, unknown> | null;
   rowIndex?: number;
@@ -57,6 +60,7 @@ const emit = defineEmits<{
   (e: 'notify', message: string): void;
   (e: 'edit-record-cell', payload: { column: string; value: unknown; isNull: boolean }): void;
   (e: 'step-record-row', delta: -1 | 1): void;
+  (e: 'send-sql-to-editor', sql: string): void;
   (
     e: 'upload-cell-binary',
     payload: {
@@ -70,7 +74,7 @@ const emit = defineEmits<{
 }>();
 
 type DrawerTopTab = 'preview' | 'form';
-type PreviewMode = 'auto' | 'text' | 'json' | 'hex' | 'geo' | 'media' | 'payload';
+type PreviewMode = 'auto' | 'text' | 'json' | 'json-tree' | 'hex' | 'geo' | 'media' | 'payload';
 
 const activeTopTab = ref<DrawerTopTab>('preview');
 const mode = ref<PreviewMode>('auto');
@@ -163,10 +167,12 @@ const parsedJsonPretty = computed<string | null>(() => {
   return null;
 });
 
-const effectiveMode = computed<'text' | 'json' | 'hex' | 'geo' | 'media' | 'payload'>(() => {
+const effectiveMode = computed<'text' | 'json' | 'json-tree' | 'hex' | 'geo' | 'media' | 'payload'>(() => {
   if (mode.value !== 'auto') {
     if (mode.value === 'geo' && detectedGeo.value === null) return 'text';
-    if (mode.value === 'json' && parsedJsonPretty.value === null) return 'text';
+    if ((mode.value === 'json' || mode.value === 'json-tree') && parsedJsonPretty.value === null) {
+      return 'text';
+    }
     if (mode.value === 'media' && binaryInspection.value === null) return 'text';
     if (mode.value === 'payload' && isNull.value) return 'text';
     return mode.value;
@@ -668,6 +674,15 @@ function setPreviewMode(next: PreviewMode) {
           </button>
           <button
             type="button"
+            :disabled="parsedJsonPretty === null"
+            :class="{ active: effectiveMode === 'json-tree' }"
+            title="可视化折叠树浏览 JSON 并一键生成 JSON_SET / jsonb_set 局部更新 SQL"
+            @click="setPreviewMode('json-tree')"
+          >
+            JSON 树修补
+          </button>
+          <button
+            type="button"
             :disabled="binaryInspection === null"
             :class="{ active: effectiveMode === 'media' }"
             title="魔数嗅探预览 PNG / JPEG / GIF / WebP / SVG / PDF / Gzip"
@@ -938,6 +953,23 @@ function setPreviewMode(next: PreviewMode) {
             </button>
           </div>
         </div>
+
+        <JsonTreeSurgicalEditor
+          v-else-if="effectiveMode === 'json-tree' && parsedJsonPretty !== null"
+          :value="value"
+          :column-name="columnName"
+          :table-name="tableName"
+          :database="database"
+          :dialect="engineKey"
+          :row="rowValues ?? row"
+          :primary-keys="primaryKeys"
+          :editable="editable"
+          @apply-json-value="
+            (nextJson) => emit('edit-record-cell', { column: columnName, value: nextJson, isNull: false })
+          "
+          @send-sql-to-editor="(sql) => emit('send-sql-to-editor', sql)"
+          @notify="(msg) => emit('notify', msg)"
+        />
 
         <pre v-else class="cpd-code" :class="{ wrapped: wrapLines, json: effectiveMode === 'json' }">{{ displayContent }}</pre>
       </div>

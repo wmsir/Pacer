@@ -65,6 +65,12 @@ import DataDictionaryModal from '../DataDictionaryModal.vue';
 import DataSyncReconcilerModal, {
   type DataSyncReconcilerTab,
 } from '../DataSyncReconcilerModal.vue';
+import ZenithPolicyAndRlsModal, {
+  type ZenithPolicyRlsTab,
+} from '../ZenithPolicyAndRlsModal.vue';
+import ConnectionFolderAndDiagModal, {
+  type ConnectionFolderDiagTab,
+} from '../ConnectionFolderAndDiagModal.vue';
 import type { CompetitorImportResultDto } from '../../api/ipc';
 import type { ConnectionHealthInfo } from '../DatabaseTree.vue';
 import type { GridMutationPreviewPayload } from '../ResultGrid.vue';
@@ -214,6 +220,19 @@ export interface StudioModalRegistryProps {
     }) => void;
     closeDataDictionary: () => void;
     closeDataSync: () => void;
+  };
+  zenithModals?: {
+    policyRlsVisible: boolean;
+    policyRlsTab: ZenithPolicyRlsTab;
+    policyRlsProfileId: string;
+    policyRlsDbName: string;
+    policyRlsSql?: string;
+    policyRlsTableName?: string;
+    folderDiagVisible: boolean;
+    folderDiagTab: ConnectionFolderDiagTab;
+    closePolicyRls: () => void;
+    closeFolderDiag: () => void;
+    onFoldersUpdated: () => void;
   };
   handlers: {
     closeMainModal: () => void;
@@ -919,6 +938,37 @@ const props = defineProps<StudioModalRegistryProps>();
           handlers.handleOpenVirtualResultTab(p);
         }
       "
+      @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
+    />
+  </template>
+
+  <!-- v0.10.29 Zenith Excellence Top-Level Modals (100% Static Synchronous Imports) -->
+  <template v-if="zenithModals">
+    <ZenithPolicyAndRlsModal
+      :visible="zenithModals.policyRlsVisible"
+      :initial-tab="zenithModals.policyRlsTab"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :initial-profile-id="zenithModals.policyRlsProfileId"
+      :initial-db-name="zenithModals.policyRlsDbName"
+      :initial-sql="zenithModals.policyRlsSql"
+      :initial-table-name="zenithModals.policyRlsTableName"
+      @close="zenithModals.closePolicyRls"
+      @send-sql-to-editor="
+        (p) => {
+          zenithModals?.closePolicyRls();
+          handlers.handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || '');
+        }
+      "
+      @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
+    />
+
+    <ConnectionFolderAndDiagModal
+      :visible="zenithModals.folderDiagVisible"
+      :initial-tab="zenithModals.folderDiagTab"
+      :connections="connections"
+      @close="zenithModals.closeFolderDiag"
+      @folders-updated="zenithModals.onFoldersUpdated"
       @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
     />
   </template>

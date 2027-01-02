@@ -228,7 +228,21 @@
     "postfixCompletionHint": "Postfix-SQL-Vorlagenerweiterung",
     "paramProfilesLabel": "Benannte Parameterprofile",
     "logicalShardQueryTitle": "Logische Shard-Broadcast-Abfrage",
-    "sqlUnitTestSarifTitle": "Transaktionale SQL-Modultests & SARIF-Bericht"
+    "sqlUnitTestSarifTitle": "Transaktionale SQL-Modultests & SARIF-Bericht",
+    "transposedMatrixTitle": "Transponierte Matrix & Datensatzvergleich",
+    "customDataExtractorsTitle": "12 Benutzerdefinierte Datenextraktoren",
+    "jsonTreeSurgicalEditorTitle": "JSON-Baum & gezielter Pfad-Patch",
+    "liveTableTailTitle": "Live-Tabellen-Stream-Überwachung",
+    "sqlOutlineTitle": "SQL-Strukturübersicht (Alt+7)",
+    "quickObjectDocTitle": "Schnelle Objektdokumentation ({mod}+Q)",
+    "uncommittedTxGuardTitle": "Transaktionsschutz & Auto-Rollback",
+    "planRegressionHintTitle": "Ausführungsplan-Regression & Hint-Fixierung",
+    "policyAsCodeDslTitle": "Policy-as-Code SQL-Audit-DSL",
+    "pgRlsSimulatorTitle": "PostgreSQL Row-Level-Security-Sandbox",
+    "connectionFolderOrganizerTitle": "Mehrstufige Verbindungsordner",
+    "redactedDiagBundleTitle": "Geschwärztes Diagnosepaket (.pacer-diag)",
+    "dirtyDataWranglerTitle": "Import-Datenbereinigung",
+    "erModelSnapshotsTitle": "ER-Modell-Snapshots & Zwei-Wege-Sync"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funktionen / Prozeduren / Trigger",
@@ -2063,6 +2077,18 @@
     "汇总与公式": "Summenzeile & sichere virtuelle Formelspalten",
     "空间图层": "Interaktiver GIS-Raumebenen-Inspektor",
     "参数方案": "Benannte Parameterprofile",
-    "逻辑分片直查": "Logische Shard-Broadcast-Abfrage"
+    "逻辑分片直查": "Logische Shard-Broadcast-Abfrage",
+    "行转列矩阵对比": "Transposed Matrix Diff",
+    "仅看差异字段": "Diff Fields Only",
+    "12 种数据提取器": "12 Data Extractors",
+    "JSON 树修补": "JSON Tree Patch",
+    "热力色阶": "Heatmap",
+    "趋势迷你图": "Sparklines",
+    "实时流 Tail": "Live Tail",
+    "结构大纲 (Alt+7)": "Outline (Alt+7)",
+    "对象速查 (Ctrl+Q)": "Quick Doc (Ctrl+Q)",
+    "快速对象文档 (Ctrl+Q)...": "Quick Object Doc (Ctrl+Q)...",
+    "目录分组": "Folder Groups",
+    "分组整理": "Organize"
   }
 }

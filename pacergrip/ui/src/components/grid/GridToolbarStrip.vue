@@ -4,6 +4,7 @@ import { IS_MAC } from '../../utils/keymap';
 import type { ColumnFilterOp } from '../../utils/commercialTools';
 import type { CodeExportKind } from '../../utils/virtualFkAndDict';
 import type { CustomExtractorTemplate } from '../../utils/datagripGridTools';
+import { STUDIO_DATA_EXTRACTORS, type StudioExtractorFormat } from '../../utils/zenithStudioTools';
 import type { ResultTabItem } from '../ResultGrid.vue';
 
 export interface ToolbarColumnFilterRule {
@@ -54,6 +55,9 @@ const props = defineProps<{
   instantEditExecute: boolean;
   transposeMode: boolean;
   showDataBars: boolean;
+  showHeatmap?: boolean;
+  showSparklines?: boolean;
+  showLiveTableTail?: boolean;
   showResultCompare: boolean;
   showColumnFilterBar: boolean;
   columnFilters: ToolbarColumnFilterRule[];
@@ -124,6 +128,9 @@ const emit = defineEmits<{
   (e: 'toggle-instant-edit'): void;
   (e: 'toggle-transpose'): void;
   (e: 'toggle-data-bars'): void;
+  (e: 'toggle-heatmap'): void;
+  (e: 'toggle-sparklines'): void;
+  (e: 'toggle-live-tail'): void;
   (e: 'open-result-compare'): void;
   (e: 'toggle-visual-explain'): void;
   (e: 'toggle-chart'): void;
@@ -152,6 +159,7 @@ const emit = defineEmits<{
   (e: 'copy-update-sql'): void;
   (e: 'copy-as-code', kind: CodeExportKind): void;
   (e: 'run-custom-extractor', ext: CustomExtractorTemplate): void;
+  (e: 'run-zenith-extractor', format: StudioExtractorFormat): void;
   (e: 'open-custom-extractor-modal'): void;
   (e: 'copy-selected-rows-tsv'): void;
   (e: 'copy-selected-rows-insert'): void;
@@ -278,6 +286,11 @@ function triggerCodeExport(kind: CodeExportKind) {
 function triggerCustomExtractor(ext: CustomExtractorTemplate) {
   emit('update:showExportMenu', false);
   emit('run-custom-extractor', ext);
+}
+
+function triggerZenithExtractor(format: StudioExtractorFormat) {
+  emit('update:showExportMenu', false);
+  emit('run-zenith-extractor', format);
 }
 </script>
 
@@ -754,6 +767,33 @@ function triggerCustomExtractor(ext: CustomExtractorTemplate) {
               >
                 空间图层
               </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: showHeatmap }"
+                title="切换数值列条件色阶热力图"
+                @click="emit('toggle-heatmap')"
+              >
+                热力色阶
+              </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: showSparklines }"
+                title="在数值列表头内联渲染 SVG 趋势迷你图"
+                @click="emit('toggle-sparklines')"
+              >
+                趋势迷你图
+              </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: showLiveTableTail }"
+                title="开启表实时变更流追踪 (Live Table Tail)"
+                @click="emit('toggle-live-tail')"
+              >
+                实时流 Tail
+              </button>
 
               <!-- Slotted Pro actions kept directly in ResultGrid.vue -->
               <slot name="toolbar-pro-actions" />
@@ -977,6 +1017,17 @@ function triggerCustomExtractor(ext: CustomExtractorTemplate) {
                     @click="triggerCodeExport(opt.kind)"
                   >
                     <span>{{ opt.label }}</span>
+                  </button>
+                  <div class="dropdown-sep" />
+                  <div class="dropdown-group-label">12 种高级数据提取器</div>
+                  <button
+                    v-for="zext in STUDIO_DATA_EXTRACTORS"
+                    :key="`zext-${zext.format}`"
+                    type="button"
+                    class="dropdown-item"
+                    @click="triggerZenithExtractor(zext.format)"
+                  >
+                    <span>{{ zext.label }}</span>
                   </button>
                   <div class="dropdown-sep" />
                   <div class="dropdown-group-label">自定义模板提取器</div>

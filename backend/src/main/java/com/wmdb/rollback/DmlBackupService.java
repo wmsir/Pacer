@@ -3,6 +3,7 @@ package com.wmdb.rollback;
 import com.wmdb.license.LicenseFeature;
 import com.wmdb.license.LicenseService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -27,23 +28,54 @@ import java.util.TreeMap;
  * DML 执行前自动备份：在执行 UPDATE / DELETE 的同一个事务里先锁定并读出受影响的行，
  * 执行成功后生成可直接执行的回滚脚本（专业版及以上）。
  * <p>
- * 备份失败绝不阻断原语句执行，只在回滚脚本中注明哪条语句没有备份、为什么。
+ * 支持两种保护策略：
+ * 1. 默认尽最大努力备份模式：备份失败不阻断原语句执行，并在回滚脚本中注明原因；
+ * 2. Fail-Closed 强保护模式（{@code failClosedOnProd} / {@code executeWithBackupPolicy(..., true)}）：
+ *    在受保护的生产表上若前镜像快照规划失败、读取失败、超出备份上限或无法生成可逆回滚 SQL，
+ *    将直接抛出 {@link FailClosedBackupException} 中止变更执行，绝不执行无回滚兜底的破坏性 DML。
  * </p>
  */
 @Slf4j
 @Service
 public class DmlBackupService {
 
+    /**
+     * Fail-Closed 模式下前镜像备份失败时抛出的显式阻断异常。
+     */
+    public static class FailClosedBackupException extends SQLException {
+        public FailClosedBackupException(String reason) {
+            super(reason, "45000");
+        }
+
+        public FailClosedBackupException(String reason, Throwable cause) {
+            super(reason, "45000", cause);
+        }
+    }
+
     private final LicenseService licenseService;
     private final int maxRowsPerStatement;
     private final int maxRowsPerTicket;
+    private final boolean failClosedOnProd;
 
     public DmlBackupService(LicenseService licenseService,
+                            int maxRowsPerStatement,
+                            int maxRowsPerTicket) {
+        this(licenseService, maxRowsPerStatement, maxRowsPerTicket, false);
+    }
+
+    @Autowired
+    public DmlBackupService(LicenseService licenseService,
                             @Value("${wmdb.rollback.max-rows-per-statement:10000}") int maxRowsPerStatement,
-                            @Value("${wmdb.rollback.max-rows-per-ticket:50000}") int maxRowsPerTicket) {
+                            @Value("${wmdb.rollback.max-rows-per-ticket:50000}") int maxRowsPerTicket,
+                            @Value("${wmdb.rollback.fail-closed-on-prod:false}") boolean failClosedOnProd) {
         this.licenseService = licenseService;
         this.maxRowsPerStatement = Math.max(1, maxRowsPerStatement);
         this.maxRowsPerTicket = Math.max(1, maxRowsPerTicket);
+        this.failClosedOnProd = failClosedOnProd;
+    }
+
+    public boolean isFailClosedOnProd() {
+        return failClosedOnProd;
     }
 
     public boolean isEnabled() {
@@ -58,10 +90,25 @@ public class DmlBackupService {
      * 当前版本支持自动备份时返回一个会话，否则返回 null。
      */
     public Session openSession(String dbType) {
+        return openSession(dbType, false);
+    }
+
+    /**
+     * 返回显式指定 Fail-Closed 策略的自动备份会话；当前授权不支持自动备份时返回 null。
+     */
+    public Session openSession(String dbType, boolean failClosed) {
         if (!isEnabled()) {
             return null;
         }
-        return new Session(dbType, maxRowsPerStatement, maxRowsPerTicket);
+        return new Session(dbType, maxRowsPerStatement, maxRowsPerTicket, failClosed);
+    }
+
+    /**
+     * 按目标实例环境打开备份会话：当全局启用 {@code failClosedOnProd} 且环境为 {@code PROD} 时强制开启 Fail-Closed 阻断。
+     */
+    public Session openSessionForEnv(String dbType, String env) {
+        boolean enforceFailClosed = failClosedOnProd && env != null && "PROD".equalsIgnoreCase(env.trim());
+        return openSession(dbType, enforceFailClosed);
     }
 
     /**
@@ -72,17 +119,41 @@ public class DmlBackupService {
         private final SqlDialect dialect;
         private final int maxRowsPerStatement;
         private final int maxRowsPerTicket;
+        private final boolean defaultFailClosed;
         private final List<String> blocks = new ArrayList<>();
         private int totalRows;
         private int statementNo;
         private int backedUpStatements;
         private int skippedStatements;
+        private boolean failClosedTriggered;
+        private String failClosedAbortReason;
 
         Session(String dbType, int maxRowsPerStatement, int maxRowsPerTicket) {
+            this(dbType, maxRowsPerStatement, maxRowsPerTicket, false);
+        }
+
+        public Session(String dbType, int maxRowsPerStatement, int maxRowsPerTicket, boolean defaultFailClosed) {
             this.dbType = dbType;
             this.dialect = SqlDialect.of(dbType);
-            this.maxRowsPerStatement = maxRowsPerStatement;
-            this.maxRowsPerTicket = maxRowsPerTicket;
+            this.maxRowsPerStatement = Math.max(1, maxRowsPerStatement);
+            this.maxRowsPerTicket = Math.max(1, maxRowsPerTicket);
+            this.defaultFailClosed = defaultFailClosed;
+        }
+
+        public boolean isFailClosedEnabled() {
+            return defaultFailClosed;
+        }
+
+        public boolean isFailClosedTriggered() {
+            return failClosedTriggered;
+        }
+
+        public String getFailClosedAbortReason() {
+            return failClosedAbortReason;
+        }
+
+        public int getStatementCount() {
+            return statementNo;
         }
 
         /**
@@ -90,16 +161,34 @@ public class DmlBackupService {
          * 否则照常执行。返回值与 {@link Statement#getUpdateCount()} 一致（结果集语句返回 -1）。
          */
         public int execute(Connection conn, String sql, int queryTimeoutSec) throws SQLException {
+            return executeWithBackupPolicy(conn, sql, queryTimeoutSec, defaultFailClosed);
+        }
+
+        /**
+         * 按显式指定的 Fail-Closed 策略执行单条语句。
+         * <p>
+         * 当 {@code failClosed == true} 且目标语句为 UPDATE / DELETE 时，若前镜像规划失败、超出备份行数上限、
+         * 镜像查询异常或表缺少主键/唯一键导致无法生成确定性逆向回滚 SQL，将在变更语句执行前立即回滚事务并抛出
+         * {@link FailClosedBackupException}，保障受保护生产表绝不发生无回滚兜底的变更。
+         * </p>
+         */
+        public int executeWithBackupPolicy(Connection conn, String sql, int queryTimeoutSec, boolean failClosed) throws SQLException {
             statementNo++;
             DmlBackupPlanner.Result planned = DmlBackupPlanner.plan(sql, dbType);
             if (planned.plan() == null) {
                 if (planned.skipReason() != null) {
+                    if (failClosed) {
+                        throw failClosedAbort("受保护生产表前镜像快照规划失败，已中止执行：" + planned.skipReason(), null);
+                    }
                     skip(sql, planned.skipReason());
                 }
                 return plainExecute(conn, sql, queryTimeoutSec);
             }
             DmlBackupPlan plan = planned.plan();
             if (totalRows >= maxRowsPerTicket) {
+                if (failClosed) {
+                    throw failClosedAbort("本工单前镜像备份行数已达上限 " + maxRowsPerTicket + " 行，已中止执行", null);
+                }
                 skip(sql, "本工单备份行数已达上限 " + maxRowsPerTicket + " 行");
                 return plainExecute(conn, sql, queryTimeoutSec);
             }
@@ -111,11 +200,30 @@ public class DmlBackupService {
                 try {
                     snap = snapshot(conn, plan, queryTimeoutSec);
                 } catch (SQLException e) {
-                    log.warn("Backup snapshot failed, executing without backup: {}", e.getMessage());
                     safeRollback(conn);
+                    if (failClosed) {
+                        throw failClosedAbort("受保护生产表读取改动前镜像数据失败，已中止执行：" + shorten(e.getMessage(), 120), e);
+                    }
+                    log.warn("Backup snapshot failed, executing without backup: {}", e.getMessage());
                     snap = null;
                     skip(sql, "读取改动前数据失败：" + shorten(e.getMessage(), 120));
                 }
+
+                RollbackSqlGenerator.Output preparedOutput = null;
+                if (failClosed && snap != null) {
+                    if (snap.tooMany()) {
+                        safeRollback(conn);
+                        throw failClosedAbort("受影响行数超过前镜像备份上限 "
+                                + Math.min(maxRowsPerStatement, maxRowsPerTicket) + " 行，已中止执行", null);
+                    }
+                    preparedOutput = prepareRollbackOutput(plan, snap, conn);
+                    if (preparedOutput.skipReason() != null) {
+                        safeRollback(conn);
+                        throw failClosedAbort("无法为受保护生产表生成可逆回滚脚本（"
+                                + preparedOutput.skipReason() + "），已中止执行", null);
+                    }
+                }
+
                 int count;
                 try (Statement stmt = conn.createStatement()) {
                     stmt.setQueryTimeout(queryTimeoutSec);
@@ -123,7 +231,11 @@ public class DmlBackupService {
                 }
                 conn.commit();
                 if (snap != null) {
-                    record(sql, plan, snap, conn);
+                    if (preparedOutput != null) {
+                        recordPrepared(sql, snap, preparedOutput);
+                    } else {
+                        record(sql, plan, snap, conn);
+                    }
                 }
                 return count;
             } catch (SQLException e) {
@@ -136,6 +248,96 @@ public class DmlBackupService {
                     // 连接归还连接池前会被重置
                 }
             }
+        }
+
+        /**
+         * 只读采集变更前镜像并生成回滚块（不执行写操作），用于变更前持久化回滚快照预生成。
+         */
+        public int capturePreImageOnly(Connection conn, String sql, int queryTimeoutSec, boolean failClosed) throws SQLException {
+            statementNo++;
+            DmlBackupPlanner.Result planned = DmlBackupPlanner.plan(sql, dbType);
+            if (planned.plan() == null) {
+                if (planned.skipReason() != null) {
+                    if (failClosed) {
+                        throw failClosedAbort("受保护生产表前镜像快照规划失败：" + planned.skipReason(), null);
+                    }
+                    skip(sql, planned.skipReason());
+                }
+                return 0;
+            }
+            DmlBackupPlan plan = planned.plan();
+            if (totalRows >= maxRowsPerTicket) {
+                if (failClosed) {
+                    throw failClosedAbort("前镜像备份行数已达上限 " + maxRowsPerTicket + " 行", null);
+                }
+                skip(sql, "本工单备份行数已达上限 " + maxRowsPerTicket + " 行");
+                return 0;
+            }
+            Snapshot snap;
+            try {
+                int limit = Math.min(maxRowsPerStatement, maxRowsPerTicket - totalRows);
+                snap = readRows(conn, plan.selectSql(), limit, queryTimeoutSec);
+            } catch (SQLException e) {
+                if (failClosed) {
+                    throw failClosedAbort("读取改动前镜像数据失败：" + shorten(e.getMessage(), 120), e);
+                }
+                skip(sql, "读取改动前数据失败：" + shorten(e.getMessage(), 120));
+                return 0;
+            }
+            if (snap.tooMany()) {
+                if (failClosed) {
+                    throw failClosedAbort("受影响行数超过前镜像备份上限 "
+                            + Math.min(maxRowsPerStatement, maxRowsPerTicket) + " 行", null);
+                }
+                skip(sql, "受影响行数超过备份上限 " + Math.min(maxRowsPerStatement, maxRowsPerTicket) + " 行");
+                return 0;
+            }
+            RollbackSqlGenerator.Output out = prepareRollbackOutput(plan, snap, conn);
+            if (out.skipReason() != null) {
+                if (failClosed) {
+                    throw failClosedAbort("无法生成可逆回滚脚本（" + out.skipReason() + "）", null);
+                }
+                skip(sql, out.skipReason());
+                return 0;
+            }
+            recordPrepared(sql, snap, out);
+            return snap.rows().size();
+        }
+
+        private FailClosedBackupException failClosedAbort(String detailReason, Throwable cause) {
+            String fullMsg = "【Fail-Closed 阻断】" + detailReason;
+            this.failClosedTriggered = true;
+            this.failClosedAbortReason = fullMsg;
+            log.warn("Fail-closed DML backup aborted statement #{}: {}", statementNo, fullMsg);
+            return cause != null ? new FailClosedBackupException(fullMsg, cause) : new FailClosedBackupException(fullMsg);
+        }
+
+        private RollbackSqlGenerator.Output prepareRollbackOutput(DmlBackupPlan plan, Snapshot snap, Connection conn) {
+            List<String> keys = List.of();
+            if (plan.kind() == DmlBackupPlan.Kind.UPDATE) {
+                try {
+                    keys = findKeyColumns(conn, plan, dialect);
+                } catch (Exception e) {
+                    log.debug("Lookup key columns failed: {}", e.getMessage());
+                }
+            }
+            return RollbackSqlGenerator.generate(plan, dialect, snap.columns(), keys, snap.rows());
+        }
+
+        private void recordPrepared(String sql, Snapshot snap, RollbackSqlGenerator.Output out) {
+            totalRows += snap.rows().size();
+            backedUpStatements++;
+            StringBuilder sb = new StringBuilder();
+            sb.append("-- [第 ").append(statementNo).append(" 条] ").append(oneLine(sql)).append('\n');
+            sb.append("-- 改动前共 ").append(snap.rows().size()).append(" 行");
+            if (snap.rows().isEmpty()) {
+                sb.append("，无需回滚");
+            }
+            sb.append('\n');
+            for (String s : out.statements()) {
+                sb.append(s).append('\n');
+            }
+            blocks.add(sb.toString());
         }
 
         private int plainExecute(Connection conn, String sql, int queryTimeoutSec) throws SQLException {

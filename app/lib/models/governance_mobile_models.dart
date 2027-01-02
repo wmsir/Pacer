@@ -2962,6 +2962,1058 @@ class DataApiDynamicQueryResult {
   }
 }
 
+// =========================================================================
+// P10 Zenith 移动值班与治理增强：JIT 零常设特权、变更日历冲突、主从复制拓扑与工单回滚快照
+// =========================================================================
+
+/// JIT 临时特权会话单条 SQL 执行回放记录
+class JitTranscriptEntry {
+  final String sql;
+  final String status;
+  final int durationMs;
+  final String executedAt;
+  final int? affectedRows;
+
+  const JitTranscriptEntry({
+    required this.sql,
+    this.status = 'OK',
+    this.durationMs = 0,
+    this.executedAt = '',
+    this.affectedRows,
+  });
+
+  bool get isFailed {
+    final norm = status.trim().toUpperCase();
+    return norm == 'ERROR' || norm == 'FAILED' || norm == 'BLOCKED' || norm == 'DENIED';
+  }
+
+  factory JitTranscriptEntry.fromJson(Map<String, dynamic> json) {
+    return JitTranscriptEntry(
+      sql: (json['sql'] ?? json['statement'] ?? json['sqlText'] ?? '').toString(),
+      status: (json['status'] ?? json['result'] ?? json['outcome'] ?? 'OK')
+          .toString()
+          .toUpperCase(),
+      durationMs: _parseInt(
+        json['durationMs'] ?? json['duration_ms'] ?? json['elapsedMs'],
+      ),
+      executedAt: (json['executedAt'] ??
+              json['executed_at'] ??
+              json['timestamp'] ??
+              json['time'] ??
+              '')
+          .toString(),
+      affectedRows: _parseNullableInt(
+        json['affectedRows'] ?? json['affected_rows'] ?? json['rows'],
+      ),
+    );
+  }
+}
+
+/// JIT 零常设特权临时授权条目 (/api/v1/zenith-gov/jit/grants)
+class JitEphemeralGrantItem {
+  final int id;
+  final String grantCode;
+  final String username;
+  final int instanceId;
+  final String instanceName;
+  final String dbName;
+  final String privilegeScope;
+  final String tableScope;
+  final int durationMinutes;
+  final String reason;
+  final String status;
+  final String? approvedBy;
+  final String? ephemeralTokenPrefix;
+  final String? oneTimeToken;
+  final DateTime? activatedAt;
+  final DateTime? expiresAt;
+  final DateTime? revokedAt;
+  final String? revokeReason;
+  final DateTime? createdAt;
+  final List<JitTranscriptEntry> transcript;
+
+  const JitEphemeralGrantItem({
+    required this.id,
+    this.grantCode = '',
+    required this.username,
+    this.instanceId = 0,
+    this.instanceName = '',
+    this.dbName = '',
+    this.privilegeScope = 'READ_ONLY',
+    this.tableScope = '',
+    this.durationMinutes = 30,
+    this.reason = '',
+    this.status = 'PENDING',
+    this.approvedBy,
+    this.ephemeralTokenPrefix,
+    this.oneTimeToken,
+    this.activatedAt,
+    this.expiresAt,
+    this.revokedAt,
+    this.revokeReason,
+    this.createdAt,
+    this.transcript = const [],
+  });
+
+  String get normalizedStatus => status.trim().toUpperCase();
+
+  bool get isPending => normalizedStatus == 'PENDING';
+
+  bool get isRevoked => normalizedStatus == 'REVOKED';
+
+  bool get isRejected => normalizedStatus == 'REJECTED';
+
+  bool get isExpired {
+    if (normalizedStatus == 'EXPIRED') return true;
+    if (isActiveStatus && expiresAt != null) {
+      return !expiresAt!.isAfter(DateTime.now());
+    }
+    return false;
+  }
+
+  bool get isActiveStatus =>
+      normalizedStatus == 'ACTIVE' || normalizedStatus == 'APPROVED';
+
+  bool isActiveAt([DateTime? now]) {
+    if (!isActiveStatus) return false;
+    if (expiresAt == null) return true;
+    return expiresAt!.isAfter(now ?? DateTime.now());
+  }
+
+  Duration remainingDuration([DateTime? now]) {
+    if (expiresAt == null) return Duration.zero;
+    final ref = now ?? DateTime.now();
+    final diff = expiresAt!.difference(ref);
+    return diff.isNegative ? Duration.zero : diff;
+  }
+
+  String formatCountdown([DateTime? now]) {
+    final d = remainingDuration(now);
+    final totalSec = d.inSeconds;
+    final hours = totalSec ~/ 3600;
+    final mins = (totalSec % 3600) ~/ 60;
+    final secs = totalSec % 60;
+    if (hours > 0) {
+      return '${hours.toString().padLeft(2, '0')}:'
+          '${mins.toString().padLeft(2, '0')}:'
+          '${secs.toString().padLeft(2, '0')}';
+    }
+    return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+  }
+
+  String get targetDisplay {
+    final inst = instanceName.isNotEmpty
+        ? instanceName
+        : (instanceId > 0 ? '#$instanceId' : '');
+    if (inst.isNotEmpty && dbName.isNotEmpty) return '$inst / $dbName';
+    if (dbName.isNotEmpty) return dbName;
+    return inst;
+  }
+
+  JitEphemeralGrantItem copyWith({
+    String? status,
+    String? approvedBy,
+    String? oneTimeToken,
+    DateTime? activatedAt,
+    DateTime? expiresAt,
+    DateTime? revokedAt,
+    String? revokeReason,
+    List<JitTranscriptEntry>? transcript,
+  }) {
+    return JitEphemeralGrantItem(
+      id: id,
+      grantCode: grantCode,
+      username: username,
+      instanceId: instanceId,
+      instanceName: instanceName,
+      dbName: dbName,
+      privilegeScope: privilegeScope,
+      tableScope: tableScope,
+      durationMinutes: durationMinutes,
+      reason: reason,
+      status: status ?? this.status,
+      approvedBy: approvedBy ?? this.approvedBy,
+      ephemeralTokenPrefix: ephemeralTokenPrefix,
+      oneTimeToken: oneTimeToken ?? this.oneTimeToken,
+      activatedAt: activatedAt ?? this.activatedAt,
+      expiresAt: expiresAt ?? this.expiresAt,
+      revokedAt: revokedAt ?? this.revokedAt,
+      revokeReason: revokeReason ?? this.revokeReason,
+      createdAt: createdAt,
+      transcript: transcript ?? this.transcript,
+    );
+  }
+
+  factory JitEphemeralGrantItem.fromJson(Map<String, dynamic> rawJson) {
+    final json = rawJson['grant'] is Map
+        ? {
+            ...Map<String, dynamic>.from(rawJson['grant'] as Map),
+            if (rawJson['ephemeralToken'] != null)
+              'ephemeralToken': rawJson['ephemeralToken'],
+            if (rawJson['oneTimeToken'] != null)
+              'oneTimeToken': rawJson['oneTimeToken'],
+            if (rawJson['tokenPrefix'] != null)
+              'tokenPrefix': rawJson['tokenPrefix'],
+          }
+        : rawJson;
+
+    final rawTranscript = json['events'] ??
+        json['transcript'] ??
+        json['sessionTranscript'] ??
+        json['sessionTranscriptJson'] ??
+        json['session_transcript_json'] ??
+        json['entries'];
+    final entries = _parseJitTranscriptList(rawTranscript);
+
+    DateTime? parsedExpires = parseFlexibleDateTime(
+      json['expiresAt'] ?? json['expires_at'],
+    );
+    if (parsedExpires == null && json['remainingSeconds'] != null) {
+      final remSec = _parseInt(json['remainingSeconds']);
+      if (remSec > 0) {
+        parsedExpires = DateTime.now().add(Duration(seconds: remSec));
+      }
+    }
+
+    return JitEphemeralGrantItem(
+      id: _parseInt(json['id'] ?? json['grantId']),
+      grantCode: (json['grantCode'] ?? json['grant_code'] ?? '').toString(),
+      username: (json['username'] ?? json['applicant'] ?? 'unknown').toString(),
+      instanceId: _parseInt(json['instanceId'] ?? json['instance_id']),
+      instanceName:
+          (json['instanceName'] ?? json['instance_name'] ?? '').toString(),
+      dbName: (json['dbName'] ?? json['db_name'] ?? '').toString(),
+      privilegeScope: (json['privilegeScope'] ??
+              json['privilege_scope'] ??
+              'READ_ONLY')
+          .toString()
+          .toUpperCase(),
+      tableScope:
+          (json['tableScope'] ?? json['table_scope'] ?? '').toString(),
+      durationMinutes: _parseInt(
+        json['durationMinutes'] ?? json['duration_minutes'],
+        fallback: 30,
+      ),
+      reason: (json['reason'] ?? '').toString(),
+      status: (json['status'] ?? 'PENDING').toString().toUpperCase(),
+      approvedBy: (json['approvedBy'] ?? json['approved_by'])?.toString(),
+      ephemeralTokenPrefix: (json['tokenPrefix'] ??
+              json['ephemeralTokenPrefix'] ??
+              json['ephemeral_token_prefix'])
+          ?.toString(),
+      oneTimeToken:
+          (json['ephemeralToken'] ?? json['oneTimeToken'] ?? json['token'])
+              ?.toString(),
+      activatedAt:
+          parseFlexibleDateTime(json['activatedAt'] ?? json['activated_at']),
+      expiresAt: parsedExpires,
+      revokedAt: parseFlexibleDateTime(json['revokedAt'] ?? json['revoked_at']),
+      revokeReason:
+          (json['revokeReason'] ?? json['revoke_reason'])?.toString(),
+      createdAt: parseFlexibleDateTime(json['createdAt'] ?? json['created_at']),
+      transcript: entries,
+    );
+  }
+}
+
+/// 变更日历计划事件条目
+class ChangeCalendarEventItem {
+  final String id;
+  final String sourceType;
+  final String refCode;
+  final String title;
+  final int instanceId;
+  final String instanceName;
+  final String dbName;
+  final List<String> tables;
+  final String status;
+  final String riskLevel;
+  final DateTime? startTime;
+  final DateTime? endTime;
+  final String windowLabel;
+  final bool hasCollision;
+  final bool inFreezeWindow;
+
+  const ChangeCalendarEventItem({
+    required this.id,
+    this.sourceType = 'TICKET',
+    this.refCode = '',
+    required this.title,
+    this.instanceId = 0,
+    this.instanceName = '',
+    this.dbName = '',
+    this.tables = const [],
+    this.status = 'SCHEDULED',
+    this.riskLevel = 'MEDIUM',
+    this.startTime,
+    this.endTime,
+    this.windowLabel = '',
+    this.hasCollision = false,
+    this.inFreezeWindow = false,
+  });
+
+  bool get hasAnyConflict => hasCollision || inFreezeWindow;
+
+  factory ChangeCalendarEventItem.fromJson(Map<String, dynamic> json) {
+    final start = parseFlexibleDateTime(
+      json['startTime'] ?? json['scheduledTime'] ?? json['start_time'],
+    );
+    final end = parseFlexibleDateTime(
+      json['endTime'] ?? json['end_time'],
+    );
+    final explicitLabel =
+        (json['windowLabel'] ?? json['timeWindow'] ?? '').toString().trim();
+    final computedLabel = explicitLabel.isNotEmpty
+        ? explicitLabel
+        : (start != null
+            ? '${formatCompactTimestamp(start)}${end != null ? ' ~ ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}' : ''}'
+            : (json['scheduledTime'] ?? json['startTime'] ?? '').toString());
+
+    return ChangeCalendarEventItem(
+      id: (json['id'] ?? json['eventId'] ?? json['refCode'] ?? '').toString(),
+      sourceType:
+          (json['sourceType'] ?? json['type'] ?? json['category'] ?? 'TICKET')
+              .toString()
+              .toUpperCase(),
+      refCode: (json['refCode'] ?? json['ticketNo'] ?? json['code'] ?? '')
+          .toString(),
+      title: (json['title'] ?? json['name'] ?? json['summary'] ?? '计划变更')
+          .toString(),
+      instanceId: _parseInt(json['instanceId'] ?? json['instance_id']),
+      instanceName:
+          (json['instanceName'] ?? json['instance_name'] ?? '').toString(),
+      dbName: (json['dbName'] ?? json['db_name'] ?? '').toString(),
+      tables: _parseTablesList(
+        json['tables'] ?? json['targetTables'] ?? json['tableName'],
+      ),
+      status: (json['status'] ?? 'SCHEDULED').toString().toUpperCase(),
+      riskLevel: (json['riskLevel'] ?? json['severity'] ?? 'MEDIUM')
+          .toString()
+          .toUpperCase(),
+      startTime: start,
+      endTime: end,
+      windowLabel: computedLabel,
+      hasCollision: _parseFlexibleBool(
+        json['hasCollision'] ?? json['collision'] ?? json['tableCollision'],
+      ),
+      inFreezeWindow: _parseFlexibleBool(
+        json['inFreezeWindow'] ?? json['freezeConflict'] ?? json['inFreeze'],
+      ),
+    );
+  }
+}
+
+/// 变更日历同表碰撞 / 封网冲突告警条目
+class ChangeCalendarConflictItem {
+  final String conflictType;
+  final String severity;
+  final String instanceName;
+  final String tableName;
+  final String windowLabel;
+  final String description;
+  final List<String> involvedRefs;
+
+  const ChangeCalendarConflictItem({
+    required this.conflictType,
+    this.severity = 'HIGH',
+    this.instanceName = '',
+    this.tableName = '',
+    this.windowLabel = '',
+    this.description = '',
+    this.involvedRefs = const [],
+  });
+
+  String get normalizedType => conflictType.trim().toUpperCase();
+
+  bool get isFreezeConflict =>
+      normalizedType.contains('FREEZE') || normalizedType.contains('BLACKOUT');
+
+  bool get isTableCollision =>
+      normalizedType.contains('TABLE') || normalizedType.contains('COLLISION');
+
+  bool get isCriticalOrHigh {
+    final s = severity.trim().toUpperCase();
+    return s == 'CRITICAL' || s == 'HIGH' || s == 'BLOCKER' || isFreezeConflict;
+  }
+
+  factory ChangeCalendarConflictItem.fromJson(Map<String, dynamic> json) {
+    return ChangeCalendarConflictItem(
+      conflictType: (json['conflictType'] ??
+              json['type'] ??
+              json['kind'] ??
+              'SAME_TABLE_COLLISION')
+          .toString()
+          .toUpperCase(),
+      severity: (json['severity'] ?? json['level'] ?? 'HIGH')
+          .toString()
+          .toUpperCase(),
+      instanceName:
+          (json['instanceName'] ?? json['instance'] ?? '').toString(),
+      tableName: (json['tableName'] ?? json['table'] ?? '').toString(),
+      windowLabel: (json['windowLabel'] ??
+              json['slotKey'] ??
+              json['window'] ??
+              json['slot'] ??
+              '')
+          .toString(),
+      description:
+          (json['description'] ?? json['message'] ?? json['detail'] ?? '')
+              .toString(),
+      involvedRefs: _parseStringList(
+        json['involvedRefs'] ??
+            json['involvedEventIds'] ??
+            json['refs'] ??
+            json['tickets'] ??
+            json['eventIds'],
+      ),
+    );
+  }
+}
+
+/// 变更日历推荐低风险错峰安全窗口
+class ChangeCalendarSafeSlotItem {
+  final String slotLabel;
+  final String startTime;
+  final String endTime;
+  final int riskScore;
+  final String reason;
+  final String loadLevel;
+
+  const ChangeCalendarSafeSlotItem({
+    required this.slotLabel,
+    this.startTime = '',
+    this.endTime = '',
+    this.riskScore = 10,
+    this.reason = '',
+    this.loadLevel = 'LOW',
+  });
+
+  factory ChangeCalendarSafeSlotItem.fromJson(Map<String, dynamic> json) {
+    final start = (json['startTime'] ?? json['start'] ?? '').toString();
+    final end = (json['endTime'] ?? json['end'] ?? '').toString();
+    final explicit =
+        (json['slotLabel'] ?? json['windowLabel'] ?? json['label'] ?? '')
+            .toString()
+            .trim();
+    final fallbackLabel = explicit.isNotEmpty
+        ? explicit
+        : (start.isNotEmpty && end.isNotEmpty ? '$start ~ $end' : start);
+    return ChangeCalendarSafeSlotItem(
+      slotLabel: fallbackLabel.isNotEmpty ? fallbackLabel : '低峰安全窗口',
+      startTime: start,
+      endTime: end,
+      riskScore: _parseInt(json['riskScore'] ?? json['score'], fallback: 10),
+      reason: (json['reason'] ?? json['advice'] ?? json['detail'] ?? '')
+          .toString(),
+      loadLevel: (json['loadLevel'] ?? json['level'] ?? 'LOW')
+          .toString()
+          .toUpperCase(),
+    );
+  }
+}
+
+/// 企业变更日历、同表碰撞与封网冲突热力图摘要 (/api/v1/zenith-gov/change-calendar)
+class ChangeCalendarSummary {
+  final String startDate;
+  final String endDate;
+  final int? instanceId;
+  final List<ChangeCalendarEventItem> events;
+  final List<ChangeCalendarConflictItem> conflicts;
+  final List<ChangeCalendarSafeSlotItem> recommendedSlots;
+  final String summary;
+
+  const ChangeCalendarSummary({
+    this.startDate = '',
+    this.endDate = '',
+    this.instanceId,
+    this.events = const [],
+    this.conflicts = const [],
+    this.recommendedSlots = const [],
+    this.summary = '',
+  });
+
+  int get totalEvents => events.length;
+  int get totalConflicts => conflicts.length;
+  bool get hasConflicts => conflicts.isNotEmpty;
+  int get freezeConflictCount =>
+      conflicts.where((c) => c.isFreezeConflict).length;
+  int get tableCollisionCount =>
+      conflicts.where((c) => !c.isFreezeConflict && c.isTableCollision).length;
+
+  factory ChangeCalendarSummary.fromJson(Map<String, dynamic> json) {
+    final rawEvents = json['events'] ??
+        json['scheduledChanges'] ??
+        json['items'] ??
+        json['changes'];
+    final parsedEvents = <ChangeCalendarEventItem>[];
+    if (rawEvents is List) {
+      for (final e in rawEvents) {
+        if (e is Map) {
+          parsedEvents.add(
+            ChangeCalendarEventItem.fromJson(Map<String, dynamic>.from(e)),
+          );
+        }
+      }
+    }
+
+    final rawConflicts = json['conflicts'] ??
+        json['collisions'] ??
+        json['conflictAlerts'] ??
+        json['warnings'];
+    final parsedConflicts = <ChangeCalendarConflictItem>[];
+    if (rawConflicts is List) {
+      for (final c in rawConflicts) {
+        if (c is Map) {
+          parsedConflicts.add(
+            ChangeCalendarConflictItem.fromJson(Map<String, dynamic>.from(c)),
+          );
+        }
+      }
+    }
+
+    final rawSlots = json['recommendedSlots'] ??
+        json['safeSlots'] ??
+        json['recommendedWindows'] ??
+        json['lowRiskSlots'];
+    final parsedSlots = <ChangeCalendarSafeSlotItem>[];
+    if (rawSlots is List) {
+      for (final s in rawSlots) {
+        if (s is Map) {
+          parsedSlots.add(
+            ChangeCalendarSafeSlotItem.fromJson(Map<String, dynamic>.from(s)),
+          );
+        }
+      }
+    }
+
+    final freezeEventIds = <String>{};
+    final collisionEventIds = <String>{};
+    for (final c in parsedConflicts) {
+      for (final ref in c.involvedRefs) {
+        if (c.isFreezeConflict) {
+          freezeEventIds.add(ref);
+        } else {
+          collisionEventIds.add(ref);
+        }
+      }
+    }
+
+    final enrichedEvents = parsedEvents.map((ev) {
+      final matchesFreeze = ev.inFreezeWindow ||
+          freezeEventIds.contains(ev.id) ||
+          (ev.refCode.isNotEmpty && freezeEventIds.contains(ev.refCode));
+      final matchesCollision = ev.hasCollision ||
+          collisionEventIds.contains(ev.id) ||
+          (ev.refCode.isNotEmpty && collisionEventIds.contains(ev.refCode));
+      if (matchesFreeze == ev.inFreezeWindow &&
+          matchesCollision == ev.hasCollision) {
+        return ev;
+      }
+      return ChangeCalendarEventItem(
+        id: ev.id,
+        sourceType: ev.sourceType,
+        refCode: ev.refCode,
+        title: ev.title,
+        instanceId: ev.instanceId,
+        instanceName: ev.instanceName,
+        dbName: ev.dbName,
+        tables: ev.tables,
+        status: ev.status,
+        riskLevel: ev.riskLevel,
+        startTime: ev.startTime,
+        endTime: ev.endTime,
+        windowLabel: ev.windowLabel,
+        hasCollision: matchesCollision,
+        inFreezeWindow: matchesFreeze,
+      );
+    }).toList();
+
+    final rawSummary = json['summary'];
+    final summaryText = rawSummary is String
+        ? rawSummary
+        : (rawSummary is Map
+            ? '排期事件 ${rawSummary['totalEvents'] ?? enrichedEvents.length} · 冲突 ${rawSummary['totalConflicts'] ?? parsedConflicts.length}'
+            : '');
+
+    return ChangeCalendarSummary(
+      startDate: (json['startDate'] ?? json['start_date'] ?? '').toString(),
+      endDate: (json['endDate'] ?? json['end_date'] ?? '').toString(),
+      instanceId: _parseNullableInt(json['instanceId'] ?? json['instance_id']),
+      events: enrichedEvents,
+      conflicts: parsedConflicts,
+      recommendedSlots: parsedSlots,
+      summary: summaryText,
+    );
+  }
+}
+
+/// 主从复制拓扑节点信息
+class ReplicationTopologyNode {
+  final int instanceId;
+  final String instanceName;
+  final String role;
+  final String dbType;
+  final String host;
+  final int port;
+  final String status;
+  final bool readOnly;
+  final bool superReadOnly;
+  final bool readOnlyDrift;
+  final double lagSeconds;
+  final int lagBytes;
+  final String gtidOrLsnPosition;
+  final String gtidOrLsnGap;
+  final bool ioThreadRunning;
+  final bool sqlThreadRunning;
+
+  const ReplicationTopologyNode({
+    required this.instanceId,
+    required this.instanceName,
+    this.role = 'REPLICA',
+    this.dbType = 'MySQL',
+    this.host = '',
+    this.port = 3306,
+    this.status = 'ONLINE',
+    this.readOnly = true,
+    this.superReadOnly = false,
+    this.readOnlyDrift = false,
+    this.lagSeconds = 0.0,
+    this.lagBytes = 0,
+    this.gtidOrLsnPosition = '',
+    this.gtidOrLsnGap = '',
+    this.ioThreadRunning = true,
+    this.sqlThreadRunning = true,
+  });
+
+  bool get isPrimary {
+    final r = role.trim().toUpperCase();
+    return r == 'PRIMARY' || r == 'MASTER' || r == 'LEADER' || r == 'WRITER';
+  }
+
+  bool get isReplica => !isPrimary;
+
+  bool get hasEffectiveReadOnlyDrift =>
+      readOnlyDrift || (isReplica && !readOnly);
+
+  factory ReplicationTopologyNode.fromJson(Map<String, dynamic> json) {
+    final roleStr =
+        (json['role'] ?? json['nodeRole'] ?? json['clusterRole'] ?? 'REPLICA')
+            .toString()
+            .toUpperCase();
+    final primary = roleStr == 'PRIMARY' ||
+        roleStr == 'MASTER' ||
+        roleStr == 'LEADER' ||
+        roleStr == 'WRITER';
+    final ro = json['readOnly'] != null || json['read_only'] != null
+        ? _parseFlexibleBool(json['readOnly'] ?? json['read_only'])
+        : !primary;
+    final drift = json['readOnlyDrift'] != null || json['read_only_drift'] != null
+        ? _parseFlexibleBool(json['readOnlyDrift'] ?? json['read_only_drift'])
+        : (!primary && !ro);
+
+    return ReplicationTopologyNode(
+      instanceId: _parseInt(json['instanceId'] ?? json['id']),
+      instanceName:
+          (json['instanceName'] ?? json['name'] ?? json['label'] ?? 'DB 节点')
+              .toString(),
+      role: roleStr,
+      dbType: (json['dbType'] ?? json['db_type'] ?? 'MySQL').toString(),
+      host: (json['host'] ?? '').toString(),
+      port: _parseInt(json['port'], fallback: 3306),
+      status: (json['status'] ?? json['health'] ?? 'ONLINE')
+          .toString()
+          .toUpperCase(),
+      readOnly: ro,
+      superReadOnly:
+          _parseFlexibleBool(json['superReadOnly'] ?? json['super_read_only']),
+      readOnlyDrift: drift,
+      lagSeconds: _parseDouble(
+        json['lagSeconds'] ??
+            json['lagSec'] ??
+            json['secondsBehindMaster'] ??
+            json['replicationLagSec'],
+      ),
+      lagBytes: _parseInt(
+        json['lagBytes'] ?? json['lsnLagBytes'] ?? json['walLagBytes'],
+      ),
+      gtidOrLsnPosition: (json['gtidExecuted'] ??
+              json['gtidPosition'] ??
+              json['lsnPosition'] ??
+              json['walLsn'] ??
+              '')
+          .toString(),
+      gtidOrLsnGap: (json['gtidGap'] ??
+              json['lsnGap'] ??
+              json['gtidOrLsnGap'] ??
+              json['gapStatus'] ??
+              '')
+          .toString(),
+      ioThreadRunning: (json['ioThreadRunning'] ?? json['ioRunning']) == null
+          ? true
+          : _parseFlexibleBool(json['ioThreadRunning'] ?? json['ioRunning']),
+      sqlThreadRunning: (json['sqlThreadRunning'] ?? json['sqlRunning']) == null
+          ? true
+          : _parseFlexibleBool(json['sqlThreadRunning'] ?? json['sqlRunning']),
+    );
+  }
+}
+
+/// 主从复制拓扑连线（Primary -> Replica）
+class ReplicationTopologyEdge {
+  final String sourceId;
+  final String targetId;
+  final double lagSeconds;
+  final int lagBytes;
+  final String gtidOrLsnGap;
+  final String status;
+
+  const ReplicationTopologyEdge({
+    required this.sourceId,
+    required this.targetId,
+    this.lagSeconds = 0.0,
+    this.lagBytes = 0,
+    this.gtidOrLsnGap = '',
+    this.status = 'HEALTHY',
+  });
+
+  factory ReplicationTopologyEdge.fromJson(Map<String, dynamic> json) {
+    return ReplicationTopologyEdge(
+      sourceId: (json['source'] ?? json['sourceId'] ?? json['from'] ?? '')
+          .toString(),
+      targetId: (json['target'] ?? json['targetId'] ?? json['to'] ?? '')
+          .toString(),
+      lagSeconds: _parseDouble(
+        json['lagSeconds'] ?? json['lagSec'] ?? json['replicationLagSec'],
+      ),
+      lagBytes: _parseInt(json['lagBytes'] ?? json['lsnLagBytes']),
+      gtidOrLsnGap:
+          (json['gtidGap'] ?? json['lsnGap'] ?? json['gtidOrLsnGap'] ?? '')
+              .toString(),
+      status: (json['status'] ?? 'HEALTHY').toString().toUpperCase(),
+    );
+  }
+}
+
+/// 主从复制拓扑、GTID/LSN 差距与切换就绪度摘要 (/api/v1/zenith-gov/replication/topology)
+class ReplicationTopologySummary {
+  final List<ReplicationTopologyNode> nodes;
+  final List<ReplicationTopologyEdge> edges;
+  final double maxLagSec;
+  final int maxLagBytes;
+  final List<String> readOnlyDriftWarnings;
+  final int failoverReadinessScore;
+  final String gtidOrLsnStatus;
+  final String summary;
+  final DateTime? inspectedAt;
+
+  const ReplicationTopologySummary({
+    this.nodes = const [],
+    this.edges = const [],
+    this.maxLagSec = 0.0,
+    this.maxLagBytes = 0,
+    this.readOnlyDriftWarnings = const [],
+    this.failoverReadinessScore = 100,
+    this.gtidOrLsnStatus = 'SYNCED',
+    this.summary = '',
+    this.inspectedAt,
+  });
+
+  List<ReplicationTopologyNode> get primaryNodes =>
+      nodes.where((n) => n.isPrimary).toList();
+
+  List<ReplicationTopologyNode> get replicaNodes =>
+      nodes.where((n) => n.isReplica).toList();
+
+  bool get hasReadOnlyDrift =>
+      readOnlyDriftWarnings.isNotEmpty ||
+      nodes.any((n) => n.hasEffectiveReadOnlyDrift);
+
+  bool get isFailoverReady => failoverReadinessScore >= 80 && !hasReadOnlyDrift;
+
+  bool get isLagCritical => maxLagSec >= 30.0;
+
+  bool get isLagWarning => maxLagSec >= 5.0 && maxLagSec < 30.0;
+
+  static String formatLagBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  factory ReplicationTopologySummary.fromJson(Map<String, dynamic> json) {
+    final rawNodes = json['nodes'] ?? json['instances'] ?? json['topologyNodes'];
+    final parsedNodes = <ReplicationTopologyNode>[];
+    if (rawNodes is List) {
+      for (final n in rawNodes) {
+        if (n is Map) {
+          parsedNodes.add(
+            ReplicationTopologyNode.fromJson(Map<String, dynamic>.from(n)),
+          );
+        }
+      }
+    }
+
+    final rawEdges = json['edges'] ?? json['links'];
+    final parsedEdges = <ReplicationTopologyEdge>[];
+    if (rawEdges is List) {
+      for (final e in rawEdges) {
+        if (e is Map) {
+          parsedEdges.add(
+            ReplicationTopologyEdge.fromJson(Map<String, dynamic>.from(e)),
+          );
+        }
+      }
+    }
+
+    var computedMaxLagSec = _parseDouble(
+      json['maxLagSec'] ?? json['maxLagSeconds'] ?? json['max_lag_sec'],
+      fallback: -1,
+    );
+    if (computedMaxLagSec < 0) {
+      computedMaxLagSec = 0;
+      for (final n in parsedNodes) {
+        if (n.lagSeconds > computedMaxLagSec) computedMaxLagSec = n.lagSeconds;
+      }
+      for (final e in parsedEdges) {
+        if (e.lagSeconds > computedMaxLagSec) computedMaxLagSec = e.lagSeconds;
+      }
+    }
+
+    var computedMaxLagBytes = _parseInt(
+      json['maxLagBytes'] ?? json['max_lag_bytes'],
+      fallback: -1,
+    );
+    if (computedMaxLagBytes < 0) {
+      computedMaxLagBytes = 0;
+      for (final n in parsedNodes) {
+        if (n.lagBytes > computedMaxLagBytes) computedMaxLagBytes = n.lagBytes;
+      }
+      for (final e in parsedEdges) {
+        if (e.lagBytes > computedMaxLagBytes) computedMaxLagBytes = e.lagBytes;
+      }
+    }
+
+    final warnings = _parseFlexibleTextList(
+      json['readOnlyDriftWarnings'] ??
+          json['read_only_drift_warnings'] ??
+          json['driftWarnings'],
+    );
+    final score = _parseInt(
+      json['failoverReadinessScore'] ??
+          json['failover_readiness_score'] ??
+          json['readinessScore'],
+      fallback: 100,
+    ).clamp(0, 100);
+
+    final gtidStatus = (json['gtidOrLsnStatus'] ??
+            json['gtidStatus'] ??
+            json['lsnGapStatus'] ??
+            (computedMaxLagBytes == 0 && computedMaxLagSec <= 1.0
+                ? 'SYNCED'
+                : 'LAGGING'))
+        .toString();
+
+    return ReplicationTopologySummary(
+      nodes: parsedNodes,
+      edges: parsedEdges,
+      maxLagSec: computedMaxLagSec,
+      maxLagBytes: computedMaxLagBytes,
+      readOnlyDriftWarnings: warnings,
+      failoverReadinessScore: score,
+      gtidOrLsnStatus: gtidStatus,
+      summary: (json['summary'] ?? '').toString(),
+      inspectedAt: parseFlexibleDateTime(
+        json['inspectedAt'] ?? json['checkedAt'] ?? json['generatedAt'],
+      ),
+    );
+  }
+}
+
+/// V18 变更前逆向回滚快照 (/api/v1/zenith-gov/rollback-snapshots)
+class TicketRollbackSnapshotItem {
+  final int id;
+  final int ticketId;
+  final int instanceId;
+  final String dbName;
+  final int statementCount;
+  final int backedUpRows;
+  final bool failClosedEnforced;
+  final String rollbackSql;
+  final String snapshotSha256;
+  final int? restoreTicketId;
+  final String? restoreTicketNo;
+  final String status;
+  final DateTime? createdAt;
+
+  const TicketRollbackSnapshotItem({
+    required this.id,
+    required this.ticketId,
+    this.instanceId = 0,
+    this.dbName = '',
+    this.statementCount = 0,
+    this.backedUpRows = 0,
+    this.failClosedEnforced = false,
+    this.rollbackSql = '',
+    this.snapshotSha256 = '',
+    this.restoreTicketId,
+    this.restoreTicketNo,
+    this.status = 'READY',
+    this.createdAt,
+  });
+
+  bool get hasRestoreTicket =>
+      restoreTicketId != null ||
+      status.trim().toUpperCase() == 'RESTORE_TICKET_CREATED';
+
+  bool get isReady => status.trim().toUpperCase() == 'READY';
+
+  String get shortSha256 {
+    final s = snapshotSha256.trim();
+    if (s.length <= 18) return s;
+    return '${s.substring(0, 12)}…${s.substring(s.length - 6)}';
+  }
+
+  TicketRollbackSnapshotItem copyWith({
+    int? restoreTicketId,
+    String? restoreTicketNo,
+    String? status,
+  }) {
+    return TicketRollbackSnapshotItem(
+      id: id,
+      ticketId: ticketId,
+      instanceId: instanceId,
+      dbName: dbName,
+      statementCount: statementCount,
+      backedUpRows: backedUpRows,
+      failClosedEnforced: failClosedEnforced,
+      rollbackSql: rollbackSql,
+      snapshotSha256: snapshotSha256,
+      restoreTicketId: restoreTicketId ?? this.restoreTicketId,
+      restoreTicketNo: restoreTicketNo ?? this.restoreTicketNo,
+      status: status ?? this.status,
+      createdAt: createdAt,
+    );
+  }
+
+  factory TicketRollbackSnapshotItem.fromJson(Map<String, dynamic> json) {
+    return TicketRollbackSnapshotItem(
+      id: _parseInt(json['id'] ?? json['snapshotId']),
+      ticketId: _parseInt(json['ticketId'] ?? json['ticket_id']),
+      instanceId: _parseInt(json['instanceId'] ?? json['instance_id']),
+      dbName: (json['dbName'] ?? json['db_name'] ?? '').toString(),
+      statementCount:
+          _parseInt(json['statementCount'] ?? json['statement_count']),
+      backedUpRows: _parseInt(json['backedUpRows'] ?? json['backed_up_rows']),
+      failClosedEnforced: _parseFlexibleBool(
+        json['failClosedEnforced'] ?? json['fail_closed_enforced'],
+      ),
+      rollbackSql:
+          (json['rollbackSql'] ?? json['rollback_sql'] ?? '').toString(),
+      snapshotSha256: (json['snapshotSha256'] ??
+              json['snapshot_sha256'] ??
+              json['sha256'] ??
+              '')
+          .toString(),
+      restoreTicketId: _parseNullableInt(
+        json['restoreTicketId'] ?? json['restore_ticket_id'],
+      ),
+      restoreTicketNo: (json['restoreTicketNo'] ?? json['restore_ticket_no'])
+          ?.toString(),
+      status: (json['status'] ?? 'READY').toString().toUpperCase(),
+      createdAt: parseFlexibleDateTime(json['createdAt'] ?? json['created_at']),
+    );
+  }
+}
+
+/// 一键生成逆向回滚工单回执 (POST /api/v1/zenith-gov/rollback-snapshots/{id}/create-restore-ticket)
+class RollbackRestoreTicketResult {
+  final int snapshotId;
+  final int? restoreTicketId;
+  final String? restoreTicketNo;
+  final String status;
+  final String message;
+  final TicketRollbackSnapshotItem? snapshot;
+
+  const RollbackRestoreTicketResult({
+    required this.snapshotId,
+    this.restoreTicketId,
+    this.restoreTicketNo,
+    this.status = 'RESTORE_TICKET_CREATED',
+    this.message = '',
+    this.snapshot,
+  });
+
+  factory RollbackRestoreTicketResult.fromJson(
+    Map<String, dynamic> json, {
+    int fallbackSnapshotId = 0,
+  }) {
+    final snapMap = _parseJsonMap(json['snapshot']);
+    final ticketMap = _parseJsonMap(json['restoreTicket'] ?? json['ticket']);
+    return RollbackRestoreTicketResult(
+      snapshotId: _parseInt(
+        json['snapshotId'] ?? snapMap['id'],
+        fallback: fallbackSnapshotId,
+      ),
+      restoreTicketId: _parseNullableInt(
+        json['restoreTicketId'] ??
+            json['restore_ticket_id'] ??
+            ticketMap['id'] ??
+            snapMap['restoreTicketId'],
+      ),
+      restoreTicketNo: (json['restoreTicketNo'] ??
+              json['restore_ticket_no'] ??
+              json['restoreBusinessKey'] ??
+              ticketMap['ticketNo'] ??
+              ticketMap['businessKey'])
+          ?.toString(),
+      status: (json['status'] ??
+              snapMap['status'] ??
+              'RESTORE_TICKET_CREATED')
+          .toString()
+          .toUpperCase(),
+      message: (json['message'] ?? json['summary'] ?? '').toString(),
+      snapshot: snapMap.isNotEmpty
+          ? TicketRollbackSnapshotItem.fromJson(snapMap)
+          : null,
+    );
+  }
+}
+
+List<JitTranscriptEntry> _parseJitTranscriptList(dynamic raw) {
+  if (raw == null) return const [];
+  dynamic resolved = raw;
+  if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      resolved = jsonDecode(trimmed);
+    } catch (_) {
+      return const [];
+    }
+  }
+  if (resolved is Map) {
+    resolved = resolved['transcript'] ??
+        resolved['entries'] ??
+        resolved['items'] ??
+        resolved['records'] ??
+        const [];
+  }
+  if (resolved is List) {
+    return resolved
+        .whereType<Map>()
+        .map((m) => JitTranscriptEntry.fromJson(Map<String, dynamic>.from(m)))
+        .where((e) => e.sql.trim().isNotEmpty)
+        .toList();
+  }
+  return const [];
+}
+
 List<DbParamViolationItem> _parseDbParamViolations(dynamic raw) {
   if (raw == null) return const [];
   dynamic resolved = raw;
