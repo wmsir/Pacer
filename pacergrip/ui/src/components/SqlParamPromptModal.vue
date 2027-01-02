@@ -17,6 +17,13 @@ import {
   type SqlParameterDescriptor,
   type SqlParamValueType,
 } from '../utils/sqlParams';
+import {
+  applyParamProfileValues,
+  deleteParamProfile,
+  loadParamProfiles,
+  saveParamProfile,
+  type StudioParamProfile,
+} from '../utils/omniStudioTools';
 
 const props = defineProps<{
   visible: boolean;
@@ -35,6 +42,7 @@ const emit = defineEmits<{
 const bindings = ref<Record<string, SqlParamBindingValue>>({});
 const historyMap = ref<Record<string, SqlParamHistoryEntry>>({});
 const savedProfiles = ref<SqlParamProfileSnapshot[]>([]);
+const globalNamedProfiles = ref<StudioParamProfile[]>([]);
 const activeProfileId = ref('');
 const newProfileName = ref('');
 const showSaveProfileInput = ref(false);
@@ -67,6 +75,7 @@ function initBindings() {
   const hist = loadParamHistory();
   historyMap.value = hist;
   savedProfiles.value = loadParamProfilesForSql(props.sql);
+  globalNamedProfiles.value = loadParamProfiles({ scopeKey: 'workspace' });
   activeProfileId.value = '';
   showSaveProfileInput.value = false;
   newProfileName.value = '';
@@ -157,9 +166,48 @@ function confirmSaveProfile() {
   const name = newProfileName.value.trim();
   if (!name) return;
   savedProfiles.value = saveParamProfileForSql(props.sql, name, bindings.value);
+  const namedValues: Record<string, string> = {};
+  const namedTypes: Record<string, SqlParamValueType> = {};
+  for (const p of parameters.value) {
+    const b = bindings.value[p.key];
+    if (b) {
+      namedValues[p.name] = b.value;
+      namedTypes[p.name] = b.type;
+    }
+  }
+  saveParamProfile({
+    name,
+    values: namedValues,
+    types: namedTypes,
+    sql: props.sql,
+    scopeKey: 'workspace',
+  });
+  globalNamedProfiles.value = loadParamProfiles({ scopeKey: 'workspace' });
   activeProfileId.value = savedProfiles.value[0]?.id ?? '';
   showSaveProfileInput.value = false;
   newProfileName.value = '';
+}
+
+function applyGlobalNamedProfile(prof: StudioParamProfile) {
+  const next: Record<string, SqlParamBindingValue> = { ...bindings.value };
+  for (const p of parameters.value) {
+    if (Object.prototype.hasOwnProperty.call(prof.values, p.name)) {
+      next[p.key] = {
+        value: prof.values[p.name] ?? '',
+        type: (prof.types?.[p.name] as SqlParamValueType) ?? p.defaultType,
+      };
+    }
+  }
+  bindings.value = next;
+  activeProfileId.value = prof.id;
+  // Also pre-validate named binding expansion for `:param`, `${var}`, `@param`
+  void applyParamProfileValues(props.sql, prof.values, { types: prof.types });
+}
+
+function removeGlobalNamedProfile(id: string) {
+  deleteParamProfile(id);
+  globalNamedProfiles.value = loadParamProfiles({ scopeKey: 'workspace' });
+  if (activeProfileId.value === id) activeProfileId.value = '';
 }
 
 function removeSavedProfile(profileId: string) {
@@ -373,6 +421,29 @@ function setFirstInputEl(el: unknown, index: number) {
                 class="sp-profile-chip-del"
                 title="删除此参数快照"
                 @click="removeSavedProfile(prof.id)"
+              >
+                ×
+              </button>
+            </div>
+            <div
+              v-for="gProf in globalNamedProfiles"
+              :key="`g-${gProf.id}`"
+              class="sp-profile-chip"
+              :class="{ active: activeProfileId === gProf.id }"
+            >
+              <button
+                type="button"
+                class="sp-profile-chip-main"
+                :title="`应用跨脚本命名参数方案 (:param / \${var} / @param)：${gProf.name}`"
+                @click="applyGlobalNamedProfile(gProf)"
+              >
+                全局 · {{ gProf.name }}
+              </button>
+              <button
+                type="button"
+                class="sp-profile-chip-del"
+                title="删除全局参数方案"
+                @click="removeGlobalNamedProfile(gProf.id)"
               >
                 ×
               </button>

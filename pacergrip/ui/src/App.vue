@@ -265,6 +265,7 @@ import RightInspectorPanel from './components/workspace/RightInspectorPanel.vue'
 import SqlSnippetsPanel from './components/workspace/SqlSnippetsPanel.vue';
 import { useSqlArchiveAndHistory } from './composables/useSqlArchiveAndHistory';
 import { useGlobalKeymapDispatcher } from './composables/useGlobalKeymapDispatcher';
+import { useOmniStudioWorkspace } from './composables/useOmniStudioWorkspace';
 import { useEditorSessionPersistence } from './composables/useEditorSessionPersistence';
 import RedisWorkspace from './components/RedisWorkspace.vue';
 import MongoWorkspace from './components/MongoWorkspace.vue';
@@ -724,6 +725,10 @@ function buildWorkspaceMenusCtx() {
       openCloudTunnelModal: () => openCloudTunnelModal(),
       openInlineAiDiff: () => openInlineAiDiffRewrite(),
       toggleStudioDockMode: () => handleToggleStudioDockMode(),
+      openCompetitorMigration: () => openCompetitorMigrationModal(),
+      openVisualModifyTable: () => void openVisualModifyTableModal(),
+      openInteractiveDataDict: () => openInteractiveDataDictionaryModal(),
+      openDataSyncReconciler: (dtab?: 'sync' | 'shard' | 'unittest') => openDataSyncReconcilerModal(dtab || 'sync'),
       freezeInactiveTabsNow: () => handleManualFreezeInactiveTabs(),
     },
   };
@@ -1996,136 +2001,6 @@ const vectorGraphInitialTab = ref<VectorGraphTab>('vector');
 const inlineAiDiffVisible = ref(false);
 const inlineAiDiffSelectedSql = ref('');
 
-function handleToggleStudioDockMode() {
-  const next = workspaceTabs.togglePresentationMode();
-  setStatus(
-    next === 'docked'
-      ? '已切换为「中央内联停靠标签」模式：ER 图、笔记本、向量/图库、湖仓、结构对比与 Git 均非阻塞内联打开'
-      : '已切换为「居中悬浮弹窗」模式：工具工作台将以独立弹窗打开',
-  );
-}
-
-function openSqlNotebookFromWorkspace(forceFloating = false) {
-  const edTab = activeTab.value;
-  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
-  const profileId = edTab?.profileId ?? activeProfile.value?.id ?? '';
-  const dbName = edTab?.dbName ?? selectedDbName.value ?? '';
-  const sql = selectedText || edTab?.content?.trim() || '';
-  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
-    workspaceTabs.openStudioTab({ kind: 'sql-notebook', profileId, dbName, sql });
-    setEditorCollapsed(false);
-    return;
-  }
-  ultimateWorkspace.openSqlNotebook({ profileId, dbName, sql });
-}
-
-function openWorkspaceGitFromWorkspace(forceFloating = false) {
-  const rootDir =
-    activeProject.value?.rootDir ||
-    mountedDir.value ||
-    workspaceInfo.value?.workspaceDir ||
-    '';
-  const activeFilePath = activeTab.value?.path ?? null;
-  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
-    workspaceTabs.openStudioTab({
-      kind: 'workspace-git',
-      workspacePath: rootDir,
-      activeFilePath,
-    });
-    setEditorCollapsed(false);
-    return;
-  }
-  ultimateWorkspace.openWorkspaceGit({ workspacePath: rootDir, activeFilePath });
-}
-
-function openMppLakeStreamFromWorkspace(tab: MppLakeStreamTab = 'mpp', forceFloating = false) {
-  const edTab = activeTab.value;
-  const profileId = edTab?.profileId ?? activeProfile.value?.id ?? '';
-  const dbName = edTab?.dbName ?? selectedDbName.value ?? '';
-  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
-    workspaceTabs.openStudioTab({ kind: 'mpp-lake-stream', profileId, dbName, mppTab: tab });
-    setEditorCollapsed(false);
-    return;
-  }
-  ultimateWorkspace.openMppLakeStream(tab, { profileId, dbName });
-}
-
-function openVectorGraphStudioFromWorkspace(tab: VectorGraphTab = 'vector', forceFloating = false) {
-  const edTab = activeTab.value;
-  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
-  const profileId = edTab?.profileId ?? activeProfile.value?.id ?? '';
-  const dbName = edTab?.dbName ?? selectedDbName.value ?? '';
-  const sql = selectedText || edTab?.content?.trim() || '';
-  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
-    workspaceTabs.openStudioTab({
-      kind: 'vector-graph-studio',
-      profileId,
-      dbName,
-      sql,
-      vectorTab: tab,
-    });
-    setEditorCollapsed(false);
-    return;
-  }
-  vectorGraphInitialProfileId.value = profileId;
-  vectorGraphInitialDbName.value = dbName;
-  vectorGraphInitialSql.value = sql;
-  vectorGraphInitialTab.value = tab;
-  vectorGraphFloatingVisible.value = true;
-}
-
-function openCloudTunnelModal() {
-  cloudTunnelModalOpen.value = true;
-}
-
-function handleApplyTunnelToConnection(payload: {
-  host: string;
-  port: number;
-  label: string;
-  tunnelId: string;
-  kind: 'k8s_port_forward' | 'ssh_proxy_jump';
-}) {
-  cloudTunnelModalOpen.value = false;
-  const prefill: ConnectionProfile = {
-    id: '',
-    name: `${payload.label || '私网隧道'} (127.0.0.1:${payload.port})`,
-    projectId: activeProjectId.value,
-    dbType: 'postgreSql',
-    env: 'DEV',
-    tags: [payload.kind === 'k8s_port_forward' ? 'k8s-tunnel' : 'ssh-jump'],
-    resourceGroups: [],
-    capabilities: {
-      canQuery: true,
-      canDml: true,
-      canDdl: true,
-      canExport: true,
-      canDryRun: true,
-      hasMasking: false,
-      canRollback: true,
-      canRelease: false,
-    },
-    mode: {
-      kind: 'direct',
-      config: {
-        dbType: 'postgreSql',
-        host: payload.host || '127.0.0.1',
-        port: payload.port,
-        database: 'postgres',
-        jdbcUrl: `jdbc:postgresql://${payload.host || '127.0.0.1'}:${payload.port}/postgres`,
-        readOnly: false,
-      },
-    },
-    fingerprint: {
-      dbType: 'postgreSql',
-      host: payload.host || '127.0.0.1',
-      port: payload.port,
-      database: 'postgres',
-    },
-  };
-  openConnectionModal(prefill);
-  setStatus(`已将私网隧道 ${payload.host}:${payload.port} 填入新建连接配置`);
-}
-
 function openInlineAiDiffRewrite(payload?: { sql?: string; selectedSql?: string }) {
   workspaceTabs.activateSqlConsole();
   const tab = activeTab.value;
@@ -2147,82 +2022,6 @@ function handleAcceptInlineAiDiff(rewrittenSql: string) {
     handleAiReplaceAll(rewrittenSql);
   }
   inlineAiDiffSelectedSql.value = '';
-}
-
-function handlePopoutStudioTabToFloating(tab: DockedWorkspaceTab) {
-  workspaceTabs.closeStudioTab(tab.id);
-  if (tab.kind === 'sql-notebook') {
-    ultimateWorkspace.openSqlNotebook({ profileId: tab.profileId, dbName: tab.dbName, sql: tab.sql });
-  } else if (tab.kind === 'workspace-git') {
-    ultimateWorkspace.openWorkspaceGit({
-      workspacePath: tab.workspacePath || activeProject.value?.rootDir || mountedDir.value || workspaceInfo.value?.workspaceDir || '',
-      activeFilePath: tab.activeFilePath ?? activeTab.value?.path ?? null,
-    });
-  } else if (tab.kind === 'mpp-lake-stream') {
-    ultimateWorkspace.openMppLakeStream(tab.mppTab || 'mpp', { profileId: tab.profileId, dbName: tab.dbName });
-  } else if (tab.kind === 'vector-graph-studio') {
-    openVectorGraphStudioFromWorkspace(tab.vectorTab || 'vector', true);
-  } else if (tab.kind === 'schema-diff') {
-    wholeDbDiffInitialSourceProfileId.value = tab.profileId;
-    wholeDbDiffInitialSourceDb.value = tab.dbName;
-    wholeDbDiffVisible.value = true;
-  } else if (tab.kind === 'er-diagram') {
-    const prof = connections.value.find((c) => c.id === tab.profileId) ?? activeProfile.value;
-    if (prof) {
-      erDiagramProfile.value = prof;
-      erDiagramDbName.value = tab.dbName;
-      erDiagramVisible.value = true;
-    }
-  }
-}
-
-function handleSelectBottomDockTool(tool: BottomDockToolKind) {
-  if (tool === 'results') {
-    if (bottomVisible.value && workspaceTabs.bottomDockTool.value === 'results' && activeServiceTab.value === 'result') {
-      setBottomVisible(false);
-      return;
-    }
-    workspaceTabs.bottomDockTool.value = 'results';
-    workspaceTabs.bottomDockCollapsed.value = false;
-    activeServiceTab.value = 'result';
-    setBottomVisible(true);
-    return;
-  }
-  if (tool === 'output') {
-    if (bottomVisible.value && workspaceTabs.bottomDockTool.value === 'output' && activeServiceTab.value === 'output') {
-      setBottomVisible(false);
-      return;
-    }
-    workspaceTabs.bottomDockTool.value = 'output';
-    workspaceTabs.bottomDockCollapsed.value = false;
-    activeServiceTab.value = 'output';
-    setBottomVisible(true);
-    return;
-  }
-  if (bottomVisible.value && workspaceTabs.bottomDockTool.value === tool) {
-    setBottomVisible(false);
-    return;
-  }
-  workspaceTabs.bottomDockTool.value = tool;
-  workspaceTabs.bottomDockCollapsed.value = false;
-  setBottomVisible(true);
-}
-
-function handlePromoteBottomToolToCenter(kind: DockedStudioKind) {
-  if (kind === 'workspace-git') {
-    openWorkspaceGitFromWorkspace();
-  } else if (kind === 'vector-graph-studio') {
-    openVectorGraphStudioFromWorkspace('lineage');
-  }
-}
-
-async function handleTearOffStudioTab(tab: DockedWorkspaceTab) {
-  try {
-    const ok = await openDetachedToolWindow(tab);
-    setStatus(ok ? `已在独立副屏窗口打开「${tab.title}」` : '未能打开独立副屏窗口', !ok);
-  } catch (err) {
-    setStatus(`打开独立副屏窗口失败: ${String(err)}`, true);
-  }
 }
 
 function handleManualFreezeInactiveTabs() {
@@ -2621,194 +2420,6 @@ async function handleRunGutterPinned(
   if (created && !created.pinned) {
     togglePinResultTab(created.id);
   }
-}
-
-async function handleCreateScratchFile(payload?: { fileName?: string; initialContent?: string }) {
-  const name =
-    payload?.fileName?.trim() || suggestNextScratchName(localScratches.value.map((s) => s.name));
-  const content = payload?.initialContent ?? `-- 临时草稿 ${name}（不污染项目 Git 目录）\n`;
-  let savedPath: string | undefined;
-  if (isTauriRuntime()) {
-    try {
-      const p = await saveConsoleScratch(name, content);
-      if (p) savedPath = p;
-    } catch {
-      // fallback to memory console tab
-    }
-  }
-  const meta: ScratchFileMeta = {
-    id: `scratch-${Date.now()}`,
-    name,
-    path: savedPath,
-    updatedAt: new Date().toISOString(),
-  };
-  localScratches.value = [meta, ...localScratches.value.filter((s) => s.name !== name)].slice(0, 50);
-  saveLocalScratches(localScratches.value);
-  if (savedPath) {
-    await openLocalFileByPath(savedPath);
-  } else {
-    createNewConsoleTab(content);
-  }
-  setStatus(`已新建临时草稿「${name}」`);
-}
-
-async function handleOpenScratchFile(scratch: ScratchFileMeta) {
-  if (scratch.path) {
-    await openLocalFileByPath(scratch.path);
-  } else {
-    createNewConsoleTab(`-- 临时草稿 ${scratch.name}\n`);
-  }
-}
-
-function handleDeleteScratchFile(id: string) {
-  localScratches.value = localScratches.value.filter((s) => s.id !== id);
-  saveLocalScratches(localScratches.value);
-  setStatus('已移除临时草稿记录');
-}
-
-async function handleAttachExternalDir(dirPath?: string) {
-  let target = dirPath?.trim() || '';
-  if (!target && isTauriRuntime()) {
-    try {
-      target = (await pickDirectoryToMount()) || '';
-    } catch {
-      return;
-    }
-  }
-  if (!target) return;
-  attachedExternalDirs.value = addAttachedExternalDir(target);
-  await loadDirectory(target);
-  setStatus(`已挂载外部脚本目录: ${target}`);
-}
-
-function handleDetachExternalDir(dirPath: string) {
-  attachedExternalDirs.value = removeAttachedExternalDir(dirPath);
-  setStatus(`已取消挂载外部目录: ${dirPath}`);
-}
-
-async function handleOpenAttachedDir(dirPath: string) {
-  if (!dirPath) return;
-  mountedDir.value = dirPath;
-  await loadDirectory(dirPath);
-  setStatus(`已切换到外部脚本目录: ${dirPath}`);
-}
-
-const searchEverywhereSymbols = computed<SearchEverywhereSymbolItem[]>(() => {
-  const out: SearchEverywhereSymbolItem[] = [];
-  const profileNameMap = new Map(connections.value.map((c) => [c.id, c.name]));
-  for (const [key, list] of Object.entries(tablesByKey)) {
-    const idx = key.indexOf(':');
-    if (idx < 0) continue;
-    const profileId = key.slice(0, idx);
-    const dbName = key.slice(idx + 1);
-    const profileName = profileNameMap.get(profileId);
-    for (const tb of list) {
-      out.push({
-        id: `tb:${profileId}:${dbName}:${tb.name}`,
-        kind: isViewTableType(tb.tableType) ? 'view' : 'table',
-        name: tb.name,
-        profileId,
-        profileName,
-        dbName,
-        tableName: tb.name,
-        comment: tb.comment ?? null,
-      });
-    }
-  }
-  for (const [key, cols] of Object.entries(columnsByKey)) {
-    const parts = key.split(':');
-    if (parts.length < 3) continue;
-    const [profileId, dbName, ...rest] = parts;
-    const tableName = rest.join(':');
-    const profileName = profileNameMap.get(profileId);
-    for (const col of cols) {
-      out.push({
-        id: `col:${profileId}:${dbName}:${tableName}:${col.name}`,
-        kind: 'column',
-        name: col.name,
-        profileId,
-        profileName,
-        dbName,
-        tableName,
-        dataType: col.dataType,
-        comment: col.comment ?? null,
-      });
-    }
-  }
-  for (const [key, routines] of Object.entries(routinesByKey)) {
-    const idx = key.indexOf(':');
-    if (idx < 0) continue;
-    const profileId = key.slice(0, idx);
-    const dbName = key.slice(idx + 1);
-    const profileName = profileNameMap.get(profileId);
-    for (const rt of routines) {
-      out.push({
-        id: `rt:${profileId}:${dbName}:${rt.name}`,
-        kind: 'routine',
-        name: rt.name,
-        profileId,
-        profileName,
-        dbName,
-        badge: rt.kind,
-      });
-    }
-  }
-  return out;
-});
-
-const searchEverywhereFiles = computed<SearchEverywhereFileItem[]>(() => {
-  const seen = new Set<string>();
-  const out: SearchEverywhereFileItem[] = [];
-  const pushFile = (path: string, name: string, dirLabel?: string, isScratch?: boolean) => {
-    if (!path || seen.has(path)) return;
-    seen.add(path);
-    const dot = name.lastIndexOf('.');
-    out.push({
-      id: path,
-      path,
-      name,
-      dirLabel,
-      isScratch,
-      extension: dot > 0 ? name.slice(dot + 1).toLowerCase() : null,
-    });
-  };
-  for (const s of localScratches.value) {
-    if (s.path) pushFile(s.path, s.name, '临时草稿', true);
-  }
-  for (const ent of workspaceEntries.value) {
-    if (!ent.isDir) pushFile(ent.path, ent.name, mountedDir.value || '工作区');
-  }
-  for (const p of recentFiles.value) {
-    pushFile(p, extractFileName(p), '最近打开');
-  }
-  return out;
-});
-
-async function handleSelectSearchEverywhereSymbol(payload: {
-  item: SearchEverywhereSymbolItem;
-  intent: 'open-data' | 'view-ddl';
-}) {
-  commandPaletteVisible.value = false;
-  const prof = connections.value.find((c) => c.id === payload.item.profileId);
-  if (!prof) return;
-  const targetTable = payload.item.tableName || payload.item.name;
-  if (payload.intent === 'view-ddl') {
-    await handleViewDdl(prof, payload.item.dbName, targetTable);
-  } else {
-    const sql = `${buildTablePageQuerySql({
-      dbName: payload.item.dbName,
-      tableName: targetTable,
-      engineKey: engineKeyOf(prof),
-      limit: 100,
-      offset: 0,
-    })};`;
-    await executeStatementsBatch([sql], targetTable, prof, payload.item.dbName, targetTable);
-  }
-}
-
-async function handleSelectSearchEverywhereFile(item: SearchEverywhereFileItem) {
-  commandPaletteVisible.value = false;
-  await openLocalFileByPath(item.path);
 }
 
 const TAB_COLOR_SWATCHES = [
@@ -3237,241 +2848,136 @@ const commandPaletteActions = computed<CommandPaletteAction[]>(() =>
   }),
 );
 
-function handleExecuteCommandPaletteAction(actionId: string) {
-  commandPaletteVisible.value = false;
-  switch (actionId) {
-    case 'new-console':
-      createNewConsoleTab('');
-      break;
-    case 'run-current':
-      void runActiveEditor(false);
-      break;
-    case 'run-all':
-      void runActiveEditor(true);
-      break;
-    case 'explain-plan':
-      handleGenerateExplainPlan('standard', 'new-console');
-      break;
-    case 'format-sql':
-      void formatActiveSql();
-      break;
-    case 'sql-formatter-profile':
-      sqlFormatterProfileVisible.value = true;
-      break;
-    case 'visual-query-builder':
-      openVisualQueryBuilder();
-      break;
-    case 'bi-dashboard':
-      openBiDashboardModal();
-      break;
-    case 'sql-profiler':
-      openRoutineProfilerModal('profiler');
-      break;
-    case 'index-advisor':
-      openRoutineProfilerModal('index');
-      break;
-    case 'routine-designer':
-      openRoutineProfilerModal('routine');
-      break;
-    case 'olap-cluster':
-      openRoutineProfilerModal('olap');
-      break;
-    case 'virtual-fk-dict':
-      virtualFkModalVisible.value = true;
-      break;
-    case 'ai-sql-assist':
-      openAiSqlAssistant(lastSqlErrorMessage.value ? 'fix_error' : 'text_to_sql');
-      break;
-    case 'local-history':
-      openLocalHistoryForActiveTab();
-      break;
-    case 'split-editor':
-      toggleSplitEditor();
-      break;
-    case 'detach-window':
-      if (activeTab.value) void handleDetachTabToWindow(activeTab.value);
-      break;
-    case 'find-in-db':
-      openFindInDbModal();
-      break;
-    case 'object-search':
-      handleOpenObjectSearch();
-      break;
-    case 'whole-db-diff':
-      openWholeDbDiffModal();
-      break;
-    case 'table-schema-diff':
-      handleOpenSchemaDiff();
-      break;
-    case 'data-diff':
-      handleOpenCommercialTool('data-diff');
-      break;
-    case 'data-transfer':
-      handleOpenCommercialTool('data-transfer');
-      break;
-    case 'data-dict':
-      handleOpenCommercialTool('data-dict');
-      break;
-    case 'er-diagram':
-      void handleOpenErDiagram();
-      break;
-    case 'create-table':
-      openCreateTableFromToolbar();
-      break;
-    case 'mock-data':
-      openMockDataModal();
-      break;
-    case 'backup-wizard':
-      openBackupRestoreModal(undefined, undefined, 'backup');
-      break;
-    case 'restore-wizard':
-      openBackupRestoreModal(undefined, undefined, 'restore');
-      break;
-    case 'streaming-import':
-      openStreamingImportWizard();
-      break;
-    case 'automation-tasks':
-      openAutomationTasksModal();
-      break;
-    case 'visual-explain-dag':
-      openDataGripPowerModal('explain');
-      break;
-    case 'find-db-usages':
-      openDataGripPowerModal('usages-rename');
-      break;
-    case 'sql-generator-ddl':
-      openDataGripPowerModal('sql-generator');
-      break;
-    case 'session-stream-mgr':
-      openDataGripPowerModal('sessions-stream');
-      break;
-    case 'clipboard-virtual-grid':
-      openDataGripPowerModal('clipboard-grid');
-      break;
-    case 'toggle-vim-mode':
-      toggleEditorVimMode();
-      break;
-    case 'toggle-inlay-hints':
-      toggleEditorInlayHints();
-      break;
-    case 'toggle-split-direction':
-      toggleSplitEditorDirection();
-      break;
-    case 'new-scratch-sql':
-      void handleCreateScratchFile();
-      break;
-    case 'data-profiling-omni':
-      openCompetitorOmniModal('profiling');
-      break;
-    case 'federated-sql-omni':
-      openCompetitorOmniModal('federated');
-      break;
-    case 'migration-assess-omni':
-      openCompetitorOmniModal('migration');
-      break;
-    case 'serverless-lakehouse-omni':
-      openCompetitorOmniModal('lakehouse');
-      break;
-    case 'sql-notebook':
-      openSqlNotebookFromWorkspace();
-      break;
-    case 'workspace-git':
-      openWorkspaceGitFromWorkspace();
-      break;
-    case 'mpp-lake-stream-doris':
-      openMppLakeStreamFromWorkspace('mpp');
-      break;
-    case 'mpp-lake-stream-cloud':
-      openMppLakeStreamFromWorkspace('cloud');
-      break;
-    case 'mpp-lake-stream-es':
-      openMppLakeStreamFromWorkspace('es');
-      break;
-    case 'mpp-lake-stream-stream':
-      openMppLakeStreamFromWorkspace('stream');
-      break;
-    case 'routine-pl-debugger':
-      openRoutineProfilerModal('debugger');
-      break;
-    case 'parallel-chunked-backup':
-      openBackupRestoreModal(undefined, undefined, 'parallel_backup');
-      break;
-    case 'vector-graph-studio':
-      openVectorGraphStudioFromWorkspace('vector');
-      break;
-    case 'column-lineage-studio':
-      openVectorGraphStudioFromWorkspace('lineage');
-      break;
-    case 'cloud-tunnel-manager':
-      openCloudTunnelModal();
-      break;
-    case 'inline-ai-diff-rewrite':
-      openInlineAiDiffRewrite();
-      break;
-    case 'streaming-volume-backup':
-      openBackupRestoreModal(undefined, undefined, 'streaming_backup');
-      break;
-    case 'toggle-studio-dock-mode':
-      handleToggleStudioDockMode();
-      break;
-    case 'freeze-inactive-tabs':
-      handleManualFreezeInactiveTabs();
-      break;
-    case 'user-privileges':
-      openUserPrivilegeModal();
-      break;
-    case 'server-monitor':
-      handleOpenServerMonitor();
-      break;
-    case 'mongo-studio':
-      openMultiEngineStudio('mongodb');
-      break;
-    case 'duckdb-studio':
-      openMultiEngineStudio('duckdb');
-      break;
-    case 'es-studio':
-      openMultiEngineStudio('elasticsearch');
-      break;
-    case 'new-connection':
-      openConnectionModal(null);
-      break;
-    case 'data-sources':
-      openDataSourcesDialog(false);
-      break;
-    case 'import-export-conn':
-      activeModal.value = 'import';
-      break;
-    case 'cloud-backup':
-      openPacerServerModal(null, null, 'overview');
-      break;
-    case 'mcp-server':
-      openMcpServerModal();
-      break;
-    case 'local-drivers':
-      openLocalDriversModal(null);
-      break;
-    case 'keymap-config':
-      openShortcutsModal('keymap');
-      break;
-    case 'toggle-fullscreen':
-      void handleToggleFullscreen();
-      break;
-    case 'maximize-editor':
-      handleToggleMaximizeEditor();
-      break;
-    case 'theme-light':
-      applyTheme('light');
-      break;
-    case 'theme-dark':
-      applyTheme('dark');
-      break;
-    case 'theme-eyecare':
-      applyTheme('eyecare');
-      break;
-    default:
-      break;
-  }
-}
+const {
+  competitorMigrationVisible,
+  visualModifyTableVisible,
+  dataDictionaryVisible,
+  dataSyncReconcilerVisible,
+  omniModalRegistryProps,
+  openCompetitorMigrationModal,
+  openVisualModifyTableModal,
+  openInteractiveDataDictionaryModal,
+  openDataSyncReconcilerModal,
+  handleDirectQueryDataFile,
+  handleToggleStudioDockMode,
+  openSqlNotebookFromWorkspace,
+  openWorkspaceGitFromWorkspace,
+  openMppLakeStreamFromWorkspace,
+  openVectorGraphStudioFromWorkspace,
+  openCloudTunnelModal,
+  handleApplyTunnelToConnection,
+  handlePopoutStudioTabToFloating,
+  handleSelectBottomDockTool,
+  handlePromoteBottomToolToCenter,
+  handleTearOffStudioTab,
+  handleCreateScratchFile,
+  handleOpenScratchFile,
+  handleDeleteScratchFile,
+  handleAttachExternalDir,
+  handleDetachExternalDir,
+  handleOpenAttachedDir,
+  searchEverywhereSymbols,
+  searchEverywhereFiles,
+  handleSelectSearchEverywhereSymbol,
+  handleSelectSearchEverywhereFile,
+  handleExecuteCommandPaletteAction,
+} = useOmniStudioWorkspace({
+  connections,
+  activeProfile,
+  activeProject,
+  activeProjectId,
+  activeTab,
+  selectedDbName,
+  inspectedTable,
+  databasesByProfile,
+  tablesByKey,
+  columnsByKey,
+  routinesByKey,
+  workspaceEntries,
+  mountedDir,
+  recentFiles,
+  localScratches,
+  attachedExternalDirs,
+  workspaceInfo,
+  bottomVisible,
+  activeServiceTab,
+  commandPaletteVisible,
+  sqlFormatterProfileVisible,
+  virtualFkModalVisible,
+  wholeDbDiffVisible,
+  wholeDbDiffInitialSourceProfileId,
+  wholeDbDiffInitialSourceDb,
+  erDiagramVisible,
+  erDiagramProfile,
+  erDiagramDbName,
+  vectorGraphFloatingVisible,
+  vectorGraphInitialProfileId,
+  vectorGraphInitialDbName,
+  vectorGraphInitialSql,
+  vectorGraphInitialTab,
+  cloudTunnelModalOpen,
+  activeModal,
+  lastSqlErrorMessage,
+  editorRef,
+  workspaceTabs,
+  ultimateWorkspace,
+  engineKeyOf,
+  extractFileName,
+  setStatus: (m, e) => setStatus(m, e),
+  setBottomVisible: (v) => setBottomVisible(v),
+  setEditorCollapsed: (c) => setEditorCollapsed(c),
+  loadDirectory: (d) => loadDirectory(d),
+  loadTablesForDb: (p, d) => loadTablesForDb(p, d),
+  ensureTableColumnsLoaded: (p, d, tbl) => selectTableNode(p, d, tbl),
+  refreshProjectsAndConnections: () => refreshProjectsAndConnections(),
+  openLocalFileByPath: (p) => openLocalFileByPath(p),
+  createNewConsoleTab: (s, pid, db, ttl) => createNewConsoleTab(s, pid, db, ttl),
+  openConnectionModal: (p) => openConnectionModal(p),
+  openDataSourcesDialog: (tFlag) => openDataSourcesDialog(tFlag),
+  openPacerServerModal: (n, pr, s) => openPacerServerModal(n, pr, s),
+  openPacerTicketSubmit: (d) => openPacerTicketSubmit(d),
+  openMcpServerModal: () => openMcpServerModal(),
+  openLocalDriversModal: (d) => openLocalDriversModal(d),
+  openShortcutsModal: (st) => openShortcutsModal(st),
+  handleViewDdl: (p, d, tbl) => handleViewDdl(p, d, tbl),
+  executeStatementsBatch: (s, l, p, db, hint) => executeStatementsBatch(s, l, p, db, hint),
+  runStatementsWithGuard: (s, l, p, db, f) => runStatementsWithGuard(s, l, p, db, f),
+  handleOpenVirtualResultTab: (p) => handleOpenVirtualResultTab(p),
+  runActiveEditor: (all) => runActiveEditor(all),
+  handleGenerateExplainPlan: (m, tgt) => handleGenerateExplainPlan(m, tgt),
+  formatActiveSql: () => formatActiveSql(),
+  openVisualQueryBuilder: () => openVisualQueryBuilder(),
+  openBiDashboardModal: () => openBiDashboardModal(),
+  openRoutineProfilerModal: (rt) => openRoutineProfilerModal(rt),
+  openAiSqlAssistant: (m) => openAiSqlAssistant(m),
+  openLocalHistoryForActiveTab: () => openLocalHistoryForActiveTab(),
+  toggleSplitEditor: () => toggleSplitEditor(),
+  handleDetachTabToWindow: (tb) => handleDetachTabToWindow(tb),
+  openFindInDbModal: () => openFindInDbModal(),
+  handleOpenObjectSearch: () => handleOpenObjectSearch(),
+  openWholeDbDiffModal: () => openWholeDbDiffModal(),
+  handleOpenSchemaDiff: () => handleOpenSchemaDiff(),
+  handleOpenCommercialTool: (k, p, d, tName) => handleOpenCommercialTool(k, p, d, tName),
+  handleOpenErDiagram: () => handleOpenErDiagram(),
+  openCreateTableFromToolbar: () => openCreateTableFromToolbar(),
+  openMockDataModal: () => openMockDataModal(),
+  openBackupRestoreModal: (p, d, tb) => openBackupRestoreModal(p, d, tb),
+  openStreamingImportWizard: () => openStreamingImportWizard(),
+  openAutomationTasksModal: () => openAutomationTasksModal(),
+  openDataGripPowerModal: (m) => openDataGripPowerModal(m),
+  toggleEditorVimMode: () => toggleEditorVimMode(),
+  toggleEditorInlayHints: () => toggleEditorInlayHints(),
+  toggleSplitEditorDirection: () => toggleSplitEditorDirection(),
+  openCompetitorOmniModal: (tb) => openCompetitorOmniModal(tb),
+  openInlineAiDiffRewrite: () => openInlineAiDiffRewrite(),
+  handleManualFreezeInactiveTabs: () => handleManualFreezeInactiveTabs(),
+  openUserPrivilegeModal: () => openUserPrivilegeModal(),
+  handleOpenServerMonitor: () => handleOpenServerMonitor(),
+  openMultiEngineStudio: (m) => openMultiEngineStudio(m),
+  handleToggleFullscreen: () => handleToggleFullscreen(),
+  handleToggleMaximizeEditor: () => handleToggleMaximizeEditor(),
+  applyTheme: (th) => applyTheme(th),
+});
 
 function openRedisKeyInVisual(profile: ConnectionProfile, dbName: string, keyName: string) {
   syncActiveProjectForProfile(profile);
@@ -6162,6 +5668,13 @@ const {
   automationTasksVisible,
   mcpServerModalOpen,
   localDriversModalOpen,
+  competitorMigrationVisible,
+  visualModifyTableVisible,
+  dataDictionaryVisible,
+  dataSyncReconcilerVisible,
+  openVisualModifyTable: () => {
+    void openVisualModifyTableModal();
+  },
   setStatus: (msg, isErr) => setStatus(msg, isErr),
   t: (key: 'copiedNotice') => t(key),
   setEditorCollapsed: (collapsed) => setEditorCollapsed(collapsed),
@@ -7757,12 +7270,13 @@ const modalRegistryHandlers = {
           @test-all-connections="handleTestAllConnections"
           @open-object-search="handleOpenObjectSearch"
           @open-schema-diff="handleOpenSchemaDiff"
-          @open-alter-table="handleOpenAlterTable"
+          @open-alter-table="(p, d, tName) => void openVisualModifyTableModal(p, d, tName)"
+          @open-competitor-migration="() => openCompetitorMigrationModal()"
           @open-er-diagram="handleOpenErDiagram"
           @open-server-monitor="handleOpenServerMonitor"
-          @open-data-diff="(p, d, tName) => handleOpenCommercialTool('data-diff', p, d, tName)"
+          @open-data-diff="(p, d, tName) => openDataSyncReconcilerModal('sync', { profileId: p.id, dbName: d, tableName: tName })"
           @open-data-transfer="(p, d, tName) => handleOpenCommercialTool('data-transfer', p, d, tName)"
-          @open-data-dict="(p, d, tName) => handleOpenCommercialTool('data-dict', p, d, tName)"
+          @open-data-dict="(p, d, tName) => openInteractiveDataDictionaryModal(p, d, tName)"
           @open-find-in-db="(p, d) => openFindInDbModal(p, d)"
           @open-whole-db-diff="(p, d) => openWholeDbDiffModal(p, d)"
           @open-user-privileges="(p, d) => openUserPrivilegeModal(p, d)"
@@ -7844,6 +7358,7 @@ const modalRegistryHandlers = {
           @detach-external-dir="handleDetachExternalDir"
           @open-attached-dir="handleOpenAttachedDir"
           @run-sql-script-stream="(fp) => openDataGripPowerModal('sessions-stream', { scriptPath: fp })"
+          @direct-query-data-file="handleDirectQueryDataFile"
         />
 
         <!-- SQL Snippets Tool Window (Extracted Static Component) -->
@@ -8075,6 +7590,7 @@ const modalRegistryHandlers = {
           @run-statements="handleRunWholeDbOrErdStatements"
           @open-virtual-result-tab="handleOpenVirtualResultTab"
           @open-file="(fp) => void openLocalFileByPath(fp)"
+          @open-omni-tool="handleExecuteCommandPaletteAction"
         />
         <template v-else>
         <!-- Contextual Editor Sub-Toolbar -->
@@ -8896,6 +8412,7 @@ const modalRegistryHandlers = {
           @detach-external-dir="handleDetachExternalDir"
           @open-attached-dir="handleOpenAttachedDir"
           @run-sql-script-stream="(fp) => openDataGripPowerModal('sessions-stream', { scriptPath: fp })"
+          @direct-query-data-file="handleDirectQueryDataFile"
         />
 
         <!-- Structure Inspector & Extension Center (Extracted Static Component) -->
@@ -9397,6 +8914,7 @@ const modalRegistryHandlers = {
       :vector-graph-initial-db-name="vectorGraphInitialDbName"
       :vector-graph-initial-sql="vectorGraphInitialSql"
       :vector-graph-initial-tab="vectorGraphInitialTab"
+      :omni-modals="omniModalRegistryProps"
       :handlers="modalRegistryHandlers"
     />
 

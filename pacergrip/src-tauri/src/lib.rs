@@ -389,6 +389,22 @@ pub fn try_run_headless_cli(args: &[String]) -> Option<i32> {
                 {
                     "flag": "--run-backup <plan.json>",
                     "description": "执行恒定内存流式分卷备份（或并行分片备份）计划并输出归档清单"
+                },
+                {
+                    "flag": "--export-doc <plan.json>",
+                    "description": "生成数据库离线 HTML (含 SVG ER 图) 或 Markdown 数据字典文档"
+                },
+                {
+                    "flag": "--lint-sarif <plan.json|script.sql>",
+                    "description": "执行 SQL 静态质量与风险审计并输出标准 SARIF 2.1.0 报告"
+                },
+                {
+                    "flag": "--run-sql-tests <suite.json>",
+                    "description": "在事务回滚沙盒中执行 SQL 单元测试套件并输出 JUnit XML 报告"
+                },
+                {
+                    "flag": "--data-sync <plan.json>",
+                    "description": "执行跨库表级数据比对与可选脱敏同步计划 (preview / apply)"
                 }
             ]
         });
@@ -580,7 +596,207 @@ pub fn try_run_headless_cli(args: &[String]) -> Option<i32> {
         };
     }
 
+    if let Some(path_res) = extract_cli_flag_value(args, "--export-doc") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("export-doc", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "export-doc",
+                    &format!("读取数据字典计划失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::omni_flagship::DataDictionaryExportRequestDto =
+            match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "export-doc",
+                        &format!("解析数据字典 JSON 计划失败: {e}"),
+                    ))
+                }
+            };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("export-doc", &e)),
+        };
+        authorize_cli_output_file_parent(&state, req.output_path.as_deref());
+        return match rt.block_on(
+            pacer_runtime::omni_flagship::generate_database_dictionary_doc(&state, req),
+        ) {
+            Ok(res) => Some(emit_headless_json_ok(
+                "export-doc",
+                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+            )),
+            Err(e) => Some(emit_headless_json_err("export-doc", &e)),
+        };
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--lint-sarif") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("lint-sarif", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "lint-sarif",
+                    &format!("读取 SQL / SARIF 计划文件失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::omni_flagship::StudioSarifExportRequestDto =
+            if raw.trim_start().starts_with('{') {
+                match serde_json::from_str(&raw) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Some(emit_headless_json_err(
+                            "lint-sarif",
+                            &format!("解析 SARIF JSON 计划失败: {e}"),
+                        ))
+                    }
+                }
+            } else {
+                pacer_runtime::omni_flagship::StudioSarifExportRequestDto {
+                    sql: raw,
+                    dialect: None,
+                    source_uri: Some(path.clone()),
+                    output_path: None,
+                }
+            };
+        let (_rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("lint-sarif", &e)),
+        };
+        authorize_cli_output_file_parent(&state, req.output_path.as_deref());
+        return match pacer_runtime::omni_flagship::export_sql_lint_sarif(&state, req) {
+            Ok(res) => Some(emit_headless_json_ok(
+                "lint-sarif",
+                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+            )),
+            Err(e) => Some(emit_headless_json_err("lint-sarif", &e)),
+        };
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--run-sql-tests") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("run-sql-tests", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "run-sql-tests",
+                    &format!("读取单元测试套件文件失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::omni_flagship::StudioSqlUnitTestSuiteRequestDto =
+            match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "run-sql-tests",
+                        &format!("解析 SQL 单元测试 JSON 失败: {e}"),
+                    ))
+                }
+            };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("run-sql-tests", &e)),
+        };
+        authorize_cli_output_file_parent(&state, req.junit_output_path.as_deref());
+        return match rt.block_on(pacer_runtime::omni_flagship::run_sql_unit_test_suite(
+            &state, req,
+        )) {
+            Ok(res) => {
+                let failed = res.failed;
+                let val = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+                if failed > 0 {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "command": "run-sql-tests",
+                        "error": format!("{failed} 个 SQL 单元测试断言未通过"),
+                        "result": val,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    );
+                    Some(1)
+                } else {
+                    Some(emit_headless_json_ok("run-sql-tests", val))
+                }
+            }
+            Err(e) => Some(emit_headless_json_err("run-sql-tests", &e)),
+        };
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--data-sync") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("data-sync", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "data-sync",
+                    &format!("读取跨库同步计划文件失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::omni_flagship::CrossDbTableSyncRequestDto =
+            match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "data-sync",
+                        &format!("解析跨库同步 JSON 计划失败: {e}"),
+                    ))
+                }
+            };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("data-sync", &e)),
+        };
+        return match rt.block_on(pacer_runtime::omni_flagship::cross_db_table_data_sync(
+            &state, req,
+        )) {
+            Ok(res) => Some(emit_headless_json_ok(
+                "data-sync",
+                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+            )),
+            Err(e) => Some(emit_headless_json_err("data-sync", &e)),
+        };
+    }
+
     None
+}
+
+fn authorize_cli_output_file_parent(state: &AppState, raw_out: Option<&str>) {
+    let Some(trimmed) = raw_out.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let p = Path::new(trimmed);
+    if pacer_core::files::reject_traversal_components(p).is_err() {
+        return;
+    }
+    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+        if let Ok(canon_dir) = pacer_core::files::canonicalize_existing_path(parent) {
+            if let Ok(mut guard) = state.approved_dirs.write() {
+                guard.insert(canon_dir);
+            }
+        }
+    }
 }
 
 fn reveal_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
@@ -1010,6 +1226,15 @@ pub fn run() {
             commands::analyze_column_lineage_local_cmd,
             commands::set_tray_resident_policy_cmd,
             commands::get_tray_resident_status_cmd,
+            commands::discover_competitor_configs_cmd,
+            commands::import_competitor_connections_cmd,
+            commands::generate_modify_table_alter_ddl_cmd,
+            commands::generate_database_dictionary_doc_cmd,
+            commands::cross_db_table_data_sync_cmd,
+            commands::run_sql_unit_test_suite_cmd,
+            commands::export_sql_lint_sarif_cmd,
+            commands::lookup_fk_candidate_rows_cmd,
+            commands::logical_shard_query_studio_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

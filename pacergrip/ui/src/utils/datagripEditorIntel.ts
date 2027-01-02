@@ -994,6 +994,38 @@ export const SQL_POSTFIX_TEMPLATES: ReadonlyArray<PostfixTemplateSpec> = [
   },
 ];
 
+export const OMNI_POSTFIX_EXTRA_TEMPLATES: ReadonlyArray<PostfixTemplateSpec> = [
+  {
+    trigger: 'in',
+    targetKind: 'column',
+    description: '<col> IN (…)',
+    expand: (expr) => {
+      const prefix = `${expr} IN (`;
+      return { insertText: `${prefix})`, cursorOffset: prefix.length };
+    },
+  },
+  {
+    trigger: 'join',
+    targetKind: 'table',
+    description: 'JOIN <table> ON …',
+    expand: (expr) => {
+      const insertText = `JOIN ${expr} ON ${expr}.id = `;
+      return { insertText, cursorOffset: insertText.length };
+    },
+  },
+  {
+    trigger: 'lim',
+    targetKind: 'table',
+    description: 'SELECT * FROM <table> LIMIT 100',
+    expand: (expr) => {
+      const insertText = /^\d+$/.test(expr)
+        ? `LIMIT ${expr}`
+        : `SELECT * FROM ${expr} LIMIT 100`;
+      return { insertText, cursorOffset: insertText.length };
+    },
+  },
+];
+
 function isOffsetInsideStringOrComment(docText: string, pos: number, engineKey?: string): boolean {
   const bs = usesBackslashEscapes(engineKey);
   let i = 0;
@@ -1045,7 +1077,11 @@ function isOffsetInsideStringOrComment(docText: string, pos: number, engineKey?:
 export function buildPostfixCompletions(
   docText: string,
   pos: number,
-  options: { engineKey?: string; schemaMap?: Record<string, string[]> } = {},
+  options: {
+    engineKey?: string;
+    schemaMap?: Record<string, string[]>;
+    includeOmniExtras?: boolean;
+  } = {},
 ): PostfixCompletionCandidate[] {
   if (!docText || pos <= 1 || pos > docText.length) return [];
   if (isOffsetInsideStringOrComment(docText, pos, options.engineKey)) return [];
@@ -1085,8 +1121,12 @@ export function buildPostfixCompletions(
       ),
   );
 
+  const activeSpecs = options.includeOmniExtras
+    ? [...SQL_POSTFIX_TEMPLATES, ...OMNI_POSTFIX_EXTRA_TEMPLATES]
+    : SQL_POSTFIX_TEMPLATES;
+
   const results: PostfixCompletionCandidate[] = [];
-  for (const spec of SQL_POSTFIX_TEMPLATES) {
+  for (const spec of activeSpecs) {
     if (typedSuffix && !spec.trigger.startsWith(typedSuffix)) continue;
     const { insertText, cursorOffset } = spec.expand(expr);
     let boost = 65;

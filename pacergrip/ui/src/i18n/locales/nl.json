@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s Port-Forward & SSH ProxyJump-beheer",
     "plDebuggerSetValue": "Variabelewaarde bewerken (Set Value)",
     "streamingRollingBackupTitle": "Streaming-back-up met roterende volumes",
-    "systemTrayResidencyTitle": "Systeemvak-achtergrondmodus"
+    "systemTrayResidencyTitle": "Systeemvak-achtergrondmodus",
+    "competitorMigrationTitle": "Verbindingsmigratie met één klik",
+    "visualModifyTableTitle": "Visuele tabelstructuurontwerper ({mod}+F6)",
+    "dataDictionaryTitle": "Interactief database-gegevenswoordenboek",
+    "dataSyncReconcilerTitle": "Cross-DB synchronisatie, Shards & SQL-unittesten",
+    "recordFormViewTitle": "Enkelvoudig recordformulier & Upsert-wizard",
+    "gridTotalsFooterTitle": "Totalenbalk & veilige virtuele formulekolommen",
+    "spatialLayerInspectorTitle": "Interactieve ruimtelijke GIS-laaginspecteur",
+    "directFileQueryAction": "Lokaal gegevensbestand rechtstreeks bevragen",
+    "postfixCompletionHint": "Postfix SQL-sjabloonuitbreiding",
+    "paramProfilesLabel": "Benoemde parameterprofielen",
+    "logicalShardQueryTitle": "Logische shard-broadcastquery",
+    "sqlUnitTestSarifTitle": "Transactionele SQL-unittesten & SARIF-rapport"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functies / Procedures / Triggers",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port-Forward & SSH ProxyJump-beheer",
     "行内 AI 改写": "Inline AI herschrijven",
     "恒定内存滚动分卷流式备份": "Streaming-back-up met roterende volumes",
-    "系统托盘常驻": "Systeemvak-achtergrondmodus"
+    "系统托盘常驻": "Systeemvak-achtergrondmodus",
+    "竞品连接一键迁移": "Verbindingsmigratie met één klik",
+    "设计/修改表结构": "Visuele tabelstructuurontwerper",
+    "生成数据字典": "Interactief database-gegevenswoordenboek",
+    "直查数据文件": "Lokaal gegevensbestand rechtstreeks bevragen",
+    "跨库数据同步与分片工作台": "Cross-DB synchronisatie, Shards & SQL-unittesten",
+    "单记录表单": "Enkelvoudig recordformulier & Upsert-wizard",
+    "汇总与公式": "Totalenbalk & veilige virtuele formulekolommen",
+    "空间图层": "Interactieve ruimtelijke GIS-laaginspecteur",
+    "参数方案": "Benoemde parameterprofielen",
+    "逻辑分片直查": "Logische shard-broadcastquery"
   }
 }

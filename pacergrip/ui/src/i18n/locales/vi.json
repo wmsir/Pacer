@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "Trình quản lý K8s Port-Forward & SSH ProxyJump",
     "plDebuggerSetValue": "Chỉnh sửa giá trị biến (Set Value)",
     "streamingRollingBackupTitle": "Sao lưu luồng chia tập bộ nhớ cố định",
-    "systemTrayResidencyTitle": "Chạy nền trên khay hệ thống"
+    "systemTrayResidencyTitle": "Chạy nền trên khay hệ thống",
+    "competitorMigrationTitle": "Di chuyển kết nối máy khách một chạm",
+    "visualModifyTableTitle": "Trình thiết kế cấu trúc bảng trực quan ({mod}+F6)",
+    "dataDictionaryTitle": "Từ điển dữ liệu cơ sở dữ liệu tương tác",
+    "dataSyncReconcilerTitle": "Đồng bộ liên CSDL, truy vấn phân mảnh & kiểm thử SQL",
+    "recordFormViewTitle": "Biểu mẫu bản ghi đơn & thuật sĩ Upsert",
+    "gridTotalsFooterTitle": "Thanh tổng hợp cố định & cột công thức ảo",
+    "spatialLayerInspectorTitle": "Trình kiểm tra lớp không gian GIS tương tác",
+    "directFileQueryAction": "Truy vấn trực tiếp tệp dữ liệu cục bộ",
+    "postfixCompletionHint": "Mở rộng mẫu SQL hậu tố",
+    "paramProfilesLabel": "Hồ sơ tham số đặt tên",
+    "logicalShardQueryTitle": "Truy vấn quảng bá phân mảnh logic",
+    "sqlUnitTestSarifTitle": "Kiểm thử đơn vị SQL giao dịch & báo cáo SARIF"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Hàm / Thủ tục / Trigger",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "Trình quản lý K8s Port-Forward & SSH ProxyJump",
     "行内 AI 改写": "Viết lại AI tại dòng",
     "恒定内存滚动分卷流式备份": "Sao lưu luồng chia tập bộ nhớ cố định",
-    "系统托盘常驻": "Chạy nền trên khay hệ thống"
+    "系统托盘常驻": "Chạy nền trên khay hệ thống",
+    "竞品连接一键迁移": "Di chuyển kết nối máy khách một chạm",
+    "设计/修改表结构": "Trình thiết kế cấu trúc bảng trực quan",
+    "生成数据字典": "Từ điển dữ liệu cơ sở dữ liệu tương tác",
+    "直查数据文件": "Truy vấn trực tiếp tệp dữ liệu cục bộ",
+    "跨库数据同步与分片工作台": "Đồng bộ liên CSDL, truy vấn phân mảnh & kiểm thử SQL",
+    "单记录表单": "Biểu mẫu bản ghi đơn & thuật sĩ Upsert",
+    "汇总与公式": "Thanh tổng hợp cố định & cột công thức ảo",
+    "空间图层": "Trình kiểm tra lớp không gian GIS tương tác",
+    "参数方案": "Hồ sơ tham số đặt tên",
+    "逻辑分片直查": "Truy vấn quảng bá phân mảnh logic"
   }
 }

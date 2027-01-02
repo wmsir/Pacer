@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/compliance_models.dart';
 import '../models/governance_mobile_models.dart';
 import '../models/ticket_model.dart';
+import 'app_lock_gate_service.dart';
 
 /// 离线加密工单列表快照
 class OfflineTicketListSnapshot {
@@ -631,11 +632,53 @@ class EncryptedOfflineCacheService {
     );
   }
 
-  /// 读取当前登录用户的加密离线工单列表快照
+  /// 仅校验外层信封归属与有效期元数据（不解密密文），供安全锁门禁锁定状态下探测离线快照是否可用
+  Future<DateTime?> probeValidSnapshotSavedAt({
+    required String recordKey,
+    required String username,
+    required String sessionToken,
+  }) async {
+    final cleanUser = username.trim();
+    final cleanToken = sessionToken.trim();
+    if (cleanUser.isEmpty || cleanToken.isEmpty) return null;
+    if (isTokenExpired(cleanToken)) {
+      await purgeAll();
+      return null;
+    }
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getString(storageKeyFor(recordKey));
+      if (raw == null || raw.trim().isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      if (decoded['v'] != _envelopeVersion) return null;
+      if (decoded['k']?.toString() != recordKey) return null;
+      final expMs = decoded['exp'] is int ? decoded['exp'] as int : 0;
+      final savedMs = decoded['savedAt'] is int ? decoded['savedAt'] as int : 0;
+      if (expMs <= 0 || _clock().millisecondsSinceEpoch >= expMs) {
+        await purgeAll();
+        return null;
+      }
+      final expectedUserTag = PureDartSha256.toHex(
+        PureDartSha256.digest(utf8.encode('pacer-user:$cleanUser')),
+      ).substring(0, 16);
+      if (decoded['u']?.toString() != expectedUserTag) return null;
+      return savedMs > 0
+          ? DateTime.fromMillisecondsSinceEpoch(savedMs)
+          : _clock();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 读取当前登录用户的加密离线工单列表快照（若启用了应用安全锁且当前处于锁定态则拒绝解密）
   Future<OfflineTicketListSnapshot?> loadTicketList({
     required String username,
     required String sessionToken,
   }) async {
+    if (AppLockGateService().requiresUnlock) {
+      return null;
+    }
     final opened = await readEncryptedRecord(
       recordKey: ticketListRecordKey,
       username: username,
@@ -672,10 +715,11 @@ class EncryptedOfflineCacheService {
     Duration ttl = defaultTtl,
   }) async {
     // 若未传入部分附属上下文，自动保留已有缓存中的批注/爆炸半径/断言
-    final existing = await loadTicketDetail(
+    final existing = await _loadTicketDetailInternal(
       ticketId: detail.ticket.id,
       username: username,
       sessionToken: sessionToken,
+      bypassLockGateForMerge: true,
     );
 
     final mergedComments = comments ?? existing?.comments ?? const [];
@@ -699,12 +743,29 @@ class EncryptedOfflineCacheService {
     );
   }
 
-  /// 读取单条工单的加密离线只读快照
+  /// 读取单条工单的加密离线只读快照（若启用了应用安全锁且处于锁定态则拒绝解密）
   Future<OfflineTicketDetailSnapshot?> loadTicketDetail({
     required int ticketId,
     required String username,
     required String sessionToken,
+  }) {
+    return _loadTicketDetailInternal(
+      ticketId: ticketId,
+      username: username,
+      sessionToken: sessionToken,
+      bypassLockGateForMerge: false,
+    );
+  }
+
+  Future<OfflineTicketDetailSnapshot?> _loadTicketDetailInternal({
+    required int ticketId,
+    required String username,
+    required String sessionToken,
+    required bool bypassLockGateForMerge,
   }) async {
+    if (!bypassLockGateForMerge && AppLockGateService().requiresUnlock) {
+      return null;
+    }
     final opened = await readEncryptedRecord(
       recordKey: detailRecordKey(ticketId),
       username: username,

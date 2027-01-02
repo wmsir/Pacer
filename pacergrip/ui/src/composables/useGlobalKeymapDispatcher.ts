@@ -52,7 +52,12 @@ export interface GlobalKeymapDispatcherDeps {
   automationTasksVisible: Ref<boolean>;
   mcpServerModalOpen: Ref<boolean>;
   localDriversModalOpen: Ref<boolean>;
+  competitorMigrationVisible?: Ref<boolean>;
+  visualModifyTableVisible?: Ref<boolean>;
+  dataDictionaryVisible?: Ref<boolean>;
+  dataSyncReconcilerVisible?: Ref<boolean>;
   // Action callbacks
+  openVisualModifyTable?: () => void;
   setStatus: (msg: string, isError?: boolean) => void;
   t: (key: 'copiedNotice') => string;
   setEditorCollapsed: (collapsed: boolean) => void;
@@ -200,6 +205,14 @@ export function useGlobalKeymapDispatcher(deps: GlobalKeymapDispatcherDeps) {
     if (matchesCombo(e, deps.keymap.getCombo('reopenTab'))) {
       e.preventDefault();
       deps.reopenLastClosedTab();
+      return;
+    }
+
+    // Visual Modify Table Designer (Ctrl+F6 / Cmd+F6)
+    if (mod && !e.shiftKey && !e.altKey && e.key === 'F6') {
+      e.preventDefault();
+      e.stopPropagation();
+      deps.openVisualModifyTable?.();
       return;
     }
 
@@ -415,6 +428,14 @@ export function useGlobalKeymapDispatcher(deps: GlobalKeymapDispatcherDeps) {
       deps.tabCtxMenu.visible = false;
       if (deps.inlineAiDiffVisible.value) {
         deps.inlineAiDiffVisible.value = false;
+      } else if (deps.competitorMigrationVisible?.value) {
+        deps.competitorMigrationVisible.value = false;
+      } else if (deps.visualModifyTableVisible?.value) {
+        deps.visualModifyTableVisible.value = false;
+      } else if (deps.dataDictionaryVisible?.value) {
+        deps.dataDictionaryVisible.value = false;
+      } else if (deps.dataSyncReconcilerVisible?.value) {
+        deps.dataSyncReconcilerVisible.value = false;
       } else if (deps.commandPaletteVisible.value) {
         deps.commandPaletteVisible.value = false;
       } else if (deps.cloudTunnelModalOpen.value) {

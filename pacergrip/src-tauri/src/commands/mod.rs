@@ -1741,8 +1741,16 @@ pub async fn duckdb_query_local_file_cmd(
     file_path: String,
     sql: String,
     limit: Option<usize>,
+    export_path: Option<String>,
 ) -> Result<pacer_runtime::studio_power::DuckDbQueryOutput, String> {
-    pacer_runtime::studio_power::duckdb_query_local_file(&state, file_path, sql, limit).await
+    pacer_runtime::studio_power::duckdb_query_local_file_with_export(
+        &state,
+        file_path,
+        sql,
+        limit,
+        export_path,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1873,8 +1881,16 @@ pub async fn duckdb_query_multi_files_cmd(
     file_paths: Vec<String>,
     sql: String,
     limit: Option<usize>,
+    export_path: Option<String>,
 ) -> Result<pacer_runtime::studio_power::DuckDbMultiFileQueryOutput, String> {
-    pacer_runtime::studio_power::duckdb_query_multi_files(&state, file_paths, sql, limit).await
+    pacer_runtime::studio_power::duckdb_query_multi_files_with_export(
+        &state,
+        file_paths,
+        sql,
+        limit,
+        export_path,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2341,4 +2357,78 @@ pub async fn get_tray_resident_status_cmd(
     state: State<'_, AppState>,
 ) -> Result<pacer_runtime::nextgen_parity::TrayResidentStatusDto, String> {
     pacer_runtime::nextgen_parity::get_tray_resident_status(&state).await
+}
+
+// ============================================================================
+// v0.10.28 Omni Flagship Competitor Parity Commands (ALL async fn per gate)
+// ============================================================================
+
+#[tauri::command]
+pub async fn discover_competitor_configs_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<pacer_runtime::omni_flagship::CompetitorConfigCandidateDto>, String> {
+    pacer_runtime::omni_flagship::discover_competitor_configs(&state).await
+}
+
+#[tauri::command]
+pub async fn import_competitor_connections_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::CompetitorImportRequestDto,
+) -> Result<pacer_runtime::omni_flagship::CompetitorImportResultDto, String> {
+    pacer_runtime::omni_flagship::import_competitor_connections(&state, request).await
+}
+
+#[tauri::command]
+pub async fn generate_modify_table_alter_ddl_cmd(
+    request: pacer_runtime::omni_flagship::VisualModifyTableRequestDto,
+) -> Result<pacer_runtime::omni_flagship::VisualModifyTablePlanDto, String> {
+    pacer_runtime::omni_flagship::generate_modify_table_alter_ddl(request)
+}
+
+#[tauri::command]
+pub async fn generate_database_dictionary_doc_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::DataDictionaryExportRequestDto,
+) -> Result<pacer_runtime::omni_flagship::DataDictionaryExportResultDto, String> {
+    pacer_runtime::omni_flagship::generate_database_dictionary_doc(&state, request).await
+}
+
+#[tauri::command]
+pub async fn cross_db_table_data_sync_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::CrossDbTableSyncRequestDto,
+) -> Result<pacer_runtime::omni_flagship::CrossDbTableSyncResultDto, String> {
+    pacer_runtime::omni_flagship::cross_db_table_data_sync(&state, request).await
+}
+
+#[tauri::command]
+pub async fn run_sql_unit_test_suite_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::StudioSqlUnitTestSuiteRequestDto,
+) -> Result<pacer_runtime::omni_flagship::StudioSqlUnitTestSuiteResultDto, String> {
+    pacer_runtime::omni_flagship::run_sql_unit_test_suite(&state, request).await
+}
+
+#[tauri::command]
+pub async fn export_sql_lint_sarif_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::StudioSarifExportRequestDto,
+) -> Result<pacer_runtime::omni_flagship::StudioSarifExportResultDto, String> {
+    pacer_runtime::omni_flagship::export_sql_lint_sarif(&state, request)
+}
+
+#[tauri::command]
+pub async fn lookup_fk_candidate_rows_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::FkLookupRequestDto,
+) -> Result<Vec<pacer_runtime::omni_flagship::FkLookupCandidateDto>, String> {
+    pacer_runtime::omni_flagship::lookup_fk_candidate_rows(&state, request).await
+}
+
+#[tauri::command]
+pub async fn logical_shard_query_studio_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::omni_flagship::StudioLogicalShardQueryRequestDto,
+) -> Result<pacer_runtime::omni_flagship::StudioLogicalShardQueryResultDto, String> {
+    pacer_runtime::omni_flagship::logical_shard_query_studio(&state, request).await
 }

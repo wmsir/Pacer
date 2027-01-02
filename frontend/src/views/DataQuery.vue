@@ -28,7 +28,7 @@
       style="margin-bottom: 10px;"
     >
       <template #title>
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; width: 100%;">
+        <div class="draft-banner-inner">
           <span>已自动为您恢复上次未关闭的查询草稿（共 {{ queryTabs.length }} 个查询窗口），可继续编辑或清空重写。</span>
           <div style="display: flex; gap: 8px;">
             <el-button size="small" link type="primary" @click="showRestoredDraftBanner = false">知道了</el-button>
@@ -47,8 +47,8 @@
             v-model="selectedInstanceId"
             placeholder="请选择数据库实例"
             style="width: 300px;"
-            @change="handleInstanceChange"
             :loading="instancesLoading"
+            @change="handleInstanceChange"
           >
             <el-option
               v-for="inst in instances"
@@ -65,7 +65,6 @@
               </div>
             </el-option>
           </el-select>
-          <!-- 当前选中实例的数据库类型徽标 -->
           <el-tag
             v-if="selectedInstanceId && currentDbType"
             :type="dbTypeTagType(currentDbType)"
@@ -82,17 +81,12 @@
             v-model="selectedDbName"
             placeholder="选择具体目标数据库"
             style="width: 200px;"
-            @change="handleDbChange"
             :loading="databasesLoading"
             :disabled="!selectedInstanceId"
             no-data-text="未探测到数据库"
+            @change="handleDbChange"
           >
-            <el-option
-              v-for="db in availableDatabases"
-              :key="db"
-              :label="db"
-              :value="db"
-            >
+            <el-option v-for="db in availableDatabases" :key="db" :label="db" :value="db">
               <span style="float: left; font-family: monospace; font-weight: 600;">{{ db }}</span>
               <el-tag size="small" type="success" style="float: right;">业务库</el-tag>
             </el-option>
@@ -141,8 +135,8 @@
             <span>
               <el-button
                 :icon="Download"
+                :disabled="!isQueryExportSupported || displayAllRows.length === 0"
                 @click="handleExportCsv"
-                :disabled="!isQueryExportSupported || !currentTab?.result || !currentTab?.result?.rows || currentTab.result.rows.length === 0"
               >
                 导出 CSV
               </el-button>
@@ -157,23 +151,13 @@
           >
             AI 生成只读 SQL
           </el-button>
-          <el-button
-            type="primary"
-            plain
-            @click="openPowerDrawer('federated')"
-          >
+          <el-button type="primary" plain @click="openPowerDrawer('federated')">
             跨库联邦 SQL
           </el-button>
-          <el-button
-            plain
-            @click="openPowerDrawer('team-queries')"
-          >
+          <el-button plain @click="openPowerDrawer('team-queries')">
             团队共享库
           </el-button>
-          <el-button
-            plain
-            @click="openPowerDrawer('data-profile')"
-          >
+          <el-button plain @click="openPowerDrawer('data-profile')">
             数据质量剖析
           </el-button>
           <el-button
@@ -193,8 +177,8 @@
             <span>
               <el-button
                 :icon="DocumentCopy"
+                :disabled="!isQueryExportSupported || displayAllRows.length === 0"
                 @click="handleExportJson"
-                :disabled="!isQueryExportSupported || !currentTab?.result || !currentTab?.result?.rows || currentTab.result.rows.length === 0"
               >
                 导出 JSON
               </el-button>
@@ -206,72 +190,19 @@
 
     <!-- 主体左右分栏布局 -->
     <div class="main-split-layout">
-      <!-- 左侧：数据表目录树 / 列表 (支持一键收起/展开) -->
-      <div class="left-table-sidebar" :class="{ 'is-collapsed': isTableSidebarCollapsed }">
-        <div class="sidebar-header" v-if="!isTableSidebarCollapsed">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <span class="sidebar-title">
-              <el-icon><Grid /></el-icon>
-              <span>数据表列表 ({{ filteredTables.length }})</span>
-            </span>
-            <div style="display: flex; align-items: center; gap: 4px;">
-              <el-button size="small" link :icon="Refresh" @click="loadTablesForDb(selectedDbName)" :loading="tablesLoading">
-                刷新
-              </el-button>
-              <el-tooltip content="收起库表目录栏以扩大编辑空间" placement="top">
-                <el-button size="small" link :icon="Fold" @click="isTableSidebarCollapsed = true" />
-              </el-tooltip>
-            </div>
-          </div>
-          <el-input
-            v-model="tableSearchQuery"
-            placeholder="搜索表名或注释..."
-            size="small"
-            clearable
-            :prefix-icon="Search"
-          />
-        </div>
-
-        <div v-else class="sidebar-collapsed-rail" @click="isTableSidebarCollapsed = false" title="点击展开数据表列表">
-          <el-icon :size="16"><Expand /></el-icon>
-          <span class="collapsed-vertical-text">展开库表目录 ({{ filteredTables.length }})</span>
-        </div>
-
-        <div v-if="!isTableSidebarCollapsed" class="table-list-scroll" v-loading="tablesLoading">
-          <div
-            v-for="tbl in filteredTables"
-            :key="tbl.tableName"
-            class="table-list-item"
-            :class="{ active: currentActiveTable === tbl.tableName }"
-            @click="handleSelectTable(tbl.tableName)"
-          >
-            <div class="tbl-item-top">
-              <el-icon class="tbl-icon"><Tickets /></el-icon>
-              <span class="tbl-name" :title="tbl.tableName">{{ tbl.tableName }}</span>
-              <el-tooltip
-                :content="isTableGranted(tbl.tableName) ? '当前表已获查询授权，点击可续期' : '即用即申：快捷申请该表限时只读权限'"
-                placement="top"
-              >
-                <el-button
-                  size="small"
-                  link
-                  :type="isTableGranted(tbl.tableName) ? 'success' : 'warning'"
-                  :icon="isTableGranted(tbl.tableName) ? Key : Lock"
-                  style="margin-left: auto; padding: 0 2px;"
-                  @click.stop="openQuickAccessDrawer([tbl.tableName])"
-                />
-              </el-tooltip>
-            </div>
-            <div class="tbl-item-desc" v-if="tbl.tableComment">
-              {{ tbl.tableComment }}
-            </div>
-          </div>
-
-          <div v-if="!tablesLoading && filteredTables.length === 0" class="empty-tables-tip">
-            {{ selectedDbName ? '当前库下未发现数据表' : '请先在上方选择实例与数据库' }}
-          </div>
-        </div>
-      </div>
+      <!-- 左侧：数据表目录树 / 列表（静态模块化子组件） -->
+      <DataQueryTableSidebar
+        v-model:collapsed="isTableSidebarCollapsed"
+        v-model:search-query="tableSearchQuery"
+        :filtered-tables="filteredTables"
+        :loading="tablesLoading"
+        :active-table="currentActiveTable"
+        :selected-db-name="selectedDbName"
+        :is-table-granted="isTableGranted"
+        @refresh="loadTablesForDb(selectedDbName)"
+        @select-table="handleSelectTable"
+        @quick-access="(tbl: string) => openQuickAccessDrawer([tbl])"
+      />
 
       <!-- 右侧：多查询窗口标签栏 + SQL 编辑区与多结果展示 -->
       <div class="right-query-main">
@@ -281,14 +212,10 @@
             v-model="activeTabId"
             type="card"
             editable
-            @edit="handleTabEdit"
             class="multi-query-tabs"
+            @edit="handleTabEdit"
           >
-            <el-tab-pane
-              v-for="tab in queryTabs"
-              :key="tab.id"
-              :name="tab.id"
-            >
+            <el-tab-pane v-for="tab in queryTabs" :key="tab.id" :name="tab.id">
               <template #label>
                 <div class="tab-pill-label" @dblclick="handleRenameTab(tab)">
                   <el-icon style="margin-right: 4px; font-size: 13px;"><Document /></el-icon>
@@ -308,7 +235,7 @@
           </el-tabs>
         </div>
 
-        <!-- P8: 多人实时协作排障条（队友光标徽标、共享 SQL、行内批注与共享结果快照） -->
+        <!-- P8: 多人实时协作排障条 -->
         <LiveCollabRoomBar
           v-if="currentTab"
           :instance-id="selectedInstanceId"
@@ -322,7 +249,7 @@
         />
 
         <!-- SQL 编辑器卡片 -->
-        <div class="editor-box" v-if="currentTab">
+        <div v-if="currentTab" class="editor-box">
           <div class="editor-tools">
             <div class="tools-left">
               <span class="editor-label">
@@ -401,10 +328,27 @@
               <el-button
                 size="small"
                 plain
-                title="将光标处表名/列名后缀 (.sel / .cnt / .nn / .desc / .grp) 快捷展开为 SQL"
+                title="将光标处表名/列名后缀 (.sel / .cnt / .nn / .null / .in / .join / .ord / .grp) 快捷展开为 SQL (Ctrl+.)"
                 @click="handleExpandPostfixAtCursor"
               >
                 后缀展开
+              </el-button>
+              <el-button
+                size="small"
+                :type="paramBarForceOpen ? 'primary' : 'default'"
+                plain
+                title="管理 :param / ${var} / @param 命名参数配置方案并一键带参执行"
+                @click="paramBarForceOpen = !paramBarForceOpen"
+              >
+                参数方案
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                title="粘贴电子表格数据批量生成 INSERT / UPSERT 语句"
+                @click="openRecordFormDrawer('paste')"
+              >
+                表格粘贴导入
               </el-button>
               <el-button
                 size="small"
@@ -414,11 +358,7 @@
               >
                 ORM 日志还原
               </el-button>
-              <el-button
-                size="small"
-                :icon="Clock"
-                @click="openHistoryDrawer"
-              >
+              <el-button size="small" :icon="Clock" @click="openHistoryDrawer">
                 查询历史{{ localHistory.length > 0 ? ` (${localHistory.length})` : '' }}
               </el-button>
               <el-button
@@ -438,6 +378,16 @@
               <el-button size="small" link @click="currentTab.sql = ''">清空语句</el-button>
             </div>
           </div>
+
+          <!-- P9: :param / ${var} / @param 命名参数方案管理与快速运行栏 -->
+          <WebSqlParamProfileBar
+            ref="paramProfileBarRef"
+            :sql="currentTab.sql"
+            :storage-scope-key="scopedLsKey('dataQuery.paramProfiles')"
+            :force-visible="paramBarForceOpen"
+            @run-resolved-sql="(resolved: string) => handleExecuteQuery(resolved)"
+            @apply-resolved-sql="handleApplyPowerSql"
+          />
 
           <!-- P8: Ctrl+I 内联 AI 改写绿/红 Diff 栏（Tab 采纳 / Esc 放弃） -->
           <InlineAiDiffWidget
@@ -474,7 +424,7 @@
                 :instance-id="selectedInstanceId"
                 :db-name="selectedDbName"
                 :tables="completionTables"
-                placeholder="请输入只读 SQL 查询语句（如：SELECT * FROM 表名 LIMIT 50;），按 Ctrl+Enter 执行、Ctrl+I 唤起 AI 内联改写..."
+                placeholder="请输入只读 SQL 查询语句（如：SELECT * FROM 表名 LIMIT 50;），支持 .sel/.in/.join 后缀展开、Ctrl+Enter 执行、Ctrl+I 改写..."
                 @run-sql="handleMonacoRunSql"
                 @inline-ai="handleOpenInlineAiFromMonaco"
                 @cursor-change="handleMonacoCursorChange"
@@ -484,7 +434,7 @@
         </div>
 
         <!-- 结果展示 Tabs：数据结果集 vs 表结构定义 -->
-        <div class="result-tabs-container" v-if="currentTab">
+        <div v-if="currentTab" class="result-tabs-container">
           <el-tabs v-model="currentTab.resultTab" class="custom-result-tabs">
             <!-- 结果集页签 -->
             <el-tab-pane label="数据结果集 (Data Grid)" name="data_grid">
@@ -544,7 +494,7 @@
                       点击左侧表名或在上方输入 SQL 点击【执行查询】
                     </span>
                   </div>
-                  <div class="status-right" v-if="currentTab.result && currentTab.result.rows && currentTab.result.rows.length > 0">
+                  <div v-if="currentTab.result && currentTab.result.rows && currentTab.result.rows.length > 0" class="status-right">
                     <el-tag
                       v-if="myRowBudgetSummary"
                       size="small"
@@ -554,6 +504,12 @@
                     >
                       今日敏感行配额：{{ myRowBudgetSummary.label }}
                     </el-tag>
+                    <el-button size="small" plain @click="openRecordFormDrawer('form')">
+                      单行表单
+                    </el-button>
+                    <el-button size="small" type="primary" plain @click="spatialDrawerVisible = true">
+                      GIS 空间图层
+                    </el-button>
                     <el-button
                       size="small"
                       :type="useVirtualGrid ? 'primary' : 'default'"
@@ -562,11 +518,7 @@
                     >
                       {{ useVirtualGrid ? '双轴虚拟网格' : '切换虚拟网格' }}
                     </el-button>
-                    <el-tooltip
-                      :disabled="isQueryExportSupported"
-                      content="当前实例未开放数据导出/复制权限"
-                      placement="top"
-                    >
+                    <el-tooltip :disabled="isQueryExportSupported" content="当前实例未开放数据导出/复制权限" placement="top">
                       <span>
                         <el-button
                           size="small"
@@ -583,7 +535,7 @@
                       placeholder="在当前窗口结果中过滤..."
                       size="small"
                       clearable
-                      style="width: 200px;"
+                      style="width: 195px;"
                     />
                   </div>
                 </div>
@@ -614,12 +566,12 @@
                   </el-alert>
                 </div>
 
-                <!-- 动态表格（支持双轴高性能虚拟结果网格与经典分页双模式切换） -->
+                <!-- 动态表格（双轴高性能虚拟结果网格与经典分页双模式切换） -->
                 <div v-if="currentTab.result && currentTab.result.success" class="table-render-wrap">
                   <WebVirtualResultGrid
                     v-if="useVirtualGrid"
-                    :columns="currentTab.result.columns || []"
-                    :rows="sortedQueryResultRows"
+                    :columns="displayColumns"
+                    :rows="displayAllRows"
                     :column-meta-map="columnMetaByName"
                     :get-mask-rule="getMaskRuleForCol"
                     :export-allowed="isQueryExportSupported"
@@ -633,129 +585,33 @@
                     @pin-result="handlePinResultSnapshot"
                     @open-pinned-diff="pinnedDiffDialogVisible = true"
                   />
-                  <template v-else>
-                  <el-table
-                    :key="`${currentTab.id}_${currentTab.resultVersion}`"
-                    :data="pagedQueryResultRows"
+                  <DataQueryClassicTable
+                    v-else
+                    :table-key="`${currentTab.id}_${currentTab.resultVersion}`"
+                    :columns="displayColumns"
+                    :paged-rows="pagedQueryResultRows"
+                    :total-count="displayAllRows.length"
+                    v-model:current-page="currentTab.currentPage"
+                    v-model:page-size="currentTab.pageSize"
                     :default-sort="currentTabDefaultSort"
-                    size="small"
-                    border
-                    stripe
-                    highlight-current-row
-                    height="360px"
-                    class="result-data-table"
-                    style="width: 100%; font-family: monospace;"
+                    :export-allowed="isQueryExportSupported"
+                    :get-column-meta="getColumnMeta"
+                    :get-column-tooltip="getColumnTooltip"
+                    :get-mask-rule-for-col="getMaskRuleForCol"
                     @sort-change="handleResultSortChange"
-                  >
-                    <el-table-column type="index" :index="getRowIndex" label="#" width="56" align="center" fixed />
-                    <el-table-column
-                      v-for="col in (currentTab.result.columns || [])"
-                      :key="col"
-                      :prop="col"
-                      :label="col"
-                      sortable="custom"
-                      min-width="155"
-                      show-overflow-tooltip
-                    >
-                      <template #header>
-                        <el-tooltip
-                          :disabled="!getColumnMeta(col)"
-                          :content="getColumnTooltip(col)"
-                          placement="top"
-                          :show-after="200"
-                        >
-                          <div class="grid-col-header">
-                            <div class="grid-col-header-top">
-                              <span class="grid-col-name">{{ col }}</span>
-                              <el-tag
-                                v-if="getMaskRuleForCol(col)"
-                                size="small"
-                                type="warning"
-                                effect="light"
-                                class="grid-mask-badge"
-                              >
-                                {{ getMaskRuleForCol(col) }}
-                              </el-tag>
-                            </div>
-                            <span v-if="getColumnMeta(col)?.columnComment" class="grid-col-comment">
-                              {{ getColumnMeta(col)?.columnComment }}
-                            </span>
-                          </div>
-                        </el-tooltip>
-                      </template>
-                      <template #default="{ row }">
-                        <div
-                          class="grid-cell-wrap"
-                          :class="{ 'is-copyable': isQueryExportSupported }"
-                          :title="isQueryExportSupported ? `${row[col] ?? ''}（双击复制单元格）` : String(row[col] ?? '')"
-                          @dblclick="handleCopyCellValue(row[col])"
-                        >
-                          <span
-                            class="grid-cell-value"
-                            :class="{ 'null-val': row[col] === 'NULL', 'masked-val': !!getMaskRuleForCol(col) }"
-                          >
-                            {{ row[col] }}
-                          </span>
-                          <div class="grid-cell-suffix">
-                            <el-tooltip
-                              v-if="getMaskRuleForCol(col) && row[col] !== 'NULL'"
-                              :content="`该字段已生效【${getMaskRuleForCol(col)}】动态脱敏保护`"
-                              placement="top"
-                            >
-                              <el-tag size="small" type="danger" effect="plain" style="font-size: 10px; height: 16px; line-height: 14px; padding: 0 3px;">
-                                脱敏
-                              </el-tag>
-                            </el-tooltip>
-                            <el-tooltip
-                              v-if="isQueryExportSupported"
-                              content="复制单元格内容"
-                              placement="top"
-                              :show-after="300"
-                            >
-                              <el-icon class="cell-copy-btn" @click.stop="handleCopyCellValue(row[col])">
-                                <DocumentCopy />
-                              </el-icon>
-                            </el-tooltip>
-                          </div>
-                        </div>
-                      </template>
-                    </el-table-column>
-                    <el-table-column label="操作" width="92" align="center" fixed="right">
-                      <template #default="{ row }">
-                        <el-tooltip
-                          :disabled="isQueryExportSupported"
-                          content="当前实例未开放数据导出/复制权限"
-                          placement="left"
-                        >
-                          <span>
-                            <el-button
-                              size="small"
-                              link
-                              type="primary"
-                              :disabled="!isQueryExportSupported"
-                              @click="handleCopyRowJson(row)"
-                            >
-                              复制 JSON
-                            </el-button>
-                          </span>
-                        </el-tooltip>
-                      </template>
-                    </el-table-column>
-                  </el-table>
+                    @copy-cell="handleCopyCellValue"
+                    @copy-row-json="handleCopyRowJson"
+                    @inspect-row-form="handleInspectRowInForm"
+                  />
 
-                  <!-- 查询结果分页栏 -->
-                  <div class="pagination-bar" style="display: flex; justify-content: flex-end; margin-top: 10px;">
-                    <el-pagination
-                      v-model:current-page="currentTab.currentPage"
-                      v-model:page-size="currentTab.pageSize"
-                      :page-sizes="[20, 50, 100, 200]"
-                      :total="sortedQueryResultRows.length"
-                      layout="total, sizes, prev, pager, next, jumper"
-                      background
-                      small
-                    />
-                  </div>
-                  </template>
+                  <!-- P9: 粘性实时汇总统计栏 (COUNT/SUM/AVG/MIN/MAX/P95) 与虚拟公式列编辑器 -->
+                  <WebGridSummaryFooter
+                    v-model:virtual-columns="virtualFormulaColumns"
+                    :columns="currentTab.result.columns || []"
+                    :rows="displayAllRows"
+                    @open-form-view="openRecordFormDrawer"
+                    @open-spatial-layer="spatialDrawerVisible = true"
+                  />
 
                   <!-- P7: 外键关联行主子表底部联动分栏（Master-Detail） -->
                   <RelatedRowsMasterDetailPane
@@ -792,14 +648,14 @@
       </div>
     </div>
 
-    <!-- SQL 执行计划 (EXPLAIN) 深度分析弹窗（P4 模块化子组件） -->
+    <!-- SQL 执行计划 (EXPLAIN) 深度分析弹窗 -->
     <DataQueryExplainDialog
       v-model="explainDialogVisible"
       :explain-result="explainResult"
       :diagnostics="explainDiagnostics"
     />
 
-    <!-- P4: 受控 Text-to-SQL 自然语言生成只读查询侧栏（仅传 DDL 结构，绝不上传业务数据） -->
+    <!-- P4: 受控 Text-to-SQL 自然语言生成只读查询侧栏 -->
     <TextToSqlDrawer
       v-model="textToSqlDrawerVisible"
       :instance-id="selectedInstanceId"
@@ -816,8 +672,8 @@
       :selected-db-name="selectedDbName"
       :active-table-name="currentActiveTable"
       :current-sql="currentTab?.sql || ''"
-      :local-columns="currentTab?.result?.columns || []"
-      :local-rows="currentTab?.result?.rows || []"
+      :local-columns="displayColumns"
+      :local-rows="displayAllRows"
       :permalink-code="activePermalinkCode"
       @close="closePowerDrawer"
       @apply-sql="handleApplyPowerSql"
@@ -828,8 +684,8 @@
     <PinnedResultDiffDialog
       v-model="pinnedDiffDialogVisible"
       :pinned-snapshot="pinnedResultSnapshot"
-      :current-columns="currentTab?.result?.columns || []"
-      :current-rows="sortedQueryResultRows"
+      :current-columns="displayColumns"
+      :current-rows="displayAllRows"
       :current-label="currentTab?.name || '当前窗口'"
     />
 
@@ -854,7 +710,7 @@
       @navigate-query-access="router.push('/query-access')"
     />
 
-    <!-- SQL 查询历史与收藏抽屉（P7 模块化子组件） -->
+    <!-- SQL 查询历史与收藏抽屉 -->
     <DataQueryHistoryDrawer
       v-model="historyDrawerVisible"
       v-model:active-tab="historyActiveTab"
@@ -888,14 +744,36 @@
       @delete-saved="deleteSavedQuery"
     />
 
+    <!-- P9: 单记录纵向表单检视与电子表格批量粘贴 INSERT/UPSERT 抽屉（静态同步引入） -->
+    <WebRecordFormDrawer
+      v-model="recordFormDrawerVisible"
+      :initial-mode="recordFormInitialMode"
+      :columns="displayColumns"
+      :rows="displayAllRows"
+      :initial-row-index="recordFormRowIndex"
+      :table-name="currentTab?.queriedTables?.[0] || currentActiveTable || 'target_table'"
+      :db-type="currentDbType"
+      :column-meta-map="columnMetaByName"
+      :get-mask-rule="getMaskRuleForCol"
+      :export-allowed="isQueryExportSupported"
+      @apply-sql="handleApplyPowerSql"
+      @create-ticket="handleCreateTicketFromDrawer"
+    />
+
+    <!-- P9: 多行交互式 GIS 空间图层画布与空间范围 SQL 生成抽屉（静态同步引入） -->
+    <WebSpatialLayerDrawer
+      v-model="spatialDrawerVisible"
+      :columns="displayColumns"
+      :rows="displayAllRows"
+      :table-name="currentTab?.queriedTables?.[0] || currentActiveTable || 'spatial_table'"
+      :db-type="currentDbType"
+      :export-allowed="isQueryExportSupported"
+      @apply-sql="handleApplyAndRunSpatialSql"
+    />
+
     <!-- P8: 当前 SQL 字段级血缘实时预览弹窗 -->
-    <el-dialog
-      v-model="quickLineageVisible"
-      title="当前 SQL 字段级数据血缘预览"
-      width="860px"
-      append-to-body
-    >
-      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+    <el-dialog v-model="quickLineageVisible" title="当前 SQL 字段级数据血缘预览" width="860px" append-to-body>
+      <div class="lineage-dialog-top">
         <span style="font-size: 12.5px; color: var(--c-text-3);">
           已提取 <b>{{ quickLineageEdges.length }}</b> 条字段级映射边（含敏感脱敏级别继承标记）
         </span>
@@ -903,7 +781,7 @@
           前往完整血缘与爆炸半径中心 →
         </el-button>
       </div>
-      <div v-if="quickLineageSvg.edges.length > 0" style="overflow-x: auto; border: 1px solid var(--c-border); border-radius: 8px; padding: 8px; background: var(--c-muted-bg); margin-bottom: 10px;">
+      <div v-if="quickLineageSvg.edges.length > 0" class="lineage-svg-box">
         <svg :viewBox="`0 0 ${quickLineageSvg.width} ${quickLineageSvg.height}`" width="100%" :height="quickLineageSvg.height" role="img" aria-label="当前 SQL 字段血缘图">
           <g v-for="edge in quickLineageSvg.edges" :key="edge.id">
             <path :d="edge.pathD" fill="none" :stroke="edge.maskMeta.stroke" stroke-width="2" />
@@ -946,18 +824,21 @@ import { ref, shallowRef, computed, markRaw, onMounted, onBeforeUnmount, watch, 
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  CopyDocument, DocumentCopy, VideoPlay, Download, Grid,
-  Tickets, Refresh, Search, EditPen, Hide, Document, Fold, Expand,
-  Clock, CaretRight, Star, Key, Lock, MagicStick, QuestionFilled
+  CopyDocument, DocumentCopy, VideoPlay, Download,
+  Tickets, EditPen, Hide, Document,
+  Clock, CaretRight, Star, Key, MagicStick, QuestionFilled
 } from '@element-plus/icons-vue'
 import request from '../utils/request'
 import { useUserStore } from '../store/user'
 import { normalizeSql } from '../utils/sqlNormalize'
+import { setTicketPrefill } from '../utils/ticketPrefill'
 import MonacoSqlEditor from '../components/MonacoSqlEditor.vue'
 import WebVirtualResultGrid from '../components/query/WebVirtualResultGrid.vue'
 import TextToSqlDrawer from '../components/TextToSqlDrawer.vue'
 import DataQueryExplainDialog from '../components/DataQueryExplainDialog.vue'
 import DataQuerySchemaPane from '../components/DataQuerySchemaPane.vue'
+import DataQueryTableSidebar from '../components/query/DataQueryTableSidebar.vue'
+import DataQueryClassicTable from '../components/query/DataQueryClassicTable.vue'
 import WebQueryPowerDrawers, { type PowerDrawerKind } from '../components/query/WebQueryPowerDrawers.vue'
 import RelatedRowsMasterDetailPane from '../components/query/RelatedRowsMasterDetailPane.vue'
 import PinnedResultDiffDialog from '../components/query/PinnedResultDiffDialog.vue'
@@ -966,6 +847,13 @@ import DataQueryHistoryDrawer from '../components/query/DataQueryHistoryDrawer.v
 import SplitSqlEditorPane from '../components/query/SplitSqlEditorPane.vue'
 import InlineAiDiffWidget from '../components/query/InlineAiDiffWidget.vue'
 import LiveCollabRoomBar from '../components/query/LiveCollabRoomBar.vue'
+import WebRecordFormDrawer from '../components/query/WebRecordFormDrawer.vue'
+import WebSpatialLayerDrawer from '../components/query/WebSpatialLayerDrawer.vue'
+import WebGridSummaryFooter, { type VirtualFormulaColumnDef } from '../components/query/WebGridSummaryFooter.vue'
+import WebSqlParamProfileBar from '../components/query/WebSqlParamProfileBar.vue'
+import { useDataQueryHistoryAndSaved } from '../composables/useDataQueryHistoryAndSaved'
+import { useDataQueryExports } from '../composables/useDataQueryExports'
+import { compileVirtualFormula } from '../utils/omniFlagshipTools'
 import {
   buildColumnLineageSvgLayout,
   extractLocalColumnLineageFromSql,
@@ -981,7 +869,6 @@ import {
   extractWebExecutableRanges,
   type WebExecutableRange
 } from '../utils/webSqlIntel'
-import { embedBlindWatermark } from '../utils/blindWatermark'
 import {
   seedWebTablesCache,
   seedWebColumnsCache,
@@ -994,7 +881,7 @@ import {
   capSqlForStorage,
   getScopedSqlStorageKey
 } from '../utils/sqlCompletionCache'
-import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
+import { isHarmonyRuntime } from '../utils/harmony'
 
 const router = useRouter()
 const route = useRoute()
@@ -1006,6 +893,42 @@ const activePowerDrawer = ref<PowerDrawerKind>('none')
 const activePermalinkCode = ref('')
 const scopePickerVisible = ref(false)
 const scopeCandidates = ref<WebExecutableRange[]>([])
+
+// P9: 单记录表单抽屉、GIS 空间图层抽屉、虚拟公式列与命名参数栏状态
+const recordFormDrawerVisible = ref(false)
+const recordFormInitialMode = ref<'form' | 'paste'>('form')
+const recordFormRowIndex = ref(0)
+const spatialDrawerVisible = ref(false)
+const paramBarForceOpen = ref(false)
+const paramProfileBarRef = ref<InstanceType<typeof WebSqlParamProfileBar> | null>(null)
+const virtualFormulaColumns = ref<VirtualFormulaColumnDef[]>([])
+
+const openRecordFormDrawer = (mode: 'form' | 'paste', rowIdx = 0) => {
+  recordFormInitialMode.value = mode
+  recordFormRowIndex.value = rowIdx
+  recordFormDrawerVisible.value = true
+}
+
+const handleInspectRowInForm = (rowIdx: number) => {
+  openRecordFormDrawer('form', rowIdx)
+}
+
+const handleCreateTicketFromDrawer = (payload: { sqlText: string; reason: string }) => {
+  setTicketPrefill({
+    instanceId: selectedInstanceId.value || '',
+    dbName: selectedDbName.value || '',
+    type: 'DML_CHANGE',
+    reason: payload.reason,
+    sqlText: payload.sqlText
+  })
+  router.push('/ticket-create')
+}
+
+const handleApplyAndRunSpatialSql = (sql: string) => {
+  if (!currentTab.value || !sql) return
+  currentTab.value.sql = sql
+  void handleExecuteQuery(sql)
+}
 
 // P8: 分屏编辑器、Ctrl+I 内联 AI 改写、协作光标与快速 SQL 字段血缘预览
 const splitEditorMode = ref<SplitEditorMode>('none')
@@ -1033,15 +956,11 @@ const toggleSplitMode = (mode: 'horizontal' | 'vertical') => {
 
 const handleUpdateSecondaryTabSql = (payload: { tabId: string; sql: string }) => {
   const target = queryTabs.value.find((t) => t.id === payload.tabId)
-  if (target) {
-    target.sql = payload.sql
-  }
+  if (target) target.sql = payload.sql
 }
 
 const handleRunSecondarySplitSql = (sql: string) => {
-  if (sql && sql.trim()) {
-    handleExecuteQuery(sql)
-  }
+  if (sql && sql.trim()) void handleExecuteQuery(sql)
 }
 
 const handleSwapSplitPrimary = (secondarySql: string) => {
@@ -1237,21 +1156,23 @@ const handleExpandPostfixAtCursor = () => {
   if (res?.expanded) {
     ElMessage.success(`已展开后缀模板：${res.label || '快捷 SQL'}`)
   } else {
-    ElMessage.info('请将光标置于后缀指令末尾（支持 .sel / .cnt / .nn / .desc / .grp），如 orders.sel')
+    ElMessage.info('请将光标置于后缀指令末尾（支持 .sel / .cnt / .nn / .null / .in / .join / .ord / .grp），如 orders.sel')
   }
 }
 
 const executeChosenScope = (item: WebExecutableRange) => {
   scopePickerVisible.value = false
-  handleExecuteQuery(item.sql)
+  void handleExecuteQuery(item.sql)
 }
 
 const tryRunWithScopePicker = (manualSql?: string, isSelection = false) => {
   if (isSelection && manualSql && manualSql.trim()) {
-    handleExecuteQuery(manualSql)
+    void handleExecuteQuery(manualSql)
     return
   }
-  const fullSql = currentTab.value?.sql || ''
+  const fullSql = paramProfileBarRef.value?.hasActiveParams()
+    ? paramProfileBarRef.value.getResolvedSql()
+    : (currentTab.value?.sql || '')
   const offset = sqlEditorRef.value?.getCursorOffset?.() ?? fullSql.length
   const candidates = extractWebExecutableRanges(fullSql, offset)
   const hasInnerScope = candidates.some((c) => c.kind === 'inner_subquery' || c.kind === 'cte_body')
@@ -1260,7 +1181,11 @@ const tryRunWithScopePicker = (manualSql?: string, isSelection = false) => {
     scopePickerVisible.value = true
     return
   }
-  handleExecuteQuery(manualSql || candidates[0]?.sql || fullSql)
+  void handleExecuteQuery(
+    paramProfileBarRef.value?.hasActiveParams()
+      ? paramProfileBarRef.value.getResolvedSql()
+      : (manualSql || candidates[0]?.sql || fullSql)
+  )
 }
 
 const handleApplyGeneratedSql = (sql: string) => {
@@ -1269,6 +1194,7 @@ const handleApplyGeneratedSql = (sql: string) => {
   textToSqlDrawerVisible.value = false
   ElMessage.success('已将校验通过的只读 SQL 填入当前查询窗口')
 }
+
 const useVirtualGrid = ref(true)
 const myRowBudgetSummary = ref<{ label: string; circuitBroken: boolean } | null>(null)
 
@@ -1292,16 +1218,6 @@ const fetchMyRowBudgetStatus = async () => {
   }
 }
 
-const applyCopyBlindWatermark = (plainText: string, sourceTag: string): string => {
-  const username = userStore.userInfo?.username || 'anonymous'
-  const tenantId = String(userStore.userInfo?.tenantId || '1')
-  return embedBlindWatermark(plainText, {
-    username,
-    tenantId,
-    epochSec: Math.floor(Date.now() / 1000),
-    sourceTag
-  })
-}
 const shortcutHelpVisible = ref(false)
 const quickAccessDrawerVisible = ref(false)
 const quickAccessSubmitting = ref(false)
@@ -1315,6 +1231,7 @@ const activeGrantedTables = ref<Set<string>>(new Set())
 const ideShortcutList = [
   { keys: 'Ctrl / ⌘ + Enter', desc: '执行当前光标所在或选中的 SQL 语句' },
   { keys: 'Ctrl / ⌘ + I', desc: '唤起 AI 内联改写绿/红差异预览（Tab 采纳 / Esc 放弃）' },
+  { keys: 'Ctrl / ⌘ + .', desc: '展开光标处后缀快捷模板（.sel / .cnt / .nn / .null / .in / .join / .ord / .grp）' },
   { keys: 'Ctrl / ⌘ + Shift + F', desc: '一键规范格式化当前窗口 SQL' },
   { keys: 'Alt + 1 ~ 9', desc: '快速切换第 1 至第 9 个查询标签页' },
   { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（跨工单、实例、库表检索）' },
@@ -1355,34 +1272,6 @@ interface QueryTabItem {
   resultColumnMeta: Record<string, WebColumnMeta>
 }
 
-interface LocalQueryHistoryItem {
-  id: string
-  timestamp: number
-  instanceId: number | string
-  instanceName: string
-  dbName: string
-  sql: string
-  success: boolean
-  totalRows: number
-  durationMs: number
-}
-
-interface ServerQueryHistoryItem {
-  id: number | string
-  instanceId?: number | string
-  instanceName?: string
-  dbName?: string
-  username?: string
-  realName?: string
-  opType?: string
-  sqlText?: string
-  costMs?: number
-  resultRows?: number
-  status?: string
-  errorMsg?: string
-  createTime?: string | number
-}
-
 const sqlEditorRef = ref<InstanceType<typeof MonacoSqlEditor> | null>(null)
 const instances = ref<InstanceItem[]>([])
 const availableDatabases = ref<string[]>([])
@@ -1397,7 +1286,7 @@ const queryLimit = ref(100)
 const isTableSidebarCollapsed = ref(false)
 
 const completionTables = computed<WebTableMeta[]>(() =>
-  tableList.value.map(t => ({
+  tableList.value.map((t) => ({
     tableName: t.tableName,
     tableComment: t.tableComment || ''
   }))
@@ -1434,7 +1323,6 @@ let tabCounter = 1
 const queryTabs = ref<QueryTabItem[]>([makeQueryTab('tab_1', '查询窗口 1', '')])
 const activeTabId = ref('tab_1')
 
-// P7: 切换标签页时对后台非激活标签的结果集执行惰性冻结（Object.freeze + markRaw），降低多标签内存与响应式追踪开销
 watch(activeTabId, (nextId, prevId) => {
   if (!prevId || prevId === nextId) return
   const prevTab = queryTabs.value.find((t) => t.id === prevId)
@@ -1444,11 +1332,8 @@ watch(activeTabId, (nextId, prevId) => {
   }
 })
 
-const currentTab = computed(() => {
-  return queryTabs.value.find(t => t.id === activeTabId.value) || queryTabs.value[0]
-})
+const currentTab = computed(() => queryTabs.value.find((t) => t.id === activeTabId.value) || queryTabs.value[0])
 
-// 新建查询窗口并切换过去，返回窗口名称
 const createQueryTab = (sql: string, nameHint?: string): string => {
   tabCounter++
   const newId = `tab_${Date.now()}_${tabCounter}`
@@ -1458,9 +1343,6 @@ const createQueryTab = (sql: string, nameHint?: string): string => {
   return newName
 }
 
-// ==================== 查询窗口与实例/库选择的本地持久化（按 tenantId:userId 隔离） ====================
-const MAX_LOCAL_HISTORY = 30
-const MAX_HISTORY_SQL_CHARS = 8 * 1024
 const MAX_PERSISTED_TABS = 20
 const MAX_PERSISTED_TABS_BYTES = 256 * 1024
 
@@ -1471,376 +1353,80 @@ const readLs = (suffix: string): string | null => {
   try { return localStorage.getItem(scopedLsKey(suffix)) } catch { return null }
 }
 
-// ==================== W3：SQL 查询历史（本地 + 服务端审计） ====================
-const loadLocalHistory = (): LocalQueryHistoryItem[] => {
-  if (!userStore.token) return []
-  try {
-    const raw = readLs('dataQuery.history')
-    if (!raw) return []
-    const arr = JSON.parse(raw)
-    if (!Array.isArray(arr)) return []
-    return arr
-      .filter((item: any) => item && typeof item.sql === 'string' && item.sql.trim())
-      .slice(0, MAX_LOCAL_HISTORY)
-      .map((item: any) => ({
-        id: String(item.id || `hist_${item.timestamp || Date.now()}`),
-        timestamp: Number(item.timestamp) || Date.now(),
-        instanceId: item.instanceId ?? '',
-        instanceName: String(item.instanceName || ''),
-        dbName: String(item.dbName || ''),
-        sql: capSqlForStorage(String(item.sql), MAX_HISTORY_SQL_CHARS),
-        success: Boolean(item.success),
-        totalRows: Number(item.totalRows) || 0,
-        durationMs: Number(item.durationMs) || 0
-      }))
-  } catch {
-    return []
-  }
+const currentSelectedInstance = computed(() =>
+  instances.value.find((i) => String(i.id) === String(selectedInstanceId.value))
+)
+
+const tabQuerySeqMap = new Map<string, number>()
+
+const resetTabResultState = (tab?: QueryTabItem) => {
+  if (!tab) return
+  tabQuerySeqMap.set(tab.id, (tabQuerySeqMap.get(tab.id) ?? 0) + 1)
+  tab.loading = false
+  tab.result = null
+  tab.resultVersion++
+  tab.sortProp = ''
+  tab.sortOrder = null
+  tab.queriedTables = []
+  tab.resultColumnMeta = {}
 }
 
-const historyDrawerVisible = ref(false)
-const historyActiveTab = ref<'local' | 'server' | 'mine' | 'saved'>('local')
-const localHistory = ref<LocalQueryHistoryItem[]>(loadLocalHistory())
-const localHistoryKeyword = ref('')
-
-const serverHistoryList = ref<ServerQueryHistoryItem[]>([])
-const serverHistoryLoading = ref(false)
-const serverHistoryLoaded = ref(false)
-const serverHistoryError = ref('')
-const serverHistoryKeyword = ref('')
-const serverHistoryOnlyMine = ref(true)
-
-const SERVER_HISTORY_ROLES = new Set(['ADMIN', 'SUPER_ADMIN', 'DBA', 'AUDITOR'])
-const canViewServerHistory = computed(() => {
-  if (userStore.isAdmin) return true
-  const rawRole = String(userStore.userInfo?.role || userStore.userRole || '').toUpperCase()
-  const tokens = rawRole
-    .split(/[\s,;]+/)
-    .map(r => r.replace(/^ROLE_/, '').trim())
-    .filter(Boolean)
-  if (tokens.some(r => SERVER_HISTORY_ROLES.has(r))) return true
-  if (Array.isArray(userStore.userInfo?.roles)) {
-    return userStore.userInfo.roles.some((r: any) =>
-      SERVER_HISTORY_ROLES.has(String(r || '').toUpperCase().replace(/^ROLE_/, '').trim())
-    )
-  }
-  return false
+// 接入模块化历史与收藏查询组合式逻辑
+const {
+  historyDrawerVisible,
+  historyActiveTab,
+  localHistory,
+  localHistoryKeyword,
+  filteredLocalHistory,
+  canViewServerHistory,
+  serverHistoryList,
+  serverHistoryLoading,
+  serverHistoryError,
+  serverHistoryKeyword,
+  serverHistoryOnlyMine,
+  myHistoryList,
+  myHistoryLoading,
+  myHistoryKeyword,
+  savedQueries,
+  savedLoading,
+  savedKeyword,
+  filteredSavedQueries,
+  saveQueryDialogVisible,
+  saveQueryTitle,
+  saveQuerySubmitting,
+  recordLocalHistory,
+  deleteLocalHistoryItem,
+  clearLocalHistory,
+  fetchServerHistory,
+  fetchMyHistory,
+  fetchSavedQueries,
+  savedTargetLabel,
+  openSaveQueryDialog,
+  submitSaveQuery,
+  applyHistorySql,
+  applySavedQuery,
+  renameSavedQuery,
+  deleteSavedQuery,
+  openHistoryDrawer,
+  handleHistoryTabChange,
+  formatHistoryTime
+} = useDataQueryHistoryAndSaved({
+  userStore,
+  scopedLsKey,
+  readLs,
+  instances,
+  availableDatabases,
+  selectedInstanceId,
+  selectedDbName,
+  currentSelectedInstance,
+  currentTab,
+  createQueryTab,
+  resetTabResultState,
+  loadDatabases: (instId, prefDb) => loadDatabases(instId, prefDb),
+  loadTablesForDb: (db) => loadTablesForDb(db),
+  focusEditor: () => sqlEditorRef.value?.focus()
 })
 
-watch(canViewServerHistory, (allowed) => {
-  if (!allowed && historyActiveTab.value === 'server') {
-    historyActiveTab.value = 'local'
-  }
-})
-
-const saveLocalHistory = () => {
-  if (!userStore.token) return
-  try {
-    const trimmedList = localHistory.value.slice(0, MAX_LOCAL_HISTORY).map(item => ({
-      ...item,
-      sql: capSqlForStorage(item.sql, MAX_HISTORY_SQL_CHARS)
-    }))
-    localStorage.setItem(scopedLsKey('dataQuery.history'), JSON.stringify(trimmedList))
-  } catch {}
-}
-
-const recordLocalHistory = (entry: {
-  sql: string
-  success: boolean
-  totalRows: number
-  durationMs: number
-}) => {
-  const trimmedSql = capSqlForStorage((entry.sql || '').trim(), MAX_HISTORY_SQL_CHARS)
-  if (!trimmedSql) return
-  const newItem: LocalQueryHistoryItem = {
-    id: `hist_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    timestamp: Date.now(),
-    instanceId: selectedInstanceId.value,
-    instanceName: currentSelectedInstance.value?.name || String(selectedInstanceId.value || ''),
-    dbName: selectedDbName.value,
-    sql: trimmedSql,
-    success: entry.success,
-    totalRows: entry.totalRows,
-    durationMs: entry.durationMs
-  }
-  // 连续相同 SQL 去重（更新为最新一次执行状态与耗时）
-  if (localHistory.value.length > 0 && localHistory.value[0].sql.trim() === trimmedSql) {
-    localHistory.value.splice(0, 1, newItem)
-  } else {
-    localHistory.value.unshift(newItem)
-    if (localHistory.value.length > MAX_LOCAL_HISTORY) {
-      localHistory.value = localHistory.value.slice(0, MAX_LOCAL_HISTORY)
-    }
-  }
-  saveLocalHistory()
-}
-
-const filteredLocalHistory = computed(() => {
-  const kw = localHistoryKeyword.value.trim().toLowerCase()
-  if (!kw) return localHistory.value
-  return localHistory.value.filter(item =>
-    item.sql.toLowerCase().includes(kw) ||
-    item.dbName.toLowerCase().includes(kw) ||
-    item.instanceName.toLowerCase().includes(kw)
-  )
-})
-
-const deleteLocalHistoryItem = (id: string) => {
-  const idx = localHistory.value.findIndex(item => item.id === id)
-  if (idx !== -1) {
-    localHistory.value.splice(idx, 1)
-    saveLocalHistory()
-  }
-}
-
-const clearLocalHistory = async () => {
-  if (localHistory.value.length === 0) return
-  try {
-    await ElMessageBox.confirm('确定清空全部本地 SQL 查询历史吗？此操作不可撤销。', '清空本地历史', {
-      confirmButtonText: '确认清空',
-      cancelButtonText: '取消',
-      type: 'warning'
-    })
-    localHistory.value = []
-    saveLocalHistory()
-    ElMessage.success('已清空本地查询历史')
-  } catch {}
-}
-
-let serverHistorySeq = 0
-const fetchServerHistory = async () => {
-  if (!canViewServerHistory.value) return
-  const seq = ++serverHistorySeq
-  serverHistoryLoading.value = true
-  serverHistoryError.value = ''
-  try {
-    const currentUsername = userStore.userInfo?.username || ''
-    const params: Record<string, any> = {
-      page: 1,
-      size: 30
-    }
-    if (serverHistoryOnlyMine.value && currentUsername) {
-      params.username = currentUsername
-    }
-    if (serverHistoryKeyword.value.trim()) {
-      params.keyword = serverHistoryKeyword.value.trim()
-    }
-    const res: any = await request.get('/v1/audit/query-logs', {
-      params,
-      silentError: true
-    } as any)
-    if (seq !== serverHistorySeq) return
-    const records = res?.data?.records
-    serverHistoryList.value = Array.isArray(records) ? records : []
-    serverHistoryLoaded.value = true
-  } catch (err: any) {
-    if (seq !== serverHistorySeq) return
-    const status = err?.response?.status
-    if (status === 403) {
-      serverHistoryError.value = '当前账号无权查看服务端查询记录（需要 ADMIN / DBA / AUDITOR 角色）'
-    } else {
-      serverHistoryError.value = err?.response?.data?.message || '暂无法加载服务端查询记录，请稍后重试'
-    }
-    serverHistoryList.value = []
-  } finally {
-    if (seq === serverHistorySeq) {
-      serverHistoryLoading.value = false
-    }
-  }
-}
-
-const openHistoryDrawer = () => {
-  historyDrawerVisible.value = true
-  if (historyActiveTab.value === 'server' && canViewServerHistory.value) {
-    fetchServerHistory()
-  } else if (historyActiveTab.value === 'mine') {
-    fetchMyHistory()
-  } else if (historyActiveTab.value === 'saved') {
-    fetchSavedQueries()
-  }
-}
-
-const handleHistoryTabChange = (tabName: string | number) => {
-  if (tabName === 'server' && canViewServerHistory.value && !serverHistoryLoaded.value) {
-    fetchServerHistory()
-  } else if (tabName === 'mine' && !myHistoryLoaded.value) {
-    fetchMyHistory()
-  } else if (tabName === 'saved') {
-    fetchSavedQueries()
-  }
-}
-
-// ========== 我的查询记录（服务端审计日志中本人的记录） ==========
-const myHistoryList = ref<any[]>([])
-const myHistoryLoading = ref(false)
-const myHistoryLoaded = ref(false)
-const myHistoryKeyword = ref('')
-let myHistorySeq = 0
-const fetchMyHistory = async () => {
-  const seq = ++myHistorySeq
-  myHistoryLoading.value = true
-  try {
-    const params: Record<string, any> = { page: 1, size: 50 }
-    if (myHistoryKeyword.value.trim()) params.keyword = myHistoryKeyword.value.trim()
-    const res: any = await request.get('/v1/query/my-history', { params })
-    if (seq !== myHistorySeq) return
-    myHistoryList.value = Array.isArray(res?.data?.records) ? res.data.records : []
-    myHistoryLoaded.value = true
-  } catch {
-    if (seq === myHistorySeq) myHistoryList.value = []
-  } finally {
-    if (seq === myHistorySeq) myHistoryLoading.value = false
-  }
-}
-
-// ========== 收藏 SQL ==========
-interface SavedQueryItem {
-  id: number
-  title: string
-  sqlText: string
-  instanceId?: number | null
-  dbName?: string | null
-  updateTime?: string
-}
-const savedQueries = ref<SavedQueryItem[]>([])
-const savedLoading = ref(false)
-const savedKeyword = ref('')
-const saveQueryDialogVisible = ref(false)
-const saveQueryTitle = ref('')
-const saveQuerySubmitting = ref(false)
-
-const filteredSavedQueries = computed(() => {
-  const kw = savedKeyword.value.trim().toLowerCase()
-  if (!kw) return savedQueries.value
-  return savedQueries.value.filter(q =>
-    (q.title || '').toLowerCase().includes(kw) || (q.sqlText || '').toLowerCase().includes(kw)
-  )
-})
-
-const fetchSavedQueries = async () => {
-  savedLoading.value = true
-  try {
-    const res: any = await request.get('/v1/query/saved')
-    savedQueries.value = Array.isArray(res?.data) ? res.data : []
-  } catch {
-    // 拦截器已提示
-  } finally {
-    savedLoading.value = false
-  }
-}
-
-const savedTargetLabel = (q: SavedQueryItem) => {
-  if (!q.instanceId) return '未指定实例'
-  const inst = instances.value.find((i: any) => String(i.id) === String(q.instanceId))
-  return `${inst?.name || `实例 #${q.instanceId}`} / ${q.dbName || '-'}`
-}
-
-const openSaveQueryDialog = () => {
-  if (!currentTab.value?.sql?.trim()) return
-  saveQueryTitle.value = ''
-  saveQueryDialogVisible.value = true
-}
-
-const submitSaveQuery = async () => {
-  const sql = currentTab.value?.sql?.trim()
-  if (!sql || saveQuerySubmitting.value) return
-  saveQuerySubmitting.value = true
-  try {
-    await request.post('/v1/query/saved', {
-      title: saveQueryTitle.value.trim(),
-      sqlText: sql,
-      instanceId: selectedInstanceId.value || null,
-      dbName: selectedDbName.value || null
-    })
-    saveQueryDialogVisible.value = false
-    ElMessage.success('已收藏，可在「查询历史 → 我的收藏」里找到')
-    fetchSavedQueries()
-  } catch {
-    // 拦截器已提示
-  } finally {
-    saveQuerySubmitting.value = false
-  }
-}
-
-const applySavedQuery = async (q: SavedQueryItem, target: 'current' | 'new') => {
-  if (q.instanceId && String(q.instanceId) !== String(selectedInstanceId.value)) {
-    const inst = instances.value.find((i: any) => String(i.id) === String(q.instanceId))
-    if (inst) {
-      selectedInstanceId.value = inst.id
-      resetTabResultState(currentTab.value)
-      await loadDatabases(inst.id, q.dbName || null)
-    } else {
-      ElMessage.warning('收藏时所在的实例已不可用，SQL 仍会载入到当前实例')
-    }
-  } else if (q.dbName && q.dbName !== selectedDbName.value && availableDatabases.value.includes(q.dbName)) {
-    selectedDbName.value = q.dbName
-    resetTabResultState(currentTab.value)
-    await loadTablesForDb(q.dbName)
-  }
-  applyHistorySql(q.sqlText, target)
-}
-
-const renameSavedQuery = async (q: SavedQueryItem) => {
-  try {
-    const { value } = await ElMessageBox.prompt('新的名称', '改名', {
-      inputValue: q.title,
-      inputValidator: (v: string) => (v && v.trim().length > 0 && v.trim().length <= 100) || '名称为 1～100 个字',
-      confirmButtonText: '保存',
-      cancelButtonText: '取消'
-    })
-    await request.put(`/v1/query/saved/${q.id}`, {
-      title: value.trim(),
-      sqlText: q.sqlText,
-      instanceId: q.instanceId ?? null,
-      dbName: q.dbName ?? null
-    })
-    ElMessage.success('已改名')
-    fetchSavedQueries()
-  } catch {
-    // 取消或拦截器已提示
-  }
-}
-
-const deleteSavedQuery = async (q: SavedQueryItem) => {
-  try {
-    await ElMessageBox.confirm(`确定删除收藏「${q.title}」吗？`, '删除收藏', {
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-      type: 'warning'
-    })
-    await request.delete(`/v1/query/saved/${q.id}`)
-    savedQueries.value = savedQueries.value.filter(item => item.id !== q.id)
-    ElMessage.success('已删除')
-  } catch {
-    // 取消或拦截器已提示
-  }
-}
-
-const applyHistorySql = (sql: string, target: 'current' | 'new') => {
-  const clean = (sql || '').trim()
-  if (!clean) return
-  if (target === 'new') {
-    const tabName = createQueryTab(clean)
-    ElMessage.success(`已在新窗口【${tabName}】载入 SQL`)
-  } else if (currentTab.value) {
-    currentTab.value.sql = clean
-    ElMessage.success(`已载入到【${currentTab.value.name}】`)
-  }
-  historyDrawerVisible.value = false
-  nextTick(() => {
-    sqlEditorRef.value?.focus()
-  })
-}
-
-const formatHistoryTime = (value?: string | number): string => {
-  if (!value) return '-'
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return String(value)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
-// 启动时读取上次的实例与库（仅在仍存在于列表中时恢复）
 const savedInstanceId = readLs('dataQuery.lastInstanceId')
 const savedDbName = readLs('dataQuery.lastDbName')
 
@@ -1863,18 +1449,19 @@ const restoreQueryTabs = () => {
       )
     if (restored.length === 0) return
     queryTabs.value = restored
-    tabCounter = Math.max(restored.length, ...restored.map(t => {
-      const m = /查询窗口\s*(\d+)$/.exec(t.name)
-      return m ? parseInt(m[1], 10) : 0
-    }))
+    tabCounter = Math.max(
+      restored.length,
+      ...restored.map((t) => {
+        const m = /查询窗口\s*(\d+)$/.exec(t.name)
+        return m ? parseInt(m[1], 10) : 0
+      })
+    )
     const savedActive = readLs('dataQuery.activeTabId')
-    activeTabId.value = savedActive && restored.some(t => t.id === savedActive) ? savedActive : restored[0].id
-    if (restored.some(t => t.sql && t.sql.trim().length > 0)) {
+    activeTabId.value = savedActive && restored.some((t) => t.id === savedActive) ? savedActive : restored[0].id
+    if (restored.some((t) => t.sql && t.sql.trim().length > 0)) {
       showRestoredDraftBanner.value = true
     }
-  } catch {
-    // 本地数据损坏时忽略
-  }
+  } catch {}
 }
 restoreQueryTabs()
 
@@ -1898,19 +1485,15 @@ const persistNow = () => {
   try {
     const enc = new TextEncoder()
     let remainingBudget = MAX_PERSISTED_TABS_BYTES
-    const persistedTabs = queryTabs.value.slice(0, MAX_PERSISTED_TABS).map(t => {
+    const persistedTabs = queryTabs.value.slice(0, MAX_PERSISTED_TABS).map((t) => {
       const capped = capSqlForStorage(t.sql)
       const sql = capped.length > remainingBudget ? capped.slice(0, Math.max(0, remainingBudget)) : capped
       remainingBudget = Math.max(0, remainingBudget - enc.encode(sql).byteLength - 128)
-      return {
-        id: t.id,
-        name: t.name,
-        sql
-      }
+      return { id: t.id, name: t.name, sql }
     })
     let serialized = JSON.stringify(persistedTabs)
     while (enc.encode(serialized).byteLength > MAX_PERSISTED_TABS_BYTES && persistedTabs.length > 1) {
-      const dropIdx = persistedTabs.findIndex(item => item.id !== activeTabId.value)
+      const dropIdx = persistedTabs.findIndex((item) => item.id !== activeTabId.value)
       persistedTabs.splice(dropIdx >= 0 ? dropIdx : persistedTabs.length - 1, 1)
       serialized = JSON.stringify(persistedTabs)
     }
@@ -1944,8 +1527,6 @@ watch(
   }
 )
 
-const tabQuerySeqMap = new Map<string, number>()
-
 watch(
   () => userStore.token,
   (nextToken) => {
@@ -1962,7 +1543,8 @@ watch(
   }
 )
 
-// ==================== 方言感知的快捷 SQL ====================
+const currentDbType = computed(() => currentSelectedInstance.value?.dbType || '')
+
 const sqlDialect = computed<'mysql' | 'postgres' | 'oracle'>(() => {
   const t = (currentDbType.value || '').toLowerCase()
   if (t.includes('postgres') || t === 'pg' || t.includes('kingbase') || t.includes('opengauss') || t.includes('gauss')) return 'postgres'
@@ -1970,10 +1552,8 @@ const sqlDialect = computed<'mysql' | 'postgres' | 'oracle'>(() => {
   return 'mysql'
 })
 
-const buildSelectSql = (table: string, limit: number) => {
-  if (sqlDialect.value === 'oracle') return `SELECT * FROM ${table} WHERE ROWNUM <= ${limit};`
-  return `SELECT * FROM ${table} LIMIT ${limit};`
-}
+const buildSelectSql = (table: string, limit: number) =>
+  sqlDialect.value === 'oracle' ? `SELECT * FROM ${table} WHERE ROWNUM <= ${limit};` : `SELECT * FROM ${table} LIMIT ${limit};`
 
 const buildShowTablesSql = () => {
   if (sqlDialect.value === 'postgres') return 'SELECT tablename FROM pg_tables WHERE schemaname = current_schema();'
@@ -2007,16 +1587,11 @@ const handleTabEdit = (targetName: any, action: 'add' | 'remove') => {
   } else if (action === 'remove') {
     if (queryTabs.value.length <= 1) {
       queryTabs.value[0].sql = ''
-      queryTabs.value[0].result = null
-      queryTabs.value[0].resultVersion++
-      queryTabs.value[0].sortProp = ''
-      queryTabs.value[0].sortOrder = null
-      queryTabs.value[0].queriedTables = []
-      queryTabs.value[0].resultColumnMeta = {}
+      resetTabResultState(queryTabs.value[0])
       ElMessage.info('已重置当前查询窗口')
       return
     }
-    const idx = queryTabs.value.findIndex(t => t.id === targetName)
+    const idx = queryTabs.value.findIndex((t) => t.id === targetName)
     if (idx !== -1) {
       tabQuerySeqMap.delete(String(targetName))
       queryTabs.value.splice(idx, 1)
@@ -2043,7 +1618,7 @@ const handleRenameTab = async (tab: QueryTabItem) => {
       tabsDirtyVersion.value += 1
       ElMessage.success('重命名成功')
     }
-  } catch (e) {}
+  } catch {}
 }
 
 const explainDiagnostics = computed(() => {
@@ -2051,50 +1626,29 @@ const explainDiagnostics = computed(() => {
     return ['未获取到执行计划详情']
   }
   const tips: string[] = []
-  const rows = explainResult.value.rows
-
   let hasAllScan = false
   let hasIndexScan = false
   let hasFilesort = false
   let hasTempTable = false
 
-  rows.forEach((r: any) => {
+  explainResult.value.rows.forEach((r: any) => {
     const type = String(r.type || r.TYPE || '').toUpperCase()
     const extra = String(r.Extra || r.extra || '')
     const key = String(r.key || r.KEY || '')
-
     if (type === 'ALL') hasAllScan = true
     if (['EQ_REF', 'CONST', 'REF', 'RANGE'].includes(type) || (key && key !== 'NULL')) hasIndexScan = true
     if (extra.includes('Using filesort')) hasFilesort = true
     if (extra.includes('Using temporary')) hasTempTable = true
   })
 
-  if (hasAllScan) {
-    tips.push('⚠️ 存在全表扫描 (type = ALL)：若表数据量较大，建议在 WHERE / JOIN 关联字段上建立合适的索引以提升查询效率。')
-  } else if (hasIndexScan) {
-    tips.push('✓ 成功命中索引：查询已有效利用索引进行快速定位检索，性能表现优异。')
-  }
-
-  if (hasFilesort) {
-    tips.push('⚠️ 包含文件排序 (Using filesort)：ORDER BY 排序未能完全利用索引覆盖，建议根据排序字段与过滤字段联合建立复合索引。')
-  }
-  if (hasTempTable) {
-    tips.push('⚠️ 包含内存/磁盘临时表 (Using temporary)：GROUP BY 或 DISTINCT 产生临时表，若数据量大可能产生性能瓶颈。')
-  }
-  if (tips.length === 0) {
-    tips.push('✓ SQL 执行计划结构正常，未检测到明显性能隐患。')
-  }
+  if (hasAllScan) tips.push('⚠️ 存在全表扫描 (type = ALL)：若表数据量较大，建议在 WHERE / JOIN 关联字段上建立合适的索引以提升查询效率。')
+  else if (hasIndexScan) tips.push('✓ 成功命中索引：查询已有效利用索引进行快速定位检索，性能表现优异。')
+  if (hasFilesort) tips.push('⚠️ 包含文件排序 (Using filesort)：ORDER BY 排序未能完全利用索引覆盖，建议根据排序字段与过滤字段联合建立复合索引。')
+  if (hasTempTable) tips.push('⚠️ 包含内存/磁盘临时表 (Using temporary)：GROUP BY 或 DISTINCT 产生临时表，若数据量大可能产生性能瓶颈。')
+  if (tips.length === 0) tips.push('✓ SQL 执行计划结构正常，未检测到明显性能隐患。')
   return tips
 })
 
-const currentSelectedInstance = computed(() => {
-  return instances.value.find(i => String(i.id) === String(selectedInstanceId.value))
-})
-
-// 当前选中实例的数据库类型
-const currentDbType = computed(() => currentSelectedInstance.value?.dbType || '')
-
-// 根据数据库类型返回标签颜色：MySQL/TiDB→success, Oracle/达梦→warning, PostgreSQL/openGauss→primary, 其他→info
 const dbTypeTagType = (dbType?: string): string => {
   const t = (dbType || '').toLowerCase()
   if (t === 'mysql' || t === 'tidb' || t === 'oceanbase') return 'success'
@@ -2109,30 +1663,21 @@ const parseInstanceSupportedOps = (opsRaw?: string): string[] => {
   try {
     const arr = JSON.parse(opsRaw)
     return Array.isArray(arr) && arr.length > 0 ? arr : ['支持上线', '支持查询', '支持DML变更', '支持DDL结构变更']
-  } catch (e) {
+  } catch {
     return opsRaw.split(/[,，]/).filter(Boolean)
   }
 }
 
-const currentInstanceSupportedOps = computed(() => {
-  return parseInstanceSupportedOps(currentSelectedInstance.value?.supportedOps)
-})
-
-const isQuerySupported = computed(() => {
-  return currentInstanceSupportedOps.value.includes('支持查询')
-})
-
-const isQueryExportSupported = computed(() => {
-  return currentInstanceSupportedOps.value.includes('支持数据导出')
-})
+const currentInstanceSupportedOps = computed(() => parseInstanceSupportedOps(currentSelectedInstance.value?.supportedOps))
+const isQuerySupported = computed(() => currentInstanceSupportedOps.value.includes('支持查询'))
+const isQueryExportSupported = computed(() => currentInstanceSupportedOps.value.includes('支持数据导出'))
 
 const openInNewWindow = () => {
   if (isHarmonyRuntime()) {
     ElMessage.info('当前处于鸿蒙 PC 桌面端，可直接点击上方 + 号新增多个查询标签页')
     return
   }
-  const href = router.resolve('/data-query').href
-  window.open(href, '_blank', 'noopener,noreferrer')
+  window.open(router.resolve('/data-query').href, '_blank', 'noopener,noreferrer')
 }
 
 let instancesLoadSeq = 0
@@ -2141,7 +1686,6 @@ let tableLoadSeq = 0
 let columnLoadSeq = 0
 let explainReqSeq = 0
 
-// 加载实例列表（支持从工作台 / Ctrl+K 传入 instanceId / db / table / savedId 深度定位）
 const loadInstances = async () => {
   const seq = ++instancesLoadSeq
   instancesLoading.value = true
@@ -2155,20 +1699,16 @@ const loadInstances = async () => {
       const qTable = route.query.table ? String(route.query.table) : ''
       const qSavedId = route.query.savedId ? String(route.query.savedId) : ''
 
-      const routeInst = qInstId ? instances.value.find(i => String(i.id) === qInstId) : undefined
-      const restoredInst = savedInstanceId
-        ? instances.value.find(i => String(i.id) === String(savedInstanceId))
-        : undefined
+      const routeInst = qInstId ? instances.value.find((i) => String(i.id) === qInstId) : undefined
+      const restoredInst = savedInstanceId ? instances.value.find((i) => String(i.id) === String(savedInstanceId)) : undefined
       const target = routeInst || restoredInst || instances.value[0]
       selectedInstanceId.value = target.id
-      const preferredDb = qDb || (restoredInst ? savedDbName : null)
-      await loadDatabases(target.id, preferredDb, qTable || null)
+      await loadDatabases(target.id, qDb || (restoredInst ? savedDbName : null), qTable || null)
 
       if (qSavedId) {
         try {
           const sqRes: any = await request.get('/v1/query/saved')
-          const list = Array.isArray(sqRes?.data) ? sqRes.data : []
-          const matched = list.find((s: any) => String(s.id) === qSavedId)
+          const matched = (Array.isArray(sqRes?.data) ? sqRes.data : []).find((s: any) => String(s.id) === qSavedId)
           if (matched && currentTab.value) {
             currentTab.value.sql = matched.sqlText || ''
             ElMessage.success(`已载入收藏脚本【${matched.title}】`)
@@ -2176,17 +1716,11 @@ const loadInstances = async () => {
         } catch {}
       }
     }
-  } catch (err) {
-    if (seq !== instancesLoadSeq) return
-    console.error('Failed to load instances', err)
   } finally {
-    if (seq === instancesLoadSeq) {
-      instancesLoading.value = false
-    }
+    if (seq === instancesLoadSeq) instancesLoading.value = false
   }
 }
 
-// 加载数据库列表
 const loadDatabases = async (instanceId: number | string, preferredDb?: string | null, preferredTable?: string | null) => {
   if (!instanceId) return
   const seq = ++dbLoadSeq
@@ -2208,17 +1742,11 @@ const loadDatabases = async (instanceId: number | string, preferredDb?: string |
       tableColumnsData.value = []
       activeGrantedTables.value = new Set()
     }
-  } catch (err) {
-    if (seq !== dbLoadSeq) return
-    console.error('Failed to load databases', err)
   } finally {
-    if (seq === dbLoadSeq) {
-      databasesLoading.value = false
-    }
+    if (seq === dbLoadSeq) databasesLoading.value = false
   }
 }
 
-// 加载当前实例与库下用户已生效的临时查询授权表
 const loadActiveGrantsForContext = async (instId: number | string, dbName: string) => {
   if (!instId || !dbName) {
     activeGrantedTables.value = new Set()
@@ -2227,19 +1755,16 @@ const loadActiveGrantsForContext = async (instId: number | string, dbName: strin
   try {
     const res: any = await request.get('/v1/query-access/active', {
       params: { instanceId: instId, dbName },
-      // @ts-expect-error custom flag
+      // @ts-expect-error custom silent flag
       silentError: true
     })
     const set = new Set<string>()
-    const rows = Array.isArray(res?.data) ? res.data : []
-    for (const g of rows) {
+    for (const g of Array.isArray(res?.data) ? res.data : []) {
       try {
         const parsed = JSON.parse(g.tableNames || '[]')
-        if (Array.isArray(parsed)) {
-          parsed.forEach((t: any) => set.add(String(t).toLowerCase()))
-        }
+        if (Array.isArray(parsed)) parsed.forEach((t: any) => set.add(String(t).toLowerCase()))
       } catch {
-        String(g.tableNames || '').split(',').forEach(t => {
+        String(g.tableNames || '').split(',').forEach((t) => {
           const clean = t.trim().toLowerCase()
           if (clean) set.add(clean)
         })
@@ -2252,12 +1777,10 @@ const loadActiveGrantsForContext = async (instId: number | string, dbName: strin
 }
 
 const isTableGranted = (tableName: string): boolean => {
-  if (userStore.isAdmin) return true
-  if (activeGrantedTables.value.has('*')) return true
+  if (userStore.isAdmin || activeGrantedTables.value.has('*')) return true
   return activeGrantedTables.value.has(String(tableName || '').toLowerCase())
 }
 
-// 加载指定库的数据表列表
 const loadTablesForDb = async (dbName: string, preferredTable?: string | null) => {
   if (!selectedInstanceId.value || !dbName) return
   const instId = selectedInstanceId.value
@@ -2266,38 +1789,31 @@ const loadTablesForDb = async (dbName: string, preferredTable?: string | null) =
   tablesLoading.value = true
   void loadActiveGrantsForContext(instId, dbName)
   try {
-    const res: any = await request.get(
-      `/v1/instance/${encodeURIComponent(String(instId))}/databases/${encodeURIComponent(dbName)}/tables`
-    )
+    const res: any = await request.get(`/v1/instance/${encodeURIComponent(String(instId))}/databases/${encodeURIComponent(dbName)}/tables`)
     if (seq !== tableLoadSeq || String(selectedInstanceId.value) !== String(instId) || selectedDbName.value !== dbName) return
     tableList.value = Array.isArray(res.data) ? res.data : []
     if (tableList.value.length > 0) {
       seedWebTablesCache(instId, dbName, tableList.value)
       const matchedPreferred = preferredTable
-        ? tableList.value.find(t => t.tableName.toLowerCase() === preferredTable.toLowerCase())
+        ? tableList.value.find((t) => t.tableName.toLowerCase() === preferredTable.toLowerCase())
         : undefined
       const initialTable = matchedPreferred ? matchedPreferred.tableName : tableList.value[0].tableName
       currentActiveTable.value = initialTable
       if (matchedPreferred || !currentTab.value.sql) {
         currentTab.value.sql = buildSelectSql(initialTable, queryLimit.value)
       }
-      loadTableColumns(initialTable)
+      void loadTableColumns(initialTable)
     } else {
       currentActiveTable.value = ''
       tableColumnsData.value = []
     }
-  } catch (err) {
-    if (seq !== tableLoadSeq) return
-    console.error('Failed to load tables', err)
-    tableList.value = []
+  } catch {
+    if (seq === tableLoadSeq) tableList.value = []
   } finally {
-    if (seq === tableLoadSeq) {
-      tablesLoading.value = false
-    }
+    if (seq === tableLoadSeq) tablesLoading.value = false
   }
 }
 
-// 加载指定表的字段元数据
 const loadTableColumns = async (tableName: string) => {
   if (!selectedInstanceId.value || !selectedDbName.value || !tableName) return
   const instId = selectedInstanceId.value
@@ -2313,27 +1829,11 @@ const loadTableColumns = async (tableName: string) => {
     if (tableColumnsData.value.length > 0) {
       seedWebColumnsCache(instId, dbName, tableName, tableColumnsData.value)
     }
-  } catch (err) {
-    if (seq !== columnLoadSeq) return
-    console.error('Failed to load columns', err)
-    tableColumnsData.value = []
+  } catch {
+    if (seq === columnLoadSeq) tableColumnsData.value = []
   } finally {
-    if (seq === columnLoadSeq) {
-      columnsLoading.value = false
-    }
+    if (seq === columnLoadSeq) columnsLoading.value = false
   }
-}
-
-const resetTabResultState = (tab?: QueryTabItem) => {
-  if (!tab) return
-  tabQuerySeqMap.set(tab.id, (tabQuerySeqMap.get(tab.id) ?? 0) + 1)
-  tab.loading = false
-  tab.result = null
-  tab.resultVersion++
-  tab.sortProp = ''
-  tab.sortOrder = null
-  tab.queriedTables = []
-  tab.resultColumnMeta = {}
 }
 
 const handleInstanceChange = async (val: any) => {
@@ -2348,25 +1848,21 @@ const handleDbChange = async (val: any) => {
 
 const handleSelectTable = (tblName: string) => {
   currentActiveTable.value = tblName
-  loadTableColumns(tblName)
+  void loadTableColumns(tblName)
   const generated = buildSelectSql(tblName, queryLimit.value)
   const curSql = (currentTab.value?.sql || '').trim()
   if (currentTab.value && curSql && curSql !== generated) {
-    // 当前窗口已有其它语句：不覆盖，新开一个查询窗口执行
     createQueryTab(generated, tblName)
   } else if (currentTab.value) {
     currentTab.value.sql = generated
   }
-  handleExecuteQuery(generated)
+  void handleExecuteQuery(generated)
 }
 
 const setSql = (sql: string) => {
-  if (currentTab.value) {
-    currentTab.value.sql = sql
-  }
+  if (currentTab.value) currentTab.value.sql = sql
 }
 
-// 编辑器 Ctrl/Cmd + Enter 回调：有选区直接执行，位于子查询/CTE 内时弹出执行范围选择器
 const handleMonacoRunSql = (payload: { sql: string; isSelection: boolean }) => {
   tryRunWithScopePicker(payload?.sql, Boolean(payload?.isSelection))
 }
@@ -2377,19 +1873,20 @@ const handleExecuteCurrentStatement = () => {
 }
 
 const handleExecuteAllSql = () => {
-  handleExecuteQuery(currentTab.value?.sql)
+  const targetSql = paramProfileBarRef.value?.hasActiveParams()
+    ? paramProfileBarRef.value.getResolvedSql()
+    : currentTab.value?.sql
+  void handleExecuteQuery(targetSql)
 }
 
 const filteredTables = computed(() => {
   if (!tableSearchQuery.value) return tableList.value
   const q = tableSearchQuery.value.toLowerCase()
-  return tableList.value.filter(t =>
-    t.tableName.toLowerCase().includes(q) ||
-    (t.tableComment && t.tableComment.toLowerCase().includes(q))
+  return tableList.value.filter(
+    (t) => t.tableName.toLowerCase().includes(q) || (t.tableComment && t.tableComment.toLowerCase().includes(q))
   )
 })
 
-// 针对当前查询语句提取关联表并加载缓存字段元数据（用于结果集表头 Tooltip）
 const populateResultColumnMeta = async (
   tab: QueryTabItem,
   instanceId: number | string,
@@ -2403,8 +1900,8 @@ const populateResultColumnMeta = async (
     return
   }
   const { tables } = extractSqlTableReferences(sql)
-  const canonTables = tables.slice(0, 4).map(t => {
-    const matched = tableList.value.find(item => item.tableName.toLowerCase() === t.toLowerCase())
+  const canonTables = tables.slice(0, 4).map((t) => {
+    const matched = tableList.value.find((item) => item.tableName.toLowerCase() === t.toLowerCase())
     return matched ? matched.tableName : t
   })
   tab.queriedTables = canonTables
@@ -2413,26 +1910,19 @@ const populateResultColumnMeta = async (
     return
   }
   try {
-    const colLists = await Promise.all(
-      canonTables.map(tbl => fetchWebColumnsCached(instanceId, dbName, tbl))
-    )
+    const colLists = await Promise.all(canonTables.map((tbl) => fetchWebColumnsCached(instanceId, dbName, tbl)))
     if (tabQuerySeqMap.get(tab.id) !== expectedQuerySeq) return
     const map: Record<string, WebColumnMeta> = {}
     for (const cols of colLists) {
       for (const col of cols) {
         const key = col.columnName.toLowerCase()
-        if (!map[key]) {
-          map[key] = col
-        }
+        if (!map[key]) map[key] = col
       }
     }
     tab.resultColumnMeta = map
-  } catch {
-    // 元数据拉取失败静默忽略
-  }
+  } catch {}
 }
 
-// 执行只读查询（sqlOverride：仅执行选中的 SQL 片段或当前语句）
 const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
   const sqlToRun = typeof sqlOverride === 'string' && sqlOverride.trim() ? sqlOverride : (currentTab.value?.sql || '')
   if (!selectedInstanceId.value) {
@@ -2443,11 +1933,10 @@ const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
     ElMessage.warning('请选择目标数据库')
     return
   }
-  if (!currentTab.value || !sqlToRun || sqlToRun.trim().length === 0) {
+  if (!currentTab.value || !sqlToRun.trim()) {
     ElMessage.warning('请输入待执行的 SQL 查询语句')
     return
   }
-
   if (!isQuerySupported.value) {
     ElMessage.error('当前数据库实例未开启【支持查询】操作权限，严禁在线执行数据检索！')
     return
@@ -2480,9 +1969,7 @@ const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
     if (tabQuerySeqMap.get(tab.id) !== querySeq) return
     const rawData = res.data
     if (rawData && Array.isArray(rawData.rows)) {
-      rawData.rows = markRaw(
-        rawData.rows.map((row: any) => (row && typeof row === 'object' ? markRaw(row) : row))
-      )
+      rawData.rows = markRaw(rawData.rows.map((row: any) => (row && typeof row === 'object' ? markRaw(row) : row)))
     }
     tab.result = rawData && typeof rawData === 'object' ? markRaw(rawData) : rawData
     tab.resultFrozen = false
@@ -2495,20 +1982,14 @@ const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
       durationMs
     })
     if (rawData?.success) {
-      populateResultColumnMeta(tab, instanceIdSnapshot, dbNameSnapshot, sqlToRun, querySeq)
+      void populateResultColumnMeta(tab, instanceIdSnapshot, dbNameSnapshot, sqlToRun, querySeq)
       ElMessage.success(`【${tab.name}】查询成功，耗时 ${durationMs}ms，共返回 ${totalRows} 行数据`)
     } else {
       ElMessage.error(rawData?.errorMessage || '查询执行报错')
     }
   } catch (err: any) {
     if (tabQuerySeqMap.get(tab.id) !== querySeq) return
-    console.error('Execute query failed', err)
-    recordLocalHistory({
-      sql: sqlToRun,
-      success: false,
-      totalRows: 0,
-      durationMs: Date.now() - startedAt
-    })
+    recordLocalHistory({ sql: sqlToRun, success: false, totalRows: 0, durationMs: Date.now() - startedAt })
     const errMsg = err?.response?.data?.message || err?.message || '查询执行失败'
     tab.result = markRaw({
       success: false,
@@ -2519,32 +2000,20 @@ const handleExecuteQuery = async (sqlOverride?: string, serverPage = 1) => {
       columns: [],
       rows: []
     })
-    if (!(err as any)?.__toastShown) {
-      if (errMsg && !err?.isAxiosError) {
-        ElMessage.error(errMsg)
-      }
-    }
+    if (!err?.__toastShown && errMsg && !err?.isAxiosError) ElMessage.error(errMsg)
   } finally {
-    if (tabQuerySeqMap.get(tab.id) === querySeq) {
-      tab.loading = false
-    }
+    if (tabQuerySeqMap.get(tab.id) === querySeq) tab.loading = false
   }
 }
 
-// 加载服务端下一页结果 (S4)
 const handleLoadNextServerPage = () => {
   const curPage = Number(currentTab.value?.result?.page || 1)
-  handleExecuteQuery(undefined, curPage + 1)
+  void handleExecuteQuery(undefined, curPage + 1)
 }
 
-// 执行 SQL 执行计划 (EXPLAIN) 分析
 const handleExecuteExplain = async () => {
-  if (!selectedInstanceId.value) {
-    ElMessage.warning('请先选择目标数据库实例')
-    return
-  }
-  if (!selectedDbName.value) {
-    ElMessage.warning('请选择目标数据库')
+  if (!selectedInstanceId.value || !selectedDbName.value) {
+    ElMessage.warning('请先选择目标数据库实例和数据库')
     return
   }
   const explainSql = sqlEditorRef.value?.getSelectedOrCurrentStatement()?.sql || currentTab.value?.sql || ''
@@ -2552,18 +2021,16 @@ const handleExecuteExplain = async () => {
     ElMessage.warning('请输入待分析执行计划的 SQL 语句')
     return
   }
-
   const seq = ++explainReqSeq
   explainLoading.value = true
   try {
-    const payload = {
+    const res: any = await request.post('/v1/ticket/explain', {
       instanceId: selectedInstanceId.value,
       dbName: selectedDbName.value,
       sql: explainSql
-    }
-    const res: any = await request.post('/v1/ticket/explain', payload)
+    })
     if (seq !== explainReqSeq) return
-    if (res.data && res.data.success) {
+    if (res.data?.success) {
       explainResult.value = res.data
       explainDialogVisible.value = true
       ElMessage.success('执行计划分析成功生成！')
@@ -2571,39 +2038,24 @@ const handleExecuteExplain = async () => {
       ElMessage.error(res.data?.errorMessage || '执行计划生成失败')
     }
   } catch (err: any) {
-    if (seq !== explainReqSeq) return
-    if (!(err as any)?.__toastShown) {
+    if (seq === explainReqSeq && !err?.__toastShown) {
       ElMessage.error(err?.response?.data?.message || err?.message || '生成执行计划异常')
     }
   } finally {
-    if (seq === explainReqSeq) {
-      explainLoading.value = false
-    }
+    if (seq === explainReqSeq) explainLoading.value = false
   }
 }
 
-// ==================== W4：结果网格排序、跨页行号、表头元数据与受控复制 ====================
 watch(
   () => currentTab.value?.filterText,
   () => {
-    if (currentTab.value) {
-      currentTab.value.currentPage = 1
-    }
+    if (currentTab.value) currentTab.value.currentPage = 1
   }
 )
 
-const getRowIndex = (idx: number) => {
-  const page = currentTab.value?.currentPage || 1
-  const size = currentTab.value?.pageSize || 50
-  return (page - 1) * size + idx + 1
-}
-
 const currentTabDefaultSort = computed(() => {
   const tab = currentTab.value
-  if (tab?.sortProp && tab?.sortOrder) {
-    return { prop: tab.sortProp, order: tab.sortOrder }
-  }
-  return undefined
+  return tab?.sortProp && tab?.sortOrder ? { prop: tab.sortProp, order: tab.sortOrder } : undefined
 })
 
 const handleResultSortChange = ({ prop, order }: { prop?: string; order?: 'ascending' | 'descending' | null }) => {
@@ -2613,9 +2065,7 @@ const handleResultSortChange = ({ prop, order }: { prop?: string; order?: 'ascen
   const changed = currentTab.value.sortProp !== nextProp || currentTab.value.sortOrder !== nextOrder
   currentTab.value.sortProp = nextProp
   currentTab.value.sortOrder = nextOrder
-  if (changed) {
-    currentTab.value.currentPage = 1
-  }
+  if (changed) currentTab.value.currentPage = 1
 }
 
 const filteredQueryResultRows = computed(() => {
@@ -2623,9 +2073,7 @@ const filteredQueryResultRows = computed(() => {
   if (!curRes || !curRes.rows) return []
   const text = (currentTab.value?.filterText || '').trim().toLowerCase()
   if (!text) return curRes.rows
-  return curRes.rows.filter((row: any) => {
-    return Object.values(row).some(v => String(v).toLowerCase().includes(text))
-  })
+  return curRes.rows.filter((row: any) => Object.values(row).some((v) => String(v).toLowerCase().includes(text)))
 })
 
 const isNullLikeCell = (val: any) => val === null || val === undefined || val === 'NULL'
@@ -2638,9 +2086,7 @@ const compareCellValues = (a: any, b: any): number => {
     if (sa.length <= 15 && sb.length <= 15) {
       const na = Number(sa)
       const nb = Number(sb)
-      if (Number.isFinite(na) && Number.isFinite(nb)) {
-        return na - nb
-      }
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb
     } else if (!sa.includes('.') && !sb.includes('.')) {
       try {
         const ba = BigInt(sa)
@@ -2670,11 +2116,48 @@ const sortedQueryResultRows = computed(() => {
   })
 })
 
+// P9: 合并原始结果列与用户定义的纯 AST 虚拟公式列
+const displayColumns = computed<string[]>(() => {
+  const base: string[] = currentTab.value?.result?.columns || []
+  if (virtualFormulaColumns.value.length === 0 || base.length === 0) return base
+  const out = [...base]
+  for (const vc of virtualFormulaColumns.value) {
+    if (!out.includes(vc.name)) out.push(vc.name)
+  }
+  return out
+})
+
+const displayAllRows = computed<any[]>(() => {
+  const baseRows = sortedQueryResultRows.value
+  if (virtualFormulaColumns.value.length === 0 || baseRows.length === 0) return baseRows
+  const compiled = virtualFormulaColumns.value
+    .map((vc) => {
+      try {
+        return { name: vc.name, fn: compileVirtualFormula(vc.expression) }
+      } catch {
+        return null
+      }
+    })
+    .filter((x): x is { name: string; fn: (r: Record<string, unknown>) => any } => Boolean(x))
+  if (compiled.length === 0) return baseRows
+  return baseRows.map((row: any) => {
+    const next = { ...row }
+    for (const c of compiled) {
+      try {
+        next[c.name] = c.fn(next)
+      } catch {
+        next[c.name] = null
+      }
+    }
+    return next
+  })
+})
+
 const pagedQueryResultRows = computed(() => {
   const page = currentTab.value?.currentPage || 1
   const size = currentTab.value?.pageSize || 50
   const start = (page - 1) * size
-  return sortedQueryResultRows.value.slice(start, start + size)
+  return displayAllRows.value.slice(start, start + size)
 })
 
 const columnMetaByName = computed<Record<string, WebColumnMeta>>(() => {
@@ -2683,7 +2166,7 @@ const columnMetaByName = computed<Record<string, WebColumnMeta>>(() => {
   const allowSidebarFallback =
     !tab ||
     tab.queriedTables.length === 0 ||
-    tab.queriedTables.some(t => t.toLowerCase() === currentActiveTable.value.toLowerCase())
+    tab.queriedTables.some((t) => t.toLowerCase() === currentActiveTable.value.toLowerCase())
 
   if (allowSidebarFallback) {
     for (const raw of tableColumnsData.value) {
@@ -2699,17 +2182,11 @@ const columnMetaByName = computed<Record<string, WebColumnMeta>>(() => {
       }
     }
   }
-
-  if (tab?.resultColumnMeta) {
-    Object.assign(map, tab.resultColumnMeta)
-  }
+  if (tab?.resultColumnMeta) Object.assign(map, tab.resultColumnMeta)
   return map
 })
 
-const getColumnMeta = (col: string): WebColumnMeta | undefined => {
-  if (!col) return undefined
-  return columnMetaByName.value[col.toLowerCase()]
-}
+const getColumnMeta = (col: string): WebColumnMeta | undefined => (col ? columnMetaByName.value[col.toLowerCase()] : undefined)
 
 const getColumnTooltip = (col: string): string => {
   const meta = getColumnMeta(col)
@@ -2722,197 +2199,35 @@ const getColumnTooltip = (col: string): string => {
   return parts.join(' · ')
 }
 
-const copyTextToClipboard = async (text: string): Promise<boolean> => {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // 非安全上下文或权限受限时走 execCommand 兜底
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.top = '-9999px'
-    ta.style.left = '-9999px'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
-  } catch {
-    return false
-  }
-}
-
-const handleCopyCellValue = async (val: any) => {
-  if (!isQueryExportSupported.value) {
-    ElMessage.warning('当前实例未开放数据导出/复制权限')
-    return
-  }
-  const text = val === null || val === undefined ? '' : String(val)
-  const ok = await copyTextToClipboard(applyCopyBlindWatermark(text, 'web_cell_copy'))
-  if (ok) {
-    ElMessage.success('已复制单元格内容（已嵌入防泄密溯源盲水印）')
-  } else {
-    ElMessage.error('复制失败，请检查浏览器剪贴板权限')
-  }
-}
-
-const handleCopyCurrentPageTsv = async () => {
-  if (!isQueryExportSupported.value) {
-    ElMessage.warning('当前实例未开放数据导出/复制权限')
-    return
-  }
-  const cols: string[] = currentTab.value?.result?.columns || []
-  const rows = pagedQueryResultRows.value
-  if (cols.length === 0 || rows.length === 0) {
-    ElMessage.warning('当前页暂无可复制的数据')
-    return
-  }
-  const sanitize = (v: any) => {
-    if (v === null || v === undefined) return ''
-    return String(v).replace(/[\t\r\n]+/g, ' ')
-  }
-  const headerLine = cols.map(sanitize).join('\t')
-  const dataLines = rows.map((row: any) => cols.map(c => sanitize(row?.[c])).join('\t'))
-  const ok = await copyTextToClipboard(applyCopyBlindWatermark([headerLine, ...dataLines].join('\n'), 'web_tsv_copy'))
-  if (ok) {
-    ElMessage.success(`已复制当前页 ${rows.length} 行数据 (TSV · 已嵌入溯源盲水印)`)
-  } else {
-    ElMessage.error('复制失败，请检查浏览器剪贴板权限')
-  }
-}
-
-const handleCopyRowJson = async (row: any) => {
-  if (!isQueryExportSupported.value) {
-    ElMessage.warning('当前实例未开放数据导出/复制权限')
-    return
-  }
-  const cols: string[] = currentTab.value?.result?.columns || Object.keys(row || {})
-  const obj: Record<string, any> = {}
-  for (const col of cols) {
-    obj[col] = row?.[col]
-  }
-  const ok = await copyTextToClipboard(applyCopyBlindWatermark(JSON.stringify(obj, null, 2), 'web_json_copy'))
-  if (ok) {
-    ElMessage.success('已复制当前行 JSON（已嵌入防泄密溯源盲水印）')
-  } else {
-    ElMessage.error('复制失败，请检查浏览器剪贴板权限')
-  }
-}
-
-const PURE_FINITE_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/
-const CSV_FORMULA_PREFIX_RE = /^[\t\r ]*[=+\-@]/
-
-const escapeCsvCell = (value: unknown): string => {
-  if (value === null || value === undefined) return ''
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? String(value) : ''
-  }
-  let s = typeof value === 'object' ? JSON.stringify(value) : String(value)
-  if (!PURE_FINITE_NUMBER_RE.test(s.trim()) && CSV_FORMULA_PREFIX_RE.test(s)) {
-    s = `'${s}`
-  }
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
-}
-
-const handleExportCsv = async () => {
-  if (!isQueryExportSupported.value) {
-    ElMessage.error('当前数据库实例未开启【支持数据导出】权限，严禁导出脱库！')
-    return
-  }
-  const curRes = currentTab.value?.result
-  if (!curRes || !curRes.rows || curRes.rows.length === 0) {
-    ElMessage.warning('当前窗口暂无查询结果可供导出')
-    return
-  }
-  const cols = curRes.columns || []
-  const rows = curRes.rows || []
-
-  const headerLine = cols.map((c: string) => escapeCsvCell(c)).join(',')
-  const dataLines = rows.map((r: any) =>
-    cols.map((c: string) => escapeCsvCell(r?.[c])).join(',')
-  )
-  const csvContent = '\uFEFF' + [headerLine, ...dataLines].join('\n') + '\n'
-  const filename = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.csv`
-
-  if (isHarmonyRuntime()) {
-    try {
-      const saved = await saveFileViaHarmony(filename, csvContent, 'text/csv;charset=utf-8;')
-      if (saved) ElMessage.success('CSV 数据已保存到本地')
-    } catch (err: any) {
-      ElMessage.error(err?.message || 'CSV 导出保存失败')
-    }
-    return
-  }
-
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  URL.revokeObjectURL(url)
-  ElMessage.success('CSV 数据导出成功')
-}
-
-const handleExportJson = async () => {
-  if (!isQueryExportSupported.value) {
-    ElMessage.error('当前数据库实例未开启【支持数据导出】权限，严禁导出脱库！')
-    return
-  }
-  const curRes = currentTab.value?.result
-  if (!curRes || !curRes.rows || curRes.rows.length === 0) {
-    ElMessage.warning('当前窗口暂无查询结果可供导出')
-    return
-  }
-  const jsonStr = JSON.stringify(curRes.rows, null, 2)
-  const filename = `${selectedDbName.value}_${currentTab.value?.name || 'query'}_${Date.now()}.json`
-
-  if (isHarmonyRuntime()) {
-    try {
-      const saved = await saveFileViaHarmony(filename, jsonStr, 'application/json;charset=utf-8;')
-      if (saved) ElMessage.success('JSON 数据已保存到本地')
-    } catch (err: any) {
-      ElMessage.error(err?.message || 'JSON 导出保存失败')
-    }
-    return
-  }
-
-  const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8;' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  URL.revokeObjectURL(url)
-  ElMessage.success('JSON 数据导出成功')
-}
+const {
+  handleCopyCellValue,
+  handleCopyCurrentPageTsv,
+  handleCopyRowJson,
+  handleExportCsv,
+  handleExportJson
+} = useDataQueryExports({
+  userStore,
+  isQueryExportSupported,
+  selectedDbName,
+  currentTab,
+  displayColumns,
+  displayAllRows,
+  pagedQueryResultRows
+})
 
 const handleGoToMasking = (tableName?: string) => {
   const query: any = {}
   if (selectedInstanceId.value) query.instanceId = selectedInstanceId.value
   if (selectedDbName.value) query.dbName = selectedDbName.value
-  if (typeof tableName === 'string' && tableName) {
-    query.tableName = tableName
-  } else if (currentActiveTable.value) {
-    query.tableName = currentActiveTable.value
-  }
+  if (typeof tableName === 'string' && tableName) query.tableName = tableName
+  else if (currentActiveTable.value) query.tableName = currentActiveTable.value
   router.push({ path: '/data-masking', query })
 }
 
 const getMaskRuleForCol = (col: string): string => {
   if (!col) return ''
-  // 1. 优先读取后端直接返回的动态脱敏字段映射 (字段名 -> 规则名)
   const res = currentTab.value?.result
-  if (res?.maskedColumns && res.maskedColumns[col]) {
-    return res.maskedColumns[col]
-  }
-  // 2. 字段名敏感模式匹配兜底提示
+  if (res?.maskedColumns && res.maskedColumns[col]) return res.maskedColumns[col]
   const lower = col.toLowerCase()
   if (lower.includes('phone') || lower.includes('mobile') || lower.includes('tel')) return '手机号掩码'
   if (lower.includes('id_card') || lower.includes('idcard') || lower.includes('identity')) return '身份证掩码'
@@ -2924,17 +2239,15 @@ const getMaskRuleForCol = (col: string): string => {
   return ''
 }
 
-const isUnauthorizedTableError = (msg?: string): boolean => {
-  if (!msg) return false
-  return /未授权|查询权限|临时权限|申请权限|query-access|无权查询/i.test(msg)
-}
+const isUnauthorizedTableError = (msg?: string): boolean =>
+  Boolean(msg && /未授权|查询权限|临时权限|申请权限|query-access|无权查询/i.test(msg))
 
 const openQuickAccessDrawer = (tables: string[] = []) => {
   if (!selectedInstanceId.value || !selectedDbName.value) {
     ElMessage.warning('请先选择目标数据库实例和数据库')
     return
   }
-  const clean = tables.map(t => t.trim()).filter(Boolean)
+  const clean = tables.map((t) => t.trim()).filter(Boolean)
   quickAccessForm.value = {
     tablesText: clean.length > 0 ? clean.join(', ') : (currentActiveTable.value || '*'),
     expireHours: 24,
@@ -2949,10 +2262,7 @@ const openQuickAccessForSql = (sql?: string) => {
 }
 
 const submitQuickAccessRequest = async () => {
-  const tables = quickAccessForm.value.tablesText
-    .split(/[,，\s]+/)
-    .map(s => s.trim())
-    .filter(Boolean)
+  const tables = quickAccessForm.value.tablesText.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean)
   if (tables.length === 0) {
     ElMessage.warning('请至少填写一张目标表名（或 * 表示整库）')
     return
@@ -2974,34 +2284,29 @@ const submitQuickAccessRequest = async () => {
     quickAccessDrawerVisible.value = false
     void loadActiveGrantsForContext(selectedInstanceId.value, selectedDbName.value)
   } catch (err: any) {
-    if (!err?.__toastShown) {
-      ElMessage.error(err?.message || '提交查询权限申请失败')
-    }
+    if (!err?.__toastShown) ElMessage.error(err?.message || '提交查询权限申请失败')
   } finally {
     quickAccessSubmitting.value = false
   }
 }
 
 const handleFormatCurrentSql = () => {
-  if (!currentTab.value || !currentTab.value.sql || !currentTab.value.sql.trim()) return
+  if (!currentTab.value?.sql?.trim()) return
   currentTab.value.sql = normalizeSql(currentTab.value.sql)
   ElMessage.success('已完成 SQL 规范格式化')
 }
 
 const handleDataQueryKeyDown = (e: KeyboardEvent) => {
-  // Ctrl/Cmd + I：唤起 AI 内联改写差异预览
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'i') {
     e.preventDefault()
     openInlineAiDiffToolbar()
     return
   }
-  // Ctrl/Cmd + Shift + F：格式化当前 SQL
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
     e.preventDefault()
     handleFormatCurrentSql()
     return
   }
-  // Alt + 1..9：切换查询窗口标签页
   if (e.altKey && !e.ctrlKey && !e.metaKey && e.key >= '1' && e.key <= '9') {
     const idx = parseInt(e.key, 10) - 1
     if (idx >= 0 && idx < queryTabs.value.length) {
@@ -3010,7 +2315,6 @@ const handleDataQueryKeyDown = (e: KeyboardEvent) => {
     }
     return
   }
-  // 非输入态下 Shift + ? 唤起快捷键速查
   const target = e.target as HTMLElement | null
   const inEditable = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
   if (!inEditable && e.shiftKey && e.key === '?') {
@@ -3028,17 +2332,12 @@ const checkPermalinkFromRoute = () => {
   }
 }
 
-watch(
-  () => route.query.permalink,
-  () => {
-    checkPermalinkFromRoute()
-  }
-)
+watch(() => route.query.permalink, checkPermalinkFromRoute)
 
 onMounted(() => {
   window.addEventListener('beforeunload', persistNow)
   window.addEventListener('keydown', handleDataQueryKeyDown)
-  loadInstances()
+  void loadInstances()
   void fetchMyRowBudgetStatus()
   checkPermalinkFromRoute()
 })
@@ -3093,6 +2392,15 @@ onBeforeUnmount(() => {
   align-items: center;
 }
 
+.draft-banner-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
 .query-top-toolbar {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
@@ -3125,9 +2433,9 @@ onBeforeUnmount(() => {
   margin-left: auto;
   display: flex;
   gap: 10px;
+  flex-wrap: wrap;
 }
 
-/* ==================== 左右分栏布局 ==================== */
 .main-split-layout {
   display: flex;
   gap: 14px;
@@ -3135,133 +2443,6 @@ onBeforeUnmount(() => {
   min-height: 520px;
 }
 
-.left-table-sidebar {
-  width: 270px;
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--shadow-sm);
-  flex-shrink: 0;
-  transition: width 0.22s ease;
-}
-
-.left-table-sidebar.is-collapsed {
-  width: 40px;
-}
-
-.sidebar-collapsed-rail {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 14px 4px;
-  gap: 10px;
-  cursor: pointer;
-  height: 100%;
-  color: var(--c-text-2);
-  user-select: none;
-  transition: background 0.2s;
-}
-
-.sidebar-collapsed-rail:hover {
-  background: var(--c-accent-soft);
-  color: var(--c-accent);
-}
-
-.collapsed-vertical-text {
-  writing-mode: vertical-rl;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 2px;
-}
-
-.sidebar-header {
-  padding: 12px;
-  border-bottom: 1px solid var(--c-border);
-  background: var(--c-muted-bg);
-}
-
-.sidebar-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--c-text);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.table-list-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 6px;
-}
-
-.table-list-item {
-  padding: 8px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-  margin-bottom: 4px;
-  transition: all 0.2s;
-}
-
-.table-list-item:hover {
-  background-color: var(--c-accent-soft);
-}
-
-.table-list-item.active {
-  background-color: var(--c-accent-border);
-  border-left: 3px solid var(--c-accent);
-}
-
-.tbl-item-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.kbd-chip {
-  display: inline-block;
-  padding: 2px 7px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  border-radius: 5px;
-  border: 1px solid var(--c-border);
-  background: var(--c-muted-bg);
-  color: var(--c-text);
-}
-
-.tbl-icon {
-  color: var(--c-accent);
-  font-size: 14px;
-}
-
-.tbl-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--c-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tbl-item-desc {
-  font-size: 11px;
-  color: var(--c-text-3);
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.empty-tables-tip {
-  text-align: center;
-  color: var(--c-text-3);
-  font-size: 12px;
-  padding: 30px 10px;
-}
-
-/* ==================== 右侧主区 ==================== */
 .right-query-main {
   flex: 1;
   display: flex;
@@ -3366,6 +2547,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .status-tag {
@@ -3399,231 +2581,10 @@ onBeforeUnmount(() => {
   padding: 8px;
 }
 
-.result-data-table :deep(th.el-table__cell.is-sortable .cell) {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-}
-
-.grid-col-header {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
-  line-height: 1.25;
-  min-width: 0;
-  max-width: calc(100% - 22px);
-}
-
-.grid-col-header-top {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-}
-
-.grid-col-name {
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.grid-mask-badge {
-  font-size: 10px;
-  padding: 0 4px;
-  height: 18px;
-  line-height: 16px;
-  border-radius: 3px;
-  flex-shrink: 0;
-}
-
-.grid-col-comment {
-  font-size: 10.5px;
-  font-weight: 400;
-  color: var(--c-text-3);
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-}
-
-.grid-cell-wrap {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  width: 100%;
-  min-width: 0;
-}
-
-.grid-cell-wrap.is-copyable {
-  cursor: copy;
-}
-
-.grid-cell-value {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.grid-cell-suffix {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.cell-copy-btn {
-  font-size: 13px;
-  color: var(--c-text-3);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.15s ease, color 0.15s ease;
-}
-
-.grid-cell-wrap:hover .cell-copy-btn {
-  opacity: 1;
-}
-
-.cell-copy-btn:hover {
-  color: var(--c-accent);
-}
-
-/* ==================== W3：SQL 查询历史抽屉样式 ==================== */
-.history-drawer-tabs :deep(.el-tabs__header) {
-  margin-bottom: 12px;
-}
-
-.history-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.history-empty-wrap {
-  padding: 24px 0;
-}
-
-.server-history-body {
-  min-height: 160px;
-}
-
-.history-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-height: calc(100vh - 200px);
-  overflow-y: auto;
-  padding-right: 4px;
-}
-
-.history-card {
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
-  background: var(--c-surface);
-  padding: 10px 12px;
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.history-card:hover {
-  border-color: var(--c-accent);
-  box-shadow: var(--shadow-sm);
-}
-
-.history-card-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-
-.history-meta-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-}
-
-.history-target {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--c-text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.history-time {
-  font-size: 11px;
-  color: var(--c-text-3);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.history-card-sql {
-  margin: 0 0 8px 0;
-  padding: 8px 10px;
-  border-radius: 4px;
-  background: var(--c-muted-bg);
-  border: 1px solid var(--c-border);
-  font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--c-text);
-  white-space: pre-wrap;
-  word-break: break-all;
-  max-height: 92px;
-  overflow-y: auto;
-}
-
-.history-card-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.history-stats {
-  font-size: 11.5px;
-  color: var(--c-text-3);
-}
-
-.history-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.null-val {
-  color: var(--c-text-4);
-  font-style: italic;
-}
-
 .empty-result-placeholder {
   padding: 40px 0;
 }
 
-.schema-card {
-  padding: 10px;
-}
-
-.schema-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 6px 4px 12px 4px;
-  font-size: 13px;
-  color: var(--c-text-2);
-}
-
-/* ==================== 多查询窗口标签栏样式 ==================== */
 .query-tabs-header-bar {
   background: var(--c-muted-bg);
   border: 1px solid var(--c-border);
@@ -3710,57 +2671,21 @@ onBeforeUnmount(() => {
   opacity: 1;
 }
 
-.scope-picker-list {
+.lineage-dialog-top {
   display: flex;
-  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  margin-bottom: 10px;
 }
 
-.scope-picker-item {
+.lineage-svg-box {
+  overflow-x: auto;
   border: 1px solid var(--c-border);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 8px;
   background: var(--c-muted-bg);
-  cursor: pointer;
-  transition: border-color 0.16s ease, background 0.16s ease;
-}
-
-.scope-picker-item:hover {
-  border-color: var(--c-accent);
-  background: var(--c-accent-soft);
-}
-
-.scope-item-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.scope-item-idx {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 4px;
-  background: var(--c-accent);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.scope-item-lines {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--c-text-3);
-}
-
-.scope-item-preview {
-  display: block;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 12px;
-  color: var(--c-text-2);
-  word-break: break-all;
+  margin-bottom: 10px;
 }
 </style>

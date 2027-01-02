@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s 포트 포워딩 및 다중 홉 SSH 터널 관리",
     "plDebuggerSetValue": "변수 값 실시간 수정 (Set Value)",
     "streamingRollingBackupTitle": "일정 메모리 롤링 볼륨 스트리밍 백업",
-    "systemTrayResidencyTitle": "시스템 트레이 백그라운드 상주"
+    "systemTrayResidencyTitle": "시스템 트레이 백그라운드 상주",
+    "competitorMigrationTitle": "원클릭 클라이언트 연결 마이그레이션",
+    "visualModifyTableTitle": "시각적 테이블 구조 디자이너 ({mod}+F6)",
+    "dataDictionaryTitle": "대화형 데이터베이스 데이터 사전",
+    "dataSyncReconcilerTitle": "교차 DB 동기화·논리 샤드 조회·SQL 단위 테스트",
+    "recordFormViewTitle": "단일 레코드 폼 편집기 및 Upsert 마법사",
+    "gridTotalsFooterTitle": "고정 집계 요약 바 및 가상 수식 열",
+    "spatialLayerInspectorTitle": "대화형 공간 GIS 레이어 검사기",
+    "directFileQueryAction": "로컬 데이터 파일 직접 조회",
+    "postfixCompletionHint": "접미사 SQL 템플릿 확장",
+    "paramProfilesLabel": "명명된 매개변수 프로필",
+    "logicalShardQueryTitle": "논리 샤드 브로드캐스트 쿼리",
+    "sqlUnitTestSarifTitle": "트랜잭션 SQL 단위 테스트 및 SARIF 보고서"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 함수 / 저장 프로시저 / 트리거",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s 포트 포워딩 및 다중 홉 SSH 터널 관리",
     "行内 AI 改写": "인라인 AI 재작성",
     "恒定内存滚动分卷流式备份": "일정 메모리 롤링 볼륨 스트리밍 백업",
-    "系统托盘常驻": "시스템 트레이 백그라운드 상주"
+    "系统托盘常驻": "시스템 트레이 백그라운드 상주",
+    "竞品连接一键迁移": "원클릭 클라이언트 연결 마이그레이션",
+    "设计/修改表结构": "시각적 테이블 구조 디자이너",
+    "生成数据字典": "대화형 데이터베이스 데이터 사전",
+    "直查数据文件": "로컬 데이터 파일 직접 조회",
+    "跨库数据同步与分片工作台": "교차 DB 동기화·논리 샤드 조회·SQL 단위 테스트",
+    "单记录表单": "단일 레코드 폼 편집기 및 Upsert 마법사",
+    "汇总与公式": "고정 집계 요약 바 및 가상 수식 열",
+    "空间图层": "대화형 공간 GIS 레이어 검사기",
+    "参数方案": "명명된 매개변수 프로필",
+    "逻辑分片直查": "논리 샤드 브로드캐스트 쿼리"
   }
 }

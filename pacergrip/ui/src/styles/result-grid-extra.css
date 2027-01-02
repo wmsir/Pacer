@@ -1044,3 +1044,177 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Extracted ResultGrid Core Column Drag, DataBar, Pinned-Right & Conditional Format Styles */
+.col-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 4px;
+  padding: 0 2px;
+  font-size: 10px;
+  letter-spacing: -1px;
+  color: var(--text-muted);
+  opacity: 0.45;
+  cursor: grab;
+  user-select: none;
+  vertical-align: middle;
+}
+
+th:hover .col-drag-handle {
+  opacity: 0.95;
+  color: var(--accent);
+}
+
+.col-drag-handle:active {
+  cursor: grabbing;
+}
+
+.cell-has-databar {
+  position: relative;
+}
+
+.cell-has-databar > .cell-value-wrap {
+  position: relative;
+  z-index: 1;
+}
+
+.cell-databar-fill {
+  position: absolute;
+  left: 1px;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 3px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 0;
+  transition: width 120ms ease;
+}
+
+.cell-databar-fill.is-neg {
+  background: var(--prod);
+}
+
+.grid-main-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dg-grid th.pinned-col-right,
+.dg-grid td.pinned-col-right {
+  position: sticky;
+  z-index: 2;
+  background: var(--bg-editor);
+}
+
+.dg-grid thead th.pinned-col-right {
+  z-index: 4;
+  background: var(--bg-surface);
+}
+
+.dg-grid th.pinned-col-right-first,
+.dg-grid td.pinned-col-right-first {
+  box-shadow: -2px 0 6px rgba(0, 0, 0, 0.14);
+  border-left: 2px solid var(--accent);
+}
+
+.sort-priority-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+
+.cell-main-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.enum-dict-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-control);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.empty-str-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ws-visible-text {
+  font-family: var(--font-mono);
+  background: rgba(245, 158, 11, 0.12);
+  border-bottom: 1px dashed #d97706;
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.dg-grid td.cf-cell-red {
+  background: rgba(220, 38, 38, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #dc2626;
+}
+.dg-grid td.cf-cell-amber {
+  background: rgba(217, 119, 6, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #d97706;
+}
+.dg-grid td.cf-cell-green {
+  background: rgba(22, 163, 74, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #16a34a;
+}
+.dg-grid td.cf-cell-blue {
+  background: rgba(37, 99, 235, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #2563eb;
+}
+.dg-grid td.cf-cell-purple {
+  background: rgba(147, 51, 234, 0.18) !important;
+  box-shadow: inset 3px 0 0 0 #9333ea;
+}
+
+.dg-grid td.cf-row-red {
+  background: rgba(220, 38, 38, 0.10) !important;
+}
+.dg-grid td.cf-row-amber {
+  background: rgba(217, 119, 6, 0.10) !important;
+}
+.dg-grid td.cf-row-green {
+  background: rgba(22, 163, 74, 0.10) !important;
+}
+.dg-grid td.cf-row-blue {
+  background: rgba(37, 99, 235, 0.10) !important;
+}
+.dg-grid td.cf-row-purple {
+  background: rgba(147, 51, 234, 0.10) !important;
+}

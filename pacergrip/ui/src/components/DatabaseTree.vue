@@ -94,6 +94,7 @@ const emit = defineEmits<{
   (e: 'collapse-all-tree'): void;
   (e: 'move-profile-project', profile: ConnectionProfile, projectId: string): void;
   (e: 'import-dbeaver', projectId?: string): void;
+  (e: 'open-competitor-migration', projectId?: string): void;
   (e: 'export-dbeaver-profile', profile: ConnectionProfile): void;
   (e: 'export-dbeaver-project', project: WorkspaceProject): void;
   (e: 'export-pacer-project', project: WorkspaceProject): void;
@@ -1189,6 +1190,12 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
       label: t('importDbeaver'),
       icon: 'archive',
       run: () => emit('import-dbeaver', props.activeProjectId),
+    },
+    {
+      id: 'db-competitor-mig',
+      label: '客户端连接一键迁移 (Navicat / DataGrip / DSN)...',
+      icon: 'database',
+      run: () => emit('open-competitor-migration', props.activeProjectId),
     },
     {
       id: 'db-test-all',
@@ -2492,6 +2499,9 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
         <button class="dropdown-item" @click="emit('import-dbeaver', ctxMenu.project.id)">
           <span>导入 DBeaver 连接到此项目...</span>
         </button>
+        <button class="dropdown-item" @click="emit('open-competitor-migration', ctxMenu.project.id)">
+          <span>客户端连接一键迁移 (Navicat / DataGrip / DSN)...</span>
+        </button>
         <button class="dropdown-item" @click="emit('export-pacer-project', ctxMenu.project)">
           <span>导出此项目给其他电脑使用 (.pacer-conn)...</span>
         </button>
@@ -2866,7 +2876,7 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
             class="dropdown-item"
             @click="emit('open-alter-table', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>可视化修改表结构 (Ctrl+F6)...</span>
+            <span>设计/修改表结构 (Ctrl+F6)...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"
@@ -2893,7 +2903,7 @@ const dbOptionsMenuItems = computed<ActionMenuEntry[]>(() => {
             class="dropdown-item"
             @click="emit('open-data-dict', ctxMenu.profile, ctxMenu.dbName, ctxMenu.tableName)"
           >
-            <span>导出数据字典...</span>
+            <span>生成数据字典...</span>
           </button>
           <button
             v-if="!ctxMenu.isView"

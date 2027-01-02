@@ -141,11 +141,14 @@ public class UltimatePlatformService {
     private final ObjectMapper objectMapper;
 
     private Clock clock = Clock.systemDefaultZone();
-    private WebhookPoster webhookPoster = UltimatePlatformService::defaultPostJson;
+    private WebhookPoster webhookPoster = UltimatePlatformSupport::defaultPostJson;
     private ReplaySleeper replaySleeper = Thread::sleep;
 
     @Autowired(required = false)
     private StringRedisTemplate stringRedisTemplate;
+
+    @Autowired(required = false)
+    private PostgresLogicalDecodingParser pgLogicalDecodingParser = new PostgresLogicalDecodingParser();
 
     private final String workerNodeId = "pacer-cdc-" + UUID.randomUUID().toString().substring(0, 8);
     private final ConcurrentHashMap<String, String> localCdcLocks = new ConcurrentHashMap<>();
@@ -222,7 +225,24 @@ public class UltimatePlatformService {
     }
 
     public void setWebhookPoster(WebhookPoster webhookPoster) {
-        this.webhookPoster = webhookPoster != null ? webhookPoster : UltimatePlatformService::defaultPostJson;
+        this.webhookPoster = webhookPoster != null ? webhookPoster : UltimatePlatformSupport::defaultPostJson;
+    }
+
+    public void setPostgresLogicalDecodingParser(PostgresLogicalDecodingParser parser) {
+        this.pgLogicalDecodingParser = parser != null ? parser : new PostgresLogicalDecodingParser();
+    }
+
+    /**
+     * 统一 PostgreSQL 逻辑复制流（{@code pgoutput} 二进制 / {@code wal2json} v1/v2）解码与跨引擎逆向闪回补偿入口。
+     */
+    public Map<String, Object> decodePgLogicalAndGenerateFlashbackUndo(SysUser user, Map<String, Object> req) {
+        PostgresLogicalDecodingParser parser = pgLogicalDecodingParser != null
+                ? pgLogicalDecodingParser
+                : new PostgresLogicalDecodingParser(dbInstanceService, ticketService);
+        if (req != null && (req.containsKey("changes") || req.containsKey("mysqlBinlogBase64"))) {
+            return parser.generateUnifiedFlashbackUndo(user, req);
+        }
+        return parser.decodeLogicalPayload(user, req);
     }
 
     public void setReplaySleeper(ReplaySleeper replaySleeper) {
@@ -400,6 +420,21 @@ public class UltimatePlatformService {
                         .add(ev);
             }
         }
+        Map<String, List<PostgresLogicalDecodingParser.UnifiedRowChange>> pgLogicalDmlByTable = new HashMap<>();
+        for (PostgresLogicalDecodingParser.UnifiedRowChange ch : UltimatePlatformSupport.extractPgLogicalChangesFromOpts(opts)) {
+            if ("DELETE".equalsIgnoreCase(ch.operationType()) && !ch.beforeRow().isEmpty()) {
+                String pkName = !ch.primaryKeyColumns().isEmpty()
+                        ? ch.primaryKeyColumns().get(0)
+                        : ch.beforeRow().keySet().iterator().next();
+                parsedLogicalDeletesByTable
+                        .computeIfAbsent(ch.tableName().toLowerCase(Locale.ROOT), k -> new ArrayList<>())
+                        .add(new LogicalDeleteEvent(ch.tableName(), pkName, ch.beforeRow().get(pkName), ch.sourceFormat()));
+            } else if ("INSERT".equalsIgnoreCase(ch.operationType()) || "UPDATE".equalsIgnoreCase(ch.operationType())) {
+                pgLogicalDmlByTable
+                        .computeIfAbsent(ch.tableName().toLowerCase(Locale.ROOT), k -> new ArrayList<>())
+                        .add(ch);
+            }
+        }
 
         try (Connection srcConn = openInstanceConnection(sourceInst, srcType, srcDb, DEFAULT_TIMEOUT_SEC);
              Connection tgtConn = openInstanceConnection(targetInst, tgtType, tgtDb, DEFAULT_TIMEOUT_SEC)) {
@@ -537,6 +572,27 @@ public class UltimatePlatformService {
                     }
                 }
 
+                // 应用 PostgreSQL pgoutput / wal2json 增量 INSERT / UPDATE 行事件
+                List<PostgresLogicalDecodingParser.UnifiedRowChange> slotUpserts =
+                        pgLogicalDmlByTable.get(table.toLowerCase(Locale.ROOT));
+                if (slotUpserts != null && !slotUpserts.isEmpty()) {
+                    String slotUpsertSql = antiLoopMarker + buildUpsertSql(tgtDialect, table, columns, pkCols);
+                    try (PreparedStatement ups = tgtConn.prepareStatement(slotUpsertSql)) {
+                        ups.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+                        for (PostgresLogicalDecodingParser.UnifiedRowChange ch : slotUpserts) {
+                            Map<String, Object> after = ch.afterRow();
+                            if (after == null || after.isEmpty()) continue;
+                            for (int i = 0; i < columns.size(); i++) {
+                                ups.setObject(i + 1, getRowValueIgnoreCase(after, columns.get(i)));
+                            }
+                            ups.addBatch();
+                            tableRowsCopied++;
+                        }
+                        ups.executeBatch();
+                    }
+                    modeUsed = "PG_LOGICAL_SLOT_STREAM";
+                }
+
                 // 物理 DELETE 传播：1) 逻辑复制槽 DELETE 事件直推；2) 全量快照完成后基于 PK 集合差集清理孤儿行
                 if (propagateDeletes && pkCol != null) {
                     List<Object> deleteKeys = new ArrayList<>();
@@ -614,86 +670,10 @@ public class UltimatePlatformService {
     }
 
     /**
-     * 解析 PostgreSQL wal2json / test_decoding 及 MySQL ROW Binlog 中的物理 DELETE 事件
+     * 解析 PostgreSQL pgoutput / wal2json / test_decoding 及 MySQL ROW Binlog 中的物理 DELETE 事件
      */
     public static List<LogicalDeleteEvent> parseLogicalSlotDeletes(List<String> rawEvents) {
-        if (rawEvents == null || rawEvents.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<LogicalDeleteEvent> out = new ArrayList<>();
-        ObjectMapper om = new ObjectMapper();
-        String pendingMysqlTable = null;
-        boolean inWhere = false;
-
-        for (String raw : rawEvents) {
-            if (raw == null || raw.isBlank()) continue;
-            String trimmed = raw.trim();
-
-            // 1. wal2json v1/v2 JSON 格式
-            if (trimmed.startsWith("{")) {
-                try {
-                    Map<String, Object> obj = om.readValue(trimmed, new TypeReference<>() {});
-                    String action = str(obj.get("action"));
-                    if ("D".equalsIgnoreCase(action) || "delete".equalsIgnoreCase(str(obj.get("kind")))) {
-                        String tbl = str(obj.get("table"));
-                        if (!tbl.isEmpty() && obj.get("identity") instanceof List<?> idList && !idList.isEmpty()) {
-                            Object first = idList.get(0);
-                            if (first instanceof Map<?, ?> m) {
-                                out.add(new LogicalDeleteEvent(tbl, str(m.get("name")), m.get("value"), "WAL2JSON"));
-                            }
-                        } else if (!tbl.isEmpty() && obj.get("oldkeys") instanceof Map<?, ?> oldKeys) {
-                            Object keyNames = oldKeys.get("keynames");
-                            Object keyVals = oldKeys.get("keyvalues");
-                            if (keyNames instanceof List<?> kn && keyVals instanceof List<?> kv && !kn.isEmpty() && !kv.isEmpty()) {
-                                out.add(new LogicalDeleteEvent(tbl, str(kn.get(0)), kv.get(0), "WAL2JSON"));
-                            }
-                        }
-                    }
-                    continue;
-                } catch (Exception ignored) {
-                }
-            }
-
-            // 2. PostgreSQL test_decoding 格式: table public.orders: DELETE: id[bigint]:101
-            Matcher tdMatcher = TEST_DECODING_DELETE_PATTERN.matcher(trimmed);
-            if (tdMatcher.find()) {
-                String tbl = tdMatcher.group(1);
-                String pkCol = tdMatcher.group(2);
-                String rawVal = tdMatcher.group(3).trim().split("\\s+")[0];
-                if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length() >= 2) {
-                    rawVal = rawVal.substring(1, rawVal.length() - 1);
-                }
-                Object typed = NUMBER_LITERAL_PATTERN.matcher(rawVal).matches() && !rawVal.contains(".")
-                        ? Long.parseLong(rawVal) : rawVal;
-                out.add(new LogicalDeleteEvent(tbl, pkCol, typed, "TEST_DECODING"));
-                continue;
-            }
-
-            // 3. MySQL ROW Binlog DELETE 片段（支持单字符串多行或逐行传入）
-            for (String line : trimmed.split("\\r?\\n")) {
-                String l = line.trim();
-                Matcher hm = MYSQL_BINLOG_DELETE_HDR.matcher(l);
-                if (hm.find()) {
-                    pendingMysqlTable = hm.group(1);
-                    inWhere = false;
-                } else if ("### WHERE".equalsIgnoreCase(l)) {
-                    inWhere = true;
-                } else if (pendingMysqlTable != null && inWhere && l.matches("^###\\s+@1=.*")) {
-                    String valStr = l.replaceFirst("^###\\s+@1=", "").trim();
-                    int commentIdx = valStr.indexOf(" /*");
-                    if (commentIdx >= 0) valStr = valStr.substring(0, commentIdx).trim();
-                    if (valStr.startsWith("'") && valStr.endsWith("'") && valStr.length() >= 2) {
-                        valStr = valStr.substring(1, valStr.length() - 1);
-                    }
-                    Object typed = NUMBER_LITERAL_PATTERN.matcher(valStr).matches() && !valStr.contains(".")
-                            ? Long.parseLong(valStr) : valStr;
-                    out.add(new LogicalDeleteEvent(pendingMysqlTable, "id", typed, "MYSQL_ROW_BINLOG"));
-                    pendingMysqlTable = null;
-                    inWhere = false;
-                }
-            }
-        }
-        return out;
+        return UltimatePlatformSupport.parseLogicalSlotDeletes(rawEvents);
     }
 
     /**
@@ -970,46 +950,7 @@ public class UltimatePlatformService {
     }
 
     public static String captureSourceCheckpoint(Connection conn, String dbType, long fallbackEpochMs) {
-        String type = dbType != null ? dbType.toLowerCase(Locale.ROOT) : "mysql";
-        try (Statement stmt = conn.createStatement()) {
-            stmt.setQueryTimeout(5);
-            if ("mysql".equals(type) || "mariadb".equals(type) || "tidb".equals(type) || "oceanbase".equals(type)) {
-                for (String probe : List.of("SHOW MASTER STATUS", "SHOW BINARY LOG STATUS")) {
-                    try (ResultSet rs = stmt.executeQuery(probe)) {
-                        if (rs.next()) {
-                            String file = rs.getString(1);
-                            String pos = rs.getString(2);
-                            if (file != null && !file.isBlank() && pos != null && !pos.isBlank()) {
-                                return "mysql-binlog:" + file.trim() + ":" + pos.trim();
-                            }
-                        }
-                    } catch (SQLException ignored) {
-                    }
-                }
-            } else if ("postgresql".equals(type) || "postgres".equals(type) || "opengauss".equals(type) || "kingbase".equals(type)) {
-                try (ResultSet rs = stmt.executeQuery("SELECT pg_current_wal_lsn()::text")) {
-                    if (rs.next()) {
-                        String lsn = rs.getString(1);
-                        if (lsn != null && !lsn.isBlank()) {
-                            return "pg-wal:" + lsn.trim();
-                        }
-                    }
-                } catch (SQLException ignored) {
-                }
-            } else if ("oracle".equals(type) || "dameng".equals(type)) {
-                try (ResultSet rs = stmt.executeQuery("SELECT CURRENT_SCN FROM V$DATABASE")) {
-                    if (rs.next()) {
-                        String scn = rs.getString(1);
-                        if (scn != null && !scn.isBlank()) {
-                            return "scn:" + scn.trim();
-                        }
-                    }
-                } catch (SQLException ignored) {
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return "ts:" + fallbackEpochMs;
+        return UltimatePlatformSupport.captureSourceCheckpoint(conn, dbType, fallbackEpochMs);
     }
 
     private TableChecksumResult computeTableChecksum(Connection conn, SqlDialect dialect, String table,
@@ -1072,121 +1013,19 @@ public class UltimatePlatformService {
     }
 
     public static ParsedMigrationFile parseMigrationFilename(String scriptName) {
-        if (scriptName == null || scriptName.isBlank()) {
-            throw new BusinessException("A0400", "迁移脚本文件名不能为空");
-        }
-        String trimmed = scriptName.trim();
-        // 剥离可能的目录路径前缀（兼容 Git 仓库相对路径如 db/migration/V1.2__init.sql）
-        int slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
-        String baseName = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
-
-        // 1. 版本化前向迁移脚本 V<ver>__<desc>.sql
-        Matcher m = MIGRATION_FILE_PATTERN.matcher(baseName);
-        if (m.matches()) {
-            int major = Integer.parseInt(m.group(1));
-            int minor = m.group(2) != null ? Integer.parseInt(m.group(2)) : 0;
-            int patch = m.group(3) != null ? Integer.parseInt(m.group(3)) : 0;
-            String versionTag = formatVersionTag(major, m.group(2), m.group(3));
-            String description = m.group(4).trim().replace('_', ' ');
-            return new ParsedMigrationFile(versionTag, major, minor, patch, description, "VERSIONED");
-        }
-
-        // 2. 可重复应用迁移脚本 R__<desc>.sql（每次 CRC32 变更自动重新排队应用）
-        Matcher rm = REPEATABLE_MIGRATION_PATTERN.matcher(baseName);
-        if (rm.matches()) {
-            String rawDesc = rm.group(1).trim();
-            String slug = rawDesc.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\u4e00-\\u9fa5]+", "_")
-                    .replaceAll("^_+|_+$", "");
-            if (slug.isEmpty()) slug = "repeatable";
-            String versionTag = "R__" + (slug.length() > 56 ? slug.substring(0, 56) : slug);
-            return new ParsedMigrationFile(versionTag, 0, 0, 0, rawDesc.replace('_', ' '), "REPEATABLE");
-        }
-
-        // 3. 成对降级回滚迁移脚本 U<ver>__<desc>.sql
-        Matcher um = UNDO_MIGRATION_PATTERN.matcher(baseName);
-        if (um.matches()) {
-            int major = Integer.parseInt(um.group(1));
-            int minor = um.group(2) != null ? Integer.parseInt(um.group(2)) : 0;
-            int patch = um.group(3) != null ? Integer.parseInt(um.group(3)) : 0;
-            String versionTag = "U" + formatVersionTag(major, um.group(2), um.group(3));
-            String description = um.group(4).trim().replace('_', ' ');
-            return new ParsedMigrationFile(versionTag, major, minor, patch, description, "UNDO");
-        }
-
-        throw new BusinessException("A0400",
-                "迁移脚本文件名 [" + baseName + "] 不符合版本规范 V<ver>__<desc>.sql、R__<desc>.sql 或 U<ver>__<desc>.sql");
-    }
-
-    private static String formatVersionTag(int major, String minorGrp, String patchGrp) {
-        if (patchGrp != null) {
-            return major + "." + Integer.parseInt(minorGrp) + "." + Integer.parseInt(patchGrp);
-        }
-        if (minorGrp != null) {
-            return major + "." + Integer.parseInt(minorGrp);
-        }
-        return String.valueOf(major);
+        return UltimatePlatformSupport.parseMigrationFilename(scriptName);
     }
 
     public static String inferMigrationType(String versionTag, String scriptName) {
-        if (versionTag != null) {
-            if (versionTag.startsWith("R__") || versionTag.startsWith("r__")) return "REPEATABLE";
-            if (versionTag.startsWith("U") || versionTag.startsWith("u")) return "UNDO";
-        }
-        if (scriptName != null) {
-            String base = scriptName.contains("/") ? scriptName.substring(scriptName.lastIndexOf('/') + 1) : scriptName;
-            if (REPEATABLE_MIGRATION_PATTERN.matcher(base).matches()) return "REPEATABLE";
-            if (UNDO_MIGRATION_PATTERN.matcher(base).matches()) return "UNDO";
-        }
-        return "VERSIONED";
+        return UltimatePlatformSupport.inferMigrationType(versionTag, scriptName);
     }
 
     public static String computeCrc32Hex(String sql) {
-        String normalized = (sql == null ? "" : sql).replace("\r\n", "\n").replace("\r", "\n");
-        CRC32 crc32 = new CRC32();
-        crc32.update(normalized.getBytes(StandardCharsets.UTF_8));
-        return String.format(Locale.ROOT, "%08X", crc32.getValue());
+        return UltimatePlatformSupport.computeCrc32Hex(sql);
     }
 
     public static int compareSemanticVersion(String v1, String v2) {
-        boolean r1 = v1 != null && (v1.startsWith("R__") || v1.startsWith("r__"));
-        boolean r2 = v2 != null && (v2.startsWith("R__") || v2.startsWith("r__"));
-        if (r1 && r2) return v1.compareToIgnoreCase(v2);
-        if (r1) return 1;
-        if (r2) return -1;
-
-        int[] a = parseVersionParts(v1);
-        int[] b = parseVersionParts(v2);
-        int len = Math.max(a.length, b.length);
-        for (int i = 0; i < len; i++) {
-            int av = i < a.length ? a[i] : 0;
-            int bv = i < b.length ? b[i] : 0;
-            if (av != bv) {
-                return Integer.compare(av, bv);
-            }
-        }
-        boolean u1 = v1 != null && (v1.startsWith("U") || v1.startsWith("u"));
-        boolean u2 = v2 != null && (v2.startsWith("U") || v2.startsWith("u"));
-        return Boolean.compare(u1, u2);
-    }
-
-    private static int[] parseVersionParts(String versionTag) {
-        if (versionTag == null || versionTag.isBlank()) {
-            return new int[]{0, 0, 0};
-        }
-        String clean = versionTag.trim();
-        if (clean.startsWith("V") || clean.startsWith("v") || clean.startsWith("U") || clean.startsWith("u")) {
-            clean = clean.substring(1);
-        }
-        String[] parts = clean.split("[._]");
-        int[] nums = new int[Math.max(3, parts.length)];
-        for (int i = 0; i < parts.length; i++) {
-            try {
-                nums[i] = Integer.parseInt(parts[i].trim());
-            } catch (NumberFormatException ignored) {
-                nums[i] = 0;
-            }
-        }
-        return nums;
+        return UltimatePlatformSupport.compareSemanticVersion(v1, v2);
     }
 
     public List<Map<String, Object>> listMigrations(SysUser user, Long instanceId, String dbName, String state) {
@@ -2353,58 +2192,11 @@ public class UltimatePlatformService {
     }
 
     public static String extractExplainAccessType(String dbType, List<Map<String, Object>> explainRows) {
-        if (explainRows == null || explainRows.isEmpty()) return "UNKNOWN";
-        String type = dbType != null ? dbType.toLowerCase(Locale.ROOT) : "mysql";
-        boolean sawFullScan = false;
-        String bestObserved = "UNKNOWN";
-
-        for (Map<String, Object> row : explainRows) {
-            if (row == null) continue;
-            if ("postgresql".equals(type) || "postgres".equals(type) || "opengauss".equals(type) || "kingbase".equals(type)) {
-                for (Object val : row.values()) {
-                    if (val == null) continue;
-                    String line = String.valueOf(val);
-                    if (line.contains("Seq Scan")) {
-                        sawFullScan = true;
-                        bestObserved = "Seq Scan";
-                    } else if (!sawFullScan && (line.contains("Index Only Scan") || line.contains("Index Scan") || line.contains("Bitmap Index Scan"))) {
-                        bestObserved = line.contains("Index Only Scan") ? "Index Only Scan"
-                                : (line.contains("Bitmap Index Scan") ? "Bitmap Index Scan" : "Index Scan");
-                    }
-                }
-            } else {
-                Object accessObj = getRowValueIgnoreCase(row, "type");
-                if (accessObj != null) {
-                    String acc = String.valueOf(accessObj).trim();
-                    if ("ALL".equalsIgnoreCase(acc)) {
-                        sawFullScan = true;
-                        bestObserved = "ALL";
-                    } else if (!sawFullScan && !acc.isEmpty()) {
-                        bestObserved = acc;
-                    }
-                }
-                for (Object val : row.values()) {
-                    if (val != null && String.valueOf(val).toUpperCase(Locale.ROOT).contains("TABLE ACCESS FULL")) {
-                        sawFullScan = true;
-                        bestObserved = "TABLE ACCESS FULL";
-                    }
-                }
-            }
-        }
-        return bestObserved;
+        return UltimatePlatformSupport.extractExplainAccessType(dbType, explainRows);
     }
 
     public static boolean isFullScanRegression(String sourceAccessType, String targetAccessType) {
-        if (sourceAccessType == null || targetAccessType == null) return false;
-        if ("UNKNOWN".equalsIgnoreCase(sourceAccessType) || "UNKNOWN".equalsIgnoreCase(targetAccessType)) return false;
-        boolean srcFull = isFullTableScanAccess(sourceAccessType);
-        boolean tgtFull = isFullTableScanAccess(targetAccessType);
-        return !srcFull && tgtFull;
-    }
-
-    private static boolean isFullTableScanAccess(String accessType) {
-        String up = accessType.trim().toUpperCase(Locale.ROOT);
-        return "ALL".equals(up) || up.contains("SEQ SCAN") || up.contains("TABLE ACCESS FULL") || up.contains("FULL_SCAN");
+        return UltimatePlatformSupport.isFullScanRegression(sourceAccessType, targetAccessType);
     }
 
     private String probeExplainAccessTypeSafe(DbInstance inst, String dbType, String dbName, String sql, int timeoutSec) {
@@ -2435,13 +2227,7 @@ public class UltimatePlatformService {
     }
 
     public static long computePercentile(List<Long> sortedValues, int percentile) {
-        if (sortedValues == null || sortedValues.isEmpty()) {
-            return 0L;
-        }
-        int clamped = Math.min(100, Math.max(1, percentile));
-        int idx = (int) Math.ceil((clamped / 100.0d) * sortedValues.size()) - 1;
-        idx = Math.min(sortedValues.size() - 1, Math.max(0, idx));
-        return sortedValues.get(idx);
+        return UltimatePlatformSupport.computePercentile(sortedValues, percentile);
     }
 
     private record ReplayItemOutcome(
@@ -2998,82 +2784,7 @@ public class UltimatePlatformService {
      * 自动跳过字符串字面量、SQL 注释及 :: 类型转换，杜绝字符串拼接导致的 SQL 注入。
      */
     public static CompiledPreparedSql compileNamedSqlToPrepared(String namedSql) {
-        if (namedSql == null || namedSql.isBlank()) {
-            throw new BusinessException("A0400", "参数化 SQL 模板不能为空");
-        }
-        StringBuilder out = new StringBuilder(namedSql.length());
-        List<String> params = new ArrayList<>();
-        int len = namedSql.length();
-        int i = 0;
-        while (i < len) {
-            char c = namedSql.charAt(i);
-            if (c == '-' && i + 1 < len && namedSql.charAt(i + 1) == '-') {
-                int start = i;
-                i += 2;
-                while (i < len && namedSql.charAt(i) != '\n') i++;
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == '#') {
-                int start = i;
-                i++;
-                while (i < len && namedSql.charAt(i) != '\n') i++;
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == '/' && i + 1 < len && namedSql.charAt(i + 1) == '*') {
-                int start = i;
-                i += 2;
-                while (i + 1 < len && !(namedSql.charAt(i) == '*' && namedSql.charAt(i + 1) == '/')) i++;
-                i = Math.min(len, i + 2);
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == '\'' || c == '"' || c == '`') {
-                char quote = c;
-                int start = i;
-                i++;
-                while (i < len) {
-                    char ch = namedSql.charAt(i);
-                    if (ch == '\\' && quote != '`' && i + 1 < len) {
-                        i += 2;
-                        continue;
-                    }
-                    if (ch == quote) {
-                        if (i + 1 < len && namedSql.charAt(i + 1) == quote) {
-                            i += 2;
-                            continue;
-                        }
-                        i++;
-                        break;
-                    }
-                    i++;
-                }
-                out.append(namedSql, start, i);
-                continue;
-            }
-            // 跳过 :: 类型转换
-            if (c == ':' && i + 1 < len && namedSql.charAt(i + 1) == ':') {
-                out.append("::");
-                i += 2;
-                continue;
-            }
-            if (c == ':' && i + 1 < len && isParamStartChar(namedSql.charAt(i + 1))) {
-                int start = i + 1;
-                int end = start + 1;
-                while (end < len && isParamPartChar(namedSql.charAt(end))) {
-                    end++;
-                }
-                String paramName = namedSql.substring(start, end);
-                params.add(paramName);
-                out.append('?');
-                i = end;
-                continue;
-            }
-            out.append(c);
-            i++;
-        }
-        return new CompiledPreparedSql(out.toString(), params);
+        return UltimatePlatformSupport.compileNamedSqlToPrepared(namedSql);
     }
 
     public List<Map<String, Object>> listActionCards(SysUser user, String category, Long instanceId, Boolean includeDisabled) {
@@ -3352,80 +3063,11 @@ public class UltimatePlatformService {
     }
 
     public static Object validateAndConvertCardParam(Map<String, Object> fieldDef, Object rawVal) {
-        String name = str(fieldDef.get("name"));
-        String type = str(fieldDef.get("type")).isEmpty() ? "string" : str(fieldDef.get("type")).toLowerCase(Locale.ROOT);
-        boolean required = fieldDef.get("required") == null || Boolean.parseBoolean(String.valueOf(fieldDef.get("required")));
-
-        if (rawVal == null || String.valueOf(rawVal).trim().isEmpty()) {
-            if (required) {
-                throw new BusinessException("A0400", "缺少必填表单参数 [" + name + "]");
-            }
-            return null;
-        }
-        String s = String.valueOf(rawVal);
-        if (s.indexOf('\0') >= 0) {
-            throw new BusinessException("A0400", "参数 [" + name + "] 包含非法空字节");
-        }
-        if (s.length() > 512) {
-            throw new BusinessException("A0400", "参数 [" + name + "] 长度超出上限 512");
-        }
-
-        String regex = str(fieldDef.get("regex"));
-        if (!regex.isEmpty()) {
-            if (!Pattern.compile(regex).matcher(s).matches()) {
-                throw new BusinessException("A0400", "参数 [" + name + "] 未通过格式校验规则");
-            }
-        }
-
-        return switch (type) {
-            case "number", "integer", "decimal" -> {
-                String trimmed = s.trim();
-                if (!NUMBER_LITERAL_PATTERN.matcher(trimmed).matches()) {
-                    throw new BusinessException("A0400", "数值参数 [" + name + "] 仅允许合法数字");
-                }
-                yield trimmed.contains(".") ? new BigDecimal(trimmed) : Long.parseLong(trimmed);
-            }
-            case "enum" -> {
-                List<String> allowed = extractStringList(fieldDef.get("options"));
-                if (!allowed.isEmpty() && !allowed.contains(s.trim())) {
-                    throw new BusinessException("A0400", "枚举参数 [" + name + "] 取值不在允许列表范围内");
-                }
-                yield s.trim();
-            }
-            case "date", "datetime" -> {
-                String trimmed = s.trim();
-                if (!ISO_DATE_PATTERN.matcher(trimmed).matches()) {
-                    throw new BusinessException("A0400", "日期参数 [" + name + "] 必须为 YYYY-MM-DD 或 YYYY-MM-DD HH:mm:ss 格式");
-                }
-                yield trimmed;
-            }
-            default -> s;
-        };
+        return UltimatePlatformSupport.validateAndConvertCardParam(fieldDef, rawVal);
     }
 
     private static void validateGovernedPatchTemplate(String sampleSql, String dbType) {
-        DbType druidType = SqlQueryService.resolveDruidDbType(dbType);
-        List<SQLStatement> stmts;
-        try {
-            stmts = SQLUtils.parseStatements(sampleSql, druidType);
-        } catch (Exception ex) {
-            throw new BusinessException("A0400", "单行订正 SQL 模板语法不合法，请检查后重试");
-        }
-        if (stmts == null || stmts.size() != 1) {
-            throw new BusinessException("A0403", "安全拦截：运营订正卡片仅允许单条受控语句");
-        }
-        SQLStatement stmt = stmts.get(0);
-        if (stmt instanceof SQLUpdateStatement upd) {
-            if (upd.getWhere() == null) {
-                throw new BusinessException("A0403", "安全拦截：运营订正 UPDATE 语句必须包含明确的 WHERE 定位条件");
-            }
-        } else if (stmt instanceof SQLDeleteStatement del) {
-            if (del.getWhere() == null) {
-                throw new BusinessException("A0403", "安全拦截：运营订正 DELETE 语句必须包含明确的 WHERE 定位条件");
-            }
-        } else {
-            throw new BusinessException("A0403", "安全拦截：APPROVED_PATCH 操作卡片仅允许单条带 WHERE 条件的 UPDATE 或 DELETE 语句");
-        }
+        UltimatePlatformSupport.validateGovernedPatchTemplate(sampleSql, dbType);
     }
 
     // =========================================================================
@@ -3754,89 +3396,11 @@ public class UltimatePlatformService {
      * 将笔记本 SQL 中的 $cell_N 上游结果引用安全展开为内联 CTE（WITH _pacer_cell_N AS (...)），
      * 所有值均通过 SqlLiteral 严格转义，杜绝拼接注入。
      */
-    @SuppressWarnings("unchecked")
     public static ResolvedNotebookSql resolveNotebookUpstreamRefs(
             String sql,
             Map<String, Map<String, Object>> upstreamResults,
             SqlDialect dialect) {
-        if (sql == null || sql.isBlank()) {
-            throw new BusinessException("A0400", "SQL 单元格内容不能为空");
-        }
-        LinkedHashSet<String> refs = new LinkedHashSet<>();
-        Matcher matcher = CELL_REF_PATTERN.matcher(sql);
-        while (matcher.find()) {
-            refs.add("cell_" + matcher.group(1));
-        }
-        if (refs.isEmpty()) {
-            return new ResolvedNotebookSql(sql.trim(), Collections.emptyList());
-        }
-
-        List<String> cteClauses = new ArrayList<>();
-        String rewritten = sql.trim();
-
-        for (String cellKey : refs) {
-            Map<String, Object> upstream = upstreamResults != null ? upstreamResults.get(cellKey) : null;
-            if (upstream == null) {
-                throw new BusinessException("A0400", "上游单元格 $" + cellKey + " 尚未运行，请先执行上游单元格后再运行当前块");
-            }
-            List<String> cols = extractStringList(upstream.get("columns"));
-            List<Map<String, Object>> rows = new ArrayList<>();
-            if (upstream.get("rows") instanceof List<?> rawRows) {
-                for (Object item : rawRows) {
-                    if (item instanceof Map<?, ?> m) {
-                        Map<String, Object> copy = new LinkedHashMap<>();
-                        m.forEach((k, v) -> copy.put(String.valueOf(k), v));
-                        rows.add(copy);
-                        if (rows.size() >= MAX_UPSTREAM_CTE_ROWS) break;
-                    }
-                }
-            }
-            if (cols.isEmpty() && !rows.isEmpty()) {
-                cols = new ArrayList<>(rows.get(0).keySet());
-            }
-            if (cols.isEmpty()) {
-                throw new BusinessException("A0400", "上游单元格 $" + cellKey + " 缺少可用列结构");
-            }
-            for (String col : cols) {
-                validateSafeIdentifier(col, "上游结果列名");
-            }
-
-            String cteName = "_pacer_" + cellKey;
-            StringBuilder cteBody = new StringBuilder();
-            if (rows.isEmpty()) {
-                cteBody.append("SELECT ");
-                for (int i = 0; i < cols.size(); i++) {
-                    if (i > 0) cteBody.append(", ");
-                    cteBody.append("NULL AS ").append(dialect.quoteIdentifier(cols.get(i)));
-                }
-                cteBody.append(" WHERE 1 = 0");
-            } else {
-                for (int r = 0; r < rows.size(); r++) {
-                    if (r > 0) cteBody.append(" UNION ALL ");
-                    cteBody.append("SELECT ");
-                    Map<String, Object> row = rows.get(r);
-                    for (int c = 0; c < cols.size(); c++) {
-                        if (c > 0) cteBody.append(", ");
-                        String colName = cols.get(c);
-                        Object val = row.get(colName);
-                        String lit = (val == null || "NULL".equals(val)) ? "NULL" : SqlLiteral.of(val, dialect);
-                        cteBody.append(lit).append(" AS ").append(dialect.quoteIdentifier(colName));
-                    }
-                }
-            }
-            cteClauses.add(cteName + " AS (" + cteBody + ")");
-            rewritten = rewritten.replaceAll("\\$" + Pattern.quote(cellKey) + "\\b", cteName);
-        }
-
-        String prefix = String.join(", ", cteClauses);
-        String finalSql;
-        String stripped = SqlQueryService.stripLeadingComments(rewritten);
-        if (stripped.toUpperCase(Locale.ROOT).startsWith("WITH ")) {
-            finalSql = "WITH " + prefix + ", " + stripped.substring(5).trim();
-        } else {
-            finalSql = "WITH " + prefix + " " + stripped;
-        }
-        return new ResolvedNotebookSql(finalSql, new ArrayList<>(refs));
+        return UltimatePlatformSupport.resolveNotebookUpstreamRefs(sql, upstreamResults, dialect);
     }
 
     public List<Map<String, Object>> listNotebooks(SysUser user, String keyword, String tag, Boolean sharedOnly) {
@@ -4223,93 +3787,8 @@ public class UltimatePlatformService {
     /**
      * 渲染独立离线 SQL 笔记本 HTML 报告（全量 HTML 实体转义，防 XSS，无任何外部依赖脚本）。
      */
-    @SuppressWarnings("unchecked")
     public static String renderNotebookStandaloneHtml(SqlNotebookDoc doc, List<Map<String, Object>> cells) {
-        String title = escapeHtml(nz(doc.getTitle()));
-        String desc = escapeHtml(nz(doc.getDescription()));
-        String author = escapeHtml(nz(doc.getCreatedByName()));
-        String tags = escapeHtml(nz(doc.getTags()));
-        String exportedAt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
-
-        StringBuilder sb = new StringBuilder(4096);
-        sb.append("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\">")
-                .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-                .append("<title>").append(title).append(" - 数据分析报告</title>")
-                .append("<style>")
-                .append("body{margin:0;padding:32px;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif;line-height:1.6;}")
-                .append(".container{max-width:1040px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;box-shadow:0 8px 24px rgba(15,23,42,.05);}")
-                .append(".hero{background:#0f172a;color:#f8fafc;padding:28px 32px;}")
-                .append(".hero h1{margin:0 0 8px;font-size:24px;font-weight:700;}")
-                .append(".meta{font-size:12px;color:#cbd5e1;display:flex;gap:16px;flex-wrap:wrap;}")
-                .append(".body{padding:24px 32px;display:flex;flex-direction:column;gap:20px;}")
-                .append(".cell{border:1px solid #e2e8f0;border-radius:10px;padding:18px 20px;background:#ffffff;}")
-                .append(".cell-head{font-size:12px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:.5px;margin-bottom:10px;display:flex;justify-content:space-between;}")
-                .append("pre{margin:0;padding:14px;background:#0f172a;color:#e2e8f0;border-radius:8px;overflow-x:auto;font-size:13px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;}")
-                .append("table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;}")
-                .append("th,td{border:1px solid #e2e8f0;padding:8px 10px;text-align:left;vertical-align:top;}")
-                .append("th{background:#f1f5f9;font-weight:600;color:#334155;}")
-                .append(".md-block{font-size:14px;color:#1e293b;white-space:pre-wrap;}")
-                .append(".badge{display:inline-block;padding:2px 8px;border-radius:999px;background:#e0f2fe;color:#0369a1;font-size:11px;}")
-                .append(".footer{padding:16px 32px;background:#f1f5f9;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;text-align:center;}")
-                .append("</style></head><body><div class=\"container\">")
-                .append("<div class=\"hero\"><h1>").append(title).append("</h1>");
-        if (!desc.isEmpty()) {
-            sb.append("<p style=\"margin:0 0 10px;color:#e2e8f0;font-size:14px;\">").append(desc).append("</p>");
-        }
-        sb.append("<div class=\"meta\"><span>作者：").append(author.isEmpty() ? "团队成员" : author)
-                .append("</span><span>导出时间：").append(exportedAt).append("</span>");
-        if (!tags.isEmpty()) {
-            sb.append("<span>标签：").append(tags).append("</span>");
-        }
-        sb.append("</div></div><div class=\"body\">");
-
-        int idx = 0;
-        for (Map<String, Object> cell : cells) {
-            idx++;
-            String type = str(cell.get("type")).isEmpty() ? "SQL" : str(cell.get("type")).toUpperCase(Locale.ROOT);
-            String cellTitle = escapeHtml(str(cell.get("title")).isEmpty() ? ("Cell #" + idx) : str(cell.get("title")));
-            String content = escapeHtml(cell.get("content") != null ? String.valueOf(cell.get("content")) : "");
-
-            sb.append("<section class=\"cell\"><div class=\"cell-head\"><span>")
-                    .append(cellTitle).append("</span><span class=\"badge\">").append(escapeHtml(type)).append("</span></div>");
-
-            if ("MARKDOWN".equals(type)) {
-                sb.append("<div class=\"md-block\">").append(content).append("</div>");
-            } else {
-                if (!content.isEmpty()) {
-                    sb.append("<pre>").append(content).append("</pre>");
-                }
-                Object snapObj = cell.get("snapshot") != null ? cell.get("snapshot") : cell.get("result");
-                if (snapObj instanceof Map<?, ?> snap) {
-                    List<String> cols = extractStringList(snap.get("columns"));
-                    Object rawRowsObj = snap.get("rows");
-                    if (!cols.isEmpty() && rawRowsObj instanceof List<?> rowList) {
-                        sb.append("<table><thead><tr>");
-                        for (String col : cols) {
-                            sb.append("<th>").append(escapeHtml(col)).append("</th>");
-                        }
-                        sb.append("</tr></thead><tbody>");
-                        int shown = 0;
-                        for (Object rObj : rowList) {
-                            if (shown++ >= 200) break;
-                            if (rObj instanceof Map<?, ?> rm) {
-                                sb.append("<tr>");
-                                for (String col : cols) {
-                                    Object val = rm.get(col);
-                                    sb.append("<td>").append(escapeHtml(val == null ? "NULL" : String.valueOf(val))).append("</td>");
-                                }
-                                sb.append("</tr>");
-                            }
-                        }
-                        sb.append("</tbody></table>");
-                    }
-                }
-            }
-            sb.append("</section>");
-        }
-
-        sb.append("</div><div class=\"footer\">稳骥 Pacer 企业级数据库协同分析离线报告（已执行动态数据脱敏）</div></div></body></html>");
-        return sb.toString();
+        return UltimatePlatformSupport.renderNotebookStandaloneHtml(doc, cells);
     }
 
     // =========================================================================
@@ -4335,78 +3814,7 @@ public class UltimatePlatformService {
             List<String> currentColumns,
             Map<String, List<String>> schemaTables,
             Set<String> existingPhysicalKeys) {
-        if (currentTable == null || currentColumns == null || schemaTables == null) {
-            return Collections.emptyList();
-        }
-        String currLower = currentTable.toLowerCase(Locale.ROOT);
-        Set<String> existing = existingPhysicalKeys != null ? existingPhysicalKeys : Collections.emptySet();
-        Map<String, String> tableNameByLower = new LinkedHashMap<>();
-        for (String t : schemaTables.keySet()) {
-            tableNameByLower.put(t.toLowerCase(Locale.ROOT), t);
-        }
-
-        List<ForeignKeyRelation> virtuals = new ArrayList<>();
-
-        // 1. 上游父表推断 (*_id -> parent.id)
-        for (String col : currentColumns) {
-            String cl = col.toLowerCase(Locale.ROOT);
-            if (!cl.endsWith("_id") || cl.length() <= 3) continue;
-            String stem = cl.substring(0, cl.length() - 3);
-            List<String> candidates = List.of(
-                    stem,
-                    stem + "s",
-                    stem + "es",
-                    "t_" + stem,
-                    "t_" + stem + "s",
-                    "sys_" + stem,
-                    "tb_" + stem);
-            for (String cand : candidates) {
-                String matchedTable = tableNameByLower.get(cand);
-                if (matchedTable == null || matchedTable.equalsIgnoreCase(currentTable)) continue;
-                List<String> targetCols = schemaTables.getOrDefault(matchedTable, Collections.emptyList());
-                String pkCol = findColumnIgnoreCase(targetCols, "id");
-                if (pkCol == null) continue;
-                String dedupKey = "PARENT:" + cl + "->" + matchedTable.toLowerCase(Locale.ROOT) + "." + pkCol.toLowerCase(Locale.ROOT);
-                if (!existing.contains(dedupKey)) {
-                    virtuals.add(new ForeignKeyRelation(
-                            "PARENT", "VIRTUAL_FK", "vfk_" + currLower + "_" + cl,
-                            col, matchedTable, pkCol));
-                }
-                break;
-            }
-        }
-
-        // 2. 下游子表推断 (child.<currentSingular>_id -> current.id)
-        String currPk = findColumnIgnoreCase(currentColumns, "id");
-        if (currPk != null) {
-            Set<String> expectedChildCols = new LinkedHashSet<>();
-            String stripped = stripTablePrefix(currLower);
-            expectedChildCols.add(stripped + "_id");
-            if (stripped.endsWith("ies") && stripped.length() > 3) {
-                expectedChildCols.add(stripped.substring(0, stripped.length() - 3) + "y_id");
-            } else if (stripped.endsWith("s") && stripped.length() > 2) {
-                expectedChildCols.add(stripped.substring(0, stripped.length() - 1) + "_id");
-            }
-            expectedChildCols.add(currLower + "_id");
-
-            for (Map.Entry<String, List<String>> entry : schemaTables.entrySet()) {
-                String otherTable = entry.getKey();
-                if (otherTable.equalsIgnoreCase(currentTable)) continue;
-                for (String childCol : entry.getValue()) {
-                    if (expectedChildCols.contains(childCol.toLowerCase(Locale.ROOT))) {
-                        String dedupKey = "CHILD:" + currPk.toLowerCase(Locale.ROOT) + "->"
-                                + otherTable.toLowerCase(Locale.ROOT) + "." + childCol.toLowerCase(Locale.ROOT);
-                        if (!existing.contains(dedupKey)) {
-                            virtuals.add(new ForeignKeyRelation(
-                                    "CHILD", "VIRTUAL_FK", "vfk_" + otherTable.toLowerCase(Locale.ROOT) + "_" + childCol.toLowerCase(Locale.ROOT),
-                                    currPk, otherTable, childCol));
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        return virtuals;
+        return UltimatePlatformSupport.discoverVirtualForeignKeys(currentTable, currentColumns, schemaTables, existingPhysicalKeys);
     }
 
     @SuppressWarnings("unchecked")
@@ -4839,89 +4247,19 @@ public class UltimatePlatformService {
 
     private static String buildSelectWithLimit(SqlDialect dialect, String table, List<String> cols,
                                                String watermarkCol, String orderCol, int limit) {
-        StringBuilder sb = new StringBuilder("SELECT ");
-        for (int i = 0; i < cols.size(); i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(dialect.quoteIdentifier(cols.get(i)));
-        }
-        sb.append(" FROM ").append(dialect.quoteIdentifier(table));
-        if (watermarkCol != null && !watermarkCol.isBlank()) {
-            sb.append(" WHERE ").append(dialect.quoteIdentifier(watermarkCol)).append(" > ?");
-        }
-        if (orderCol != null && !orderCol.isBlank()) {
-            sb.append(" ORDER BY ").append(dialect.quoteIdentifier(orderCol)).append(" ASC");
-        }
-        if (dialect == SqlDialect.ORACLE) {
-            sb.append(" FETCH FIRST ").append(limit).append(" ROWS ONLY");
-        } else {
-            sb.append(" LIMIT ").append(limit);
-        }
-        return sb.toString();
+        return UltimatePlatformSupport.buildSelectWithLimit(dialect, table, cols, watermarkCol, orderCol, limit);
     }
 
     private static String buildRelatedLookupSql(SqlDialect dialect, String table, String col, int limit) {
-        String base = "SELECT * FROM " + dialect.quoteIdentifier(table)
-                + " WHERE " + dialect.quoteIdentifier(col) + " = ?";
-        if (dialect == SqlDialect.ORACLE) {
-            return base + " FETCH FIRST " + limit + " ROWS ONLY";
-        }
-        return base + " LIMIT " + limit;
+        return UltimatePlatformSupport.buildRelatedLookupSql(dialect, table, col, limit);
     }
 
     private static String buildInsertSql(SqlDialect dialect, String table, List<String> cols) {
-        StringBuilder sb = new StringBuilder("INSERT INTO ").append(dialect.quoteIdentifier(table)).append(" (");
-        StringBuilder qs = new StringBuilder();
-        for (int i = 0; i < cols.size(); i++) {
-            if (i > 0) {
-                sb.append(", ");
-                qs.append(", ");
-            }
-            sb.append(dialect.quoteIdentifier(cols.get(i)));
-            qs.append('?');
-        }
-        return sb.append(") VALUES (").append(qs).append(')').toString();
+        return UltimatePlatformSupport.buildInsertSql(dialect, table, cols);
     }
 
     private static String buildUpsertSql(SqlDialect dialect, String table, List<String> cols, List<String> pkCols) {
-        String insert = buildInsertSql(dialect, table, cols);
-        if (pkCols == null || pkCols.isEmpty()) {
-            return insert;
-        }
-        Set<String> pkSet = new HashSet<>();
-        for (String pk : pkCols) pkSet.add(pk.toLowerCase(Locale.ROOT));
-        List<String> updateCols = new ArrayList<>();
-        for (String c : cols) {
-            if (!pkSet.contains(c.toLowerCase(Locale.ROOT))) {
-                updateCols.add(c);
-            }
-        }
-        if (updateCols.isEmpty()) {
-            return insert;
-        }
-        if (dialect == SqlDialect.MYSQL) {
-            StringBuilder sb = new StringBuilder(insert).append(" ON DUPLICATE KEY UPDATE ");
-            for (int i = 0; i < updateCols.size(); i++) {
-                if (i > 0) sb.append(", ");
-                String qc = dialect.quoteIdentifier(updateCols.get(i));
-                sb.append(qc).append(" = VALUES(").append(qc).append(')');
-            }
-            return sb.toString();
-        }
-        if (dialect == SqlDialect.POSTGRES) {
-            StringBuilder sb = new StringBuilder(insert).append(" ON CONFLICT (");
-            for (int i = 0; i < pkCols.size(); i++) {
-                if (i > 0) sb.append(", ");
-                sb.append(dialect.quoteIdentifier(pkCols.get(i)));
-            }
-            sb.append(") DO UPDATE SET ");
-            for (int i = 0; i < updateCols.size(); i++) {
-                if (i > 0) sb.append(", ");
-                String qc = dialect.quoteIdentifier(updateCols.get(i));
-                sb.append(qc).append(" = EXCLUDED.").append(qc);
-            }
-            return sb.toString();
-        }
-        return insert;
+        return UltimatePlatformSupport.buildUpsertSql(dialect, table, cols, pkCols);
     }
 
     private static void bindPreparedParam(PreparedStatement ps, int index, Object value) throws SQLException {
@@ -4939,92 +4277,11 @@ public class UltimatePlatformService {
     }
 
     private static String renderSampleSqlForValidation(String namedSql, List<Map<String, Object>> fieldDefs, SqlDialect dialect) {
-        Map<String, Map<String, Object>> byName = new LinkedHashMap<>();
-        if (fieldDefs != null) {
-            for (Map<String, Object> f : fieldDefs) {
-                String n = str(f.get("name"));
-                if (!n.isEmpty()) byName.put(n, f);
-            }
-        }
-        Map<String, Object> dummyVals = new LinkedHashMap<>();
-        CompiledPreparedSql compiled = compileNamedSqlToPrepared(namedSql);
-        for (String p : compiled.paramNames()) {
-            Map<String, Object> f = byName.get(p);
-            String type = f != null ? str(f.get("type")).toLowerCase(Locale.ROOT) : "string";
-            if ("number".equals(type) || "integer".equals(type) || "decimal".equals(type)) {
-                dummyVals.put(p, 1L);
-            } else if ("date".equals(type)) {
-                dummyVals.put(p, "2026-01-01");
-            } else {
-                dummyVals.put(p, "sample");
-            }
-        }
-        return renderGovernedPatchSql(namedSql, dummyVals, dialect);
+        return UltimatePlatformSupport.renderSampleSqlForValidation(namedSql, fieldDefs, dialect);
     }
 
     private static String renderGovernedPatchSql(String namedSql, Map<String, Object> typedValues, SqlDialect dialect) {
-        StringBuilder out = new StringBuilder(namedSql.length() + 32);
-        int len = namedSql.length();
-        int i = 0;
-        while (i < len) {
-            char c = namedSql.charAt(i);
-            if (c == '-' && i + 1 < len && namedSql.charAt(i + 1) == '-') {
-                int start = i;
-                i += 2;
-                while (i < len && namedSql.charAt(i) != '\n') i++;
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == '#') {
-                int start = i;
-                i++;
-                while (i < len && namedSql.charAt(i) != '\n') i++;
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == '/' && i + 1 < len && namedSql.charAt(i + 1) == '*') {
-                int start = i;
-                i += 2;
-                while (i + 1 < len && !(namedSql.charAt(i) == '*' && namedSql.charAt(i + 1) == '/')) i++;
-                i = Math.min(len, i + 2);
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == '\'' || c == '"' || c == '`') {
-                char q = c;
-                int start = i++;
-                while (i < len) {
-                    char ch = namedSql.charAt(i);
-                    if (ch == '\\' && q != '`' && i + 1 < len) { i += 2; continue; }
-                    if (ch == q) {
-                        if (i + 1 < len && namedSql.charAt(i + 1) == q) { i += 2; continue; }
-                        i++;
-                        break;
-                    }
-                    i++;
-                }
-                out.append(namedSql, start, i);
-                continue;
-            }
-            if (c == ':' && i + 1 < len && namedSql.charAt(i + 1) == ':') {
-                out.append("::");
-                i += 2;
-                continue;
-            }
-            if (c == ':' && i + 1 < len && isParamStartChar(namedSql.charAt(i + 1))) {
-                int start = i + 1;
-                int end = start + 1;
-                while (end < len && isParamPartChar(namedSql.charAt(end))) end++;
-                String pName = namedSql.substring(start, end);
-                Object v = typedValues.get(pName);
-                out.append(SqlLiteral.of(v, dialect));
-                i = end;
-                continue;
-            }
-            out.append(c);
-            i++;
-        }
-        return out.toString();
+        return UltimatePlatformSupport.renderGovernedPatchSql(namedSql, typedValues, dialect);
     }
 
     private List<Map<String, Object>> normalizeCardFormFields(Object rawFields, List<String> paramNames) {
@@ -5077,184 +4334,25 @@ public class UltimatePlatformService {
     }
 
     private static Map<String, Object> buildChartSeries(List<String> columns, List<Map<String, Object>> rows, String chartType) {
-        Map<String, Object> chart = new LinkedHashMap<>();
-        chart.put("chartType", normalizeChartType(chartType));
-        if (columns == null || columns.isEmpty() || rows == null || rows.isEmpty()) {
-            chart.put("categories", Collections.emptyList());
-            chart.put("series", Collections.emptyList());
-            return chart;
-        }
-        String labelCol = columns.get(0);
-        List<String> numericCols = new ArrayList<>();
-        for (int c = 0; c < columns.size(); c++) {
-            String col = columns.get(c);
-            if (c == 0 && columns.size() > 1) continue;
-            boolean looksNumeric = false;
-            for (int r = 0; r < Math.min(10, rows.size()); r++) {
-                Object v = rows.get(r).get(col);
-                if (v != null && NUMBER_LITERAL_PATTERN.matcher(String.valueOf(v).trim()).matches()) {
-                    looksNumeric = true;
-                    break;
-                }
-            }
-            if (looksNumeric) {
-                numericCols.add(col);
-            }
-        }
-
-        List<String> categories = new ArrayList<>();
-        int cap = Math.min(50, rows.size());
-        for (int r = 0; r < cap; r++) {
-            Object lv = rows.get(r).get(labelCol);
-            categories.add(lv == null ? "" : String.valueOf(lv));
-        }
-
-        List<Map<String, Object>> series = new ArrayList<>();
-        for (String numCol : numericCols) {
-            List<Double> values = new ArrayList<>(cap);
-            for (int r = 0; r < cap; r++) {
-                Object v = rows.get(r).get(numCol);
-                double d = 0.0d;
-                if (v != null) {
-                    try { d = Double.parseDouble(String.valueOf(v).trim()); } catch (Exception ignored) {}
-                }
-                values.add(d);
-            }
-            Map<String, Object> s = new LinkedHashMap<>();
-            s.put("name", numCol);
-            s.put("data", values);
-            series.add(s);
-        }
-
-        chart.put("labelColumn", labelCol);
-        chart.put("categories", categories);
-        chart.put("series", series);
-        return chart;
+        return UltimatePlatformSupport.buildChartSeries(columns, rows, chartType);
     }
 
     private static String buildReportMarkdownSummary(ScheduledReportSubscription sub, MaskedQueryExecution exec) {
-        StringBuilder md = new StringBuilder();
-        md.append("### ").append(sub.getTitle()).append("\n")
-                .append("> **目标库**：`").append(sub.getDbName()).append("`\n")
-                .append("> **统计行数**：").append(exec.rows().size()).append(" 行")
-                .append("（脱敏字段 ").append(exec.maskedColumns().size()).append(" 个，耗时 ")
-                .append(exec.durationMs()).append(" ms）\n\n");
-        if (!exec.columns().isEmpty() && !exec.rows().isEmpty()) {
-            md.append("| ").append(String.join(" | ", exec.columns())).append(" |\n");
-            md.append("| ").append(String.join(" | ", Collections.nCopies(exec.columns().size(), "---"))).append(" |\n");
-            int previewCount = Math.min(10, exec.rows().size());
-            for (int r = 0; r < previewCount; r++) {
-                Map<String, Object> row = exec.rows().get(r);
-                List<String> vals = new ArrayList<>(exec.columns().size());
-                for (String col : exec.columns()) {
-                    Object v = row.get(col);
-                    vals.add(v == null ? "NULL" : String.valueOf(v).replace("|", "\\|").replace("\n", " "));
-                }
-                md.append("| ").append(String.join(" | ", vals)).append(" |\n");
-            }
-        }
-        return md.toString();
+        return UltimatePlatformSupport.renderReportMarkdown(
+                sub.getTitle(), sub.getDbName(), exec.columns(), exec.rows(),
+                exec.maskedColumns().size(), exec.durationMs());
     }
 
     private static String renderCsv(List<String> columns, List<Map<String, Object>> rows) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < columns.size(); i++) {
-            if (i > 0) sb.append(',');
-            sb.append(csvEscape(columns.get(i)));
-        }
-        sb.append('\n');
-        for (Map<String, Object> row : rows) {
-            for (int i = 0; i < columns.size(); i++) {
-                if (i > 0) sb.append(',');
-                Object v = row.get(columns.get(i));
-                sb.append(csvEscape(v == null ? "" : String.valueOf(v)));
-            }
-            sb.append('\n');
-        }
-        return sb.toString();
-    }
-
-    private static String csvEscape(String val) {
-        if (val == null) return "";
-        String safe = val;
-        if (safe.startsWith("=") || safe.startsWith("+") || safe.startsWith("-") || safe.startsWith("@")) {
-            safe = "'" + safe;
-        }
-        if (safe.contains(",") || safe.contains("\"") || safe.contains("\n") || safe.contains("\r")) {
-            return "\"" + safe.replace("\"", "\"\"") + "\"";
-        }
-        return safe;
+        return UltimatePlatformSupport.renderCsv(columns, rows);
     }
 
     private String buildChannelWebhookPayload(String channel, String title, String markdown) throws Exception {
-        return switch (channel) {
-            case "FEISHU" -> objectMapper.writeValueAsString(Map.of(
-                    "msg_type", "interactive",
-                    "card", Map.of(
-                            "header", Map.of("title", Map.of("tag", "plain_text", "content", title), "template", "blue"),
-                            "elements", List.of(Map.of("tag", "markdown", "content", markdown))
-                    )
-            ));
-            case "DINGTALK" -> objectMapper.writeValueAsString(Map.of(
-                    "msgtype", "markdown",
-                    "markdown", Map.of("title", title, "text", markdown)
-            ));
-            case "WECOM" -> objectMapper.writeValueAsString(Map.of(
-                    "msgtype", "markdown",
-                    "markdown", Map.of("content", markdown)
-            ));
-            default -> objectMapper.writeValueAsString(Map.of(
-                    "event", "SCHEDULED_REPORT",
-                    "title", title,
-                    "content", markdown,
-                    "timestamp", clock.millis()
-            ));
-        };
-    }
-
-    private static int defaultPostJson(String targetUrl, String jsonPayload) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(targetUrl).openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setRequestMethod("POST");
-        conn.setDoOutput(true);
-        conn.setConnectTimeout(3000);
-        conn.setReadTimeout(5000);
-        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-        try (OutputStream os = conn.getOutputStream()) {
-            os.write(jsonPayload.getBytes(StandardCharsets.UTF_8));
-        }
-        int code = conn.getResponseCode();
-        try (InputStream is = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()) {
-            if (is != null) {
-                ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] buf = new byte[512];
-                int n = is.read(buf);
-                if (n > 0) bos.write(buf, 0, n);
-            }
-        } catch (Exception ignored) {
-        } finally {
-            conn.disconnect();
-        }
-        return code;
+        return UltimatePlatformSupport.buildChannelWebhookPayload(objectMapper, channel, title, markdown, clock.millis());
     }
 
     private static String computeMaskedRowsDigest(List<String> cols, List<Map<String, Object>> rows) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(String.join("|", cols).getBytes(StandardCharsets.UTF_8));
-            md.update((byte) '\n');
-            for (Map<String, Object> row : rows) {
-                for (int i = 0; i < cols.size(); i++) {
-                    if (i > 0) md.update((byte) '|');
-                    Object v = row.get(cols.get(i));
-                    md.update((v == null ? "<NULL>" : String.valueOf(v)).getBytes(StandardCharsets.UTF_8));
-                }
-                md.update((byte) '\n');
-            }
-            return toHex(md.digest());
-        } catch (Exception e) {
-            return "";
-        }
+        return UltimatePlatformSupport.computeMaskedRowsDigest(cols, rows);
     }
 
     private Map<String, DataMaskingRule> indexMaskRulesForTable(List<DataMaskingRule> rules, String dbName, String table) {
@@ -5852,12 +4950,7 @@ public class UltimatePlatformService {
     }
 
     public static String escapeHtml(String s) {
-        if (s == null) return "";
-        return s.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\"", "&quot;")
-                .replace("'", "&#39;");
+        return UltimatePlatformSupport.escapeHtml(s);
     }
 
     private static String nz(String s) {

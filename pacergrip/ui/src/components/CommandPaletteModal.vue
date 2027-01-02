@@ -108,7 +108,20 @@ const POLYPHONIC_INITIALS: Record<string, string> = {
   板: 'b',
   命: 'm',
   令: 'l',
+  片: 'p',
+  沙: 's',
+  盒: 'h',
+  幂: 'm',
 };
+
+export const OMNI_V01028_COMMAND_IDS = [
+  'competitor-migration',
+  'visual-modify-table',
+  'interactive-data-dict',
+  'cross-db-data-sync',
+  'logical-shard-query',
+  'sql-unit-test-sarif',
+] as const;
 
 function charToPinyinInitial(ch: string): string {
   if (/[A-Za-z0-9]/.test(ch)) return ch.toLowerCase();

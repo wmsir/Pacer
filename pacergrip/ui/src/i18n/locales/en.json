@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s Port-Forward & SSH ProxyJump Manager",
     "plDebuggerSetValue": "Edit Variable Value (Set Value)",
     "streamingRollingBackupTitle": "Constant-Memory Rolling-Volume Streaming Backup",
-    "systemTrayResidencyTitle": "OS System Tray Residency"
+    "systemTrayResidencyTitle": "OS System Tray Residency",
+    "competitorMigrationTitle": "One-Click Client Connection Migration",
+    "visualModifyTableTitle": "Visual Table Structure Designer ({mod}+F6)",
+    "dataDictionaryTitle": "Interactive Database Data Dictionary",
+    "dataSyncReconcilerTitle": "Cross-Database Data Sync, Shards & SQL Unit Tests",
+    "recordFormViewTitle": "Single-Record Form Editor & Upsert Wizard",
+    "gridTotalsFooterTitle": "Sticky Totals & Safe Virtual Formula Columns",
+    "spatialLayerInspectorTitle": "Interactive Spatial GIS Layer Inspector",
+    "directFileQueryAction": "Query Local Data File Directly",
+    "postfixCompletionHint": "Postfix SQL Template Expansion",
+    "paramProfilesLabel": "Named Parameter Profiles",
+    "logicalShardQueryTitle": "Logical Shard Broadcast Query",
+    "sqlUnitTestSarifTitle": "Transactional SQL Unit Tests & SARIF Report"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functions / Procedures / Triggers",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port-Forward & SSH ProxyJump Manager",
     "行内 AI 改写": "Inline AI Rewrite",
     "恒定内存滚动分卷流式备份": "Constant-Memory Rolling-Volume Streaming Backup",
-    "系统托盘常驻": "OS System Tray Residency"
+    "系统托盘常驻": "OS System Tray Residency",
+    "竞品连接一键迁移": "Migrate Client Connections",
+    "设计/修改表结构": "Design / Modify Table Structure",
+    "生成数据字典": "Generate Data Dictionary",
+    "直查数据文件": "Query Local Data File",
+    "跨库数据同步与分片工作台": "Cross-DB Sync & Shards Studio",
+    "单记录表单": "Record Form",
+    "汇总与公式": "Totals & Formulas",
+    "空间图层": "GIS Layer",
+    "参数方案": "Parameter Profiles",
+    "逻辑分片直查": "Logical Shard Query"
   }
 }

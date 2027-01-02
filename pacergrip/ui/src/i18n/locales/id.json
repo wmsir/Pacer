@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "Pengelola K8s Port-Forward & SSH ProxyJump",
     "plDebuggerSetValue": "Ubah Nilai Variabel (Set Value)",
     "streamingRollingBackupTitle": "Pencadangan Streaming Volume Bergulir Hemat Memori",
-    "systemTrayResidencyTitle": "Mode Latar Belakang Baki Sistem"
+    "systemTrayResidencyTitle": "Mode Latar Belakang Baki Sistem",
+    "competitorMigrationTitle": "Migrasi Koneksi Klien Sekali Klik",
+    "visualModifyTableTitle": "Perancang Struktur Tabel Visual ({mod}+F6)",
+    "dataDictionaryTitle": "Kamus Data Basis Data Interaktif",
+    "dataSyncReconcilerTitle": "Sinkronisasi Lintas DB, Kueri Shard & Uji Unit SQL",
+    "recordFormViewTitle": "Editor Formulir Rekaman Tunggal & Wizard Upsert",
+    "gridTotalsFooterTitle": "Baris Total & Kolom Rumus Virtual Aman",
+    "spatialLayerInspectorTitle": "Inspektur Lapisan Spasial GIS Interaktif",
+    "directFileQueryAction": "Kueri Langsung Berkas Data Lokal",
+    "postfixCompletionHint": "Ekspansi Templat SQL Postfix",
+    "paramProfilesLabel": "Profil Parameter Bernama",
+    "logicalShardQueryTitle": "Kueri Siaran Shard Logis",
+    "sqlUnitTestSarifTitle": "Uji Unit SQL Transaksional & Laporan SARIF"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Fungsi / Prosedur / Pemicu",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "Pengelola K8s Port-Forward & SSH ProxyJump",
     "行内 AI 改写": "Tulis Ulang AI Sebaris",
     "恒定内存滚动分卷流式备份": "Pencadangan Streaming Volume Bergulir Hemat Memori",
-    "系统托盘常驻": "Mode Latar Belakang Baki Sistem"
+    "系统托盘常驻": "Mode Latar Belakang Baki Sistem",
+    "竞品连接一键迁移": "Migrasi Koneksi Klien Sekali Klik",
+    "设计/修改表结构": "Perancang Struktur Tabel Visual",
+    "生成数据字典": "Kamus Data Basis Data Interaktif",
+    "直查数据文件": "Kueri Langsung Berkas Data Lokal",
+    "跨库数据同步与分片工作台": "Sinkronisasi Lintas DB, Kueri Shard & Uji Unit SQL",
+    "单记录表单": "Editor Formulir Rekaman Tunggal & Wizard Upsert",
+    "汇总与公式": "Baris Total & Kolom Rumus Virtual Aman",
+    "空间图层": "Inspektur Lapisan Spasial GIS Interaktif",
+    "参数方案": "Profil Parameter Bernama",
+    "逻辑分片直查": "Kueri Siaran Shard Logis"
   }
 }

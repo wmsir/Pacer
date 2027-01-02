@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "Gestionnaire K8s Port-Forward et SSH ProxyJump",
     "plDebuggerSetValue": "Modifier la variable (Set Value)",
     "streamingRollingBackupTitle": "Sauvegarde en flux à volumes glissants",
-    "systemTrayResidencyTitle": "Résidence dans la zone de notification"
+    "systemTrayResidencyTitle": "Résidence dans la zone de notification",
+    "competitorMigrationTitle": "Migration des connexions en un clic",
+    "visualModifyTableTitle": "Concepteur visuel de structure de table ({mod}+F6)",
+    "dataDictionaryTitle": "Dictionnaire de données interactif",
+    "dataSyncReconcilerTitle": "Synchronisation inter-bases, Shards et tests SQL",
+    "recordFormViewTitle": "Formulaire d'enregistrement et assistant Upsert",
+    "gridTotalsFooterTitle": "Barre de totaux et colonnes de formules virtuelles",
+    "spatialLayerInspectorTitle": "Inspecteur de couches spatiales SIG",
+    "directFileQueryAction": "Interroger directement le fichier de données local",
+    "postfixCompletionHint": "Expansion de modèle SQL postfixé",
+    "paramProfilesLabel": "Profils de paramètres nommés",
+    "logicalShardQueryTitle": "Requête diffusée sur partitions logiques",
+    "sqlUnitTestSarifTitle": "Tests unitaires SQL transactionnels et rapport SARIF"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Fonctions / Procédures / Déclencheurs",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "Gestionnaire K8s Port-Forward et SSH ProxyJump",
     "行内 AI 改写": "Réécriture IA en ligne",
     "恒定内存滚动分卷流式备份": "Sauvegarde en flux à volumes glissants",
-    "系统托盘常驻": "Résidence dans la zone de notification"
+    "系统托盘常驻": "Résidence dans la zone de notification",
+    "竞品连接一键迁移": "Migration des connexions en un clic",
+    "设计/修改表结构": "Concepteur visuel de structure de table",
+    "生成数据字典": "Dictionnaire de données interactif",
+    "直查数据文件": "Interroger directement le fichier de données local",
+    "跨库数据同步与分片工作台": "Synchronisation inter-bases, Shards et tests SQL",
+    "单记录表单": "Formulaire d'enregistrement et assistant Upsert",
+    "汇总与公式": "Barre de totaux et colonnes de formules virtuelles",
+    "空间图层": "Inspecteur de couches spatiales SIG",
+    "参数方案": "Profils de paramètres nommés",
+    "逻辑分片直查": "Requête diffusée sur partitions logiques"
   }
 }

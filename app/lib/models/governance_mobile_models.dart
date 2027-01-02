@@ -2117,6 +2117,851 @@ class MobilePushTestResult {
   }
 }
 
+// ============================================================================
+// P9 Omni 移动值班与治理增强模型：ASH 等待事件研判、逻辑分片波次控制、核心数据服务看板
+// ============================================================================
+
+/// ASH（活跃会话历史）单时间桶分类统计
+class AshWaitBucket {
+  static const List<String> canonicalCategories = [
+    'CPU',
+    'IO',
+    'LOCK',
+    'NETWORK',
+    'COMMIT',
+  ];
+
+  final String bucketLabel;
+  final int cpuCount;
+  final int ioCount;
+  final int lockCount;
+  final int networkCount;
+  final int commitCount;
+  final int otherCount;
+
+  const AshWaitBucket({
+    required this.bucketLabel,
+    this.cpuCount = 0,
+    this.ioCount = 0,
+    this.lockCount = 0,
+    this.networkCount = 0,
+    this.commitCount = 0,
+    this.otherCount = 0,
+  });
+
+  int get totalSessions =>
+      cpuCount + ioCount + lockCount + networkCount + commitCount + otherCount;
+
+  int countOf(String category) {
+    switch (category.trim().toUpperCase()) {
+      case 'CPU':
+        return cpuCount;
+      case 'IO':
+        return ioCount;
+      case 'LOCK':
+        return lockCount;
+      case 'NETWORK':
+        return networkCount;
+      case 'COMMIT':
+        return commitCount;
+      default:
+        return otherCount;
+    }
+  }
+
+  factory AshWaitBucket.fromJson(Map<String, dynamic> json) {
+    final nested = _parseJsonMap(
+      json['categories'] ?? json['counts'] ?? json['breakdown'],
+    );
+    int pick(String upper, String lower, String camel) {
+      final raw = json[upper] ??
+          json[lower] ??
+          json[camel] ??
+          nested[upper] ??
+          nested[lower] ??
+          nested[camel];
+      return _parseInt(raw);
+    }
+
+    return AshWaitBucket(
+      bucketLabel: (json['bucketTime'] ??
+              json['bucketLabel'] ??
+              json['timestamp'] ??
+              json['time'] ??
+              json['label'] ??
+              '')
+          .toString(),
+      cpuCount: pick('CPU', 'cpu', 'cpuCount'),
+      ioCount: pick('IO', 'io', 'ioCount'),
+      lockCount: pick('LOCK', 'lock', 'lockCount'),
+      networkCount: pick('NETWORK', 'network', 'networkCount'),
+      commitCount: pick('COMMIT', 'commit', 'commitCount'),
+      otherCount: pick('OTHER', 'other', 'otherCount'),
+    );
+  }
+}
+
+/// ASH 根阻塞源会话快速研判项
+class AshBlockerSessionItem {
+  final String sessionId;
+  final String dbName;
+  final String waitCategory;
+  final String waitEvent;
+  final int blockedCount;
+  final int waitSeconds;
+  final String sqlFingerprint;
+  final String sampleSql;
+  final String userOrHost;
+
+  const AshBlockerSessionItem({
+    required this.sessionId,
+    this.dbName = '',
+    this.waitCategory = 'LOCK',
+    this.waitEvent = '',
+    this.blockedCount = 1,
+    this.waitSeconds = 0,
+    this.sqlFingerprint = '',
+    this.sampleSql = '',
+    this.userOrHost = '',
+  });
+
+  int? get numericSessionId {
+    final direct = int.tryParse(sessionId.trim());
+    if (direct != null) return direct;
+    final digits = sessionId.replaceAll(RegExp(r'[^0-9]'), '');
+    return digits.isEmpty ? null : int.tryParse(digits);
+  }
+
+  factory AshBlockerSessionItem.fromJson(Map<String, dynamic> json) {
+    final sid = (json['blockingSessionId'] ??
+            json['blockerSessionId'] ??
+            json['rootBlockerId'] ??
+            json['sessionId'] ??
+            json['pid'] ??
+            json['id'] ??
+            '')
+        .toString()
+        .trim();
+    return AshBlockerSessionItem(
+      sessionId: sid,
+      dbName: (json['dbName'] ?? json['db_name'] ?? json['database'] ?? '')
+          .toString(),
+      waitCategory:
+          (json['waitCategory'] ?? json['wait_category'] ?? json['category'] ?? 'LOCK')
+              .toString()
+              .toUpperCase(),
+      waitEvent:
+          (json['waitEvent'] ?? json['wait_event'] ?? json['event'] ?? 'row_lock_wait')
+              .toString(),
+      blockedCount: _parseInt(
+        json['blockedCount'] ??
+            json['blockedSessions'] ??
+            json['victimCount'] ??
+            json['activeSessions'] ??
+            json['count'],
+        fallback: 1,
+      ),
+      waitSeconds: _parseInt(
+        json['waitSeconds'] ??
+            json['durationSec'] ??
+            json['timeSeconds'] ??
+            json['elapsedSec'],
+      ),
+      sqlFingerprint: (json['sqlFingerprint'] ??
+              json['sql_fingerprint'] ??
+              json['fingerprint'] ??
+              '')
+          .toString(),
+      sampleSql: (json['sampleSql'] ??
+              json['sample_sql'] ??
+              json['sqlText'] ??
+              json['sql'] ??
+              '')
+          .toString(),
+      userOrHost: (json['user'] ?? json['username'] ?? json['host'] ?? '')
+          .toString(),
+    );
+  }
+}
+
+/// ASH 活跃会话等待时间轴与阻塞源快照（/api/v1/omni-gov/ash/timeline & /ash/sample）
+class AshTimelineSnapshot {
+  final int instanceId;
+  final int windowMinutes;
+  final Map<String, int> categoryTotals;
+  final List<AshWaitBucket> buckets;
+  final List<AshBlockerSessionItem> topBlockers;
+  final List<String> topSqlFingerprints;
+  final DateTime? sampledAt;
+
+  const AshTimelineSnapshot({
+    required this.instanceId,
+    this.windowMinutes = 30,
+    this.categoryTotals = const {},
+    this.buckets = const [],
+    this.topBlockers = const [],
+    this.topSqlFingerprints = const [],
+    this.sampledAt,
+  });
+
+  int countForCategory(String category) =>
+      categoryTotals[category.trim().toUpperCase()] ?? 0;
+
+  int get totalWaitEvents {
+    var sum = 0;
+    for (final v in categoryTotals.values) {
+      sum += v;
+    }
+    return sum;
+  }
+
+  double shareOfCategory(String category) {
+    final total = totalWaitEvents;
+    if (total <= 0) return 0;
+    return countForCategory(category) / total;
+  }
+
+  String get dominantCategory {
+    var bestCat = 'CPU';
+    var bestCount = -1;
+    for (final cat in [...AshWaitBucket.canonicalCategories, 'OTHER']) {
+      final c = countForCategory(cat);
+      if (c > bestCount) {
+        bestCount = c;
+        bestCat = cat;
+      }
+    }
+    return bestCount <= 0 ? 'IDLE' : bestCat;
+  }
+
+  factory AshTimelineSnapshot.fromJson(
+    Map<String, dynamic> json, {
+    int fallbackInstanceId = 0,
+  }) {
+    final instId = _parseInt(json['instanceId'] ?? json['instance_id'],
+        fallback: fallbackInstanceId);
+    final rawBuckets = json['buckets'] ??
+        json['timeBuckets'] ??
+        json['timeline'] ??
+        json['series'];
+    final buckets = <AshWaitBucket>[];
+    if (rawBuckets is List) {
+      for (final b in rawBuckets) {
+        if (b is Map) {
+          buckets.add(AshWaitBucket.fromJson(Map<String, dynamic>.from(b)));
+        }
+      }
+    }
+
+    final totals = <String, int>{
+      'CPU': 0,
+      'IO': 0,
+      'LOCK': 0,
+      'NETWORK': 0,
+      'COMMIT': 0,
+      'OTHER': 0,
+    };
+
+    final rawTotals = _parseJsonMap(
+      json['categoryTotals'] ??
+          json['categoryCounts'] ??
+          json['categorySummary'] ??
+          json['totals'] ??
+          json['categories'],
+    );
+    if (rawTotals.isNotEmpty) {
+      rawTotals.forEach((k, v) {
+        final norm = k.trim().toUpperCase();
+        final key = totals.containsKey(norm) ? norm : 'OTHER';
+        totals[key] = (totals[key] ?? 0) + _parseInt(v);
+      });
+    } else if (buckets.isNotEmpty) {
+      for (final b in buckets) {
+        totals['CPU'] = (totals['CPU'] ?? 0) + b.cpuCount;
+        totals['IO'] = (totals['IO'] ?? 0) + b.ioCount;
+        totals['LOCK'] = (totals['LOCK'] ?? 0) + b.lockCount;
+        totals['NETWORK'] = (totals['NETWORK'] ?? 0) + b.networkCount;
+        totals['COMMIT'] = (totals['COMMIT'] ?? 0) + b.commitCount;
+        totals['OTHER'] = (totals['OTHER'] ?? 0) + b.otherCount;
+      }
+    }
+
+    final rawSamples = json['samples'] ?? json['items'] ?? json['records'];
+    if (totals.values.every((v) => v == 0) && rawSamples is List) {
+      for (final s in rawSamples) {
+        if (s is Map) {
+          final cat =
+              (s['waitCategory'] ?? s['wait_category'] ?? 'OTHER')
+                  .toString()
+                  .trim()
+                  .toUpperCase();
+          final key = totals.containsKey(cat) ? cat : 'OTHER';
+          final cnt = _parseInt(
+            s['activeSessions'] ?? s['active_sessions'] ?? s['count'],
+            fallback: 1,
+          );
+          totals[key] = (totals[key] ?? 0) + cnt;
+        }
+      }
+    }
+
+    final rawBlockers = json['rootBlockers'] ??
+        json['topBlockers'] ??
+        json['blockers'] ??
+        json['blockingSessions'];
+    final blockers = <AshBlockerSessionItem>[];
+    if (rawBlockers is List) {
+      for (final item in rawBlockers) {
+        if (item is Map) {
+          final parsed =
+              AshBlockerSessionItem.fromJson(Map<String, dynamic>.from(item));
+          if (parsed.sessionId.isNotEmpty) {
+            blockers.add(parsed);
+          }
+        }
+      }
+    } else if (rawSamples is List) {
+      for (final s in rawSamples) {
+        if (s is Map) {
+          final blockerId =
+              (s['blockingSessionId'] ?? s['blocking_session_id'] ?? '')
+                  .toString()
+                  .trim();
+          if (blockerId.isNotEmpty) {
+            blockers.add(
+              AshBlockerSessionItem.fromJson(Map<String, dynamic>.from(s)),
+            );
+          }
+        }
+      }
+    }
+
+    final rawTopSql = json['topSqlFingerprints'] ??
+        json['topFingerprints'] ??
+        json['topSql'];
+    final fingerprints = <String>[];
+    if (rawTopSql is List) {
+      for (final entry in rawTopSql) {
+        if (entry is String && entry.trim().isNotEmpty) {
+          fingerprints.add(entry.trim());
+        } else if (entry is Map) {
+          final fp = (entry['sqlFingerprint'] ??
+                  entry['fingerprint'] ??
+                  entry['sampleSql'] ??
+                  entry['sql'] ??
+                  '')
+              .toString()
+              .trim();
+          if (fp.isNotEmpty) fingerprints.add(fp);
+        }
+      }
+    }
+
+    return AshTimelineSnapshot(
+      instanceId: instId,
+      windowMinutes: _parseInt(json['minutes'] ?? json['windowMinutes'], fallback: 30),
+      categoryTotals: totals,
+      buckets: buckets,
+      topBlockers: blockers,
+      topSqlFingerprints: fingerprints,
+      sampledAt: parseFlexibleDateTime(
+        json['sampledAt'] ?? json['sampled_at'] ?? json['generatedAt'],
+      ),
+    );
+  }
+}
+
+/// 逻辑分片组内的单个物理分片节点健康态
+class LogicalShardNodeItem {
+  final String shardId;
+  final int instanceId;
+  final String dbName;
+  final String physicalTablePattern;
+  final String status;
+
+  const LogicalShardNodeItem({
+    required this.shardId,
+    this.instanceId = 0,
+    this.dbName = '',
+    this.physicalTablePattern = '',
+    this.status = 'ONLINE',
+  });
+
+  bool get isHealthy {
+    final norm = status.trim().toUpperCase();
+    return norm == 'ONLINE' ||
+        norm == 'HEALTHY' ||
+        norm == 'READY' ||
+        norm == 'COMPLETED' ||
+        norm == 'OK';
+  }
+
+  factory LogicalShardNodeItem.fromJson(Map<String, dynamic> json, int index) {
+    return LogicalShardNodeItem(
+      shardId: (json['shardId'] ??
+              json['shard_id'] ??
+              json['code'] ??
+              'shard_${index.toString().padLeft(2, '0')}')
+          .toString(),
+      instanceId: _parseInt(json['instanceId'] ?? json['instance_id']),
+      dbName: (json['dbName'] ?? json['db_name'] ?? '').toString(),
+      physicalTablePattern: (json['physicalTablePattern'] ??
+              json['physical_table_pattern'] ??
+              json['tableName'] ??
+              '')
+          .toString(),
+      status: (json['status'] ?? json['health'] ?? 'ONLINE')
+          .toString()
+          .toUpperCase(),
+    );
+  }
+}
+
+/// 多分片灰度金丝雀波次发布状态
+class ShardRolloutWaveState {
+  final String status;
+  final String currentStage;
+  final int completedShards;
+  final int totalShards;
+  final int grayPct;
+  final String ddlSql;
+  final String message;
+
+  const ShardRolloutWaveState({
+    this.status = 'IDLE',
+    this.currentStage = 'STAGE_1_CANARY',
+    this.completedShards = 0,
+    this.totalShards = 0,
+    this.grayPct = 25,
+    this.ddlSql = '',
+    this.message = '',
+  });
+
+  String get normalizedStatus => status.trim().toUpperCase();
+
+  bool get isRunning =>
+      normalizedStatus == 'RUNNING' ||
+      normalizedStatus == 'CANARY' ||
+      normalizedStatus == 'GRAY' ||
+      normalizedStatus == 'IN_PROGRESS' ||
+      normalizedStatus == 'RESUMED';
+
+  bool get isPaused => normalizedStatus == 'PAUSED';
+  bool get isAborted =>
+      normalizedStatus == 'ABORTED' || normalizedStatus == 'HALTED';
+  bool get isCompleted =>
+      normalizedStatus == 'COMPLETED' || normalizedStatus == 'SUCCEEDED';
+
+  double get progressRatio {
+    if (totalShards <= 0) return isCompleted ? 1.0 : 0.0;
+    return (completedShards / totalShards).clamp(0.0, 1.0);
+  }
+
+  factory ShardRolloutWaveState.fromJson(Map<String, dynamic> json) {
+    return ShardRolloutWaveState(
+      status: (json['status'] ??
+              json['rolloutStatus'] ??
+              json['lastRolloutStatus'] ??
+              'IDLE')
+          .toString()
+          .toUpperCase(),
+      currentStage: (json['currentStage'] ??
+              json['stage'] ??
+              json['waveStage'] ??
+              'STAGE_1_CANARY')
+          .toString(),
+      completedShards: _parseInt(
+        json['completedShards'] ??
+            json['succeededShards'] ??
+            json['executedShards'],
+      ),
+      totalShards: _parseInt(json['totalShards'] ?? json['shardCount']),
+      grayPct: _parseInt(json['grayPct'], fallback: 25),
+      ddlSql: (json['ddlSql'] ?? json['sql'] ?? '').toString(),
+      message: (json['message'] ?? json['summary'] ?? '').toString(),
+    );
+  }
+}
+
+/// 逻辑分片组及金丝雀发布波次信息（/api/v1/omni-gov/shards/groups）
+class LogicalShardGroupItem {
+  final int id;
+  final String groupCode;
+  final String title;
+  final String logicalTablePattern;
+  final String shardKeyColumn;
+  final String routingStrategy;
+  final List<LogicalShardNodeItem> shards;
+  final bool enabled;
+  final String lastRolloutStatus;
+  final ShardRolloutWaveState? rolloutWave;
+
+  const LogicalShardGroupItem({
+    required this.id,
+    required this.groupCode,
+    required this.title,
+    this.logicalTablePattern = '',
+    this.shardKeyColumn = '',
+    this.routingStrategy = 'HASH_MOD',
+    this.shards = const [],
+    this.enabled = true,
+    this.lastRolloutStatus = 'IDLE',
+    this.rolloutWave,
+  });
+
+  int get shardCount =>
+      shards.isNotEmpty ? shards.length : (rolloutWave?.totalShards ?? 0);
+
+  int get healthyShardCount => shards.isNotEmpty
+      ? shards.where((s) => s.isHealthy).length
+      : shardCount;
+
+  bool get isAllShardsHealthy => healthyShardCount >= shardCount;
+
+  String get effectiveWaveStatus {
+    if (rolloutWave != null && rolloutWave!.normalizedStatus.isNotEmpty) {
+      return rolloutWave!.normalizedStatus;
+    }
+    return lastRolloutStatus.trim().isEmpty
+        ? 'IDLE'
+        : lastRolloutStatus.trim().toUpperCase();
+  }
+
+  LogicalShardGroupItem copyWithWaveResult(ShardWaveControlResult res) {
+    final nextStatus = res.status.isNotEmpty ? res.status : res.action;
+    final nextWave = res.waveState ??
+        ShardRolloutWaveState(
+          status: nextStatus,
+          currentStage: rolloutWave?.currentStage ?? 'STAGE_1_CANARY',
+          completedShards: rolloutWave?.completedShards ?? 0,
+          totalShards:
+              rolloutWave?.totalShards ?? (shards.isNotEmpty ? shards.length : 0),
+          grayPct: rolloutWave?.grayPct ?? 25,
+          ddlSql: rolloutWave?.ddlSql ?? '',
+          message: res.message,
+        );
+    return LogicalShardGroupItem(
+      id: id,
+      groupCode: groupCode,
+      title: title,
+      logicalTablePattern: logicalTablePattern,
+      shardKeyColumn: shardKeyColumn,
+      routingStrategy: routingStrategy,
+      shards: shards,
+      enabled: enabled,
+      lastRolloutStatus: nextStatus,
+      rolloutWave: nextWave,
+    );
+  }
+
+  factory LogicalShardGroupItem.fromJson(Map<String, dynamic> json) {
+    final rawTopology = json['shards'] ??
+        json['shardTopology'] ??
+        json['shardTopologyJson'] ??
+        json['shard_topology_json'];
+    dynamic decodedTopo = rawTopology;
+    if (rawTopology is String && rawTopology.trim().isNotEmpty) {
+      try {
+        decodedTopo = jsonDecode(rawTopology.trim());
+      } catch (_) {
+        decodedTopo = const [];
+      }
+    }
+    final shardList = <LogicalShardNodeItem>[];
+    if (decodedTopo is List) {
+      for (var i = 0; i < decodedTopo.length; i++) {
+        final entry = decodedTopo[i];
+        if (entry is Map) {
+          shardList.add(
+            LogicalShardNodeItem.fromJson(Map<String, dynamic>.from(entry), i),
+          );
+        }
+      }
+    } else if (decodedTopo is Map && decodedTopo['shards'] is List) {
+      final inner = decodedTopo['shards'] as List;
+      for (var i = 0; i < inner.length; i++) {
+        final entry = inner[i];
+        if (entry is Map) {
+          shardList.add(
+            LogicalShardNodeItem.fromJson(Map<String, dynamic>.from(entry), i),
+          );
+        }
+      }
+    }
+
+    final rawRollout = json['rollout'] ??
+        json['wave'] ??
+        json['lastRollout'] ??
+        json['lastRolloutJson'] ??
+        json['last_rollout_json'];
+    final rolloutMap = _parseJsonMap(rawRollout);
+    final rolloutStatus = (json['lastRolloutStatus'] ??
+            json['last_rollout_status'] ??
+            json['rolloutStatus'] ??
+            rolloutMap['status'] ??
+            'IDLE')
+        .toString()
+        .toUpperCase();
+
+    final wave = rolloutMap.isNotEmpty
+        ? ShardRolloutWaveState.fromJson({
+            'totalShards': shardList.length,
+            'status': rolloutStatus,
+            ...rolloutMap,
+          })
+        : (rolloutStatus != 'IDLE'
+            ? ShardRolloutWaveState(
+                status: rolloutStatus,
+                totalShards: shardList.length,
+              )
+            : null);
+
+    return LogicalShardGroupItem(
+      id: _parseInt(json['id'] ?? json['groupId']),
+      groupCode: (json['groupCode'] ?? json['group_code'] ?? '').toString(),
+      title: (json['title'] ?? json['groupCode'] ?? '逻辑分片组').toString(),
+      logicalTablePattern: (json['logicalTablePattern'] ??
+              json['logical_table_pattern'] ??
+              '')
+          .toString(),
+      shardKeyColumn:
+          (json['shardKeyColumn'] ?? json['shard_key_column'] ?? '').toString(),
+      routingStrategy:
+          (json['routingStrategy'] ?? json['routing_strategy'] ?? 'HASH_MOD')
+              .toString()
+              .toUpperCase(),
+      shards: shardList,
+      enabled:
+          json['enabled'] == null ? true : _parseFlexibleBool(json['enabled']),
+      lastRolloutStatus: rolloutStatus,
+      rolloutWave: wave,
+    );
+  }
+}
+
+/// 分片波次应急控制回执（POST /api/v1/omni-gov/shards/groups/{id}/rollout/control）
+class ShardWaveControlResult {
+  static const List<String> allowedActions = ['PAUSE', 'RESUME', 'ABORT'];
+
+  final int groupId;
+  final String action;
+  final String status;
+  final String message;
+  final ShardRolloutWaveState? waveState;
+
+  const ShardWaveControlResult({
+    required this.groupId,
+    required this.action,
+    required this.status,
+    this.message = '',
+    this.waveState,
+  });
+
+  factory ShardWaveControlResult.fromJson(
+    Map<String, dynamic> json, {
+    int fallbackGroupId = 0,
+    String fallbackAction = 'PAUSE',
+  }) {
+    final rolloutMap = _parseJsonMap(
+      json['rollout'] ?? json['waveState'] ?? json['lastRollout'],
+    );
+    final statusStr = (json['status'] ??
+            json['rolloutStatus'] ??
+            json['lastRolloutStatus'] ??
+            rolloutMap['status'] ??
+            fallbackAction)
+        .toString()
+        .toUpperCase();
+    return ShardWaveControlResult(
+      groupId: _parseInt(json['groupId'] ?? json['id'], fallback: fallbackGroupId),
+      action: (json['action'] ?? fallbackAction).toString().toUpperCase(),
+      status: statusStr,
+      message: (json['message'] ?? json['summary'] ?? '').toString(),
+      waveState: rolloutMap.isNotEmpty
+          ? ShardRolloutWaveState.fromJson(rolloutMap)
+          : null,
+    );
+  }
+}
+
+/// 已发布受控数据服务接口看板项
+class PublishedDataApiWatchItem {
+  final int id;
+  final String apiCode;
+  final String title;
+  final String description;
+  final String pathSlug;
+  final int instanceId;
+  final String dbName;
+  final int qpsLimit;
+  final int cacheTtlSec;
+  final int callCount;
+  final bool enabled;
+  final String tokenPrefix;
+  final List<String> filterableFields;
+
+  const PublishedDataApiWatchItem({
+    required this.id,
+    this.apiCode = '',
+    required this.title,
+    this.description = '',
+    required this.pathSlug,
+    this.instanceId = 0,
+    this.dbName = '',
+    this.qpsLimit = 50,
+    this.cacheTtlSec = 0,
+    this.callCount = 0,
+    this.enabled = true,
+    this.tokenPrefix = '',
+    this.filterableFields = const [],
+  });
+
+  factory PublishedDataApiWatchItem.fromJson(Map<String, dynamic> json) {
+    final fields = <String>[];
+    final rawAllowed = json['filterableFields'] ??
+        json['allowedFields'] ??
+        json['columns'];
+    if (rawAllowed is List) {
+      fields.addAll(_parseStringList(rawAllowed));
+    }
+    if (fields.isEmpty) {
+      final rawSchema = json['paramsSchema'] ??
+          json['paramsSchemaJson'] ??
+          json['params_schema_json'];
+      if (rawSchema is String && rawSchema.trim().startsWith('[')) {
+        try {
+          final arr = jsonDecode(rawSchema.trim());
+          if (arr is List) {
+            for (final item in arr) {
+              if (item is Map && item['name'] != null) {
+                fields.add(item['name'].toString().trim());
+              } else if (item is String && item.trim().isNotEmpty) {
+                fields.add(item.trim());
+              }
+            }
+          }
+        } catch (_) {}
+      } else {
+        final schemaMap = _parseJsonMap(rawSchema);
+        fields.addAll(schemaMap.keys.map((e) => e.trim()).where((s) => s.isNotEmpty));
+      }
+    }
+
+    return PublishedDataApiWatchItem(
+      id: _parseInt(json['id']),
+      apiCode: (json['apiCode'] ?? json['api_code'] ?? '').toString(),
+      title: (json['title'] ?? json['pathSlug'] ?? '数据服务接口').toString(),
+      description: (json['description'] ?? '').toString(),
+      pathSlug: (json['pathSlug'] ?? json['path_slug'] ?? '').toString(),
+      instanceId: _parseInt(json['instanceId'] ?? json['instance_id']),
+      dbName: (json['dbName'] ?? json['db_name'] ?? '').toString(),
+      qpsLimit: _parseInt(json['qpsLimit'] ?? json['qps_limit'], fallback: 50),
+      cacheTtlSec: _parseInt(json['cacheTtlSec'] ?? json['cache_ttl_sec']),
+      callCount: _parseInt(json['callCount'] ?? json['call_count']),
+      enabled:
+          json['enabled'] == null ? true : _parseFlexibleBool(json['enabled']),
+      tokenPrefix:
+          (json['tokenPrefix'] ?? json['token_prefix'] ?? '').toString(),
+      filterableFields: fields,
+    );
+  }
+}
+
+/// 数据服务接口动态过滤条件项
+class DataApiDynamicFilterRule {
+  static const List<String> supportedOperators = [
+    'eq',
+    'ne',
+    'gt',
+    'gte',
+    'lt',
+    'lte',
+    'like',
+    'in',
+  ];
+
+  final String field;
+  final String operator;
+  final dynamic value;
+
+  const DataApiDynamicFilterRule({
+    required this.field,
+    this.operator = 'eq',
+    required this.value,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'field': field.trim(),
+        'op': operator.trim().toLowerCase(),
+        'operator': operator.trim().toLowerCase(),
+        'value': value,
+      };
+}
+
+/// 数据服务接口动态过滤查询结果（POST /api/v1/omni-gov/data-apis/{slug}/query）
+class DataApiDynamicQueryResult {
+  final String pathSlug;
+  final List<String> columns;
+  final List<Map<String, dynamic>> rows;
+  final int totalRows;
+  final int durationMs;
+  final bool cacheHit;
+  final List<String> maskedColumns;
+
+  const DataApiDynamicQueryResult({
+    required this.pathSlug,
+    this.columns = const [],
+    this.rows = const [],
+    this.totalRows = 0,
+    this.durationMs = 0,
+    this.cacheHit = false,
+    this.maskedColumns = const [],
+  });
+
+  List<String> get effectiveColumns {
+    if (columns.isNotEmpty) return columns;
+    if (rows.isNotEmpty) return rows.first.keys.toList();
+    return const [];
+  }
+
+  factory DataApiDynamicQueryResult.fromJson(
+    Map<String, dynamic> json, {
+    String fallbackSlug = '',
+  }) {
+    final rawRows =
+        json['rows'] ?? json['items'] ?? json['records'] ?? json['data'];
+    final parsedRows = <Map<String, dynamic>>[];
+    if (rawRows is List) {
+      for (final r in rawRows) {
+        if (r is Map) {
+          parsedRows.add(Map<String, dynamic>.from(r));
+        }
+      }
+    }
+    final cols = _parseStringList(json['columns'] ?? json['fields']);
+    final masked = <String>[];
+    final rawMasked = json['maskedColumns'] ?? json['maskedFields'];
+    if (rawMasked is List) {
+      masked.addAll(_parseStringList(rawMasked));
+    } else if (rawMasked is Map) {
+      masked.addAll(rawMasked.keys.map((e) => e.toString()));
+    }
+
+    return DataApiDynamicQueryResult(
+      pathSlug: (json['pathSlug'] ?? fallbackSlug).toString(),
+      columns: cols,
+      rows: parsedRows,
+      totalRows: _parseInt(
+        json['totalRows'] ?? json['rowCount'] ?? json['total'],
+        fallback: parsedRows.length,
+      ),
+      durationMs: _parseInt(json['durationMs'] ?? json['elapsedMs']),
+      cacheHit: _parseFlexibleBool(json['cacheHit'] ?? json['cached']),
+      maskedColumns: masked,
+    );
+  }
+}
+
 List<DbParamViolationItem> _parseDbParamViolations(dynamic raw) {
   if (raw == null) return const [];
   dynamic resolved = raw;

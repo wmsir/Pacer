@@ -59,6 +59,13 @@ import PacerWorkflowCenter from '../PacerWorkflowCenter.vue';
 import PacerPluginHubModal from '../PacerPluginHubModal.vue';
 import CloudTunnelModal from '../CloudTunnelModal.vue';
 import VectorAndGraphStudio, { type VectorGraphTab } from '../VectorAndGraphStudio.vue';
+import CompetitorMigrationModal from '../CompetitorMigrationModal.vue';
+import VisualModifyTableModal from '../VisualModifyTableModal.vue';
+import DataDictionaryModal from '../DataDictionaryModal.vue';
+import DataSyncReconcilerModal, {
+  type DataSyncReconcilerTab,
+} from '../DataSyncReconcilerModal.vue';
+import type { CompetitorImportResultDto } from '../../api/ipc';
 import type { ConnectionHealthInfo } from '../DatabaseTree.vue';
 import type { GridMutationPreviewPayload } from '../ResultGrid.vue';
 
@@ -172,6 +179,42 @@ export interface StudioModalRegistryProps {
   vectorGraphInitialDbName: string;
   vectorGraphInitialSql: string;
   vectorGraphInitialTab: VectorGraphTab;
+  omniModals?: {
+    competitorMigrationVisible: boolean;
+    visualModifyVisible: boolean;
+    visualModifyProfile: ConnectionProfile | null;
+    visualModifyDbName: string;
+    visualModifyTableName: string;
+    visualModifyTableComment?: string | null;
+    dataDictionaryVisible: boolean;
+    dataDictionaryProfileId: string;
+    dataDictionaryDbName: string;
+    dataDictionaryTableFilter?: string;
+    dataSyncVisible: boolean;
+    dataSyncTab: DataSyncReconcilerTab;
+    dataSyncProfileId: string;
+    dataSyncDbName: string;
+    dataSyncTableName?: string;
+    dataSyncSql?: string;
+    closeCompetitorMigration: () => void;
+    onCompetitorImported: (res: CompetitorImportResultDto) => void;
+    closeVisualModify: () => void;
+    onExecuteVisualAlter: (payload: {
+      statements: string[];
+      fullSql: string;
+      profileId: string;
+      dbName: string;
+      tableName: string;
+    }) => void;
+    onSubmitVisualAlterTicket: (payload: {
+      sql: string;
+      profileId: string;
+      dbName: string;
+      reason: string;
+    }) => void;
+    closeDataDictionary: () => void;
+    closeDataSync: () => void;
+  };
   handlers: {
     closeMainModal: () => void;
     openPacerServerModal: (notice?: string | null, preset?: any, sec?: 'overview' | 'drivers') => void;
@@ -787,4 +830,96 @@ const props = defineProps<StudioModalRegistryProps>();
       </div>
     </div>
   </div>
+
+  <!-- v0.10.28 Omni Flagship Top-Level Modals (100% Static Synchronous Imports) -->
+  <template v-if="omniModals">
+    <CompetitorMigrationModal
+      :visible="omniModals.competitorMigrationVisible"
+      :projects="projects"
+      :active-project-id="activeProjectId"
+      @close="omniModals.closeCompetitorMigration"
+      @imported="omniModals.onCompetitorImported"
+      @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
+    />
+
+    <VisualModifyTableModal
+      :visible="omniModals.visualModifyVisible"
+      :profile="omniModals.visualModifyProfile"
+      :db-name="omniModals.visualModifyDbName"
+      :table-name="omniModals.visualModifyTableName"
+      :table-comment="omniModals.visualModifyTableComment"
+      :columns="
+        omniModals.visualModifyProfile && omniModals.visualModifyDbName && omniModals.visualModifyTableName
+          ? (columnsByKey[`${omniModals.visualModifyProfile.id}:${omniModals.visualModifyDbName}:${omniModals.visualModifyTableName}`] ?? [])
+          : []
+      "
+      :indexes="
+        omniModals.visualModifyProfile && omniModals.visualModifyDbName && omniModals.visualModifyTableName
+          ? (indexesByKey[`${omniModals.visualModifyProfile.id}:${omniModals.visualModifyDbName}:${omniModals.visualModifyTableName}`] ?? [])
+          : []
+      "
+      :foreign-keys="
+        omniModals.visualModifyProfile && omniModals.visualModifyDbName && omniModals.visualModifyTableName
+          ? (foreignKeysByKey[`${omniModals.visualModifyProfile.id}:${omniModals.visualModifyDbName}:${omniModals.visualModifyTableName}`] ?? [])
+          : []
+      "
+      :available-tables="
+        omniModals.visualModifyProfile && omniModals.visualModifyDbName
+          ? (tablesByKey[`${omniModals.visualModifyProfile.id}:${omniModals.visualModifyDbName}`] ?? []).map((tb) => tb.name)
+          : []
+      "
+      :busy="busy"
+      @close="omniModals.closeVisualModify"
+      @send-to-editor="
+        (p) => {
+          omniModals?.closeVisualModify();
+          handlers.handleSendToolSqlToEditor(p.sql, p.profileId, p.dbName);
+        }
+      "
+      @execute-alter="omniModals.onExecuteVisualAlter"
+      @submit-ticket="omniModals.onSubmitVisualAlterTicket"
+      @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
+    />
+
+    <DataDictionaryModal
+      :visible="omniModals.dataDictionaryVisible"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :columns-by-key="columnsByKey"
+      :indexes-by-key="indexesByKey"
+      :foreign-keys-by-key="foreignKeysByKey"
+      :initial-profile-id="omniModals.dataDictionaryProfileId"
+      :initial-db-name="omniModals.dataDictionaryDbName"
+      :initial-table-filter="omniModals.dataDictionaryTableFilter"
+      @close="omniModals.closeDataDictionary"
+      @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
+    />
+
+    <DataSyncReconcilerModal
+      :visible="omniModals.dataSyncVisible"
+      :initial-tab="omniModals.dataSyncTab"
+      :connections="connections"
+      :databases-by-profile="databasesByProfile"
+      :tables-by-key="tablesByKey"
+      :initial-profile-id="omniModals.dataSyncProfileId"
+      :initial-db-name="omniModals.dataSyncDbName"
+      :initial-table-name="omniModals.dataSyncTableName"
+      :initial-sql="omniModals.dataSyncSql"
+      @close="omniModals.closeDataSync"
+      @send-sql-to-editor="
+        (p) => {
+          omniModals?.closeDataSync();
+          handlers.handleSendToolSqlToEditor(p.sql, p.profileId || '', p.dbName || '');
+        }
+      "
+      @open-virtual-result-tab="
+        (p) => {
+          omniModals?.closeDataSync();
+          handlers.handleOpenVirtualResultTab(p);
+        }
+      "
+      @notify="(msg, isErr) => handlers.setStatus(msg, Boolean(isErr))"
+    />
+  </template>
 </template>

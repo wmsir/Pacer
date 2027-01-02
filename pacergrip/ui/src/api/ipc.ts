@@ -6088,3 +6088,448 @@ export async function getTrayResidentStatus(): Promise<TrayResidentStatusDto> {
   }
   return invoke('get_tray_resident_status_cmd');
 }
+
+// ============================================================================
+// v0.10.28 Omni Flagship Competitor Parity APIs (Locked Shared Contract)
+// ============================================================================
+
+export type CompetitorSourceType =
+  | 'navicat_ncx'
+  | 'datagrip_xml'
+  | 'tableplus_json'
+  | 'heidisql_txt'
+  | 'env_or_dsn';
+
+export interface CompetitorConfigCandidateDto {
+  sourceType: CompetitorSourceType;
+  label: string;
+  filePath: string;
+  sizeBytes: number;
+  detectedCountHint: number;
+}
+
+export interface CompetitorImportRequestDto {
+  sourceType: CompetitorSourceType;
+  content?: string | null;
+  filePath?: string | null;
+  saveToWorkspace?: boolean;
+  targetProjectId?: string | null;
+  defaultEnv?: EnvLevel | null;
+}
+
+export interface ImportedCompetitorProfileSummaryDto {
+  id: string;
+  name: string;
+  engine: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  hasPasswordStoredInVault: boolean;
+  sourceType: CompetitorSourceType;
+  warnings: string[];
+}
+
+export interface CompetitorImportResultDto {
+  sourceType: CompetitorSourceType;
+  parsedCount: number;
+  savedCount: number;
+  skippedCount: number;
+  profiles: ImportedCompetitorProfileSummaryDto[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface VisualColumnSpecDto {
+  originalName?: string | null;
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue?: string | null;
+  comment?: string | null;
+  primaryKey?: boolean;
+  autoIncrement?: boolean;
+  drop?: boolean;
+}
+
+export interface VisualIndexSpecDto {
+  originalName?: string | null;
+  name: string;
+  columns: string[];
+  unique: boolean;
+  drop?: boolean;
+}
+
+export interface VisualForeignKeySpecDto {
+  originalName?: string | null;
+  name: string;
+  columns: string[];
+  refTable: string;
+  refColumns: string[];
+  onDelete?: string | null;
+  onUpdate?: string | null;
+  drop?: boolean;
+}
+
+export interface VisualCheckSpecDto {
+  originalName?: string | null;
+  name: string;
+  expression: string;
+  drop?: boolean;
+}
+
+export interface VisualModifyTableRequestDto {
+  profileId?: string | null;
+  dialect: string;
+  database?: string | null;
+  tableName: string;
+  newTableName?: string | null;
+  tableComment?: string | null;
+  originalTableComment?: string | null;
+  partitionClause?: string | null;
+  originalColumns: VisualColumnSpecDto[];
+  desiredColumns: VisualColumnSpecDto[];
+  originalIndexes?: VisualIndexSpecDto[];
+  desiredIndexes?: VisualIndexSpecDto[];
+  originalForeignKeys?: VisualForeignKeySpecDto[];
+  desiredForeignKeys?: VisualForeignKeySpecDto[];
+  originalChecks?: VisualCheckSpecDto[];
+  desiredChecks?: VisualCheckSpecDto[];
+}
+
+export interface VisualAlterRiskItemDto {
+  code: string;
+  severity: 'HIGH' | 'MEDIUM' | 'INFO';
+  target: string;
+  message: string;
+}
+
+export interface VisualModifyTablePlanDto {
+  dialect: string;
+  tableName: string;
+  statements: string[];
+  fullSql: string;
+  destructiveCount: number;
+  risks: VisualAlterRiskItemDto[];
+  summary: string;
+}
+
+export interface DataDictionaryExportRequestDto {
+  profileId: string;
+  database: string;
+  format: 'html' | 'markdown';
+  tableFilter?: string | null;
+  includeIndexes?: boolean;
+  includeForeignKeys?: boolean;
+  includePiiBadges?: boolean;
+  outputPath?: string | null;
+}
+
+export interface DataDictionaryExportResultDto {
+  database: string;
+  format: 'html' | 'markdown';
+  tableCount: number;
+  columnCount: number;
+  piiColumnCount: number;
+  relationCount: number;
+  savedPath?: string | null;
+  content: string;
+  summary: string;
+}
+
+export interface CrossDbColumnMappingDto {
+  sourceColumn: string;
+  targetColumn: string;
+  maskTransform?: 'none' | 'phone' | 'email' | 'id_card' | 'hash' | null;
+}
+
+export interface CrossDbTableSyncRequestDto {
+  mode: 'preview' | 'apply';
+  sourceProfileId: string;
+  sourceDb: string;
+  sourceTable: string;
+  targetProfileId: string;
+  targetDb: string;
+  targetTable: string;
+  keyColumns: string[];
+  columnMappings?: CrossDbColumnMappingDto[];
+  includeInserts?: boolean;
+  includeUpdates?: boolean;
+  includeDeletes?: boolean;
+  maxRows?: number;
+  batchSize?: number;
+}
+
+export interface CrossDbSyncRowSampleDto {
+  action: 'INSERT' | 'UPDATE' | 'DELETE';
+  keyDisplay: string;
+  changedColumns: string[];
+  beforePreview?: string | null;
+  afterPreview?: string | null;
+}
+
+export interface CrossDbTableSyncResultDto {
+  mode: 'preview' | 'apply';
+  sourceCount: number;
+  targetCount: number;
+  toInsert: number;
+  toUpdate: number;
+  toDelete: number;
+  unchanged: number;
+  appliedRows: number;
+  maskedColumns: string[];
+  samples: CrossDbSyncRowSampleDto[];
+  previewSql: string;
+  warnings: string[];
+  durationMs: number;
+  summary: string;
+}
+
+export interface StudioSqlUnitTestCaseDto {
+  name: string;
+  setupSql?: string | null;
+  actSql: string;
+  assertionMode: 'EXPECTED_SCALAR' | 'EXPECTED_ROW_COUNT' | 'ZERO_ROWS' | 'NOT_EMPTY' | 'NO_ERROR';
+  expectedValue?: string | null;
+}
+
+export interface StudioSqlUnitTestSuiteRequestDto {
+  profileId: string;
+  database?: string | null;
+  suiteName: string;
+  cases: StudioSqlUnitTestCaseDto[];
+  junitOutputPath?: string | null;
+}
+
+export interface StudioSqlUnitTestCaseOutcomeDto {
+  name: string;
+  passed: boolean;
+  durationMs: number;
+  actualSummary: string;
+  message: string;
+}
+
+export interface StudioSqlUnitTestSuiteResultDto {
+  suiteName: string;
+  total: number;
+  passed: number;
+  failed: number;
+  rolledBackCleanly: boolean;
+  durationMs: number;
+  outcomes: StudioSqlUnitTestCaseOutcomeDto[];
+  junitXml: string;
+  savedJunitPath?: string | null;
+  summary: string;
+}
+
+export interface StudioSarifExportRequestDto {
+  sql: string;
+  dialect?: string | null;
+  sourceUri?: string | null;
+  outputPath?: string | null;
+}
+
+export interface StudioSarifExportResultDto {
+  issueCount: number;
+  errorCount: number;
+  warningCount: number;
+  sarifJson: string;
+  savedPath?: string | null;
+  summary: string;
+}
+
+export interface FkLookupRequestDto {
+  profileId: string;
+  database: string;
+  parentTable: string;
+  parentColumn: string;
+  labelColumn?: string | null;
+  keyword?: string | null;
+  limit?: number;
+}
+
+export interface FkLookupCandidateDto {
+  value: string;
+  label: string;
+  extraPreview?: string | null;
+}
+
+export interface StudioLogicalShardTargetDto {
+  shardId: string;
+  profileId: string;
+  database: string;
+  physicalTable?: string | null;
+}
+
+export interface StudioLogicalShardQueryRequestDto {
+  logicalTable: string;
+  sql: string;
+  shards: StudioLogicalShardTargetDto[];
+  maxRowsPerShard?: number;
+  maxTotalRows?: number;
+}
+
+export interface StudioShardExecutionStatDto {
+  shardId: string;
+  profileId: string;
+  database: string;
+  rowCount: number;
+  durationMs: number;
+  error?: string | null;
+}
+
+export interface StudioLogicalShardQueryResultDto {
+  columns: string[];
+  rows: (string | number | boolean | null)[][];
+  totalRows: number;
+  shardStats: StudioShardExecutionStatDto[];
+  aggregatedSummary?: Record<string, string | number | null> | null;
+  durationMs: number;
+  summary: string;
+}
+
+export async function discoverCompetitorConfigs(): Promise<CompetitorConfigCandidateDto[]> {
+  if (!isNativeRuntime()) {
+    return [];
+  }
+  return invoke('discover_competitor_configs_cmd');
+}
+
+export async function importCompetitorConnections(
+  request: CompetitorImportRequestDto,
+): Promise<CompetitorImportResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      sourceType: request.sourceType,
+      parsedCount: 0,
+      savedCount: 0,
+      skippedCount: 0,
+      profiles: [],
+      warnings: ['当前为非桌面运行态，请使用桌面客户端执行凭据安全导入'],
+      summary: '非桌面运行态未导入连接',
+    };
+  }
+  return invoke('import_competitor_connections_cmd', { request });
+}
+
+export async function generateModifyTableAlterDdl(
+  request: VisualModifyTableRequestDto,
+): Promise<VisualModifyTablePlanDto> {
+  if (!isNativeRuntime()) {
+    return {
+      dialect: request.dialect,
+      tableName: request.tableName,
+      statements: [],
+      fullSql: '-- 非桌面运行态暂不生成服务端校验 DDL',
+      destructiveCount: 0,
+      risks: [],
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('generate_modify_table_alter_ddl_cmd', { request });
+}
+
+export async function generateDatabaseDictionaryDoc(
+  request: DataDictionaryExportRequestDto,
+): Promise<DataDictionaryExportResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      database: request.database,
+      format: request.format,
+      tableCount: 0,
+      columnCount: 0,
+      piiColumnCount: 0,
+      relationCount: 0,
+      savedPath: null,
+      content: '',
+      summary: '仅桌面运行态支持生成本地离线数据字典',
+    };
+  }
+  return invoke('generate_database_dictionary_doc_cmd', { request });
+}
+
+export async function crossDbTableDataSync(
+  request: CrossDbTableSyncRequestDto,
+): Promise<CrossDbTableSyncResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      mode: request.mode,
+      sourceCount: 0,
+      targetCount: 0,
+      toInsert: 0,
+      toUpdate: 0,
+      toDelete: 0,
+      unchanged: 0,
+      appliedRows: 0,
+      maskedColumns: [],
+      samples: [],
+      previewSql: '',
+      warnings: ['仅桌面运行态支持跨库数据同步'],
+      durationMs: 0,
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('cross_db_table_data_sync_cmd', { request });
+}
+
+export async function runSqlUnitTestSuite(
+  request: StudioSqlUnitTestSuiteRequestDto,
+): Promise<StudioSqlUnitTestSuiteResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      suiteName: request.suiteName,
+      total: request.cases.length,
+      passed: 0,
+      failed: 0,
+      rolledBackCleanly: true,
+      durationMs: 0,
+      outcomes: [],
+      junitXml: '',
+      savedJunitPath: null,
+      summary: '仅桌面运行态支持本地事务沙盒单元测试',
+    };
+  }
+  return invoke('run_sql_unit_test_suite_cmd', { request });
+}
+
+export async function exportSqlLintSarif(
+  request: StudioSarifExportRequestDto,
+): Promise<StudioSarifExportResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      issueCount: 0,
+      errorCount: 0,
+      warningCount: 0,
+      sarifJson: '{"version":"2.1.0","runs":[]}',
+      savedPath: null,
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('export_sql_lint_sarif_cmd', { request });
+}
+
+export async function lookupFkCandidateRows(
+  request: FkLookupRequestDto,
+): Promise<FkLookupCandidateDto[]> {
+  if (!isNativeRuntime()) {
+    return [];
+  }
+  return invoke('lookup_fk_candidate_rows_cmd', { request });
+}
+
+export async function logicalShardQueryStudio(
+  request: StudioLogicalShardQueryRequestDto,
+): Promise<StudioLogicalShardQueryResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      columns: [],
+      rows: [],
+      totalRows: 0,
+      shardStats: [],
+      aggregatedSummary: null,
+      durationMs: 0,
+      summary: '仅桌面运行态支持本地多库逻辑分片广播查询',
+    };
+  }
+  return invoke('logical_shard_query_studio_cmd', { request });
+}

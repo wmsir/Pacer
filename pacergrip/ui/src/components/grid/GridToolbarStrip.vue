@@ -68,6 +68,9 @@ const props = defineProps<{
   chartMode: boolean;
   showValueViewer: boolean;
   showCellPreviewDrawer: boolean;
+  showRecordFormDrawer?: boolean;
+  showTotalsFooter?: boolean;
+  showGisLayerModal?: boolean;
   sortSpecsCount: number;
   totalPinnedColCount: number;
   isWideColumnVirtualActive: boolean;
@@ -126,6 +129,9 @@ const emit = defineEmits<{
   (e: 'toggle-chart'): void;
   (e: 'toggle-value-viewer'): void;
   (e: 'toggle-preview-drawer'): void;
+  (e: 'toggle-record-form-drawer'): void;
+  (e: 'toggle-totals-footer'): void;
+  (e: 'open-gis-layer'): void;
   (e: 'open-virtual-fk'): void;
   (e: 'clear-all-sorts'): void;
   (e: 'clear-pinned-columns'): void;
@@ -720,6 +726,33 @@ function triggerCustomExtractor(ext: CustomExtractorTemplate) {
                 @click="emit('toggle-preview-drawer')"
               >
                 预览抽屉
+              </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: showRecordFormDrawer }"
+                title="打开单记录纵向表单编辑器与剪贴板粘贴转 INSERT/UPSERT 向导"
+                @click="emit('toggle-record-form-drawer')"
+              >
+                单记录表单
+              </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: showTotalsFooter }"
+                title="显示底部实时 COUNT/SUM/AVG/MIN/MAX/P95 汇总栏与安全虚拟计算列"
+                @click="emit('toggle-totals-footer')"
+              >
+                汇总与公式
+              </button>
+              <button
+                type="button"
+                class="icon-btn compact"
+                :class="{ active: showGisLayerModal }"
+                title="打开多行交互式 GIS 空间图层画布与空间 SQL 生成器"
+                @click="emit('open-gis-layer')"
+              >
+                空间图层
               </button>
 
               <!-- Slotted Pro actions kept directly in ResultGrid.vue -->

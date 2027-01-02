@@ -179,7 +179,7 @@ pub async fn try_query_multi_files_via_duckdb_cli(
                 let mut aliases = Vec::with_capacity(files_owned.len());
                 let mut has_data_alias = false;
 
-                for (alias, path) in &files_owned {
+                for (idx, (alias, path)) in files_owned.iter().enumerate() {
                     let norm_path = path.to_string_lossy().replace('\\', "/");
                     let escaped_path = escape_sql_single_quoted(&norm_path)?;
                     let ext = path
@@ -197,6 +197,16 @@ pub async fn try_query_multi_files_via_duckdb_cli(
                     preamble.push_str(&format!(
                         "CREATE TEMP VIEW {q_alias} AS SELECT * FROM {reader_expr};\n"
                     ));
+                    let pos_alias = format!("f{}", idx + 1);
+                    if !files_owned
+                        .iter()
+                        .any(|(a, _)| a.eq_ignore_ascii_case(&pos_alias))
+                    {
+                        preamble.push_str(&format!(
+                            "CREATE TEMP VIEW {} AS SELECT * FROM {q_alias};\n",
+                            quote_sqlite_ident(&pos_alias)
+                        ));
+                    }
                     if alias.eq_ignore_ascii_case("data") {
                         has_data_alias = true;
                     }
@@ -373,6 +383,22 @@ pub async fn query_multi_tables_in_memory_sqlite(
         }
     }
 
+    // Auto-bind positional views `f1`, `f2`, ... alongside stem-sanitized table names
+    for (idx, tbl) in tables.iter().enumerate() {
+        let pos_alias = format!("f{}", idx + 1);
+        if !tables
+            .iter()
+            .any(|t| t.alias.eq_ignore_ascii_case(&pos_alias))
+        {
+            let pos_view_ddl = format!(
+                "CREATE VIEW {} AS SELECT * FROM {};",
+                quote_sqlite_ident(&pos_alias),
+                quote_sqlite_ident(&tbl.alias)
+            );
+            let _ = pool.execute(pos_view_ddl.as_str()).await;
+        }
+    }
+
     pool.execute("PRAGMA query_only = ON;")
         .await
         .map_err(|e| CoreError::ExecutionFailed(format!("设置分析引擎只读模式失败: {e}")))?;
@@ -511,10 +537,13 @@ pub async fn try_query_local_file_via_duckdb_cli(
                     _ => return Ok(None),
                 };
                 let mut pre = format!("CREATE TEMP VIEW data AS SELECT * FROM {reader_expr};\n");
-                if alias != "data" {
+                if !alias.eq_ignore_ascii_case("data") {
                     pre.push_str(&format!(
                         "CREATE TEMP VIEW {q_alias} AS SELECT * FROM data;\n"
                     ));
+                }
+                if !alias.eq_ignore_ascii_case("f1") {
+                    pre.push_str("CREATE TEMP VIEW \"f1\" AS SELECT * FROM data;\n");
                 }
                 (":memory:".to_string(), pre)
             };
@@ -598,8 +627,18 @@ enum InferredAffinity {
     Text,
 }
 
+fn has_leading_zero_code_prefix(t: &str) -> bool {
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    digits.len() > 1
+        && digits.starts_with('0')
+        && !digits.starts_with("0.")
+        && !digits.starts_with("0e")
+        && !digits.starts_with("0E")
+        || t.starts_with('+')
+}
+
 fn infer_column_affinities(col_count: usize, rows: &[Vec<JsonValue>]) -> Vec<InferredAffinity> {
-    let sample = rows.iter().take(200);
+    let sample = rows.iter().take(2_000);
     let mut affinities = vec![Option::<InferredAffinity>::None; col_count];
 
     for row in sample {
@@ -619,9 +658,11 @@ fn infer_column_affinities(col_count: usize, rows: &[Vec<JsonValue>]) -> Vec<Inf
                     if t.is_empty() {
                         continue;
                     }
-                    if t.parse::<i64>().is_ok() {
+                    if has_leading_zero_code_prefix(t) {
+                        InferredAffinity::Text
+                    } else if t.parse::<i64>().is_ok() {
                         InferredAffinity::Integer
-                    } else if t.parse::<f64>().is_ok() {
+                    } else if t.parse::<f64>().is_ok_and(f64::is_finite) {
                         InferredAffinity::Real
                     } else {
                         InferredAffinity::Text
@@ -654,12 +695,28 @@ fn format_sqlite_literal(val: &JsonValue, affinity: InferredAffinity) -> String 
     match val {
         JsonValue::Null => "NULL".to_string(),
         JsonValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
-        JsonValue::Number(n) => n.to_string(),
+        JsonValue::Number(n) => match n.as_f64() {
+            Some(f) if !f.is_finite() => "NULL".to_string(),
+            _ => n.to_string(),
+        },
         JsonValue::String(s) => {
             let t = s.trim();
+            if t.is_empty() && matches!(affinity, InferredAffinity::Integer | InferredAffinity::Real)
+            {
+                return "NULL".to_string();
+            }
             match affinity {
-                InferredAffinity::Integer if t.parse::<i64>().is_ok() => t.to_string(),
-                InferredAffinity::Real if t.parse::<f64>().is_ok() => t.to_string(),
+                InferredAffinity::Integer
+                    if !has_leading_zero_code_prefix(t) && t.parse::<i64>().is_ok() =>
+                {
+                    t.to_string()
+                }
+                InferredAffinity::Real
+                    if !has_leading_zero_code_prefix(t)
+                        && t.parse::<f64>().is_ok_and(f64::is_finite) =>
+                {
+                    t.to_string()
+                }
                 _ => format!("'{}'", s.replace('\'', "''")),
             }
         }
@@ -788,6 +845,11 @@ pub async fn query_rows_in_memory_sqlite(
             quote_sqlite_ident(clean_alias)
         );
         let _ = pool.execute(view_ddl.as_str()).await;
+    }
+    if !clean_alias.eq_ignore_ascii_case("f1") {
+        let _ = pool
+            .execute("CREATE VIEW \"f1\" AS SELECT * FROM \"data\";")
+            .await;
     }
 
     // Batch-insert rows inside a single transaction for high throughput

@@ -53,6 +53,10 @@ const emit = defineEmits<{
     payload: { title: string; columns: string[]; rows: Record<string, unknown>[]; format: string },
   ): void;
   (e: 'open-file', filePath: string): void;
+  (
+    e: 'open-omni-tool',
+    tool: 'competitor-migration' | 'visual-modify-table' | 'interactive-data-dict' | 'cross-db-data-sync' | 'logical-shard-query' | 'sql-unit-test-sarif',
+  ): void;
 }>();
 
 const activeProfile = computed<ConnectionProfile | null>(() => {
@@ -111,6 +115,22 @@ function handleOpenSqlFromStudio(payload: { sql: string; profileId?: string; dbN
       </div>
 
       <div class="docked-ws-bar-actions">
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="打开跨库数据同步·逻辑分片直查·事务沙盒单元测试台"
+          @click="emit('open-omni-tool', 'cross-db-data-sync')"
+        >
+          同步与分片
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="生成当前数据库交互式 HTML / Markdown 数据字典"
+          @click="emit('open-omni-tool', 'interactive-data-dict')"
+        >
+          数据字典
+        </button>
         <button
           type="button"
           class="btn btn-sm"

@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s Port-Forward & SSH-ProxyJump-Manager",
     "plDebuggerSetValue": "Variablenwert bearbeiten (Set Value)",
     "streamingRollingBackupTitle": "Speicherkonstante Rollvolumen-Streaming-Sicherung",
-    "systemTrayResidencyTitle": "System-Tray-Hintergrundmodus"
+    "systemTrayResidencyTitle": "System-Tray-Hintergrundmodus",
+    "competitorMigrationTitle": "Ein-Klick-Verbindungsmigration",
+    "visualModifyTableTitle": "Visueller Tabellenstruktur-Designer ({mod}+F6)",
+    "dataDictionaryTitle": "Interaktives Datenbank-Datenwörterbuch",
+    "dataSyncReconcilerTitle": "Datenbankübergreifende Synchronisierung, Shards & SQL-Tests",
+    "recordFormViewTitle": "Einzeldatensatz-Formular & Upsert-Assistent",
+    "gridTotalsFooterTitle": "Summenzeile & sichere virtuelle Formelspalten",
+    "spatialLayerInspectorTitle": "Interaktiver GIS-Raumebenen-Inspektor",
+    "directFileQueryAction": "Lokale Datendatei direkt abfragen",
+    "postfixCompletionHint": "Postfix-SQL-Vorlagenerweiterung",
+    "paramProfilesLabel": "Benannte Parameterprofile",
+    "logicalShardQueryTitle": "Logische Shard-Broadcast-Abfrage",
+    "sqlUnitTestSarifTitle": "Transaktionale SQL-Modultests & SARIF-Bericht"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funktionen / Prozeduren / Trigger",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port-Forward & SSH-ProxyJump-Manager",
     "行内 AI 改写": "Inline-KI-Umschreibung",
     "恒定内存滚动分卷流式备份": "Speicherkonstante Rollvolumen-Streaming-Sicherung",
-    "系统托盘常驻": "System-Tray-Hintergrundmodus"
+    "系统托盘常驻": "System-Tray-Hintergrundmodus",
+    "竞品连接一键迁移": "Ein-Klick-Verbindungsmigration",
+    "设计/修改表结构": "Visueller Tabellenstruktur-Designer",
+    "生成数据字典": "Interaktives Datenbank-Datenwörterbuch",
+    "直查数据文件": "Lokale Datendatei direkt abfragen",
+    "跨库数据同步与分片工作台": "Datenbankübergreifende Synchronisierung, Shards & SQL-Tests",
+    "单记录表单": "Einzeldatensatz-Formular & Upsert-Assistent",
+    "汇总与公式": "Summenzeile & sichere virtuelle Formelspalten",
+    "空间图层": "Interaktiver GIS-Raumebenen-Inspektor",
+    "参数方案": "Benannte Parameterprofile",
+    "逻辑分片直查": "Logische Shard-Broadcast-Abfrage"
   }
 }

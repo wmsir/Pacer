@@ -4,10 +4,12 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../config/app_config.dart';
 import '../l10n/app_localizations.dart';
+import '../services/app_lock_gate_service.dart';
 import '../services/auth_service.dart';
 import '../services/encrypted_offline_cache_service.dart';
 import '../services/offline_push_gateway_service.dart';
 import '../theme/pacer_theme.dart';
+import '../widgets/governance/app_lock_pin_sheet.dart';
 import 'break_glass_screen.dart';
 import 'login_screen.dart';
 import 'network_diagnostics_screen.dart';
@@ -32,6 +34,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     _loadPrefs();
     _loadCacheAndPushStats();
     LocaleController.instance.addListener(_onLocaleChange);
+    AppLockGateService().addListener(_onLocaleChange);
   }
 
   Future<void> _loadCacheAndPushStats() async {
@@ -315,7 +318,186 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void dispose() {
     LocaleController.instance.removeListener(_onLocaleChange);
+    AppLockGateService().removeListener(_onLocaleChange);
     super.dispose();
+  }
+
+  Future<void> _showAppLockSettingsSheet() async {
+    final lockSvc = AppLockGateService();
+    if (!lockSvc.isPinEnabled) {
+      final created = await AppLockPinSheet.showSetup(context);
+      if (!mounted) return;
+      if (created) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(appTr('appLockSavedToast')),
+            backgroundColor: PacerTheme.riskLow,
+          ),
+        );
+      }
+      return;
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final isDark = Theme.of(ctx).brightness == Brightness.dark;
+          final borderColor =
+              isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
+          return Material(
+            key: const Key('profile_app_lock_manage_sheet'),
+            color: Theme.of(ctx).colorScheme.surface,
+            borderRadius:
+                const BorderRadius.vertical(top: Radius.circular(18)),
+            child: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.enhanced_encryption_outlined,
+                          color: PacerTheme.primaryBlue,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            appTr('appLockTitle'),
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          onPressed: () => Navigator.of(sheetCtx).pop(),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      appTr('appLockSubtitle'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      appTr('appLockAutoLockLabel'),
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children:
+                          AppLockGateService.presetAutoLockSeconds.map((sec) {
+                        return ChoiceChip(
+                          key: Key('profile_app_lock_timeout_$sec'),
+                          label: Text(
+                            appTr('appLockAutoLockValue', {'seconds': sec}),
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          visualDensity: VisualDensity.compact,
+                          selected: lockSvc.autoLockAfterSec == sec,
+                          onSelected: (_) async {
+                            await lockSvc.setAutoLockAfterSec(sec);
+                            setSheetState(() {});
+                          },
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 12),
+                    Material(
+                      color: isDark
+                          ? const Color(0xFF0F172A)
+                          : const Color(0xFFF8FAFC),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(color: borderColor),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: SwitchListTile(
+                        key: const Key('profile_app_lock_bio_switch'),
+                        dense: true,
+                        title: Text(
+                          appTr('biometricUnlock'),
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                        value: lockSvc.biometricUnlockEnabled,
+                        onChanged: (val) async {
+                          await lockSvc.setBiometricUnlockEnabled(val);
+                          setSheetState(() {});
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            key: const Key('profile_app_lock_lock_now_btn'),
+                            onPressed: () {
+                              lockSvc.lockNow();
+                              Navigator.of(sheetCtx).pop();
+                            },
+                            icon: const Icon(Icons.lock_outline, size: 16),
+                            label: Text(appTr('appLockLockNowAction')),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            key: const Key('profile_app_lock_disable_btn'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: PacerTheme.riskHigh,
+                              side:
+                                  const BorderSide(color: PacerTheme.riskHigh),
+                            ),
+                            onPressed: () async {
+                              final ok =
+                                  await AppLockPinSheet.ensureUnlocked(ctx);
+                              if (!ok) return;
+                              await lockSvc.disablePin();
+                              if (!sheetCtx.mounted) return;
+                              Navigator.of(sheetCtx).pop();
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content:
+                                        Text(appTr('appLockDisabledToast')),
+                                  ),
+                                );
+                              }
+                            },
+                            icon: const Icon(Icons.lock_open, size: 16),
+                            label: Text(appTr('appLockDisableAction')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   Future<void> _showLanguagePicker() async {
@@ -550,6 +732,55 @@ class _ProfileScreenState extends State<ProfileScreen> {
           // 安全与设置卡片
           _buildSectionHeader('安全风控与审批设置'),
           _buildSettingsGroup([
+            ListTile(
+              key: const Key('profile_app_lock_pin_tile'),
+              leading: const Icon(
+                Icons.enhanced_encryption_outlined,
+                color: PacerTheme.primaryBlue,
+                size: 20,
+              ),
+              title: Text(
+                appTr('appLockTitle'),
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              subtitle: Text(
+                AppLockGateService().isPinEnabled
+                    ? '${appTr('appLockEnabledBadge')} · ${appTr('appLockAutoLockValue', {'seconds': AppLockGateService().autoLockAfterSec})}'
+                    : appTr('appLockSubtitle'),
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: Color(0xFF64748B),
+                ),
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    AppLockGateService().isPinEnabled
+                        ? appTr('appLockEnabledBadge')
+                        : appTr('appLockDisabledBadge'),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppLockGateService().isPinEnabled
+                          ? PacerTheme.riskLow
+                          : const Color(0xFF94A3B8),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(
+                    Icons.chevron_right,
+                    size: 20,
+                    color: Color(0xFF94A3B8),
+                  ),
+                ],
+              ),
+              onTap: _showAppLockSettingsSheet,
+            ),
+            const Divider(height: 1, indent: 16),
             ListTile(
               leading: const Icon(
                 Icons.emergency_outlined,

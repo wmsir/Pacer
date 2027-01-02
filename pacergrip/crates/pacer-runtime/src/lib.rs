@@ -9,6 +9,7 @@ pub mod files;
 pub mod mcp_policy;
 pub mod mcp_server;
 pub mod nextgen_parity;
+pub mod omni_flagship;
 #[cfg(feature = "pacer-extension")]
 pub mod pacer_server;
 pub mod studio_features;

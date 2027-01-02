@@ -3,11 +3,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import '../l10n/app_localizations.dart';
 import '../services/api_service.dart';
+import '../services/app_lock_gate_service.dart';
 import '../services/auth_service.dart';
 import '../services/offline_push_gateway_service.dart';
 import '../services/realtime_sse_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
+import '../widgets/governance/app_lock_pin_sheet.dart';
 import 'dashboard_screen.dart';
 import 'db_instance_screen.dart';
 import 'governance_guard_screen.dart';
@@ -23,11 +25,13 @@ class HomeNavigation extends StatefulWidget {
   State<HomeNavigation> createState() => _HomeNavigationState();
 }
 
-class _HomeNavigationState extends State<HomeNavigation> {
+class _HomeNavigationState extends State<HomeNavigation>
+    with WidgetsBindingObserver {
   int _currentIndex = 0;
   StreamSubscription<RealtimePushEvent>? _sseSub;
   StreamSubscription<PushWakeRouteTarget>? _wakeRouteSub;
   DateTime? _lastTicketRefreshAt;
+  bool _showingIdleUnlockSheet = false;
 
   // 手机端 BottomNavigationBar 保持 5 项清晰不拥挤（治理应急台可通过宽屏 NavigationRail 或工作台顶部卡片一键进入）
   static const List<int> _narrowScreenIndices = [0, 1, 2, 4, 5];
@@ -44,6 +48,7 @@ class _HomeNavigationState extends State<HomeNavigation> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     TicketService().addListener(_onStateChanged);
     LocaleController.instance.addListener(_onStateChanged);
     ApiService().sandboxDemoModeNotifier.addListener(_onSandboxModeChanged);
@@ -126,7 +131,30 @@ class _HomeNavigationState extends State<HomeNavigation> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    AppLockGateService().onLifecycleStateChanged(state);
+    if (state == AppLifecycleState.resumed &&
+        AppLockGateService().requiresUnlock &&
+        !_showingIdleUnlockSheet &&
+        mounted) {
+      _showingIdleUnlockSheet = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) {
+          _showingIdleUnlockSheet = false;
+          return;
+        }
+        try {
+          await AppLockPinSheet.ensureUnlocked(context);
+        } finally {
+          _showingIdleUnlockSheet = false;
+        }
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _sseSub?.cancel();
     _wakeRouteSub?.cancel();
     RealtimeSseService().detachConsumer();

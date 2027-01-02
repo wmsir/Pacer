@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "Gestor de K8s Port-Forward y SSH ProxyJump",
     "plDebuggerSetValue": "Editar valor de variable (Set Value)",
     "streamingRollingBackupTitle": "Respaldo en streaming por volúmenes rotativos",
-    "systemTrayResidencyTitle": "Permanencia en la bandeja del sistema"
+    "systemTrayResidencyTitle": "Permanencia en la bandeja del sistema",
+    "competitorMigrationTitle": "Migración de conexiones en un clic",
+    "visualModifyTableTitle": "Diseñador visual de estructura de tabla ({mod}+F6)",
+    "dataDictionaryTitle": "Diccionario de datos interactivo",
+    "dataSyncReconcilerTitle": "Sincronización entre bases, Shards y pruebas SQL",
+    "recordFormViewTitle": "Formulario de registro único y asistente Upsert",
+    "gridTotalsFooterTitle": "Totales fijos y columnas de fórmula virtual",
+    "spatialLayerInspectorTitle": "Inspector interactivo de capas espaciales SIG",
+    "directFileQueryAction": "Consultar archivo de datos local directamente",
+    "postfixCompletionHint": "Expansión de plantillas SQL posfijas",
+    "paramProfilesLabel": "Perfiles de parámetros con nombre",
+    "logicalShardQueryTitle": "Consulta difundida en fragmentos lógicos",
+    "sqlUnitTestSarifTitle": "Pruebas unitarias SQL transaccionales e informe SARIF"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funciones / Procedimientos / Disparadores",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "Gestor de K8s Port-Forward y SSH ProxyJump",
     "行内 AI 改写": "Reescritura IA en línea",
     "恒定内存滚动分卷流式备份": "Respaldo en streaming por volúmenes rotativos",
-    "系统托盘常驻": "Permanencia en la bandeja del sistema"
+    "系统托盘常驻": "Permanencia en la bandeja del sistema",
+    "竞品连接一键迁移": "Migración de conexiones en un clic",
+    "设计/修改表结构": "Diseñador visual de estructura de tabla",
+    "生成数据字典": "Diccionario de datos interactivo",
+    "直查数据文件": "Consultar archivo de datos local directamente",
+    "跨库数据同步与分片工作台": "Sincronización entre bases, Shards y pruebas SQL",
+    "单记录表单": "Formulario de registro único y asistente Upsert",
+    "汇总与公式": "Totales fijos y columnas de fórmula virtual",
+    "空间图层": "Inspector interactivo de capas espaciales SIG",
+    "参数方案": "Perfiles de parámetros con nombre",
+    "逻辑分片直查": "Consulta difundida en fragmentos lógicos"
   }
 }

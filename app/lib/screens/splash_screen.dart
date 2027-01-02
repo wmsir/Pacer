@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../config/app_config.dart';
 import '../services/api_service.dart';
+import '../services/app_lock_gate_service.dart';
 import '../services/auth_service.dart';
 import '../theme/pacer_theme.dart';
 import 'home_navigation.dart';
@@ -24,8 +25,11 @@ class _SplashScreenState extends State<SplashScreen> {
   }
 
   Future<void> _initializeApp() async {
-    // 1. 初始化用户会话
-    await AuthService().initSession();
+    // 1. 初始化用户会话与应用安全锁元数据
+    await Future.wait([
+      AuthService().initSession(),
+      AppLockGateService().init(),
+    ]);
 
     // 2. 异步后台探测所有网关节点，绝不阻塞冷启动首屏导航
     unawaited(

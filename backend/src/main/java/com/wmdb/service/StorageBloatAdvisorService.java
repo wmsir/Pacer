@@ -754,4 +754,417 @@ public class StorageBloatAdvisorService {
     private static double round2(double v) {
         return Math.round(v * 100.0) / 100.0;
     }
+
+    // =========================================================================
+    // V17: 最小二乘线性回归磁盘耗尽天数预测（Days-to-Full）与 B-Tree 最左前缀冗余金丝雀回收
+    // =========================================================================
+
+    /**
+     * 用于 B-Tree 最左前缀冗余索引检测的标准索引规格描述。
+     */
+    public record IndexSpec(
+            String dbName,
+            String tableName,
+            String indexName,
+            List<String> columns,
+            boolean unique,
+            boolean primary,
+            String indexType,
+            long sizeBytes) {
+
+        public IndexSpec(String tableName, String indexName, List<String> columns, boolean unique, boolean primary) {
+            this("", tableName, indexName, columns, unique, primary, "BTREE", 0L);
+        }
+
+        public IndexSpec(String dbName, String tableName, String indexName, List<String> columns, boolean unique, boolean primary) {
+            this(dbName, tableName, indexName, columns, unique, primary, "BTREE", 0L);
+        }
+    }
+
+    /**
+     * 基于普通最小二乘线性回归（OLS: {@code sizeGb = intercept + slope * day}）预测磁盘空间耗尽剩余天数（Days-to-Full）。
+     *
+     * @param daySizePoints  历史采样点序列，每项为 {@code [dayOffset, usedSizeGb]}
+     * @param diskCapacityGb 目标存储卷总容量（GB，必须 &gt; 0）
+     * @return 包含斜率（GB/天）、截距、决定系数 R²、当前用量、预计耗尽剩余天数及告警等级的预测报告
+     */
+    public static Map<String, Object> forecastDaysToDiskFull(List<double[]> daySizePoints, double diskCapacityGb) {
+        if (!Double.isFinite(diskCapacityGb) || diskCapacityGb <= 0.0d) {
+            throw new BusinessException("A0400", "磁盘总容量 diskCapacityGb 必须大于 0");
+        }
+        List<double[]> valid = new ArrayList<>();
+        if (daySizePoints != null) {
+            for (double[] pt : daySizePoints) {
+                if (pt != null && pt.length >= 2
+                        && Double.isFinite(pt[0]) && Double.isFinite(pt[1]) && pt[1] >= 0.0d) {
+                    valid.add(new double[]{pt[0], pt[1]});
+                }
+            }
+        }
+        valid.sort(Comparator.comparingDouble(a -> a[0]));
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("diskCapacityGb", round2(diskCapacityGb));
+        out.put("sampleCount", valid.size());
+
+        if (valid.size() < 2) {
+            double latestGb = valid.isEmpty() ? 0.0d : round2(valid.get(0)[1]);
+            out.put("currentSizeGb", latestGb);
+            out.put("usagePct", round2((latestGb / diskCapacityGb) * 100.0d));
+            out.put("slopeGbPerDay", 0.0d);
+            out.put("interceptGb", latestGb);
+            out.put("rSquared", 0.0d);
+            out.put("daysToFull", null);
+            out.put("estimatedFullDate", null);
+            out.put("status", "INSUFFICIENT_DATA");
+            out.put("alertLevel", latestGb >= diskCapacityGb ? "CRITICAL" : "HEALTHY");
+            return out;
+        }
+
+        int n = valid.size();
+        double sumX = 0.0d;
+        double sumY = 0.0d;
+        for (double[] p : valid) {
+            sumX += p[0];
+            sumY += p[1];
+        }
+        double meanX = sumX / n;
+        double meanY = sumY / n;
+
+        double sxx = 0.0d;
+        double sxy = 0.0d;
+        double syy = 0.0d;
+        for (double[] p : valid) {
+            double dx = p[0] - meanX;
+            double dy = p[1] - meanY;
+            sxx += dx * dx;
+            sxy += dx * dy;
+            syy += dy * dy;
+        }
+
+        double maxDay = valid.get(n - 1)[0];
+        double latestObservedGb = valid.get(n - 1)[1];
+        double slope = sxx > 1e-12d ? (sxy / sxx) : 0.0d;
+        double intercept = meanY - slope * meanX;
+        double rSquared = (sxx > 1e-12d && syy > 1e-12d)
+                ? Math.max(0.0d, Math.min(1.0d, (sxy * sxy) / (sxx * syy)))
+                : (syy <= 1e-12d ? 1.0d : 0.0d);
+
+        double fittedLatestGb = Math.max(0.0d, intercept + slope * maxDay);
+        double effectiveCurrentGb = Math.max(latestObservedGb, fittedLatestGb);
+        double usagePct = round2((latestObservedGb / diskCapacityGb) * 100.0d);
+
+        out.put("currentDay", round2(maxDay));
+        out.put("currentSizeGb", round2(latestObservedGb));
+        out.put("fittedCurrentSizeGb", round2(fittedLatestGb));
+        out.put("remainingCapacityGb", round2(Math.max(0.0d, diskCapacityGb - latestObservedGb)));
+        out.put("usagePct", usagePct);
+        out.put("slopeGbPerDay", Math.round(slope * 10_000.0d) / 10_000.0d);
+        out.put("interceptGb", round2(intercept));
+        out.put("rSquared", Math.round(rSquared * 10_000.0d) / 10_000.0d);
+        out.put("projected30dGb", round2(Math.max(0.0d, intercept + slope * (maxDay + 30.0d))));
+        out.put("projected90dGb", round2(Math.max(0.0d, intercept + slope * (maxDay + 90.0d))));
+
+        if (latestObservedGb >= diskCapacityGb || effectiveCurrentGb >= diskCapacityGb) {
+            out.put("daysToFull", 0.0d);
+            out.put("estimatedFullDate", LocalDate.now().format(FMT_ISO_DATE));
+            out.put("status", "DISK_FULL");
+            out.put("alertLevel", "CRITICAL");
+            return out;
+        }
+
+        if (slope <= 1e-9d) {
+            out.put("daysToFull", null);
+            out.put("estimatedFullDate", null);
+            out.put("status", "STABLE_OR_SHRINKING");
+            out.put("alertLevel", usagePct >= 90.0d ? "WARNING" : "HEALTHY");
+            return out;
+        }
+
+        double targetDay = (diskCapacityGb - intercept) / slope;
+        double daysRemaining = Math.max(0.0d, targetDay - maxDay);
+        double roundedDays = round2(daysRemaining);
+        String alertLevel = roundedDays <= 14.0d ? "CRITICAL"
+                : (roundedDays <= 30.0d ? "WARNING" : (roundedDays <= 90.0d ? "NOTICE" : "HEALTHY"));
+
+        out.put("daysToFull", roundedDays);
+        out.put("estimatedFullDate", LocalDate.now().plusDays(Math.round(daysRemaining)).format(FMT_ISO_DATE));
+        out.put("status", "GROWING");
+        out.put("alertLevel", alertLevel);
+        return out;
+    }
+
+    /**
+     * 检测 B-Tree 最左前缀重叠冗余索引（如 {@code (a)} 被 {@code (a, b)} 完全覆盖），
+     * 严格保护主键与唯一约束语义，并生成零风险的 {@code ALTER TABLE ... ALTER INDEX ... INVISIBLE} 金丝雀灰度回收 SQL。
+     */
+    public static List<Map<String, Object>> detectRedundantPrefixIndexes(List<IndexSpec> indexes) {
+        if (indexes == null || indexes.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, List<IndexSpec>> byTable = new LinkedHashMap<>();
+        for (IndexSpec spec : indexes) {
+            if (spec == null || spec.tableName() == null || spec.tableName().isBlank()
+                    || spec.indexName() == null || spec.indexName().isBlank()
+                    || spec.columns() == null || spec.columns().isEmpty()) {
+                continue;
+            }
+            if (!isBtreeCompatibleType(spec.indexType())) {
+                continue;
+            }
+            String key = (safeString(spec.dbName()) + "." + safeString(spec.tableName())).toLowerCase(Locale.ROOT);
+            byTable.computeIfAbsent(key, k -> new ArrayList<>()).add(spec);
+        }
+
+        List<Map<String, Object>> findings = new ArrayList<>();
+        for (List<IndexSpec> tableSpecs : byTable.values()) {
+            Set<String> flagged = new HashSet<>();
+            for (int i = 0; i < tableSpecs.size(); i++) {
+                IndexSpec narrow = tableSpecs.get(i);
+                if (narrow.primary() || "PRIMARY".equalsIgnoreCase(narrow.indexName().trim())) {
+                    continue;
+                }
+                String narrowKey = narrow.indexName().trim().toLowerCase(Locale.ROOT);
+                if (flagged.contains(narrowKey)) {
+                    continue;
+                }
+
+                for (int j = 0; j < tableSpecs.size(); j++) {
+                    if (i == j) continue;
+                    IndexSpec wider = tableSpecs.get(j);
+                    if (wider.columns().size() < narrow.columns().size()) {
+                        continue;
+                    }
+                    // 保护唯一性约束：单列/窄列 UNIQUE 索引不可被更宽的联合索引替代（联合唯一允许前缀列重复）
+                    if (narrow.unique() && (!wider.unique() || wider.columns().size() > narrow.columns().size())) {
+                        continue;
+                    }
+                    // 完全同列重复索引消重判定：优先保留 PRIMARY / UNIQUE / 字典序较小者
+                    if (narrow.columns().size() == wider.columns().size()) {
+                        if (wider.primary() || (wider.unique() && !narrow.unique())) {
+                            // wider 约束更强，标记 narrow 冗余
+                        } else if (narrow.indexName().compareToIgnoreCase(wider.indexName()) <= 0) {
+                            continue;
+                        }
+                    }
+
+                    if (isLeftPrefixOf(narrow.columns(), wider.columns())) {
+                        flagged.add(narrowKey);
+                        String safeDb = safeString(narrow.dbName());
+                        String safeTbl = narrow.tableName().trim();
+                        String safeIdx = narrow.indexName().trim();
+                        String invisibleDdl = buildInvisibleCanaryDdlSafe(safeDb, safeTbl, safeIdx, true);
+                        String visibleRestoreDdl = buildInvisibleCanaryDdlSafe(safeDb, safeTbl, safeIdx, false);
+                        String dropDdl = buildDropIndexDdlSafe(safeDb, safeTbl, safeIdx, SqlDialect.MYSQL);
+
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("dbName", safeDb);
+                        item.put("tableName", safeTbl);
+                        item.put("indexName", safeIdx);
+                        item.put("columns", narrow.columns());
+                        item.put("coveredByIndex", wider.indexName().trim());
+                        item.put("coveredByColumns", wider.columns());
+                        item.put("reclaimableBytes", Math.max(0L, narrow.sizeBytes()));
+                        item.put("reclaimableMb", bytesToMb(narrow.sizeBytes()));
+                        item.put("invisibleCanaryDdl", invisibleDdl);
+                        item.put("restoreVisibleDdl", visibleRestoreDdl);
+                        item.put("dropDdl", dropDdl);
+                        item.put("reason", "B-Tree 索引 (" + String.join(", ", narrow.columns())
+                                + ") 已被联合索引 " + wider.indexName().trim()
+                                + " (" + String.join(", ", wider.columns())
+                                + ") 的最左前缀完全覆盖，建议先置为 INVISIBLE 金丝雀观察无慢查询退化后再在线回收");
+                        findings.add(item);
+                        break;
+                    }
+                }
+            }
+        }
+        return findings;
+    }
+
+    /**
+     * 综合服务接口（供 {@code POST /api/v1/omni-gov/storage/forecast-and-redundant} 调用）：
+     * 支持实时连接目标实例采集表容量与索引定义，和/或对传入的时间序列容量点与索引规格执行回归预测及冗余检测。
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> analyzeForecastAndRedundantIndexes(SysUser user, Map<String, Object> req) {
+        if (user == null || user.getUsername() == null || user.getUsername().isBlank()) {
+            throw new BusinessException("A0220", "未登录或登录凭据已过期");
+        }
+        Map<String, Object> safeReq = req != null ? req : Collections.emptyMap();
+        Long instanceId = parseOptLong(safeReq.get("instanceId"));
+        String dbName = safeReq.get("dbName") != null ? String.valueOf(safeReq.get("dbName")).trim() : "";
+        double diskCapacityGb = parseOptDouble(safeReq.get("diskCapacityGb"), 500.0d);
+
+        List<double[]> points = parseDaySizePoints(safeReq.get("daySizePoints"));
+        List<IndexSpec> specs = parseIndexSpecs(safeReq.get("indexes"), dbName);
+        Map<String, Object> liveBloatReport = null;
+
+        if (instanceId != null) {
+            DbInstance instance = dbInstanceService.requireInstanceAccess(instanceId, user);
+            String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
+            String filterDb = EnterprisePowerOpsService.validateOptionalIdentifier(dbName, "数据库名");
+            String pwd = dbInstanceService.resolvePassword(instance);
+            String jdbcUrl = filterDb.isEmpty()
+                    ? instance.getJdbcUrl()
+                    : JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), filterDb);
+
+            List<EnterprisePowerOpsService.TableStorageMetric> tableMetrics = new ArrayList<>();
+            List<EnterprisePowerOpsService.IndexUsageMetric> indexUsages = new ArrayList<>();
+            List<EnterprisePowerOpsService.IndexDefinitionMeta> indexDefs = new ArrayList<>();
+
+            try (Connection conn = targetDataSourceManager.getConnection(
+                    instance, jdbcUrl, instance.getUsername(), pwd, PROBE_TIMEOUT_SEC)) {
+                try { conn.setReadOnly(true); } catch (Exception ignored) {}
+                if ("mysql".equals(dbType) || "mariadb".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
+                    collectMysqlStorageAndIndexMetrics(conn, filterDb, tableMetrics, indexUsages, indexDefs);
+                } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
+                    collectPostgresStorageAndIndexMetrics(conn, filterDb, tableMetrics, indexUsages, indexDefs);
+                }
+            } catch (Exception ex) {
+                log.warn("实时采集实例 {} 容量预测与冗余索引元数据降级: {}", instance.getName(), ex.getMessage());
+            }
+
+            liveBloatReport = analyzeStorageBloatAndIndexes(dbType, tableMetrics, indexUsages, indexDefs);
+            if (specs.isEmpty() && !indexDefs.isEmpty()) {
+                Map<String, Long> sizeByIdx = new HashMap<>();
+                for (EnterprisePowerOpsService.IndexUsageMetric um : indexUsages) {
+                    String k = (safeString(um.dbName()) + "." + safeString(um.tableName()) + "." + safeString(um.indexName()))
+                            .toLowerCase(Locale.ROOT);
+                    sizeByIdx.put(k, um.indexSizeBytes());
+                }
+                for (EnterprisePowerOpsService.IndexDefinitionMeta def : indexDefs) {
+                    String k = (safeString(def.dbName()) + "." + safeString(def.tableName()) + "." + safeString(def.indexName()))
+                            .toLowerCase(Locale.ROOT);
+                    specs.add(new IndexSpec(def.dbName(), def.tableName(), def.indexName(),
+                            def.columns(), def.unique(), def.primary(), "BTREE", sizeByIdx.getOrDefault(k, 0L)));
+                }
+            }
+            if (points.isEmpty() && liveBloatReport.get("growthProjection90d") instanceof Map<?, ?> gp) {
+                double currMb = parseOptDouble(gp.get("currentSizeMb"), 0.0d);
+                double dailyMb = parseOptDouble(gp.get("estimatedDailyGrowthMb"), 0.0d);
+                if (currMb > 0.0d) {
+                    double currGb = currMb / 1024.0d;
+                    double dailyGb = dailyMb / 1024.0d;
+                    points.add(new double[]{-30.0d, Math.max(0.01d, currGb - dailyGb * 30.0d)});
+                    points.add(new double[]{-15.0d, Math.max(0.01d, currGb - dailyGb * 15.0d)});
+                    points.add(new double[]{0.0d, currGb});
+                }
+            }
+        }
+
+        Map<String, Object> forecast = forecastDaysToDiskFull(points, diskCapacityGb);
+        List<Map<String, Object>> redundant = detectRedundantPrefixIndexes(specs);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("instanceId", instanceId);
+        out.put("dbName", dbName);
+        out.put("diskCapacityGb", diskCapacityGb);
+        out.put("forecast", forecast);
+        out.put("redundantPrefixIndexes", redundant);
+        out.put("redundantCount", redundant.size());
+        if (liveBloatReport != null) {
+            out.put("liveStorageSummary", liveBloatReport.get("summary"));
+        }
+        return out;
+    }
+
+    private static boolean isBtreeCompatibleType(String indexType) {
+        if (indexType == null || indexType.isBlank()) return true;
+        String up = indexType.trim().toUpperCase(Locale.ROOT);
+        return "BTREE".equals(up) || "B-TREE".equals(up) || "NORMAL".equals(up) || "CLUSTERED".equals(up) || "NONCLUSTERED".equals(up);
+    }
+
+    private static String buildInvisibleCanaryDdlSafe(String dbName, String tableName, String indexName, boolean invisible) {
+        if (tableName == null || indexName == null
+                || !EnterprisePowerOpsService.SAFE_IDENTIFIER.matcher(tableName).matches()
+                || !EnterprisePowerOpsService.SAFE_IDENTIFIER.matcher(indexName).matches()) {
+            return "";
+        }
+        String safeDb = (dbName != null && EnterprisePowerOpsService.SAFE_IDENTIFIER.matcher(dbName).matches()) ? dbName : "";
+        return "ALTER TABLE " + qualifyTable(safeDb, tableName, SqlDialect.MYSQL)
+                + " ALTER INDEX " + quoteIdent(indexName, SqlDialect.MYSQL)
+                + (invisible ? " INVISIBLE;" : " VISIBLE;");
+    }
+
+    private static List<double[]> parseDaySizePoints(Object raw) {
+        if (!(raw instanceof List<?> list) || list.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<double[]> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof double[] arr && arr.length >= 2) {
+                out.add(new double[]{arr[0], arr[1]});
+            } else if (item instanceof List<?> pair && pair.size() >= 2) {
+                Double d = parseOptDoubleObj(pair.get(0));
+                Double s = parseOptDoubleObj(pair.get(1));
+                if (d != null && s != null) out.add(new double[]{d, s});
+            } else if (item instanceof Map<?, ?> m) {
+                Double d = parseOptDoubleObj(m.get("day") != null ? m.get("day") : m.get("x"));
+                Double s = parseOptDoubleObj(m.get("sizeGb") != null ? m.get("sizeGb") : m.get("y"));
+                if (d != null && s != null) out.add(new double[]{d, s});
+            }
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<IndexSpec> parseIndexSpecs(Object raw, String defaultDb) {
+        if (!(raw instanceof List<?> list) || list.isEmpty()) {
+            return new ArrayList<>();
+        }
+        List<IndexSpec> out = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof IndexSpec spec) {
+                out.add(spec);
+            } else if (item instanceof Map<?, ?> m) {
+                String db = m.get("dbName") != null ? String.valueOf(m.get("dbName")).trim() : defaultDb;
+                String tbl = m.get("tableName") != null ? String.valueOf(m.get("tableName")).trim() : "";
+                String idx = m.get("indexName") != null ? String.valueOf(m.get("indexName")).trim() : "";
+                List<String> cols = new ArrayList<>();
+                if (m.get("columns") instanceof List<?> cl) {
+                    for (Object c : cl) {
+                        if (c != null && !String.valueOf(c).isBlank()) cols.add(String.valueOf(c).trim());
+                    }
+                }
+                boolean uniq = Boolean.TRUE.equals(m.get("unique")) || "true".equalsIgnoreCase(String.valueOf(m.get("unique")));
+                boolean pri = Boolean.TRUE.equals(m.get("primary")) || "true".equalsIgnoreCase(String.valueOf(m.get("primary")));
+                String type = m.get("indexType") != null ? String.valueOf(m.get("indexType")).trim() : "BTREE";
+                Long bytes = parseOptLong(m.get("sizeBytes"));
+                if (!tbl.isEmpty() && !idx.isEmpty() && !cols.isEmpty()) {
+                    out.add(new IndexSpec(db, tbl, idx, cols, uniq, pri, type, bytes != null ? bytes : 0L));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Long parseOptLong(Object v) {
+        if (v == null) return null;
+        if (v instanceof Number n) return n.longValue();
+        String s = String.valueOf(v).trim();
+        if (s.isEmpty()) return null;
+        try {
+            return Long.parseLong(s);
+        } catch (NumberFormatException ex) {
+            throw new BusinessException("A0400", "数值参数格式非法：" + s);
+        }
+    }
+
+    private static Double parseOptDoubleObj(Object v) {
+        if (v == null) return null;
+        if (v instanceof Number n) return n.doubleValue();
+        String s = String.valueOf(v).trim();
+        if (s.isEmpty()) return null;
+        try {
+            return Double.parseDouble(s);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+    }
+
+    private static double parseOptDouble(Object v, double fallback) {
+        Double d = parseOptDoubleObj(v);
+        return d != null ? d : fallback;
+    }
 }

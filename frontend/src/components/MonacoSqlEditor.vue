@@ -25,6 +25,7 @@ import {
   type InsertStatementInfo,
 } from '../utils/insertHints'
 import { expandWebPostfixAtOffset } from '../utils/webSqlIntel'
+import { expandPostfixSql } from '../utils/omniFlagshipTools'
 
 const props = withDefaults(
   defineProps<{
@@ -225,6 +226,23 @@ const expandPostfixAtCursor = (): { expanded: boolean; label?: string } => {
   if (!model) return { expanded: false }
   const offset = getCursorOffset()
   const fullText = model.getValue()
+  const knownTables = (props.tables || []).map((t) => t.tableName).filter(Boolean)
+  const omniHit = expandPostfixSql(fullText, offset, { knownTables })
+  if (omniHit) {
+    const startPos = model.getPositionAt(omniHit.replacedFrom)
+    const endPos = model.getPositionAt(omniHit.replacedTo)
+    editor.executeEdits('pacer-postfix', [
+      {
+        range: new monaco.Range(startPos.lineNumber, startPos.column, endPos.lineNumber, endPos.column),
+        text: omniHit.expanded,
+        forceMoveMarkers: true
+      }
+    ])
+    const nextPos = model.getPositionAt(omniHit.cursorOffset)
+    editor.setPosition(nextPos)
+    editor.focus()
+    return { expanded: true, label: omniHit.label }
+  }
   const hit = expandWebPostfixAtOffset(fullText, offset)
   if (!hit) return { expanded: false }
   const startPos = model.getPositionAt(hit.replacedFrom)
@@ -372,6 +390,11 @@ onMounted(() => {
     // Ctrl/Cmd + I -> open inline AI rewrite diff bar
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, () => {
       emit('inline-ai', getSelectedOrCurrentStatement())
+    })
+
+    // Ctrl/Cmd + Period -> instant DataGrip-style postfix SQL expansion (.sel/.cnt/.nn/.null/.in/.join/.grp/.ord)
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Period, () => {
+      expandPostfixAtCursor()
     })
 
     editor.onDidChangeModelContent(() => {

@@ -381,23 +381,29 @@ function ensureGlobalSqlCompletionProvider() {
         }
       }
 
-      // 0. Postfix suffix quick-expand completions (`.sel`, `.cnt`, `.nn`, `.desc`, `.grp`, etc.)
+      // 0. Postfix suffix quick-expand completions (`.sel`, `.cnt`, `.nn`, `.null`, `.in`, `.join`, `.ord`, `.grp`, etc.)
       const postfixHits = matchWebPostfixSuggestions(lineBefore)
-      const postfixSuggestions: monaco.languages.CompletionItem[] = postfixHits.map((hit, idx) => ({
-        label: `${hit.expression}${hit.template.suffix}`,
-        kind: monaco.languages.CompletionItemKind.Snippet,
-        insertText: hit.expanded,
-        detail: `${hit.template.label} · ${hit.template.description}`,
-        documentation: { value: `\`${hit.expanded}\`` },
-        sortText: `0_pf_${idx}_${hit.template.suffix}`,
-        filterText: `${hit.expression}${hit.template.suffix}`,
-        range: {
-          startLineNumber: position.lineNumber,
-          endLineNumber: position.lineNumber,
-          startColumn: Math.max(1, position.column - hit.replaceLen),
-          endColumn: position.column
+      const postfixSuggestions: monaco.languages.CompletionItem[] = postfixHits.map((hit, idx) => {
+        const snippetOut = hit.template.snippetText ? hit.template.snippetText(hit.expression) : hit.expanded
+        return {
+          label: `${hit.expression}${hit.template.suffix}`,
+          kind: monaco.languages.CompletionItemKind.Snippet,
+          insertText: snippetOut,
+          insertTextRules: hit.template.snippetText
+            ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet
+            : undefined,
+          detail: `${hit.template.label} · ${hit.template.description}`,
+          documentation: { value: `\`${hit.expanded}\`` },
+          sortText: `0_pf_${idx}_${hit.template.suffix}`,
+          filterText: `${hit.expression}${hit.template.suffix}`,
+          range: {
+            startLineNumber: position.lineNumber,
+            endLineNumber: position.lineNumber,
+            startColumn: Math.max(1, position.column - hit.replaceLen),
+            endColumn: position.column
+          }
         }
-      }))
+      })
 
       // 1. Qualified `alias.` or `table.` column completion (require unquoted qualifier to start with [A-Za-z_] so decimals like `10.` never trigger)
       const qualMatch =

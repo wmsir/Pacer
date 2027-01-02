@@ -6,10 +6,12 @@ import '../l10n/app_localizations.dart';
 import '../models/compliance_models.dart';
 import '../models/ticket_model.dart';
 import '../services/api_service.dart';
+import '../services/app_lock_gate_service.dart';
 import '../services/auth_service.dart';
 import '../services/encrypted_offline_cache_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
+import '../widgets/governance/app_lock_pin_sheet.dart';
 import '../widgets/step_up_mfa_dialog.dart';
 import '../widgets/ticket_pr_comments_card.dart';
 
@@ -69,6 +71,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
   bool _isOfflineReadOnly = false;
   DateTime? _offlineSavedAt;
   OfflineTicketDetailSnapshot? _availableOfflineSnapshot;
+  bool _hasLockedOfflineSnapshot = false;
   List<TicketReviewComment> _cachedComments = const [];
 
   // 字段级变更爆炸半径 & SQL 质量断言核验状态
@@ -85,13 +88,38 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
   void initState() {
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
+    AppLockGateService().addListener(_onAppLockStateChanged);
     if (widget.initialOfflineSnapshot != null) {
-      _applyOfflineSnapshot(widget.initialOfflineSnapshot!);
+      if (AppLockGateService().requiresUnlock) {
+        _isOfflineReadOnly = true;
+        _hasLockedOfflineSnapshot = true;
+        _isLoading = false;
+      } else {
+        _applyOfflineSnapshot(widget.initialOfflineSnapshot!);
+      }
     } else if (widget.initialOfflineReadOnly) {
       _loadOfflineSnapshotDirectly();
     } else {
       _loadDetail();
     }
+  }
+
+  void _onAppLockStateChanged() {
+    if (!mounted) return;
+    if (!AppLockGateService().requiresUnlock &&
+        _hasLockedOfflineSnapshot &&
+        _detail == null) {
+      if (widget.initialOfflineSnapshot != null) {
+        setState(() {
+          _hasLockedOfflineSnapshot = false;
+          _applyOfflineSnapshot(widget.initialOfflineSnapshot!);
+        });
+        return;
+      }
+      _loadOfflineSnapshotDirectly();
+      return;
+    }
+    setState(() {});
   }
 
   void _applyOfflineSnapshot(OfflineTicketDetailSnapshot snapshot) {
@@ -107,6 +135,22 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
   }
 
   Future<void> _loadOfflineSnapshotDirectly() async {
+    if (AppLockGateService().requiresUnlock) {
+      final savedAt =
+          await TicketService().probeOfflineTicketDetailSavedAt(widget.ticket.id);
+      if (!mounted) return;
+      setState(() {
+        _isOfflineReadOnly = true;
+        _hasLockedOfflineSnapshot = savedAt != null;
+        _offlineSavedAt = savedAt;
+        _isLoading = false;
+        if (savedAt == null) {
+          _isOfflineReadOnly = false;
+          _detailError = '当前处于离线状态且未找到该工单的本地加密缓存快照，请联网后重新拉取。';
+        }
+      });
+      return;
+    }
     setState(() {
       _isLoading = true;
       _detailError = null;
@@ -114,7 +158,10 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
     final cached = await TicketService().loadOfflineTicketDetail(widget.ticket.id);
     if (!mounted) return;
     if (cached != null) {
-      setState(() => _applyOfflineSnapshot(cached));
+      setState(() {
+        _hasLockedOfflineSnapshot = false;
+        _applyOfflineSnapshot(cached);
+      });
       return;
     }
     setState(() {
@@ -142,12 +189,21 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
       });
       unawaited(_loadGovernanceVerification(detail));
     } catch (e) {
-      final cached =
-          await TicketService().loadOfflineTicketDetail(widget.ticket.id);
+      OfflineTicketDetailSnapshot? cached;
+      var lockedAvailable = false;
+      if (AppLockGateService().requiresUnlock) {
+        final savedAt =
+            await TicketService().probeOfflineTicketDetailSavedAt(widget.ticket.id);
+        lockedAvailable = savedAt != null;
+      } else {
+        cached =
+            await TicketService().loadOfflineTicketDetail(widget.ticket.id);
+      }
       if (!mounted) return;
       setState(() {
         _detailError = '加载生产工单详情失败：$e';
         _availableOfflineSnapshot = cached;
+        _hasLockedOfflineSnapshot = lockedAvailable;
         _isLoading = false;
       });
     }
@@ -305,8 +361,29 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
 
   @override
   void dispose() {
+    AppLockGateService().removeListener(_onAppLockStateChanged);
     _tabController.dispose();
     super.dispose();
+  }
+
+  Future<void> _unlockAndViewOfflineDetail() async {
+    final unlocked = await AppLockPinSheet.ensureUnlocked(context);
+    if (!unlocked || !mounted) return;
+    if (_availableOfflineSnapshot != null) {
+      setState(() {
+        _hasLockedOfflineSnapshot = false;
+        _applyOfflineSnapshot(_availableOfflineSnapshot!);
+      });
+      return;
+    }
+    if (widget.initialOfflineSnapshot != null) {
+      setState(() {
+        _hasLockedOfflineSnapshot = false;
+        _applyOfflineSnapshot(widget.initialOfflineSnapshot!);
+      });
+      return;
+    }
+    await _loadOfflineSnapshotDirectly();
   }
 
   void _showRejectDialog() {
@@ -1045,7 +1122,50 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
       ),
       body: _isLoading
           ? const Center(child: CircularProgressIndicator())
-          : _detailError != null
+          : (_isOfflineReadOnly && AppLockGateService().requiresUnlock)
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Card(
+                      key: const Key('ticket_detail_app_lock_gate_card'),
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(color: borderColor),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(20),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.enhanced_encryption_outlined,
+                              size: 42,
+                              color: PacerTheme.primaryBlue,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              appTr('appLockGateLockedBanner'),
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            ElevatedButton.icon(
+                              key: const Key('ticket_detail_unlock_pin_btn'),
+                              onPressed: _unlockAndViewOfflineDetail,
+                              icon: const Icon(Icons.lock_open, size: 16),
+                              label: Text(appTr('appLockUnlockAction')),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              : _detailError != null
               ? Center(
                   child: Padding(
                     padding: const EdgeInsets.all(24),
@@ -1072,15 +1192,12 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                           icon: const Icon(Icons.refresh, size: 18),
                           label: const Text('重新拉取真实工单详情'),
                         ),
-                        if (_availableOfflineSnapshot != null) ...[
+                        if (_availableOfflineSnapshot != null ||
+                            _hasLockedOfflineSnapshot) ...[
                           const SizedBox(height: 12),
                           OutlinedButton.icon(
                             key: const Key('ticket_detail_view_offline_cache_btn'),
-                            onPressed: () {
-                              setState(() {
-                                _applyOfflineSnapshot(_availableOfflineSnapshot!);
-                              });
-                            },
+                            onPressed: _unlockAndViewOfflineDetail,
                             icon: const Icon(Icons.offline_pin_outlined, size: 18),
                             label: Text(appTr('offlineViewCachedSnapshot')),
                           ),

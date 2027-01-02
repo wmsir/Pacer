@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s ポートフォワード・多段 SSH トンネル管理",
     "plDebuggerSetValue": "デバッグ変数の値を編集 (Set Value)",
     "streamingRollingBackupTitle": "定メモリ・ローリング分巻ストリーミングバックアップ",
-    "systemTrayResidencyTitle": "システムトレイ常駐設定"
+    "systemTrayResidencyTitle": "システムトレイ常駐設定",
+    "competitorMigrationTitle": "ワンクリック接続設定移行ウィザード",
+    "visualModifyTableTitle": "ビジュアルテーブル構造デザイナー ({mod}+F6)",
+    "dataDictionaryTitle": "インタラクティブデータ辞書生成・出力",
+    "dataSyncReconcilerTitle": "DB間データ同期・論理シャード検索・単体テスト",
+    "recordFormViewTitle": "単一レコードフォーム編集＆Upsertウィザード",
+    "gridTotalsFooterTitle": "固定集計フッター＆仮想計算カラム",
+    "spatialLayerInspectorTitle": "インタラクティブ空間GISレイヤー検査",
+    "directFileQueryAction": "ローカルデータファイルを直接クエリ",
+    "postfixCompletionHint": "ポストフィックスSQL展開",
+    "paramProfilesLabel": "名前付きパラメータプロファイル",
+    "logicalShardQueryTitle": "論理シャード一括ブロードキャスト検索",
+    "sqlUnitTestSarifTitle": "トランザクション単体テスト＆SARIFレポート"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 関数 / ストアドプロシージャ / トリガー",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s ポートフォワード・多段 SSH トンネル管理",
     "行内 AI 改写": "インライン AI リライト",
     "恒定内存滚动分卷流式备份": "定メモリ・ローリング分巻ストリーミングバックアップ",
-    "系统托盘常驻": "システムトレイ常駐設定"
+    "系统托盘常驻": "システムトレイ常駐設定",
+    "竞品连接一键迁移": "ワンクリック接続設定移行ウィザード",
+    "设计/修改表结构": "ビジュアルテーブル構造デザイナー",
+    "生成数据字典": "インタラクティブデータ辞書生成・出力",
+    "直查数据文件": "ローカルデータファイルを直接クエリ",
+    "跨库数据同步与分片工作台": "DB間データ同期・論理シャード検索・単体テスト",
+    "单记录表单": "単一レコードフォーム編集＆Upsertウィザード",
+    "汇总与公式": "固定集計フッター＆仮想計算カラム",
+    "空间图层": "インタラクティブ空間GISレイヤー検査",
+    "参数方案": "名前付きパラメータプロファイル",
+    "逻辑分片直查": "論理シャード一括ブロードキャスト検索"
   }
 }

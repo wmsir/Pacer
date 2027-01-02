@@ -1,9 +1,19 @@
+pub mod competitor_importers;
 pub mod dbeaver;
 pub mod jdbc;
 pub mod matcher;
 pub mod sql_dump;
 pub mod sql_script;
 pub mod xlsx;
+
+pub use competitor_importers::{
+    competitor_discovery_roots, decode_heidisql_password, decrypt_navicat_password_auto,
+    decrypt_navicat_v11_password, decrypt_navicat_v12_password, discover_competitor_config_files,
+    encrypt_navicat_v11_password, encrypt_navicat_v12_password, parse_competitor_connections,
+    parse_datagrip_xml, parse_env_compose_or_dsn, parse_heidisql_txt, parse_navicat_ncx,
+    parse_tableplus_or_sequel, CompetitorConfigCandidateDto, CompetitorParseBatch,
+    CompetitorSourceType, ParsedCompetitorConnection,
+};
 
 pub use dbeaver::{
     decrypt_dbeaver_credentials, discover_local_dbeaver_files, encrypt_dbeaver_credentials,

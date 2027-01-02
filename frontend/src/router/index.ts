@@ -8,6 +8,7 @@ import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router
 import Login from '../views/Login.vue'
 import Layout from '../views/Layout.vue'
 import DataServiceAndLineageHub from '../views/DataServiceAndLineageHub.vue'
+import OmniGovernanceAndShardHub from '../views/OmniGovernanceAndShardHub.vue'
 
 import { useUserStore } from '../store/user'
 import { isHarmonyBuildMode } from '../utils/harmony'
@@ -123,6 +124,11 @@ const routes = [
         path: 'data-service-hub',
         name: 'DataServiceAndLineageHub',
         component: DataServiceAndLineageHub
+      },
+      {
+        path: 'omni-flagship-hub',
+        name: 'OmniGovernanceAndShardHub',
+        component: OmniGovernanceAndShardHub
       },
       {
         path: 'audit-dashboard',
@@ -366,7 +372,13 @@ router.beforeEach(async (to, _from, next) => {
                 userStore.hasPermission('/enterprise-ops') ||
                 userStore.hasPermission('/data-masking') ||
                 userStore.hasPermission('/schema-compare')
-              : userStore.hasPermission(requiredPermissionPath)
+              : requiredPermissionPath === '/omni-flagship-hub'
+                ? userStore.hasPermission('/omni-flagship-hub') ||
+                  userStore.hasPermission('/data-service-hub') ||
+                  userStore.hasPermission('/enterprise-ops') ||
+                  userStore.hasPermission('/data-masking') ||
+                  userStore.hasPermission('/schema-compare')
+                : userStore.hasPermission(requiredPermissionPath)
 
     if (!hasRoutePermission) {
       ElMessage.warning({

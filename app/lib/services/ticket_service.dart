@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import '../models/ticket_model.dart';
 import 'api_service.dart';
+import 'app_lock_gate_service.dart';
 import 'auth_service.dart';
 import 'encrypted_offline_cache_service.dart';
 import 'mock_data_service.dart';
@@ -127,6 +128,17 @@ class TicketService extends ChangeNotifier {
       _offlineSnapshotSavedAt = null;
       return;
     }
+    if (AppLockGateService().requiresUnlock) {
+      final savedAt =
+          await EncryptedOfflineCacheService().probeValidSnapshotSavedAt(
+        recordKey: EncryptedOfflineCacheService.ticketListRecordKey,
+        username: user.username,
+        sessionToken: user.token,
+      );
+      _hasAvailableOfflineSnapshot = savedAt != null;
+      _offlineSnapshotSavedAt = savedAt;
+      return;
+    }
     final snapshot = await EncryptedOfflineCacheService().loadTicketList(
       username: user.username,
       sessionToken: user.token,
@@ -138,6 +150,21 @@ class TicketService extends ChangeNotifier {
       _hasAvailableOfflineSnapshot = false;
       _offlineSnapshotSavedAt = null;
     }
+  }
+
+  /// 探测指定工单是否存在未过期的加密离线详情信封（安全锁锁定状态下不解密密文）
+  Future<DateTime?> probeOfflineTicketDetailSavedAt(int ticketId) async {
+    final user = AuthService().currentUser;
+    if (!AuthService().hasLiveToken ||
+        user == null ||
+        ApiService().isSandboxDemoMode) {
+      return null;
+    }
+    return EncryptedOfflineCacheService().probeValidSnapshotSavedAt(
+      recordKey: EncryptedOfflineCacheService.detailRecordKey(ticketId),
+      username: user.username,
+      sessionToken: user.token,
+    );
   }
 
   /// 用户显式选择查看本地加密离线只读工单快照（绝不伪造演示数据，写操作保持禁用）

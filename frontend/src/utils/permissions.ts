@@ -46,6 +46,7 @@ export const SYSTEM_PERMISSION_TREE: PermissionNode[] = [
       { id: '/data-masking', name: '动态脱敏配置', description: '手机号、身份证、银行卡等脱敏规则策略配置' },
       { id: '/enterprise-ops', name: '企业运维与安全总控', description: '时间点闪回回滚、全库敏感字段自动探测、分区表生命周期、真实巡检拓扑血缘与异构迁移评估' },
       { id: '/data-service-hub', name: '数据服务与血缘中心', description: '字段级数据血缘与爆炸半径评估、低代码受控 Data API 发布、内核参数基线对比、SQL 质量断言与脱敏子集导出' },
+      { id: '/omni-flagship-hub', name: '全栈分片与治理旗舰中心', description: '逻辑分片广播查询与金丝雀波次、ASH 会话等待与假想索引、PII 敏感列自动探查与多角色脱敏预演、数据字典与统一闪回、动态数据接口与事件推送、事务回滚 SQL 单测与持续集成报告' },
       { id: '/audit-dashboard', name: 'SQL 审计大盘', description: '全站 SQL 操作审计日志、拦截监控与合规看板' }
     ]
   },
@@ -196,6 +197,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-masking',
       '/enterprise-ops',
       '/data-service-hub',
+      '/omni-flagship-hub',
       '/audit-dashboard',
       '/instance-list',
       '/resource-group-list',
@@ -230,6 +232,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-archiving',
       '/data-masking',
       '/data-service-hub',
+      '/omni-flagship-hub',
       '/resource-group-list',
       '/workflow-designer'
     ]
@@ -257,6 +260,7 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/data-masking',
       '/enterprise-ops',
       '/data-service-hub',
+      '/omni-flagship-hub',
       '/compliance-center'
     ]
   },
@@ -271,7 +275,8 @@ export const PRESET_PERMISSION_PACKAGES: Record<string, { name: string; icon: st
       '/instance-sessions',
       '/instance-params',
       '/enterprise-ops',
-      '/data-service-hub'
+      '/data-service-hub',
+      '/omni-flagship-hub'
     ]
   }
 }

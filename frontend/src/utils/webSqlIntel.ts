@@ -4,6 +4,9 @@
  */
 
 import { computeSqlLineDiff } from './sqlDiffAndSplit'
+import { expandPostfixSql } from './omniFlagshipTools'
+
+export { expandPostfixSql }
 
 // ==================== Lightweight SQL Lexer ====================
 
@@ -559,7 +562,24 @@ export interface WebPostfixTemplate {
   label: string
   description: string
   example: string
+  snippetText?: (expr: string) => string
+  cursorInsideParens?: boolean
   expand: (expr: string) => string
+}
+
+function inferWebPostfixJoinTarget(expr: string): string {
+  const segs = expr.split('.')
+  const last = (segs[segs.length - 1] || expr).replace(/^[`"\[]|[`"\]]$/g, '')
+  const fk = /^(.+)_id$/i.exec(last)
+  if (fk && fk[1]) {
+    const base = fk[1]
+    const target = /y$/i.test(base) && !/[aeiou]y$/i.test(base) ? `${base.slice(0, -1)}ies` : `${base}s`
+    return `JOIN ${target} ON ${expr} = ${target}.id`
+  }
+  if (segs.length > 1) {
+    return `JOIN target_table ON ${expr} = target_table.${last}`
+  }
+  return `JOIN ${expr} ON ${expr}.id = `
 }
 
 export const WEB_POSTFIX_TEMPLATES: WebPostfixTemplate[] = [
@@ -590,6 +610,29 @@ export const WEB_POSTFIX_TEMPLATES: WebPostfixTemplate[] = [
     description: '展开为 <字段> IS NULL',
     example: 'deleted_at.null → deleted_at IS NULL',
     expand: (expr) => `${expr} IS NULL`
+  },
+  {
+    suffix: '.in',
+    label: 'IN (...) 集合条件',
+    description: '展开为 <字段> IN (...)',
+    example: 'status.in → status IN ()',
+    cursorInsideParens: true,
+    snippetText: (expr) => `${expr} IN ($0)`,
+    expand: (expr) => `${expr} IN ()`
+  },
+  {
+    suffix: '.join',
+    label: 'JOIN 关联模板',
+    description: '根据外键列或目标表智能生成 JOIN ... ON ...',
+    example: 'o.user_id.join → JOIN users ON o.user_id = users.id',
+    expand: (expr) => inferWebPostfixJoinTarget(expr)
+  },
+  {
+    suffix: '.ord',
+    label: 'ORDER BY ... DESC',
+    description: '展开为 ORDER BY <字段> DESC',
+    example: 'created_at.ord → ORDER BY created_at DESC',
+    expand: (expr) => `ORDER BY ${expr} DESC`
   },
   {
     suffix: '.desc',
@@ -649,7 +692,9 @@ export function expandWebPostfixAtOffset(text: string, offset: number): PostfixE
   const replacedTo = pos
   const expandedSnippet = tpl.expand(expr)
   const newText = text.slice(0, replacedFrom) + expandedSnippet + text.slice(replacedTo)
-  const newCursorOffset = replacedFrom + expandedSnippet.length
+  const newCursorOffset = tpl.cursorInsideParens
+    ? replacedFrom + expandedSnippet.length - 1
+    : replacedFrom + expandedSnippet.length
 
   return {
     template: tpl,

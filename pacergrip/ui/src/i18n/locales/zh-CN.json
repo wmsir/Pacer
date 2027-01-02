@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s 端口转发与多跳 SSH 隧道管理",
     "plDebuggerSetValue": "实时修改调试变量 (Set Value)",
     "streamingRollingBackupTitle": "恒定内存滚动分卷流式备份/恢复",
-    "systemTrayResidencyTitle": "系统托盘后台常驻策略"
+    "systemTrayResidencyTitle": "系统托盘后台常驻策略",
+    "competitorMigrationTitle": "第三方客户端连接一键迁移向导",
+    "visualModifyTableTitle": "可视化设计/修改表结构 ({mod}+F6)",
+    "dataDictionaryTitle": "交互式数据库数据字典生成与导出",
+    "dataSyncReconcilerTitle": "跨库表数据同步·逻辑分片直查·事务单元测试台",
+    "recordFormViewTitle": "单记录纵向表单与粘贴幂等写入向导",
+    "gridTotalsFooterTitle": "实时汇总底栏与虚拟计算列",
+    "spatialLayerInspectorTitle": "多行交互式空间地理图层检视器",
+    "directFileQueryAction": "本地数据文件直查",
+    "postfixCompletionHint": "后缀缩写模板展开",
+    "paramProfilesLabel": "命名参数配置集",
+    "logicalShardQueryTitle": "多库逻辑分片广播查询",
+    "sqlUnitTestSarifTitle": "事务沙盒单元测试与 SARIF 审查报告"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 函数 / 存储过程 / 触发器",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s 端口转发与多跳 SSH 隧道管理",
     "行内 AI 改写": "行内 AI 改写",
     "恒定内存滚动分卷流式备份": "恒定内存滚动分卷流式备份/恢复",
-    "系统托盘常驻": "系统托盘后台常驻策略"
+    "系统托盘常驻": "系统托盘后台常驻策略",
+    "竞品连接一键迁移": "客户端连接一键迁移",
+    "设计/修改表结构": "设计/修改表结构",
+    "生成数据字典": "生成数据字典",
+    "直查数据文件": "直查数据文件",
+    "跨库数据同步与分片工作台": "跨库数据同步与分片工作台",
+    "单记录表单": "单记录表单",
+    "汇总与公式": "汇总与公式",
+    "空间图层": "空间图层",
+    "参数方案": "参数方案",
+    "逻辑分片直查": "逻辑分片直查"
   }
 }

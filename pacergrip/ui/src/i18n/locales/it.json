@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "Gestore K8s Port-Forward e SSH ProxyJump",
     "plDebuggerSetValue": "Modifica variabile (Set Value)",
     "streamingRollingBackupTitle": "Backup in streaming a volumi progressivi",
-    "systemTrayResidencyTitle": "Permanenza nell'area di notifica"
+    "systemTrayResidencyTitle": "Permanenza nell'area di notifica",
+    "competitorMigrationTitle": "Migrazione connessioni in un clic",
+    "visualModifyTableTitle": "Progettazione visuale struttura tabella ({mod}+F6)",
+    "dataDictionaryTitle": "Dizionario dati interattivo del database",
+    "dataSyncReconcilerTitle": "Sincronizzazione dati, Shard logici e test SQL",
+    "recordFormViewTitle": "Modulo singolo record e procedura Upsert",
+    "gridTotalsFooterTitle": "Barra totali fissi e colonne formula virtuali",
+    "spatialLayerInspectorTitle": "Ispettore interattivo livelli spaziali GIS",
+    "directFileQueryAction": "Interroga direttamente file dati locale",
+    "postfixCompletionHint": "Espansione modello SQL postfisso",
+    "paramProfilesLabel": "Profili parametri denominati",
+    "logicalShardQueryTitle": "Query broadcast su partizioni logiche",
+    "sqlUnitTestSarifTitle": "Unit test SQL transazionali e report SARIF"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funzioni / Procedure / Trigger",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "Gestore K8s Port-Forward e SSH ProxyJump",
     "行内 AI 改写": "Riscrittura IA in linea",
     "恒定内存滚动分卷流式备份": "Backup in streaming a volumi progressivi",
-    "系统托盘常驻": "Permanenza nell'area di notifica"
+    "系统托盘常驻": "Permanenza nell'area di notifica",
+    "竞品连接一键迁移": "Migrazione connessioni in un clic",
+    "设计/修改表结构": "Progettazione visuale struttura tabella",
+    "生成数据字典": "Dizionario dati interattivo del database",
+    "直查数据文件": "Interroga direttamente file dati locale",
+    "跨库数据同步与分片工作台": "Sincronizzazione dati, Shard logici e test SQL",
+    "单记录表单": "Modulo singolo record e procedura Upsert",
+    "汇总与公式": "Barra totali fissi e colonne formula virtuali",
+    "空间图层": "Ispettore interattivo livelli spaziali GIS",
+    "参数方案": "Profili parametri denominati",
+    "逻辑分片直查": "Query broadcast su partizioni logiche"
   }
 }

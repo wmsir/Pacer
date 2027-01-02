@@ -115,7 +115,11 @@ impl BridgeRuntime {
         cache_dir: PathBuf,
     ) -> Result<Self, String> {
         pacer_drivers::ensure_tls_provider();
-        let rt = Runtime::new().map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
         let _ = std::fs::create_dir_all(&data_dir);
         for sub in ["consoles", "plugins", "docs", "exports", "projects"] {
             let _ = std::fs::create_dir_all(data_dir.join(sub));
@@ -218,14 +222,14 @@ impl BridgeRuntime {
         let clients = Arc::clone(&self.clients);
 
         self.rt.spawn(async move {
-            let result = dispatch_command(
+            let result = Box::pin(dispatch_command(
                 &state,
                 &clients,
                 &cid,
                 &req_id,
                 &cmd_name,
                 &payload_str,
-            )
+            ))
             .await;
 
             let payload = match result {
@@ -244,14 +248,14 @@ impl BridgeRuntime {
         };
         let state = Arc::clone(&self.state);
         let clients = Arc::clone(&self.clients);
-        let res = self.rt.block_on(dispatch_command(
+        let res = self.rt.block_on(Box::pin(dispatch_command(
             &state,
             &clients,
             cid,
             "sync",
             cmd,
             payload_json,
-        ));
+        )));
         match res {
             Ok(data) => json!({ "ok": true, "data": data }).to_string(),
             Err(error) => json!({ "ok": false, "error": error }).to_string(),
@@ -2133,11 +2137,19 @@ async fn dispatch_command(
                 sql: String,
                 #[serde(default)]
                 limit: Option<usize>,
+                #[serde(default)]
+                export_path: Option<String>,
             }
             let a: A = parse_args(payload_json)?;
             to_value(
-                crate::studio_power::duckdb_query_local_file(state, a.file_path, a.sql, a.limit)
-                    .await?,
+                crate::studio_power::duckdb_query_local_file_with_export(
+                    state,
+                    a.file_path,
+                    a.sql,
+                    a.limit,
+                    a.export_path,
+                )
+                .await?,
             )
         }
         "es_query_endpoint_cmd" => {
@@ -2234,11 +2246,19 @@ async fn dispatch_command(
                 sql: String,
                 #[serde(default)]
                 limit: Option<usize>,
+                #[serde(default)]
+                export_path: Option<String>,
             }
             let a: A = parse_args(payload_json)?;
             to_value(
-                crate::studio_power::duckdb_query_multi_files(state, a.file_paths, a.sql, a.limit)
-                    .await?,
+                crate::studio_power::duckdb_query_multi_files_with_export(
+                    state,
+                    a.file_paths,
+                    a.sql,
+                    a.limit,
+                    a.export_path,
+                )
+                .await?,
             )
         }
         "mongo_gridfs_list_cmd" => {
@@ -2651,6 +2671,16 @@ async fn dispatch_command(
                 .await?,
             )
         }
+        other => Box::pin(dispatch_flagship_tier_command(state, other, payload_json)).await,
+    }
+}
+
+async fn dispatch_flagship_tier_command(
+    state: &AppState,
+    cmd: &str,
+    payload_json: &str,
+) -> Result<Value, String> {
+    match cmd {
         "related_rows_drill_down_cmd" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -2808,6 +2838,83 @@ async fn dispatch_command(
         }
         "get_tray_resident_status_cmd" => {
             to_value(crate::nextgen_parity::get_tray_resident_status(state).await?)
+        }
+        "discover_competitor_configs_cmd" => {
+            to_value(crate::omni_flagship::discover_competitor_configs(state).await?)
+        }
+        "import_competitor_connections_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::CompetitorImportRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::import_competitor_connections(state, a.request).await?)
+        }
+        "generate_modify_table_alter_ddl_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::VisualModifyTableRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::generate_modify_table_alter_ddl(a.request)?)
+        }
+        "generate_database_dictionary_doc_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::DataDictionaryExportRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(
+                crate::omni_flagship::generate_database_dictionary_doc(state, a.request).await?,
+            )
+        }
+        "cross_db_table_data_sync_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::CrossDbTableSyncRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::cross_db_table_data_sync(state, a.request).await?)
+        }
+        "run_sql_unit_test_suite_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::StudioSqlUnitTestSuiteRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::run_sql_unit_test_suite(state, a.request).await?)
+        }
+        "export_sql_lint_sarif_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::StudioSarifExportRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::export_sql_lint_sarif(state, a.request)?)
+        }
+        "lookup_fk_candidate_rows_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::FkLookupRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::lookup_fk_candidate_rows(state, a.request).await?)
+        }
+        "logical_shard_query_studio_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::omni_flagship::StudioLogicalShardQueryRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::omni_flagship::logical_shard_query_studio(state, a.request).await?)
         }
         other => Err(format!("未知原生命令: {other}")),
     }

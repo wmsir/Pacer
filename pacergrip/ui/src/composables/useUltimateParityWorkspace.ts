@@ -100,6 +100,49 @@ export function buildAppCommandPaletteActions(
   const { hasTab, hasProfile, getShortcut } = ctx;
   return [
     {
+      id: 'competitor-migration',
+      label: '第三方客户端连接一键迁移向导 (Navicat .ncx / DataGrip / TablePlus / HeidiSQL / .env / DSN)',
+      group: '数据源连接',
+      badge: '一键迁移',
+      keywords: ['navicat', 'ncx', 'datagrip', 'tableplus', 'heidisql', 'env', 'dsn', 'qianyi', 'import'],
+    },
+    {
+      id: 'visual-modify-table',
+      label: '可视化设计/修改表结构 (Ctrl+F6 · 字段/索引/外键/检查约束/分区与破坏性风险评估)',
+      group: '建模与同步',
+      shortcut: 'Ctrl+F6',
+      badge: 'Ctrl+F6',
+      keywords: ['modify table', 'alter table', 'ctrl+f6', 'column', 'index', 'gaijiegou', 'xiugaibiao'],
+    },
+    {
+      id: 'interactive-data-dict',
+      label: '一键生成交互式数据库数据字典 (单文件 HTML / Markdown · 敏感字段标注与导出)',
+      group: '建模与同步',
+      badge: '数据字典',
+      keywords: ['dictionary', 'html', 'markdown', 'pii', 'shujuzidian', 'wendang'],
+    },
+    {
+      id: 'cross-db-data-sync',
+      label: '跨库表数据实时比对与脱敏幂等同步 (INSERT / UPDATE / DELETE & 动态脱敏)',
+      group: '数据检索与对比',
+      badge: '跨库同步',
+      keywords: ['data sync', 'reconcile', 'upsert', 'mask', 'kuaku', 'tongbu'],
+    },
+    {
+      id: 'logical-shard-query',
+      label: '多库逻辑分片广播汇聚查询工作台 (分库分表并发直查)',
+      group: '查询与分析',
+      badge: '逻辑分片',
+      keywords: ['shard', 'sharding', 'broadcast', 'fenpian', 'fenku', 'fenbiao'],
+    },
+    {
+      id: 'sql-unit-test-sarif',
+      label: '事务沙盒 SQL 单元测试执行器与 SARIF 2.1.0 静态审查报告导出',
+      group: '开发与调优',
+      badge: '单测/SARIF',
+      keywords: ['unit test', 'junit', 'sarif', 'ci', 'sandbox', 'danyuanceshi'],
+    },
+    {
       id: 'vector-graph-studio',
       label: '向量语义检索 / 图库拓扑 / ClickHouse 深度观测与字段血缘工作台',
       group: '多引擎工作台',
@@ -317,6 +360,10 @@ export interface WorkspaceMenusContext {
     openCloudTunnelModal?: () => void;
     openInlineAiDiff?: () => void;
     toggleStudioDockMode?: () => void;
+    openCompetitorMigration?: () => void;
+    openVisualModifyTable?: () => void;
+    openInteractiveDataDict?: () => void;
+    openDataSyncReconciler?: (tab?: 'sync' | 'shard' | 'unittest') => void;
     freezeInactiveTabsNow: () => void;
   };
 }
@@ -376,6 +423,12 @@ export function buildSubbarMoreMenuEntries(ctx: WorkspaceMenusContext): ActionMe
   const { callbacks: cb } = ctx;
   const items: ActionMenuEntry[] = [
     { kind: 'header', label: '高阶工作台 (Notebook · Git · 数仓流式)' },
+    { id: 'subbar-competitor-mig', label: '第三方客户端连接一键迁移 (Navicat / DataGrip / DSN)...', icon: 'database', run: () => cb.openCompetitorMigration?.() },
+    { id: 'subbar-visual-modify', label: '可视化设计/修改表结构 (Ctrl+F6)...', icon: 'structure', shortcut: 'Ctrl+F6', run: () => cb.openVisualModifyTable?.() },
+    { id: 'subbar-interactive-dict', label: '一键生成交互式数据字典 (HTML / Markdown)...', icon: 'file-md', run: () => cb.openInteractiveDataDict?.() },
+    { id: 'subbar-cross-db-sync', label: '跨库表数据比对与脱敏同步...', icon: 'split', run: () => cb.openDataSyncReconciler?.('sync') },
+    { id: 'subbar-logical-shard', label: '多库逻辑分片广播查询...', icon: 'database', run: () => cb.openDataSyncReconciler?.('shard') },
+    { id: 'subbar-sql-unittest', label: '事务沙盒单元测试 & SARIF 2.1.0 导出...', icon: 'play-outline', run: () => cb.openDataSyncReconciler?.('unittest') },
     { id: 'subbar-sql-notebook', label: '交互式 SQL 笔记本 (多库链式分析与图表)...', icon: 'file-md', run: () => cb.openSqlNotebook() },
     { id: 'subbar-vector-graph', label: '向量 / 图库 / ClickHouse 与字段血缘工作台...', icon: 'sparkle', run: () => cb.openVectorGraphStudio?.('vector') },
     { id: 'subbar-column-lineage', label: 'SQL 字段级血缘与变更影响半径 DAG...', icon: 'structure', run: () => cb.openVectorGraphStudio?.('lineage') },

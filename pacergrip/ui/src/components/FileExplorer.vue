@@ -32,6 +32,7 @@ import {
   suggestNextEntryName,
   validateScriptEntryName,
 } from '../utils/projectScripts';
+import { isDirectQueryableDataFile } from '../utils/omniStudioTools';
 import FileTreeNode from './FileTreeNode.vue';
 import IdeIcon from './IdeIcon.vue';
 import ActionMenu, { type ActionMenuEntry } from './ActionMenu.vue';
@@ -88,6 +89,7 @@ const emit = defineEmits<{
   (e: 'detach-external-dir', dirPath: string): void;
   (e: 'open-attached-dir', dirPath: string): void;
   (e: 'run-sql-script-stream', filePath: string): void;
+  (e: 'direct-query-data-file', filePath: string): void;
 }>();
 
 const { t } = useI18n();
@@ -861,6 +863,14 @@ const ctxMenuItems = computed<ActionMenuEntry[]>(() => {
       label: '流式执行大脚本 (Run SQL Script...)',
       icon: 'play-all',
       run: () => emit('run-sql-script-stream', entry.path),
+    });
+  }
+  if (isDirectQueryableDataFile(entry.path)) {
+    fileItems.push({
+      id: 'ctx-direct-query-file',
+      label: '直查数据文件',
+      icon: 'database',
+      run: () => emit('direct-query-data-file', entry.path),
     });
   }
   fileItems.push(

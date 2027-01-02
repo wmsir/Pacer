@@ -5057,6 +5057,55 @@ pub async fn mongo_list_indexes(
         .map_err(|e| state.redactor.redact_text(&e.to_string()))
 }
 
+/// Exports analytical tabular rows directly via `pacer-io` (`csv` / `xlsx` / `json` / `ndjson` / `parquet`).
+pub async fn export_analytics_rows_via_pacer_io(
+    state: &AppState,
+    output_path: &str,
+    columns: &[String],
+    rows: &[BTreeMap<String, Value>],
+) -> Result<String, String> {
+    let valid_out = state.validate_write_path_pub(output_path)?;
+    let format = IoFormat::from_extension(&valid_out).ok_or_else(|| {
+        "导出目标文件格式不支持（支持 .csv / .xlsx / .json / .ndjson / .parquet）".to_string()
+    })?;
+    let is_ndjson = valid_out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ndjson") || e.eq_ignore_ascii_case("jsonl"));
+    let cols_owned = columns.to_vec();
+    let rows_owned = rows.to_vec();
+    let out_cl = valid_out.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(parent) = out_cl.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut writer =
+            StreamingExportWriter::create(&out_cl, format, Some("Analytics"), is_ndjson)
+                .map_err(|e| format!("初始化导出写入器失败: {e}"))?;
+        writer
+            .write_header(&cols_owned)
+            .map_err(|e| format!("写入导出表头失败: {e}"))?;
+        for rmap in &rows_owned {
+            let row_vals: Vec<Value> = cols_owned
+                .iter()
+                .map(|c| rmap.get(c).cloned().unwrap_or(Value::Null))
+                .collect();
+            writer
+                .write_row(row_vals)
+                .map_err(|e| format!("写入导出数据行失败: {e}"))?;
+        }
+        let _ = writer
+            .finish()
+            .map_err(|e| format!("完成导出落盘失败: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(normalize_display_path(&valid_out))
+}
+
 /// Queries a local `.parquet` / `.csv` / `.tsv` / `.json` / `.ndjson` / `.xlsx` / `.duckdb` file
 /// via local `duckdb` CLI (when installed) or zero-dependency `pacer-io` + in-memory SQLite engine.
 pub async fn duckdb_query_local_file(
@@ -5065,41 +5114,61 @@ pub async fn duckdb_query_local_file(
     sql: String,
     limit: Option<usize>,
 ) -> Result<DuckDbQueryOutput, String> {
+    duckdb_query_local_file_with_export(state, file_path, sql, limit, None).await
+}
+
+pub async fn duckdb_query_local_file_with_export(
+    state: &AppState,
+    file_path: String,
+    sql: String,
+    limit: Option<usize>,
+    export_path: Option<String>,
+) -> Result<DuckDbQueryOutput, String> {
     let valid_path = state.validate_read_path(&file_path)?;
     let eff_limit = limit.unwrap_or(500).clamp(1, 50_000);
 
-    if let Some(cli_out) = try_query_local_file_via_duckdb_cli(&valid_path, &sql, eff_limit)
-        .await
-        .map_err(|e| state.redactor.redact_text(&e.to_string()))?
+    let out = if let Some(cli_out) =
+        try_query_local_file_via_duckdb_cli(&valid_path, &sql, eff_limit)
+            .await
+            .map_err(|e| state.redactor.redact_text(&e.to_string()))?
     {
-        return Ok(cli_out);
-    }
+        cli_out
+    } else {
+        let format = IoFormat::from_extension(&valid_path).ok_or_else(|| {
+            "不支持的本地分析文件格式（支持 .parquet / .csv / .tsv / .json / .ndjson / .xlsx / .duckdb）"
+                .to_string()
+        })?;
+        let delim = valid_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|e| if e.eq_ignore_ascii_case("tsv") { Some(b'\t') } else { None });
+        let alias = sanitize_table_alias(&valid_path);
+        let path_owned = valid_path.clone();
 
-    let format = IoFormat::from_extension(&valid_path).ok_or_else(|| {
-        "不支持的本地分析文件格式（支持 .parquet / .csv / .tsv / .json / .ndjson / .xlsx / .duckdb）"
-            .to_string()
-    })?;
-    let alias = sanitize_table_alias(&valid_path);
-    let path_owned = valid_path.clone();
-
-    let (headers, indexed_rows, _) = tokio::task::spawn_blocking(move || {
-        read_all_rows_cancellable(
-            &path_owned,
-            format,
-            None,
-            true,
-            None,
-            &AtomicBool::new(false),
-        )
-        .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let rows: Vec<Vec<Value>> = indexed_rows.into_iter().map(|(_, r)| r).collect();
-    query_rows_in_memory_sqlite(&alias, &headers, &rows, &sql, eff_limit)
+        let (headers, indexed_rows, _) = tokio::task::spawn_blocking(move || {
+            read_all_rows_cancellable(
+                &path_owned,
+                format,
+                None,
+                true,
+                delim,
+                &AtomicBool::new(false),
+            )
+            .map_err(|e| e.to_string())
+        })
         .await
-        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+        .map_err(|e| e.to_string())??;
+
+        let rows: Vec<Vec<Value>> = indexed_rows.into_iter().map(|(_, r)| r).collect();
+        query_rows_in_memory_sqlite(&alias, &headers, &rows, &sql, eff_limit)
+            .await
+            .map_err(|e| state.redactor.redact_text(&e.to_string()))?
+    };
+
+    if let Some(exp) = export_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        export_analytics_rows_via_pacer_io(state, exp, &out.columns, &out.rows).await?;
+    }
+    Ok(out)
 }
 
 pub async fn es_query_endpoint(
@@ -5488,6 +5557,188 @@ fn offline_ai_sql_assist(req: &AiSqlAssistRequest) -> AiSqlAssistResultDto {
     }
 }
 
+/// Sanitizes string literals and sensitive long numeric/PII tokens in SQL / error messages
+/// before sending prompts to external HTTP LLM endpoints.
+pub fn sanitize_sql_literals_for_ai(input: &str) -> String {
+    let redacted = pacer_security::Redactor::global().redact_text(input);
+    let chars: Vec<char> = redacted.chars().collect();
+    let mut out = String::with_capacity(redacted.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        // Mask single-quoted SQL string literals `'...'`
+        if ch == '\'' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            out.push_str("'<REDACTED_LITERAL>'");
+            continue;
+        }
+        // Mask long digit sequences (>= 11 consecutive digits: phone / ID card / bank card / PII IDs)
+        if ch.is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= 11 {
+                out.push_str("<REDACTED_NUM>");
+            } else {
+                for &d in &chars[start..i] {
+                    out.push(d);
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Top-K Schema-RAG table selector: scores `CREATE TABLE` DDL blocks against query keywords,
+/// column mentions, and foreign-key neighbors so large schemas stay concise and accurate.
+pub fn select_top_k_relevant_ddl_tables(
+    schema_ddl_context: &str,
+    query_text: &str,
+    top_k: usize,
+) -> String {
+    let trimmed = schema_ddl_context.trim();
+    if trimmed.is_empty() || top_k == 0 {
+        return String::new();
+    }
+
+    // Split DDL into `CREATE TABLE` blocks
+    let mut blocks: Vec<(String, Vec<String>, String)> = Vec::new();
+    let mut cur_lines: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        let up = line.trim().to_ascii_uppercase();
+        if up.starts_with("CREATE TABLE") && !cur_lines.is_empty() {
+            let blk = cur_lines.join("\n");
+            let parsed = parse_tables_from_ddl_context(&blk);
+            if let Some(first) = parsed.into_iter().next() {
+                blocks.push((first.name, first.columns, blk));
+            } else {
+                blocks.push((String::new(), Vec::new(), blk));
+            }
+            cur_lines.clear();
+        }
+        cur_lines.push(line);
+    }
+    if !cur_lines.is_empty() {
+        let blk = cur_lines.join("\n");
+        let parsed = parse_tables_from_ddl_context(&blk);
+        if let Some(first) = parsed.into_iter().next() {
+            blocks.push((first.name, first.columns, blk));
+        } else {
+            blocks.push((String::new(), Vec::new(), blk));
+        }
+    }
+
+    if blocks.len() <= top_k {
+        return trimmed.chars().take(12_000).collect();
+    }
+
+    let q_low = query_text.to_ascii_lowercase();
+    let q_tokens: HashSet<String> = q_low
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|t| t.chars().count() >= 2)
+        .map(ToString::to_string)
+        .collect();
+
+    let mut scores: Vec<(usize, i32)> = blocks
+        .iter()
+        .enumerate()
+        .map(|(idx, (tname, cols, blk))| {
+            let mut score = 0i32;
+            let t_low = tname.to_ascii_lowercase();
+            if !t_low.is_empty() {
+                if q_tokens.contains(&t_low) {
+                    score += 60;
+                } else if q_low.contains(&t_low) {
+                    score += 35;
+                }
+                for part in t_low.split('_').filter(|p| p.len() >= 3) {
+                    if q_low.contains(part) {
+                        score += 10;
+                    }
+                }
+            }
+            for col in cols {
+                let c_low = col.to_ascii_lowercase();
+                if q_tokens.contains(&c_low) {
+                    score += 8;
+                } else if c_low.len() >= 3 && q_low.contains(&c_low) {
+                    score += 4;
+                }
+            }
+            // Match CJK comment phrases (2+ chars) appearing in query_text
+            let blk_low = blk.to_lowercase();
+            for tok in &q_tokens {
+                if !tok.is_ascii() && blk_low.contains(tok.as_str()) {
+                    score += 12;
+                }
+            }
+            (idx, score)
+        })
+        .collect();
+
+    // Boost FK-referenced neighbor tables of top matched tables
+    let directly_matched_names: Vec<String> = scores
+        .iter()
+        .filter(|(_, s)| *s >= 30)
+        .filter_map(|(idx, _)| {
+            let n = blocks[*idx].0.to_ascii_lowercase();
+            if n.is_empty() { None } else { Some(n) }
+        })
+        .collect();
+    if !directly_matched_names.is_empty() {
+        for (idx, score) in &mut scores {
+            let blk_low = blocks[*idx].2.to_ascii_lowercase();
+            for mname in &directly_matched_names {
+                if blocks[*idx].0.to_ascii_lowercase() != *mname
+                    && blk_low.contains(&format!("references {mname}"))
+                    || blk_low.contains(&format!("references `{mname}`"))
+                    || blk_low.contains(&format!("references \"{mname}\""))
+                {
+                    *score += 15;
+                }
+            }
+        }
+    }
+
+    scores.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut selected_indices: Vec<usize> = scores
+        .into_iter()
+        .take(top_k)
+        .map(|(idx, _)| idx)
+        .collect();
+    selected_indices.sort_unstable();
+
+    selected_indices
+        .into_iter()
+        .map(|idx| blocks[idx].2.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .chars()
+        .take(12_000)
+        .collect()
+}
+
 pub async fn ai_sql_assist(request: AiSqlAssistRequest) -> Result<AiSqlAssistResultDto, String> {
     let endpoint = request
         .endpoint_url
@@ -5495,8 +5746,20 @@ pub async fn ai_sql_assist(request: AiSqlAssistRequest) -> Result<AiSqlAssistRes
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let combined_intent = format!(
+        "{}\n{}\n{}",
+        request.prompt,
+        request.current_sql.as_deref().unwrap_or(""),
+        request.error_message.as_deref().unwrap_or("")
+    );
+    let rag_ddl = select_top_k_relevant_ddl_tables(&request.schema_ddl_context, &combined_intent, 8);
+
     let Some(raw_ep) = endpoint else {
-        return Ok(offline_ai_sql_assist(&request));
+        let mut local_req = request;
+        if !rag_ddl.is_empty() {
+            local_req.schema_ddl_context = rag_ddl;
+        }
+        return Ok(offline_ai_sql_assist(&local_req));
     };
     if !(raw_ep.starts_with("http://") || raw_ep.starts_with("https://")) {
         return Err("AI 推理端点仅支持 http:// 或 https:// 协议".to_string());
@@ -5514,15 +5777,21 @@ pub async fn ai_sql_assist(request: AiSqlAssistRequest) -> Result<AiSqlAssistRes
         .filter(|s| !s.is_empty())
         .unwrap_or("gpt-4o-mini");
 
-    let system_prompt = "You are a senior database SQL engineer. Only use the provided DDL schema context (no business data is sent). Return JSON with keys: sql (string), explanation (string), suggestions (array of strings).";
+    let safe_current_sql =
+        sanitize_sql_literals_for_ai(request.current_sql.as_deref().unwrap_or(""));
+    let safe_err_msg =
+        sanitize_sql_literals_for_ai(request.error_message.as_deref().unwrap_or(""));
+    let safe_prompt = sanitize_sql_literals_for_ai(&request.prompt);
+
+    let system_prompt = "You are a senior database SQL engineer. Only use the provided Top-K Schema-RAG DDL context (literals are sanitized and no business data is sent). Return JSON with keys: sql (string), explanation (string), suggestions (array of strings).";
     let user_msg = format!(
-        "Mode: {}\nDialect: {}\nSchema DDL:\n{}\nCurrent SQL:\n{}\nError:\n{}\nUser Request:\n{}",
+        "Mode: {}\nDialect: {}\nSchema DDL (Top-K Relevant):\n{}\nCurrent SQL (Sanitized):\n{}\nError (Sanitized):\n{}\nUser Request:\n{}",
         request.mode,
         request.dialect,
-        request.schema_ddl_context.chars().take(12_000).collect::<String>(),
-        request.current_sql.as_deref().unwrap_or(""),
-        request.error_message.as_deref().unwrap_or(""),
-        request.prompt
+        rag_ddl,
+        safe_current_sql,
+        safe_err_msg,
+        safe_prompt
     );
 
     let client = reqwest::Client::builder()
@@ -5641,6 +5910,16 @@ pub async fn duckdb_query_multi_files(
     sql: String,
     limit: Option<usize>,
 ) -> Result<DuckDbMultiFileQueryOutput, String> {
+    duckdb_query_multi_files_with_export(state, file_paths, sql, limit, None).await
+}
+
+pub async fn duckdb_query_multi_files_with_export(
+    state: &AppState,
+    file_paths: Vec<String>,
+    sql: String,
+    limit: Option<usize>,
+    export_path: Option<String>,
+) -> Result<DuckDbMultiFileQueryOutput, String> {
     if file_paths.is_empty() {
         return Err("请至少选择一个本地数据文件进行联合分析".to_string());
     }
@@ -5661,9 +5940,10 @@ pub async fn duckdb_query_multi_files(
         .map(|(a, p)| (a.alias.clone(), p.clone()))
         .collect();
 
-    if let Some(mut cli_out) = try_query_multi_files_via_duckdb_cli(&cli_pairs, &sql, eff_limit)
-        .await
-        .map_err(|e| state.redactor.redact_text(&e.to_string()))?
+    let out = if let Some(mut cli_out) =
+        try_query_multi_files_via_duckdb_cli(&cli_pairs, &sql, eff_limit)
+            .await
+            .map_err(|e| state.redactor.redact_text(&e.to_string()))?
     {
         cli_out.aliases = alias_dtos
             .iter()
@@ -5673,48 +5953,58 @@ pub async fn duckdb_query_multi_files(
                 path: normalize_display_path(p),
             })
             .collect();
-        return Ok(cli_out);
-    }
-
-    let mut load_specs = Vec::with_capacity(valid_paths.len());
-    for (alias_dto, path) in alias_dtos.iter().zip(valid_paths.iter()) {
-        let format = IoFormat::from_extension(path).ok_or_else(|| {
-            format!(
-                "不支持的本地分析文件格式 ({})，支持 .parquet / .csv / .tsv / .json / .ndjson / .xlsx",
-                normalize_display_path(path)
-            )
-        })?;
-        load_specs.push((
-            alias_dto.alias.clone(),
-            normalize_display_path(path),
-            path.clone(),
-            format,
-        ));
-    }
-
-    let tables: Vec<InMemoryTableInput> = tokio::task::spawn_blocking(move || -> Result<Vec<InMemoryTableInput>, String> {
-        let mut loaded = Vec::with_capacity(load_specs.len());
-        let cancel = AtomicBool::new(false);
-        for (alias, disp_path, path, format) in load_specs {
-            let (headers, indexed_rows, _) =
-                read_all_rows_cancellable(&path, format, None, true, None, &cancel)
-                    .map_err(|e| format!("读取文件 {disp_path} 失败: {e}"))?;
-            let rows: Vec<Vec<Value>> = indexed_rows.into_iter().map(|(_, r)| r).collect();
-            loaded.push(InMemoryTableInput {
-                alias,
-                path: disp_path,
-                headers,
-                rows,
-            });
+        cli_out
+    } else {
+        let mut load_specs = Vec::with_capacity(valid_paths.len());
+        for (alias_dto, path) in alias_dtos.iter().zip(valid_paths.iter()) {
+            let format = IoFormat::from_extension(path).ok_or_else(|| {
+                format!(
+                    "不支持的本地分析文件格式 ({})，支持 .parquet / .csv / .tsv / .json / .ndjson / .xlsx",
+                    normalize_display_path(path)
+                )
+            })?;
+            let delim = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(|e| if e.eq_ignore_ascii_case("tsv") { Some(b'\t') } else { None });
+            load_specs.push((
+                alias_dto.alias.clone(),
+                normalize_display_path(path),
+                path.clone(),
+                format,
+                delim,
+            ));
         }
-        Ok(loaded)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
 
-    query_multi_tables_in_memory_sqlite(&tables, &sql, eff_limit)
+        let tables: Vec<InMemoryTableInput> = tokio::task::spawn_blocking(move || -> Result<Vec<InMemoryTableInput>, String> {
+            let mut loaded = Vec::with_capacity(load_specs.len());
+            let cancel = AtomicBool::new(false);
+            for (alias, disp_path, path, format, delim) in load_specs {
+                let (headers, indexed_rows, _) =
+                    read_all_rows_cancellable(&path, format, None, true, delim, &cancel)
+                        .map_err(|e| format!("读取文件 {disp_path} 失败: {e}"))?;
+                let rows: Vec<Vec<Value>> = indexed_rows.into_iter().map(|(_, r)| r).collect();
+                loaded.push(InMemoryTableInput {
+                    alias,
+                    path: disp_path,
+                    headers,
+                    rows,
+                });
+            }
+            Ok(loaded)
+        })
         .await
-        .map_err(|e| state.redactor.redact_text(&e.to_string()))
+        .map_err(|e| e.to_string())??;
+
+        query_multi_tables_in_memory_sqlite(&tables, &sql, eff_limit)
+            .await
+            .map_err(|e| state.redactor.redact_text(&e.to_string()))?
+    };
+
+    if let Some(exp) = export_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        export_analytics_rows_via_pacer_io(state, exp, &out.columns, &out.rows).await?;
+    }
+    Ok(out)
 }
 
 // ============================================================================

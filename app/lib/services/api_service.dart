@@ -22,8 +22,13 @@ export '../models/governance_mobile_models.dart'
         AiRcaEvidenceItem,
         AiRcaIndexSuggestion,
         AiRcaSummary,
+        AshBlockerSessionItem,
+        AshTimelineSnapshot,
+        AshWaitBucket,
         ColumnBlastRadiusResult,
         ColumnImpactObject,
+        DataApiDynamicFilterRule,
+        DataApiDynamicQueryResult,
         DataExportApprovalItem,
         DbParamBaselineSnapshotItem,
         DbParamCompareResult,
@@ -32,6 +37,8 @@ export '../models/governance_mobile_models.dart'
         EmergencyLookupResult,
         EmergencyLookupSqlGuard,
         InspectionFindingItem,
+        LogicalShardGroupItem,
+        LogicalShardNodeItem,
         MobileCdcPipelineItem,
         MobileDriftAlertItem,
         MobileInspectionReportItem,
@@ -40,7 +47,10 @@ export '../models/governance_mobile_models.dart'
         MobilePushTestResult,
         OpsActionExecutionResult,
         OpsActionFieldSpec,
+        PublishedDataApiWatchItem,
         QueryAccessApprovalItem,
+        ShardRolloutWaveState,
+        ShardWaveControlResult,
         SqlQualityAssertionItem,
         SqlQualitySuiteRunResult;
 
@@ -1261,6 +1271,193 @@ class ApiService {
       return MobilePushTestResult.fromJson(Map<String, dynamic>.from(resp));
     }
     throw const ApiException(code: 'A0500', message: '发送离线推送测试唤醒返回格式异常');
+  }
+
+  // =========================================================================
+  // P9 Omni 移动值班与治理增强：ASH 等待研判、分片波次控制、核心数据服务看板
+  // =========================================================================
+
+  /// 查询目标实例 ASH 活跃会话等待时间轴与根阻塞源快照 (/api/v1/omni-gov/ash/timeline)
+  Future<AshTimelineSnapshot> fetchAshTimeline({
+    required int instanceId,
+    int minutes = 30,
+  }) async {
+    final clampedMinutes = minutes.clamp(1, 1440);
+    final resp = await get(
+      '/api/v1/omni-gov/ash/timeline?instanceId=$instanceId&minutes=$clampedMinutes',
+    );
+    if (resp is Map) {
+      return AshTimelineSnapshot.fromJson(
+        Map<String, dynamic>.from(resp),
+        fallbackInstanceId: instanceId,
+      );
+    }
+    if (resp is List) {
+      return AshTimelineSnapshot.fromJson(
+        {'instanceId': instanceId, 'samples': resp},
+        fallbackInstanceId: instanceId,
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '获取 ASH 等待事件时间轴返回格式异常');
+  }
+
+  /// 触发目标实例 ASH 实时采样 (/api/v1/omni-gov/ash/sample)
+  Future<AshTimelineSnapshot> captureAshSample({
+    required int instanceId,
+    String? dbName,
+  }) async {
+    final payload = <String, dynamic>{
+      'instanceId': instanceId,
+      if (dbName != null && dbName.trim().isNotEmpty) 'dbName': dbName.trim(),
+    };
+    final resp = await post('/api/v1/omni-gov/ash/sample', payload);
+    if (resp is Map) {
+      return AshTimelineSnapshot.fromJson(
+        Map<String, dynamic>.from(resp),
+        fallbackInstanceId: instanceId,
+      );
+    }
+    throw const ApiException(code: 'A0500', message: 'ASH 实时采样返回格式异常');
+  }
+
+  /// 查询已纳管的逻辑分片组及金丝雀发布波次健康态 (/api/v1/omni-gov/shards/groups)
+  Future<List<LogicalShardGroupItem>> fetchLogicalShardGroups({
+    bool includeDisabled = false,
+  }) async {
+    final qs = includeDisabled ? '?includeDisabled=true' : '';
+    final resp = await get('/api/v1/omni-gov/shards/groups$qs');
+    return _extractList(resp)
+        .map((item) => LogicalShardGroupItem.fromJson(item))
+        .toList();
+  }
+
+  /// 对多分片金丝雀发布波次下发应急暂停、恢复或中止指令 (/api/v1/omni-gov/shards/groups/{id}/rollout/control)
+  Future<ShardWaveControlResult> controlShardRolloutWave({
+    required int groupId,
+    required String action,
+    String? reason,
+    String? stepUpToken,
+  }) async {
+    final normAction = action.trim().toUpperCase();
+    if (!ShardWaveControlResult.allowedActions.contains(normAction)) {
+      throw ApiException(
+        code: 'A0400',
+        message: '不支持的分片波次控制动作: $action（仅允许 PAUSE / RESUME / ABORT）',
+      );
+    }
+    final headers = (stepUpToken != null && stepUpToken.trim().isNotEmpty)
+        ? {stepUpHeaderName: stepUpToken.trim()}
+        : null;
+    final resp = await post(
+      '/api/v1/omni-gov/shards/groups/$groupId/rollout/control',
+      {
+        'groupId': groupId,
+        'action': normAction,
+        if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+      },
+      extraHeaders: headers,
+    );
+    if (resp is Map) {
+      return ShardWaveControlResult.fromJson(
+        Map<String, dynamic>.from(resp),
+        fallbackGroupId: groupId,
+        fallbackAction: normAction,
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '分片波次控制返回格式异常');
+  }
+
+  /// 执行逻辑分片只读广播点查 (/api/v1/omni-gov/shards/groups/{id}/query)
+  Future<EmergencyLookupResult> executeShardBroadcastQuery({
+    required int groupId,
+    required String sql,
+    int maxRowsPerShard = 10,
+    int maxTotalRows = 20,
+  }) async {
+    final guardedSql = EmergencyLookupSqlGuard.enforceReadOnlySelectLimit(
+      sql,
+      maxRows: maxTotalRows.clamp(1, EmergencyLookupSqlGuard.maxEmergencyRows),
+    );
+    final resp = await post(
+      '/api/v1/omni-gov/shards/groups/$groupId/query',
+      {
+        'sql': guardedSql,
+        'maxRowsPerShard': maxRowsPerShard.clamp(1, 20),
+        'maxTotalRows': maxTotalRows.clamp(1, 20),
+      },
+    );
+    if (resp is Map) {
+      return EmergencyLookupResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '逻辑分片广播查询返回格式异常');
+  }
+
+  /// 查询已发布的受控脱敏数据服务接口列表 (/api/v1/nextgen-gov/data-apis)
+  Future<List<PublishedDataApiWatchItem>> fetchPublishedDataApis({
+    int? instanceId,
+    bool includeDisabled = false,
+  }) async {
+    final params = <String>[];
+    if (instanceId != null) params.add('instanceId=$instanceId');
+    if (includeDisabled) params.add('includeDisabled=true');
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    final resp = await _getWithAliasFallback(
+      '/api/v1/nextgen-gov/data-apis$qs',
+      '/api/v1/omni-gov/data-apis$qs',
+    );
+    return _extractList(resp)
+        .map((item) => PublishedDataApiWatchItem.fromJson(item))
+        .toList();
+  }
+
+  /// 调用受控数据服务接口动态过滤速览 (/api/v1/omni-gov/data-apis/{slug}/query)
+  Future<DataApiDynamicQueryResult> queryPublishedDataApiDynamic({
+    required String pathSlug,
+    String? scopeToken,
+    List<DataApiDynamicFilterRule> filters = const [],
+    List<String>? selectFields,
+    String? orderBy,
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    final cleanSlug = pathSlug.trim();
+    if (cleanSlug.isEmpty) {
+      throw const ApiException(code: 'A0400', message: '数据服务接口路径标识不能为空');
+    }
+    final clampedLimit = limit.clamp(1, 50);
+    final whereMap = <String, dynamic>{};
+    for (final f in filters) {
+      if (f.field.trim().isNotEmpty) {
+        whereMap[f.field.trim()] = {f.operator.trim().toLowerCase(): f.value};
+      }
+    }
+    final payload = <String, dynamic>{
+      'filters': filters.map((f) => f.toJson()).toList(),
+      if (whereMap.isNotEmpty) 'where': whereMap,
+      if (selectFields != null && selectFields.isNotEmpty)
+        'selectFields': selectFields,
+      if (orderBy != null && orderBy.trim().isNotEmpty)
+        'orderBy': orderBy.trim(),
+      'limit': clampedLimit,
+      'offset': offset < 0 ? 0 : offset,
+      if (scopeToken != null && scopeToken.trim().isNotEmpty)
+        'scopeToken': scopeToken.trim(),
+    };
+    final headers = (scopeToken != null && scopeToken.trim().isNotEmpty)
+        ? {'X-Pacer-Api-Token': scopeToken.trim()}
+        : null;
+    final resp = await post(
+      '/api/v1/omni-gov/data-apis/${Uri.encodeComponent(cleanSlug)}/query',
+      payload,
+      extraHeaders: headers,
+    );
+    if (resp is Map) {
+      return DataApiDynamicQueryResult.fromJson(
+        Map<String, dynamic>.from(resp),
+        fallbackSlug: cleanSlug,
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '数据服务接口动态查询返回格式异常');
   }
 
   List<Map<String, dynamic>> _extractList(dynamic resp) {

@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "K8s Port Yönlendirme ve SSH ProxyJump Yöneticisi",
     "plDebuggerSetValue": "Değişken Değerini Düzenle (Set Value)",
     "streamingRollingBackupTitle": "Sabit Bellekli Parçalı Akış Yedeklemesi",
-    "systemTrayResidencyTitle": "Sistem Tepsisi Arka Plan Modu"
+    "systemTrayResidencyTitle": "Sistem Tepsisi Arka Plan Modu",
+    "competitorMigrationTitle": "Tek Tıkla Bağlantı Taşıma Sihirbazı",
+    "visualModifyTableTitle": "Görsel Tablo Yapısı Tasarımcısı ({mod}+F6)",
+    "dataDictionaryTitle": "Etkileşimli Veritabanı Veri Sözlüğü",
+    "dataSyncReconcilerTitle": "Veritabanları Arası Eşitleme, Shard ve SQL Testleri",
+    "recordFormViewTitle": "Tek Kayıt Form Düzenleyici ve Upsert Sihirbazı",
+    "gridTotalsFooterTitle": "Sabit Toplam Çubuğu ve Sanal Formül Sütunları",
+    "spatialLayerInspectorTitle": "Etkileşimli Mekânsal CBS Katman Denetçisi",
+    "directFileQueryAction": "Yerel Veri Dosyasını Doğrudan Sorgula",
+    "postfixCompletionHint": "Sonek SQL Şablon Genişletme",
+    "paramProfilesLabel": "Adlandırılmış Parametre Profilleri",
+    "logicalShardQueryTitle": "Mantıksal Parça Yayın Sorgusu",
+    "sqlUnitTestSarifTitle": "İşlemsel SQL Birim Testleri ve SARIF Raporu"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## İşlevler / Yordamlar / Tetikleyiciler",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port Yönlendirme ve SSH ProxyJump Yöneticisi",
     "行内 AI 改写": "Satır İçi YZ Yazımı",
     "恒定内存滚动分卷流式备份": "Sabit Bellekli Parçalı Akış Yedeklemesi",
-    "系统托盘常驻": "Sistem Tepsisi Arka Plan Modu"
+    "系统托盘常驻": "Sistem Tepsisi Arka Plan Modu",
+    "竞品连接一键迁移": "Tek Tıkla Bağlantı Taşıma Sihirbazı",
+    "设计/修改表结构": "Görsel Tablo Yapısı Tasarımcısı",
+    "生成数据字典": "Etkileşimli Veritabanı Veri Sözlüğü",
+    "直查数据文件": "Yerel Veri Dosyasını Doğrudan Sorgula",
+    "跨库数据同步与分片工作台": "Veritabanları Arası Eşitleme, Shard ve SQL Testleri",
+    "单记录表单": "Tek Kayıt Form Düzenleyici ve Upsert Sihirbazı",
+    "汇总与公式": "Sabit Toplam Çubuğu ve Sanal Formül Sütunları",
+    "空间图层": "Etkileşimli Mekânsal CBS Katman Denetçisi",
+    "参数方案": "Adlandırılmış Parametre Profilleri",
+    "逻辑分片直查": "Mantıksal Parça Yayın Sorgusu"
   }
 }

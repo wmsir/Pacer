@@ -155,6 +155,10 @@ import {
   useLiveTemplates,
   type SqlLiveTemplate,
 } from '../utils/liveTemplates';
+import {
+  expandStudioPostfixSql,
+  listStudioPostfixSuggestions,
+} from '../utils/omniStudioTools';
 
 export interface InsertCursorSummary {
   tableName: string;
@@ -2646,7 +2650,30 @@ function pacerSqlCompletionSource(context: CompletionContext): CompletionResult 
       const postfixCandidates = buildPostfixCompletions(docWindow, relPos, {
         engineKey: props.engineKey,
         schemaMap: schema,
+        includeOmniExtras: true,
       });
+      const omniSuggestions = listStudioPostfixSuggestions(docWindow, relPos, {
+        dialect: props.engineKey,
+        defaultLimit: typeof props.maxRowsLimit === 'number' ? props.maxRowsLimit : 100,
+        schemaMap: schema,
+      });
+      const seenTriggers = new Set(postfixCandidates.map((p) => p.trigger));
+      for (const extra of omniSuggestions) {
+        if (!seenTriggers.has(extra.trigger)) {
+          postfixCandidates.push({
+            trigger: extra.trigger,
+            label: extra.trigger,
+            detail: `后缀模板 · ${extra.description}`,
+            preview: extra.insertText.trim(),
+            expr: extra.expr,
+            replaceFrom: extra.replaceFrom,
+            replaceTo: extra.replaceTo,
+            insertText: extra.insertText,
+            cursorOffset: extra.cursorOffset,
+            boost: 78,
+          });
+        }
+      }
       const postfixOpts: Completion[] = postfixCandidates.map((pf) => ({
         label: pf.trigger,
         detail: pf.detail,
@@ -2835,15 +2862,30 @@ function tryHandleEditorTab(v: EditorView): boolean {
     const winStart = Math.max(0, sel.head - 256);
     const slice = state.sliceDoc(winStart, sel.head);
     const relPos = sel.head - winStart;
+    const omniExact = expandStudioPostfixSql(slice, relPos, {
+      dialect: props.engineKey,
+      defaultLimit: typeof props.maxRowsLimit === 'number' ? props.maxRowsLimit : 100,
+      schemaMap: props.schemaMap,
+    });
     const postfixList = buildPostfixCompletions(slice, relPos, {
       engineKey: props.engineKey,
       schemaMap: props.schemaMap,
+      includeOmniExtras: true,
     });
     const dotPos = slice.lastIndexOf('.');
     const typedSuffix = dotPos >= 0 ? slice.slice(dotPos + 1).toLowerCase() : '';
-    const exactPf = typedSuffix
-      ? postfixList.find((p) => p.trigger === typedSuffix)
-      : undefined;
+    const exactPf = omniExact
+      ? {
+          trigger: omniExact.trigger,
+          expr: omniExact.expr,
+          replaceFrom: omniExact.replaceFrom,
+          replaceTo: omniExact.replaceTo,
+          insertText: omniExact.insertText,
+          cursorOffset: omniExact.cursorOffset,
+        }
+      : typedSuffix
+        ? postfixList.find((p) => p.trigger === typedSuffix)
+        : undefined;
     if (exactPf) {
       // Do not hijack Tab if `expr` is a table whose real column matches `typedSuffix`
       const resolvedTbl = resolveTableInSchema(exactPf.expr.replace(/^[`"\[]|[`"\]]$/g, ''));

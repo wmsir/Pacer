@@ -216,7 +216,19 @@
     "cloudTunnelManagerTitle": "Gerenciador K8s Port-Forward e SSH ProxyJump",
     "plDebuggerSetValue": "Editar Valor da Variável (Set Value)",
     "streamingRollingBackupTitle": "Backup em Streaming por Volumes Contínuos",
-    "systemTrayResidencyTitle": "Permanência na Bandeja do Sistema"
+    "systemTrayResidencyTitle": "Permanência na Bandeja do Sistema",
+    "competitorMigrationTitle": "Migração de conexões com um clique",
+    "visualModifyTableTitle": "Designer visual de estrutura de tabela ({mod}+F6)",
+    "dataDictionaryTitle": "Dicionário de dados interativo do banco",
+    "dataSyncReconcilerTitle": "Sincronização entre bancos, Shards e testes SQL",
+    "recordFormViewTitle": "Formulário de registro único e assistente Upsert",
+    "gridTotalsFooterTitle": "Rodapé de totais e colunas de fórmula virtual",
+    "spatialLayerInspectorTitle": "Inspetor interativo de camadas espaciais GIS",
+    "directFileQueryAction": "Consultar arquivo de dados local diretamente",
+    "postfixCompletionHint": "Expansão de modelo SQL posfixado",
+    "paramProfilesLabel": "Perfis de parâmetros nomeados",
+    "logicalShardQueryTitle": "Consulta distribuída em shards lógicos",
+    "sqlUnitTestSarifTitle": "Testes unitários SQL transacionais e relatório SARIF"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funções / Procedures / Triggers",
@@ -2041,6 +2053,16 @@
     "K8s 端口转发与多跳 SSH 隧道管理": "Gerenciador K8s Port-Forward e SSH ProxyJump",
     "行内 AI 改写": "Reescrita IA em Linha",
     "恒定内存滚动分卷流式备份": "Backup em Streaming por Volumes Contínuos",
-    "系统托盘常驻": "Permanência na Bandeja do Sistema"
+    "系统托盘常驻": "Permanência na Bandeja do Sistema",
+    "竞品连接一键迁移": "Migração de conexões com um clique",
+    "设计/修改表结构": "Designer visual de estrutura de tabela",
+    "生成数据字典": "Dicionário de dados interativo do banco",
+    "直查数据文件": "Consultar arquivo de dados local diretamente",
+    "跨库数据同步与分片工作台": "Sincronização entre bancos, Shards e testes SQL",
+    "单记录表单": "Formulário de registro único e assistente Upsert",
+    "汇总与公式": "Rodapé de totais e colunas de fórmula virtual",
+    "空间图层": "Inspetor interativo de camadas espaciais GIS",
+    "参数方案": "Perfis de parâmetros nomeados",
+    "逻辑分片直查": "Consulta distribuída em shards lógicos"
   }
 }

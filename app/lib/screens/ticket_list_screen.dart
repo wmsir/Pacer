@@ -3,8 +3,10 @@ import '../l10n/app_localizations.dart';
 import '../models/compliance_models.dart';
 import '../models/ticket_model.dart';
 import '../services/api_service.dart';
+import '../services/app_lock_gate_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
+import '../widgets/governance/app_lock_pin_sheet.dart';
 import 'break_glass_screen.dart';
 import 'network_diagnostics_screen.dart';
 import 'ticket_detail_screen.dart';
@@ -31,6 +33,7 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
       setState(() {});
     });
     TicketService().addListener(_onServiceUpdate);
+    AppLockGateService().addListener(_onServiceUpdate);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) TicketService().fetchTickets();
     });
@@ -45,7 +48,14 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
     _tabController.dispose();
     _searchController.dispose();
     TicketService().removeListener(_onServiceUpdate);
+    AppLockGateService().removeListener(_onServiceUpdate);
     super.dispose();
+  }
+
+  Future<void> _openOfflineCacheWithLockGate() async {
+    final unlocked = await AppLockPinSheet.ensureUnlocked(context);
+    if (!unlocked || !mounted) return;
+    await TicketService().loadOfflineCachedTickets();
   }
 
   List<SqlTicket> _getFilteredTickets() {
@@ -310,8 +320,7 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
                               vertical: 4,
                             ),
                           ),
-                          onPressed: () =>
-                              TicketService().loadOfflineCachedTickets(),
+                          onPressed: _openOfflineCacheWithLockGate,
                           child: Text(
                             appTr('offlineViewCachedSnapshot'),
                             style: const TextStyle(fontSize: 11.5),
@@ -324,7 +333,50 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
               ),
             ),
           Expanded(
-            child: RefreshIndicator(
+            child: (isViewingOffline && AppLockGateService().requiresUnlock)
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Card(
+                        key: const Key('ticket_list_app_lock_gate_card'),
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          side: BorderSide(color: borderColor),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.enhanced_encryption_outlined,
+                                size: 42,
+                                color: PacerTheme.primaryBlue,
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                appTr('appLockGateLockedBanner'),
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              ElevatedButton.icon(
+                                key: const Key('ticket_list_unlock_pin_btn'),
+                                onPressed: _openOfflineCacheWithLockGate,
+                                icon: const Icon(Icons.lock_open, size: 16),
+                                label: Text(appTr('appLockUnlockAction')),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : RefreshIndicator(
               onRefresh: () => TicketService().fetchTickets(forceRefresh: true),
               child: filtered.isEmpty
                   ? ListView(

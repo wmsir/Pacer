@@ -21,6 +21,10 @@ import PinnedResultDiffModal from './grid/PinnedResultDiffModal.vue';
 import GridToolbarStrip from './grid/GridToolbarStrip.vue';
 import GridChartAndPivotPanel from './grid/GridChartAndPivotPanel.vue';
 import GridServiceAuxTabs from './grid/GridServiceAuxTabs.vue';
+import RecordFormViewDrawer from './grid/RecordFormViewDrawer.vue';
+import GridTotalsAndFormulaBar from './grid/GridTotalsAndFormulaBar.vue';
+import SpatialLayerInspectorModal from './grid/SpatialLayerInspectorModal.vue';
+import { useResultGridOmniHelpers } from '../composables/useResultGridOmniHelpers';
 import {
   formatGridCell,
   formatGridWhitespaceHint,
@@ -4672,610 +4676,7 @@ function clearCurrentTableFilterHistory() {
   emit('notify', '已清空当前表的过滤历史记录');
 }
 
-// ==================== DataGrip Pro #2: Wide-Table Ctrl+F12 Column Fuzzy Jump ====================
-const showColJumpModal = ref(false);
-const colJumpQuery = ref('');
-const colJumpActiveIdx = ref(0);
-const colJumpInputRef = ref<HTMLInputElement | null>(null);
-
-const colJumpDescriptors = computed<ColumnJumpDescriptor[]>(() => {
-  const res = currentResult.value;
-  if (!res) return [];
-  const metaMap = new Map<string, ColumnMeta>();
-  for (const m of res.columnMeta ?? []) {
-    metaMap.set(m.name.toLowerCase(), m);
-  }
-  const pkSet = new Set(res.primaryKeys.map((p) => p.toLowerCase()));
-  const hidden = hiddenColsSet.value;
-  return orderedAllColumns.value.map((name, index) => {
-    const meta = metaMap.get(name.toLowerCase());
-    const fk = getFkForCol(name);
-    return {
-      index,
-      name,
-      dataType: meta?.dataType ?? null,
-      comment: meta?.comment ?? null,
-      isPk: pkSet.has(name.toLowerCase()) || Boolean(meta?.isPrimaryKey),
-      isFk: Boolean(fk),
-      fkTarget: fk ? `${fk.referencedTable}.${fk.referencedColumn}` : null,
-      visible: !hidden.has(name),
-    };
-  });
-});
-
-const colJumpMatches = computed(() =>
-  filterAndRankColumns(colJumpDescriptors.value, colJumpQuery.value),
-);
-
-watch(colJumpMatches, (list) => {
-  if (colJumpActiveIdx.value >= list.length) {
-    colJumpActiveIdx.value = Math.max(0, list.length - 1);
-  }
-});
-
-async function openColJumpModal() {
-  if (!currentResult.value || currentResult.value.columns.length === 0) return;
-  dismissAllGridPopups();
-  colJumpQuery.value = '';
-  colJumpActiveIdx.value = 0;
-  showColJumpModal.value = true;
-  await nextTick();
-  colJumpInputRef.value?.focus();
-}
-
-function closeColJumpModal() {
-  showColJumpModal.value = false;
-}
-
-function toggleColJumpSelectedVisibility() {
-  const item = colJumpMatches.value[colJumpActiveIdx.value];
-  if (!item) return;
-  toggleResultColumnVisible(item.name);
-}
-
-async function jumpToColumnInGrid(colName: string) {
-  const res = currentResult.value;
-  if (!res || !colName) return;
-  showColJumpModal.value = false;
-  if (hiddenColsSet.value.has(colName)) {
-    toggleResultColumnVisible(colName);
-    await nextTick();
-  }
-  const scIdx = scrollableColumns.value.indexOf(colName);
-  if (scIdx >= 0 && gridScrollRef.value) {
-    const widths = scrollableColWidthsPx.value;
-    let targetLeft = 0;
-    for (let i = 0; i < scIdx; i += 1) {
-      targetLeft += widths[i] ?? 130;
-    }
-    const nextScroll = Math.max(0, targetLeft - 80);
-    gridScrollRef.value.scrollLeft = nextScroll;
-    scrollLeft.value = nextScroll;
-  }
-
-  const colIdx = colOrderIndexMap.value.get(colName);
-  const rows = displayedRows.value;
-  const curDispRow = Math.max(
-    0,
-    rows.findIndex((r) => r.origIdx === selectedRowOrigIdx.value),
-  );
-  selectedIsInserted.value = false;
-  if (rows[curDispRow]) {
-    selectedRowOrigIdx.value = rows[curDispRow].origIdx;
-  }
-  selectedColName.value = colName;
-  if (colIdx !== undefined && rows.length > 0) {
-    rangeAnchor.value = { dispRow: curDispRow, colIdx };
-    rangeEnd.value = { dispRow: curDispRow, colIdx };
-  }
-  syncValueViewerDraft();
-  await nextTick();
-  gridScrollRef.value?.focus();
-  emit('notify', `已定位并聚焦列 [${colName}]`);
-}
-
-function onColJumpKeydown(ev: KeyboardEvent) {
-  if (ev.isComposing) return;
-  const list = colJumpMatches.value;
-  if (ev.key === 'Escape') {
-    ev.preventDefault();
-    closeColJumpModal();
-    return;
-  }
-  if (ev.key === 'ArrowDown') {
-    ev.preventDefault();
-    if (list.length > 0) {
-      colJumpActiveIdx.value = (colJumpActiveIdx.value + 1) % list.length;
-    }
-    return;
-  }
-  if (ev.key === 'ArrowUp') {
-    ev.preventDefault();
-    if (list.length > 0) {
-      colJumpActiveIdx.value = (colJumpActiveIdx.value - 1 + list.length) % list.length;
-    }
-    return;
-  }
-  if (ev.key === ' ' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-    ev.preventDefault();
-    toggleColJumpSelectedVisibility();
-    return;
-  }
-  if (ev.key === 'Enter') {
-    ev.preventDefault();
-    const chosen = list[colJumpActiveIdx.value];
-    if (chosen) void jumpToColumnInGrid(chosen.name);
-  }
-}
-
-// ==================== DataGrip Pro #3: Bidirectional F4 Related Rows Navigation ====================
-const relatedNavMenu = reactive<{
-  visible: boolean;
-  x: number;
-  y: number;
-  col: string;
-  origIdx: number;
-  activeIdx: number;
-}>({
-  visible: false,
-  x: 0,
-  y: 0,
-  col: '',
-  origIdx: 0,
-  activeIdx: 0,
-});
-
-const relatedNavRowObj = computed<Record<string, unknown> | null>(() => {
-  const res = currentResult.value;
-  if (!res) return null;
-  if (selectedIsInserted.value) {
-    return activeDraft.value?.inserted[relatedNavMenu.origIdx] ?? null;
-  }
-  const orig = res.rows[relatedNavMenu.origIdx] ?? displayedRows.value[0]?.row ?? null;
-  if (!orig) return null;
-  const mods = activeDraft.value?.modified[relatedNavMenu.origIdx];
-  return mods ? { ...orig, ...mods } : orig;
-});
-
-const relatedNavData = computed<BidirectionalRelationsResult>(() => {
-  const res = currentResult.value;
-  if (!res) return { parents: [], children: [] };
-  return buildBidirectionalRelations({
-    currentTable: effectiveTargetTable.value || res.sourceTable || '',
-    activeColumn: relatedNavMenu.col,
-    row: relatedNavRowObj.value,
-    physicalFks: res.foreignKeys ?? [],
-    virtualFkRules: virtualFkRules.value,
-    childRelations: childRelations.value,
-  });
-});
-
-const relatedNavFlatItems = computed<RelatedNavigationTarget[]>(() => [
-  ...relatedNavData.value.parents,
-  ...relatedNavData.value.children,
-]);
-
-function openRelatedNavMenu(
-  trigger?: MouseEvent | 'keyboard',
-  colOverride?: string,
-  origIdxOverride?: number,
-) {
-  const res = currentResult.value;
-  if (!res) return;
-  const col = colOverride || selectedColName.value || visibleColumns.value[0] || '';
-  const origIdx = origIdxOverride ?? selectedRowOrigIdx.value;
-  let x = Math.round(window.innerWidth / 2 - 175);
-  let y = Math.round(window.innerHeight / 2 - 160);
-  if (trigger && trigger !== 'keyboard') {
-    x = trigger.clientX;
-    y = trigger.clientY;
-  } else if (gridScrollRef.value) {
-    const sel = gridScrollRef.value.querySelector('td.selected-cell');
-    const rect = (sel instanceof HTMLElement ? sel : gridScrollRef.value).getBoundingClientRect();
-    x = rect.left + 12;
-    y = rect.bottom + 6;
-  }
-  const maxX = Math.max(12, window.innerWidth - 380);
-  const maxY = Math.max(12, window.innerHeight - 360);
-  relatedNavMenu.x = Math.max(12, Math.min(x, maxX));
-  relatedNavMenu.y = Math.max(12, Math.min(y, maxY));
-  relatedNavMenu.col = col;
-  relatedNavMenu.origIdx = origIdx;
-  relatedNavMenu.activeIdx = 0;
-  cellCtxMenu.visible = false;
-  headerCtxMenu.visible = false;
-  relatedNavMenu.visible = true;
-}
-
-function openRelatedNavFromContext() {
-  const x = cellCtxMenu.x;
-  const y = cellCtxMenu.y;
-  const col = cellCtxMenu.col;
-  const origIdx = cellCtxMenu.origIdx;
-  cellCtxMenu.visible = false;
-  relatedNavMenu.x = Math.max(12, Math.min(x, Math.max(12, window.innerWidth - 380)));
-  relatedNavMenu.y = Math.max(12, Math.min(y, Math.max(12, window.innerHeight - 360)));
-  relatedNavMenu.col = col;
-  relatedNavMenu.origIdx = origIdx;
-  relatedNavMenu.activeIdx = 0;
-  relatedNavMenu.visible = true;
-}
-
-function closeRelatedNavMenu() {
-  relatedNavMenu.visible = false;
-}
-
-function executeRelatedNavTarget(target: RelatedNavigationTarget, forceOpenNewTab = false) {
-  const res = currentResult.value;
-  if (!res) return;
-  relatedNavMenu.visible = false;
-  if (target.value === null || target.value === undefined) {
-    emit('notify', `关联列 [${target.sourceColumn}] 当前值为 NULL，无法跳转`, 'warn');
-    return;
-  }
-  emit('navigate-related-rows', {
-    tab: res,
-    direction: target.direction,
-    sourceTable: target.sourceTable,
-    sourceColumn: target.sourceColumn,
-    targetTable: target.targetTable,
-    targetColumn: target.targetColumn,
-    value: target.value,
-    origin: target.origin,
-  });
-
-  const vProps = currentInstance?.vnode.props as Record<string, unknown> | null | undefined;
-  const hasParentHandler = Boolean(
-    vProps && (vProps.onNavigateRelatedRows || vProps['onNavigate-related-rows']),
-  );
-
-  if (target.direction === 'parent') {
-    if (!hasParentHandler || forceOpenNewTab) {
-      emit(
-        'jump-foreign-key',
-        res,
-        {
-          name: `nav_parent_${target.targetTable}`,
-          columnName: target.sourceColumn,
-          referencedTable: target.targetTable,
-          referencedColumn: target.targetColumn,
-        },
-        target.value,
-      );
-    }
-    return;
-  }
-
-  // Child table navigation: open extracted Master-Detail split panel + optional new tab
-  selectedIsInserted.value = false;
-  selectedRowOrigIdx.value = relatedNavMenu.origIdx;
-  openMasterDetailPanel('children');
-  if (forceOpenNewTab) {
-    emit(
-      'jump-foreign-key',
-      res,
-      {
-        name: `nav_child_${target.targetTable}`,
-        columnName: target.sourceColumn,
-        referencedTable: target.targetTable,
-        referencedColumn: target.targetColumn,
-      },
-      target.value,
-    );
-  }
-}
-
-// ==================== DataGrip Pro #4: CellPreviewDrawer Editable Form & Binary Upload Bridge ====================
-const activeDrawerRowValues = computed<Record<string, unknown> | null>(() => {
-  const res = currentResult.value;
-  if (!res) return null;
-  if (selectedIsInserted.value) {
-    return activeDraft.value?.inserted[selectedRowOrigIdx.value] ?? null;
-  }
-  const orig = res.rows[selectedRowOrigIdx.value];
-  if (!orig) return null;
-  const mods = activeDraft.value?.modified[selectedRowOrigIdx.value];
-  return mods ? { ...orig, ...mods } : orig;
-});
-
-const currentDrawerRowPos = computed(() => {
-  if (selectedIsInserted.value) return displayedRows.value.length + selectedRowOrigIdx.value;
-  const pos = displayedRows.value.findIndex((r) => r.origIdx === selectedRowOrigIdx.value);
-  return pos >= 0 ? pos : 0;
-});
-
-const drawerColumnsMeta = computed<DrawerColumnMetaItem[]>(() => {
-  const res = currentResult.value;
-  if (!res) return [];
-  const metaMap = new Map<string, ColumnMeta>();
-  for (const m of res.columnMeta ?? []) {
-    metaMap.set(m.name.toLowerCase(), m);
-  }
-  const pkSet = new Set(res.primaryKeys.map((p) => p.toLowerCase()));
-  return res.columns.map((col) => {
-    const meta = metaMap.get(col.toLowerCase());
-    const dict = columnEnumDictMap.value[col] ?? [];
-    return {
-      name: col,
-      typeName: meta?.dataType,
-      comment: meta?.comment ?? undefined,
-      isPk: pkSet.has(col.toLowerCase()) || Boolean(meta?.isPrimaryKey),
-      nullable: meta?.nullable !== false,
-      enumOptions:
-        dict.length > 0 ? dict.map((d) => ({ value: d.code, label: d.label })) : undefined,
-    };
-  });
-});
-
-const selectedRowDirtyColumns = computed<Set<string>>(() => {
-  if (selectedIsInserted.value) {
-    return new Set(currentResult.value?.columns ?? []);
-  }
-  const mods = activeDraft.value?.modified[selectedRowOrigIdx.value];
-  return new Set(mods ? Object.keys(mods) : []);
-});
-
-function handleDrawerEditRecordCell(payload: { column: string; value: unknown; isNull: boolean }) {
-  const res = currentResult.value;
-  if (!res || !payload.column) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly('修改表单数据');
-    return;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法修改结果集', 'warn');
-    return;
-  }
-  const col = payload.column;
-  const rowIdx = selectedRowOrigIdx.value;
-  if (selectedIsInserted.value) {
-    runUndoableDraftMutation(`表单编辑新增行 [${col}]`, (draft) => {
-      const targetRow = draft.inserted[rowIdx];
-      if (targetRow) {
-        targetRow[col] = payload.isNull ? null : payload.value;
-      }
-    });
-    syncValueViewerDraft();
-    return;
-  }
-  const origVal = res.rows[rowIdx]?.[col];
-  const nextVal = payload.isNull
-    ? null
-    : typeof payload.value === 'string'
-      ? coerceInputValue(payload.value, origVal)
-      : payload.value;
-  runUndoableDraftMutation(`表单编辑 [${col}]`, (draft) => {
-    if (nextVal === origVal) {
-      if (draft.modified[rowIdx]) {
-        delete draft.modified[rowIdx][col];
-        if (Object.keys(draft.modified[rowIdx]).length === 0) {
-          delete draft.modified[rowIdx];
-        }
-      }
-    } else {
-      if (!draft.modified[rowIdx]) draft.modified[rowIdx] = {};
-      draft.modified[rowIdx][col] = nextVal;
-    }
-  });
-  syncValueViewerDraft();
-}
-
-function handleDrawerUploadCellBinary(payload: {
-  column: string;
-  value: string;
-  filename: string;
-  byteLength: number;
-  encoding: 'hex' | 'base64';
-}) {
-  const res = currentResult.value;
-  if (!res || !payload.column) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly('写入二进制文件');
-    return;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法写入二进制内容', 'warn');
-    return;
-  }
-  handleDrawerEditRecordCell({
-    column: payload.column,
-    value: payload.value,
-    isNull: false,
-  });
-  emit(
-    'notify',
-    `已将文件 ${payload.filename}（${payload.byteLength.toLocaleString()} B · ${
-      payload.encoding === 'hex' ? 'Hex' : 'Base64'
-    }）写入 [${payload.column}] 暂存区`,
-  );
-}
-
-// ==================== DataGrip Pro #5: Paste as INSERT Rows, Ctrl+D Clone & Quick Generators ====================
-const showPasteInsertModal = ref(false);
-const pasteInsertDraftText = ref('');
-const showQuickFillSubmenu = ref(false);
-
-const pasteInsertPreview = computed(() => {
-  const res = currentResult.value;
-  if (!res || !pasteInsertDraftText.value.trim()) {
-    return { format: 'empty' as const, usedHeaderMapping: false, matchedColumns: [] as string[], rows: [] };
-  }
-  return parseClipboardToInsertRows(
-    pasteInsertDraftText.value,
-    visibleColumns.value,
-    res.primaryKeys,
-  );
-});
-
-function commitParsedInsertRowsFromText(rawText: string): boolean {
-  const res = currentResult.value;
-  if (!res) return false;
-  if (isTargetView.value) {
-    notifyViewReadOnly('新增数据行');
-    return false;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法新增行', 'warn');
-    return false;
-  }
-  const parsed = parseClipboardToInsertRows(rawText, visibleColumns.value, res.primaryKeys);
-  if (parsed.rows.length === 0) {
-    emit('notify', '剪贴板内容未解析出可新增的数据行（支持 Excel TSV / CSV / Markdown / JSON 数组）', 'warn');
-    return false;
-  }
-  const MAX_INSERT = 2000;
-  const rowsToAdd = parsed.rows.slice(0, MAX_INSERT);
-  let firstInsertedIdx = 0;
-  runUndoableDraftMutation(`粘贴新增 ${rowsToAdd.length} 行 (${parsed.format.toUpperCase()})`, (draft) => {
-    firstInsertedIdx = draft.inserted.length;
-    for (const parsedRow of rowsToAdd) {
-      const fullRow: Record<string, unknown> = {};
-      for (const col of res.columns) {
-        fullRow[col] = Object.prototype.hasOwnProperty.call(parsedRow, col) ? parsedRow[col] : '';
-      }
-      draft.inserted.push(fullRow);
-    }
-  });
-  selectedIsInserted.value = true;
-  selectedRowOrigIdx.value = firstInsertedIdx;
-  selectedColName.value = parsed.matchedColumns[0] ?? visibleColumns.value[0] ?? '';
-  syncValueViewerDraft();
-  emit(
-    'notify',
-    `已从 ${parsed.format.toUpperCase()} 解析新增 ${rowsToAdd.length} 行（${
-      parsed.usedHeaderMapping ? '已按表头自动映射列' : '按可见列顺序映射'
-    }），点击上方变更栏即可预览/执行 INSERT`,
-  );
-  return true;
-}
-
-async function pasteClipboardAsInsertRows() {
-  const res = currentResult.value;
-  if (!res) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly('新增数据行');
-    return;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法新增行', 'warn');
-    return;
-  }
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
-      const clipText = await navigator.clipboard.readText();
-      if (clipText && clipText.trim()) {
-        if (commitParsedInsertRowsFromText(clipText)) return;
-      }
-    }
-  } catch {
-    // Fallback to interactive paste dialog
-  }
-  pasteInsertDraftText.value = '';
-  showPasteInsertModal.value = true;
-}
-
-function confirmPasteInsertModal() {
-  if (commitParsedInsertRowsFromText(pasteInsertDraftText.value)) {
-    showPasteInsertModal.value = false;
-    pasteInsertDraftText.value = '';
-  }
-}
-
-function cloneCurrentRowForInsert(rowIdxOverride?: number) {
-  const res = currentResult.value;
-  if (!res) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly('克隆新增行');
-    return;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法新增行', 'warn');
-    return;
-  }
-  const targetIdx = rowIdxOverride ?? selectedRowOrigIdx.value;
-  const draft = ensureDraft(res.id);
-  const baseRow =
-    rowIdxOverride === undefined && selectedIsInserted.value
-      ? draft.inserted[targetIdx]
-      : res.rows[targetIdx]
-        ? { ...res.rows[targetIdx], ...(draft.modified[targetIdx] ?? {}) }
-        : null;
-  if (!baseRow) {
-    emit('notify', '请先选择要克隆的数据行', 'warn');
-    return;
-  }
-  const { clonedRow, clearedPkColumns } = cloneRowForInsert(
-    baseRow,
-    res.columns,
-    res.primaryKeys,
-    res.columnMeta,
-  );
-  let newIdx = 0;
-  runUndoableDraftMutation('克隆当前行为新增行', (d) => {
-    d.inserted.push(clonedRow);
-    newIdx = d.inserted.length - 1;
-  });
-  selectedIsInserted.value = true;
-  selectedRowOrigIdx.value = newIdx;
-  syncValueViewerDraft();
-  const pkHint =
-    clearedPkColumns.length > 0 ? `（已自动清空自增主键 ${clearedPkColumns.join(', ')}）` : '';
-  emit('notify', `已克隆当前行为待新增行${pkHint}`);
-}
-
-function applyQuickCellValue(kind: 'null' | 'default' | 'uuid_v4' | 'uuid_v7' | 'now') {
-  const res = currentResult.value;
-  if (!res) return;
-  const col = cellCtxMenu.col || selectedColName.value;
-  const origIdx = cellCtxMenu.col ? cellCtxMenu.origIdx : selectedRowOrigIdx.value;
-  if (!col) return;
-  if (isTargetView.value) {
-    notifyViewReadOnly('修改单元格数据');
-    return;
-  }
-  if (res.readOnly) {
-    emit('notify', '当前数据源为只读模式，无法修改单元格', 'warn');
-    return;
-  }
-
-  if (kind === 'null') {
-    if (cellCtxMenu.col) {
-      setContextCellNull();
-    } else {
-      stageCellChanges([{ origIdx, col, newValue: null }], `置 NULL [${col}]`);
-    }
-    return;
-  }
-
-  let nextVal: unknown;
-  let label = '';
-  if (kind === 'default') {
-    nextVal = SQL_DEFAULT_SENTINEL;
-    label = `设为 DEFAULT [${col}]`;
-  } else if (kind === 'uuid_v4') {
-    nextVal = generateUuidV4();
-    label = `填入 UUID v4 [${col}]`;
-  } else if (kind === 'uuid_v7') {
-    nextVal = generateUuidV7();
-    label = `填入 UUID v7 [${col}]`;
-  } else {
-    nextVal = formatNowSqlTimestamp();
-    label = `填入当前时间 NOW() [${col}]`;
-  }
-
-  if (selectedIsInserted.value && !cellCtxMenu.col) {
-    runUndoableDraftMutation(label, (draft) => {
-      const r = draft.inserted[origIdx];
-      if (r) r[col] = nextVal;
-    });
-    syncValueViewerDraft();
-    emit('notify', `已${label}`);
-    return;
-  }
-
-  stageCellChanges([{ origIdx, col, newValue: nextVal }], `已${label}，共`);
-}
-
+// ==================== DataGrip Pro #2-#5 & v0.10.28 Omni Grid Helpers (Extracted Composable) ====================
 function dismissAllGridPopups() {
   cellCtxMenu.visible = false;
   headerCtxMenu.visible = false;
@@ -5287,6 +4688,84 @@ function dismissAllGridPopups() {
   showQuickFillSubmenu.value = false;
   showFilterHistoryMenu.value = false;
 }
+
+const {
+  showRecordFormDrawer,
+  recordFormInitialTab,
+  showGridTotalsFooter,
+  showSpatialLayerModal,
+  toggleRecordFormDrawer,
+  handleAppendDraftRowsFromFormDrawer,
+  showColJumpModal,
+  colJumpQuery,
+  colJumpActiveIdx,
+  colJumpInputRef,
+  colJumpMatches,
+  openColJumpModal,
+  closeColJumpModal,
+  jumpToColumnInGrid,
+  onColJumpKeydown,
+  relatedNavMenu,
+  relatedNavData,
+  relatedNavFlatItems,
+  openRelatedNavMenu,
+  openRelatedNavFromContext,
+  closeRelatedNavMenu,
+  executeRelatedNavTarget,
+  activeDrawerRowValues,
+  currentDrawerRowPos,
+  drawerColumnsMeta,
+  selectedRowDirtyColumns,
+  handleDrawerEditRecordCell,
+  handleDrawerUploadCellBinary,
+  showPasteInsertModal,
+  pasteInsertDraftText,
+  showQuickFillSubmenu,
+  pasteInsertPreview,
+  pasteClipboardAsInsertRows,
+  confirmPasteInsertModal,
+  cloneCurrentRowForInsert,
+  applyQuickCellValue,
+} = useResultGridOmniHelpers({
+  currentInstance,
+  currentResult,
+  activeDraft,
+  effectiveTargetTable,
+  isTargetView,
+  orderedAllColumns,
+  visibleColumns,
+  scrollableColumns,
+  scrollableColWidthsPx,
+  hiddenColsSet,
+  colOrderIndexMap,
+  displayedRows,
+  selectedIsInserted,
+  selectedRowOrigIdx,
+  selectedColName,
+  rangeAnchor,
+  rangeEnd,
+  gridScrollRef,
+  scrollLeft,
+  virtualFkRules,
+  childRelations,
+  columnEnumDictMap,
+  cellCtxMenu,
+  headerCtxMenu,
+  getFkForCol,
+  toggleResultColumnVisible,
+  syncValueViewerDraft,
+  dismissAllGridPopups,
+  notifyViewReadOnly,
+  ensureDraft,
+  runUndoableDraftMutation,
+  coerceInputValue,
+  openMasterDetailPanel,
+  setContextCellNull,
+  stageCellChanges,
+  notify: (msg, lvl) => emit('notify', msg, lvl),
+  emitNavigateRelatedRows: (p) => emit('navigate-related-rows', p),
+  emitJumpForeignKey: (tab, fk, val) => emit('jump-foreign-key', tab, fk, val),
+});
 </script>
 
 <template>
@@ -5334,6 +4813,9 @@ function dismissAllGridPopups() {
       :chart-mode="chartMode"
       :show-value-viewer="showValueViewer"
       :show-cell-preview-drawer="showCellPreviewDrawer"
+      :show-record-form-drawer="showRecordFormDrawer"
+      :show-totals-footer="showGridTotalsFooter"
+      :show-gis-layer-modal="showSpatialLayerModal"
       :sort-specs-count="sortSpecs.length"
       :total-pinned-col-count="totalPinnedColCount"
       :is-wide-column-virtual-active="isWideColumnVirtualActive"
@@ -5389,6 +4871,9 @@ function dismissAllGridPopups() {
       @toggle-chart="toggleChartMode"
       @toggle-value-viewer="showValueViewer = !showValueViewer"
       @toggle-preview-drawer="showCellPreviewDrawer = !showCellPreviewDrawer"
+      @toggle-record-form-drawer="toggleRecordFormDrawer('form')"
+      @toggle-totals-footer="showGridTotalsFooter = !showGridTotalsFooter"
+      @open-gis-layer="showSpatialLayerModal = true"
       @open-virtual-fk="openVirtualFkModal"
       @clear-all-sorts="clearAllSorts"
       @clear-pinned-columns="clearPinnedColumns"
@@ -6888,7 +6373,40 @@ function dismissAllGridPopups() {
               @step-record-row="stepTransposeRow"
               @upload-cell-binary="handleDrawerUploadCellBinary"
             />
+            <RecordFormViewDrawer
+              :visible="showRecordFormDrawer"
+              :initial-tab="recordFormInitialTab"
+              :profile-id="currentResult.profileId"
+              :db-name="currentResult.dbName"
+              :table-name="effectiveTargetTable || currentResult.sourceTable || 'target_table'"
+              :dialect="currentResult.engineKey"
+              :columns="currentResult.columns"
+              :column-meta="currentResult.columnMeta"
+              :primary-keys="currentResult.primaryKeys"
+              :foreign-keys="currentResult.foreignKeys"
+              :row-values="activeDrawerRowValues"
+              :row-index="currentDrawerRowPos"
+              :total-rows="displayedRows.length"
+              :editable="!currentResult.readOnly && !isTargetView"
+              @close="showRecordFormDrawer = false"
+              @step-row="(d) => stepTransposeRow(d < 0 ? -1 : 1)"
+              @edit-cell="handleDrawerEditRecordCell"
+              @append-draft-rows="handleAppendDraftRowsFromFormDrawer"
+              @send-sql-to-editor="(sql) => emit('send-sql-to-editor', sql)"
+              @notify="(m, l) => emit('notify', m, l)"
+            />
           </div>
+
+          <GridTotalsAndFormulaBar
+            :visible="showGridTotalsFooter"
+            :columns="visibleColumns"
+            :rows="displayedRowObjectsForSpecialView"
+            :selected-column="selectedColName"
+            :selected-row="activeDrawerRowValues"
+            @close="showGridTotalsFooter = false"
+            @open-virtual-result="(p) => emit('notify', `已生成含虚拟计算列的结果预览（${p.rows.length} 行）`)"
+            @notify="(m, l) => emit('notify', m, l)"
+          />
 
           <EditCommitBar
             :dirty-row-count="optimisticEditStats.dirtyRows"
@@ -8458,30 +7976,19 @@ function dismissAllGridPopups() {
     </div>
 
     <!-- Multi-Row Spatial GIS Layer Overlay Modal -->
-    <div
-      v-if="!minimized && showMultiGeoLayerModal"
-      class="dg-modal-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-label="多行 GIS 空间要素叠加图层"
-      @click.self="showMultiGeoLayerModal = false"
-    >
-      <div class="dg-modal" style="width: min(820px, 94vw); max-height: 88vh; display: flex; flex-direction: column">
-        <div class="dg-modal-header">
-          <div style="display: flex; align-items: center; gap: 8px">
-            <strong>多行空间地理要素叠加图层 (GIS Layer)</strong>
-            <span class="pill pill-dev">{{ multiGeoLayerColName }} · {{ multiGeoLayerFeatures.length }} 个要素</span>
-          </div>
-          <button type="button" class="icon-btn compact" @click="showMultiGeoLayerModal = false">×</button>
-        </div>
-        <div style="padding: 12px; overflow: auto">
-          <GeoPreviewSvg
-            :multi-features="multiGeoLayerFeatures"
-            @notify="(m) => emit('notify', m, 'info')"
-          />
-        </div>
-      </div>
-    </div>
+    <SpatialLayerInspectorModal
+      :visible="!minimized && (showSpatialLayerModal || showMultiGeoLayerModal)"
+      :rows="displayedRowObjectsForSpecialView"
+      :preferred-column="multiGeoLayerColName || selectedColName || undefined"
+      :table-name="effectiveTargetTable || currentResult?.sourceTable || undefined"
+      :dialect="currentResult?.engineKey"
+      @close="
+        showSpatialLayerModal = false;
+        showMultiGeoLayerModal = false;
+      "
+      @send-sql-to-editor="(sql) => emit('send-sql-to-editor', sql)"
+      @notify="(m, l) => emit('notify', m, l)"
+    />
 
     <!-- Wide-Table Ctrl+F12 Column List Fuzzy Jump Modal -->
     <div
@@ -8724,178 +8231,3 @@ function dismissAllGridPopups() {
 </template>
 
 <style src="../styles/result-grid-extra.css"></style>
-
-<style scoped>
-.col-drag-handle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-right: 4px;
-  padding: 0 2px;
-  font-size: 10px;
-  letter-spacing: -1px;
-  color: var(--text-muted);
-  opacity: 0.45;
-  cursor: grab;
-  user-select: none;
-  vertical-align: middle;
-}
-
-th:hover .col-drag-handle {
-  opacity: 0.95;
-  color: var(--accent);
-}
-
-.col-drag-handle:active {
-  cursor: grabbing;
-}
-
-.cell-has-databar {
-  position: relative;
-}
-
-.cell-has-databar > .cell-value-wrap {
-  position: relative;
-  z-index: 1;
-}
-
-.cell-databar-fill {
-  position: absolute;
-  left: 1px;
-  top: 2px;
-  bottom: 2px;
-  border-radius: 3px;
-  background: var(--accent);
-  pointer-events: none;
-  z-index: 0;
-  transition: width 120ms ease;
-}
-
-.cell-databar-fill.is-neg {
-  background: var(--prod);
-}
-
-.grid-main-pane {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.dg-grid th.pinned-col-right,
-.dg-grid td.pinned-col-right {
-  position: sticky;
-  z-index: 2;
-  background: var(--bg-editor);
-}
-
-.dg-grid thead th.pinned-col-right {
-  z-index: 4;
-  background: var(--bg-surface);
-}
-
-.dg-grid th.pinned-col-right-first,
-.dg-grid td.pinned-col-right-first {
-  box-shadow: -2px 0 6px rgba(0, 0, 0, 0.14);
-  border-left: 2px solid var(--accent);
-}
-
-.sort-priority-badge {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 4px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.45;
-  vertical-align: middle;
-}
-
-.cell-main-content {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.enum-dict-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: var(--bg-control);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  font-size: 10.5px;
-  font-weight: 500;
-  line-height: 1.4;
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.empty-str-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: rgba(245, 158, 11, 0.16);
-  color: #d97706;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.ws-visible-text {
-  font-family: var(--font-mono);
-  background: rgba(245, 158, 11, 0.12);
-  border-bottom: 1px dashed #d97706;
-  border-radius: 2px;
-  padding: 0 2px;
-}
-
-.dg-grid td.cf-cell-red {
-  background: rgba(220, 38, 38, 0.18) !important;
-  box-shadow: inset 3px 0 0 0 #dc2626;
-}
-.dg-grid td.cf-cell-amber {
-  background: rgba(217, 119, 6, 0.18) !important;
-  box-shadow: inset 3px 0 0 0 #d97706;
-}
-.dg-grid td.cf-cell-green {
-  background: rgba(22, 163, 74, 0.18) !important;
-  box-shadow: inset 3px 0 0 0 #16a34a;
-}
-.dg-grid td.cf-cell-blue {
-  background: rgba(37, 99, 235, 0.18) !important;
-  box-shadow: inset 3px 0 0 0 #2563eb;
-}
-.dg-grid td.cf-cell-purple {
-  background: rgba(147, 51, 234, 0.18) !important;
-  box-shadow: inset 3px 0 0 0 #9333ea;
-}
-
-.dg-grid td.cf-row-red {
-  background: rgba(220, 38, 38, 0.10) !important;
-}
-.dg-grid td.cf-row-amber {
-  background: rgba(217, 119, 6, 0.10) !important;
-}
-.dg-grid td.cf-row-green {
-  background: rgba(22, 163, 74, 0.10) !important;
-}
-.dg-grid td.cf-row-blue {
-  background: rgba(37, 99, 235, 0.10) !important;
-}
-.dg-grid td.cf-row-purple {
-  background: rgba(147, 51, 234, 0.10) !important;
-}
-</style>
