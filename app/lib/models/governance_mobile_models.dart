@@ -1339,6 +1339,806 @@ class AiRcaSummary {
   }
 }
 
+// ============================================================================
+// P8 Next-Gen 移动端模型：字段级爆炸半径、SQL 质量断言、内核参数漂移与离线推送网关
+// ============================================================================
+
+/// 下游受影响的字段级血缘对象（VIEW / REPORT / ACTION_CARD / DATA_API / SAVED_QUERY）
+class ColumnImpactObject {
+  final String targetType;
+  final String targetRefId;
+  final String targetName;
+  final String targetColumn;
+  final String sourceTable;
+  final String sourceColumn;
+  final String transformExpr;
+  final String? inheritedMaskLevel;
+  final String riskLevel;
+
+  const ColumnImpactObject({
+    required this.targetType,
+    this.targetRefId = '',
+    required this.targetName,
+    this.targetColumn = '',
+    this.sourceTable = '',
+    this.sourceColumn = '',
+    this.transformExpr = '',
+    this.inheritedMaskLevel,
+    this.riskLevel = 'MEDIUM',
+  });
+
+  bool get isHighRisk {
+    final norm = riskLevel.trim().toUpperCase();
+    return norm == 'CRITICAL' || norm == 'HIGH';
+  }
+
+  String get targetTypeLabel {
+    switch (targetType.trim().toUpperCase()) {
+      case 'VIEW':
+        return '视图';
+      case 'REPORT':
+      case 'REPORT_SUBSCRIPTION':
+        return '定时报表';
+      case 'ACTION_CARD':
+        return '快捷卡片';
+      case 'DATA_API':
+      case 'PUBLISHED_API':
+        return '数据接口';
+      case 'SAVED_QUERY':
+        return '保存查询';
+      case 'TABLE':
+        return '下游表';
+      default:
+        return targetType.isEmpty ? '下游对象' : targetType;
+    }
+  }
+
+  factory ColumnImpactObject.fromJson(Map<String, dynamic> json) {
+    final mask = (json['inheritedMaskLevel'] ?? json['maskLevel'])
+        ?.toString()
+        .trim();
+    return ColumnImpactObject(
+      targetType: (json['targetType'] ?? json['objectType'] ?? 'VIEW')
+          .toString()
+          .toUpperCase(),
+      targetRefId: (json['targetRefId'] ?? json['refId'] ?? '').toString(),
+      targetName: (json['targetName'] ?? json['objectName'] ?? json['name'] ?? '')
+          .toString(),
+      targetColumn: (json['targetColumn'] ?? json['columnName'] ?? '').toString(),
+      sourceTable: (json['sourceTable'] ?? json['tableName'] ?? '').toString(),
+      sourceColumn: (json['sourceColumn'] ?? '').toString(),
+      transformExpr: (json['transformExpr'] ?? '').toString(),
+      inheritedMaskLevel: (mask != null && mask.isNotEmpty) ? mask : null,
+      riskLevel: (json['riskLevel'] ?? json['severity'] ?? 'MEDIUM')
+          .toString()
+          .toUpperCase(),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'targetType': targetType,
+      'targetRefId': targetRefId,
+      'targetName': targetName,
+      'targetColumn': targetColumn,
+      'sourceTable': sourceTable,
+      'sourceColumn': sourceColumn,
+      'transformExpr': transformExpr,
+      if (inheritedMaskLevel != null) 'inheritedMaskLevel': inheritedMaskLevel,
+      'riskLevel': riskLevel,
+    };
+  }
+}
+
+/// 字段级变更爆炸半径评估结果（POST /api/v1/nextgen-gov/lineage/impact-radius）
+class ColumnBlastRadiusResult {
+  final String riskGrade; // CRITICAL | HIGH | MEDIUM | LOW | SAFE
+  final int impactedCount;
+  final String summary;
+  final List<String> droppedColumns;
+  final List<String> modifiedColumns;
+  final List<ColumnImpactObject> impactedObjects;
+  final int lineageEdgesCount;
+  final String analyzedSql;
+  final DateTime? checkedAt;
+
+  const ColumnBlastRadiusResult({
+    this.riskGrade = 'SAFE',
+    this.impactedCount = 0,
+    this.summary = '',
+    this.droppedColumns = const [],
+    this.modifiedColumns = const [],
+    this.impactedObjects = const [],
+    this.lineageEdgesCount = 0,
+    this.analyzedSql = '',
+    this.checkedAt,
+  });
+
+  bool get isHighRisk {
+    final norm = riskGrade.trim().toUpperCase();
+    return norm == 'CRITICAL' || norm == 'HIGH';
+  }
+
+  bool get isMediumRisk => riskGrade.trim().toUpperCase() == 'MEDIUM';
+  bool get hasImpacts => impactedCount > 0 || impactedObjects.isNotEmpty;
+
+  int get effectiveImpactedCount =>
+      impactedCount > 0 ? impactedCount : impactedObjects.length;
+
+  String get riskGradeLabel {
+    switch (riskGrade.trim().toUpperCase()) {
+      case 'CRITICAL':
+        return '极高危扩散';
+      case 'HIGH':
+        return '高危影响';
+      case 'MEDIUM':
+        return '中度影响';
+      case 'LOW':
+        return '低危影响';
+      case 'SAFE':
+      case 'NONE':
+        return '影响可控';
+      default:
+        return riskGrade.isEmpty ? '影响可控' : riskGrade;
+    }
+  }
+
+  factory ColumnBlastRadiusResult.fromJson(Map<String, dynamic> json) {
+    final rawObjects = json['impactedTargets'] ??
+        json['impactedObjects'] ??
+        json['affectedObjects'] ??
+        json['downstreamObjects'] ??
+        json['impacts'] ??
+        json['edges'];
+    final objects = <ColumnImpactObject>[];
+    if (rawObjects is List) {
+      for (final item in rawObjects) {
+        if (item is Map) {
+          objects.add(
+            ColumnImpactObject.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    final dropped = List<String>.from(
+      _parseStringList(json['droppedColumns'] ?? json['removedColumns']),
+    );
+    final modified = List<String>.from(
+      _parseStringList(
+        json['modifiedColumns'] ??
+            json['alteredColumns'] ??
+            json['changedColumns'],
+      ),
+    );
+    if (json['parsedChanges'] is List) {
+      for (final item in json['parsedChanges'] as List) {
+        if (item is Map) {
+          final action = (item['changeAction'] ?? '').toString().toUpperCase();
+          final tbl = (item['tableName'] ?? '').toString().trim();
+          final col = (item['columnName'] ?? '').toString().trim();
+          final label = tbl.isNotEmpty && col.isNotEmpty ? '$tbl.$col' : col;
+          if (label.isEmpty) continue;
+          if (action.contains('DROP')) {
+            if (!dropped.contains(label)) dropped.add(label);
+          } else {
+            if (!modified.contains(label)) modified.add(label);
+          }
+        }
+      }
+    }
+    final count = _parseInt(
+      json['impactedCount'] ?? json['totalImpacted'] ?? json['affectedCount'],
+      fallback: objects.length,
+    );
+    final rawGrade = (json['riskGrade'] ?? json['riskLevel'] ?? json['grade'] ?? '')
+        .toString()
+        .trim()
+        .toUpperCase();
+    final effectiveGrade = rawGrade.isNotEmpty
+        ? rawGrade
+        : (dropped.isNotEmpty && count > 0
+            ? 'CRITICAL'
+            : (count >= 3 ? 'HIGH' : (count > 0 ? 'MEDIUM' : 'SAFE')));
+
+    final rawSummary = (json['summary'] ?? json['message'] ?? '').toString().trim();
+    final effectiveSummary = rawSummary.isNotEmpty
+        ? rawSummary
+        : (count > 0
+            ? '检测到变更影响 $count 个下游视图、报表或数据接口对象'
+            : '未命中受影响的下游字段血缘依赖对象');
+
+    return ColumnBlastRadiusResult(
+      riskGrade: effectiveGrade,
+      impactedCount: count,
+      summary: effectiveSummary,
+      droppedColumns: dropped,
+      modifiedColumns: modified,
+      impactedObjects: objects,
+      lineageEdgesCount: _parseInt(
+        json['lineageEdgesCount'] ?? json['edgeCount'],
+        fallback: objects.length,
+      ),
+      analyzedSql: (json['analyzedSql'] ?? json['sql'] ?? '').toString(),
+      checkedAt: parseFlexibleDateTime(json['checkedAt'] ?? json['timestamp']),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'riskGrade': riskGrade,
+      'impactedCount': effectiveImpactedCount,
+      'summary': summary,
+      'droppedColumns': droppedColumns,
+      'modifiedColumns': modifiedColumns,
+      'impactedObjects': impactedObjects.map((e) => e.toJson()).toList(),
+      'lineageEdgesCount': lineageEdgesCount,
+      'analyzedSql': analyzedSql,
+      if (checkedAt != null) 'checkedAt': checkedAt!.toIso8601String(),
+    };
+  }
+}
+
+/// SQL 业务数据质量断言规则与执行结果（/api/v1/nextgen-gov/quality-assertions）
+class SqlQualityAssertionItem {
+  final int id;
+  final String suiteName;
+  final int instanceId;
+  final String dbName;
+  final String targetTable;
+  final String assertionType; // ZERO_ROWS | SCALAR_EQUALS | NON_NEGATIVE | ROW_COUNT_MATCH
+  final String assertionSql;
+  final String? expectedValue;
+  final String severity; // BLOCKER | WARN | INFO
+  final bool bindToTicketExecution;
+  final bool enabled;
+  final String lastStatus; // PASSED | FAILED | ERROR | PENDING
+  final String lastDetail;
+  final DateTime? lastRunAt;
+
+  const SqlQualityAssertionItem({
+    required this.id,
+    required this.suiteName,
+    required this.instanceId,
+    required this.dbName,
+    this.targetTable = '',
+    this.assertionType = 'ZERO_ROWS',
+    required this.assertionSql,
+    this.expectedValue,
+    this.severity = 'BLOCKER',
+    this.bindToTicketExecution = false,
+    this.enabled = true,
+    this.lastStatus = 'PENDING',
+    this.lastDetail = '',
+    this.lastRunAt,
+  });
+
+  bool get isPassed {
+    final norm = lastStatus.trim().toUpperCase();
+    return norm == 'PASSED' || norm == 'PASS' || norm == 'OK';
+  }
+
+  bool get isFailed {
+    final norm = lastStatus.trim().toUpperCase();
+    return norm == 'FAILED' || norm == 'FAIL' || norm == 'ERROR';
+  }
+
+  bool get isBlocker => severity.trim().toUpperCase() == 'BLOCKER';
+  bool get isBlockerFailed => isBlocker && isFailed;
+
+  String get statusLabel {
+    if (isPassed) return '校验通过';
+    if (isBlockerFailed) return '阻断失败';
+    if (isFailed) return '断言未通过';
+    return '待运行';
+  }
+
+  factory SqlQualityAssertionItem.fromJson(Map<String, dynamic> json) {
+    final passedFlag = json['passed'];
+    String status = (json['lastStatus'] ?? json['status'] ?? '')
+        .toString()
+        .trim()
+        .toUpperCase();
+    if (status.isEmpty && passedFlag is bool) {
+      status = passedFlag ? 'PASSED' : 'FAILED';
+    }
+    if (status.isEmpty) status = 'PENDING';
+
+    return SqlQualityAssertionItem(
+      id: _parseInt(json['id'] ?? json['assertionId']),
+      suiteName: (json['suiteName'] ?? json['suite'] ?? '默认质量套件').toString(),
+      instanceId: _parseInt(json['instanceId']),
+      dbName: (json['dbName'] ?? '').toString(),
+      targetTable: (json['targetTable'] ?? '').toString(),
+      assertionType: (json['assertionType'] ?? 'ZERO_ROWS').toString().toUpperCase(),
+      assertionSql: (json['assertionSql'] ?? json['sql'] ?? '').toString(),
+      expectedValue: json['expectedValue']?.toString(),
+      severity: (json['severity'] ?? 'BLOCKER').toString().toUpperCase(),
+      bindToTicketExecution: _parseFlexibleBool(json['bindToTicketExecution']),
+      enabled: json['enabled'] == null ? true : _parseFlexibleBool(json['enabled']),
+      lastStatus: status,
+      lastDetail: (json['lastDetail'] ?? json['detail'] ?? json['message'] ?? '')
+          .toString(),
+      lastRunAt: parseFlexibleDateTime(json['lastRunAt'] ?? json['ranAt']),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'suiteName': suiteName,
+      'instanceId': instanceId,
+      'dbName': dbName,
+      'targetTable': targetTable,
+      'assertionType': assertionType,
+      'assertionSql': assertionSql,
+      if (expectedValue != null) 'expectedValue': expectedValue,
+      'severity': severity,
+      'bindToTicketExecution': bindToTicketExecution,
+      'enabled': enabled,
+      'lastStatus': lastStatus,
+      'lastDetail': lastDetail,
+      if (lastRunAt != null) 'lastRunAt': lastRunAt!.toIso8601String(),
+    };
+  }
+}
+
+/// SQL 质量断言套件运行报告（POST /api/v1/nextgen-gov/quality-assertions/run-suite）
+class SqlQualitySuiteRunResult {
+  final String suiteName;
+  final int totalCount;
+  final int passedCount;
+  final int failedCount;
+  final int blockerFailedCount;
+  final bool allPassed;
+  final bool blocked;
+  final String summary;
+  final List<SqlQualityAssertionItem> results;
+  final DateTime? ranAt;
+
+  const SqlQualitySuiteRunResult({
+    this.suiteName = '',
+    this.totalCount = 0,
+    this.passedCount = 0,
+    this.failedCount = 0,
+    this.blockerFailedCount = 0,
+    this.allPassed = true,
+    this.blocked = false,
+    this.summary = '',
+    this.results = const [],
+    this.ranAt,
+  });
+
+  factory SqlQualitySuiteRunResult.fromJson(Map<String, dynamic> json) {
+    final rawItems = json['results'] ?? json['items'] ?? json['assertions'];
+    final items = <SqlQualityAssertionItem>[];
+    if (rawItems is List) {
+      for (final item in rawItems) {
+        if (item is Map) {
+          items.add(
+            SqlQualityAssertionItem.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    final total = _parseInt(
+      json['totalAssertions'] ?? json['totalCount'] ?? json['total'],
+      fallback: items.length,
+    );
+    final passed = _parseInt(
+      json['passedCount'] ?? json['passed'],
+      fallback: items.where((i) => i.isPassed).length,
+    );
+    final failed = _parseInt(
+      json['failedCount'] ?? json['failed'],
+      fallback: items.where((i) => i.isFailed).length,
+    );
+    final blockerFailed = _parseInt(
+      json['blockerFailedCount'] ?? json['blockerFailures'],
+      fallback: items.where((i) => i.isBlockerFailed).length,
+    );
+    final gateDecision = (json['gateDecision'] ?? '').toString().toUpperCase();
+    final blocked = json['blocked'] == true ||
+        json['blockerPassed'] == false ||
+        gateDecision == 'BLOCK' ||
+        blockerFailed > 0;
+    final allPassed = json['allPassed'] is bool
+        ? json['allPassed'] == true
+        : (failed == 0 && !blocked);
+
+    return SqlQualitySuiteRunResult(
+      suiteName: (json['suiteName'] ?? '质量断言套件').toString(),
+      totalCount: total,
+      passedCount: passed,
+      failedCount: failed,
+      blockerFailedCount: blockerFailed,
+      allPassed: allPassed,
+      blocked: blocked,
+      summary: (json['summary'] ?? json['message'] ?? '').toString(),
+      results: items,
+      ranAt: parseFlexibleDateTime(json['ranAt'] ?? json['timestamp']),
+    );
+  }
+}
+
+/// 数据库内核参数 CIS 安全 / 调优基线偏离项
+class DbParamViolationItem {
+  final String paramName;
+  final String currentValue;
+  final String recommendedValue;
+  final String category;
+  final String severity; // CRITICAL | HIGH | MEDIUM | LOW
+  final String ruleName;
+  final String detail;
+
+  const DbParamViolationItem({
+    required this.paramName,
+    this.currentValue = '',
+    this.recommendedValue = '',
+    this.category = 'SECURITY',
+    this.severity = 'HIGH',
+    this.ruleName = '',
+    this.detail = '',
+  });
+
+  bool get isHighRisk {
+    final norm = severity.trim().toUpperCase();
+    return norm == 'CRITICAL' || norm == 'HIGH';
+  }
+
+  factory DbParamViolationItem.fromJson(Map<String, dynamic> json) {
+    final name = (json['paramName'] ?? json['parameter'] ?? json['name'] ?? json['key'] ?? '')
+        .toString();
+    return DbParamViolationItem(
+      paramName: name,
+      currentValue: (json['currentValue'] ?? json['actualValue'] ?? json['value'] ?? '')
+          .toString(),
+      recommendedValue:
+          (json['recommendedValue'] ?? json['expectedValue'] ?? json['baseline'] ?? '')
+              .toString(),
+      category: (json['category'] ?? 'SECURITY').toString().toUpperCase(),
+      severity: (json['severity'] ?? json['level'] ?? 'HIGH')
+          .toString()
+          .toUpperCase(),
+      ruleName: (json['ruleCode'] ?? json['ruleName'] ?? json['rule'] ?? name)
+          .toString(),
+      detail: (json['advice'] ??
+              json['detail'] ??
+              json['reason'] ??
+              json['message'] ??
+              '')
+          .toString(),
+    );
+  }
+}
+
+/// 数据库内核参数基线快照（/api/v1/nextgen-gov/db-params/snapshots & /capture）
+class DbParamBaselineSnapshotItem {
+  final int id;
+  final int instanceId;
+  final String instanceName;
+  final String dbType;
+  final String snapshotLabel;
+  final int? reportedVariableCount;
+  final int? complianceScore;
+  final Map<String, String> variables;
+  final List<DbParamViolationItem> violations;
+  final String capturedBy;
+  final DateTime? createdAt;
+
+  const DbParamBaselineSnapshotItem({
+    required this.id,
+    required this.instanceId,
+    required this.instanceName,
+    this.dbType = 'MYSQL',
+    required this.snapshotLabel,
+    this.reportedVariableCount,
+    this.complianceScore,
+    this.variables = const {},
+    this.violations = const [],
+    this.capturedBy = '',
+    this.createdAt,
+  });
+
+  int get variableCount =>
+      variables.isNotEmpty ? variables.length : (reportedVariableCount ?? 0);
+  int get violationCount => violations.length;
+  int get highSeverityViolationCount =>
+      violations.where((v) => v.isHighRisk).length;
+  bool get isCompliant => violations.isEmpty;
+
+  factory DbParamBaselineSnapshotItem.fromJson(Map<String, dynamic> rawJson) {
+    final json = rawJson['snapshot'] is Map
+        ? <String, dynamic>{
+            ...rawJson,
+            ...Map<String, dynamic>.from(rawJson['snapshot'] as Map),
+          }
+        : rawJson;
+    final instId = _parseInt(json['instanceId']);
+    final rawVars = _parseJsonMap(json['variables'] ?? json['variablesJson']);
+    final vars = <String, String>{};
+    rawVars.forEach((k, v) {
+      vars[k] = (v ?? '').toString();
+    });
+
+    final parsedViolations = _parseDbParamViolations(
+      json['violations'] ?? json['baselineViolations'] ?? json['baselineViolationsJson'],
+    );
+
+    return DbParamBaselineSnapshotItem(
+      id: _parseInt(json['id'] ?? json['snapshotId']),
+      instanceId: instId,
+      instanceName: (json['instanceName'] ??
+              (instId > 0 ? '实例 #$instId' : '目标实例'))
+          .toString(),
+      dbType: (json['dbType'] ?? 'MYSQL').toString().toUpperCase(),
+      snapshotLabel: (json['snapshotLabel'] ?? json['label'] ?? '基线快照 #${json['id'] ?? 0}')
+          .toString(),
+      reportedVariableCount: _parseNullableInt(json['variableCount']),
+      complianceScore: _parseNullableInt(json['complianceScore']),
+      variables: vars,
+      violations: parsedViolations,
+      capturedBy: (json['capturedBy'] ?? '').toString(),
+      createdAt: parseFlexibleDateTime(json['createdAt'] ?? json['capturedAt']),
+    );
+  }
+}
+
+/// 两个参数快照或实例之间的内核参数差异项
+class DbParamDiffEntry {
+  final String paramName;
+  final String category;
+  final String leftValue;
+  final String rightValue;
+  final String severity;
+  final bool isSecuritySensitive;
+  final String recommendation;
+
+  const DbParamDiffEntry({
+    required this.paramName,
+    this.category = 'GENERAL',
+    this.leftValue = '',
+    this.rightValue = '',
+    this.severity = 'MEDIUM',
+    this.isSecuritySensitive = false,
+    this.recommendation = '',
+  });
+
+  bool get isHighRisk {
+    final norm = severity.trim().toUpperCase();
+    return norm == 'CRITICAL' || norm == 'HIGH' || isSecuritySensitive;
+  }
+
+  factory DbParamDiffEntry.fromJson(Map<String, dynamic> json) {
+    return DbParamDiffEntry(
+      paramName: (json['paramName'] ?? json['parameter'] ?? json['name'] ?? '')
+          .toString(),
+      category: (json['category'] ?? 'GENERAL').toString().toUpperCase(),
+      leftValue: (json['leftValue'] ?? json['sourceValue'] ?? json['baselineValue'] ?? '')
+          .toString(),
+      rightValue: (json['rightValue'] ?? json['targetValue'] ?? json['currentValue'] ?? '')
+          .toString(),
+      severity: (json['severity'] ?? 'MEDIUM').toString().toUpperCase(),
+      isSecuritySensitive: _parseFlexibleBool(
+        json['isSecuritySensitive'] ?? json['securitySensitive'],
+      ),
+      recommendation:
+          (json['recommendation'] ?? json['advice'] ?? json['detail'] ?? '').toString(),
+    );
+  }
+}
+
+/// 数据库内核参数并排对比结果（POST /api/v1/nextgen-gov/db-params/compare）
+class DbParamCompareResult {
+  final String leftLabel;
+  final String rightLabel;
+  final int totalCompared;
+  final int diffCount;
+  final int highRiskDiffCount;
+  final List<DbParamDiffEntry> diffs;
+  final List<DbParamViolationItem> baselineViolations;
+  final String summary;
+
+  const DbParamCompareResult({
+    this.leftLabel = '基线快照',
+    this.rightLabel = '当前快照',
+    this.totalCompared = 0,
+    this.diffCount = 0,
+    this.highRiskDiffCount = 0,
+    this.diffs = const [],
+    this.baselineViolations = const [],
+    this.summary = '',
+  });
+
+  factory DbParamCompareResult.fromJson(Map<String, dynamic> json) {
+    final rawDiffs = json['diffs'] ?? json['differences'] ?? json['items'];
+    final diffList = <DbParamDiffEntry>[];
+    if (rawDiffs is List) {
+      for (final item in rawDiffs) {
+        if (item is Map) {
+          diffList.add(DbParamDiffEntry.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    final violations = _parseDbParamViolations(
+      json['baselineViolations'] ??
+          json['violations'] ??
+          json['rightViolations'] ??
+          json['leftViolations'],
+    );
+    final diffCount = _parseInt(json['diffCount'], fallback: diffList.length);
+    final highCount = _parseInt(
+      json['highRiskDiffCount'],
+      fallback: diffList.where((d) => d.isHighRisk).length,
+    );
+    final leftMeta = json['leftMeta'] is Map ? json['leftMeta'] as Map : null;
+    final rightMeta =
+        json['rightMeta'] is Map ? json['rightMeta'] as Map : null;
+
+    return DbParamCompareResult(
+      leftLabel: (json['leftLabel'] ??
+              leftMeta?['label'] ??
+              json['sourceLabel'] ??
+              '基线快照')
+          .toString(),
+      rightLabel: (json['rightLabel'] ??
+              rightMeta?['label'] ??
+              json['targetLabel'] ??
+              '当前快照')
+          .toString(),
+      totalCompared: _parseInt(json['totalCompared'] ?? json['totalParams']),
+      diffCount: diffCount,
+      highRiskDiffCount: highCount,
+      diffs: diffList,
+      baselineViolations: violations,
+      summary: (json['summary'] ?? '').toString(),
+    );
+  }
+}
+
+/// 移动端锁屏离线推送网关订阅项（/api/v1/nextgen-gov/mobile-push/list & /register）
+class MobilePushSubscriptionItem {
+  static const List<String> allEventTypes = [
+    'ticket.approval',
+    'breakglass.activated',
+    'cdc.alert',
+    'schema.drift',
+  ];
+
+  final int id;
+  final String username;
+  final String deviceId;
+  final String platform; // ANDROID | IOS | HARMONYOS | WEB
+  final String pushChannel; // WEBHOOK | APNS_RELAY | FCM_RELAY | UNIFIED_PUSH
+  final String endpointUrl;
+  final List<String> eventTypes;
+  final bool enabled;
+  final bool hasAuthSecret;
+  final DateTime? lastPushedAt;
+  final DateTime? createdAt;
+  final DateTime? updatedAt;
+
+  const MobilePushSubscriptionItem({
+    required this.id,
+    this.username = '',
+    required this.deviceId,
+    this.platform = 'ANDROID',
+    this.pushChannel = 'WEBHOOK',
+    required this.endpointUrl,
+    this.eventTypes = allEventTypes,
+    this.enabled = true,
+    this.hasAuthSecret = false,
+    this.lastPushedAt,
+    this.createdAt,
+    this.updatedAt,
+  });
+
+  factory MobilePushSubscriptionItem.fromJson(Map<String, dynamic> json) {
+    final parsedEvents = _parseTablesList(
+      json['eventTypes'] ?? json['eventTypeList'] ?? json['events'],
+    );
+    return MobilePushSubscriptionItem(
+      id: _parseInt(json['id']),
+      username: (json['username'] ?? '').toString(),
+      deviceId: (json['deviceId'] ?? '').toString(),
+      platform: (json['platform'] ?? 'ANDROID').toString().toUpperCase(),
+      pushChannel: (json['pushChannel'] ?? json['channel'] ?? 'WEBHOOK')
+          .toString()
+          .toUpperCase(),
+      endpointUrl: (json['endpointUrl'] ?? json['endpoint'] ?? '').toString(),
+      eventTypes: parsedEvents.isNotEmpty ? parsedEvents : allEventTypes,
+      enabled: json['enabled'] == null ? true : _parseFlexibleBool(json['enabled']),
+      hasAuthSecret: _parseFlexibleBool(json['hasAuthSecret']) ||
+          ((json['authSecretEnc'] ?? '').toString().trim().isNotEmpty),
+      lastPushedAt: parseFlexibleDateTime(json['lastPushedAt']),
+      createdAt: parseFlexibleDateTime(json['createdAt']),
+      updatedAt: parseFlexibleDateTime(json['updatedAt']),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'username': username,
+      'deviceId': deviceId,
+      'platform': platform,
+      'pushChannel': pushChannel,
+      'endpointUrl': endpointUrl,
+      'eventTypes': eventTypes.join(','),
+      'enabled': enabled ? 1 : 0,
+      'hasAuthSecret': hasAuthSecret,
+      if (lastPushedAt != null) 'lastPushedAt': lastPushedAt!.toIso8601String(),
+    };
+  }
+}
+
+/// 锁屏离线推送测试唤醒结果（POST /api/v1/nextgen-gov/mobile-push/test）
+class MobilePushTestResult {
+  final bool success;
+  final int deliveredCount;
+  final int? statusCode;
+  final String pushChannel;
+  final String endpointUrl;
+  final String message;
+  final String? wakeDeepLink;
+  final DateTime? testedAt;
+
+  const MobilePushTestResult({
+    this.success = true,
+    this.deliveredCount = 1,
+    this.statusCode,
+    this.pushChannel = 'WEBHOOK',
+    this.endpointUrl = '',
+    this.message = '',
+    this.wakeDeepLink,
+    this.testedAt,
+  });
+
+  factory MobilePushTestResult.fromJson(Map<String, dynamic> json) {
+    return MobilePushTestResult(
+      success: json['success'] != false && json['delivered'] != false,
+      deliveredCount: _parseInt(
+        json['deliveredCount'] ?? json['sentCount'],
+        fallback: json['success'] == false ? 0 : 1,
+      ),
+      statusCode: _parseNullableInt(json['statusCode'] ?? json['httpStatus']),
+      pushChannel: (json['pushChannel'] ?? json['channel'] ?? 'WEBHOOK')
+          .toString()
+          .toUpperCase(),
+      endpointUrl: (json['endpointUrl'] ?? '').toString(),
+      message: (json['message'] ?? json['detail'] ?? '已发送锁屏离线测试唤醒通知')
+          .toString(),
+      wakeDeepLink: (json['wakeDeepLink'] ?? json['deepLink'])?.toString(),
+      testedAt: parseFlexibleDateTime(
+        json['testedAt'] ?? json['pushedAt'] ?? json['timestamp'],
+      ),
+    );
+  }
+}
+
+List<DbParamViolationItem> _parseDbParamViolations(dynamic raw) {
+  if (raw == null) return const [];
+  dynamic resolved = raw;
+  if (raw is String) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      resolved = jsonDecode(trimmed);
+    } catch (_) {
+      return const [];
+    }
+  }
+  if (resolved is List) {
+    return resolved
+        .whereType<Map>()
+        .map((m) => DbParamViolationItem.fromJson(Map<String, dynamic>.from(m)))
+        .where((v) => v.paramName.isNotEmpty || v.detail.isNotEmpty)
+        .toList();
+  }
+  return const [];
+}
+
 double _parseDouble(dynamic raw, {double fallback = 0}) {
   if (raw is double) return raw;
   if (raw is num) return raw.toDouble();

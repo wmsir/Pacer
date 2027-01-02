@@ -591,6 +591,15 @@ impl InProcessSshTunnel {
     /// a SOCKS5/HTTP CONNECT proxy) and binds `127.0.0.1:0` so database drivers only ever see
     /// the local loopback socket and never access SSH private keys or passphrases.
     pub async fn start(cfg: SshForwardConfig) -> anyhow::Result<Self> {
+        Self::start_on_local_port(cfg, 0).await
+    }
+
+    /// Starts an in-process SSH local port-forwarding tunnel bound strictly to
+    /// `127.0.0.1:<preferred_local_port>` (`0` selects an OS ephemeral loopback port).
+    pub async fn start_on_local_port(
+        cfg: SshForwardConfig,
+        preferred_local_port: u16,
+    ) -> anyhow::Result<Self> {
         let host = cfg.ssh_host.trim().to_string();
         let user = cfg.username.trim().to_string();
         let remote_host = cfg.remote_db_host.trim().to_string();
@@ -685,7 +694,8 @@ impl InProcessSshTunnel {
 
         authenticate_ssh_session(&mut session, &user, &cfg.auth).await?;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let bind_addr = format!("127.0.0.1:{preferred_local_port}");
+        let listener = TcpListener::bind(&bind_addr).await?;
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shared_session = Arc::new(Mutex::new(session));

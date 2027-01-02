@@ -8,17 +8,20 @@ import {
   automationRunTask,
   automationSaveTask,
   automationTestWebhook,
+  getTrayResidentStatus,
   isNativeRuntime,
   listDatabases,
   pickQueryExportPath,
   pickSaveFilePath,
   pickSaveSqlDumpPath,
   pickSqlScriptFile,
+  setTrayResidentPolicy,
   type AutomationCatchUpResultDto,
   type AutomationRunLogDto,
   type AutomationTaskDto,
   type ConnectionProfile,
   type DatabaseMeta,
+  type TrayResidentStatusDto,
   type WebhookTestResultDto,
 } from '../api/ipc';
 import { getEngineDisplayName, isRedisEngineKey } from '../utils/sqlTools';
@@ -97,24 +100,74 @@ const TRAY_DAEMON_LS_KEY = 'pacer.automation.trayDaemonSilent';
 const trayDaemonSilent = ref<boolean>(
   typeof localStorage !== 'undefined' && localStorage.getItem(TRAY_DAEMON_LS_KEY) === '1',
 );
+const trayStatus = ref<TrayResidentStatusDto | null>(null);
+const trayBusy = ref(false);
 const catchUpPolicy = ref<'run_latest_once' | 'skip'>('run_latest_once');
 const catchUpBusy = ref(false);
 const catchUpResult = ref<AutomationCatchUpResultDto | null>(null);
 
-function toggleTrayDaemonSilent() {
+const trayStatusBadgeLabel = computed(() => {
+  if (!trayStatus.value) return '托盘状态检测中...';
+  if (!trayStatus.value.platformSupported) return '当前平台不支持托盘';
+  return trayStatus.value.trayInitialized ? '系统托盘已就绪' : '系统托盘未初始化';
+});
+
+const trayStatusBadgeClass = computed(() => {
+  if (!trayStatus.value) return 'tray-pending';
+  if (!trayStatus.value.platformSupported) return 'tray-unsupported';
+  return trayStatus.value.trayInitialized ? 'tray-ready' : 'tray-pending';
+});
+
+function persistTrayFallback(enabled: boolean) {
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(TRAY_DAEMON_LS_KEY, trayDaemonSilent.value ? '1' : '0');
+      localStorage.setItem(TRAY_DAEMON_LS_KEY, enabled ? '1' : '0');
     }
   } catch {
-    // ignore
+    // ignore storage quota errors
   }
-  emit(
-    'notify',
-    trayDaemonSilent.value
-      ? '已开启托盘静默常驻守护：关闭主窗口时将在系统托盘静默运行 Cron 定时任务'
-      : '已关闭托盘静默常驻守护',
-  );
+}
+
+async function refreshTrayResidentStatus(silent = true) {
+  trayBusy.value = true;
+  try {
+    const status = await getTrayResidentStatus();
+    trayStatus.value = status;
+    trayDaemonSilent.value = status.keepInTrayEnabled;
+    persistTrayFallback(status.keepInTrayEnabled);
+    if (!silent) {
+      emit('notify', status.summary || '已刷新系统托盘常驻状态');
+    }
+  } catch (err) {
+    if (!silent) {
+      emit('notify', `读取系统托盘状态失败：${String(err)}`, true);
+    }
+  } finally {
+    trayBusy.value = false;
+  }
+}
+
+async function toggleTrayDaemonSilent() {
+  const desired = trayDaemonSilent.value;
+  trayBusy.value = true;
+  try {
+    const updated = await setTrayResidentPolicy(desired);
+    trayStatus.value = updated;
+    trayDaemonSilent.value = updated.keepInTrayEnabled;
+    persistTrayFallback(updated.keepInTrayEnabled);
+    emit(
+      'notify',
+      updated.summary ||
+        (updated.keepInTrayEnabled
+          ? '已开启托盘静默常驻守护：关闭主窗口时将在系统托盘静默运行 Cron 定时任务'
+          : '已关闭托盘静默常驻守护'),
+    );
+  } catch (err) {
+    persistTrayFallback(desired);
+    emit('notify', `更新系统托盘常驻策略失败，已写入本地配置兜底：${String(err)}`, true);
+  } finally {
+    trayBusy.value = false;
+  }
 }
 
 async function runMissedCatchUp(dryRun: boolean) {
@@ -472,7 +525,11 @@ async function loadTasks() {
   loadingList.value = true;
   errorMsg.value = '';
   try {
-    const [list] = await Promise.all([automationListTasks(), loadPersistentLogs()]);
+    const [list] = await Promise.all([
+      automationListTasks(),
+      loadPersistentLogs(),
+      refreshTrayResidentStatus(true),
+    ]);
     tasks.value = list;
     if (list.length > 0) {
       const target = list.find((t) => t.id === selectedTaskId.value) ?? list[0];
@@ -967,11 +1024,34 @@ watch(
           <!-- Tray Daemon & Missed Schedule Catch-Up Card -->
           <div class="auto-card">
             <div class="auto-card-head">
-              <strong>托盘静默常驻与错失计划补跑检查</strong>
-              <label class="commercial-check" title="开启后主窗口最小化/隐藏时在系统托盘静默维持定时调度">
-                <input v-model="trayDaemonSilent" type="checkbox" @change="toggleTrayDaemonSilent" />
-                <span>{{ trayDaemonSilent ? '托盘静默常驻已开启' : '启用托盘静默常驻守护' }}</span>
-              </label>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <strong>托盘静默常驻与错失计划补跑检查</strong>
+                <span class="auto-tray-pill" :class="trayStatusBadgeClass">
+                  {{ trayStatusBadgeLabel }}
+                </span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <label class="commercial-check" title="开启后主窗口最小化/隐藏时在系统托盘静默维持定时调度">
+                  <input
+                    v-model="trayDaemonSilent"
+                    type="checkbox"
+                    :disabled="trayBusy"
+                    @change="toggleTrayDaemonSilent"
+                  />
+                  <span>{{ trayDaemonSilent ? '托盘静默常驻已开启' : '启用托盘静默常驻守护' }}</span>
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="trayBusy"
+                  @click="refreshTrayResidentStatus(false)"
+                >
+                  {{ trayBusy ? '刷新中...' : '刷新托盘状态' }}
+                </button>
+              </div>
+            </div>
+            <div v-if="trayStatus && trayStatus.summary" class="auto-tray-summary">
+              {{ trayStatus.summary }}
             </div>
             <div class="auto-inline-row" style="flex-wrap: wrap">
               <span class="auto-muted">休眠/离线唤醒补跑策略:</span>
@@ -1413,6 +1493,36 @@ watch(
   height: 7px;
   border-radius: 50%;
   background: var(--dev);
+}
+
+.auto-tray-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.auto-tray-pill.tray-ready {
+  background: var(--dev-bg);
+  color: var(--dev);
+}
+
+.auto-tray-pill.tray-unsupported {
+  background: var(--bg-control);
+  color: var(--text-muted);
+}
+
+.auto-tray-pill.tray-pending {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+.auto-tray-summary {
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
 }
 
 .auto-webhook-grid {

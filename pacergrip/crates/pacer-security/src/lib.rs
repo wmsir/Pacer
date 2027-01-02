@@ -15,7 +15,7 @@ pub use secret::{
     format_vault_key, secret_fingerprint, secret_kinds, validate_secret_kind, SecretHandle,
 };
 pub use tunnel::{
-    build_tls_client_config, InProcessSshTunnel, SshAuthMethod, SshForwardConfig,
+    build_tls_client_config, InProcessSshTunnel, SshAuthMethod, SshForwardConfig, SshJumpHopConfig,
     TlsIsolationConfig,
 };
 pub use vault::{LayeredSecretVault, SecretVault, VaultBackendKind, VaultBackendStatus};

@@ -203,7 +203,20 @@
     "payloadAutoInspector": "載荷解碼",
     "plStepDebugger": "中斷點單步除錯",
     "parallelChunkedBackup": "多表平行分塊備份",
-    "trayDaemonCatchUp": "系統匣常駐與錯失補跑"
+    "trayDaemonCatchUp": "系統匣常駐與錯失補跑",
+    "dockedWorkspaceTitle": "內嵌停靠工作台",
+    "tearOffSecondaryWindow": "獨立副螢幕視窗",
+    "toggleDockFloatMode": "切換停靠/彈窗模式",
+    "bottomDockedToolStrip": "底部停靠工具列",
+    "splitEditorRight": "左右分割編輯器",
+    "splitEditorDown": "上下分割編輯器",
+    "inlineAiRewriteTitle": "行內 AI SQL 差異改寫 ({mod}+I)",
+    "vectorGraphStudioTitle": "向量·圖庫·列式維運與欄位血緣工作台",
+    "columnLineageTitle": "SQL 欄位級血緣與變更影響半徑",
+    "cloudTunnelManagerTitle": "K8s 連接埠轉發與多跳 SSH 通道管理",
+    "plDebuggerSetValue": "即時修改除錯變數 (Set Value)",
+    "streamingRollingBackupTitle": "恆定記憶體滾動分卷串流備份/還原",
+    "systemTrayResidencyTitle": "系統匣背景常駐策略"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 函式 / 預存程序 / 觸發程序",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "互動式 SQL 筆記本",
     "工作区 Git 工具窗": "工作區 Git 工具視窗",
     "多表并行分块备份 (.pacer-bk)": "多表平行分塊備份",
-    "关联行钻取 F4": "關聯列鑽取 (F4)"
+    "关联行钻取 F4": "關聯列鑽取 (F4)",
+    "独立副屏窗口": "獨立副螢幕視窗",
+    "向量·图库·列式运维与字段血缘工作台": "向量·圖庫·列式維運與欄位血緣工作台",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s 連接埠轉發與多跳 SSH 通道管理",
+    "行内 AI 改写": "行內 AI 改寫",
+    "恒定内存滚动分卷流式备份": "恆定記憶體滾動分卷串流備份/還原",
+    "系统托盘常驻": "系統匣背景常駐策略"
   }
 }

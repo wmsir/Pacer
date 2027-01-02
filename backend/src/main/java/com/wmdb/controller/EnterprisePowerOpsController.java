@@ -56,6 +56,14 @@ public class EnterprisePowerOpsController {
         return Result.success(powerOpsService.extractLiveFlashback(user, request));
     }
 
+    @Operation(summary = "二进制解码 MySQL ROW 格式 Binlog（支持离线 Base64 数据块或直连 COM_BINLOG_DUMP 复制流）并生成 LIFO 逆向补偿 Undo SQL")
+    @PostMapping("/flashback/decode-row-binlog")
+    public Result<Map<String, Object>> decodeRowBinlog(
+            @RequestBody EnterprisePowerOpsService.RowBinlogDecodeRequest request) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(powerOpsService.decodeRowBinlog(user, request));
+    }
+
     // =========================================================================
     // Flagship #2 — 全库敏感字段自动扫描发现与一键配脱敏
     // =========================================================================
@@ -201,5 +209,12 @@ public class EnterprisePowerOpsController {
             @RequestBody EnterprisePowerOpsService.StorageSlimTicketRequest request) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         return Result.success(powerOpsService.createStorageSlimTicket(user, request));
+    }
+
+    @Operation(summary = "查询当前后端副本的高可用集群协调与分布式锁状态")
+    @GetMapping("/ha-cluster/status")
+    public Result<Map<String, Object>> getHaClusterStatus() {
+        privilegeGuard.requireAuthenticatedUser();
+        return Result.success(powerOpsService.getHaClusterStatus());
     }
 }

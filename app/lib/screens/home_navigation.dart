@@ -4,6 +4,7 @@ import 'package:flutter/scheduler.dart';
 import '../l10n/app_localizations.dart';
 import '../services/api_service.dart';
 import '../services/auth_service.dart';
+import '../services/offline_push_gateway_service.dart';
 import '../services/realtime_sse_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
@@ -25,6 +26,7 @@ class HomeNavigation extends StatefulWidget {
 class _HomeNavigationState extends State<HomeNavigation> {
   int _currentIndex = 0;
   StreamSubscription<RealtimePushEvent>? _sseSub;
+  StreamSubscription<PushWakeRouteTarget>? _wakeRouteSub;
   DateTime? _lastTicketRefreshAt;
 
   // 手机端 BottomNavigationBar 保持 5 项清晰不拥挤（治理应急台可通过宽屏 NavigationRail 或工作台顶部卡片一键进入）
@@ -50,6 +52,19 @@ class _HomeNavigationState extends State<HomeNavigation> {
     // 仅在非沙箱且存在真实令牌时挂载 SSE 实时推送流，避免轮询并杜绝沙箱误连生产
     RealtimeSseService().attachConsumer();
     _sseSub = RealtimeSseService().events.listen(_handleRealtimeEvent);
+    _wakeRouteSub =
+        OfflinePushGatewayService().wakeRoutes.listen(_handlePushWakeRoute);
+    final pendingWake = OfflinePushGatewayService().consumePendingWakeRoute();
+    if (pendingWake != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handlePushWakeRoute(pendingWake);
+      });
+    }
+  }
+
+  void _handlePushWakeRoute(PushWakeRouteTarget target) {
+    if (!mounted) return;
+    unawaited(OfflinePushGatewayService().navigateToWakeTarget(context, target));
   }
 
   void _onStateChanged() {
@@ -113,6 +128,7 @@ class _HomeNavigationState extends State<HomeNavigation> {
   @override
   void dispose() {
     _sseSub?.cancel();
+    _wakeRouteSub?.cancel();
     RealtimeSseService().detachConsumer();
     RealtimeSseService().stateNotifier.removeListener(_onStateChanged);
     ApiService().sandboxDemoModeNotifier.removeListener(_onSandboxModeChanged);

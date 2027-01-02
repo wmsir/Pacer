@@ -26,6 +26,7 @@ import {
 
 const props = defineProps<{
   visible: boolean;
+  docked?: boolean;
   connections: ConnectionProfile[];
   databasesByProfile?: Record<string, DatabaseMeta[]>;
   initialProfileId?: string;
@@ -382,8 +383,17 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible" class="modal-backdrop nb-backdrop" @click.self="emit('close')">
-    <div class="modal-card nb-modal" role="dialog" aria-modal="true" aria-label="交互式 SQL 笔记本">
+  <div
+    v-if="visible"
+    :class="docked ? 'studio-docked-shell' : 'modal-backdrop nb-backdrop'"
+    @click.self="!docked && emit('close')"
+  >
+    <div
+      :class="docked ? 'studio-docked-card nb-modal' : 'modal-card nb-modal'"
+      :role="docked ? 'region' : 'dialog'"
+      :aria-modal="docked ? undefined : 'true'"
+      aria-label="交互式 SQL 笔记本"
+    >
       <!-- Header -->
       <div class="modal-header nb-header">
         <div class="nb-header-left">

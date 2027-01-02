@@ -2,9 +2,9 @@
   <div class="ops-subpanel">
     <div class="panel-header-row">
       <div>
-        <strong>生产流量回放与影子压测 (Workload Replay)</strong>
+        <strong>生产流量回放与影子压测 (10,000 条异步节拍 + EXPLAIN 退化检测)</strong>
         <div class="panel-sub">
-          从查询审计日志自动捕获或自定义只读业务 SQL 负载，以 1x / 2x / 5x 倍速在目标影子实例并发回放，精准输出报错率、结果集差异与 P50/P95/P99 耗时退化矩阵。
+          支持高达 10,000 条生产只读 SQL 负载捕获，按原始到达时间戳间隔以 1x / 2x / 5x 异步并发节拍回放，自动对比源目执行计划 (EXPLAIN) 识别全表扫描退化并输出 P50/P95/P99 耗时退化矩阵。
         </div>
       </div>
       <div class="panel-btn-group">
@@ -35,13 +35,22 @@
           </b>
         </template>
       </el-table-column>
-      <el-table-column label="报错 / 结果差异" width="135" align="center">
+      <el-table-column label="报错 / 结果差异 / 全扫退化" width="205" align="center">
         <template #default="{ row }">
           <el-tag size="small" :type="Number(row.errorCount || 0) > 0 ? 'danger' : 'success'" effect="plain">
             错 {{ row.errorCount ?? 0 }}
           </el-tag>
           <el-tag size="small" :type="Number(row.resultDiffCount || 0) > 0 ? 'warning' : 'info'" effect="plain" style="margin-left: 4px;">
             差 {{ row.resultDiffCount ?? 0 }}
+          </el-tag>
+          <el-tag
+            v-if="Number(row.fullScanRegressionCount || row.explainRegressionCount || 0) > 0"
+            size="small"
+            type="danger"
+            effect="dark"
+            style="margin-left: 4px;"
+          >
+            EXPLAIN 全扫退化 {{ row.fullScanRegressionCount || row.explainRegressionCount }}
           </el-tag>
         </template>
       </el-table-column>
@@ -50,13 +59,16 @@
           <el-tag size="small" :type="statusTagType(row.status)" effect="dark">{{ row.status || 'CREATED' }}</el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="165" fixed="right">
+      <el-table-column label="操作" width="225" fixed="right">
         <template #default="{ row }">
           <el-button link type="primary" :loading="executingId === row.id" @click.stop="executeJob(row)">
             执行回放
           </el-button>
+          <el-button link type="success" @click.stop="refreshJobStatus(row)">
+            进度
+          </el-button>
           <el-button link type="info" @click.stop="selectJob(row)">
-            查看退化矩阵
+            退化矩阵
           </el-button>
         </template>
       </el-table-column>
@@ -90,6 +102,10 @@
           <span class="kpi-lbl">结果集校验差异</span>
           <strong class="kpi-num">{{ activeJob.resultDiffCount ?? 0 }} 条</strong>
         </div>
+        <div class="kpi-box" :class="parsedReport.fullScanRegressions > 0 ? 'is-danger' : 'is-success'">
+          <span class="kpi-lbl">EXPLAIN 全表扫描退化</span>
+          <strong class="kpi-num">{{ parsedReport.fullScanRegressions }} 条</strong>
+        </div>
       </div>
 
       <el-table v-if="parsedReport.items.length > 0" :data="parsedReport.items" size="small" border stripe max-height="260">
@@ -110,6 +126,21 @@
           <template #default="{ row }">
             <el-tag size="small" :type="row.error ? 'danger' : (row.resultMatched === false ? 'warning' : 'success')">
               {{ row.error ? '执行报错' : (row.resultMatched === false ? '结果差异' : '一致') }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="EXPLAIN 执行计划" width="155" align="center">
+          <template #default="{ row }">
+            <el-tag
+              v-if="row.fullScanRegression || row.explainRegression"
+              size="small"
+              type="danger"
+              effect="dark"
+            >
+              全表扫描退化 ({{ row.targetAccessType || 'ALL' }})
+            </el-tag>
+            <el-tag v-else size="small" type="success" effect="plain">
+              {{ row.targetAccessType || '计划稳定' }}
             </el-tag>
           </template>
         </el-table-column>
@@ -156,8 +187,27 @@
             </el-form-item>
           </el-col>
         </el-row>
-        <el-form-item label="捕获上限条数">
-          <el-input-number v-model="captureForm.captureLimit" :min="5" :max="500" :step="10" />
+        <el-row :gutter="12">
+          <el-col :span="12">
+            <el-form-item label="捕获上限条数">
+              <el-input-number v-model="captureForm.captureLimit" :min="5" :max="10000" :step="100" style="width: 100%;" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="异步时间戳节拍">
+              <el-switch
+                v-model="captureForm.timestampPacing"
+                active-text="按到达间隔异步节拍"
+                inactive-text="连续顺序回放"
+              />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="EXPLAIN 对比">
+          <el-switch
+            v-model="captureForm.compareExplain"
+            active-text="自动对比源目执行计划并标注 ALL / Seq Scan 退化"
+          />
         </el-form-item>
         <el-form-item label="自定义只读 SQL">
           <el-input
@@ -200,7 +250,9 @@ const captureForm = reactive({
   targetInstanceId: '' as number | string | '',
   dbName: '',
   speedMultiplier: 1,
-  captureLimit: 50,
+  captureLimit: 500,
+  timestampPacing: true,
+  compareExplain: true,
   customSqlLines: ''
 })
 
@@ -226,11 +278,14 @@ const parsedReport = computed(() => {
     p95TargetMs: Number(job?.p95TargetMs || 0),
     p99SourceMs: 0,
     p99TargetMs: 0,
+    fullScanRegressions: Number(job?.fullScanRegressionCount || job?.explainRegressionCount || 0),
     items: [] as any[]
   }
   if (!job?.reportJson) return fallback
   try {
     const obj = typeof job.reportJson === 'string' ? JSON.parse(job.reportJson) : job.reportJson
+    const items = Array.isArray(obj.items) ? obj.items : Array.isArray(obj.queries) ? obj.queries : Array.isArray(obj.results) ? obj.results : []
+    const itemRegressions = items.filter((it: any) => Boolean(it?.fullScanRegression || it?.explainRegression)).length
     return {
       p50SourceMs: Number(obj.p50SourceMs ?? obj.sourceP50Ms ?? 0),
       p50TargetMs: Number(obj.p50TargetMs ?? obj.targetP50Ms ?? 0),
@@ -238,7 +293,8 @@ const parsedReport = computed(() => {
       p95TargetMs: Number(obj.p95TargetMs ?? obj.targetP95Ms ?? job.p95TargetMs ?? 0),
       p99SourceMs: Number(obj.p99SourceMs ?? obj.sourceP99Ms ?? 0),
       p99TargetMs: Number(obj.p99TargetMs ?? obj.targetP99Ms ?? 0),
-      items: Array.isArray(obj.items) ? obj.items : Array.isArray(obj.queries) ? obj.queries : Array.isArray(obj.results) ? obj.results : []
+      fullScanRegressions: Number(obj.fullScanRegressions ?? obj.explainRegressionCount ?? itemRegressions),
+      items
     }
   } catch {
     return fallback
@@ -295,6 +351,9 @@ const submitCapture = async () => {
       dbName: captureForm.dbName.trim(),
       speedMultiplier: captureForm.speedMultiplier,
       limit: captureForm.captureLimit,
+      asyncMode: captureForm.timestampPacing,
+      timestampPacing: captureForm.timestampPacing,
+      compareExplain: captureForm.compareExplain,
       queries: queries.length > 0 ? queries : undefined
     })
     ElMessage.success('生产只读流量捕获完成')
@@ -308,11 +367,26 @@ const submitCapture = async () => {
   }
 }
 
+const refreshJobStatus = async (row: any) => {
+  try {
+    const res: any = await request.get(`/v1/platform-parity/replay/jobs/${encodeURIComponent(String(row.id))}/status`)
+    if (res?.data) {
+      activeJob.value = { ...row, ...res.data }
+      ElMessage.success(`回放任务「${row.jobName}」当前状态：${res.data.status || row.status || 'RUNNING'}`)
+    }
+  } catch (e: any) {
+    if (!e?.__toastShown) ElMessage.error(e?.message || '查询回放进度失败')
+  }
+}
+
 const executeJob = async (row: any) => {
   executingId.value = row.id
   try {
     const res: any = await request.post(`/v1/platform-parity/replay/jobs/${encodeURIComponent(String(row.id))}/execute`, {
-      speedMultiplier: row.speedMultiplier || 1
+      speedMultiplier: row.speedMultiplier || 1,
+      asyncMode: captureForm.timestampPacing,
+      timestampPacing: captureForm.timestampPacing,
+      compareExplain: captureForm.compareExplain
     })
     if (res?.data) {
       activeJob.value = res.data

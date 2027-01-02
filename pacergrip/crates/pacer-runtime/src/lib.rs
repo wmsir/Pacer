@@ -8,6 +8,7 @@ pub mod datagrip_power;
 pub mod files;
 pub mod mcp_policy;
 pub mod mcp_server;
+pub mod nextgen_parity;
 #[cfg(feature = "pacer-extension")]
 pub mod pacer_server;
 pub mod studio_features;

@@ -35,6 +35,7 @@ import {
 
 const props = defineProps<{
   visible: boolean;
+  docked?: boolean;
   profile: ConnectionProfile | null;
   dbName: string;
   tables: TableMeta[];
@@ -1189,8 +1190,12 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible && profile" class="modal-backdrop" @click.self="emit('close')">
-    <div class="modal-card er-full-modal">
+  <div
+    v-if="visible && profile"
+    :class="docked ? 'studio-docked-shell' : 'modal-backdrop'"
+    @click.self="!docked && emit('close')"
+  >
+    <div :class="docked ? 'studio-docked-card er-full-modal' : 'modal-card er-full-modal'">
       <div class="modal-header" style="margin-bottom: 6px">
         <span style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap">
           <span>数据库 ER 双向建模与关系图谱</span>

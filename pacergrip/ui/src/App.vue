@@ -223,45 +223,49 @@ import ResultGrid, {
   type GridMutationPreviewPayload,
   type ResultTabItem,
 } from './components/ResultGrid.vue';
-import Modals, {
-  type ActiveModalKind,
-  type DangerModalContext,
-  type EncodingModalContext,
-  type ParamModalContext,
-  type SearchEverywhereItem,
+import type {
+  ActiveModalKind,
+  DangerModalContext,
+  EncodingModalContext,
+  ParamModalContext,
+  SearchEverywhereItem,
 } from './components/Modals.vue';
-import TableToolsModals, {
-  type ActiveToolModalKind,
-  type DbToolContext,
-  type TableToolContext,
+import type {
+  ActiveToolModalKind,
+  DbToolContext,
+  TableToolContext,
 } from './components/TableToolsModals.vue';
-import AdvancedToolsModals, {
-  type AdvancedModalKind,
-  type RedisEditorInitialData,
+import type {
+  AdvancedModalKind,
+  RedisEditorInitialData,
 } from './components/AdvancedToolsModals.vue';
-import ServerMonitorModal from './components/ServerMonitorModal.vue';
-import ErDiagramModal from './components/ErDiagramModal.vue';
-import CommercialToolsModals, {
-  type CommercialModalKind,
-} from './components/CommercialToolsModals.vue';
-import UpdateModal from './components/UpdateModal.vue';
-import PacerServerModal from './components/PacerServerModal.vue';
-import LocalDriversModal from './components/LocalDriversModal.vue';
-import McpServerModal from './components/McpServerModal.vue';
-import ImportWizard from './components/ImportWizard.vue';
-import PermissionApprovalModal from './components/PermissionApprovalModal.vue';
-import PacerTicketSubmitModal, {
-  type PacerTicketDraftContext,
-} from './components/PacerTicketSubmitModal.vue';
-import PacerWorkflowCenter from './components/PacerWorkflowCenter.vue';
-import PacerPluginHubModal from './components/PacerPluginHubModal.vue';
-import { buildSmartTicketDefaults, isNonProdEnv } from './utils/pacerDefaults';
-import { resolvePluginFieldsForConnection } from './utils/governancePresets';
-import SqlToDocModal, {
-  type SqlDocCandidate,
-  type SqlToDocContext,
-  type SqlToDocSubmitPayload,
+import type { CommercialModalKind } from './components/CommercialToolsModals.vue';
+import type {
+  SqlDocCandidate,
+  SqlToDocContext,
+  SqlToDocSubmitPayload,
 } from './components/SqlToDocModal.vue';
+import type { VectorGraphTab } from './components/VectorAndGraphStudio.vue';
+import DockedWorkspaceHost from './components/workspace/DockedWorkspaceHost.vue';
+import BottomDockedToolStrip from './components/workspace/BottomDockedToolStrip.vue';
+import StudioModalMountRegistry from './components/workspace/StudioModalMountRegistry.vue';
+import SplitEditorPane from './components/editor/SplitEditorPane.vue';
+import InlineAiSqlDiffBar from './components/editor/InlineAiSqlDiffBar.vue';
+import {
+  openDetachedToolWindow,
+  useWorkspaceTabRouter,
+  type BottomDockToolKind,
+  type DockedStudioKind,
+  type DockedWorkspaceTab,
+} from './composables/useWorkspaceTabRouter';
+import { useConnectionTreeActions } from './composables/useConnectionTreeActions';
+import { useGovernanceWorkspace } from './composables/useGovernanceWorkspace';
+import { useWorkspaceFileActions } from './composables/useWorkspaceFileActions';
+import RightInspectorPanel from './components/workspace/RightInspectorPanel.vue';
+import SqlSnippetsPanel from './components/workspace/SqlSnippetsPanel.vue';
+import { useSqlArchiveAndHistory } from './composables/useSqlArchiveAndHistory';
+import { useGlobalKeymapDispatcher } from './composables/useGlobalKeymapDispatcher';
+import { useEditorSessionPersistence } from './composables/useEditorSessionPersistence';
 import RedisWorkspace from './components/RedisWorkspace.vue';
 import MongoWorkspace from './components/MongoWorkspace.vue';
 import SqlParamPromptModal from './components/SqlParamPromptModal.vue';
@@ -716,6 +720,10 @@ function buildWorkspaceMenusCtx() {
       openSqlNotebook: () => openSqlNotebookFromWorkspace(),
       openWorkspaceGit: () => openWorkspaceGitFromWorkspace(),
       openMppLakeStream: (mtab: MppLakeStreamTab) => openMppLakeStreamFromWorkspace(mtab),
+      openVectorGraphStudio: (vtab?: VectorGraphTab) => openVectorGraphStudioFromWorkspace(vtab || 'vector'),
+      openCloudTunnelModal: () => openCloudTunnelModal(),
+      openInlineAiDiff: () => openInlineAiDiffRewrite(),
+      toggleStudioDockMode: () => handleToggleStudioDockMode(),
       freezeInactiveTabsNow: () => handleManualFreezeInactiveTabs(),
     },
   };
@@ -1064,1078 +1072,114 @@ const expandedDatabases = reactive<Record<string, boolean>>({});
 const expandedTables = reactive<Record<string, boolean>>({});
 const extensions = ref<ExtensionMeta[]>([]);
 
-// ==================== Pacer Enterprise Governance Platform Integration ====================
-const pacerSession = ref<PacerSessionDto | null>(null);
-const pacerPendingCount = ref<number>(0);
-const pacerExecutingCount = ref<number>(0);
-const pacerServerModalOpen = ref(false);
-const pacerServerModalNotice = ref<string | null>(null);
-const pacerServerModalSection = ref<'overview' | 'drivers'>('overview');
-const localDriversModalOpen = ref(false);
-const localDriversInitialDbType = ref<string | null>(null);
-const localDriversVersion = ref(0);
-const mcpServerModalOpen = ref(false);
-const mcpStatus = ref<McpStatusDto | null>(null);
-const streamingImportWizardOpen = ref(false);
-const streamingImportContext = ref<{
-  connectionId: string;
-  connectionName: string;
-  database: string;
-  tableName: string;
-  tableColumns: ColumnMeta[];
-}>({
-  connectionId: '',
-  connectionName: '',
-  database: '',
-  tableName: '',
-  tableColumns: [],
+// ==================== Pacer Enterprise Governance Platform Integration (Extracted Composable) ====================
+const connHealthByProfile = reactive<Record<string, ConnectionHealthInfo>>({});
+const {
+  pacerSession,
+  pacerPendingCount,
+  pacerExecutingCount,
+  pacerServerModalOpen,
+  pacerServerModalNotice,
+  pacerServerModalSection,
+  localDriversModalOpen,
+  localDriversInitialDbType,
+  localDriversVersion,
+  mcpServerModalOpen,
+  mcpStatus,
+  streamingImportWizardOpen,
+  streamingImportContext,
+  pacerServerPreset,
+  pacerWorkflowOpen,
+  pacerWorkflowFocusTicketId,
+  pacerWorkflowInitialScope,
+  pacerTicketModalOpen,
+  pacerTicketDraft,
+  pacerPluginHubOpen,
+  pacerPluginHubTab,
+  pacerSyncing,
+  pacerQuickAuditing,
+  pacerOneClickSubmitting,
+  pacerClientPrefs,
+  pacerNonProdPolicy,
+  managedConnections,
+  activeCustomGovernancePlugin,
+  activeCustomPluginSession,
+  canUseGovernanceActions,
+  refreshActiveCustomPluginSession,
+  stopPacerPoller,
+  pollPacerWorkflowCounts,
+  startPacerPoller,
+  handlePacerVisibilityChange,
+  hydratePacerSession,
+  openPacerServerModal,
+  findMatchingManagedInstanceId,
+  handleToggleProfileProxyMode,
+  handleServerDriversUpdated,
+  openLocalDriversModal,
+  openMcpServerModal,
+  openStreamingImportWizard,
+  handleMcpStatusChanged,
+  handleLocalDriversUpdated,
+  openPacerPluginHub,
+  openPacerWorkflow,
+  openPacerTicketSubmit,
+  handleQuickServerAuditSql,
+  handleOneClickSubmitAudit,
+  recordNonProdDirectChangeInBackground,
+  handlePacerAuthenticated,
+  handleCloudBackupRestored,
+  handleToggleAutoCloudBackup,
+  handlePacerSyncInstances,
+  handlePacerSynced,
+  handlePacerLoggedOut,
+  handlePacerTicketSubmitted,
+  handleCustomPluginTicketSubmitted,
+  handleOpenTicketSqlInEditor,
+} = useGovernanceWorkspace({
+  connections,
+  localPlugins: computed({
+    get: () => localPlugins.value,
+    set: (v) => { localPlugins.value = v; },
+  }) as any,
+  extensions,
+  activeProjectId,
+  selectedProfileId: computed({
+    get: () => selectedProfileId.value,
+    set: (v) => { selectedProfileId.value = v; },
+  }) as any,
+  selectedDbName: computed({
+    get: () => selectedDbName.value,
+    set: (v) => { selectedDbName.value = v; },
+  }) as any,
+  activeTab: computed(() => activeTab.value),
+  activeProfile: computed(() => activeProfile.value),
+  resultTabs: computed({
+    get: () => resultTabs.value,
+    set: (v) => { resultTabs.value = v; },
+  }) as any,
+  activeResultTabId: computed({
+    get: () => activeResultTabId.value,
+    set: (v) => { activeResultTabId.value = v; },
+  }) as any,
+  rawDatabasesByProfile,
+  tablesByKey,
+  connHealthByProfile,
+  busy: computed({
+    get: () => busy.value,
+    set: (v) => { busy.value = v; },
+  }) as any,
+  engineKeyOf: (p) => engineKeyOf(p),
+  setStatus: (m, e) => setStatus(m, e),
+  showToast: (m, tone, d, act) => showToast(m, tone, d, act),
+  appendLog: (l, lvl, pn) => appendLog(l, lvl, pn),
+  pushProjectLog: (opts) => pushProjectLog(opts),
+  openServiceTab: (st) => openServiceTab(st),
+  openConnectionModal: (p) => openConnectionModal(p),
+  refreshProjectsAndConnections: () => refreshProjectsAndConnections(),
+  refreshActiveConnections: () => refreshActiveConnections(),
+  handleTestProfile: (p) => handleTestProfile(p),
+  createNewConsoleTab: (sql, pid, db, title) => createNewConsoleTab(sql, pid, db, title),
 });
-const pacerServerPreset = ref<{
-  serverUrl?: string;
-  tenantId?: string;
-  allowInsecureLanHttp?: boolean;
-} | null>(null);
-const pacerWorkflowOpen = ref(false);
-const pacerWorkflowFocusTicketId = ref<string | null>(null);
-const pacerWorkflowInitialScope = ref<'ALL' | 'MY_SUBMIT' | 'PENDING_ME'>('ALL');
-const pacerTicketModalOpen = ref(false);
-const pacerTicketDraft = ref<PacerTicketDraftContext | null>(null);
-const pacerPluginHubOpen = ref(false);
-const pacerPluginHubTab = ref<'plugins' | 'policy' | 'bindings'>('plugins');
-const pacerSyncing = ref(false);
-const pacerQuickAuditing = ref(false);
-const pacerOneClickSubmitting = ref(false);
-const pacerClientPrefs = ref<PacerClientPrefsDto>({
-  pluginEnabled: true,
-  activePluginId: null,
-  directAuditMode: 'audit_and_record_non_prod',
-  defaultReasonTemplate: '[{env}][{op}] 变更 {tables}（{count} 条语句）',
-  oneClickSkipModalNonProd: true,
-  localInstanceBindings: {},
-  savedServers: [],
-});
-const pacerNonProdPolicy = ref<NonProdGovernancePolicyDto>({
-  autoApproveNonProdEnabled: false,
-  recordClientChangesEnabled: true,
-  recordOnlyMode: false,
-  blockOnAuditError: true,
-  autoApproveEnvs: ['DEV', 'SIT', 'UAT', 'TEST', 'LOCAL'],
-  defaultReasonTemplate: '[{env}][{op}] 变更 {tables}（{count} 条语句）',
-});
-let pacerPollTimer: number | null = null;
-
-const managedConnections = computed(() =>
-  connections.value.filter((c) => isPacerManagedProfile(c)),
-);
-
-const activeCustomGovernancePlugin = computed(() => {
-  const aid = pacerClientPrefs.value.activePluginId;
-  if (!aid) return null;
-  return (
-    localPlugins.value.find(
-      (p) => p.id === aid && isThirdPartyGovernancePlugin(p),
-    ) ?? null
-  );
-});
-
-const activeCustomPluginSession = ref<{
-  connected: boolean;
-  authType: string;
-  username?: string | null;
-} | null>(null);
-
-async function refreshActiveCustomPluginSession() {
-  const plg = activeCustomGovernancePlugin.value;
-  if (!plg || !isTauriRuntime()) {
-    activeCustomPluginSession.value = null;
-    return;
-  }
-  try {
-    const res = await pacerCustomPluginInvoke({ pluginId: plg.id, action: 'session' });
-    activeCustomPluginSession.value = {
-      connected: Boolean(res.connected),
-      authType: String(res.authType ?? plg.governanceProvider?.authType ?? 'login-token'),
-      username: res.username ? String(res.username) : null,
-    };
-  } catch {
-    activeCustomPluginSession.value = {
-      connected: (plg.governanceProvider?.authType || '').toLowerCase() === 'none',
-      authType: String(plg.governanceProvider?.authType ?? 'login-token'),
-      username: null,
-    };
-  }
-}
-
-watch(
-  () => activeCustomGovernancePlugin.value?.id,
-  () => {
-    void refreshActiveCustomPluginSession();
-  },
-  { immediate: true },
-);
-
-const canUseGovernanceActions = computed(
-  () =>
-    pacerClientPrefs.value.pluginEnabled &&
-    (Boolean(pacerSession.value?.connected) || Boolean(activeCustomGovernancePlugin.value)),
-);
-
-function stopPacerPoller() {
-  if (pacerPollTimer !== null) {
-    window.clearInterval(pacerPollTimer);
-    pacerPollTimer = null;
-  }
-}
-
-async function pollPacerWorkflowCounts(silent = true) {
-  if (!isTauriRuntime() || !pacerSession.value?.connected) return;
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-  try {
-    const wb = await pacerTicketWorkbench({ page: 1, size: 1, scope: 'ALL' });
-    const prevPending = pacerPendingCount.value;
-    const nextPending = wb.statusCounts?.pendingMe ?? 0;
-    pacerPendingCount.value = nextPending;
-    pacerExecutingCount.value = wb.statusCounts?.executing ?? 0;
-    if (silent && nextPending > prevPending && prevPending >= 0) {
-      showToast(`您有 ${nextPending} 条新的 Pacer 待审批 SQL 工单，可点击顶部「流程进度」查看`, 'info');
-    }
-  } catch (err) {
-    const parsed = parsePacerError(err);
-    if (parsed.kind === 'auth') {
-      stopPacerPoller();
-      if (pacerSession.value) {
-        pacerSession.value = { ...pacerSession.value, connected: false, expired: true, user: null };
-      }
-      pacerPendingCount.value = 0;
-      pacerExecutingCount.value = 0;
-    } else {
-      // Fallback to pending approvals endpoint for older servers
-      try {
-        const list = await pacerPendingApprovals();
-        pacerPendingCount.value = list.length;
-      } catch {
-        // Ignore transient network failures
-      }
-    }
-  }
-}
-
-function startPacerPoller() {
-  stopPacerPoller();
-  if (!pacerSession.value?.connected) return;
-  if (typeof document !== 'undefined' && document.hidden) return;
-  void pollPacerWorkflowCounts(false);
-  pacerPollTimer = window.setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) {
-      stopPacerPoller();
-      return;
-    }
-    void pollPacerWorkflowCounts(true);
-  }, 30000);
-}
-
-function handlePacerVisibilityChange() {
-  if (typeof document === 'undefined') return;
-  if (document.hidden) {
-    stopPacerPoller();
-  } else if (pacerSession.value?.connected && pacerClientPrefs.value.pluginEnabled && pacerPollTimer === null) {
-    startPacerPoller();
-  }
-}
-
-async function hydratePacerSession(verifyRemote = true) {
-  if (!isTauriRuntime()) return;
-  try {
-    const prefs = await pacerGetClientPrefs().catch(() => null);
-    if (prefs) {
-      pacerClientPrefs.value = prefs;
-    }
-    const prevManaged = managedConnections.value.length;
-    const sess = await pacerGetSession(verifyRemote);
-    pacerSession.value = sess;
-    if (sess.connected) {
-      if (sess.managedCount !== prevManaged) {
-        await refreshProjectsAndConnections();
-      }
-      const [extList, policy] = await Promise.all([
-        listExtensions().catch(() => extensions.value),
-        pacerGetNonProdPolicy().catch(() => null),
-      ]);
-      extensions.value = extList;
-      if (policy) {
-        pacerNonProdPolicy.value = policy;
-      }
-      if (pacerClientPrefs.value.pluginEnabled) {
-        startPacerPoller();
-      }
-    } else {
-      stopPacerPoller();
-      pacerPendingCount.value = 0;
-      pacerExecutingCount.value = 0;
-    }
-  } catch {
-    // Keep desktop standalone mode cleanly usable if server unreachable
-  }
-}
-
-function openPacerServerModal(
-  notice?: string | null,
-  preset?: { serverUrl?: string; tenantId?: string; allowInsecureLanHttp?: boolean } | null,
-  section: 'overview' | 'drivers' = 'overview',
-) {
-  pacerServerModalNotice.value = notice ?? null;
-  pacerServerPreset.value = preset ?? null;
-  pacerServerModalSection.value = section;
-  pacerServerModalOpen.value = true;
-}
-
-function findMatchingManagedInstanceId(profile: ConnectionProfile): number | null {
-  const existing = getEffectivePacerInstanceId(profile);
-  if (existing) return existing;
-  const bound = pacerClientPrefs.value.localInstanceBindings?.[profile.id];
-  if (bound && bound > 0) return bound;
-  const targetEngine = engineKeyOf(profile);
-  const targetHost = (profile.fingerprint.host ?? '').trim().toLowerCase();
-  const targetPort = profile.fingerprint.port ?? null;
-  const exact = managedConnections.value.find((m) => {
-    const mh = (m.fingerprint.host ?? '').trim().toLowerCase();
-    return (
-      engineKeyOf(m) === targetEngine &&
-      Boolean(targetHost) &&
-      mh === targetHost &&
-      (targetPort === null || m.fingerprint.port === targetPort)
-    );
-  });
-  if (exact) return getPacerManagedInfo(exact)?.instanceId ?? null;
-  const sameEngine = managedConnections.value.filter((m) => engineKeyOf(m) === targetEngine);
-  if (sameEngine.length === 1) {
-    return getPacerManagedInfo(sameEngine[0])?.instanceId ?? null;
-  }
-  return null;
-}
-
-async function handleToggleProfileProxyMode(
-  profile: ConnectionProfile,
-  useServerProxy: boolean,
-) {
-  if (isPacerManagedProfile(profile)) return;
-  if (useServerProxy) {
-    if (!pacerSession.value?.connected) {
-      openPacerServerModal(
-        '请先登录 Pacer 服务端，再将连接切换为「Pacer 服务端纳管代理」模式（免客户端驱动、支持服务端热换驱动）。',
-      );
-      return;
-    }
-    const instId = findMatchingManagedInstanceId(profile);
-    if (!instId) {
-      openConnectionModal(profile);
-      showToast(
-        `请为「${profile.name}」选择要绑定的 Pacer 服务端纳管实例并开启服务端代理`,
-        'info',
-      );
-      return;
-    }
-    busy.value = true;
-    try {
-      const updated = await setProfileProxyMode(profile.id, true, instId);
-      connections.value = await listConnections();
-      const prefs = await pacerGetClientPrefs().catch(() => null);
-      if (prefs) pacerClientPrefs.value = prefs;
-      delete rawDatabasesByProfile[profile.id];
-      for (const k of Object.keys(tablesByKey)) {
-        if (k.startsWith(`${profile.id}:`)) delete tablesByKey[k];
-      }
-      await refreshActiveConnections();
-      showToast(
-        `已切换「${updated.name}」为 Pacer 服务端纳管代理（免驱动 · 支持服务端热换驱动）`,
-        'info',
-      );
-      setStatus(`「${updated.name}」已启用 Pacer 服务端纳管代理通道`);
-      void handleTestProfile(updated);
-    } catch (err) {
-      const parsed = parsePacerError(err);
-      showToast(`切换服务端代理失败: ${parsed.message}`, 'error');
-      setStatus(`切换服务端代理失败: ${parsed.message}`, true);
-    } finally {
-      busy.value = false;
-    }
-    return;
-  }
-
-  busy.value = true;
-  try {
-    const updated = await setProfileProxyMode(profile.id, false, getHybridProxyInfo(profile)?.pacerInstanceId ?? null);
-    connections.value = await listConnections();
-    delete rawDatabasesByProfile[profile.id];
-    for (const k of Object.keys(tablesByKey)) {
-      if (k.startsWith(`${profile.id}:`)) delete tablesByKey[k];
-    }
-    await refreshActiveConnections();
-    showToast(`已将「${updated.name}」切回本地直连模式`, 'info');
-    setStatus(`「${updated.name}」已切换为本地直连模式`);
-  } catch (err) {
-    const msg = parsePacerError(err).message;
-    showToast(`切回本地直连失败: ${msg}`, 'error');
-    setStatus(`切回本地直连失败: ${msg}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleServerDriversUpdated() {
-  await refreshActiveConnections();
-  for (const c of connections.value) {
-    if (isServerProxiedProfile(c) && connHealthByProfile[c.id]?.status === 'error') {
-      delete connHealthByProfile[c.id];
-    }
-  }
-  setStatus('服务端驱动已热更新，桌面端无需重装立即生效');
-}
-
-function openLocalDriversModal(dbType?: string | null) {
-  localDriversInitialDbType.value = dbType ? normalizeLocalDbType(dbType) : null;
-  localDriversModalOpen.value = true;
-}
-
-function openMcpServerModal() {
-  mcpServerModalOpen.value = true;
-}
-
-async function openStreamingImportWizard() {
-  const activeRes =
-    resultTabs.value.find((tab) => tab.id === activeResultTabId.value) ?? resultTabs.value[0] ?? null;
-  const connId = activeRes?.profileId || activeTab.value?.profileId || connections.value[0]?.id || '';
-  const conn = connections.value.find((c) => c.id === connId);
-  const dbName = activeRes?.dbName || activeTab.value?.dbName || 'main';
-  const tblName = activeRes?.sourceTable || activeRes?.availableTables?.[0] || '';
-  if (!connId || !conn) {
-    showToast('请先选择或新建一个数据库连接后再打开流式导入向导', 'warn');
-    return;
-  }
-  let cols: ColumnMeta[] = activeRes?.columnMeta ? [...activeRes.columnMeta] : [];
-  if (cols.length === 0 && tblName) {
-    try {
-      cols = await listColumns(connId, dbName, tblName);
-    } catch {
-      cols = [];
-    }
-  }
-  streamingImportContext.value = {
-    connectionId: connId,
-    connectionName: conn.name,
-    database: dbName,
-    tableName: tblName || 'imported_table',
-    tableColumns: cols,
-  };
-  streamingImportWizardOpen.value = true;
-}
-
-function handleMcpStatusChanged(next: McpStatusDto) {
-  mcpStatus.value = next;
-}
-
-async function handleLocalDriversUpdated() {
-  localDriversVersion.value += 1;
-  await refreshActiveConnections();
-  for (const c of connections.value) {
-    if (!isServerProxiedProfile(c) && connHealthByProfile[c.id]?.status === 'error') {
-      delete connHealthByProfile[c.id];
-    }
-  }
-  setStatus('本地驱动配置已更新，重新连接立即生效');
-}
-
-function openPacerPluginHub(tab: 'plugins' | 'policy' | 'bindings' = 'plugins') {
-  pacerPluginHubTab.value = tab;
-  pacerPluginHubOpen.value = true;
-}
-
-function openPacerWorkflow(
-  initialScope: 'ALL' | 'MY_SUBMIT' | 'PENDING_ME' = 'ALL',
-  ticketId: string | null = null,
-) {
-  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
-    openPacerServerModal('请先登录 Pacer 企业治理平台（或启用外部平台插件），登录后即可查看全部流程进度。');
-    return;
-  }
-  pacerWorkflowInitialScope.value = initialScope;
-  pacerWorkflowFocusTicketId.value = ticketId;
-  pacerWorkflowOpen.value = true;
-}
-
-function openPacerTicketSubmit(draft?: Partial<PacerTicketDraftContext>) {
-  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
-    openPacerServerModal('提交 SQL 审核工单前请先登录 Pacer 服务端或启用外部治理平台插件。');
-    return;
-  }
-  const activeProf = activeProfile.value;
-  const boundId = activeProf ? pacerClientPrefs.value.localInstanceBindings?.[activeProf.id] : undefined;
-  const fallbackProfileId =
-    draft?.profileId ||
-    (isPacerManagedProfile(activeProf) ? activeProf!.id : '');
-  const fallbackSql =
-    draft?.sqlText ??
-    (activeTab.value?.cursor.selectedText.trim() || activeTab.value?.content.trim() || '');
-  pacerTicketDraft.value = {
-    profileId: fallbackProfileId,
-    sourceProfile: draft?.sourceProfile ?? activeProf ?? null,
-    instanceId: draft?.instanceId ?? boundId,
-    dbName: draft?.dbName ?? activeTab.value?.dbName ?? selectedDbName.value ?? '',
-    tabTitle: draft?.tabTitle ?? activeTab.value?.title ?? '',
-    sqlText: fallbackSql,
-    rollbackSqlText: draft?.rollbackSqlText,
-    reason: draft?.reason,
-    ticketType: draft?.ticketType,
-    interceptNotice: draft?.interceptNotice,
-    recordOnly: draft?.recordOnly,
-  };
-  pacerTicketModalOpen.value = true;
-}
-
-async function handleQuickServerAuditSql() {
-  const tab = activeTab.value;
-  const sql = (tab?.cursor.selectedText.trim() || tab?.content.trim() || '').trim();
-  if (!sql) {
-    showToast('当前编辑器为空，没有可校验的 SQL 语句', 'warn');
-    return;
-  }
-  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
-    openPacerServerModal('请先登录 Pacer 治理平台（或启用外部平台插件）即可对任意本地/托管 SQL 执行服务端规范校验。');
-    return;
-  }
-  const prof = activeProfile.value;
-  const dbType = prof ? engineKeyOf(prof) : 'mysql';
-  const envStr = prof?.env ?? 'DEV';
-
-  pacerQuickAuditing.value = true;
-  try {
-    let data: Record<string, unknown>;
-    if (activeCustomGovernancePlugin.value) {
-      const gp = activeCustomGovernancePlugin.value.governanceProvider;
-      if (activeCustomPluginSession.value && !activeCustomPluginSession.value.connected) {
-        showToast(`请先在插件中心登录或配置「${activeCustomGovernancePlugin.value.name}」的访问凭据`, 'warn');
-        openPacerPluginHub('plugins');
-        return;
-      }
-      if (!gp?.auditPath?.trim()) {
-        showToast(
-          `当前第三方平台「${activeCustomGovernancePlugin.value.name}」未配置独立 SQL 校验接口，可直接点击「⚡ 一键提审」按配置提交`,
-          'info',
-        );
-        return;
-      }
-      const resolvedFields = resolvePluginFieldsForConnection(gp, prof?.id ?? null);
-      data = await pacerCustomPluginInvoke({
-        pluginId: activeCustomGovernancePlugin.value.id,
-        action: 'audit',
-        payload: {
-          ...resolvedFields,
-          sql,
-          sqlText: sql,
-          dbType,
-          env: envStr,
-          dbName: tab?.dbName || selectedDbName.value || null,
-          connectionName: prof?.name || '',
-        },
-      });
-    } else {
-      data = await pacerAuditCheck(sql, dbType, envStr);
-    }
-    const rawList = (data.violations ?? data.results ?? data.items ?? (Array.isArray(data) ? data : [])) as Array<
-      Record<string, unknown>
-    >;
-    const violations = Array.isArray(rawList) ? rawList : [];
-    const blocking = violations.filter((v) =>
-      ['ERROR', 'CRITICAL', 'BLOCK'].includes(String(v.level ?? v.severity ?? '').toUpperCase()),
-    );
-    const warnings = violations.length - blocking.length;
-    const summaryText =
-      violations.length === 0
-        ? `服务端 SQL 规范校验通过（${envStr} · 0 项违规）`
-        : `服务端 SQL 校验发现 ${blocking.length} 项阻断级错误、${warnings} 项规范告警`;
-    const detailLines = violations
-      .map((v, i) => `${i + 1}. [${v.level ?? v.severity ?? 'WARN'}] ${v.ruleName ?? v.code ?? '规则'}: ${v.message ?? v.description ?? ''}`)
-      .join('\n');
-
-    pushProjectLog({
-      projectId: prof?.projectId || activeProjectId.value,
-      profileId: prof?.id,
-      profileName: prof?.name || '服务端规范校验',
-      dbName: tab?.dbName || undefined,
-      level: blocking.length > 0 ? 'error' : warnings > 0 ? 'warn' : 'success',
-      summary: summaryText,
-      detail: detailLines || '全部 SQL 规范规则检查通过，可放心执行或一键提交审核。',
-    });
-    if (violations.length > 0) {
-      openServiceTab('output');
-    }
-    showToast(summaryText, blocking.length > 0 ? 'error' : warnings > 0 ? 'warn' : 'info');
-    setStatus(summaryText, blocking.length > 0);
-  } catch (err) {
-    const parsed = parsePacerError(err);
-    if (parsed.kind === 'auth') {
-      if (activeCustomGovernancePlugin.value) {
-        showToast(parsed.message, 'warn');
-        openPacerPluginHub('plugins');
-      } else {
-        openPacerServerModal(parsed.message);
-      }
-    } else {
-      showToast(`服务端校验失败: ${parsed.message}`, 'error');
-    }
-  } finally {
-    pacerQuickAuditing.value = false;
-  }
-}
-
-async function handleOneClickSubmitAudit() {
-  const tab = activeTab.value;
-  const sql = (tab?.cursor.selectedText.trim() || tab?.content.trim() || '').trim();
-  if (!sql) {
-    showToast('当前编辑器为空，请先输入或选中要提交审核的 SQL', 'warn');
-    return;
-  }
-  if (!pacerSession.value?.connected && !activeCustomGovernancePlugin.value) {
-    openPacerServerModal('登录后即可使用「⚡ 一键提审」，自动填充默认内容并同步流程进度。');
-    return;
-  }
-
-  const prof = activeProfile.value;
-  const dbName = tab?.dbName || selectedDbName.value || '';
-  const envStr = String(prof?.env || 'DEV').toUpperCase();
-  const tpl =
-    activeCustomGovernancePlugin.value?.governanceProvider?.defaultReasonTemplate ||
-    pacerClientPrefs.value.defaultReasonTemplate ||
-    pacerNonProdPolicy.value.defaultReasonTemplate;
-  const smart = buildSmartTicketDefaults({
-    sql,
-    profile: prof,
-    env: envStr,
-    dbName,
-    tabTitle: tab?.title,
-    reasonTemplate: tpl,
-  });
-
-  // Fast 1-click config-driven path for active third-party platform (e.g. Archery / Yearning / SQLE / Bytebase / Custom HTTP)
-  if (activeCustomGovernancePlugin.value) {
-    const plg = activeCustomGovernancePlugin.value;
-    const gp = plg.governanceProvider;
-    if (activeCustomPluginSession.value && !activeCustomPluginSession.value.connected) {
-      showToast(`请先登录或填入「${plg.name}」的访问凭据，然后再一键提交`, 'warn');
-      openPacerPluginHub('plugins');
-      return;
-    }
-    const resolvedFields = resolvePluginFieldsForConnection(gp, prof?.id ?? null);
-    const plgEnvs = (gp?.autoApproveEnvs ?? ['DEV', 'SIT', 'UAT', 'TEST']).map((x) => x.toUpperCase());
-    const canFastCustomSubmit =
-      Boolean(gp?.submitPath?.trim()) &&
-      pacerClientPrefs.value.oneClickSkipModalNonProd &&
-      isNonProdEnv(envStr) &&
-      (plgEnvs.length === 0 || plgEnvs.includes(envStr));
-
-    if (canFastCustomSubmit && gp) {
-      pacerOneClickSubmitting.value = true;
-      try {
-        // Optional pre-check when third-party platform exposes an audit endpoint (e.g. Archery sqlcheck)
-        if (gp.auditPath?.trim()) {
-          const auditData = await pacerCustomPluginInvoke({
-            pluginId: plg.id,
-            action: 'audit',
-            payload: {
-              ...resolvedFields,
-              sql,
-              sqlText: sql,
-              dbName: dbName || null,
-              dbType: prof ? engineKeyOf(prof) : 'mysql',
-              env: envStr,
-              connectionName: prof?.name || '',
-            },
-          }).catch(() => null);
-          const rawViol = auditData
-            ? ((auditData.violations ?? auditData.results ?? auditData.items ?? []) as Array<Record<string, unknown>>)
-            : [];
-          const hasBlocking =
-            Array.isArray(rawViol) &&
-            rawViol.some((v) =>
-              ['ERROR', 'CRITICAL', 'BLOCK'].includes(String(v.level ?? v.severity ?? '').toUpperCase()),
-            );
-          if (hasBlocking) {
-            openPacerTicketSubmit({
-              sqlText: sql,
-              reason: smart.reason,
-              rollbackSqlText: smart.rollbackSqlText,
-              ticketType: smart.ticketType,
-              interceptNotice: `「${plg.name}」SQL 预检发现阻断级规范问题，已自动填好默认参数，请核对后提交。`,
-            });
-            return;
-          }
-        }
-
-        const useRecord = Boolean(gp.recordChangePath?.trim() && gp.autoRecordNonProdDirect);
-        const submitRes = await pacerCustomPluginInvoke({
-          pluginId: plg.id,
-          action: useRecord ? 'record_change' : 'submit',
-          payload: {
-            ...resolvedFields,
-            connectionName: prof?.name || '',
-            dbName: dbName || null,
-            dbType: prof ? engineKeyOf(prof) : 'mysql',
-            env: envStr,
-            ticketType: smart.ticketType,
-            reason: smart.reason,
-            sql,
-            sqlText: sql,
-            rollbackSql: smart.rollbackSqlText || null,
-            rollbackSqlText: smart.rollbackSqlText || null,
-            recordOnly: useRecord,
-          },
-        });
-        const tid = submitRes.ticketId ? String(submitRes.ticketId) : null;
-        const turl = submitRes.ticketUrl ? String(submitRes.ticketUrl) : null;
-        const okMsg = `⚡ 已按配置一键提交至「${plg.name}」${tid ? ` (#${tid})` : ''}`;
-        showToast(
-          okMsg,
-          'info',
-          turl ? 7000 : 4500,
-          turl ? { label: '打开外部工单 ↗', onClick: () => void openExternalUrl(turl) } : undefined,
-        );
-        setStatus(turl ? `${okMsg} · ${turl}` : okMsg);
-        pushProjectLog({
-          projectId: prof?.projectId || activeProjectId.value,
-          profileId: prof?.id,
-          profileName: plg.name,
-          dbName: dbName || undefined,
-          level: 'success',
-          summary: okMsg,
-          detail: turl ? `外部工单链接：${turl}` : `目标地址：${gp.serverUrl}${gp.submitPath}`,
-        });
-        return;
-      } catch (err) {
-        const parsed = parsePacerError(err);
-        if (parsed.kind === 'auth') {
-          showToast(parsed.message, 'warn');
-          openPacerPluginHub('plugins');
-          return;
-        }
-        // Fall through to pre-filled modal so user can inspect/adjust parameters
-      } finally {
-        pacerOneClickSubmitting.value = false;
-      }
-    }
-
-    openPacerTicketSubmit({
-      sqlText: sql,
-      reason: smart.reason,
-      rollbackSqlText: smart.rollbackSqlText,
-      ticketType: smart.ticketType,
-    });
-    return;
-  }
-
-  // Fast 1-click zero-dialog path for Non-Prod (DEV/SIT/UAT/TEST) when enabled!
-  const managedInfo = getPacerManagedInfo(prof);
-  const boundInstId = prof ? pacerClientPrefs.value.localInstanceBindings?.[prof.id] : undefined;
-  const targetInstanceId = getEffectivePacerInstanceId(prof) ?? boundInstId ?? null;
-  const nonProdEnvs = (pacerNonProdPolicy.value.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
-  const canFastAutoRecord =
-    !activeCustomGovernancePlugin.value &&
-    Boolean(pacerSession.value?.connected) &&
-    pacerClientPrefs.value.oneClickSkipModalNonProd &&
-    isNonProdEnv(envStr) &&
-    nonProdEnvs.includes(envStr) &&
-    ((!managedInfo && pacerNonProdPolicy.value.recordClientChangesEnabled) ||
-      (Boolean(targetInstanceId) && pacerNonProdPolicy.value.autoApproveNonProdEnabled));
-
-  if (canFastAutoRecord) {
-    pacerOneClickSubmitting.value = true;
-    try {
-      // Quick server rule check first so catastrophic errors still surface in modal!
-      const auditData = await pacerAuditCheck(sql, prof ? engineKeyOf(prof) : 'mysql', envStr).catch(() => null);
-      const rawViol = auditData
-        ? ((auditData.violations ?? auditData.results ?? auditData.items ?? []) as Array<Record<string, unknown>>)
-        : [];
-      const hasBlocking =
-        Array.isArray(rawViol) &&
-        rawViol.some((v) => ['ERROR', 'CRITICAL', 'BLOCK'].includes(String(v.level ?? v.severity ?? '').toUpperCase()));
-      if (hasBlocking && pacerNonProdPolicy.value.blockOnAuditError) {
-        openPacerTicketSubmit({
-          sqlText: sql,
-          reason: smart.reason,
-          rollbackSqlText: smart.rollbackSqlText,
-          ticketType: smart.ticketType,
-          interceptNotice: '服务端规则预检发现阻断级规范问题，已为您自动填好默认表单，请核对修改后再提交。',
-        });
-        return;
-      }
-
-      if (!managedInfo && (!targetInstanceId || pacerNonProdPolicy.value.recordOnlyMode)) {
-        const ticket = await pacerRecordChange({
-          instanceId: targetInstanceId,
-          connectionName: prof?.name || '本地测试库',
-          dbType: prof ? engineKeyOf(prof) : 'mysql',
-          env: envStr,
-          dbName: dbName || null,
-          ticketType: smart.ticketType,
-          reason: smart.reason,
-          sqlText: sql,
-          rollbackSqlText: smart.rollbackSqlText || null,
-          executionStatus: 'EXECUTED',
-          clientSource: 'Pacer Desktop (One-Click)',
-        });
-        showToast(
-          `⚡ 非生产 [${envStr}] 一键提交成功：已默认审核通过并留存修改记录 (#${ticket.businessKey || ticket.id})`,
-          'info',
-        );
-        setStatus(`非生产 [${envStr}] 默认审核通过并留痕 · #${ticket.businessKey || ticket.id}`);
-        void pollPacerWorkflowCounts(false);
-        return;
-      }
-
-      if (targetInstanceId) {
-        const ticket = await pacerSubmitTicket({
-          instanceId: targetInstanceId,
-          dbName: dbName || null,
-          ticketType: smart.ticketType,
-          reason: smart.reason,
-          sqlText: sql,
-          rollbackSqlText: smart.rollbackSqlText || null,
-          recordOnly: pacerNonProdPolicy.value.recordOnlyMode ? true : undefined,
-        });
-        showToast(
-          `⚡ 非生产 [${envStr}] 一键提交成功 (#${ticket.businessKey || ticket.id})：${ticket.status === 'EXECUTED' ? '已默认通过并留存记录' : '已自动进入执行队列'}`,
-          'info',
-        );
-        setStatus(`一键提交成功 · #${ticket.businessKey || ticket.id}`);
-        void pollPacerWorkflowCounts(false);
-        return;
-      }
-    } catch (err) {
-      const parsed = parsePacerError(err);
-      if (parsed.kind === 'auth') {
-        openPacerServerModal(parsed.message);
-        return;
-      }
-      // Fall back to pre-filled modal so user can inspect error details cleanly
-    } finally {
-      pacerOneClickSubmitting.value = false;
-    }
-  }
-
-  // Standard path: open modal with ALL defaults already smartly filled!
-  openPacerTicketSubmit({
-    sqlText: sql,
-    reason: smart.reason,
-    rollbackSqlText: smart.rollbackSqlText,
-    ticketType: smart.ticketType,
-  });
-}
-
-function recordNonProdDirectChangeInBackground(
-  profile: ConnectionProfile,
-  dbName: string,
-  sqlText: string,
-  affectedRows: number,
-  durationMs: number,
-  failed: boolean,
-) {
-  if (
-    !pacerClientPrefs.value.pluginEnabled ||
-    pacerClientPrefs.value.directAuditMode === 'off' ||
-    isPacerManagedProfile(profile) ||
-    !isNonProdEnv(profile.env)
-  ) {
-    return;
-  }
-  const envStr = String(profile.env).toUpperCase();
-
-  // Optional third-party non-prod direct change recording when plugin explicitly enables recordChangePath
-  const customPlg = activeCustomGovernancePlugin.value;
-  if (customPlg?.governanceProvider) {
-    const gp = customPlg.governanceProvider;
-    const allowedCustom = (gp.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
-    if (
-      gp.autoRecordNonProdDirect &&
-      gp.recordChangePath?.trim() &&
-      (allowedCustom.length === 0 || allowedCustom.includes(envStr))
-    ) {
-      const smartCustom = buildSmartTicketDefaults({
-        sql: sqlText,
-        profile,
-        env: envStr,
-        dbName,
-        reasonTemplate: gp.defaultReasonTemplate || pacerClientPrefs.value.defaultReasonTemplate,
-      });
-      void pacerCustomPluginInvoke({
-        pluginId: customPlg.id,
-        action: 'record_change',
-        payload: {
-          ...resolvePluginFieldsForConnection(gp, profile.id),
-          connectionName: profile.name,
-          dbType: engineKeyOf(profile),
-          env: envStr,
-          dbName: dbName || null,
-          ticketType: smartCustom.ticketType,
-          reason: smartCustom.reason,
-          sql: sqlText,
-          sqlText,
-          rollbackSql: smartCustom.rollbackSqlText || null,
-          rollbackSqlText: smartCustom.rollbackSqlText || null,
-          affectedRows,
-          durationMs,
-          executionStatus: failed ? 'FAILED' : 'EXECUTED',
-          recordOnly: true,
-        },
-      })
-        .then((res) => {
-          const tid = res.ticketId ? ` (#${String(res.ticketId)})` : '';
-          pushProjectLog({
-            projectId: profile.projectId || activeProjectId.value,
-            profileId: profile.id,
-            profileName: customPlg.name,
-            dbName: dbName || undefined,
-            level: 'info',
-            summary: `已自动上报非生产 [${envStr}] 修改记录至「${customPlg.name}」${tid}`,
-          });
-        })
-        .catch(() => {
-          // Never disturb local direct execution on transient archive failure
-        });
-    }
-    return;
-  }
-
-  if (
-    !pacerSession.value?.connected ||
-    !pacerNonProdPolicy.value.recordClientChangesEnabled
-  ) {
-    return;
-  }
-  const allowedEnvs = (pacerNonProdPolicy.value.autoApproveEnvs ?? []).map((x) => x.toUpperCase());
-  if (allowedEnvs.length > 0 && !allowedEnvs.includes(envStr)) {
-    return;
-  }
-  const smart = buildSmartTicketDefaults({
-    sql: sqlText,
-    profile,
-    env: envStr,
-    dbName,
-    reasonTemplate: pacerClientPrefs.value.defaultReasonTemplate,
-  });
-  const boundInstId = pacerClientPrefs.value.localInstanceBindings?.[profile.id] ?? null;
-  void pacerRecordChange({
-    instanceId: boundInstId,
-    connectionName: profile.name,
-    dbType: engineKeyOf(profile),
-    env: envStr,
-    dbName: dbName || null,
-    ticketType: smart.ticketType,
-    reason: smart.reason,
-    sqlText,
-    rollbackSqlText: smart.rollbackSqlText || null,
-    affectedRows,
-    durationMs,
-    executionStatus: failed ? 'FAILED' : 'EXECUTED',
-    clientSource: 'Pacer Desktop (Local Direct)',
-  })
-    .then((ticket) => {
-      pushProjectLog({
-        projectId: profile.projectId || activeProjectId.value,
-        profileId: profile.id,
-        profileName: profile.name,
-        dbName: dbName || undefined,
-        level: 'info',
-        summary: `已自动留存非生产 [${envStr}] 修改记录 (#${ticket.businessKey || ticket.id} · 默认审核通过)`,
-      });
-    })
-    .catch(() => {
-      // Never disturb local direct execution on transient archive failure
-    });
-}
-
-async function handlePacerAuthenticated(payload: {
-  session: PacerSessionDto;
-  syncedCount: number;
-  localMatchCount: number;
-}) {
-  pacerSession.value = payload.session;
-  pacerServerModalNotice.value = null;
-  await refreshProjectsAndConnections();
-  const [extList, prefs, policy] = await Promise.all([
-    listExtensions().catch(() => extensions.value),
-    pacerGetClientPrefs().catch(() => null),
-    pacerGetNonProdPolicy().catch(() => null),
-  ]);
-  extensions.value = extList;
-  if (prefs) pacerClientPrefs.value = prefs;
-  if (policy) pacerNonProdPolicy.value = policy;
-  if (pacerClientPrefs.value.pluginEnabled) {
-    startPacerPoller();
-  }
-  const who = payload.session.user?.realName || payload.session.user?.username || '用户';
-  const matchNote =
-    payload.localMatchCount > 0
-      ? `（检测到 ${payload.localMatchCount} 个本地直连可升级为托管连接）`
-      : '';
-  const cloudMeta = await pacerCloudBackupMeta().catch(() => null);
-  const localDirectCount = connections.value.filter((c) => !isPacerManagedProfile(c)).length;
-
-  if (cloudMeta?.exists && cloudMeta.connectionCount > 0 && localDirectCount === 0) {
-    pacerServerModalNotice.value = `欢迎回来，${who}！检测到您的官方账号在云端备份了 ${cloudMeta.connectionCount} 个数据库连接（含 ${cloudMeta.credentialCount} 条凭据），点击下方「从云端同步到本机」即可立即使用。`;
-    pacerServerModalOpen.value = true;
-    showToast(
-      `欢迎回来，${who}！检测到云端有 ${cloudMeta.connectionCount} 个连接备份，可一键恢复到本机`,
-      'info',
-    );
-    setStatus(`已登录官方账号 · 检测到云端 ${cloudMeta.connectionCount} 个连接备份可一键恢复`);
-    return;
-  }
-
-  const cloudHint =
-    cloudMeta?.exists && cloudMeta.connectionCount > 0
-      ? `；云端已有 ${cloudMeta.connectionCount} 个连接备份`
-      : '';
-  showToast(
-    `欢迎回来，${who}！已同步 ${payload.syncedCount} 个托管数据源${matchNote}${cloudHint}`,
-    'info',
-  );
-  setStatus(`已连接平台账号 · 同步 ${payload.syncedCount} 个托管数据源${cloudHint}`);
-  pacerServerModalOpen.value = false;
-}
-
-async function handleCloudBackupRestored(payload: CloudBackupRestoreResultDto) {
-  await refreshProjectsAndConnections();
-  const r = payload.result;
-  if (!selectedProfileId.value && connections.value.length > 0) {
-    selectedProfileId.value = connections.value[0].id;
-    if (activeTab.value && !activeTab.value.profileId) {
-      activeTab.value.profileId = connections.value[0].id;
-    }
-  }
-  const summary = `已从云端恢复 ${r.importedConnections + r.updatedConnections} 个数据库连接（新增 ${r.importedConnections}、更新 ${r.updatedConnections}，含 ${r.importedCredentials} 条凭据）`;
-  showToast(summary, 'info');
-  setStatus(summary);
-  for (const w of r.warnings) {
-    appendLog(w, 'warn');
-  }
-}
-
-async function handleToggleAutoCloudBackup(enabled: boolean) {
-  const nextPrefs: PacerClientPrefsDto = {
-    ...pacerClientPrefs.value,
-    autoCloudBackup: enabled,
-  };
-  pacerClientPrefs.value = nextPrefs;
-  try {
-    pacerClientPrefs.value = await pacerSaveClientPrefs(nextPrefs);
-    showToast(
-      enabled
-        ? '已开启自动云同步：后续保存/修改本地连接将自动加密备份到官方账号云端'
-        : '已关闭自动云同步（仍可随时手动点击备份或同步）',
-      'info',
-    );
-  } catch (err) {
-    showToast(`保存云同步设置失败: ${parsePacerError(err).message}`, 'error');
-  }
-}
-
-async function handlePacerSyncInstances() {
-  if (!pacerSession.value?.connected || pacerSyncing.value) return;
-  pacerSyncing.value = true;
-  try {
-    const res = await pacerSyncInstances();
-    await handlePacerSynced(res);
-  } catch (err) {
-    const parsed = parsePacerError(err);
-    if (parsed.kind === 'auth') {
-      openPacerServerModal(parsed.message);
-    } else {
-      showToast(`同步托管数据源失败: ${parsed.message}`, 'error');
-    }
-  } finally {
-    pacerSyncing.value = false;
-  }
-}
-
-async function handlePacerSynced(res: PacerSyncResultDto) {
-  await refreshProjectsAndConnections();
-  await hydratePacerSession(false);
-  showToast(
-    `已同步 ${res.syncedCount} 个 Pacer 托管数据源${res.removedCount > 0 ? `，清理 ${res.removedCount} 个已撤销授权实例` : ''}`,
-    'info',
-  );
-  setStatus(`Pacer 托管数据源同步完成 (${res.syncedAt})`);
-}
-
-async function handlePacerLoggedOut(nextSession: PacerSessionDto) {
-  stopPacerPoller();
-  pacerSession.value = nextSession;
-  pacerPendingCount.value = 0;
-  pacerExecutingCount.value = 0;
-  pacerWorkflowOpen.value = false;
-  pacerTicketModalOpen.value = false;
-  await refreshProjectsAndConnections();
-  await refreshActiveConnections();
-  extensions.value = await listExtensions().catch(() => extensions.value);
-  showToast('已安全退出 Pacer 平台，本地令牌与托管数据源缓存已清除', 'info');
-  setStatus('已退出 Pacer 平台（本地直连工作区不受影响）');
-}
-
-function handlePacerTicketSubmitted(ticket: PacerSqlTicketDto) {
-  pacerTicketModalOpen.value = false;
-  openPacerWorkflow('ALL', ticket.id);
-  void pollPacerWorkflowCounts(false);
-}
-
-function handleCustomPluginTicketSubmitted(result: {
-  pluginId: string;
-  pluginName: string;
-  ticketId?: string | null;
-  ticketUrl?: string | null;
-  message: string;
-}) {
-  pacerTicketModalOpen.value = false;
-  setStatus(result.ticketUrl ? `${result.message} · ${result.ticketUrl}` : result.message);
-  if (result.ticketUrl) {
-    const urlToOpen = result.ticketUrl;
-    showToast(result.message, 'info', 7000, {
-      label: '打开外部工单 ↗',
-      onClick: () => void openExternalUrl(urlToOpen),
-    });
-  }
-  pushProjectLog({
-    projectId: activeProfile.value?.projectId || activeProjectId.value,
-    profileId: activeProfile.value?.id,
-    profileName: result.pluginName,
-    dbName: activeTab.value?.dbName || undefined,
-    level: 'success',
-    summary: result.message,
-    detail: result.ticketUrl ? `外部工单链接：${result.ticketUrl}` : undefined,
-  });
-  if (activeCustomGovernancePlugin.value?.governanceProvider?.listTicketsPath?.trim()) {
-    openPacerWorkflow('ALL', result.ticketId ?? null);
-  }
-}
-
-function handleOpenTicketSqlInEditor(payload: {
-  instanceId?: number | null;
-  dbName?: string | null;
-  sqlText: string;
-  title: string;
-}) {
-  const matchedProfile = payload.instanceId
-    ? managedConnections.value.find((c) => getPacerManagedInfo(c)?.instanceId === payload.instanceId)
-    : null;
-  if (matchedProfile) {
-    selectedProfileId.value = matchedProfile.id;
-    if (payload.dbName) selectedDbName.value = payload.dbName;
-  }
-  createNewConsoleTab(
-    payload.sqlText,
-    matchedProfile?.id,
-    payload.dbName ?? undefined,
-    payload.title,
-  );
-}
 
 // Right Panel: Inspected Table Structure
 const inspectedTable = ref<{ profileId: string; dbName: string; tableName: string } | null>(null);
@@ -2270,7 +1314,6 @@ const allSnippets = computed(() => {
 });
 
 // Editor Tabs State
-let consoleCounter = 1;
 const defaultConsoleSql = `-- Pacer · 原生 SQL 控制台
 -- 快捷键：${formatComboDisplay('Ctrl+Enter')} 执行当前语句或选中 SQL ｜ ${formatComboDisplay('Ctrl+Shift+Enter')} 执行全部 ｜ ${formatComboDisplay('Ctrl+O')} 打开 .md/.sql 文件
 -- 提示：支持多项目多数据源管理、结果集直接双击修改生成 SQL，以及 Markdown 选中 SQL 直接执行
@@ -2925,7 +1968,7 @@ const mockDataInitialTable = ref('');
 const backupRestoreVisible = ref(false);
 const backupRestoreInitialProfileId = ref('');
 const backupRestoreInitialDb = ref('');
-const backupRestoreInitialTab = ref<'backup' | 'restore' | 'parallel_backup' | 'selective_restore'>('backup');
+const backupRestoreInitialTab = ref<'backup' | 'restore' | 'parallel_backup' | 'selective_restore' | 'streaming_backup' | 'streaming_restore'>('backup');
 
 const automationTasksVisible = ref(false);
 const commandPaletteVisible = ref(false);
@@ -2941,37 +1984,245 @@ const routineProfilerInitialSql = ref('');
 const virtualFkModalVisible = ref(false);
 const sqlFormatterProfileVisible = ref(false);
 
-// v0.10.26 Ultimate Parity Modals & Inactive Tab Memory Freeze Composable
+// v0.10.26 Ultimate Parity + v0.10.27 Docked Multi-Tab Workspace Router & Next-Gen Studios
 const ultimateWorkspace = useUltimateParityWorkspace();
+const workspaceTabs = useWorkspaceTabRouter();
+const cloudTunnelModalOpen = ref(false);
+const vectorGraphFloatingVisible = ref(false);
+const vectorGraphInitialProfileId = ref('');
+const vectorGraphInitialDbName = ref('');
+const vectorGraphInitialSql = ref('');
+const vectorGraphInitialTab = ref<VectorGraphTab>('vector');
+const inlineAiDiffVisible = ref(false);
+const inlineAiDiffSelectedSql = ref('');
 
-function openSqlNotebookFromWorkspace() {
-  const edTab = activeTab.value;
-  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
-  ultimateWorkspace.openSqlNotebook({
-    profileId: edTab?.profileId ?? activeProfile.value?.id ?? '',
-    dbName: edTab?.dbName ?? selectedDbName.value ?? '',
-    sql: selectedText || edTab?.content?.trim() || '',
-  });
+function handleToggleStudioDockMode() {
+  const next = workspaceTabs.togglePresentationMode();
+  setStatus(
+    next === 'docked'
+      ? '已切换为「中央内联停靠标签」模式：ER 图、笔记本、向量/图库、湖仓、结构对比与 Git 均非阻塞内联打开'
+      : '已切换为「居中悬浮弹窗」模式：工具工作台将以独立弹窗打开',
+  );
 }
 
-function openWorkspaceGitFromWorkspace() {
+function openSqlNotebookFromWorkspace(forceFloating = false) {
+  const edTab = activeTab.value;
+  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
+  const profileId = edTab?.profileId ?? activeProfile.value?.id ?? '';
+  const dbName = edTab?.dbName ?? selectedDbName.value ?? '';
+  const sql = selectedText || edTab?.content?.trim() || '';
+  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
+    workspaceTabs.openStudioTab({ kind: 'sql-notebook', profileId, dbName, sql });
+    setEditorCollapsed(false);
+    return;
+  }
+  ultimateWorkspace.openSqlNotebook({ profileId, dbName, sql });
+}
+
+function openWorkspaceGitFromWorkspace(forceFloating = false) {
   const rootDir =
     activeProject.value?.rootDir ||
     mountedDir.value ||
     workspaceInfo.value?.workspaceDir ||
     '';
-  ultimateWorkspace.openWorkspaceGit({
-    workspacePath: rootDir,
-    activeFilePath: activeTab.value?.path ?? null,
-  });
+  const activeFilePath = activeTab.value?.path ?? null;
+  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
+    workspaceTabs.openStudioTab({
+      kind: 'workspace-git',
+      workspacePath: rootDir,
+      activeFilePath,
+    });
+    setEditorCollapsed(false);
+    return;
+  }
+  ultimateWorkspace.openWorkspaceGit({ workspacePath: rootDir, activeFilePath });
 }
 
-function openMppLakeStreamFromWorkspace(tab: MppLakeStreamTab = 'mpp') {
+function openMppLakeStreamFromWorkspace(tab: MppLakeStreamTab = 'mpp', forceFloating = false) {
   const edTab = activeTab.value;
-  ultimateWorkspace.openMppLakeStream(tab, {
-    profileId: edTab?.profileId ?? activeProfile.value?.id ?? '',
-    dbName: edTab?.dbName ?? selectedDbName.value ?? '',
-  });
+  const profileId = edTab?.profileId ?? activeProfile.value?.id ?? '';
+  const dbName = edTab?.dbName ?? selectedDbName.value ?? '';
+  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
+    workspaceTabs.openStudioTab({ kind: 'mpp-lake-stream', profileId, dbName, mppTab: tab });
+    setEditorCollapsed(false);
+    return;
+  }
+  ultimateWorkspace.openMppLakeStream(tab, { profileId, dbName });
+}
+
+function openVectorGraphStudioFromWorkspace(tab: VectorGraphTab = 'vector', forceFloating = false) {
+  const edTab = activeTab.value;
+  const selectedText = editorRef.value?.getSelectedText?.()?.trim() || '';
+  const profileId = edTab?.profileId ?? activeProfile.value?.id ?? '';
+  const dbName = edTab?.dbName ?? selectedDbName.value ?? '';
+  const sql = selectedText || edTab?.content?.trim() || '';
+  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
+    workspaceTabs.openStudioTab({
+      kind: 'vector-graph-studio',
+      profileId,
+      dbName,
+      sql,
+      vectorTab: tab,
+    });
+    setEditorCollapsed(false);
+    return;
+  }
+  vectorGraphInitialProfileId.value = profileId;
+  vectorGraphInitialDbName.value = dbName;
+  vectorGraphInitialSql.value = sql;
+  vectorGraphInitialTab.value = tab;
+  vectorGraphFloatingVisible.value = true;
+}
+
+function openCloudTunnelModal() {
+  cloudTunnelModalOpen.value = true;
+}
+
+function handleApplyTunnelToConnection(payload: {
+  host: string;
+  port: number;
+  label: string;
+  tunnelId: string;
+  kind: 'k8s_port_forward' | 'ssh_proxy_jump';
+}) {
+  cloudTunnelModalOpen.value = false;
+  const prefill: ConnectionProfile = {
+    id: '',
+    name: `${payload.label || '私网隧道'} (127.0.0.1:${payload.port})`,
+    projectId: activeProjectId.value,
+    dbType: 'postgreSql',
+    env: 'DEV',
+    tags: [payload.kind === 'k8s_port_forward' ? 'k8s-tunnel' : 'ssh-jump'],
+    resourceGroups: [],
+    capabilities: {
+      canQuery: true,
+      canDml: true,
+      canDdl: true,
+      canExport: true,
+      canDryRun: true,
+      hasMasking: false,
+      canRollback: true,
+      canRelease: false,
+    },
+    mode: {
+      kind: 'direct',
+      config: {
+        dbType: 'postgreSql',
+        host: payload.host || '127.0.0.1',
+        port: payload.port,
+        database: 'postgres',
+        jdbcUrl: `jdbc:postgresql://${payload.host || '127.0.0.1'}:${payload.port}/postgres`,
+        readOnly: false,
+      },
+    },
+    fingerprint: {
+      dbType: 'postgreSql',
+      host: payload.host || '127.0.0.1',
+      port: payload.port,
+      database: 'postgres',
+    },
+  };
+  openConnectionModal(prefill);
+  setStatus(`已将私网隧道 ${payload.host}:${payload.port} 填入新建连接配置`);
+}
+
+function openInlineAiDiffRewrite(payload?: { sql?: string; selectedSql?: string }) {
+  workspaceTabs.activateSqlConsole();
+  const tab = activeTab.value;
+  if (!tab) {
+    setStatus('请先打开 SQL 控制台标签页再使用行内 AI 改写 (Ctrl+I)', true);
+    return;
+  }
+  const sel = (payload?.selectedSql ?? editorRef.value?.getSelectedText?.() ?? tab.cursor.selectedText ?? '').trim();
+  inlineAiDiffSelectedSql.value = sel;
+  inlineAiDiffVisible.value = true;
+}
+
+function handleAcceptInlineAiDiff(rewrittenSql: string) {
+  inlineAiDiffVisible.value = false;
+  if (!rewrittenSql.trim()) return;
+  if (inlineAiDiffSelectedSql.value.trim()) {
+    handleAiReplaceSelection(rewrittenSql);
+  } else {
+    handleAiReplaceAll(rewrittenSql);
+  }
+  inlineAiDiffSelectedSql.value = '';
+}
+
+function handlePopoutStudioTabToFloating(tab: DockedWorkspaceTab) {
+  workspaceTabs.closeStudioTab(tab.id);
+  if (tab.kind === 'sql-notebook') {
+    ultimateWorkspace.openSqlNotebook({ profileId: tab.profileId, dbName: tab.dbName, sql: tab.sql });
+  } else if (tab.kind === 'workspace-git') {
+    ultimateWorkspace.openWorkspaceGit({
+      workspacePath: tab.workspacePath || activeProject.value?.rootDir || mountedDir.value || workspaceInfo.value?.workspaceDir || '',
+      activeFilePath: tab.activeFilePath ?? activeTab.value?.path ?? null,
+    });
+  } else if (tab.kind === 'mpp-lake-stream') {
+    ultimateWorkspace.openMppLakeStream(tab.mppTab || 'mpp', { profileId: tab.profileId, dbName: tab.dbName });
+  } else if (tab.kind === 'vector-graph-studio') {
+    openVectorGraphStudioFromWorkspace(tab.vectorTab || 'vector', true);
+  } else if (tab.kind === 'schema-diff') {
+    wholeDbDiffInitialSourceProfileId.value = tab.profileId;
+    wholeDbDiffInitialSourceDb.value = tab.dbName;
+    wholeDbDiffVisible.value = true;
+  } else if (tab.kind === 'er-diagram') {
+    const prof = connections.value.find((c) => c.id === tab.profileId) ?? activeProfile.value;
+    if (prof) {
+      erDiagramProfile.value = prof;
+      erDiagramDbName.value = tab.dbName;
+      erDiagramVisible.value = true;
+    }
+  }
+}
+
+function handleSelectBottomDockTool(tool: BottomDockToolKind) {
+  if (tool === 'results') {
+    if (bottomVisible.value && workspaceTabs.bottomDockTool.value === 'results' && activeServiceTab.value === 'result') {
+      setBottomVisible(false);
+      return;
+    }
+    workspaceTabs.bottomDockTool.value = 'results';
+    workspaceTabs.bottomDockCollapsed.value = false;
+    activeServiceTab.value = 'result';
+    setBottomVisible(true);
+    return;
+  }
+  if (tool === 'output') {
+    if (bottomVisible.value && workspaceTabs.bottomDockTool.value === 'output' && activeServiceTab.value === 'output') {
+      setBottomVisible(false);
+      return;
+    }
+    workspaceTabs.bottomDockTool.value = 'output';
+    workspaceTabs.bottomDockCollapsed.value = false;
+    activeServiceTab.value = 'output';
+    setBottomVisible(true);
+    return;
+  }
+  if (bottomVisible.value && workspaceTabs.bottomDockTool.value === tool) {
+    setBottomVisible(false);
+    return;
+  }
+  workspaceTabs.bottomDockTool.value = tool;
+  workspaceTabs.bottomDockCollapsed.value = false;
+  setBottomVisible(true);
+}
+
+function handlePromoteBottomToolToCenter(kind: DockedStudioKind) {
+  if (kind === 'workspace-git') {
+    openWorkspaceGitFromWorkspace();
+  } else if (kind === 'vector-graph-studio') {
+    openVectorGraphStudioFromWorkspace('lineage');
+  }
+}
+
+async function handleTearOffStudioTab(tab: DockedWorkspaceTab) {
+  try {
+    const ok = await openDetachedToolWindow(tab);
+    setStatus(ok ? `已在独立副屏窗口打开「${tab.title}」` : '未能打开独立副屏窗口', !ok);
+  } catch (err) {
+    setStatus(`打开独立副屏窗口失败: ${String(err)}`, true);
+  }
 }
 
 function handleManualFreezeInactiveTabs() {
@@ -3710,10 +2961,17 @@ function handleAiReplaceAll(sql: string) {
   setStatus('已用 AI 优化 SQL 更新当前控制台');
 }
 
-function openWholeDbDiffModal(profile?: ConnectionProfile, dbName?: string) {
+function openWholeDbDiffModal(profile?: ConnectionProfile, dbName?: string, forceFloating = false) {
   const target = resolveActiveDbTarget(profile, dbName);
-  wholeDbDiffInitialSourceProfileId.value = target?.profile.id ?? '';
-  wholeDbDiffInitialSourceDb.value = target?.dbName ?? '';
+  const pid = target?.profile.id ?? '';
+  const db = target?.dbName ?? '';
+  if (!forceFloating && workspaceTabs.presentationMode.value === 'docked') {
+    workspaceTabs.openStudioTab({ kind: 'schema-diff', profileId: pid, dbName: db });
+    setEditorCollapsed(false);
+    return;
+  }
+  wholeDbDiffInitialSourceProfileId.value = pid;
+  wholeDbDiffInitialSourceDb.value = db;
   wholeDbDiffVisible.value = true;
 }
 
@@ -3742,7 +3000,7 @@ function openMockDataModal(profile?: ConnectionProfile, dbName?: string, tableNa
 function openBackupRestoreModal(
   profile?: ConnectionProfile,
   dbName?: string,
-  initialTab: 'backup' | 'restore' | 'parallel_backup' | 'selective_restore' = 'backup',
+  initialTab: 'backup' | 'restore' | 'parallel_backup' | 'selective_restore' | 'streaming_backup' | 'streaming_restore' = 'backup',
 ) {
   const target = resolveActiveDbTarget(profile, dbName);
   backupRestoreInitialProfileId.value = target?.profile.id ?? '';
@@ -4138,6 +3396,24 @@ function handleExecuteCommandPaletteAction(actionId: string) {
     case 'parallel-chunked-backup':
       openBackupRestoreModal(undefined, undefined, 'parallel_backup');
       break;
+    case 'vector-graph-studio':
+      openVectorGraphStudioFromWorkspace('vector');
+      break;
+    case 'column-lineage-studio':
+      openVectorGraphStudioFromWorkspace('lineage');
+      break;
+    case 'cloud-tunnel-manager':
+      openCloudTunnelModal();
+      break;
+    case 'inline-ai-diff-rewrite':
+      openInlineAiDiffRewrite();
+      break;
+    case 'streaming-volume-backup':
+      openBackupRestoreModal(undefined, undefined, 'streaming_backup');
+      break;
+    case 'toggle-studio-dock-mode':
+      handleToggleStudioDockMode();
+      break;
     case 'freeze-inactive-tabs':
       handleManualFreezeInactiveTabs();
       break;
@@ -4426,2102 +3702,210 @@ function findEnclosingMarkdownBlock(cursorLine: number): MarkdownSqlBlock | null
   );
 }
 
-// ==================== Project & Connection Operations ====================
-
-async function refreshProjectsAndConnections() {
-  if (!isTauriRuntime()) {
-    setStatus(t('browserFallbackNotice'));
-    return;
-  }
-  try {
-    const projList = await listProjects();
-    if (projList.length > 0) {
-      projects.value = projList;
-      if (!projList.some((p) => p.id === activeProjectId.value)) {
-        activeProjectId.value = projList[0].id;
-        localStorage.setItem('pacer.activeProjectId', activeProjectId.value);
-      }
-      // Ensure active project is expanded on launch
-      if (expandedProjects[activeProjectId.value] === undefined) {
-        expandedProjects[activeProjectId.value] = true;
-      }
-    }
-
-    let list = await listConnections();
-    if (list.length === 0) {
-      const demo = await createDemoSqliteConnection(activeProjectId.value);
-      list = [demo];
-      pushProjectLog({
-        projectId: demo.projectId,
-        profileId: demo.id,
-        profileName: demo.name,
-        level: 'info',
-        summary: '自动初始化内置 SQLite 示例数据源',
-      });
-    }
-    connections.value = list;
-
-    const preferred =
-      list.find((c) => c.projectId === activeProjectId.value) ?? list[0];
-    if (preferred) {
-      if (!selectedProfileId.value) {
-        selectedProfileId.value = preferred.id;
-      }
-      if (activeTab.value && !activeTab.value.profileId) {
-        activeTab.value.profileId = preferred.id;
-        await loadDatabasesForProfile(preferred, true);
-      } else if (!activeTab.value) {
-        await loadDatabasesForProfile(preferred, true);
-      }
-    }
-
-    const curProj = activeProject.value;
-    if (curProj?.rootDir) {
-      await loadDirectory(curProj.rootDir);
-    }
-  } catch (err) {
-    setStatus(`加载项目与数据源失败: ${String(err)}`, true);
-  }
-}
-
-async function selectProject(projectId: string) {
-  openMenu.value = null;
-  activeProjectId.value = projectId;
-  expandedProjects[projectId] = true;
-  localStorage.setItem('pacer.activeProjectId', projectId);
-  localStorage.setItem('pacer.expandedProjects', JSON.stringify(expandedProjects));
-  const proj = projects.value.find((p) => p.id === projectId);
-  if (!proj) return;
-
-  const isFirst = projects.value[0]?.id === projectId;
-  const matchingConns = connections.value.filter(
-    (c) => c.projectId === projectId || (isFirst && !c.projectId),
-  );
-  const currentPid = activeTab.value?.profileId || selectedProfileId.value;
-  const currentBelongs = matchingConns.some((c) => c.id === currentPid);
-  if (!currentBelongs) {
-    const next = matchingConns[0];
-    selectedProfileId.value = next?.id ?? '';
-    selectedDbName.value = '';
-    if (activeTab.value) {
-      activeTab.value.profileId = next?.id ?? '';
-      activeTab.value.dbName = '';
-    }
-    if (next) {
-      await loadDatabasesForProfile(next, true);
-      if (activeTab.value?.path && activeTab.value.profileId === next.id) {
-        saveFileDbBinding(
-          activeTab.value.path,
-          next.id,
-          activeTab.value.dbName || '',
-          next.projectId || projectId,
-        );
-      }
-    }
-  }
-  if (proj.rootDir) {
-    void loadDirectory(proj.rootDir);
-  } else {
-    const belongsToOtherProject = projects.value.some(
-      (other) => other.id !== proj.id && other.rootDir && pathsEqual(other.rootDir, mountedDir.value),
-    );
-    if (belongsToOtherProject) {
-      mountedDir.value = '';
-      workspaceEntries.value = [];
-    }
-  }
-  setStatus(`已切换至项目: ${proj.name}（${matchingConns.length} 个数据源）`);
-}
-
-function toggleProjectNode(project: WorkspaceProject) {
-  const wasExpanded = Boolean(expandedProjects[project.id]);
-  expandedProjects[project.id] = !wasExpanded;
-  localStorage.setItem('pacer.expandedProjects', JSON.stringify(expandedProjects));
-  if (activeProjectId.value !== project.id) {
-    activeProjectId.value = project.id;
-    localStorage.setItem('pacer.activeProjectId', project.id);
-    if (project.rootDir) {
-      void loadDirectory(project.rootDir);
-    } else {
-      const belongsToOtherProject = projects.value.some(
-        (other) =>
-          other.id !== project.id && other.rootDir && pathsEqual(other.rootDir, mountedDir.value),
-      );
-      if (belongsToOtherProject) {
-        mountedDir.value = '';
-        workspaceEntries.value = [];
-      }
-    }
-    setStatus(`已切换至项目: ${project.name}`);
-  }
-}
-
-function collapseAllDatabaseTree() {
-  for (const k of Object.keys(expandedTables)) expandedTables[k] = false;
-  for (const k of Object.keys(expandedDatabases)) expandedDatabases[k] = false;
-  for (const k of Object.keys(expandedProfiles)) expandedProfiles[k] = false;
-  setStatus('已折叠全部数据源与库表节点');
-}
-
-function openProjectModal(project: WorkspaceProject | null) {
-  editingProject.value = project;
-  activeModal.value = 'project';
-}
-
-async function handleSaveProject(draft: ProjectDraft) {
-  busy.value = true;
-  try {
-    const saved = await saveProject(draft);
-    projects.value = await listProjects();
-    activeModal.value = 'none';
-    await selectProject(saved.id);
-    pushProjectLog({
-      projectId: saved.id,
-      profileName: saved.name,
-      level: 'success',
-      summary: draft.id ? '已更新项目配置' : '已创建新项目',
-    });
-  } catch (err) {
-    setStatus(`保存项目失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleDeleteProject(projectId: string) {
-  busy.value = true;
-  try {
-    const remaining = await deleteProject(projectId);
-    projects.value = remaining;
-    connections.value = await listConnections();
-    activeModal.value = 'none';
-    if (remaining[0]) {
-      await selectProject(remaining[0].id);
-    }
-    setStatus('已删除项目，原项目数据源已自动移入默认项目');
-  } catch (err) {
-    setStatus(`删除项目失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleMoveProfileProject(profile: ConnectionProfile, targetProjectId: string) {
-  try {
-    await assignConnectionProject(profile.id, targetProjectId);
-    connections.value = await listConnections();
-    const targetName = projects.value.find((p) => p.id === targetProjectId)?.name ?? targetProjectId;
-    setStatus(`已将数据源「${profile.name}」移动至项目「${targetName}」`);
-  } catch (err) {
-    setStatus(`移动数据源失败: ${String(err)}`, true);
-  }
-}
-
-const connHealthByProfile = reactive<Record<string, ConnectionHealthInfo>>({});
-
-function setConnHealth(
-  profileId: string,
-  status: 'ok' | 'error' | 'testing',
-  message?: string,
-  latencyMs?: number,
-) {
-  connHealthByProfile[profileId] = {
-    status,
-    message,
-    latencyMs,
-    checkedAt: new Date().toLocaleTimeString(),
-  };
-}
-
-function handleModalTestResult(
-  profileId: string,
-  ok: boolean,
-  message: string,
-  latencyMs?: number,
-) {
-  setConnHealth(profileId, ok ? 'ok' : 'error', message, latencyMs);
-}
-
-function connHealthTooltip(profile: ConnectionProfile): string {
-  const h = connHealthByProfile[profile.id];
-  if (!h) return `${profile.name} (${profile.env}) · 尚未检测连接`;
-  if (h.status === 'ok') {
-    const lat = h.latencyMs !== undefined ? ` (${h.latencyMs}ms)` : '';
-    return `${profile.name} · 连接正常可使用${lat}`;
-  }
-  if (h.status === 'error') {
-    return `${profile.name} · 无法连接：${h.message || '请检查配置'}`;
-  }
-  return `${profile.name} · 正在检测连接...`;
-}
-
-function looksLikeConnectionFailure(msg: string): boolean {
-  const low = msg.toLowerCase();
-  return (
-    low.includes('transport error') ||
-    low.includes('connection refused') ||
-    low.includes('connection failed') ||
-    low.includes('timed out') ||
-    low.includes('timeout') ||
-    low.includes('authentication') ||
-    low.includes('access denied') ||
-    low.includes('wrongpass') ||
-    low.includes('closed by remote') ||
-    low.includes('handshake failed') ||
-    low.includes('eof')
-  );
-}
-
-const dbLoadSeqByProfile = new Map<string, number>();
-const tableLoadSeqByKey = new Map<string, number>();
-const tableMetaLoadSeqByKey = new Map<string, number>();
-
-async function loadDatabasesForProfile(profile: ConnectionProfile, autoSelectFirst = false) {
-  void hydrateSchemaCacheForProfile(profile.id);
-  const reqSeq = (dbLoadSeqByProfile.get(profile.id) ?? 0) + 1;
-  dbLoadSeqByProfile.set(profile.id, reqSeq);
-  setConnHealth(profile.id, 'testing', '正在加载数据库列表...');
-  try {
-    const rawDbs = await listDatabases(profile.id);
-    if (dbLoadSeqByProfile.get(profile.id) !== reqSeq) return;
-    setConnHealth(profile.id, 'ok', `已加载 ${rawDbs.length} 个数据库`);
-    rawDatabasesByProfile[profile.id] = rawDbs;
-    const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
-    const preferredDb = (cfg.database ?? profile.fingerprint.database ?? '').trim();
-    const dbs = cfg.schemaPattern?.trim()
-      ? (() => {
-          const matcher = compileFilterMatcher(cfg.schemaPattern, preferredDb);
-          return rawDbs.filter((d) => matcher(d.name));
-        })()
-      : rawDbs;
-    databasesByProfile[profile.id] = dbs;
-    schedulePersistSchemaCache(profile.id);
-    expandedProfiles[profile.id] = true;
-    const defaultDb =
-      (preferredDb ? dbs.find((d) => d.name === preferredDb)?.name : undefined) ??
-      dbs.find((d) => !d.isSystem)?.name ??
-      dbs[0]?.name ??
-      '';
-    if (autoSelectFirst && defaultDb) {
-      if (selectedProfileId.value === profile.id && !selectedDbName.value) {
-        selectedDbName.value = defaultDb;
-      }
-      if (activeTab.value && activeTab.value.profileId === profile.id) {
-        if (!activeTab.value.dbName) {
-          activeTab.value.dbName = defaultDb;
-        }
-        await loadTablesForDb(profile, activeTab.value.dbName);
-      } else if (!activeTab.value && selectedProfileId.value === profile.id) {
-        await loadTablesForDb(profile, defaultDb);
-      }
-    }
-  } catch (err) {
-    if (dbLoadSeqByProfile.get(profile.id) !== reqSeq) return;
-    const msg = String(err);
-    setConnHealth(profile.id, 'error', msg);
-    if (msg.toLowerCase().includes('password') || msg.includes('密码') || msg.includes('denied')) {
-      passwordProfile.value = profile;
-      pendingAfterPassword.value = () => loadDatabasesForProfile(profile, autoSelectFirst);
-      activeModal.value = 'password';
-      return;
-    }
-    setStatus(`加载库列表失败 (${profile.name}): ${msg}`, true);
-    pushProjectLog({
-      projectId: profile.projectId,
-      profileId: profile.id,
-      profileName: profile.name,
-      level: 'error',
-      summary: '加载数据库列表失败',
-      detail: msg,
-    });
-  }
-}
-
-async function loadTablesForDb(profile: ConnectionProfile, dbName: string) {
-  const key = `${profile.id}:${dbName}`;
-  const reqSeq = (tableLoadSeqByKey.get(key) ?? 0) + 1;
-  tableLoadSeqByKey.set(key, reqSeq);
-  try {
-    const rawTables = await listTables(profile.id, dbName);
-    if (tableLoadSeqByKey.get(key) !== reqSeq) return;
-    const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
-    const tables = cfg.objectFilter?.trim()
-      ? (() => {
-          const matcher = compileFilterMatcher(cfg.objectFilter);
-          return rawTables.filter((t) => matcher(t.name));
-        })()
-      : rawTables;
-    tablesByKey[key] = tables;
-    expandedDatabases[key] = true;
-    if (!isRedisProfile(profile)) {
-      listRoutines(profile.id, dbName)
-        .then((rts) => {
-          if (tableLoadSeqByKey.get(key) !== reqSeq) return;
-          setBoundedCacheEntry(routinesByKey, key, rts);
-        })
-        .catch(() => {});
-    }
-    // Throttled column prefetch (max 6 tables, concurrency 2; skip in single-session mode to prevent pool blocking)
-    if (!cfg.options?.singleSessionMode) {
-      const toPrefetch = tables
-        .slice(0, 6)
-        .filter((tbl) => !columnsByKey[`${profile.id}:${dbName}:${tbl.name}`]);
-      if (toPrefetch.length > 0) {
-        let cursor = 0;
-        const workerCount = Math.min(2, toPrefetch.length);
-        const runPrefetchWorker = async () => {
-          while (cursor < toPrefetch.length) {
-            if (tableLoadSeqByKey.get(key) !== reqSeq) return;
-            const tbl = toPrefetch[cursor];
-            cursor += 1;
-            try {
-              const cols = await listColumns(profile.id, dbName, tbl.name);
-              if (tableLoadSeqByKey.get(key) !== reqSeq) return;
-              setBoundedCacheEntry(columnsByKey, `${profile.id}:${dbName}:${tbl.name}`, cols);
-            } catch {
-              // Silent background prefetch failure
-            }
-          }
-        };
-        void Promise.all(Array.from({ length: workerCount }, () => runPrefetchWorker()));
-      }
-    }
-  } catch (err) {
-    if (tableLoadSeqByKey.get(key) !== reqSeq) return;
-    setStatus(`加载表列表失败 (${dbName}): ${String(err)}`, true);
-  }
-}
-
-function matchTableMetaInList(list: TableMeta[], tableName: string): TableMeta | undefined {
-  const clean = tableName.trim().replace(/^[`"\[]|[`"\]]$/g, '');
-  if (!clean) return undefined;
-  const lower = clean.toLowerCase();
-  const bare = lower.includes('.') ? lower.split('.').pop() ?? lower : lower;
-  return (
-    list.find((t) => t.name.toLowerCase() === lower) ??
-    list.find((t) => {
-      const tl = t.name.toLowerCase();
-      return tl === bare || tl.endsWith(`.${bare}`);
-    })
-  );
-}
-
-async function ensureDbTablesMeta(
-  profile: ConnectionProfile,
-  dbName: string,
-): Promise<TableMeta[]> {
-  if (!dbName || isRedisProfile(profile)) return [];
-  const key = `${profile.id}:${dbName}`;
-  const cached = tablesByKey[key];
-  if (cached && cached.length > 0) return cached;
-  const reqSeq = (tableLoadSeqByKey.get(key) ?? 0) + 1;
-  tableLoadSeqByKey.set(key, reqSeq);
-  try {
-    const rawTables = await listTables(profile.id, dbName);
-    const cfg = (profile.mode?.config ?? {}) as Partial<DirectConfig>;
-    const filtered = cfg.objectFilter?.trim()
-      ? (() => {
-          const matcher = compileFilterMatcher(cfg.objectFilter);
-          return rawTables.filter((t) => matcher(t.name));
-        })()
-      : rawTables;
-    if (tableLoadSeqByKey.get(key) === reqSeq) {
-      tablesByKey[key] = filtered;
-      schedulePersistSchemaCache(profile.id);
-    }
-    return filtered;
-  } catch {
-    return cached ?? [];
-  }
-}
-
-async function findTableMetaInDb(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-): Promise<TableMeta | undefined> {
-  if (!tableName.trim() || isRedisProfile(profile)) return undefined;
-  const list = await ensureDbTablesMeta(profile, dbName);
-  return matchTableMetaInList(list, tableName);
-}
-
-function isCachedView(profileId: string, dbName: string, tableName: string): boolean {
-  const list = tablesByKey[`${profileId}:${dbName}`];
-  if (!list || list.length === 0) return false;
-  const meta = matchTableMetaInList(list, tableName);
-  return isViewTableType(meta?.tableType);
-}
-
-function connectionsInProjectById(projectId: string): ConnectionProfile[] {
-  const isFirst = projects.value[0]?.id === projectId;
-  return connections.value.filter(
-    (c) => c.projectId === projectId || (isFirst && !c.projectId),
-  );
-}
-
-function syncActiveProjectForProfile(profile: ConnectionProfile) {
-  const pid = profile.projectId || projects.value[0]?.id || 'default-project';
-  if (activeProjectId.value !== pid) {
-    activeProjectId.value = pid;
-    expandedProjects[pid] = true;
-    localStorage.setItem('pacer.activeProjectId', pid);
-    localStorage.setItem('pacer.expandedProjects', JSON.stringify(expandedProjects));
-  }
-}
-
-async function applyTabDatabaseBinding(
-  tab: EditorTab | null | undefined,
-  preferSavedFileBinding = false,
-) {
-  if (!tab) return;
-  if (preferSavedFileBinding && tab.path) {
-    const saved = getFileDbBinding(tab.path);
-    if (saved && connections.value.some((c) => c.id === saved.profileId)) {
-      tab.profileId = saved.profileId;
-      tab.dbName = saved.dbName || '';
-    }
-  }
-  if (tab.profileId && !connections.value.some((c) => c.id === tab.profileId)) {
-    tab.profileId = '';
-    tab.dbName = '';
-  }
-  if (!tab.profileId) {
-    const fallbackId = resolveValidProfileId(selectedProfileId.value);
-    if (fallbackId) {
-      tab.profileId = fallbackId;
-      if (!tab.dbName && selectedDbName.value) {
-        tab.dbName = selectedDbName.value;
-      }
-    }
-  }
-  const prof = connections.value.find((c) => c.id === tab.profileId);
-  if (!prof) return;
-  syncActiveProjectForProfile(prof);
-  selectedProfileId.value = prof.id;
-  selectedDbName.value = tab.dbName || '';
-  if (!databasesByProfile[prof.id]) {
-    await loadDatabasesForProfile(prof, !tab.dbName);
-  }
-  const targetDb = tab.dbName || selectedDbName.value;
-  if (targetDb && !tablesByKey[`${prof.id}:${targetDb}`]) {
-    void loadTablesForDb(prof, targetDb);
-  }
-}
-
-async function refreshActiveConnections() {
-  if (!isTauriRuntime()) {
-    activeConnectedIds.value = [];
-    return;
-  }
-  try {
-    activeConnectedIds.value = await listActiveConnections();
-  } catch {
-    // non-fatal
-  }
-}
-
-async function handleDisconnectProfile(profile: ConnectionProfile) {
-  try {
-    const closed = await disconnectConnection(profile.id);
-    expandedProfiles[profile.id] = false;
-    if (closed) {
-      delete connHealthByProfile[profile.id];
-      setStatus(`已主动断开数据源连接: ${profile.name}`);
-      pushProjectLog({
-        projectId: profile.projectId,
-        profileId: profile.id,
-        profileName: profile.name,
-        level: 'info',
-        summary: '已主动断开服务端连接会话',
-      });
-    } else {
-      setStatus(`数据源 ${profile.name} 当前无活动会话`);
-    }
-  } catch (err) {
-    setStatus(`断开连接失败: ${String(err)}`, true);
-  } finally {
-    void refreshActiveConnections();
-  }
-}
-
-async function handleRedisPrefixAction(
-  action: 'unlink' | 'expire' | 'bigkeys',
-  profile: ConnectionProfile,
-  dbName: string,
-  prefix: string,
-) {
-  if (!isRedisProfile(profile)) return;
-  const pattern = prefix ? `${prefix}*` : '*';
-  const keysList = (tablesByKey[`${profile.id}:${dbName}`] ?? [])
-    .map((t) => t.name)
-    .filter((k) => (prefix ? k.startsWith(prefix) : true));
-
-  if (action === 'bigkeys') {
-    const scanCmd = `SCAN 0 MATCH ${quoteRedisArg(pattern)} COUNT 500`;
-    await executeStatementsBatch([scanCmd], `扫描前缀 ${pattern}`, profile, dbName);
-    return;
-  }
-
-  if (action === 'expire') {
-    redisExpireModal.profile = profile;
-    redisExpireModal.dbName = dbName;
-    redisExpireModal.prefix = prefix;
-    redisExpireModal.ttlSec = 3600;
-    redisExpireModal.visible = true;
-    return;
-  }
-
-  // action === 'unlink'
-  if (keysList.length === 0) {
-    setStatus(`当前已加载键列表中没有匹配前缀 "${pattern}" 的 Key`, true);
-    return;
-  }
-  const previewNames = keysList.slice(0, 6).join(', ') + (keysList.length > 6 ? ` ... 等共 ${keysList.length} 个` : '');
-  const cmd = `UNLINK ${keysList.map((k) => quoteRedisArg(k)).join(' ')}`;
-  dangerContext.value = {
-    profileName: profile.name,
-    env: profile.env,
-    dbName,
-    sql: cmd,
-    warnings: [
-      {
-        code: 'REDIS_UNLINK_PREFIX',
-        level: 'CRITICAL',
-        message: `即将异步移除前缀 "${pattern}" 下的 ${keysList.length} 个 Redis Key（命中预览: ${previewNames}），操作不可恢复。`,
-      },
-    ],
-  };
-  pendingDangerAction.value = async () => {
-    await executeStatementsBatch([cmd], `批量删除前缀 ${pattern}`, profile, dbName);
-    await loadTablesForDb(profile, dbName);
-  };
-  activeModal.value = 'danger';
-}
-
-async function confirmRedisPrefixExpire() {
-  const prof = redisExpireModal.profile;
-  if (!prof) {
-    redisExpireModal.visible = false;
-    return;
-  }
-  const ttl = Math.max(1, Math.floor(Number(redisExpireModal.ttlSec) || 60));
-  const prefix = redisExpireModal.prefix;
-  const dbName = redisExpireModal.dbName;
-  const keysList = (tablesByKey[`${prof.id}:${dbName}`] ?? [])
-    .map((t) => t.name)
-    .filter((k) => (prefix ? k.startsWith(prefix) : true));
-  redisExpireModal.visible = false;
-  if (keysList.length === 0) {
-    setStatus(`当前已加载键列表中没有匹配前缀 "${prefix}*" 的 Key`, true);
-    return;
-  }
-  const cmds = keysList.map((k) => `EXPIRE ${quoteRedisArg(k)} ${ttl}`);
-  await executeStatementsBatch(cmds, `批量设置 TTL (${ttl}s)`, prof, dbName);
-  await loadTablesForDb(prof, dbName);
-}
-
-async function toggleProfileNode(profile: ConnectionProfile) {
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  if (activeTab.value) {
-    activeTab.value.profileId = profile.id;
-    if (activeTab.value.path) {
-      saveFileDbBinding(
-        activeTab.value.path,
-        profile.id,
-        activeTab.value.dbName || '',
-        profile.projectId || activeProjectId.value,
-      );
-    }
-  }
-  if (expandedProfiles[profile.id]) {
-    expandedProfiles[profile.id] = false;
-    return;
-  }
-  await loadDatabasesForProfile(profile, true);
-  void refreshActiveConnections();
-}
-
-async function toggleDatabaseNode(profile: ConnectionProfile, dbName: string) {
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  selectedDbName.value = dbName;
-  if (activeTab.value) {
-    activeTab.value.profileId = profile.id;
-    activeTab.value.dbName = dbName;
-    if (activeTab.value.path) {
-      saveFileDbBinding(
-        activeTab.value.path,
-        profile.id,
-        dbName,
-        profile.projectId || activeProjectId.value,
-      );
-    }
-  }
-  const key = `${profile.id}:${dbName}`;
-  if (expandedDatabases[key]) {
-    expandedDatabases[key] = false;
-    return;
-  }
-  await loadTablesForDb(profile, dbName);
-}
-
-async function loadTableMetadata(profile: ConnectionProfile, dbName: string, tableName: string) {
-  const key = `${profile.id}:${dbName}:${tableName}`;
-  const reqSeq = (tableMetaLoadSeqByKey.get(key) ?? 0) + 1;
-  tableMetaLoadSeqByKey.set(key, reqSeq);
-  const isRedis = isRedisProfile(profile);
-  try {
-    const [cols, idxs, fks] = await Promise.all([
-      listColumns(profile.id, dbName, tableName),
-      listIndexes(profile.id, dbName, tableName).catch(() => [] as IndexMeta[]),
-      isRedis
-        ? Promise.resolve([] as ForeignKeyMeta[])
-        : listForeignKeys(profile.id, dbName, tableName).catch(() => [] as ForeignKeyMeta[]),
-    ]);
-    if (tableMetaLoadSeqByKey.get(key) !== reqSeq) return;
-    setBoundedCacheEntry(columnsByKey, key, cols);
-    setBoundedCacheEntry(indexesByKey, key, idxs);
-    setBoundedCacheEntry(foreignKeysByKey, key, fks);
-  } catch (err) {
-    if (tableMetaLoadSeqByKey.get(key) !== reqSeq) return;
-    setStatus(`读取表元数据失败 (${tableName}): ${String(err)}`, true);
-  }
-}
-
-async function toggleTableNode(profile: ConnectionProfile, dbName: string, tableName: string) {
-  const key = `${profile.id}:${dbName}:${tableName}`;
-  expandedTables[key] = !expandedTables[key];
-  if (expandedTables[key] && !columnsByKey[key]) {
-    await loadTableMetadata(profile, dbName, tableName);
-  }
-}
-
-async function selectTableNode(profile: ConnectionProfile, dbName: string, tableName: string) {
-  syncActiveProjectForProfile(profile);
-  if (isRedisProfile(profile)) {
-    openRedisKeyInVisual(profile, dbName, tableName);
-    return;
-  }
-  inspectedTable.value = { profileId: profile.id, dbName, tableName };
-  if (rightTool.value === null) {
-    rightTool.value = 'structure';
-  }
-  await loadTableMetadata(profile, dbName, tableName);
-}
-
-async function refreshTransactionStatus(profileId: string, tabId?: string | null) {
-  const prof = connections.value.find((c) => c.id === profileId);
-  if (!prof || isRedisProfile(prof) || !isTauriRuntime()) return;
-  try {
-    const sid = getEffectiveSessionId(tabId);
-    const st = await getTransactionStatus(profileId, sid);
-    txStatusBySession[getTxStatusKey(profileId, sid)] = st;
-    if (!sid) txStatusByProfile[profileId] = st;
-    syncTxHoldClock(profileId, st);
-  } catch {
-    // non-fatal
-  }
-}
-
-async function handleProfileSelectChange(profileId: string) {
-  selectedProfileId.value = profileId;
-  selectedDbName.value = '';
-  const tab = activeTab.value;
-  if (tab) {
-    tab.profileId = profileId;
-    tab.dbName = '';
-  }
-  const prof = connections.value.find((c) => c.id === profileId);
-  if (prof) {
-    syncActiveProjectForProfile(prof);
-    void refreshTransactionStatus(prof.id);
-    await loadDatabasesForProfile(prof, true);
-    const finalDb = activeTab.value?.dbName || selectedDbName.value || '';
-    if (activeTab.value?.path && activeTab.value.profileId === prof.id) {
-      saveFileDbBinding(
-        activeTab.value.path,
-        prof.id,
-        finalDb,
-        prof.projectId || activeProjectId.value,
-      );
-      setStatus(
-        `已为 ${activeTab.value.title} 记住执行数据源: ${prof.name}${finalDb ? ` / ${finalDb}` : ''}`,
-      );
-    }
-  }
-}
-
-async function handleDbSelectChange(dbName: string) {
-  selectedDbName.value = dbName;
-  const tab = activeTab.value;
-  if (tab) {
-    tab.dbName = dbName;
-    if (tab.path && activeProfile.value) {
-      saveFileDbBinding(
-        tab.path,
-        activeProfile.value.id,
-        dbName,
-        activeProfile.value.projectId || activeProjectId.value,
-      );
-      setStatus(
-        `已为 ${tab.title} 记住执行数据库: ${activeProfile.value.name}${dbName ? ` / ${dbName}` : ''}`,
-      );
-    }
-  }
-  if (!activeProfile.value) return;
-  if (dbName) {
-    await loadTablesForDb(activeProfile.value, dbName);
-  }
-}
-
-async function handleSaveConnection(
-  draft: ConnectionDraft,
-  password: string | null,
-  closeAfter: boolean,
-) {
-  busy.value = true;
-  try {
-    const saved = await saveConnection(draft, password);
-    connections.value = await listConnections();
-    editingProfile.value = saved;
-    selectedProfileId.value = saved.id;
-    if (activeTab.value) {
-      activeTab.value.profileId = saved.id;
-    }
-    setStatus(`已保存数据源: ${saved.name}`);
-    pushProjectLog({
-      projectId: saved.projectId,
-      profileId: saved.id,
-      profileName: saved.name,
-      level: 'success',
-      summary: '已保存数据源配置',
-    });
-    for (const k of Object.keys(tablesByKey)) {
-      if (k.startsWith(`${saved.id}:`)) {
-        delete tablesByKey[k];
-      }
-    }
-    void loadDatabasesForProfile(saved, closeAfter);
-    if (closeAfter) {
-      activeModal.value = 'none';
-    }
-    if (pacerSession.value?.connected && pacerClientPrefs.value.autoCloudBackup) {
-      void pacerCloudBackupUpload(null, true)
-        .then((meta) => {
-          setStatus(`已保存数据源「${saved.name}」并自动同步至云端（v${meta.revision}）`);
-        })
-        .catch(() => {
-          // Non-fatal: manual cloud backup remains available in Account modal
-        });
-    }
-  } catch (err) {
-    const msg = String(err);
-    setStatus(`保存数据源失败: ${msg}`, true);
-    appendLog(`保存数据源失败: ${msg}`, 'error');
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleTestProfile(profile: ConnectionProfile) {
-  busy.value = true;
-  setConnHealth(profile.id, 'testing', '正在测试连接...');
-  try {
-    const ping = await testConnection(profile.id);
-    if (ping.success) {
-      setConnHealth(profile.id, 'ok', ping.serverVersion || ping.message, ping.latencyMs);
-      setStatus(`连接测试成功: ${profile.name} (${ping.latencyMs}ms · ${ping.serverVersion ?? ''})`);
-      pushProjectLog({
-        projectId: profile.projectId,
-        profileId: profile.id,
-        profileName: profile.name,
-        level: 'success',
-        durationMs: ping.latencyMs,
-        summary: `连接测试成功 (${ping.latencyMs} ms · ${ping.serverVersion ?? 'OK'})`,
-      });
-    } else {
-      setConnHealth(profile.id, 'error', ping.message, ping.latencyMs);
-      setStatus(`连接测试失败: ${ping.message}`, true);
-      pushProjectLog({
-        projectId: profile.projectId,
-        profileId: profile.id,
-        profileName: profile.name,
-        level: 'error',
-        summary: '连接测试失败',
-        detail: ping.message,
-      });
-    }
-  } catch (err) {
-    const parsed = parsePacerError(err);
-    const msg = parsed.kind === 'proxy_recommended' ? parsed.message : String(err);
-    setConnHealth(profile.id, 'error', msg);
-    setStatus(`连接测试出错: ${msg}`, true);
-    if (parsed.kind === 'proxy_recommended') {
-      showToast(msg, 'warn');
-    }
-    pushProjectLog({
-      projectId: profile.projectId,
-      profileId: profile.id,
-      profileName: profile.name,
-      level: 'error',
-      summary: '连接测试异常',
-      detail: msg,
-    });
-  } finally {
-    busy.value = false;
-    void refreshActiveConnections();
-  }
-}
-
-async function handleDeleteProfile(profile: ConnectionProfile) {
-  try {
-    await deleteConnection(profile.id);
-    connections.value = await listConnections();
-    const fallbackId = connections.value[0]?.id ?? '';
-    if (selectedProfileId.value === profile.id) {
-      selectedProfileId.value = fallbackId;
-      selectedDbName.value = '';
-    }
-    for (const tab of tabs.value) {
-      if (tab.profileId === profile.id) {
-        tab.profileId = fallbackId;
-        tab.dbName = '';
-      }
-    }
-    setStatus(`已删除数据源: ${profile.name}`);
-  } catch (err) {
-    setStatus(`删除数据源失败: ${String(err)}`, true);
-  }
-}
-
-async function handleInitDemoSqlite(targetProjectId?: string) {
-  busy.value = true;
-  try {
-    const pid = targetProjectId || activeProjectId.value;
-    const demo = await createDemoSqliteConnection(pid);
-    connections.value = await listConnections();
-    expandedProjects[pid] = true;
-    selectedProfileId.value = demo.id;
-    if (activeTab.value) {
-      activeTab.value.profileId = demo.id;
-    }
-    await loadDatabasesForProfile(demo, true);
-    setStatus(`示例 SQLite 数据库已就绪: ${demo.name}`);
-  } catch (err) {
-    setStatus(`初始化示例库失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleSubmitPassword(profileId: string, password: string) {
-  busy.value = true;
-  setConnHealth(profileId, 'testing', '正在验证密码...');
-  try {
-    const ping = await testConnection(profileId, password);
-    if (!ping.success) {
-      setConnHealth(profileId, 'error', ping.message, ping.latencyMs);
-      setStatus(`认证失败: ${ping.message}`, true);
-      return;
-    }
-    setConnHealth(profileId, 'ok', ping.serverVersion || ping.message, ping.latencyMs);
-    activeModal.value = 'none';
-    setStatus(`认证成功 (${ping.latencyMs}ms)`);
-    if (pendingAfterPassword.value) {
-      const fn = pendingAfterPassword.value;
-      pendingAfterPassword.value = null;
-      await fn();
-    }
-  } catch (err) {
-    const msg = String(err);
-    setConnHealth(profileId, 'error', msg);
-    setStatus(`密码认证失败: ${msg}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleImportDbeaverPath(path: string, includePasswords: boolean) {
-  busy.value = true;
-  try {
-    const imported = await importDbeaverPath(path, includePasswords, activeProjectId.value);
-    connections.value = await listConnections();
-    setStatus(`已从 DBeaver 导入 ${imported.length} 个数据源到「${activeProject.value?.name ?? '当前项目'}」`);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'DBeaver 导入',
-      level: 'success',
-      summary: `成功导入 ${imported.length} 个数据源`,
-      detail: path,
-    });
-    activeModal.value = 'none';
-  } catch (err) {
-    const msg = String(err);
-    setStatus(`导入 DBeaver 路径失败: ${msg}`, true);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'DBeaver 导入',
-      level: 'error',
-      summary: '导入 DBeaver 路径失败',
-      detail: msg,
-    });
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleImportDbeaverText(text: string) {
-  busy.value = true;
-  try {
-    const imported = await importDbeaverText(text, activeProjectId.value);
-    connections.value = await listConnections();
-    setStatus(`已从 DBeaver 配置解析导入 ${imported.length} 个数据源`);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'DBeaver 导入',
-      level: 'success',
-      summary: `成功解析并导入 ${imported.length} 个数据源`,
-    });
-    activeModal.value = 'none';
-  } catch (err) {
-    const msg = String(err);
-    setStatus(`解析 DBeaver 配置失败: ${msg}`, true);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'DBeaver 导入',
-      level: 'error',
-      summary: '解析 DBeaver 配置失败',
-      detail: msg,
-    });
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleExportDbeaverJson() {
-  busy.value = true;
-  try {
-    exportedJson.value = await exportDbeaverJson();
-    setStatus('已生成 DBeaver 兼容 data-sources.json（不含明文密码）');
-  } catch (err) {
-    setStatus(`导出 DBeaver JSON 失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleExportDbeaverDbp(
-  includePasswords = true,
-  profileIds?: string[],
-  defaultName = 'pacer-dbeaver-export.dbp',
-) {
-  busy.value = true;
-  try {
-    const savePath = await pickSaveDbeaverDbpPath(defaultName);
-    if (!savePath) return;
-    const res = await exportDbeaverDbp(savePath, includePasswords, profileIds);
-    const pwdTip = res.includedPasswords ? '含 AES 加密账号密码' : '不含密码';
-    setStatus(`已导出 ${res.count} 个数据源到 DBeaver 项目包 (${pwdTip}) -> ${res.path}`);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'DBeaver 导出',
-      level: 'success',
-      summary: `已导出 ${res.count} 个数据源 (${pwdTip})`,
-      detail: res.path,
-    });
-  } catch (err) {
-    setStatus(`导出 DBeaver 项目包失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleExportDbeaverFolder(includePasswords = true, profileIds?: string[]) {
-  busy.value = true;
-  try {
-    const dirPath = await pickExportFolderPath();
-    if (!dirPath) return;
-    const res = await exportDbeaverFolder(dirPath, includePasswords, profileIds);
-    const pwdTip = res.includedPasswords ? '含加密凭证文件 credentials-config.json' : '仅连接结构';
-    setStatus(`已导出 ${res.count} 个数据源至目录 (${pwdTip}) -> ${res.path}`);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'DBeaver 目录导出',
-      level: 'success',
-      summary: `已导出 ${res.count} 个数据源 (${res.files.length} 个文件)`,
-      detail: res.files.join('\n'),
-    });
-  } catch (err) {
-    setStatus(`导出 DBeaver 目录失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleExportConnectionsXlsx(
-  includePasswords = false,
-  profileIds?: string[],
-  defaultName = 'pacer-connections-accounts.xlsx',
-) {
-  busy.value = true;
-  try {
-    const savePath = await pickSaveXlsxPath(defaultName);
-    if (!savePath) return;
-    const res = await exportConnectionsXlsx(savePath, includePasswords, profileIds);
-    setStatus(`已导出 ${res.count} 条数据源账号到 Excel (.xlsx) -> ${res.path}`);
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: 'Excel 账号导出',
-      level: 'success',
-      summary: `已导出 ${res.count} 条数据源账号到 Excel`,
-      detail: res.path,
-    });
-  } catch (err) {
-    setStatus(`导出 Excel (.xlsx) 失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleExportSingleProfileToDbeaver(profile: ConnectionProfile) {
-  const safe = profile.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
-  await handleExportDbeaverDbp(true, [profile.id], `${safe || 'connection'}.dbp`);
-}
-
-async function handleExportProjectToDbeaver(project: WorkspaceProject) {
-  const ids = connectionsInProjectById(project.id).map((c) => c.id);
-  if (ids.length === 0) {
-    setStatus(`项目「${project.name}」暂无数据源可导出`, true);
-    return;
-  }
-  const safe = project.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
-  await handleExportDbeaverDbp(true, ids, `${safe || 'project'}-dbeaver.dbp`);
-}
-
-async function handleExportPacerBundle(
-  includePasswords = true,
-  passphrase = '',
-  profileIds?: string[],
-  defaultName = 'pacer-connections.pacer-conn',
-) {
-  busy.value = true;
-  try {
-    const savePath = await pickSavePacerBundlePath(defaultName);
-    if (!savePath) return;
-    const res = await exportPacerBundle(savePath, includePasswords, passphrase, profileIds);
-    const encTip = passphrase.trim()
-      ? '已口令加密'
-      : res.includedPasswords
-        ? '含用户名与密码，跨机导入即可直接使用'
-        : '不含密码';
-    const msg = `已导出 ${res.count} 个连接到 Pacer 跨机连接包（${encTip}）-> ${res.path}`;
-    setStatus(msg);
-    showToast(`已导出 ${res.count} 个连接到跨机连接包（${encTip}）`, 'info');
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: '跨机连接包导出',
-      level: 'success',
-      summary: `已导出 ${res.count} 个数据源 (${encTip})`,
-      detail: res.path,
-    });
-  } catch (err) {
-    const msg = `导出 Pacer 连接包失败: ${String(err)}`;
-    setStatus(msg, true);
-    showToast(msg, 'error');
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleImportPacerBundle(
-  path: string,
-  passphrase = '',
-  mergeMode: 'merge' | 'replace' = 'merge',
-) {
-  busy.value = true;
-  try {
-    const res = await importPacerBundle(path, passphrase, mergeMode);
-    await refreshProjectsAndConnections();
-    if (!selectedProfileId.value && connections.value.length > 0) {
-      selectedProfileId.value = connections.value[0].id;
-      if (activeTab.value && !activeTab.value.profileId) {
-        activeTab.value.profileId = connections.value[0].id;
-      }
-    }
-    const msg = `已导入 Pacer 连接包：新增 ${res.importedConnections} 个、更新 ${res.updatedConnections} 个连接，恢复 ${res.importedCredentials} 条账号密码，现可直接连接使用`;
-    setStatus(msg);
-    showToast(msg, 'info');
-    pushProjectLog({
-      projectId: activeProjectId.value,
-      profileName: '跨机连接包导入',
-      level: 'success',
-      summary: msg,
-      detail: res.warnings.length > 0 ? res.warnings.join('\n') : path,
-    });
-    activeModal.value = 'none';
-  } catch (err) {
-    const raw = String(err);
-    const msg = raw.includes('PASSPHRASE_REQUIRED')
-      ? '该连接包已加密，请输入导出时设置的传输加密口令后再导入'
-      : `导入 Pacer 连接包失败: ${raw}`;
-    setStatus(msg, true);
-    showToast(msg, 'error');
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleExportSingleProfileToPacerBundle(profile: ConnectionProfile) {
-  const safe = profile.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
-  await handleExportPacerBundle(true, '', [profile.id], `${safe || 'connection'}.pacer-conn`);
-}
-
-async function handleExportProjectToPacerBundle(project: WorkspaceProject) {
-  const ids = connectionsInProjectById(project.id).map((c) => c.id);
-  if (ids.length === 0) {
-    setStatus(`项目「${project.name}」暂无数据源可导出`, true);
-    return;
-  }
-  const safe = project.name.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
-  await handleExportPacerBundle(true, '', ids, `${safe || 'project'}.pacer-conn`);
-}
-
-// ==================== Table Actions ====================
-
-async function ensureTableColumns(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-): Promise<ColumnMeta[]> {
-  const cKey = `${profile.id}:${dbName}:${tableName}`;
-  if (!columnsByKey[cKey]) {
-    await loadTableMetadata(profile, dbName, tableName);
-  }
-  return columnsByKey[cKey] ?? [];
-}
-
-function insertGeneratedSqlSnippet(profile: ConnectionProfile, dbName: string, snippet: string) {
-  if (editorCollapsed.value) {
+// ==================== Project, Connection Tree & Table Operations (Extracted Composable) ====================
+const {
+  setConnHealth,
+  handleModalTestResult,
+  connHealthTooltip,
+  looksLikeConnectionFailure,
+  refreshProjectsAndConnections,
+  selectProject,
+  toggleProjectNode,
+  collapseAllDatabaseTree,
+  openProjectModal,
+  handleSaveProject,
+  handleDeleteProject,
+  handleMoveProfileProject,
+  loadDatabasesForProfile,
+  loadTablesForDb,
+  matchTableMetaInList,
+  ensureDbTablesMeta,
+  findTableMetaInDb,
+  isCachedView,
+  connectionsInProjectById,
+  syncActiveProjectForProfile,
+  applyTabDatabaseBinding,
+  refreshActiveConnections,
+  handleDisconnectProfile,
+  handleRedisPrefixAction,
+  confirmRedisPrefixExpire,
+  toggleProfileNode,
+  toggleDatabaseNode,
+  loadTableMetadata,
+  toggleTableNode,
+  selectTableNode,
+  refreshTransactionStatus,
+  handleProfileSelectChange,
+  handleDbSelectChange,
+  handleSaveConnection,
+  handleTestProfile,
+  handleDeleteProfile,
+  handleInitDemoSqlite,
+  handleSubmitPassword,
+  handleImportDbeaverPath,
+  handleImportDbeaverText,
+  handleExportDbeaverJson,
+  handleExportDbeaverDbp,
+  handleExportDbeaverFolder,
+  handleExportConnectionsXlsx,
+  handleExportSingleProfileToDbeaver,
+  handleExportProjectToDbeaver,
+  handleExportPacerBundle,
+  handleImportPacerBundle,
+  handleExportSingleProfileToPacerBundle,
+  handleExportProjectToPacerBundle,
+  ensureTableColumns,
+  insertGeneratedSqlSnippet,
+  handleQueryTop100,
+  handleCountTable,
+  handleViewDdl,
+  handleGenSelect,
+  handleGenInsert,
+  handleGenUpdate,
+  handleCopyTableColumns,
+  handleRefreshProfile,
+  handleRefreshDatabase,
+  handleRefreshTable,
+  handleDuplicateProfile,
+  handleNewConsoleForDb,
+  handleOpenCreateDatabase,
+  resolveTargetDbContext,
+  handleOpenCreateTable,
+  handleOpenCreateView,
+  openCreateTableFromToolbar,
+  handleExportDbDdl,
+  handleOpenImportTableData,
+  handleOpenGenEntityCode,
+  handleGenMockData,
+  handleOpenRenameTable,
+  handleTruncateTable,
+  handleDropTable,
+  handleRunToolStatements,
+  handleSendToolSqlToEditor,
+  toggleFavorite,
+  handleTestAllConnections,
+  resolveActiveDbTarget,
+  handleOpenObjectSearch,
+  handleOpenSchemaDiff,
+  handleOpenAlterTable,
+  runSimpleCollect,
+  handleOpenRedisNewKey,
+  handleOpenRedisEditKey,
+  handleDumpSql,
+  handleRunLocalSqlFile,
+  handleExportFullQuery,
+  handleOpenServerMonitor,
+  handleKillServerSession,
+  handleOpenErDiagram,
+  handleRunAdvancedStatements,
+  handleSendAdvancedSqlToEditor,
+  handleJumpQueryFromTool,
+  handleJumpStructureFromTool,
+} = useConnectionTreeActions({
+  t,
+  projects,
+  activeProjectId,
+  activeProject,
+  expandedProjects,
+  connections,
+  activeConnectedIds,
+  selectedProfileId,
+  selectedDbName,
+  activeTab,
+  tabs,
+  activeProfile,
+  rawDatabasesByProfile,
+  databasesByProfile,
+  tablesByKey,
+  columnsByKey,
+  indexesByKey,
+  foreignKeysByKey,
+  routinesByKey,
+  expandedProfiles,
+  expandedDatabases,
+  expandedTables,
+  txStatusByProfile,
+  txStatusBySession,
+  inspectedTable,
+  rightTool,
+  openMenu,
+  busy,
+  queryExecuting,
+  editorCollapsed,
+  activeModal,
+  editingProject,
+  editingProfile,
+  passwordProfile,
+  pendingAfterPassword,
+  dangerContext,
+  pendingDangerAction,
+  exportedJson,
+  activeToolModal,
+  toolTableContext,
+  toolDbContext,
+  advancedModalKind,
+  advancedInitialProfileId,
+  advancedInitialDbName,
+  advancedInitialTableName,
+  serverMonitorVisible,
+  serverMonitorProfile,
+  erDiagramVisible,
+  erDiagramProfile,
+  erDiagramDbName,
+  favorites,
+  batchTesting,
+  mountedDir,
+  workspaceEntries,
+  ddlText,
+  ddlTitle,
+  maxRowsLimit,
+  redisWorkspaceMode,
+  redisNewKeyTrigger,
+  redisExpireModal,
+  pacerSession,
+  pacerClientPrefs,
+  engineKeyOf,
+  isRedisProfile,
+  setBoundedCacheEntry,
+  hydrateSchemaCacheForProfile,
+  schedulePersistSchemaCache,
+  getFileDbBinding,
+  saveFileDbBinding,
+  resolveValidProfileId,
+  getEffectiveSessionId,
+  getTxStatusKey,
+  syncTxHoldClock,
+  setStatus,
+  showToast,
+  appendLog,
+  pushProjectLog,
+  loadDirectory: (d, o) => loadDirectory(d, o),
+  openServiceTab,
+  setEditorCollapsed,
+  createNewConsoleTab: (sql, pid, db, title) => createNewConsoleTab(sql, pid, db, title),
+  insertEditorText: (txt) => editorRef.value?.insertText(txt),
+  openConnectionModal: (p) => openConnectionModal(p),
+  openRedisKeyInVisual,
+  executeStatementsBatch: (s, l, p, db, hint) => executeStatementsBatch(s, l, p, db, hint),
+  runStatementsWithGuard: (s, l, p, db, f) => runStatementsWithGuard(s, l, p, db, f),
+  copyText: (txt) => copyText(txt),
+  startQueryTimer: () => startQueryTimer(),
+  stopQueryTimer: () => stopQueryTimer(),
+  refreshHistory: () => refreshHistory(),
+  onOpenDockedErDiagram: (profile, dbName) => {
+    if (workspaceTabs.presentationMode.value !== 'docked') return false;
+    workspaceTabs.openStudioTab({ kind: 'er-diagram', profileId: profile.id, dbName });
     setEditorCollapsed(false);
-  }
-  if (!activeTab.value) {
-    createNewConsoleTab(snippet, profile.id, dbName);
-  } else {
-    editorRef.value?.insertText(snippet);
-  }
-}
-
-async function handleQueryTop100(profile: ConnectionProfile, dbName: string, tableName: string) {
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  selectedDbName.value = dbName;
-  if (activeTab.value && !activeTab.value.path) {
-    activeTab.value.profileId = profile.id;
-    activeTab.value.dbName = dbName;
-  }
-  if (isRedisProfile(profile)) {
-    openRedisKeyInVisual(profile, dbName, tableName);
-    return;
-  }
-  const engineKey = engineKeyOf(profile);
-  const pageSize = maxRowsLimit.value ?? 100;
-  const sql = `${buildTablePageQuerySql({
-    dbName,
-    tableName,
-    engineKey,
-    limit: pageSize,
-    offset: 0,
-  })};`;
-  await executeStatementsBatch([sql], `${tableName} (前${pageSize}行)`, profile, dbName, tableName);
-}
-
-async function handleCountTable(profile: ConnectionProfile, dbName: string, tableName: string) {
-  syncActiveProjectForProfile(profile);
-  if (isRedisProfile(profile)) {
-    const tbl = (tablesByKey[`${profile.id}:${dbName}`] ?? []).find((t) => t.name === tableName);
-    const cmd = buildRedisCountCommand(tableName, tbl?.tableType);
-    await executeStatementsBatch([cmd], `${tableName} (长度统计)`, profile, dbName);
-    return;
-  }
-  const engineKey = engineKeyOf(profile);
-  const quotedTable = quoteIdentifier(tableName, engineKey);
-  const sql = `SELECT COUNT(*) AS total_rows FROM ${quotedTable};`;
-  await executeStatementsBatch([sql], `${tableName} (行数统计)`, profile, dbName, tableName);
-}
-
-async function handleViewDdl(profile: ConnectionProfile, dbName: string, tableName: string) {
-  busy.value = true;
-  try {
-    const ddl = await getTableDdl(profile.id, dbName, tableName);
-    ddlText.value = ddl;
-    ddlTitle.value = `${profile.name} · ${dbName}.${tableName}`;
-    openServiceTab('ddl');
-    setStatus(
-      isRedisProfile(profile) ? `已加载 Redis Key 详情: ${tableName}` : `已加载表 DDL: ${tableName}`,
-    );
-  } catch (err) {
-    setStatus(`获取详情失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleGenSelect(profile: ConnectionProfile, dbName: string, tableName: string) {
-  if (isRedisProfile(profile)) {
-    const tbl = (tablesByKey[`${profile.id}:${dbName}`] ?? []).find((t) => t.name === tableName);
-    const limit = maxRowsLimit.value ?? 100;
-    const cmd = `${buildRedisInspectCommand(tableName, tbl?.tableType, limit)}\n`;
-    insertGeneratedSqlSnippet(profile, dbName, cmd);
-    setStatus(`已生成 Redis Key ${tableName} 查询命令到编辑器`);
-    return;
-  }
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  const engineKey = engineKeyOf(profile);
-  const quotedTable = quoteIdentifier(tableName, engineKey);
-  const colList =
-    cols.length > 0 ? cols.map((c) => `  ${quoteIdentifier(c.name, engineKey)}`).join(',\n') : '  *';
-  const snippet = `SELECT\n${colList}\nFROM ${quotedTable}\nLIMIT 100;\n`;
-  insertGeneratedSqlSnippet(profile, dbName, snippet);
-  setStatus(`已生成 ${tableName} 查询语句到编辑器`);
-}
-
-async function handleGenInsert(profile: ConnectionProfile, dbName: string, tableName: string) {
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  const engineKey = engineKeyOf(profile);
-  const quotedTable = quoteIdentifier(tableName, engineKey);
-  const targetCols = cols.length > 0 ? cols.map((c) => c.name) : ['col1', 'col2'];
-  const qCols = targetCols.map((c) => `  ${quoteIdentifier(c, engineKey)}`);
-  const qVals =
-    cols.length > 0
-      ? cols.map((c) => `  :${c.name} /* ${c.dataType} */`)
-      : ['  :val1', '  :val2'];
-  const snippet = `INSERT INTO ${quotedTable} (\n${qCols.join(',\n')}\n) VALUES (\n${qVals.join(',\n')}\n);\n`;
-  insertGeneratedSqlSnippet(profile, dbName, snippet);
-  setStatus(`已生成 ${tableName} INSERT 模板（支持参数绑定执行）`);
-}
-
-async function handleGenUpdate(profile: ConnectionProfile, dbName: string, tableName: string) {
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  const engineKey = engineKeyOf(profile);
-  const quotedTable = quoteIdentifier(tableName, engineKey);
-  const pks = cols.filter((c) => c.isPrimaryKey);
-  const nonPks = cols.filter((c) => !c.isPrimaryKey);
-  const setTargets = nonPks.length > 0 ? nonPks.slice(0, 6) : cols.slice(0, 4);
-  const setLines =
-    setTargets.length > 0
-      ? setTargets.map((c) => `  ${quoteIdentifier(c.name, engineKey)} = :${c.name}`)
-      : ['  col1 = :val1'];
-  const whereClause =
-    pks.length > 0
-      ? pks.map((pk) => `${quoteIdentifier(pk.name, engineKey)} = :${pk.name}`).join(' AND ')
-      : cols[0]
-        ? `${quoteIdentifier(cols[0].name, engineKey)} = :${cols[0].name}`
-        : 'id = :id';
-  const snippet = `UPDATE ${quotedTable}\nSET\n${setLines.join(',\n')}\nWHERE ${whereClause};\n`;
-  insertGeneratedSqlSnippet(profile, dbName, snippet);
-  setStatus(`已生成 ${tableName} UPDATE 安全模板`);
-}
-
-async function handleCopyTableColumns(profile: ConnectionProfile, dbName: string, tableName: string) {
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  if (cols.length === 0) {
-    setStatus(`未读取到表 ${tableName} 的字段列表`, true);
-    return;
-  }
-  const text = cols.map((c) => c.name).join(', ');
-  await copyText(text);
-  setStatus(`已复制 ${tableName} 全部 ${cols.length} 个列名到剪贴板`);
-}
-
-async function handleRefreshProfile(profile: ConnectionProfile) {
-  await loadDatabasesForProfile(profile, false);
-  setStatus(`已刷新数据源「${profile.name}」的数据库列表`);
-}
-
-async function handleRefreshDatabase(profile: ConnectionProfile, dbName: string) {
-  await loadTablesForDb(profile, dbName);
-  setStatus(`已刷新 ${profile.name} / ${dbName} 表列表`);
-}
-
-async function handleRefreshTable(profile: ConnectionProfile, dbName: string, tableName: string) {
-  await loadTableMetadata(profile, dbName, tableName);
-  setStatus(`已刷新表 ${tableName} 字段与索引元数据`);
-}
-
-function handleDuplicateProfile(profile: ConnectionProfile) {
-  const cloned: ConnectionProfile = {
-    ...profile,
-    id: '',
-    name: `${profile.name} (副本)`,
-  };
-  openConnectionModal(cloned);
-}
-
-function handleNewConsoleForDb(profile: ConnectionProfile, dbName: string) {
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  selectedDbName.value = dbName;
-  if (isRedisProfile(profile)) {
-    redisWorkspaceMode.value = 'console';
-  }
-  const seed = isRedisProfile(profile)
-    ? `-- Redis 命令控制台: ${profile.name} (${dbName})\n-- 常用命令: PING | INFO keyspace | SCAN 0 COUNT 50 | GET key | HGETALL key | LRANGE key 0 99 | ZRANGE key 0 99 WITHSCORES\nSCAN 0 COUNT 50\n`
-    : '';
-  createNewConsoleTab(seed, profile.id, dbName);
-  setStatus(`已新建查询控制台 -> ${profile.name} / ${dbName}`);
-}
-
-// ==================== High-Frequency Table Productivity Handlers ====================
-
-function handleOpenCreateDatabase(profile: ConnectionProfile) {
-  if (isRedisProfile(profile)) {
-    const msg = 'Redis 为固定逻辑库（db0-db15），无需新建数据库';
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  const rawType = typeof profile.dbType === 'string' ? profile.dbType : Object.values(profile.dbType)[0] ?? '';
-  if (rawType.toLowerCase().includes('sqlite')) {
-    const msg = 'SQLite 为单文件数据库，请通过右键「新建数据源实例...」创建新库文件';
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  toolDbContext.value = {
-    profileId: profile.id,
-    profileName: profile.name,
-    profileEnv: profile.env,
-    engineKey: engineKeyOf(profile),
-    dbName: '',
-  };
-  activeToolModal.value = 'create-database';
-}
-
-async function resolveTargetDbContext(
-  profile: ConnectionProfile,
-  dbName: string,
-): Promise<string | null> {
-  if (!databasesByProfile[profile.id]) {
-    await loadDatabasesForProfile(profile, false);
-  }
-  const availableDbs = (databasesByProfile[profile.id] ?? []).map((d) => d.name);
-  const targetDb =
-    dbName ||
-    (selectedDbName.value && availableDbs.includes(selectedDbName.value)
-      ? selectedDbName.value
-      : availableDbs[0] || '');
-  if (!targetDb) {
-    const msg = '当前实例暂无可用数据库，请先右键「新建数据库 / Schema」';
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return null;
-  }
-  selectedDbName.value = targetDb;
-  toolDbContext.value = {
-    profileId: profile.id,
-    profileName: profile.name,
-    profileEnv: profile.env,
-    engineKey: engineKeyOf(profile),
-    dbName: targetDb,
-    availableDatabases: availableDbs,
-  };
-  return targetDb;
-}
-
-async function handleOpenCreateTable(profile: ConnectionProfile, dbName: string) {
-  if (isRedisProfile(profile)) {
-    setStatus('Redis 为键值数据库，请在控制台直接执行 SET / HSET / LPUSH / ZADD 创建键值', true);
-    return;
-  }
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  const resolved = await resolveTargetDbContext(profile, dbName);
-  if (!resolved) return;
-  activeToolModal.value = 'create-table';
-}
-
-async function handleOpenCreateView(profile: ConnectionProfile, dbName: string) {
-  if (isRedisProfile(profile)) {
-    setStatus('Redis 不支持视图对象', true);
-    return;
-  }
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  const resolved = await resolveTargetDbContext(profile, dbName);
-  if (!resolved) return;
-  activeToolModal.value = 'create-view';
-}
-
-function openCreateTableFromToolbar() {
-  const prof = activeProfile.value ?? connections.value[0];
-  if (!prof) {
-    setStatus('请先创建并连接数据源，再使用可视化新建数据表', true);
-    return;
-  }
-  const dbName = activeTab.value?.dbName || selectedDbName.value || databasesByProfile[prof.id]?.[0]?.name || '';
-  if (!dbName) {
-    setStatus('请先选择一个目标数据库，再使用可视化新建数据表', true);
-    return;
-  }
-  handleOpenCreateTable(prof, dbName);
-}
-
-async function handleExportDbDdl(profile: ConnectionProfile, dbName: string) {
-  if (isRedisProfile(profile)) {
-    setStatus('Redis 不使用建表 DDL，可点击任意 Key 查看详细信息模板');
-    return;
-  }
-  busy.value = true;
-  try {
-    let tables = tablesByKey[`${profile.id}:${dbName}`];
-    if (!tables || tables.length === 0) {
-      tables = await listTables(profile.id, dbName);
-      tablesByKey[`${profile.id}:${dbName}`] = tables;
-    }
-    if (tables.length === 0) {
-      setStatus(`数据库 ${dbName} 暂无可导出的表`, true);
-      return;
-    }
-    const parts: string[] = [
-      `-- Pacer 全量建表 DDL 导出`,
-      `-- 数据源: ${profile.name} (${engineKeyOf(profile)})`,
-      `-- 数据库: ${dbName}`,
-      `-- 表数量: ${tables.length}`,
-      `-- 导出时间: ${new Date().toLocaleString()}`,
-      '',
-    ];
-    for (const tbl of tables) {
-      parts.push(`-- ----------------------------`);
-      parts.push(`-- Table structure for ${tbl.name}`);
-      parts.push(`-- ----------------------------`);
-      try {
-        const ddl = await getTableDdl(profile.id, dbName, tbl.name);
-        const trimmed = ddl.trim();
-        parts.push(trimmed.endsWith(';') ? trimmed : `${trimmed};`);
-      } catch (err) {
-        parts.push(`-- [跳过 ${tbl.name}] 获取 DDL 失败: ${String(err)}`);
-      }
-      parts.push('');
-    }
-    createNewConsoleTab(parts.join('\n'), profile.id, dbName);
-    if (activeTab.value) {
-      activeTab.value.title = `${dbName}_ddl.sql`;
-    }
-    setStatus(`已导出 ${dbName} 共 ${tables.length} 张表的建表 DDL 到新标签页`);
-  } catch (err) {
-    setStatus(`导出全库 DDL 失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleOpenImportTableData(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-) {
-  const meta = await findTableMetaInDb(profile, dbName, tableName);
-  if (isViewTableType(meta?.tableType)) {
-    const msg = `「${tableName}」是数据库视图，不能导入或修改数据！`;
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  toolTableContext.value = {
-    profileId: profile.id,
-    profileName: profile.name,
-    profileEnv: profile.env,
-    engineKey: engineKeyOf(profile),
-    dbName,
-    tableName,
-    columns: cols,
-  };
-  activeToolModal.value = 'import-data';
-}
-
-async function handleOpenGenEntityCode(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-) {
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  toolTableContext.value = {
-    profileId: profile.id,
-    profileName: profile.name,
-    profileEnv: profile.env,
-    engineKey: engineKeyOf(profile),
-    dbName,
-    tableName,
-    columns: cols,
-  };
-  activeToolModal.value = 'codegen';
-}
-
-async function handleGenMockData(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-) {
-  const meta = await findTableMetaInDb(profile, dbName, tableName);
-  if (isViewTableType(meta?.tableType)) {
-    const msg = `「${tableName}」是数据库视图，不能生成写入数据的 INSERT 语句！`;
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  const cols = await ensureTableColumns(profile, dbName, tableName);
-  if (cols.length === 0) {
-    setStatus(`未能读取 ${tableName} 的字段定义，请先刷新元数据`, true);
-    return;
-  }
-  const sql = generateMockInsertSql(tableName, dbName, cols, engineKeyOf(profile), 10);
-  insertGeneratedSqlSnippet(profile, dbName, `${sql}\n`);
-  setStatus(`已生成 ${tableName} 10 行 Mock INSERT 数据到编辑器`);
-}
-
-async function handleOpenRenameTable(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-) {
-  if (!isRedisProfile(profile) && isCachedView(profile.id, dbName, tableName)) {
-    const msg = `「${tableName}」是数据库视图，请通过视图 DDL 修改定义！`;
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  toolTableContext.value = {
-    profileId: profile.id,
-    profileName: profile.name,
-    profileEnv: profile.env,
-    engineKey: engineKeyOf(profile),
-    dbName,
-    tableName,
-    columns: columnsByKey[`${profile.id}:${dbName}:${tableName}`] ?? [],
-  };
-  activeToolModal.value = 'rename-table';
-}
-
-async function handleTruncateTable(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-) {
-  const meta = await findTableMetaInDb(profile, dbName, tableName);
-  if (isViewTableType(meta?.tableType)) {
-    const msg = `「${tableName}」是数据库视图，不能执行 TRUNCATE 清空操作！`;
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  const sql = buildTruncateTableSql(dbName, tableName, engineKeyOf(profile));
-  await runStatementsWithGuard([sql], `清空 ${tableName}`, profile, dbName, true);
-}
-
-async function handleDropTable(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableName: string,
-) {
-  const meta = isRedisProfile(profile) ? undefined : await findTableMetaInDb(profile, dbName, tableName);
-  const isView = isViewTableType(meta?.tableType);
-  const isMatView = (meta?.tableType ?? '').toUpperCase().includes('MATERIALIZED');
-  const sql = isView
-    ? buildDropViewSql(dbName, tableName, engineKeyOf(profile), isMatView)
-    : buildDropTableSql(dbName, tableName, engineKeyOf(profile));
-  const label = isRedisProfile(profile)
-    ? `删除 Key ${tableName}`
-    : isView
-      ? `删除视图 ${tableName}`
-      : `删除表 ${tableName}`;
-  await runStatementsWithGuard([sql], label, profile, dbName, true);
-}
-
-async function handleRunToolStatements(
-  statements: string[],
-  label: string,
-  profileId: string,
-  dbName: string,
-  refreshDb = false,
-  refreshProfile = false,
-) {
-  activeToolModal.value = 'none';
-  const prof = connections.value.find((c) => c.id === profileId);
-  if (!prof) {
-    setStatus('未找到目标数据源连接', true);
-    return;
-  }
-  await runStatementsWithGuard(statements, label, prof, dbName, true);
-  if (refreshProfile) {
-    await loadDatabasesForProfile(prof, false);
-  } else if (refreshDb && dbName) {
-    await loadTablesForDb(prof, dbName);
-  }
-}
-
-function handleSendToolSqlToEditor(sql: string, profileId?: string, dbName?: string) {
-  activeToolModal.value = 'none';
-  const prof = profileId ? connections.value.find((c) => c.id === profileId) : activeProfile.value;
-  if (prof && dbName) {
-    insertGeneratedSqlSnippet(prof, dbName, `${sql}\n`);
-  } else if (activeTab.value) {
-    editorRef.value?.insertText(`${sql}\n`);
-  } else {
-    createNewConsoleTab(`${sql}\n`, profileId, dbName);
-  }
-  setStatus('已将生成的语句写入控制台编辑器');
-}
-
-// ==================== v0.9.6 High-Frequency Utilities ====================
-
-function toggleFavorite(profile: ConnectionProfile, dbName: string, tableName: string) {
-  const idx = favorites.value.findIndex(
-    (f) => f.profileId === profile.id && f.dbName === dbName && f.tableName === tableName,
-  );
-  if (idx >= 0) {
-    favorites.value.splice(idx, 1);
-    setStatus(`已从常用收藏移除: ${dbName}.${tableName}`);
-  } else {
-    favorites.value.unshift({
-      profileId: profile.id,
-      dbName,
-      tableName,
-      isRedis: isRedisProfile(profile),
-    });
-    if (favorites.value.length > 60) {
-      favorites.value.length = 60;
-    }
-    setStatus(`已收藏常用对象: ${dbName}.${tableName}`);
-  }
-  try {
-    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites.value));
-  } catch {
-    // non-fatal
-  }
-}
-
-async function handleTestAllConnections() {
-  if (batchTesting.value) return;
-  const projectConns = connectionsInProjectById(activeProjectId.value);
-  const targets = projectConns.length > 0 ? projectConns : connections.value;
-  if (targets.length === 0) {
-    setStatus('当前项目暂无可测试的数据源连接', true);
-    return;
-  }
-  batchTesting.value = true;
-  let okCount = 0;
-  let errCount = 0;
-  try {
-    for (const c of targets) {
-      setConnHealth(c.id, 'testing', '正在批量检测...');
-    }
-    const batchSize = 4;
-    for (let i = 0; i < targets.length; i += batchSize) {
-      const slice = targets.slice(i, i + batchSize);
-      await Promise.all(
-        slice.map(async (prof) => {
-          try {
-            const ping = await testConnection(prof.id);
-            if (ping.success) {
-              okCount += 1;
-              setConnHealth(prof.id, 'ok', ping.serverVersion || ping.message, ping.latencyMs);
-            } else {
-              errCount += 1;
-              setConnHealth(prof.id, 'error', ping.message, ping.latencyMs);
-            }
-          } catch (err) {
-            errCount += 1;
-            setConnHealth(prof.id, 'error', String(err));
-          }
-        }),
-      );
-    }
-    setStatus(`批量测活完成：${okCount} 个连接正常，${errCount} 个异常`, errCount > 0 && okCount === 0);
-  } finally {
-    batchTesting.value = false;
-  }
-}
-
-function resolveActiveDbTarget(
-  explicitProfile?: ConnectionProfile | null,
-  explicitDb?: string,
-): { profile: ConnectionProfile; dbName: string } | null {
-  const prof = explicitProfile ?? activeProfile.value ?? connections.value[0];
-  if (!prof) {
-    setStatus('请先创建或选择一个数据源连接', true);
-    return null;
-  }
-  const dbName =
-    explicitDb ||
-    (prof.id === activeTab.value?.profileId ? activeTab.value?.dbName : '') ||
-    (prof.id === selectedProfileId.value ? selectedDbName.value : '') ||
-    databasesByProfile[prof.id]?.[0]?.name ||
-    (isRedisProfile(prof) ? 'db0' : '');
-  return { profile: prof, dbName };
-}
-
-function handleOpenObjectSearch(profile?: ConnectionProfile, dbName?: string) {
-  const target = resolveActiveDbTarget(profile, dbName);
-  advancedInitialProfileId.value = target?.profile.id ?? connections.value[0]?.id ?? '';
-  advancedInitialDbName.value = target?.dbName ?? '';
-  advancedInitialTableName.value = '';
-  advancedModalKind.value = 'object-search';
-}
-
-function handleOpenSchemaDiff(
-  profile?: ConnectionProfile,
-  dbName?: string,
-  tableName?: string,
-) {
-  const target = resolveActiveDbTarget(profile, dbName);
-  advancedInitialProfileId.value = target?.profile.id ?? '';
-  advancedInitialDbName.value = target?.dbName ?? '';
-  advancedInitialTableName.value = tableName ?? inspectedTable.value?.tableName ?? '';
-  advancedModalKind.value = 'schema-diff';
-}
-
-function handleOpenAlterTable(profile: ConnectionProfile, dbName: string, tableName: string) {
-  if (isRedisProfile(profile)) {
-    void handleOpenRedisEditKey(profile, dbName, tableName);
-    return;
-  }
-  if (isCachedView(profile.id, dbName, tableName)) {
-    const msg = `「${tableName}」是数据库视图，不能修改表结构！`;
-    setStatus(msg, true);
-    showToast(msg, 'warn');
-    return;
-  }
-  syncActiveProjectForProfile(profile);
-  advancedInitialProfileId.value = profile.id;
-  advancedInitialDbName.value = dbName;
-  advancedInitialTableName.value = tableName;
-  advancedModalKind.value = 'alter-table';
-}
-
-async function runSimpleCollect(
-  profileId: string,
-  dbName: string,
-  sql: string,
-): Promise<Array<Record<string, unknown>>> {
-  const rows: Array<Record<string, unknown>> = [];
-  await executeSql(profileId, dbName, sql, 500, (chunk) => {
-    rows.push(...chunk.rows);
-  });
-  return rows;
-}
-
-function handleOpenRedisNewKey(profile: ConnectionProfile, dbName: string) {
-  syncActiveProjectForProfile(profile);
-  selectedProfileId.value = profile.id;
-  selectedDbName.value = dbName || 'db0';
-  if (activeTab.value && !activeTab.value.path) {
-    activeTab.value.profileId = profile.id;
-    activeTab.value.dbName = dbName || 'db0';
-  }
-  redisWorkspaceMode.value = 'visual';
-  redisNewKeyTrigger.value += 1;
-}
-
-async function handleOpenRedisEditKey(
-  profile: ConnectionProfile,
-  dbName: string,
-  keyName: string,
-) {
-  openRedisKeyInVisual(profile, dbName, keyName);
-}
-
-async function handleDumpSql(
-  profile: ConnectionProfile,
-  dbName: string,
-  tableNames: string[] | null,
-  includeData: boolean,
-) {
-  if (isRedisProfile(profile)) {
-    setStatus('Redis 不支持导出 SQL 转储文件，请在结果网格中导出 XLSX/JSON/CSV', true);
-    return;
-  }
-  const baseName =
-    tableNames && tableNames.length === 1
-      ? `${tableNames[0]}${includeData ? '_full' : '_schema'}.sql`
-      : `${dbName || profile.name}${includeData ? '_full' : '_schema'}.sql`;
-  const safeFileName = baseName.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
-  const savePath = await pickSaveSqlDumpPath(safeFileName);
-  if (!savePath) return;
-
-  busy.value = true;
-  try {
-    const res = await exportSqlDump({
-      profileId: profile.id,
-      dbName,
-      tableNames,
-      includeData,
-      maxRowsPerTable: 20000,
-      path: savePath,
-    });
-    const truncNote =
-      res.truncatedTables.length > 0
-        ? `（单表上限 20,000 行截断: ${res.truncatedTables.join(', ')}）`
-        : '';
-    setStatus(`SQL 转储完成：${res.tableCount} 张表，${res.rowCount} 行数据 -> ${res.path}${truncNote}`);
-    pushProjectLog({
-      projectId: profile.projectId,
-      profileId: profile.id,
-      profileName: profile.name,
-      dbName,
-      level: 'success',
-      summary: `已转储 SQL 文件 (${res.tableCount} 表, ${res.rowCount} 行)${truncNote}`,
-      detail: res.path,
-    });
-  } catch (err) {
-    setStatus(`转储 SQL 文件失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleRunLocalSqlFile(profile: ConnectionProfile, dbName: string) {
-  const path = await pickSqlScriptFile();
-  if (!path) return;
-  const fileName = path.split(/[\\/]/).pop() || path;
-  if (isRedisProfile(profile)) {
-    try {
-      const opened = await openTextFile(path);
-      const stmts = splitRedisCommands(opened.content.trim());
-      if (stmts.length === 0) {
-        setStatus('所选命令文件为空', true);
-        return;
-      }
-      await runStatementsWithGuard(stmts, `运行脚本 ${opened.name}`, profile, dbName, true);
-    } catch (err) {
-      setStatus(`读取或执行命令文件失败: ${String(err)}`, true);
-    }
-    return;
-  }
-
-  busy.value = true;
-  queryExecuting.value = true;
-  const queryId = startQueryTimer();
-  openServiceTab('output');
-  setStatus(`正在服务端流式执行脚本 ${fileName}...`);
-  pushProjectLog({
-    projectId: profile.projectId,
-    profileId: profile.id,
-    profileName: profile.name,
-    dbName: dbName || undefined,
-    level: 'sql',
-    summary: `开始流式执行 SQL 脚本: ${fileName}`,
-    detail: path,
-  });
-
-  try {
-    const res = await runSqlFileStream(
-      profile.id,
-      dbName || null,
-      path,
-      false,
-      (prog) => {
-        setStatus(
-          `正在执行 ${fileName}：已执行 ${prog.executedStatements} 条（失败 ${prog.failedStatements}）...`,
-        );
-      },
-      queryId,
-    );
-    const firstErr = res.errors?.[0] ?? '';
-    const tail = res.cancelled
-      ? '（已用户取消）'
-      : res.failedStatements > 0
-        ? `（失败 ${res.failedStatements} 条：${firstErr}）`
-        : '';
-    setStatus(
-      `脚本执行完成 ${fileName}：共 ${res.totalStatements} 条 · 成功 ${res.succeededStatements} 条 · ${res.durationMs} ms${tail}`,
-      res.failedStatements > 0 || res.cancelled,
-    );
-    pushProjectLog({
-      projectId: profile.projectId,
-      profileId: profile.id,
-      profileName: profile.name,
-      dbName: dbName || undefined,
-      level: res.failedStatements > 0 ? 'error' : 'success',
-      durationMs: res.durationMs,
-      summary: `脚本 ${fileName} 完成：共 ${res.totalStatements} 条（成功 ${res.succeededStatements} / 失败 ${res.failedStatements}）`,
-      detail: firstErr || path,
-    });
-    if (dbName) {
-      void loadTablesForDb(profile, dbName);
-    }
-    void refreshHistory();
-  } catch (err) {
-    setStatus(`流式执行 SQL 脚本失败: ${String(err)}`, true);
-  } finally {
-    stopQueryTimer();
-    queryExecuting.value = false;
-    busy.value = false;
-    void refreshActiveConnections();
-    void refreshTransactionStatus(profile.id);
-  }
-}
-
-async function handleExportFullQuery(tab: ResultTabItem, format: 'xlsx' | 'csv' | 'json') {
-  const defaultName = `${tab.sourceTable || 'query_result'}_full.${format}`;
-  const savePath = await pickQueryExportPath(defaultName, format);
-  if (!savePath) return;
-
-  busy.value = true;
-  queryExecuting.value = true;
-  const queryId = startQueryTimer();
-  setStatus(`正在流式导出完整结果集至 ${format.toUpperCase()}...`);
-  try {
-    const res = await exportQueryToFile({
-      profileId: tab.profileId,
-      dbName: tab.dbName || null,
-      sql: tab.sql,
-      format,
-      path: savePath,
-      sheetName: tab.sourceTable || 'Result',
-      queryId,
-      onProgressUpdate: (prog) => {
-        setStatus(`正在流式导出 (${format.toUpperCase()})：已写入 ${prog.exportedRows} 行...`);
-      },
-    });
-    setStatus(
-      `流式导出完成：共写入 ${res.exportedRows} 行 · ${res.durationMs} ms -> ${res.path}`,
-    );
-    pushProjectLog({
-      projectId: connections.value.find((c) => c.id === tab.profileId)?.projectId,
-      profileId: tab.profileId,
-      profileName: tab.profileName,
-      dbName: tab.dbName || undefined,
-      level: 'success',
-      durationMs: res.durationMs,
-      summary: `流式导出 ${res.exportedRows} 行至 ${format.toUpperCase()}`,
-      detail: res.path,
-    });
-  } catch (err) {
-    setStatus(`流式导出查询结果失败: ${String(err)}`, true);
-  } finally {
-    stopQueryTimer();
-    queryExecuting.value = false;
-    busy.value = false;
-  }
-}
-
-function handleOpenServerMonitor(profile?: ConnectionProfile) {
-  const prof = profile ?? activeProfile.value ?? connections.value[0] ?? null;
-  if (!prof) {
-    setStatus('请先创建并选择数据源，再打开服务器监控', true);
-    return;
-  }
-  serverMonitorProfile.value = prof;
-  serverMonitorVisible.value = true;
-}
-
-async function handleKillServerSession(sql: string, label: string, profile: ConnectionProfile) {
-  await runStatementsWithGuard([sql], label, profile, '', true);
-}
-
-async function handleOpenErDiagram(profile?: ConnectionProfile, dbName?: string) {
-  const target = resolveActiveDbTarget(profile, dbName);
-  if (!target || !target.dbName) {
-    setStatus('请先选择一个关系型数据库后再查看 ER 关系图', true);
-    return;
-  }
-  if (isRedisProfile(target.profile)) {
-    setStatus('Redis 为键值数据库，不适用 ER 表关系图', true);
-    return;
-  }
-  syncActiveProjectForProfile(target.profile);
-  busy.value = true;
-  try {
-    const tKey = `${target.profile.id}:${target.dbName}`;
-    let tables = tablesByKey[tKey];
-    if (!tables || tables.length === 0) {
-      tables = await listTables(target.profile.id, target.dbName);
-      tablesByKey[tKey] = tables;
-    }
-    const toFetch = tables
-      .slice(0, 48)
-      .filter(
-        (tb) =>
-          !columnsByKey[`${target.profile.id}:${target.dbName}:${tb.name}`] ||
-          !foreignKeysByKey[`${target.profile.id}:${target.dbName}:${tb.name}`],
-      );
-    for (let i = 0; i < toFetch.length; i += 6) {
-      const batch = toFetch.slice(i, i + 6);
-      await Promise.all(
-        batch.map(async (tb) => {
-          const ck = `${target.profile.id}:${target.dbName}:${tb.name}`;
-          const [colsRes, fksRes] = await Promise.all([
-            columnsByKey[ck]
-              ? Promise.resolve(columnsByKey[ck])
-              : listColumns(target.profile.id, target.dbName, tb.name).catch(() => [] as ColumnMeta[]),
-            foreignKeysByKey[ck]
-              ? Promise.resolve(foreignKeysByKey[ck])
-              : listForeignKeys(target.profile.id, target.dbName, tb.name).catch(() => [] as ForeignKeyMeta[]),
-          ]);
-          setBoundedCacheEntry(columnsByKey, ck, colsRes);
-          setBoundedCacheEntry(foreignKeysByKey, ck, fksRes);
-        }),
-      );
-    }
-    erDiagramProfile.value = target.profile;
-    erDiagramDbName.value = target.dbName;
-    erDiagramVisible.value = true;
-  } catch (err) {
-    setStatus(`加载 ER 关系图元数据失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function handleRunAdvancedStatements(
-  statements: string[],
-  label: string,
-  profileId: string,
-  dbName: string,
-  refreshDb = false,
-) {
-  const editedTable = advancedInitialTableName.value;
-  advancedModalKind.value = 'none';
-  const prof = connections.value.find((c) => c.id === profileId);
-  if (!prof) {
-    setStatus('未找到目标数据源连接', true);
-    return;
-  }
-  await runStatementsWithGuard(statements, label, prof, dbName, true);
-  if (refreshDb) {
-    if (editedTable) {
-      delete columnsByKey[`${prof.id}:${dbName}:${editedTable}`];
-      delete indexesByKey[`${prof.id}:${dbName}:${editedTable}`];
-    }
-    await loadTablesForDb(prof, dbName);
-    if (editedTable && !isRedisProfile(prof)) {
-      await loadTableMetadata(prof, dbName, editedTable);
-    }
-  }
-}
-
-function handleSendAdvancedSqlToEditor(sql: string, profileId?: string, dbName?: string) {
-  advancedModalKind.value = 'none';
-  handleSendToolSqlToEditor(sql, profileId, dbName);
-}
-
-function handleJumpQueryFromTool(profileId: string, dbName: string, tableName: string) {
-  const prof = connections.value.find((c) => c.id === profileId);
-  if (prof) {
-    void handleQueryTop100(prof, dbName, tableName);
-  }
-}
-
-function handleJumpStructureFromTool(profileId: string, dbName: string, tableName: string) {
-  const prof = connections.value.find((c) => c.id === profileId);
-  if (prof) {
-    void selectTableNode(prof, dbName, tableName);
-  }
-}
+    return true;
+  },
+  onOpenDockedServerMonitor: () => {
+    if (workspaceTabs.presentationMode.value !== 'docked') return false;
+    workspaceTabs.bottomDockTool.value = 'monitor';
+    workspaceTabs.bottomDockCollapsed.value = false;
+    setBottomVisible(true);
+    return true;
+  },
+});
 
 // ==================== SQL Execution Engine (with High-Risk Guard) ====================
 
@@ -8384,1469 +5768,223 @@ async function formatActiveSql() {
   }
 }
 
-function handleConvertSelectionToIn() {
-  const tab = activeTab.value;
-  if (!tab || tab.readOnly) return;
-  const sel = tab.cursor.selectedText;
-  if (!sel.trim()) {
-    setStatus('请先选中多行/逗号分隔的列表文本（如 1001, 1002）', true);
-    return;
-  }
-  const inClause = convertSelectionToSqlIn(sel);
-  editorRef.value?.replaceSelection(inClause);
-  setStatus(`已将选区转换为 SQL IN 条件: ${inClause.slice(0, 60)}${inClause.length > 60 ? '...' : ''}`);
+// ==================== SQL Formatting Helpers, History & SQL-to-Doc Archive (Extracted Composable) ====================
+const {
+  handleConvertSelectionToIn,
+  handleTransformSqlCase,
+  handleMinifyActiveSql,
+  handleCopySqlAsCode,
+  refreshHistory,
+  mergeResultTabsWithPins,
+  togglePinResultTab,
+  closeOtherResultTabs,
+  closeResultTab,
+  loadHistorySqlIntoEditor,
+  handleToggleHistoryPin,
+  handleDeleteHistoryEntry,
+  handleRerunHistorySql,
+  openDocCandidates,
+  workspaceDocCandidates,
+  handleArchiveHistorySql,
+  handleArchiveEditorSql,
+  handleConfirmArchiveSqlToDoc,
+} = useSqlArchiveAndHistory({
+  tabs,
+  activeTab,
+  activeTabId,
+  activeProfile,
+  activeProjectId,
+  projects,
+  connections,
+  selectedDbName,
+  editorCollapsed,
+  editorRef,
+  resultGridRef,
+  resultTabs,
+  activeResultTabId,
+  historyEntries,
+  workspaceEntries,
+  fileTreeChildren,
+  mountedDir,
+  recentArchiveDocs,
+  sqlToDocVisible,
+  sqlToDocContext,
+  sqlToDocSaving,
+  sqlToDocError,
+  sqlToDocNeedsReauth,
+  updateTabContent: (content) => updateTabContent(content),
+  setEditorCollapsed: (collapsed) => setEditorCollapsed(collapsed),
+  setStatus: (msg, isErr) => setStatus(msg, isErr),
+  copyText: (text) => copyText(text),
+  createNewConsoleTab: (sql, pid, db) => createNewConsoleTab(sql, pid, db),
+  isRedisProfile: (prof) => isRedisProfile(prof),
+  runStatementsWithGuard: (stmts, title, prof, db) => runStatementsWithGuard(stmts, title, prof, db),
+  openLocalFileByPath: (fp) => openLocalFileByPath(fp),
+  recordRecentFile: (fp) => recordRecentFile(fp),
+  loadDirectory: (dir) => loadDirectory(dir),
+});
+
+function handleActivateSqlConsoleTab(tabId: string) {
+  workspaceTabs.activateSqlConsole();
+  activeTabId.value = tabId;
+  if (editorCollapsed.value) setEditorCollapsed(false);
 }
 
-function handleTransformSqlCase(mode: 'upper' | 'lower') {
-  const tab = activeTab.value;
-  if (!tab || tab.readOnly) return;
-  const sel = tab.cursor.selectedText;
-  if (sel.trim()) {
-    editorRef.value?.replaceSelection(transformSqlTextCase(sel, mode));
-    setStatus(`已将选中 SQL 转为${mode === 'upper' ? '大写' : '小写'}`);
-  } else {
-    updateTabContent(transformSqlTextCase(tab.content, mode));
-    setStatus(`已将全文 SQL 转为${mode === 'upper' ? '大写' : '小写'}`);
-  }
+function handleActivateStudioDockedTab(studioTabId: string) {
+  workspaceTabs.selectStudioTab(studioTabId);
+  if (editorCollapsed.value) setEditorCollapsed(false);
 }
 
-function handleMinifyActiveSql() {
-  const tab = activeTab.value;
-  if (!tab || tab.readOnly) return;
-  const sel = tab.cursor.selectedText;
-  if (sel.trim()) {
-    editorRef.value?.replaceSelection(minifySqlText(sel));
-    setStatus('已将选中 SQL 压缩为单行');
-  } else {
-    updateTabContent(minifySqlText(tab.content));
-    setStatus('已将当前控制台 SQL 压缩为单行');
-  }
-}
-
-async function handleCopySqlAsCode(style: 'java' | 'json') {
-  const tab = activeTab.value;
-  if (!tab) return;
-  const source = tab.cursor.selectedText.trim() || tab.content.trim();
-  if (!source) {
-    setStatus('当前编辑器为空，无内容可复制', true);
-    return;
-  }
-  const code = escapeSqlAsCodeString(source, style);
-  await copyText(code);
-  setStatus(`已复制为 ${style === 'java' ? 'Java StringConcat' : 'JSON String'} 格式`);
-}
-
-async function refreshHistory() {
-  if (!isTauriRuntime()) return;
-  try {
-    historyEntries.value = await listQueryHistory();
-  } catch {
-    // non-fatal
-  }
-}
-
-function mergeResultTabsWithPins(incoming: ResultTabItem[]): ResultTabItem[] {
-  const pinnedExisting = resultTabs.value.filter((r) => r.pinned).slice(0, 12);
-  const unpinnedExisting = resultTabs.value.filter((r) => !r.pinned);
-  const maxTotal = 16;
-  return [...pinnedExisting, ...incoming, ...unpinnedExisting].slice(
-    0,
-    Math.max(maxTotal, pinnedExisting.length + incoming.length),
-  );
-}
-
-function togglePinResultTab(id: string) {
-  const target = resultTabs.value.find((r) => r.id === id);
+function handleRunSplitStatement(p: { tabId: string; sql: string; from?: number; to?: number }) {
+  const target = tabs.value.find((t) => t.id === p.tabId);
   if (target) {
-    target.pinned = !target.pinned;
-  }
-}
-
-function closeOtherResultTabs(keepId: string) {
-  resultTabs.value = resultTabs.value.filter((r) => r.id === keepId || r.pinned);
-  resultGridRef.value?.pruneTabState(resultTabs.value.map((r) => r.id));
-  if (!resultTabs.value.some((r) => r.id === activeResultTabId.value)) {
-    activeResultTabId.value = keepId;
-  }
-}
-
-function closeResultTab(id: string) {
-  resultTabs.value = resultTabs.value.filter((r) => r.id !== id);
-  resultGridRef.value?.pruneTabState(resultTabs.value.map((r) => r.id));
-  if (activeResultTabId.value === id) {
-    activeResultTabId.value = resultTabs.value[0]?.id ?? '';
-  }
-}
-
-function loadHistorySqlIntoEditor(entry: QueryHistoryEntry) {
-  createNewConsoleTab(entry.sql, entry.profileId, entry.database ?? '');
-  setStatus(`已从执行历史载入 SQL (${entry.profileName})`);
-}
-
-async function handleToggleHistoryPin(entry: QueryHistoryEntry) {
-  try {
-    const next = await toggleHistoryPin(entry.id);
-    historyEntries.value = historyEntries.value.map((item) =>
-      item.id === entry.id ? { ...item, pinned: next } : item,
-    );
-    void refreshHistory();
-    setStatus(next ? '已置顶收藏该历史记录' : '已取消历史记录置顶');
-  } catch (err) {
-    setStatus(`更新历史收藏状态失败: ${String(err)}`, true);
-  }
-}
-
-async function handleDeleteHistoryEntry(entry: QueryHistoryEntry) {
-  try {
-    await deleteHistoryEntry(entry.id);
-    historyEntries.value = historyEntries.value.filter((h) => h.id !== entry.id);
-    setStatus('已删除该条查询历史记录');
-  } catch (err) {
-    setStatus(`删除查询历史失败: ${String(err)}`, true);
-  }
-}
-
-async function handleRerunHistorySql(entry: QueryHistoryEntry) {
-  const prof = connections.value.find((c) => c.id === entry.profileId);
-  if (!prof) {
-    loadHistorySqlIntoEditor(entry);
-    setStatus('原数据源已不存在，已将 SQL 载入新控制台', true);
-    return;
-  }
-  const stmts = isRedisProfile(prof) ? splitRedisCommands(entry.sql) : [entry.sql];
-  await runStatementsWithGuard(stmts, `重放历史 (${entry.profileName})`, prof, entry.database ?? '');
-}
-
-const ARCHIVE_DOC_EXT_RE = /\.(md|markdown|mdx|sql|ddl|dml|psql|txt)$/i;
-
-const openDocCandidates = computed<SqlDocCandidate[]>(() =>
-  tabs.value
-    .filter((tb) => Boolean(tb.path))
-    .map((tb) => ({
-      path: tb.path as string,
-      title: tb.title,
-    })),
-);
-
-const workspaceDocCandidates = computed<SqlDocCandidate[]>(() => {
-  const list: SqlDocCandidate[] = [];
-  const seen = new Set<string>();
-  const pushEntry = (entry: WorkspaceFileEntry) => {
-    if (entry.isDir || !entry.path || !ARCHIVE_DOC_EXT_RE.test(entry.name)) return;
-    const norm = entry.path.replace(/\\/g, '/');
-    if (seen.has(norm)) return;
-    seen.add(norm);
-    list.push({ path: norm, title: entry.name });
-  };
-  for (const e of workspaceEntries.value) pushEntry(e);
-  for (const kids of Object.values(fileTreeChildren)) {
-    for (const e of kids) pushEntry(e);
-  }
-  return list;
-});
-
-function recordArchiveDocTarget(path: string) {
-  const norm = path.replace(/\\/g, '/');
-  recentArchiveDocs.value = [norm, ...recentArchiveDocs.value.filter((p) => p !== norm)].slice(0, 10);
-  localStorage.setItem('pacergrip.sqlArchiveTargets', JSON.stringify(recentArchiveDocs.value));
-}
-
-function openSqlToDocModal(ctx: SqlToDocContext) {
-  sqlToDocContext.value = ctx;
-  sqlToDocError.value = null;
-  sqlToDocNeedsReauth.value = false;
-  sqlToDocVisible.value = true;
-}
-
-function handleArchiveHistorySql(entry: QueryHistoryEntry, projectName: string) {
-  openSqlToDocModal({
-    sql: entry.sql,
-    projectName: projectName || undefined,
-    profileName: entry.profileName,
-    database: entry.database ?? undefined,
-    timestamp: entry.timestamp,
-    durationMs: entry.durationMs,
-    success: entry.success,
-  });
-}
-
-function handleArchiveEditorSql() {
-  const tab = activeTab.value;
-  if (!tab) return;
-  let sql = tab.cursor.selectedText.trim();
-  if (!sql && tab.cursor.activeStatement) {
-    sql = tab.content.slice(tab.cursor.activeStatement.from, tab.cursor.activeStatement.to).trim();
-  }
-  if (!sql) {
-    sql = tab.content.trim();
-  }
-  if (!sql) {
-    setStatus('当前编辑器没有可归档的 SQL 内容', true);
-    return;
-  }
-  const prof = activeProfile.value;
-  const proj = projects.value.find((p) => p.id === (prof?.projectId || activeProjectId.value));
-  openSqlToDocModal({
-    sql,
-    projectName: proj?.name,
-    profileName: prof?.name,
-    database: tab.dbName || selectedDbName.value || undefined,
-    timestamp: formatNowTimestamp(),
-  });
-}
-
-async function handleConfirmArchiveSqlToDoc(payload: SqlToDocSubmitPayload) {
-  const targetPath = payload.targetPath.trim();
-  if (!targetPath) return;
-
-  sqlToDocSaving.value = true;
-  sqlToDocError.value = null;
-  sqlToDocNeedsReauth.value = false;
-
-  try {
-    const format = detectDocFormat(targetPath);
-    const formattedEntry = formatSqlDocEntry(
-      {
-        sql: payload.sql,
-        title: payload.title,
-        description: payload.description,
-        projectName: payload.projectName,
-        profileName: payload.profileName,
-        database: payload.database,
-        timestamp: payload.timestamp,
-        durationMs: payload.durationMs,
-        success: payload.success,
-        includeMeta: payload.includeMeta,
-      },
-      format,
-    );
-
-    const normTarget = targetPath.replace(/\\/g, '/').toLowerCase();
-    const openTab = tabs.value.find(
-      (tb) => tb.path && tb.path.replace(/\\/g, '/').toLowerCase() === normTarget,
-    );
-
-    let finalPath = targetPath;
-
-    if (openTab) {
-      const merged = mergeDocContent(openTab.content, formattedEntry, {
-        format,
-        filePath: targetPath,
-        position: payload.position,
-        lineEnding: openTab.lineEnding,
-      });
-      const stats = await saveTextFile(
-        openTab.path as string,
-        merged,
-        openTab.encoding,
-        openTab.lineEnding,
-        openTab.hasBom,
-      );
-      finalPath = stats.path;
-      openTab.path = stats.path;
-      openTab.content = merged;
-      openTab.savedContent = merged;
-      openTab.encoding = stats.encoding;
-      openTab.hasBom = stats.hasBom;
-      openTab.lineEnding = stats.lineEnding === 'CRLF' ? 'CRLF' : 'LF';
-      openTab.byteSize = stats.byteSize;
-      if (payload.openAfterSave) {
-        if (editorCollapsed.value) setEditorCollapsed(false);
-        activeTabId.value = openTab.id;
-      }
-    } else {
-      let existingContent = '';
-      let encoding = 'UTF-8';
-      let lineEnding: 'LF' | 'CRLF' = 'LF';
-      let hasBom = false;
-
-      try {
-        const dto = await openTextFile(targetPath);
-        existingContent = dto.content;
-        encoding = dto.encoding || 'UTF-8';
-        lineEnding = dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF';
-        hasBom = Boolean(dto.hasBom);
-      } catch (readErr) {
-        if (isUnauthorizedFileError(readErr)) {
-          sqlToDocError.value =
-            '该路径尚未在当前工作区授权，请点击「重新选择文件授权」确认一次，后续将自动记住授权。';
-          sqlToDocNeedsReauth.value = true;
-          return;
-        }
-        if (!isFileNotFoundError(readErr)) {
-          throw readErr;
-        }
-        // 新建文件场景：磁盘尚无该文件，直接创建并写入
-      }
-
-      const merged = mergeDocContent(existingContent, formattedEntry, {
-        format,
-        filePath: targetPath,
-        position: payload.position,
-        lineEnding,
-      });
-      const stats = await saveTextFile(targetPath, merged, encoding, lineEnding, hasBom);
-      finalPath = stats.path;
-
-      if (payload.openAfterSave) {
-        if (editorCollapsed.value) setEditorCollapsed(false);
-        await openLocalFileByPath(finalPath);
-      }
-    }
-
-    recordArchiveDocTarget(finalPath);
-    recordRecentFile(finalPath);
-    if (mountedDir.value) {
-      await loadDirectory(mountedDir.value);
-    }
-    sqlToDocVisible.value = false;
-    setStatus(`已将 SQL 添加到文档: ${extractFileName(finalPath)}`);
-  } catch (err) {
-    if (isUnauthorizedFileError(err)) {
-      sqlToDocError.value =
-        '该文档尚未在当前工作区授权，请点击「重新选择文件授权」确认一次，后续将自动记住授权。';
-      sqlToDocNeedsReauth.value = true;
-    } else {
-      sqlToDocError.value = `写入文档失败: ${String(err)}`;
-    }
-  } finally {
-    sqlToDocSaving.value = false;
-  }
-}
-
-// ==================== File & Markdown Operations ====================
-
-function createNewConsoleTab(
-  initialSql = '',
-  profileId?: string,
-  dbName?: string,
-  customTitle?: string,
-) {
-  if (editorCollapsed.value) {
-    setEditorCollapsed(false);
-  }
-  if (isTabletViewport.value) {
-    leftTool.value = null;
-    rightTool.value = null;
-  } else if (isPhoneViewport.value) {
-    mobilePane.value = 'editor';
-  }
-  consoleCounter += 1;
-  const id = `console-${Date.now()}-${consoleCounter}`;
-  const current = activeTab.value;
-  const preferredProfileId =
-    (profileId && profileId.trim() ? profileId.trim() : null) ??
-    (current?.profileId && current.profileId.trim() ? current.profileId.trim() : null);
-  const resolvedProfileId = resolveValidProfileId(preferredProfileId);
-  const sameProfileAsCurrent =
-    Boolean(resolvedProfileId) && current?.profileId === resolvedProfileId;
-  const resolvedDbName =
-    (dbName && dbName.trim() ? dbName.trim() : '') ||
-    (sameProfileAsCurrent && current?.dbName ? current.dbName : '') ||
-    (resolvedProfileId === selectedProfileId.value ? selectedDbName.value : '') ||
-    '';
-  if (resolvedProfileId) {
-    selectedProfileId.value = resolvedProfileId;
-  }
-  if (resolvedDbName || !selectedDbName.value) {
-    selectedDbName.value = resolvedDbName;
-  }
-  const resolvedProf = connections.value.find((c) => c.id === resolvedProfileId) ?? null;
-  if (resolvedProf && isRedisProfile(resolvedProf)) {
-    redisWorkspaceMode.value = 'console';
-  }
-  const safeCustomTitle = customTitle?.trim();
-  const tab: EditorTab = {
-    id,
-    title: safeCustomTitle ? safeCustomTitle : `console_${consoleCounter}.sql`,
-    path: null,
-    fileKind: 'sql',
-    content: initialSql,
-    savedContent: initialSql,
-    encoding: 'UTF-8',
-    hasBom: false,
-    lineEnding: 'LF',
-    byteSize: estimateUtf8Bytes(initialSql),
-    readOnly: false,
-    profileId: resolvedProfileId,
-    dbName: resolvedDbName,
-    mdViewMode: 'source',
-    cursor: createEmptyCursor(initialSql),
-  };
-  tabs.value.push(tab);
-  activeTabId.value = id;
-  scheduleAstInspect();
-  void nextTick(() => {
-    editorRef.value?.focus();
-  });
-  if (isTauriRuntime()) {
-    void saveConsoleScratch(tab.title, tab.content)
-      .then((p) => {
-        if (p) {
-          consoleScratchPaths[tab.id] = p;
-          lastSavedScratchContent[tab.id] = tab.content;
-        }
-      })
-      .catch(() => {});
-  }
-}
-
-function cleanupTabMaps(tabId: string) {
-  delete errorDiagnosticByTab[tabId];
-  delete lastSavedScratchContent[tabId];
-  delete consoleScratchPaths[tabId];
-  const pendingTimer = byteSizeTimers.get(tabId);
-  if (pendingTimer !== undefined) {
-    window.clearTimeout(pendingTimer);
-    byteSizeTimers.delete(tabId);
-  }
-}
-
-function pushClosedTabs(list: EditorTab[]) {
-  if (list.length === 0) return;
-  for (let i = list.length - 1; i >= 0; i--) {
-    const item = list[i];
-    if (item.profileId) selectedProfileId.value = item.profileId;
-    if (item.dbName) selectedDbName.value = item.dbName;
-    cleanupTabMaps(item.id);
-    closedTabsStack.value.unshift({ ...item });
-  }
-  if (closedTabsStack.value.length > 30) {
-    closedTabsStack.value.length = 30;
-  }
-}
-
-function closeEditorTab(id: string, force = false) {
-  const idx = tabs.value.findIndex((t) => t.id === id);
-  if (idx < 0) return;
-  const closing = tabs.value[idx];
-  if (!force && closing.path && isTabDirty(closing)) {
-    pendingCloseTabId.value = id;
-    unsavedContext.value = { title: closing.title, path: closing.path };
-    activeModal.value = 'unsaved';
-    return;
-  }
-  pushClosedTabs([closing]);
-  if (sessionIsolationMode.value === 'per-console' && closing.profileId) {
-    delete txStatusBySession[getTxStatusKey(closing.profileId, closing.id)];
-    delete searchPathBySession[getTxStatusKey(closing.profileId, closing.id)];
-    void closeConsoleSession(closing.profileId, closing.id).catch(() => {});
-  }
-  tabs.value = tabs.value.filter((t) => t.id !== id);
-  if (splitTabId.value === id) {
-    splitTabId.value = null;
-  }
-  if (tabs.value.length === 0) {
-    activeTabId.value = '';
-    astAnalysis.value = null;
-    return;
-  }
-  if (activeTabId.value === id) {
-    const next = tabs.value[Math.max(0, idx - 1)] ?? tabs.value[0];
-    if (next) activeTabId.value = next.id;
-  }
-}
-
-async function confirmUnsavedSaveClose() {
-  const targetId = pendingCloseTabId.value;
-  activeModal.value = 'none';
-  pendingCloseTabId.value = null;
-  unsavedContext.value = null;
-  if (!targetId) return;
-  const prevActive = activeTabId.value;
-  activeTabId.value = targetId;
-  await saveActiveTab(false);
-  const stillDirty = tabs.value.find((t) => t.id === targetId && isTabDirty(t));
-  if (!stillDirty) {
-    closeEditorTab(targetId, true);
-  } else if (prevActive && tabs.value.some((t) => t.id === prevActive)) {
-    activeTabId.value = prevActive;
-  }
-}
-
-function confirmUnsavedDiscardClose() {
-  const targetId = pendingCloseTabId.value;
-  activeModal.value = 'none';
-  pendingCloseTabId.value = null;
-  unsavedContext.value = null;
-  if (targetId) {
-    closeEditorTab(targetId, true);
-  }
-}
-
-function closeOtherTabs(keepId: string) {
-  const target = tabs.value.find((t) => t.id === keepId);
-  if (!target) return;
-  const toClose = tabs.value.filter((t) => t.id !== keepId && !t.pinned);
-  pushClosedTabs(toClose);
-  tabs.value = tabs.value.filter((t) => t.id === keepId || Boolean(t.pinned));
-  activeTabId.value = target.id;
-  if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
-    splitTabId.value = null;
-  }
-  scheduleAstInspect();
-}
-
-function closeAllTabs() {
-  if (tabs.value.length === 0) return;
-  const toClose = tabs.value.filter((t) => !t.pinned);
-  pushClosedTabs(toClose);
-  tabs.value = tabs.value.filter((t) => Boolean(t.pinned));
-  if (tabs.value.length === 0) {
-    activeTabId.value = '';
-    splitTabId.value = null;
-    astAnalysis.value = null;
-  } else {
-    activeTabId.value = tabs.value[0].id;
-    if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
-      splitTabId.value = null;
-    }
-  }
-}
-
-function closeTabsToLeft(targetId: string) {
-  const targetIdx = tabs.value.findIndex((t) => t.id === targetId);
-  if (targetIdx <= 0) return;
-  const toClose = tabs.value.slice(0, targetIdx);
-  pushClosedTabs(toClose);
-  tabs.value = tabs.value.slice(targetIdx);
-  if (!tabs.value.some((t) => t.id === activeTabId.value)) {
-    activeTabId.value = targetId;
-  }
-  if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
-    splitTabId.value = null;
-  }
-}
-
-function closeTabsToRight(targetId: string) {
-  const targetIdx = tabs.value.findIndex((t) => t.id === targetId);
-  if (targetIdx < 0 || targetIdx >= tabs.value.length - 1) return;
-  const toClose = tabs.value.slice(targetIdx + 1);
-  pushClosedTabs(toClose);
-  tabs.value = tabs.value.slice(0, targetIdx + 1);
-  if (!tabs.value.some((t) => t.id === activeTabId.value)) {
-    activeTabId.value = targetId;
-  }
-  if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
-    splitTabId.value = null;
-  }
-}
-
-function closeUnmodifiedTabs() {
-  const toClose = tabs.value.filter((t) => !isTabDirty(t));
-  if (toClose.length === 0) return;
-  pushClosedTabs(toClose);
-  tabs.value = tabs.value.filter((t) => isTabDirty(t));
-  if (tabs.value.length === 0) {
-    activeTabId.value = '';
-    splitTabId.value = null;
-    astAnalysis.value = null;
-  } else {
-    if (!tabs.value.some((t) => t.id === activeTabId.value)) {
-      activeTabId.value = tabs.value[0].id;
-    }
-    if (splitTabId.value && !tabs.value.some((t) => t.id === splitTabId.value)) {
-      splitTabId.value = null;
-    }
-  }
-}
-
-// Editor Tab Right-Click Context Menu
-const tabCtxMenu = reactive<{
-  visible: boolean;
-  x: number;
-  y: number;
-  tabId: string;
-}>({
-  visible: false,
-  x: 0,
-  y: 0,
-  tabId: '',
-});
-
-const tabCtxTab = computed<EditorTab | null>(
-  () => tabs.value.find((t) => t.id === tabCtxMenu.tabId) ?? null,
-);
-
-const tabCtxIndex = computed<number>(
-  () => tabs.value.findIndex((t) => t.id === tabCtxMenu.tabId),
-);
-
-function openTabContextMenu(ev: MouseEvent, tab: EditorTab) {
-  ev.preventDefault();
-  ev.stopPropagation();
-  openMenu.value = null;
-  const maxX = Math.max(8, window.innerWidth - 220);
-  const maxY = Math.max(8, window.innerHeight - 310);
-  tabCtxMenu.x = Math.min(ev.clientX, maxX);
-  tabCtxMenu.y = Math.min(ev.clientY, maxY);
-  tabCtxMenu.tabId = tab.id;
-  tabCtxMenu.visible = true;
-}
-
-function reopenLastClosedTab() {
-  const last = closedTabsStack.value.shift();
-  if (!last) return;
-  const revived: EditorTab = { ...last, id: `tab-${Date.now()}` };
-  tabs.value.push(revived);
-  activeTabId.value = revived.id;
-  if (revived.profileId) selectedProfileId.value = revived.profileId;
-  if (revived.dbName) selectedDbName.value = revived.dbName;
-  scheduleAstInspect();
-  setStatus(`已恢复标签页: ${revived.title}`);
-}
-
-function switchAdjacentTab(delta: number) {
-  if (tabs.value.length <= 1) return;
-  const idx = tabs.value.findIndex((t) => t.id === activeTabId.value);
-  if (idx < 0) return;
-  const nextIdx = (idx + delta + tabs.value.length) % tabs.value.length;
-  activeTabId.value = tabs.value[nextIdx].id;
-}
-
-function recordRecentFile(path: string) {
-  const norm = normalizeSlashPath(path);
-  if (!norm) return;
-  recentFiles.value = [norm, ...recentFiles.value.filter((p) => !sameFsPath(p, norm))].slice(0, 12);
-  localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
-}
-
-function openFileDtoInTab(dto: OpenedFileDto) {
-  const existing = tabs.value.find((t) => t.path && sameFsPath(t.path, dto.path));
-  const defaultMdMode: EditorTab['mdViewMode'] = 'preview';
-  const savedBinding = getFileDbBinding(dto.path);
-  const boundProf = savedBinding
-    ? connections.value.find((c) => c.id === savedBinding.profileId)
-    : undefined;
-
-  let targetTab: EditorTab;
-  if (existing) {
-    existing.content = dto.content;
-    existing.savedContent = dto.content;
-    existing.encoding = dto.encoding;
-    existing.hasBom = dto.hasBom;
-    existing.lineEnding = dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF';
-    existing.byteSize = dto.byteSize;
-    existing.fileKind = dto.fileKind;
-    existing.cursor = createEmptyCursor(dto.content);
-    if (boundProf && savedBinding) {
-      existing.profileId = boundProf.id;
-      existing.dbName = savedBinding.dbName || '';
-    }
-    targetTab = existing;
-    activeTabId.value = existing.id;
-  } else {
-    const current = activeTab.value;
-    const id = `file-${Date.now()}`;
-    const resolvedProfileId =
-      (boundProf ? boundProf.id : undefined) ??
-      current?.profileId ??
-      (selectedProfileId.value || projectConnections.value[0]?.id || connections.value[0]?.id || '');
-    const resolvedDbName =
-      (boundProf && savedBinding ? savedBinding.dbName || '' : undefined) ??
-      current?.dbName ??
-      selectedDbName.value ??
-      '';
-    targetTab = {
-      id,
-      title: dto.name,
-      path: dto.path,
-      fileKind: dto.fileKind,
-      content: dto.content,
-      savedContent: dto.content,
-      encoding: dto.encoding,
-      hasBom: dto.hasBom,
-      lineEnding: dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
-      byteSize: dto.byteSize,
-      readOnly: false,
-      profileId: resolvedProfileId,
-      dbName: resolvedDbName,
-      mdViewMode: dto.fileKind === 'markdown' ? defaultMdMode : 'source',
-      cursor: createEmptyCursor(dto.content),
-    };
-    tabs.value.push(targetTab);
-    activeTabId.value = id;
-  }
-  if (editorCollapsed.value) {
-    setEditorCollapsed(false);
-  }
-  void applyTabDatabaseBinding(targetTab, false);
-  recordRecentFile(dto.path);
-  setStatus(
-    `已打开 ${dto.name} · ${dto.encoding} · ${dto.lineEnding} · 共 ${dto.lineCount} 行 · ${formatBytes(dto.byteSize)}${
-      dto.sqlBlocks.length > 0 ? ` · 检测到 ${dto.sqlBlocks.length} 个可执行 SQL 块` : ''
-    }${
-      boundProf && savedBinding
-        ? ` · 已自动选中库: ${boundProf.name}${savedBinding.dbName ? `/${savedBinding.dbName}` : ''}`
-        : ''
-    }`,
-  );
-  scheduleAstInspect();
-}
-
-function replaceRecentFileEntry(stalePath: string, replacementPath?: string | null) {
-  recentFiles.value = replaceRecentFilePath(recentFiles.value, stalePath, replacementPath, 12);
-  localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
-}
-
-async function reauthorizeAndOpenFile(stalePath: string, encodingOverride?: string) {
-  try {
-    const picked = await pickTextFileToOpen(stalePath);
-    if (!picked) return;
-    if (!sameFsPath(picked, stalePath) && recentFiles.value.some((p) => sameFsPath(p, stalePath))) {
-      replaceRecentFileEntry(stalePath, picked);
-    }
-    await openLocalFileByPath(picked, encodingOverride);
-  } catch (err) {
-    setStatus(`打开文件失败: ${String(err)}`, true);
-  }
-}
-
-async function openFileFromDialog() {
-  try {
-    const picked = await pickTextFileToOpen();
-    if (!picked) return;
-    await openLocalFileByPath(picked);
-  } catch (err) {
-    setStatus(`打开文件失败: ${String(err)}`, true);
-  }
-}
-
-async function openLocalFileByPath(path: string, encodingOverride?: string) {
-  busy.value = true;
-  try {
-    const dto = await openTextFile(path, encodingOverride);
-    redisWorkspaceMode.value = 'console';
-    openFileDtoInTab(dto);
-  } catch (err) {
-    // Auto-heal stale demo handbook paths left over from portable/previous workspace folders
-    if (
-      (isUnauthorizedFileError(err) || isFileNotFoundError(err)) &&
-      isDemoHandbookPath(path) &&
-      isTauriRuntime()
-    ) {
-      try {
-        const healedDto = await createDemoMarkdownFile();
-        redisWorkspaceMode.value = 'console';
-        replaceRecentFileEntry(path, healedDto.path);
-        openFileDtoInTab(healedDto);
-        const notice = '检测到历史或便携版示例手册路径，已自动切换至当前工作区的「示例查询手册.md」';
-        setStatus(notice);
-        showToast(notice, 'info', 5000);
-        return;
-      } catch {
-        // Fall through to standard error handling if active demo creation fails
-      }
-    }
-
-    const classified = classifyFileAccessError(err, path, 'read');
-    if (classified.kind === 'unauthorized') {
-      setStatus(classified.summary, true);
-      showToast(classified.summary, 'warn', 9000, {
-        label: '重新选择授权',
-        onClick: () => {
-          void reauthorizeAndOpenFile(path, encodingOverride);
-        },
-      });
-    } else if (classified.kind === 'not_found') {
-      setStatus(classified.summary, true);
-      const isInRecent = recentFiles.value.some((p) => sameFsPath(p, path));
-      showToast(
-        classified.summary,
-        'warn',
-        7500,
-        isInRecent
-          ? {
-              label: '移出最近列表',
-              onClick: () => {
-                removeRecentFile(path);
-                setStatus(`已将失效路径「${classified.fileName}」移出最近打开列表`);
-              },
-            }
-          : {
-              label: '重新选择文件',
-              onClick: () => {
-                void reauthorizeAndOpenFile(path, encodingOverride);
-              },
-            },
-      );
-    } else {
-      setStatus(`读取文件失败: ${classified.summary}`, true);
-    }
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function openDemoMarkdownHandbook() {
-  busy.value = true;
-  try {
-    const dto = await createDemoMarkdownFile();
-    openFileDtoInTab(dto);
-  } catch (err) {
-    setStatus(`打开示例 Markdown 手册失败: ${String(err)}`, true);
-  } finally {
-    busy.value = false;
-  }
-}
-
-async function saveActiveTab(forceSaveAs = false) {
-  const tab = activeTab.value;
-  if (!tab) return;
-  try {
-    let targetPath = forceSaveAs ? null : tab.path;
-    if (!targetPath) {
-      targetPath = await pickSaveFilePath(tab.title);
-      if (!targetPath) return;
-    }
-    const stats = await saveTextFile(
-      targetPath,
-      tab.content,
-      tab.encoding,
-      tab.lineEnding,
-      tab.hasBom,
-    );
-    tab.path = stats.path;
-    tab.title = stats.path.split('/').pop() ?? tab.title;
-    tab.savedContent = tab.content;
-    tab.encoding = stats.encoding;
-    tab.hasBom = stats.hasBom;
-    tab.lineEnding = stats.lineEnding === 'CRLF' ? 'CRLF' : 'LF';
-    tab.byteSize = stats.byteSize;
-    if (tab.title.toLowerCase().endsWith('.md') || tab.title.toLowerCase().endsWith('.markdown')) {
-      tab.fileKind = 'markdown';
-    }
-    recordRecentFile(stats.path);
-    recordActiveTabHistorySnapshot(tab, 'save');
-    if (tab.profileId) {
-      saveFileDbBinding(stats.path, tab.profileId, tab.dbName || '', activeProjectId.value);
-    }
-    setStatus(
-      t('savedNotice', {
-        name: tab.title,
-        encoding: stats.encoding,
-        eol: stats.lineEnding,
-        lines: stats.lineCount,
-      }),
-    );
-    if (mountedDir.value) {
-      await loadDirectory(mountedDir.value, { silentFallback: true });
-    }
-  } catch (err) {
-    const classified = classifyFileAccessError(err, tab.path || tab.title, 'write');
-    if (classified.kind === 'unauthorized') {
-      setStatus(classified.summary, true);
-      showToast(classified.summary, 'warn', 8500, {
-        label: '另存为并授权',
-        onClick: () => {
-          void saveActiveTab(true);
-        },
-      });
-    } else {
-      setStatus(`保存文件失败: ${classified.summary}`, true);
-    }
-  }
-}
-
-async function handleReloadEncoding(encoding: string) {
-  const tab = activeTab.value;
-  if (!tab?.path) return;
-  await openLocalFileByPath(tab.path, encoding);
-  activeModal.value = 'none';
-}
-
-function handleConvertEncoding(encoding: string, hasBom: boolean, lineEnding: 'CRLF' | 'LF') {
-  const tab = activeTab.value;
-  if (!tab) return;
-  tab.encoding = encoding;
-  tab.hasBom = hasBom;
-  tab.lineEnding = lineEnding;
-  // Force dirty indicator if user explicitly changed save encoding on a disk file
-  if (tab.path) {
-    tab.savedContent = tab.savedContent === tab.content ? `${tab.savedContent}\0__enc_dirty__` : tab.savedContent;
-  }
-  activeModal.value = 'none';
-  setStatus(`已切换保存格式为 ${encoding} (${lineEnding})，按 ${keymap.getDisplay('saveFile')} 保存生效`);
-}
-
-function toggleLineEndingQuick() {
-  const tab = activeTab.value;
-  if (!tab) return;
-  tab.lineEnding = tab.lineEnding === 'LF' ? 'CRLF' : 'LF';
-  setStatus(`当前行尾符已切换为 ${tab.lineEnding}`);
-}
-
-async function mountFolderDialog() {
-  try {
-    const dir = await pickDirectoryToMount();
-    if (!dir) return;
-    await loadDirectory(dir);
-    openFilesPanel();
-  } catch (err) {
-    setStatus(`挂载本地目录失败: ${String(err)}`, true);
-  }
-}
-
-async function reauthorizeAndMountDir(staleDir: string) {
-  try {
-    const dir = await pickDirectoryToMount(staleDir);
-    if (!dir) return;
-    await loadDirectory(dir);
-    openFilesPanel();
-  } catch (err) {
-    setStatus(`挂载本地目录失败: ${String(err)}`, true);
-  }
-}
-
-async function loadDirectory(
-  dirPath: string,
-  options?: { silentFallback?: boolean },
-): Promise<boolean> {
-  if (!dirPath) return false;
-  try {
-    const norm = normalizeSlashPath(dirPath) || dirPath;
-    workspaceEntries.value = await listWorkspaceFiles(norm);
-    mountedDir.value = norm;
-    rootDirExpanded.value = true;
-    fileTreeChildren[norm] = workspaceEntries.value;
-    localStorage.setItem('pacergrip.mountedDir', mountedDir.value);
-    // Refresh any currently expanded subdirectories too
-    for (const expandedPath of Object.keys(expandedFileDirs)) {
-      if (expandedFileDirs[expandedPath] && expandedPath.startsWith(norm)) {
-        listWorkspaceFiles(expandedPath)
-          .then((kids) => {
-            fileTreeChildren[expandedPath] = kids;
-          })
-          .catch(() => {});
-      }
-    }
-    return true;
-  } catch (err) {
-    const classified = classifyFileAccessError(err, dirPath, 'dir');
-    if (options?.silentFallback && (classified.kind === 'unauthorized' || classified.kind === 'not_found')) {
-      if (sameFsPath(dirPath, mountedDir.value)) {
-        mountedDir.value = '';
-        localStorage.removeItem('pacergrip.mountedDir');
-      }
-      return false;
-    }
-    if (classified.kind === 'unauthorized') {
-      setStatus(classified.summary, true);
-      showToast(classified.summary, 'warn', 8500, {
-        label: '重新选择文件夹',
-        onClick: () => {
-          void reauthorizeAndMountDir(dirPath);
-        },
-      });
-    } else if (classified.kind === 'not_found') {
-      setStatus(classified.summary, true);
-      showToast(classified.summary, 'warn', 7000, {
-        label: '选择其他文件夹',
-        onClick: () => {
-          void mountFolderDialog();
-        },
-      });
-    } else {
-      setStatus(`读取目录失败: ${classified.summary}`, true);
-    }
-    return false;
-  }
-}
-
-function toggleRootDirExpanded() {
-  rootDirExpanded.value = !rootDirExpanded.value;
-}
-
-function closeMountedDir() {
-  mountedDir.value = '';
-  workspaceEntries.value = [];
-  for (const k of Object.keys(expandedFileDirs)) {
-    delete expandedFileDirs[k];
-  }
-  for (const k of Object.keys(fileTreeChildren)) {
-    delete fileTreeChildren[k];
-  }
-  localStorage.removeItem('pacergrip.mountedDir');
-  setStatus('已关闭当前打开的文件夹');
-}
-
-function toggleShowRecentFiles() {
-  showRecentFiles.value = !showRecentFiles.value;
-  localStorage.setItem('pacer.showRecentFiles', showRecentFiles.value ? '1' : '0');
-}
-
-function removeRecentFile(targetPath: string) {
-  const norm = targetPath.replace(/\\/g, '/').toLowerCase();
-  recentFiles.value = recentFiles.value.filter(
-    (p) => p.replace(/\\/g, '/').toLowerCase() !== norm,
-  );
-  localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
-}
-
-function clearRecentFiles() {
-  recentFiles.value = [];
-  localStorage.setItem('pacergrip.recentFiles', '[]');
-}
-
-async function toggleFileDir(dirPath: string) {
-  if (expandedFileDirs[dirPath]) {
-    expandedFileDirs[dirPath] = false;
-    return;
-  }
-  try {
-    fileTreeChildren[dirPath] = await listWorkspaceFiles(dirPath);
-    expandedFileDirs[dirPath] = true;
-  } catch (err) {
-    const classified = classifyFileAccessError(err, dirPath, 'dir');
-    setStatus(`展开目录失败: ${classified.summary}`, true);
-  }
-}
-
-async function refreshDirectoryInTree(dirPath: string) {
-  const norm = normalizeFsPath(dirPath);
-  if (!norm) return;
-  if (pathsEqual(norm, mountedDir.value)) {
-    await loadDirectory(norm);
-    return;
-  }
-  try {
-    fileTreeChildren[norm] = await listWorkspaceFiles(norm);
-    expandedFileDirs[norm] = true;
-    if (mountedDir.value && pathsEqual(getPathParentDir(norm), mountedDir.value)) {
-      workspaceEntries.value = await listWorkspaceFiles(mountedDir.value);
-      fileTreeChildren[mountedDir.value] = workspaceEntries.value;
-    }
-  } catch {
-    if (mountedDir.value) {
-      await loadDirectory(mountedDir.value);
-    }
-  }
-}
-
-function upsertProjectInList(updated: WorkspaceProject) {
-  const idx = projects.value.findIndex((p) => p.id === updated.id);
-  if (idx >= 0) {
-    projects.value.splice(idx, 1, updated);
-  } else {
-    projects.value.push(updated);
-  }
-}
-
-async function handleBindProjectFolder() {
-  const proj = activeProject.value;
-  if (!proj) {
-    await mountFolderDialog();
-    return;
-  }
-  try {
-    const dir = await pickDirectoryToMount();
-    if (!dir) return;
-    const updated = await bindProjectRootDir(proj.id, dir);
-    upsertProjectInList(updated);
-    if (updated.rootDir) {
-      await loadDirectory(updated.rootDir);
-    }
-    openFilesPanel();
-    setStatus(`已为项目「${updated.name}」绑定脚本文件夹: ${updated.rootDir ?? dir}`);
-  } catch (err) {
-    setStatus(`绑定项目脚本文件夹失败: ${String(err)}`, true);
-  }
-}
-
-async function handleInitProjectScriptsDir() {
-  const proj = activeProject.value;
-  if (!proj) return;
-  try {
-    const updated = await ensureProjectScriptsDir(proj.id);
-    upsertProjectInList(updated);
-    if (updated.rootDir) {
-      await loadDirectory(updated.rootDir);
-    }
-    openFilesPanel();
-    setStatus(`已就绪项目「${updated.name}」默认脚本目录: ${updated.rootDir ?? ''}`);
-  } catch (err) {
-    setStatus(`初始化项目脚本目录失败: ${String(err)}`, true);
-  }
-}
-
-async function handleUnbindProjectFolder() {
-  const proj = activeProject.value;
-  if (!proj) return;
-  const previousRoot = proj.rootDir;
-  try {
-    const updated = await bindProjectRootDir(proj.id, null);
-    upsertProjectInList(updated);
-    if (previousRoot && pathsEqual(mountedDir.value, previousRoot)) {
-      mountedDir.value = '';
-      workspaceEntries.value = [];
-      localStorage.removeItem('pacergrip.mountedDir');
-    }
-    setStatus(`已解除项目「${updated.name}」的脚本文件夹绑定（不会删除磁盘上的任何文件）`);
-  } catch (err) {
-    setStatus(`解除项目脚本目录绑定失败: ${String(err)}`, true);
-  }
-}
-
-async function handleSwitchToProjectFolder() {
-  const rootDir = activeProject.value?.rootDir;
-  if (!rootDir) return;
-  await loadDirectory(rootDir);
-  openFilesPanel();
-}
-
-async function handleCreateWorkspaceFile(payload: {
-  parentDir: string;
-  fileName: string;
-  initialContent: string;
-}) {
-  try {
-    const dto = await createWorkspaceFile(
-      payload.parentDir,
-      payload.fileName,
-      payload.initialContent,
-    );
-    await refreshDirectoryInTree(payload.parentDir);
-    redisWorkspaceMode.value = 'console';
-    openFileDtoInTab(dto);
-    setStatus(`已新建脚本文件: ${dto.name}`);
-  } catch (err) {
-    setStatus(`新建脚本文件失败: ${String(err)}`, true);
-  }
-}
-
-async function handleCreateWorkspaceDir(payload: { parentDir: string; dirName: string }) {
-  try {
-    const entry = await createWorkspaceDir(payload.parentDir, payload.dirName);
-    await refreshDirectoryInTree(payload.parentDir);
-    fileTreeChildren[entry.path] = [];
-    expandedFileDirs[entry.path] = true;
-    setStatus(`已新建子文件夹: ${entry.name}`);
-  } catch (err) {
-    setStatus(`新建子文件夹失败: ${String(err)}`, true);
-  }
-}
-
-async function handleRenameWorkspaceEntry(payload: { oldPath: string; newName: string }) {
-  try {
-    const renamed = await renameWorkspaceEntry(payload.oldPath, payload.newName);
-    const oldNorm = normalizeFsPath(payload.oldPath);
-    const newNorm = normalizeFsPath(renamed.path);
-
-    for (const tab of tabs.value) {
-      if (!tab.path) continue;
-      const mapped = remapPathAfterRename(tab.path, oldNorm, newNorm);
-      if (mapped) {
-        tab.path = mapped;
-        tab.title = getPathBaseName(mapped) || tab.title;
-        tab.fileKind = inferScriptFileKind(tab.title);
-      }
-    }
-
-    let recentChanged = false;
-    recentFiles.value = recentFiles.value.map((rf) => {
-      const mapped = remapPathAfterRename(rf, oldNorm, newNorm);
-      if (mapped) {
-        recentChanged = true;
-        return mapped;
-      }
-      return rf;
+    void handleRunGutterStatement(target, {
+      sql: p.sql,
+      from: p.from ?? 0,
+      to: p.to ?? p.sql.length,
     });
-    if (recentChanged) {
-      localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
-    }
-
-    for (const key of Object.keys(expandedFileDirs)) {
-      const mapped = remapPathAfterRename(key, oldNorm, newNorm);
-      if (mapped && mapped !== key) {
-        const wasOpen = expandedFileDirs[key];
-        delete expandedFileDirs[key];
-        expandedFileDirs[mapped] = wasOpen;
-      }
-    }
-
-    await refreshDirectoryInTree(getPathParentDir(newNorm));
-    setStatus(`已重命名为: ${renamed.name}`);
-  } catch (err) {
-    setStatus(`重命名失败: ${String(err)}`, true);
   }
 }
 
-async function handleDuplicateWorkspaceFile(sourcePath: string) {
-  try {
-    const dto = await duplicateWorkspaceFile(sourcePath);
-    await refreshDirectoryInTree(getPathParentDir(dto.path));
-    redisWorkspaceMode.value = 'console';
-    openFileDtoInTab(dto);
-    setStatus(`已复制脚本为: ${dto.name}`);
-  } catch (err) {
-    setStatus(`复制脚本失败: ${String(err)}`, true);
-  }
+function handleBackupRestored(pid: string, db: string) {
+  const prof = connections.value.find((c) => c.id === pid);
+  if (prof && db) void loadTablesForDb(prof, db);
 }
 
-async function handleDeleteWorkspaceEntry(payload: {
-  targetPath: string;
-  isDir: boolean;
-  recursive: boolean;
-}) {
-  try {
-    const parentDir = getPathParentDir(payload.targetPath);
-    await deleteWorkspaceEntry(payload.targetPath, payload.recursive);
-
-    const affectedTabs = tabs.value.filter(
-      (tab) => tab.path && isPathEqualOrDescendant(tab.path, payload.targetPath),
-    );
-    for (const tab of affectedTabs) {
-      if (tab.content === tab.savedContent && tabs.value.length > 1) {
-        const idx = tabs.value.findIndex((x) => x.id === tab.id);
-        if (idx >= 0) {
-          tabs.value.splice(idx, 1);
-          if (activeTabId.value === tab.id) {
-            activeTabId.value = tabs.value[Math.max(0, idx - 1)]?.id ?? '';
-          }
-        }
-      } else {
-        tab.path = null;
-      }
-    }
-
-    recentFiles.value = recentFiles.value.filter(
-      (rf) => !isPathEqualOrDescendant(rf, payload.targetPath),
-    );
-    localStorage.setItem('pacergrip.recentFiles', JSON.stringify(recentFiles.value));
-
-    for (const key of Object.keys(expandedFileDirs)) {
-      if (isPathEqualOrDescendant(key, payload.targetPath)) {
-        delete expandedFileDirs[key];
-      }
-    }
-    for (const key of Object.keys(fileTreeChildren)) {
-      if (isPathEqualOrDescendant(key, payload.targetPath)) {
-        delete fileTreeChildren[key];
-      }
-    }
-
-    await refreshDirectoryInTree(parentDir);
-    setStatus(`已删除${payload.isDir ? '文件夹' : '脚本文件'}: ${getPathBaseName(payload.targetPath)}`);
-  } catch (err) {
-    setStatus(`删除失败: ${String(err)}`, true);
-  }
-}
-
-function collapseAllFileDirs() {
-  for (const k of Object.keys(expandedFileDirs)) {
-    expandedFileDirs[k] = false;
-  }
-}
-
-async function locateFileInTreeByPath(filePath: string) {
-  if (!filePath) {
-    setStatus('当前标签页尚未保存到本地磁盘，无法定位位置', true);
-    return;
-  }
-  openFilesPanel();
-  rootDirExpanded.value = true;
-  const normFile = filePath.replace(/\\/g, '/');
-  const lastSlash = normFile.lastIndexOf('/');
-  const parent = lastSlash > 0 ? normFile.slice(0, lastSlash) : normFile;
-  const normRoot = mountedDir.value.replace(/\\/g, '/').replace(/\/+$/, '');
-
-  // If no mounted dir or active file lies outside mounted dir, mount its parent folder automatically
-  if (!normRoot || !normFile.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
-    await loadDirectory(parent);
-    await fileExplorerRef.value?.scrollToActiveFile(normFile);
-    setStatus(`已自动挂载并定位文件: ${normFile}`);
-    return;
-  }
-
-  // Walk every ancestor folder from mountedDir down to parent and expand in tree
-  const rel = parent.slice(normRoot.length).replace(/^\/+/, '');
-  const segments = rel ? rel.split('/').filter(Boolean) : [];
-  let cursor = normRoot;
-  let currentEntries = workspaceEntries.value;
-  for (const seg of segments) {
-    const matched = currentEntries.find(
-      (entry) => entry.isDir && entry.name.toLowerCase() === seg.toLowerCase(),
-    );
-    cursor = matched ? matched.path : `${cursor}/${seg}`;
-    try {
-      const kids = await listWorkspaceFiles(cursor);
-      fileTreeChildren[cursor] = kids;
-      expandedFileDirs[cursor] = true;
-      currentEntries = kids;
-    } catch {
-      break;
-    }
-  }
-  await fileExplorerRef.value?.scrollToActiveFile(normFile);
-  setStatus(`已在文件树中定位: ${normFile}`);
-}
-
-async function locateActiveFileInTree() {
-  await locateFileInTreeByPath(activeTab.value?.path ?? '');
-}
-
-async function handleRevealInExplorer(targetPath: string) {
-  if (!targetPath) return;
-  try {
-    await revealInExplorer(targetPath);
-  } catch (err) {
-    if (
-      isUnauthorizedFileError(err) &&
-      isDemoHandbookPath(targetPath) &&
-      workspaceInfo.value?.workspaceDir
-    ) {
-      try {
-        const activeDemo = `${normalizeSlashPath(workspaceInfo.value.workspaceDir)}/示例查询手册.md`;
-        await revealInExplorer(activeDemo);
-        return;
-      } catch {
-        // fall through to friendly message
-      }
-    }
-    const classified = classifyFileAccessError(err, targetPath, 'reveal');
-    setStatus(`打开系统位置失败: ${classified.summary}`, true);
-  }
-}
-
-// ==================== Snippets ====================
-
-function insertSnippetIntoEditor(sql: string) {
-  if (editorCollapsed.value) {
-    setEditorCollapsed(false);
-  }
-  if (!activeTab.value) {
-    createNewConsoleTab(sql);
-  } else {
-    editorRef.value?.insertText(`\n${sql}\n`);
-  }
-  setStatus('已插入 SQL 代码片段到编辑器');
-}
-
-function openNewSnippetForm() {
-  const tab = activeTab.value;
-  editingSnippetId.value = null;
-  snippetDraftTitle.value = '';
-  snippetDraftCategory.value = '自定义';
-  snippetDraftSql.value = (tab?.cursor.selectedText.trim() || '').slice(0, 4000);
-  showSnippetEditorForm.value = true;
-}
-
-function openEditSnippetForm(snip: SqlSnippet) {
-  editingSnippetId.value = snip.id;
-  snippetDraftTitle.value = snip.title;
-  snippetDraftCategory.value = snip.category || '自定义';
-  snippetDraftSql.value = snip.sql;
-  showSnippetEditorForm.value = true;
-}
-
-function saveSnippetDraftForm() {
-  const sql = snippetDraftSql.value.trim();
-  if (!sql) {
-    setStatus('请输入代码片段 SQL 内容', true);
-    return;
-  }
-  const title = snippetDraftTitle.value.trim() || sql.split('\n')[0].replace(/^--\s*/, '').slice(0, 32) || '自定义 SQL 片段';
-  const category = snippetDraftCategory.value.trim() || '自定义';
-  if (editingSnippetId.value && editingSnippetId.value.startsWith('custom-')) {
-    customSnippets.value = customSnippets.value.map((s) =>
-      s.id === editingSnippetId.value ? { ...s, title, category, sql } : s,
-    );
-  } else {
-    const entry: SqlSnippet = {
-      id: `custom-${Date.now()}`,
-      title,
-      category,
-      sql,
-    };
-    customSnippets.value = [entry, ...customSnippets.value].slice(0, 80);
-  }
-  localStorage.setItem('pacergrip.snippets', JSON.stringify(customSnippets.value));
-  showSnippetEditorForm.value = false;
-  editingSnippetId.value = null;
-  setStatus(`已保存代码片段: ${title}`);
-}
-
-async function handleExportCustomSnippets() {
-  if (customSnippets.value.length === 0) {
-    setStatus('当前没有自定义代码片段可导出', true);
-    return;
-  }
-  const payload = JSON.stringify(customSnippets.value, null, 2);
-  if (isTauriRuntime()) {
-    const path = await pickSaveFilePath('pacer_snippets.json');
-    if (path) {
-      await saveTextFile(path, payload, 'UTF-8', 'LF', false);
-      setStatus(`已导出 ${customSnippets.value.length} 个代码片段 -> ${path}`);
-      return;
-    }
-  }
-  await copyText(payload);
-}
-
-async function handleImportCustomSnippets() {
-  if (!isTauriRuntime()) return;
-  const path = await pickTextFileToOpen();
-  if (!path) return;
-  try {
-    const opened = await openTextFile(path);
-    const parsed = JSON.parse(opened.content);
-    if (!Array.isArray(parsed)) {
-      setStatus('导入文件格式错误，应为代码片段 JSON 数组', true);
-      return;
-    }
-    const existingIds = new Set(customSnippets.value.map((s) => s.id));
-    let added = 0;
-    const nextList = [...customSnippets.value];
-    for (const raw of parsed) {
-      if (!raw || typeof raw.sql !== 'string' || !raw.sql.trim()) continue;
-      const id =
-        typeof raw.id === 'string' && raw.id.startsWith('custom-') && !existingIds.has(raw.id)
-          ? raw.id
-          : `custom-${Date.now()}-${added}`;
-      existingIds.add(id);
-      nextList.unshift({
-        id,
-        title: String(raw.title || '导入片段'),
-        category: String(raw.category || '自定义'),
-        sql: raw.sql,
-      });
-      added += 1;
-    }
-    customSnippets.value = nextList.slice(0, 80);
-    localStorage.setItem('pacergrip.snippets', JSON.stringify(customSnippets.value));
-    setStatus(`已导入 ${added} 个自定义 SQL 代码片段`);
-  } catch (err) {
-    setStatus(`导入代码片段失败: ${String(err)}`, true);
-  }
-}
-
-function saveCurrentAsSnippet() {
-  const tab = activeTab.value;
-  if (!tab) {
-    openNewSnippetForm();
-    return;
-  }
-  const sql = (tab.cursor.selectedText.trim() || tab.content.trim()).slice(0, 4000);
-  if (!sql) {
-    openNewSnippetForm();
-    return;
-  }
-  const title = sql.split('\n')[0].replace(/^--\s*/, '').slice(0, 32) || '自定义 SQL 片段';
-  const entry: SqlSnippet = {
-    id: `custom-${Date.now()}`,
-    title,
-    category: '自定义',
-    sql,
-  };
-  customSnippets.value = [entry, ...customSnippets.value].slice(0, 80);
-  localStorage.setItem('pacergrip.snippets', JSON.stringify(customSnippets.value));
-  setStatus(`已保存代码片段: ${title}`);
-}
-
-function removeCustomSnippet(id: string) {
-  customSnippets.value = customSnippets.value.filter((s) => s.id !== id);
-  localStorage.setItem('pacergrip.snippets', JSON.stringify(customSnippets.value));
-}
+// ==================== File, Markdown & Snippets Operations (Extracted Composable) ====================
+const {
+  bumpConsoleCounter,
+  createNewConsoleTab,
+  cleanupTabMaps,
+  pushClosedTabs,
+  closeEditorTab,
+  confirmUnsavedSaveClose,
+  confirmUnsavedDiscardClose,
+  closeOtherTabs,
+  closeAllTabs,
+  closeTabsToLeft,
+  closeTabsToRight,
+  closeUnmodifiedTabs,
+  tabCtxMenu,
+  tabCtxTab,
+  tabCtxIndex,
+  openTabContextMenu,
+  reopenLastClosedTab,
+  switchAdjacentTab,
+  recordRecentFile,
+  openFileDtoInTab,
+  replaceRecentFileEntry,
+  reauthorizeAndOpenFile,
+  openFileFromDialog,
+  openLocalFileByPath,
+  openDemoMarkdownHandbook,
+  saveActiveTab,
+  handleReloadEncoding,
+  handleConvertEncoding,
+  toggleLineEndingQuick,
+  mountFolderDialog,
+  reauthorizeAndMountDir,
+  loadDirectory,
+  toggleRootDirExpanded,
+  closeMountedDir,
+  toggleShowRecentFiles,
+  removeRecentFile,
+  clearRecentFiles,
+  toggleFileDir,
+  refreshDirectoryInTree,
+  upsertProjectInList,
+  handleBindProjectFolder,
+  handleInitProjectScriptsDir,
+  handleUnbindProjectFolder,
+  handleSwitchToProjectFolder,
+  handleCreateWorkspaceFile,
+  handleCreateWorkspaceDir,
+  handleRenameWorkspaceEntry,
+  handleDuplicateWorkspaceFile,
+  handleDeleteWorkspaceEntry,
+  collapseAllFileDirs,
+  locateFileInTreeByPath,
+  locateActiveFileInTree,
+  handleRevealInExplorer,
+  insertSnippetIntoEditor,
+  openNewSnippetForm,
+  openEditSnippetForm,
+  saveSnippetDraftForm,
+  handleExportCustomSnippets,
+  handleImportCustomSnippets,
+  saveCurrentAsSnippet,
+  removeCustomSnippet,
+} = useWorkspaceFileActions({
+  t,
+  getKeymapDisplay: (id) => keymap.getDisplay(id),
+  tabs,
+  activeTabId,
+  activeTab,
+  splitTabId,
+  closedTabsStack,
+  projects,
+  activeProjectId,
+  activeProject,
+  connections,
+  projectConnections,
+  selectedProfileId,
+  selectedDbName,
+  editorCollapsed,
+  isTabletViewport,
+  isPhoneViewport,
+  mobilePane,
+  leftTool,
+  rightTool,
+  openMenu,
+  busy,
+  activeModal,
+  pendingCloseTabId,
+  unsavedContext,
+  astAnalysis,
+  redisWorkspaceMode,
+  mountedDir,
+  rootDirExpanded,
+  workspaceEntries,
+  fileTreeChildren,
+  expandedFileDirs,
+  recentFiles,
+  showRecentFiles,
+  workspaceInfo,
+  consoleScratchPaths,
+  lastSavedScratchContent,
+  errorDiagnosticByTab,
+  byteSizeTimers,
+  sessionIsolationMode,
+  txStatusBySession,
+  searchPathBySession,
+  customSnippets,
+  showSnippetEditorForm,
+  editingSnippetId,
+  snippetDraftTitle,
+  snippetDraftCategory,
+  snippetDraftSql,
+  createEmptyCursor,
+  resolveValidProfileId,
+  isRedisProfile,
+  isTabDirty,
+  getTxStatusKey,
+  getFileDbBinding,
+  saveFileDbBinding,
+  applyTabDatabaseBinding,
+  setEditorCollapsed,
+  scheduleAstInspect,
+  focusEditor: () => editorRef.value?.focus(),
+  insertEditorText: (txt) => editorRef.value?.insertText(txt),
+  openFilesPanel,
+  scrollFileExplorerToPath: async (fp) => {
+    await fileExplorerRef.value?.scrollToActiveFile(fp);
+  },
+  recordActiveTabHistorySnapshot: (tab, reason) => recordActiveTabHistorySnapshot(tab, reason === 'save' ? 'save' : reason === 'execute' ? 'run' : 'manual'),
+  setStatus,
+  showToast,
+  copyText: (text: string) => copyText(text),
+  onConsoleTabActivated: () => workspaceTabs.activateSqlConsole(),
+});
 
 // ==================== Search Everywhere (Ctrl+K) ====================
 
@@ -9921,7 +6059,10 @@ const searchItems = computed<SearchEverywhereItem[]>(() => {
 async function handleSelectSearchItem(item: SearchEverywhereItem) {
   activeModal.value = 'none';
   if (item.category === 'action') {
-    if (item.id === 'act-sql-notebook') openSqlNotebookFromWorkspace();
+    if (item.id === 'act-vector-graph-studio') openVectorGraphStudioFromWorkspace('vector');
+    else if (item.id === 'act-cloud-tunnel') openCloudTunnelModal();
+    else if (item.id === 'act-inline-ai-diff') openInlineAiDiffRewrite();
+    else if (item.id === 'act-sql-notebook') openSqlNotebookFromWorkspace();
     else if (item.id === 'act-workspace-git') openWorkspaceGitFromWorkspace();
     else if (item.id === 'act-mpp-workbench') openMppLakeStreamFromWorkspace('mpp');
     else if (item.id === 'act-open-file') await openFileFromDialog();
@@ -9975,384 +6116,81 @@ async function handleSelectSearchItem(item: SearchEverywhereItem) {
   }
 }
 
-// ==================== Configurable Keymap Global Dispatcher ====================
-let lastShiftTapAt = 0;
-let otherKeyDuringShift = false;
-
-function onGlobalKeyup(e: KeyboardEvent) {
-  if (!keymap.doubleShiftSearch.value || activeModal.value === 'shortcuts') return;
-  if (e.key === 'Shift' && !otherKeyDuringShift) {
-    const now = Date.now();
-    if (now - lastShiftTapAt < 350) {
-      lastShiftTapAt = 0;
-      activeModal.value = activeModal.value === 'search' ? 'none' : 'search';
-    } else {
-      lastShiftTapAt = now;
-    }
-  }
-}
-
-const isWindowFullscreen = ref(false);
-const savedPanelSnapshotBeforeMax = ref<{
-  left: 'database' | 'files' | 'snippets' | null;
-  right: 'files' | 'structure' | 'extensions' | null;
-  bottom: boolean;
-} | null>(null);
-
-async function handleToggleFullscreen() {
-  try {
-    const next = await toggleWindowFullscreen();
-    isWindowFullscreen.value = next;
-    setStatus(next ? '已进入全屏模式（再按 F11 退出）' : '已退出全屏模式');
-  } catch (err) {
-    setStatus(`切换全屏模式失败: ${String(err)}`, true);
-  }
-}
-
-function handleToggleMaximizeEditor() {
-  const anyPanelOpen = leftTool.value !== null || rightTool.value !== null || bottomVisible.value;
-  if (anyPanelOpen) {
-    savedPanelSnapshotBeforeMax.value = {
-      left: leftTool.value,
-      right: rightTool.value,
-      bottom: bottomVisible.value,
-    };
-    leftTool.value = null;
-    rightTool.value = null;
-    bottomVisible.value = false;
-    setEditorCollapsed(false);
-    setStatus(`已隐藏全部工具窗口，最大化编辑器（再按 ${keymap.getDisplay('maximizeEditor')} 恢复）`);
-  } else {
-    const prev = savedPanelSnapshotBeforeMax.value;
-    leftTool.value = prev?.left ?? 'database';
-    rightTool.value = prev?.right ?? null;
-    bottomVisible.value = prev?.bottom ?? true;
-    savedPanelSnapshotBeforeMax.value = null;
-    setStatus('已恢复工具窗口布局');
-  }
-}
-
-async function handleRefreshActiveSchema() {
-  const prof = activeProfile.value;
-  if (!prof) {
-    setStatus('请先选择目标数据源后再刷新架构', true);
-    return;
-  }
-  await loadDatabasesForProfile(prof, false);
-  const db = activeTab.value?.dbName || selectedDbName.value;
-  if (db) {
-    await loadTablesForDb(prof, db);
-  }
-  setStatus(`已刷新数据源「${prof.name}」${db ? ` / ${db}` : ''} 架构缓存`);
-}
-
-function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Shift') {
-    otherKeyDuringShift = true;
-  } else {
-    otherKeyDuringShift = false;
-  }
-
-  // While recording inside the Keymap Configurator modal, let the modal capture raw keys cleanly
-  if (activeModal.value === 'shortcuts') {
-    return;
-  }
-
-  const mod = e.ctrlKey || e.metaKey;
-  const keyLow = e.key.toLowerCase();
-
-  // DataGrip / IDEA Full Screen (F11 on Win/Linux; Ctrl+Cmd+F / Cmd+Option+F on macOS)
-  if (
-    matchesCombo(e, keymap.getCombo('toggleFullscreen')) ||
-    (IS_MAC && e.ctrlKey && e.metaKey && !e.altKey && !e.shiftKey && e.code === 'KeyF')
-  ) {
-    e.preventDefault();
-    e.stopPropagation();
-    void handleToggleFullscreen();
-    return;
-  }
-
-  // DataGrip / IDEA Hide All Tool Windows / Maximize Editor (Ctrl+Shift+F12)
-  if (matchesCombo(e, keymap.getCombo('maximizeEditor'))) {
-    e.preventDefault();
-    e.stopPropagation();
-    handleToggleMaximizeEditor();
-    return;
-  }
-
-  // Close current SQL / file editor tab (DataGrip/IDEA default: Ctrl+F4 on Win/Linux, Cmd+W on macOS)
-  if (matchesCombo(e, keymap.getCombo('closeTab')) || (mod && e.key === 'F4')) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (activeModal.value !== 'none') {
-      activeModal.value = 'none';
-    } else if (activeTab.value) {
-      closeEditorTab(activeTab.value.id);
-    }
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('reopenTab'))) {
-    e.preventDefault();
-    reopenLastClosedTab();
-    return;
-  }
-
-  // DataGrip / IDEA Find Action Command Palette (Ctrl+Shift+A / Cmd+Shift+A)
-  if (mod && e.shiftKey && !e.altKey && keyLow === 'a') {
-    e.preventDefault();
-    e.stopPropagation();
+// ==================== Configurable Keymap Global Dispatcher (Extracted Composable) ====================
+const {
+  isWindowFullscreen,
+  onGlobalKeyup,
+  handleToggleFullscreen,
+  handleToggleMaximizeEditor,
+  handleRefreshActiveSchema,
+  onGlobalKeydown,
+  onGlobalClick,
+  copyText,
+} = useGlobalKeymapDispatcher({
+  keymap,
+  activeModal,
+  openMenu,
+  mainMenuBarVisible,
+  tabCtxMenu,
+  leftTool,
+  rightTool,
+  bottomVisible,
+  activeProfile,
+  activeTab,
+  selectedDbName,
+  queryExecuting,
+  editorFontSize,
+  editorRef,
+  clipboardHistory,
+  inlineAiDiffVisible,
+  cloudTunnelModalOpen,
+  vectorGraphFloatingVisible,
+  commandPaletteVisible,
+  visualQueryBuilderVisible,
+  biDashboardVisible,
+  routineProfilerVisible,
+  virtualFkModalVisible,
+  sqlFormatterProfileVisible,
+  sqlParamModalOpen,
+  aiAssistantVisible,
+  localHistoryVisible,
+  wholeDbDiffVisible,
+  findInDbVisible,
+  userPrivilegeVisible,
+  mockDataVisible,
+  backupRestoreVisible,
+  automationTasksVisible,
+  mcpServerModalOpen,
+  localDriversModalOpen,
+  setStatus: (msg, isErr) => setStatus(msg, isErr),
+  t: (key: 'copiedNotice') => t(key),
+  setEditorCollapsed: (collapsed) => setEditorCollapsed(collapsed),
+  loadDatabasesForProfile: (prof, silent) => loadDatabasesForProfile(prof, silent),
+  loadTablesForDb: (prof, db) => loadTablesForDb(prof, db),
+  closeEditorTab: (tabId) => closeEditorTab(tabId),
+  reopenLastClosedTab: () => reopenLastClosedTab(),
+  openInlineAiDiffRewrite: () => openInlineAiDiffRewrite(),
+  toggleCommandPalette: () => {
     commandPaletteVisible.value = !commandPaletteVisible.value;
-    return;
-  }
-
-  if (
-    matchesCombo(e, keymap.getCombo('searchEverywhere')) ||
-    (mod && !e.altKey && !e.shiftKey && (keyLow === 'n' || keyLow === 'e') && keymap.activePreset.value === 'idea')
-  ) {
-    e.preventDefault();
-    activeModal.value = activeModal.value === 'search' ? 'none' : 'search';
-    return;
-  }
-
-  if (
-    matchesCombo(e, keymap.getCombo('openDataSources')) ||
-    (mod && e.altKey && e.shiftKey && e.code === 'KeyS') ||
-    (IS_MAC && mod && !e.altKey && !e.shiftKey && e.code === 'Semicolon')
-  ) {
-    e.preventDefault();
-    e.stopPropagation();
-    openDataSourcesDialog(true);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('refreshSchema'))) {
-    e.preventDefault();
-    void handleRefreshActiveSchema();
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('findUsages'))) {
-    e.preventDefault();
-    openDataGripPowerModal('usages-rename');
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('sqlGenerator'))) {
-    e.preventDefault();
-    openDataGripPowerModal('sql-generator');
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('clipboardHistory'))) {
-    e.preventDefault();
-    openDataGripPowerModal('clipboard-grid');
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('newScratch'))) {
-    e.preventDefault();
-    void handleCreateScratchFile();
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('cancelQuery'))) {
-    if (queryExecuting.value) {
-      e.preventDefault();
-      void handleCancelRunningQuery();
-      return;
-    }
-  }
-
-  if (matchesCombo(e, keymap.getCombo('openKeymap'))) {
-    e.preventDefault();
-    openShortcutsModal('keymap');
-    return;
-  }
-
-  if (
-    matchesCombo(e, keymap.getCombo('newConsole')) ||
-    (mod && e.shiftKey && keyLow === 'l')
-  ) {
-    e.preventDefault();
-    createNewConsoleTab('');
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('openFile'))) {
-    e.preventDefault();
-    void openFileFromDialog();
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('saveFileAs'))) {
-    e.preventDefault();
-    void saveActiveTab(true);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('saveFile'))) {
-    e.preventDefault();
-    e.stopPropagation();
-    void saveActiveTab(false);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('locateFile'))) {
-    e.preventDefault();
-    void locateActiveFileInTree();
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('toggleDbPanel'))) {
-    e.preventDefault();
-    toggleLeftTool('database');
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('toggleFilesPanel'))) {
-    e.preventDefault();
-    toggleFilesPanel();
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('toggleStructurePanel'))) {
-    e.preventDefault();
-    rightTool.value = rightTool.value === 'structure' ? null : 'structure';
-    return;
-  }
-
-  if (
-    matchesCombo(e, keymap.getCombo('toggleBottomPanel')) ||
-    (e.altKey && !mod && !e.shiftKey && e.code === 'Digit4' && keymap.activePreset.value === 'idea')
-  ) {
-    e.preventDefault();
-    toggleBottomMinimize();
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('prevTab'))) {
-    e.preventDefault();
-    switchAdjacentTab(-1);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('nextTab'))) {
-    e.preventDefault();
-    switchAdjacentTab(1);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('zoomIn'))) {
-    e.preventDefault();
-    setEditorFontSize(editorFontSize.value + 1);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('zoomOut'))) {
-    e.preventDefault();
-    setEditorFontSize(editorFontSize.value - 1);
-    return;
-  }
-
-  if (matchesCombo(e, keymap.getCombo('zoomReset'))) {
-    e.preventDefault();
-    setEditorFontSize(13);
-    return;
-  }
-
-  const targetEl = e.target as HTMLElement | null;
-  const inEditor = Boolean(targetEl?.closest?.('.cm-editor'));
-  const inInput =
-    targetEl instanceof HTMLInputElement ||
-    targetEl instanceof HTMLTextAreaElement ||
-    targetEl instanceof HTMLSelectElement;
-  if (activeModal.value === 'none' && !inEditor && !inInput) {
-    if (matchesCombo(e, keymap.getCombo('runCurrent'))) {
-      e.preventDefault();
-      void runActiveEditor(false);
-      return;
-    }
-    if (matchesCombo(e, keymap.getCombo('runAll'))) {
-      e.preventDefault();
-      void runActiveEditor(true);
-      return;
-    }
-    if (
-      matchesCombo(e, keymap.getCombo('explainSql')) ||
-      (mod && e.altKey && e.shiftKey && e.code === 'KeyE')
-    ) {
-      e.preventDefault();
-      void runExplainActive();
-      return;
-    }
-    if (matchesCombo(e, keymap.getCombo('formatSql'))) {
-      e.preventDefault();
-      void formatActiveSql();
-      return;
-    }
-  }
-
-  if (e.key === 'Escape') {
-    openMenu.value = null;
-    tabCtxMenu.visible = false;
-    if (commandPaletteVisible.value) {
-      commandPaletteVisible.value = false;
-    } else if (visualQueryBuilderVisible.value) {
-      visualQueryBuilderVisible.value = false;
-    } else if (biDashboardVisible.value) {
-      biDashboardVisible.value = false;
-    } else if (routineProfilerVisible.value) {
-      routineProfilerVisible.value = false;
-    } else if (virtualFkModalVisible.value) {
-      virtualFkModalVisible.value = false;
-    } else if (sqlFormatterProfileVisible.value) {
-      sqlFormatterProfileVisible.value = false;
-    } else if (sqlParamModalOpen.value) {
-      sqlParamModalOpen.value = false;
-    } else if (aiAssistantVisible.value) {
-      aiAssistantVisible.value = false;
-    } else if (localHistoryVisible.value) {
-      localHistoryVisible.value = false;
-    } else if (wholeDbDiffVisible.value) {
-      wholeDbDiffVisible.value = false;
-    } else if (findInDbVisible.value) {
-      findInDbVisible.value = false;
-    } else if (userPrivilegeVisible.value) {
-      userPrivilegeVisible.value = false;
-    } else if (mockDataVisible.value) {
-      mockDataVisible.value = false;
-    } else if (backupRestoreVisible.value) {
-      backupRestoreVisible.value = false;
-    } else if (automationTasksVisible.value) {
-      automationTasksVisible.value = false;
-    } else if (mcpServerModalOpen.value) {
-      mcpServerModalOpen.value = false;
-    } else if (localDriversModalOpen.value) {
-      localDriversModalOpen.value = false;
-    } else if (activeModal.value !== 'none') {
-      activeModal.value = 'none';
-    } else {
-      editorRef.value?.focus();
-    }
-  }
-}
-
-function onGlobalClick() {
-  openMenu.value = null;
-  mainMenuBarVisible.value = false;
-  tabCtxMenu.visible = false;
-}
-
-async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-    clipboardHistory.value = pushClipboardHistoryEntry(text, 'Pacer Studio');
-    setStatus(t('copiedNotice'));
-  } catch {
-    setStatus('复制失败', true);
-  }
-}
+  },
+  openDataSourcesDialog: (toggleIfOpen) => openDataSourcesDialog(toggleIfOpen),
+  openDataGripPowerModal: (mode) => openDataGripPowerModal(mode),
+  handleCreateScratchFile: () => handleCreateScratchFile(),
+  handleCancelRunningQuery: () => handleCancelRunningQuery(),
+  openShortcutsModal: (tab) => openShortcutsModal(tab),
+  createNewConsoleTab: (sql) => createNewConsoleTab(sql),
+  openFileFromDialog: () => openFileFromDialog(),
+  saveActiveTab: (saveAs) => saveActiveTab(saveAs),
+  locateActiveFileInTree: () => locateActiveFileInTree(),
+  toggleLeftTool: (tool) => toggleLeftTool(tool),
+  toggleFilesPanel: () => toggleFilesPanel(),
+  toggleBottomMinimize: () => toggleBottomMinimize(),
+  switchAdjacentTab: (delta) => switchAdjacentTab(delta),
+  setEditorFontSize: (size) => setEditorFontSize(size),
+  runActiveEditor: (runAll) => runActiveEditor(runAll),
+  runExplainActive: () => runExplainActive(),
+  formatActiveSql: () => formatActiveSql(),
+});
 
 function handleMdHeadingClick(line: number) {
   if (!activeTab.value) return;
@@ -10447,20 +6285,7 @@ function openImportModalForProject(targetProjectId?: string) {
   activeModal.value = 'import';
 }
 
-// ==================== Workspace Tabs Session Persistence ====================
-const SESSION_TABS_KEY = 'pacer.session.tabs.v1';
-
-interface SavedSessionTab {
-  title: string;
-  path: string | null;
-  fileKind: string;
-  content?: string;
-  profileId: string;
-  dbName: string;
-  mdViewMode: 'source' | 'split' | 'preview';
-  readOnly: boolean;
-}
-
+// ==================== Workspace Directory & Local Plugins ====================
 function openWorkspaceDirInTree() {
   const dir = workspaceInfo.value?.workspaceDir;
   if (!dir) return;
@@ -10495,188 +6320,23 @@ async function handleCreateSamplePlugin() {
   }
 }
 
-let sessionSaveTimer: number | null = null;
-function scheduleSaveSession() {
-  if (sessionSaveTimer !== null) window.clearTimeout(sessionSaveTimer);
-  sessionSaveTimer = window.setTimeout(() => {
-    try {
-      const payload = {
-        activeIndex: tabs.value.findIndex((t) => t.id === activeTabId.value),
-        selectedProfileId: selectedProfileId.value,
-        selectedDbName: selectedDbName.value,
-        tabs: tabs.value.slice(0, 20).map(
-          (t): SavedSessionTab => ({
-            title: t.title,
-            path: t.path,
-            fileKind: t.fileKind,
-            content: t.path ? undefined : t.content.slice(0, 50000),
-            profileId: t.profileId,
-            dbName: t.dbName,
-            mdViewMode: t.mdViewMode,
-            readOnly: t.readOnly,
-          }),
-        ),
-      };
-      localStorage.setItem(SESSION_TABS_KEY, JSON.stringify(payload));
-    } catch {
-      // non-fatal
-    }
-    if (isTauriRuntime()) {
-      for (const tab of tabs.value) {
-        if (
-          !tab.path &&
-          tab.content.length <= 500_000 &&
-          lastSavedScratchContent[tab.id] !== tab.content
-        ) {
-          const snapshot = tab.content;
-          void saveConsoleScratch(tab.title, snapshot)
-            .then((savedPath) => {
-              if (savedPath) {
-                consoleScratchPaths[tab.id] = savedPath;
-                lastSavedScratchContent[tab.id] = snapshot;
-              }
-            })
-            .catch(() => {});
-        }
-      }
-    }
-  }, 1200);
-}
-
-async function restoreEditorSession() {
-  try {
-    const raw = localStorage.getItem(SESSION_TABS_KEY);
-    if (!raw) return;
-    const saved = JSON.parse(raw) as {
-      activeIndex?: number;
-      selectedProfileId?: string;
-      selectedDbName?: string;
-      tabs?: SavedSessionTab[];
-    };
-    if (saved.selectedProfileId) selectedProfileId.value = saved.selectedProfileId;
-    if (saved.selectedDbName) selectedDbName.value = saved.selectedDbName;
-    if (!Array.isArray(saved.tabs)) return;
-
-    const baseTs = Date.now();
-    const isDesktop = isTauriRuntime();
-    const skippedUnauthorizedPaths: string[] = [];
-    const restoredSlots = await Promise.all(
-      saved.tabs.map(async (s, i): Promise<EditorTab | null> => {
-        if (s.path && isDesktop) {
-          try {
-            const dto = await openTextFile(s.path);
-            const fileBinding = getFileDbBinding(dto.path);
-            const fallbackProfId =
-              s.profileId || fileBinding?.profileId || selectedProfileId.value || connections.value[0]?.id || '';
-            const fallbackDb = s.dbName || fileBinding?.dbName || '';
-            return {
-              id: `restored-${baseTs}-${i}`,
-              title: dto.name,
-              path: dto.path,
-              fileKind: dto.fileKind,
-              content: dto.content,
-              savedContent: dto.content,
-              encoding: dto.encoding,
-              hasBom: dto.hasBom,
-              lineEnding: dto.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
-              byteSize: dto.byteSize,
-              readOnly: Boolean(s.readOnly),
-              profileId: fallbackProfId,
-              dbName: fallbackDb,
-              mdViewMode: dto.fileKind === 'markdown' ? (s.mdViewMode || 'preview') : 'source',
-              cursor: createEmptyCursor(dto.content),
-            };
-          } catch (restoreErr) {
-            if (
-              (isUnauthorizedFileError(restoreErr) || isFileNotFoundError(restoreErr)) &&
-              isDemoHandbookPath(s.path)
-            ) {
-              try {
-                const healed = await createDemoMarkdownFile();
-                replaceRecentFileEntry(s.path, healed.path);
-                return {
-                  id: `restored-${baseTs}-${i}`,
-                  title: healed.name,
-                  path: healed.path,
-                  fileKind: healed.fileKind,
-                  content: healed.content,
-                  savedContent: healed.content,
-                  encoding: healed.encoding,
-                  hasBom: healed.hasBom,
-                  lineEnding: healed.lineEnding === 'CRLF' ? 'CRLF' : 'LF',
-                  byteSize: healed.byteSize,
-                  readOnly: Boolean(s.readOnly),
-                  profileId: s.profileId || selectedProfileId.value || connections.value[0]?.id || '',
-                  dbName: s.dbName || '',
-                  mdViewMode: s.mdViewMode || 'preview',
-                  cursor: createEmptyCursor(healed.content),
-                };
-              } catch {
-                return null;
-              }
-            }
-            if (isUnauthorizedFileError(restoreErr)) {
-              skippedUnauthorizedPaths.push(s.path);
-            }
-            // File may have been moved/deleted or outside workspace; skip safely
-            return null;
-          }
-        }
-        if (!s.path) {
-          const content = s.content ?? '';
-          consoleCounter += 1;
-          return {
-            id: `restored-console-${baseTs}-${i}`,
-            title: s.title || `console_${consoleCounter}.sql`,
-            path: null,
-            fileKind: s.fileKind || 'sql',
-            content,
-            savedContent: content,
-            encoding: 'UTF-8',
-            hasBom: false,
-            lineEnding: 'LF',
-            byteSize: estimateUtf8Bytes(content),
-            readOnly: Boolean(s.readOnly),
-            profileId: resolveValidProfileId(s.profileId),
-            dbName:
-              s.profileId && connections.value.some((c) => c.id === s.profileId)
-                ? s.dbName || ''
-                : '',
-            mdViewMode: 'source',
-            cursor: createEmptyCursor(content),
-          };
-        }
-        return null;
-      }),
-    );
-    const restored = restoredSlots.filter((item): item is EditorTab => item !== null);
-    if (saved.tabs.length === 0) {
-      tabs.value = [];
-      activeTabId.value = '';
-    } else if (restored.length > 0) {
-      tabs.value = restored;
-      const idx = Math.max(0, Math.min(saved.activeIndex ?? 0, restored.length - 1));
-      activeTabId.value = restored[idx].id;
-      void applyTabDatabaseBinding(restored[idx], false);
-    }
-    if (skippedUnauthorizedPaths.length > 0) {
-      const firstPath = skippedUnauthorizedPaths[0];
-      showToast(
-        `上次会话中有 ${skippedUnauthorizedPaths.length} 个工作区外文件需重新授权后才能恢复`,
-        'info',
-        7500,
-        {
-          label: '重新选择打开',
-          onClick: () => {
-            void reauthorizeAndOpenFile(firstPath);
-          },
-        },
-      );
-    }
-  } catch {
-    // non-fatal
-  }
-}
+const { scheduleSaveSession, restoreEditorSession, clearSessionSaveTimer } = useEditorSessionPersistence({
+  tabs,
+  activeTabId,
+  selectedProfileId,
+  selectedDbName,
+  connections,
+  consoleScratchPaths,
+  lastSavedScratchContent,
+  getFileDbBinding: (fp) => getFileDbBinding(fp),
+  createEmptyCursor: (content) => createEmptyCursor(content),
+  replaceRecentFileEntry: (oldP, newP) => replaceRecentFileEntry(oldP, newP),
+  bumpConsoleCounter: () => bumpConsoleCounter(),
+  resolveValidProfileId: (pid) => resolveValidProfileId(pid),
+  applyTabDatabaseBinding: (tab, silent) => applyTabDatabaseBinding(tab, silent),
+  showToast: (msg, lvl, dur, act) => showToast(msg, lvl, dur, act),
+  reauthorizeAndOpenFile: (fp) => reauthorizeAndOpenFile(fp),
+});
 
 watch(
   [
@@ -10862,6 +6522,16 @@ onMounted(async () => {
   if (isOhosEnv) {
     await handleIncomingOhosFile();
   }
+  // Hydrate detached multi-screen studio tool when launched with `?detachedTool=<key>`
+  try {
+    const hydratedTool = workspaceTabs.hydrateDetachedToolFromQuery(window.location.search);
+    if (hydratedTool) {
+      setEditorCollapsed(false);
+      setStatus(`已载入独立副屏工作台「${hydratedTool.title}」`);
+    }
+  } catch {
+    // non-fatal
+  }
   // Hydrate detached multi-screen tab when launched with `?detached=<key>`
   try {
     const detachedKey = new URLSearchParams(window.location.search).get('detached');
@@ -10938,10 +6608,7 @@ onBeforeUnmount(() => {
     window.clearTimeout(astTimer);
     astTimer = null;
   }
-  if (sessionSaveTimer !== null) {
-    window.clearTimeout(sessionSaveTimer);
-    sessionSaveTimer = null;
-  }
+  clearSessionSaveTimer();
   if (mdHighlightTimer !== null) {
     window.clearTimeout(mdHighlightTimer);
     mdHighlightTimer = null;
@@ -10956,6 +6623,118 @@ onBeforeUnmount(() => {
   window.removeEventListener('mousemove', onResizeMove);
   window.removeEventListener('mouseup', stopResize);
 });
+const modalRegistryHandlers = {
+  closeMainModal: () => {
+    pendingCloseTabId.value = null;
+    pendingParamExec.value = null;
+    unsavedContext.value = null;
+    activeModal.value = 'none';
+  },
+  openPacerServerModal,
+  openLocalDriversModal,
+  handleSaveProject,
+  handleDeleteProject,
+  handleExecuteGridSql,
+  handleSaveConnection,
+  selectEditProfile: (prof: ConnectionProfile | null) => { editingProfile.value = prof; },
+  handleDuplicateProfileInModal,
+  handleDeleteProfileInModal,
+  handleImportDbeaverPath,
+  handleImportDbeaverText,
+  handleExportDbeaverJson,
+  handleExportDbeaverDbp,
+  handleExportDbeaverFolder,
+  handleExportConnectionsXlsx,
+  handleExportPacerBundle,
+  handleImportPacerBundle,
+  handleModalTestResult,
+  handleReloadEncoding,
+  handleConvertEncoding,
+  confirmDangerExecution,
+  handleConfirmParams,
+  handleRunParamsRaw,
+  handleSubmitPassword,
+  handleSelectSearchItem,
+  confirmUnsavedSaveClose,
+  confirmUnsavedDiscardClose,
+  setStatus,
+  showToast,
+  closeToolModal: () => { activeToolModal.value = 'none'; },
+  handleRunToolStatements,
+  handleSendToolSqlToEditor,
+  closeAdvancedModal: () => { advancedModalKind.value = 'none'; },
+  handleJumpQueryFromTool,
+  handleJumpStructureFromTool,
+  handleSendAdvancedSqlToEditor,
+  handleRunAdvancedStatements,
+  closeServerMonitor: () => { serverMonitorVisible.value = false; },
+  handleKillServerSession,
+  closeErDiagram: () => { erDiagramVisible.value = false; },
+  handleQueryTop100,
+  handleRunWholeDbOrErdStatements,
+  closeCommercialModal: () => { commercialModalKind.value = 'none'; },
+  handleSendCommercialSqlToEditor,
+  handleRunCommercialStatements,
+  closeSqlToDoc: () => { sqlToDocVisible.value = false; },
+  handleConfirmArchiveSqlToDoc,
+  clearSqlToDocError: () => {
+    sqlToDocError.value = null;
+    sqlToDocNeedsReauth.value = false;
+  },
+  closeRedisExpireModal: () => { redisExpireModal.visible = false; },
+  confirmRedisPrefixExpire,
+  closeUpdateModal: () => { updateModalOpen.value = false; },
+  recheckAppUpdate: () => { void runAppUpdateCheck('manual', false); },
+  handleOpenDownloadUrl,
+  handleIgnoreUpdateVersion,
+  handleUpdateSettings,
+  closePacerServerModal: () => { pacerServerModalOpen.value = false; },
+  handlePacerAuthenticated,
+  handlePacerSynced,
+  handlePacerLoggedOut,
+  handleServerDriversUpdated,
+  handleCloudBackupRestored,
+  handleToggleAutoCloudBackup,
+  openPacerWorkflow,
+  openPacerPluginHub,
+  closeLocalDriversModal: () => { localDriversModalOpen.value = false; },
+  handleLocalDriversUpdated,
+  closeMcpServerModal: () => { mcpServerModalOpen.value = false; },
+  handleMcpStatusChanged,
+  closeStreamingImportWizard: () => { streamingImportWizardOpen.value = false; },
+  closePacerTicketModal: () => { pacerTicketModalOpen.value = false; },
+  handlePacerTicketSubmitted,
+  handleCustomPluginTicketSubmitted,
+  updateLocalPlugins: (list: LocalPluginManifest[]) => {
+    localPlugins.value = list;
+    void refreshActiveCustomPluginSession();
+  },
+  closePacerWorkflow: () => { pacerWorkflowOpen.value = false; },
+  openPacerTicketSubmit,
+  handleOpenTicketSqlInEditor,
+  handlePacerSyncInstances,
+  updatePacerPendingCount: (cnt: number) => { pacerPendingCount.value = cnt; },
+  closePacerPluginHub: () => { pacerPluginHubOpen.value = false; },
+  updateClientPrefs: (next: PacerClientPrefsDto) => {
+    pacerClientPrefs.value = next;
+    if (!next.pluginEnabled) stopPacerPoller();
+    else if (pacerSession.value?.connected) startPacerPoller();
+  },
+  updateNonProdPolicy: (next: NonProdGovernancePolicyDto) => { pacerNonProdPolicy.value = next; },
+  refreshActiveCustomPluginSession: () => { void refreshActiveCustomPluginSession(); },
+  openPluginFile: (path: string) => {
+    pacerPluginHubOpen.value = false;
+    void openLocalFileByPath(path);
+  },
+  closeOhosPrivacyModal: () => { ohosPrivacyModalOpen.value = false; },
+  setOhosLegalTab: (tab: 'summary' | 'privacy' | 'terms') => { ohosLegalTab.value = tab; },
+  handleOhosWithdrawPrivacy,
+  closeCloudTunnelModal: () => { cloudTunnelModalOpen.value = false; },
+  handleApplyTunnelToConnection,
+  closeVectorGraphFloating: () => { vectorGraphFloatingVisible.value = false; },
+  handleOpenVirtualResultTab,
+};
+
 </script>
 
 <template>
@@ -11314,9 +7093,28 @@ onBeforeUnmount(() => {
                 <span>存储过程 / 函数断点单步调试器 (Dry-Run 回滚)...</span>
                 <span class="shortcut-hint">Debug</span>
               </button>
+              <button class="dropdown-item" @click="openMenu = null; openVectorGraphStudioFromWorkspace('vector')">
+                <span>向量检索 / 图库拓扑 / ClickHouse 观测与字段血缘...</span>
+                <span class="shortcut-hint">Vector/Graph</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openVectorGraphStudioFromWorkspace('lineage')">
+                <span>SQL 字段级血缘与变更影响半径分析 DAG...</span>
+                <span class="shortcut-hint">Lineage</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openCloudTunnelModal()">
+                <span>云原生 K8s 端口转发与多跳 SSH ProxyJump 隧道...</span>
+                <span class="shortcut-hint">K8s/SSH</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; openBackupRestoreModal(undefined, undefined, 'streaming_backup')">
+                <span>恒定内存滚动分卷流式备份与选择性恢复...</span>
+                <span class="shortcut-hint">流式分卷</span>
+              </button>
               <button class="dropdown-item" @click="openMenu = null; openBackupRestoreModal(undefined, undefined, 'parallel_backup')">
                 <span>多表并行分块压缩备份 (.pacer-bk) 与单表秒级恢复...</span>
                 <span class="shortcut-hint">并行备份</span>
+              </button>
+              <button class="dropdown-item" @click="openMenu = null; handleToggleStudioDockMode()">
+                <span>工作台模式：{{ workspaceTabs.presentationMode.value === 'docked' ? '当前为中央内联停靠标签（点此切悬浮）' : '当前为悬浮窗（点此切停靠标签）' }}</span>
               </button>
               <div class="dropdown-sep" />
               <button class="dropdown-item" @click="openMenu = null; openMultiEngineStudio('mongodb')">
@@ -11591,7 +7389,7 @@ onBeforeUnmount(() => {
             class="oi-icon-btn md"
             title="打开交互式 SQL 笔记本 (多单元链式分析与图表)"
             aria-label="交互式 SQL 笔记本"
-            @click="openSqlNotebookFromWorkspace"
+            @click="openSqlNotebookFromWorkspace()"
           >
             <IdeIcon name="file-md" :size="15" />
           </button>
@@ -11600,7 +7398,7 @@ onBeforeUnmount(() => {
             class="oi-icon-btn md"
             title="打开工作区原生 Git 工具窗 (分支 / SVG 历史图 / SQL Blame / Diff)"
             aria-label="工作区 Git 工具窗"
-            @click="openWorkspaceGitFromWorkspace"
+            @click="openWorkspaceGitFromWorkspace()"
           >
             <IdeIcon name="history" :size="15" />
           </button>
@@ -12048,174 +7846,37 @@ onBeforeUnmount(() => {
           @run-sql-script-stream="(fp) => openDataGripPowerModal('sessions-stream', { scriptPath: fp })"
         />
 
-        <!-- SQL Snippets Tool Window -->
-        <div v-else-if="leftTool === 'snippets'" style="display: flex; flex-direction: column; flex: 1; min-height: 0">
-          <div class="tw-header">
-            <span class="tw-title">
-              <span class="tw-title-text">{{ t('toolSnippets') }}</span>
-            </span>
-            <div class="tw-actions" style="gap: 4px">
-              <button
-                class="icon-btn compact"
-                title="管理与自定义 SQL 缩写模板 (输入 sel 按 Tab 自动展开)"
-                @click="openShortcutsModal('templates')"
-              >
-                缩写
-              </button>
-              <button
-                class="icon-btn compact"
-                title="保存当前选中/编辑器 SQL 为片段"
-                @click="saveCurrentAsSnippet"
-              >
-                快存
-              </button>
-              <button
-                class="icon-btn compact"
-                title="手动新建自定义代码片段"
-                @click="openNewSnippetForm"
-              >
-                新建
-              </button>
-              <button
-                class="icon-btn compact"
-                title="导出自定义代码片段为 JSON"
-                @click="handleExportCustomSnippets"
-              >
-                导出
-              </button>
-              <button
-                class="icon-btn compact"
-                title="从 JSON 文件导入代码片段"
-                @click="handleImportCustomSnippets"
-              >
-                导入
-              </button>
-              <button
-                class="icon-btn compact"
-                title="收起左侧栏"
-                @click="leftTool = null"
-              >
-                收起
-              </button>
-            </div>
-          </div>
-          <div class="tw-search" style="display: flex; flex-direction: column; gap: 6px">
-            <input v-model="snippetFilter" class="field" placeholder="筛选 SQL 模板..." />
-            <div class="snippet-category-pills">
-              <button
-                v-for="cat in snippetCategories"
-                :key="cat"
-                class="icon-btn compact"
-                :class="{ active: snippetCategoryFilter === cat }"
-                @click="snippetCategoryFilter = cat"
-              >
-                {{ cat === 'ALL' ? '全部' : cat }}
-              </button>
-            </div>
-          </div>
-          <div class="tw-body">
-            <div v-if="showSnippetEditorForm" class="snippet-editor-card">
-              <div style="font-size: 12px; font-weight: 600; margin-bottom: 6px">
-                {{ editingSnippetId ? '编辑代码片段' : '新建自定义代码片段' }}
-              </div>
-              <div style="display: flex; gap: 6px; margin-bottom: 6px">
-                <input v-model="snippetDraftTitle" class="field" placeholder="片段标题..." style="flex: 1" />
-                <input v-model="snippetDraftCategory" class="field" placeholder="分组..." style="width: 82px" />
-              </div>
-              <textarea
-                v-model="snippetDraftSql"
-                class="field"
-                rows="4"
-                style="font-family: var(--font-mono); font-size: 11px; margin-bottom: 6px"
-                placeholder="输入 SQL / Redis 模板..."
-              />
-              <div style="display: flex; justify-content: flex-end; gap: 6px">
-                <button class="btn btn-sm" @click="showSnippetEditorForm = false">取消</button>
-                <button class="btn btn-sm btn-primary" @click="saveSnippetDraftForm">保存</button>
-              </div>
-            </div>
-            <div v-if="quickLiveTemplates.length > 0" class="live-tpl-strip">
-              <div class="live-tpl-strip-title">
-                <span>SQL 缩写快插 (编辑器输入缩写按 Tab)</span>
-                <button
-                  class="icon-btn compact"
-                  title="自定义或新增 SQL 缩写模板"
-                  @click="openShortcutsModal('templates')"
-                >
-                  自定义
-                </button>
-              </div>
-              <div class="live-tpl-chips">
-                <button
-                  v-for="tpl in quickLiveTemplates"
-                  :key="tpl.id"
-                  class="live-tpl-chip"
-                  :title="`${tpl.description}\n点击立即插入，或输入 ${tpl.abbrev} 后按 Tab 展开`"
-                  @click="handleQuickExpandLiveTemplate(tpl)"
-                >
-                  <span class="live-tpl-abbr">{{ tpl.abbrev }}</span>
-                  <span class="live-tpl-tab">Tab</span>
-                </button>
-              </div>
-            </div>
-            <div
-              v-for="snip in allSnippets"
-              :key="snip.id"
-              style="
-                padding: 8px;
-                margin-bottom: 6px;
-                border: 1px solid var(--border);
-                border-radius: 6px;
-                background: var(--bg-chrome);
-              "
-            >
-              <div
-                style="
-                  display: flex;
-                  align-items: center;
-                  justify-content: space-between;
-                  gap: 6px;
-                  margin-bottom: 4px;
-                "
-              >
-                <span style="font-size: 12px; font-weight: 600">{{ snip.title }}</span>
-                <span class="pill pill-neutral">{{ snip.category }}</span>
-              </div>
-              <pre
-                style="
-                  margin: 0 0 6px;
-                  padding: 6px;
-                  background: var(--bg-editor);
-                  border-radius: 4px;
-                  font-family: var(--font-mono);
-                  font-size: 11px;
-                  max-height: 78px;
-                  overflow: hidden;
-                  color: var(--text-secondary);
-                "
-              >{{ snip.sql }}</pre>
-              <div style="display: flex; justify-content: flex-end; gap: 4px">
-                <button
-                  v-if="snip.id.startsWith('custom-')"
-                  class="btn btn-sm"
-                  @click="openEditSnippetForm(snip)"
-                >
-                  编辑
-                </button>
-                <button
-                  v-if="snip.id.startsWith('custom-')"
-                  class="btn btn-sm"
-                  @click="removeCustomSnippet(snip.id)"
-                >
-                  {{ t('btnDelete') }}
-                </button>
-                <button class="btn btn-sm btn-primary" @click="insertSnippetIntoEditor(snip.sql)">
-                  {{ t('insertSnippet') }}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <!-- SQL Snippets Tool Window (Extracted Static Component) -->
+        <SqlSnippetsPanel
+          v-else-if="leftTool === 'snippets'"
+          :snippets="allSnippets"
+          :categories="snippetCategories"
+          :quick-live-templates="quickLiveTemplates"
+          :filter="snippetFilter"
+          :category-filter="snippetCategoryFilter"
+          :show-editor-form="showSnippetEditorForm"
+          :editing-snippet-id="editingSnippetId"
+          :draft-title="snippetDraftTitle"
+          :draft-category="snippetDraftCategory"
+          :draft-sql="snippetDraftSql"
+          @update:filter="snippetFilter = $event"
+          @update:category-filter="snippetCategoryFilter = $event"
+          @update:show-editor-form="showSnippetEditorForm = $event"
+          @update:draft-title="snippetDraftTitle = $event"
+          @update:draft-category="snippetDraftCategory = $event"
+          @update:draft-sql="snippetDraftSql = $event"
+          @open-templates="openShortcutsModal('templates')"
+          @save-current="saveCurrentAsSnippet"
+          @open-new="openNewSnippetForm"
+          @export="handleExportCustomSnippets"
+          @import="handleImportCustomSnippets"
+          @close="leftTool = null"
+          @save-draft="saveSnippetDraftForm"
+          @expand-live-template="handleQuickExpandLiveTemplate"
+          @edit-snippet="openEditSnippetForm"
+          @remove-snippet="removeCustomSnippet"
+          @insert-snippet="insertSnippetIntoEditor"
+        />
       </section>
 
       <!-- Left Vertical Resizer -->
@@ -12265,15 +7926,12 @@ onBeforeUnmount(() => {
             :key="tab.id"
             class="editor-tab"
             :class="[
-              { active: tab.id === activeTabId, 'is-pinned': Boolean(tab.pinned) },
-              tab.id === activeTabId && activeProfile ? `env-${activeProfile.env}` : '',
+              { active: !workspaceTabs.activeDockedTab.value && tab.id === activeTabId, 'is-pinned': Boolean(tab.pinned) },
+              !workspaceTabs.activeDockedTab.value && tab.id === activeTabId && activeProfile ? `env-${activeProfile.env}` : '',
             ]"
             :style="tab.tabColor ? { boxShadow: `inset 0 2px 0 ${tab.tabColor}` } : undefined"
             :title="tab.path ?? tab.title"
-            @click="
-              activeTabId = tab.id;
-              if (editorCollapsed) setEditorCollapsed(false);
-            "
+            @click="handleActivateSqlConsoleTab(tab.id)"
             @contextmenu.prevent="openTabContextMenu($event, tab)"
             @auxclick.middle.prevent="!tab.pinned && closeEditorTab(tab.id)"
           >
@@ -12294,6 +7952,38 @@ onBeforeUnmount(() => {
                   : `关闭标签页 (${keymap.getDisplay('closeTab')} / Ctrl+F4)`
               "
               @click.stop="closeEditorTab(tab.id)"
+            >
+              ×
+            </button>
+          </div>
+
+          <!-- Inline Docked Studio Workspace Tabs (ER / Notebook / Vector-Graph / MPP / Schema Diff / Git) -->
+          <div
+            v-for="sTab in workspaceTabs.dockedTabs.value"
+            :key="sTab.id"
+            class="editor-tab is-studio-tab"
+            :class="{ active: workspaceTabs.activeDockedTabId.value === sTab.id, 'is-pinned': Boolean(sTab.pinned) }"
+            :title="`${sTab.title}（中央内联停靠工作台，可一键弹出独立副屏窗口）`"
+            @click="handleActivateStudioDockedTab(sTab.id)"
+            @auxclick.middle.prevent="!sTab.pinned && workspaceTabs.closeStudioTab(sTab.id)"
+          >
+            <span class="editor-tab-studio-badge">{{ sTab.badge }}</span>
+            <span>{{ sTab.title }}</span>
+            <button
+              type="button"
+              class="editor-tab-tearoff-btn"
+              title="独立副屏窗口弹出"
+              aria-label="独立副屏窗口弹出"
+              @click.stop="handleTearOffStudioTab(sTab)"
+            >
+              ↗
+            </button>
+            <button
+              v-if="!sTab.pinned"
+              type="button"
+              class="tab-close-btn"
+              title="关闭工作台标签"
+              @click.stop="workspaceTabs.closeStudioTab(sTab.id)"
             >
               ×
             </button>
@@ -12364,6 +8054,29 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-show="!editorCollapsed" class="editor-workspace-wrap">
+        <!-- Inline Docked Studio Workspace Host (Non-Blocking Center Tab) -->
+        <DockedWorkspaceHost
+          v-if="workspaceTabs.activeDockedTab.value"
+          :tab="workspaceTabs.activeDockedTab.value"
+          :connections="connections"
+          :databases-by-profile="databasesByProfile"
+          :tables-by-key="tablesByKey"
+          :columns-by-key="columnsByKey"
+          :indexes-by-key="indexesByKey"
+          :foreign-keys-by-key="foreignKeysByKey"
+          :workspace-dir="activeProject?.rootDir || mountedDir || workspaceInfo?.workspaceDir || ''"
+          :busy="busy"
+          @close-tab="workspaceTabs.closeStudioTab"
+          @back-to-console="workspaceTabs.activateSqlConsole"
+          @popout-floating="handlePopoutStudioTabToFloating"
+          @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+          @query-table="(prof, db, tbl) => { workspaceTabs.activateSqlConsole(); handleQueryTop100(prof, db, tbl); }"
+          @send-sql-to-editor="(sql, pid, db) => handleSendToolSqlToEditor(sql, pid, db)"
+          @run-statements="handleRunWholeDbOrErdStatements"
+          @open-virtual-result-tab="handleOpenVirtualResultTab"
+          @open-file="(fp) => void openLocalFileByPath(fp)"
+        />
+        <template v-else>
         <!-- Contextual Editor Sub-Toolbar -->
         <div v-if="activeTab" class="editor-subbar">
           <div class="subbar-group subbar-left">
@@ -12478,6 +8191,18 @@ onBeforeUnmount(() => {
               @click="handleOneClickSubmitAudit"
             >
               {{ pacerOneClickSubmitting ? '提交中...' : '⚡ 提审' }}
+            </button>
+
+            <button
+              v-if="!isMarkdownTab"
+              type="button"
+              class="ai-assist-trigger-btn"
+              :class="{ active: inlineAiDiffVisible }"
+              title="行内 AI SQL 改写与红绿差异对比 (Ctrl+I · Tab 接受 / Esc 取消)"
+              @click="openInlineAiDiffRewrite()"
+            >
+              <IdeIcon name="sparkle" :size="13" />
+              <span>AI 改写</span>
             </button>
 
             <button
@@ -12738,6 +8463,18 @@ onBeforeUnmount(() => {
             v-show="!isMarkdownTab || activeTab.mdViewMode !== 'preview'"
             class="editor-pane"
           >
+            <InlineAiSqlDiffBar
+              v-if="!isMarkdownTab"
+              :visible="inlineAiDiffVisible"
+              :dialect="activeEngineKey"
+              :selected-sql="inlineAiDiffSelectedSql || activeTab.cursor.selectedText"
+              :full-sql="activeTab.content"
+              :schema-ddl-context="activeSchemaDdlContext"
+              :last-error-message="lastSqlErrorMessage"
+              @accept="handleAcceptInlineAiDiff"
+              @dismiss="inlineAiDiffVisible = false"
+              @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+            />
             <CodeEditor
               :key="activeTab.id"
               ref="editorRef"
@@ -12771,6 +8508,7 @@ onBeforeUnmount(() => {
               @goto-table="handleGotoTableFromEditor"
               @goto-definition="handleGotoDefinitionFromEditor"
               @open-ai-assistant="(p) => openAiSqlAssistant(p.mode, p)"
+              @inline-ai-rewrite="openInlineAiDiffRewrite"
               @open-local-history="openLocalHistoryForActiveTab"
               @open-split-compare="toggleSplitEditor"
               @open-formatter-profile="sqlFormatterProfileVisible = true"
@@ -12895,74 +8633,36 @@ onBeforeUnmount(() => {
             </template>
           </div>
 
-          <!-- Split Dual-Pane Secondary SQL Editor -->
-          <div
-            v-if="splitTab && (!isMarkdownTab || activeTab.mdViewMode === 'source')"
-            class="editor-pane editor-pane-split"
-          >
-            <div class="split-pane-header">
-              <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
-                <span style="font-size: 11px; color: var(--text-secondary)">分屏:</span>
-                <select
-                  v-model="splitTabId"
-                  class="field"
-                  style="width: auto; max-width: 220px; padding: 1px 6px; font-size: 11px"
-                >
-                  <option v-for="tb in tabs" :key="tb.id" :value="tb.id">
-                    {{ tb.title }}
-                  </option>
-                </select>
-              </div>
-              <div style="display: flex; align-items: center; gap: 4px">
-                <button
-                  class="icon-btn compact"
-                  :title="splitEditorDirection === 'right' ? '切换为上下分屏 (Split Down)' : '切换为左右分屏 (Split Right)'"
-                  @click="toggleSplitEditorDirection"
-                >
-                  {{ splitEditorDirection === 'right' ? '上下分屏' : '左右分屏' }}
-                </button>
-                <button
-                  class="btn btn-sm"
-                  :disabled="busy"
-                  title="执行分屏编辑器当前 SQL"
-                  @click="runSplitEditor(false)"
-                >
-                  运行
-                </button>
-                <button
-                  class="icon-btn compact"
-                  title="关闭分屏"
-                  @click="splitTabId = null"
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-            <CodeEditor
-              :key="splitTab.id"
-              ref="splitEditorRef"
-              :model-value="splitTab.content"
-              :file-kind="splitTab.fileKind"
-              :engine-key="activeEngineKey"
-              :theme="theme"
-              :read-only="splitTab.readOnly"
-              :font-size="editorFontSize"
-              :word-wrap="editorWordWrap"
-              :insert-hints="editorInsertHints"
-              :show-inlay-hints="editorInlayHints"
-              :vim-mode="editorVimMode"
-              :schema-map="activeSchemaMap"
-              :column-meta-map="activeColumnMetaMap"
-              :table-comment-map="activeTableCommentMap"
-              :error-diagnostic="errorDiagnosticByTab[splitTab.id] ?? null"
-              :max-rows-limit="maxRowsLimit"
-              @update:model-value="updateTabContentByTarget(splitTab, $event)"
-              @cursor-change="handleSplitCursorChange"
-              @run-shortcut="runSplitEditor"
-              @run-statement="handleRunGutterStatement(splitTab, $event)"
-              @goto-table="handleGotoTableFromEditor"
-            />
-          </div>
+          <!-- Split Dual-Pane Secondary SQL Editor (Extracted SplitEditorPane) -->
+          <SplitEditorPane
+            v-if="splitTab && splitTabId && (!isMarkdownTab || activeTab.mdViewMode === 'source')"
+            :tabs="tabs"
+            :split-tab-id="splitTabId"
+            :direction="splitEditorDirection"
+            :engine-key="activeEngineKey"
+            :theme="theme"
+            :font-size="editorFontSize"
+            :word-wrap="editorWordWrap"
+            :insert-hints="editorInsertHints"
+            :show-inlay-hints="editorInlayHints"
+            :vim-mode="editorVimMode"
+            :schema-map="activeSchemaMap"
+            :column-meta-map="activeColumnMetaMap"
+            :table-comment-map="activeTableCommentMap"
+            :error-diagnostic="errorDiagnosticByTab[splitTab.id] ?? null"
+            :max-rows-limit="maxRowsLimit"
+            :busy="busy"
+            :active-tab-content="activeTab.content"
+            :active-tab-title="activeTab.title"
+            @update:split-tab-id="splitTabId = $event"
+            @update:content="(p) => updateTabContentByTarget(tabs.find((t) => t.id === p.tabId), p.content)"
+            @cursor-change="handleSplitCursorChange"
+            @toggle-direction="toggleSplitEditorDirection"
+            @run-split="runSplitEditor"
+            @run-statement="handleRunSplitStatement"
+            @goto-table="handleGotoTableFromEditor"
+            @close="splitTabId = null"
+          />
         </div>
 
         <!-- Empty Editor State (when all console / file tabs are closed) -->
@@ -12994,6 +8694,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+        </template>
         </div>
 
         <!-- Placeholder when both SQL Console and Bottom Services Panel are minimized -->
@@ -13021,7 +8722,7 @@ onBeforeUnmount(() => {
           @mousedown="startResize('bottom', $event)"
         />
 
-        <!-- Bottom Services / Result Grid Island -->
+        <!-- Bottom Services / Collapsible Docked Tool Strip Island -->
         <section
           class="services-panel oi-island"
           :class="{
@@ -13030,6 +8731,31 @@ onBeforeUnmount(() => {
           }"
           :style="bottomVisible && !editorCollapsed ? { height: `${bottomHeight}px` } : undefined"
         >
+          <BottomDockedToolStrip
+            :active-tool="workspaceTabs.bottomDockTool.value"
+            :collapsed="!bottomVisible"
+            :maximized="bottomVisible && editorCollapsed"
+            :connections="connections"
+            :active-profile="activeProfile"
+            :active-db-name="activeTab?.dbName || selectedDbName || ''"
+            :active-sql="activeTab?.cursor.selectedText?.trim() || activeTab?.content || ''"
+            :databases-by-profile="databasesByProfile"
+            :workspace-dir="activeProject?.rootDir || mountedDir || workspaceInfo?.workspaceDir || ''"
+            :active-file-path="activeTab?.path ?? null"
+            :result-count="resultTabs.length"
+            :error-log-count="consoleLogs.filter((l) => l.level === 'error').length"
+            :busy="busy"
+            @select-tool="handleSelectBottomDockTool"
+            @toggle-collapse="toggleBottomMinimize"
+            @toggle-maximize="toggleBottomMaximize"
+            @promote-to-center="handlePromoteBottomToolToCenter"
+            @kill-session="handleKillServerSession"
+            @send-sql-to-editor="(sql, pid, db) => handleSendToolSqlToEditor(sql, pid, db)"
+            @open-virtual-result-tab="handleOpenVirtualResultTab"
+            @open-file="(fp) => void openLocalFileByPath(fp)"
+            @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
+          >
+            <template #result-grid>
           <ResultGrid
             ref="resultGridRef"
             :projects="projects"
@@ -13097,6 +8823,8 @@ onBeforeUnmount(() => {
             @archive-history-sql="handleArchiveHistorySql"
             @notify="handleGridNotify"
           />
+            </template>
+          </BottomDockedToolStrip>
         </section>
         </template>
       </main>
@@ -13170,471 +8898,39 @@ onBeforeUnmount(() => {
           @run-sql-script-stream="(fp) => openDataGripPowerModal('sessions-stream', { scriptPath: fp })"
         />
 
-        <!-- Structure & Indexes Inspector -->
-        <template v-else-if="rightTool === 'structure'">
-          <div class="tw-header">
-            <span class="tw-title">{{ t('toolStructure') }}</span>
-            <div class="tw-actions" style="gap: 4px">
-              <template v-if="inspectedTable">
-              <template
-                v-if="!isRedisProfile(connections.find((c) => c.id === inspectedTable?.profileId))"
-              >
-                <button
-                  v-if="!inspectedIsView"
-                  class="icon-btn compact"
-                  title="导入 CSV / JSON 数据到当前表"
-                  @click="
-                    () => {
-                      const p = connections.find((c) => c.id === inspectedTable?.profileId);
-                      if (p && inspectedTable) {
-                        handleOpenImportTableData(p, inspectedTable.dbName, inspectedTable.tableName);
-                      }
-                    }
-                  "
-                >
-                  导入
-                </button>
-                <button
-                  class="icon-btn compact"
-                  title="生成实体代码 (Java/Go/TS/Python/Rust)"
-                  @click="
-                    () => {
-                      const p = connections.find((c) => c.id === inspectedTable?.profileId);
-                      if (p && inspectedTable) {
-                        handleOpenGenEntityCode(p, inspectedTable.dbName, inspectedTable.tableName);
-                      }
-                    }
-                  "
-                >
-                  代码
-                </button>
-                <button
-                  v-if="!inspectedIsView"
-                  class="icon-btn compact"
-                  title="生成 10 行 Mock INSERT 数据"
-                  @click="
-                    () => {
-                      const p = connections.find((c) => c.id === inspectedTable?.profileId);
-                      if (p && inspectedTable) {
-                        handleGenMockData(p, inspectedTable.dbName, inspectedTable.tableName);
-                      }
-                    }
-                  "
-                >
-                  Mock
-                </button>
-              </template>
-              <button
-                class="icon-btn compact"
-                title="查看建表 DDL / Key 操作详情"
-                @click="
-                  () => {
-                    const p = connections.find((c) => c.id === inspectedTable?.profileId);
-                    if (p && inspectedTable) {
-                      handleViewDdl(p, inspectedTable.dbName, inspectedTable.tableName);
-                    }
-                  }
-                "
-              >
-                {{
-                  isRedisProfile(connections.find((c) => c.id === inspectedTable?.profileId))
-                    ? 'INFO'
-                    : 'DDL'
-                }}
-              </button>
-              </template>
-              <button
-                type="button"
-                class="oi-icon-btn"
-                title="隐藏右侧检查器面板"
-                aria-label="隐藏右侧检查器面板"
-                @click="rightTool = null"
-              >
-                <IdeIcon name="hide" :size="15" />
-              </button>
-            </div>
-          </div>
-
-          <div class="tw-body">
-            <div v-if="!inspectedTable" class="empty-state">
-              {{ t('emptyStructureHint') }}
-            </div>
-            <template v-else>
-              <div
-                style="
-                  padding: 8px 10px;
-                  margin-bottom: 10px;
-                  background: var(--bg-elevated);
-                  border: 1px solid var(--border);
-                  border-radius: 9px;
-                  font-size: 12px;
-                "
-              >
-                <div style="display: flex; align-items: center; gap: 6px; font-weight: 600; font-family: var(--font-mono)">
-                  <span>{{ inspectedTable.dbName }}.{{ inspectedTable.tableName }}</span>
-                  <span v-if="inspectedIsView" class="tree-view-badge">视图</span>
-                </div>
-                <div style="font-size: 11px; color: var(--text-secondary); margin-top: 3px">
-                  {{ t('columnsLabel') }}: {{ inspectedColumns.length }} ·
-                  {{ t('indexesLabel') }}: {{ inspectedIndexes.length }}
-                </div>
-              </div>
-
-              <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 8px 2px 4px">
-                {{ t('columnsLabel') }} ({{ inspectedColumns.length }})
-              </div>
-              <div
-                v-for="col in inspectedColumns"
-                :key="col.name"
-                style="
-                  padding: 5px 6px;
-                  border-bottom: 1px solid var(--border-subtle);
-                  font-size: 12px;
-                "
-              >
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
-                  <div style="display: inline-flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis">
-                    <span v-if="col.isPrimaryKey" class="tree-kind-tag pk">PK</span>
-                    <span style="font-family: var(--font-mono)">{{ col.name }}</span>
-                  </div>
-                  <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0">
-                    <span style="color: var(--text-secondary); font-family: var(--font-mono); font-size: 11px">
-                      {{ col.dataType }}
-                    </span>
-                    <span
-                      class="pill"
-                      :class="col.nullable ? 'pill-neutral' : 'pill-test'"
-                    >
-                      {{ col.nullable ? t('nullableYes') : t('nullableNo') }}
-                    </span>
-                  </div>
-                </div>
-                <div
-                  v-if="col.defaultValue || col.comment"
-                  style="
-                    font-size: 11px;
-                    color: var(--text-muted);
-                    margin-top: 2px;
-                    display: flex;
-                    gap: 8px;
-                    flex-wrap: wrap;
-                  "
-                >
-                  <span v-if="col.defaultValue" style="font-family: var(--font-mono)">
-                    default={{ col.defaultValue }}
-                  </span>
-                  <span v-if="col.comment">{{ col.comment }}</span>
-                </div>
-              </div>
-
-              <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 12px 2px 4px">
-                {{ t('indexesLabel') }} ({{ inspectedIndexes.length }})
-              </div>
-              <div
-                v-if="inspectedIndexes.length === 0"
-                style="font-size: 11.5px; color: var(--text-muted); padding: 4px 6px"
-              >
-                无额外索引或驱动暂未返回索引信息
-              </div>
-              <div
-                v-for="idx in inspectedIndexes"
-                :key="idx.name"
-                style="
-                  padding: 5px 6px;
-                  border-bottom: 1px solid var(--border-subtle);
-                  font-size: 12px;
-                "
-              >
-                <div style="display: flex; align-items: center; gap: 5px">
-                  <span v-if="idx.unique" class="pill pill-dev">{{ t('uniqueLabel') }}</span>
-                  <span style="font-family: var(--font-mono); font-weight: 600">{{ idx.name }}</span>
-                </div>
-                <div style="font-size: 11px; color: var(--text-secondary); font-family: var(--font-mono); margin-top: 2px">
-                  ({{ idx.columns.join(', ') }})
-                </div>
-              </div>
-
-              <div style="font-size: 11px; font-weight: 600; color: var(--text-secondary); margin: 12px 2px 4px">
-                外键关联 ({{ inspectedForeignKeys.length }})
-              </div>
-              <div
-                v-if="inspectedForeignKeys.length === 0"
-                style="font-size: 11.5px; color: var(--text-muted); padding: 4px 6px"
-              >
-                无外键约束
-              </div>
-              <div
-                v-for="fk in inspectedForeignKeys"
-                :key="`${fk.name}-${fk.columnName}`"
-                style="
-                  padding: 5px 6px;
-                  border-bottom: 1px solid var(--border-subtle);
-                  font-size: 12px;
-                "
-              >
-                <div style="font-family: var(--font-mono); font-weight: 600">
-                  {{ fk.columnName }} → {{ fk.referencedTable }}.{{ fk.referencedColumn }}
-                </div>
-                <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px">
-                  {{ fk.name }}
-                  <template v-if="fk.onDelete"> · ON DELETE {{ fk.onDelete }}</template>
-                  <template v-if="fk.onUpdate"> · ON UPDATE {{ fk.onUpdate }}</template>
-                </div>
-              </div>
-            </template>
-          </div>
-        </template>
-
-        <!-- Pacer Extension Center (Hot-Loaded Local Plugins + Native Rust Traits) -->
-        <template v-else-if="rightTool === 'extensions'">
-          <div class="tw-header">
-            <span class="tw-title">
-              <span class="tw-title-text">{{ t('extModalTitle') }}</span>
-            </span>
-            <div class="tw-actions">
-              <button
-                type="button"
-                class="oi-icon-btn"
-                title="重新扫描本地扩展插件"
-                aria-label="刷新扩展插件"
-                @click="refreshLocalPlugins"
-              >
-                <IdeIcon name="refresh" :size="15" />
-              </button>
-              <button
-                type="button"
-                class="oi-icon-btn"
-                title="隐藏右侧检查器面板"
-                aria-label="隐藏右侧检查器面板"
-                @click="rightTool = null"
-              >
-                <IdeIcon name="hide" :size="15" />
-              </button>
-            </div>
-          </div>
-          <div class="tw-body" style="padding: 10px; font-size: 12px; line-height: 1.55">
-            <p style="margin: 0 0 6px">{{ t('extEmptyP1') }}</p>
-            <p style="margin: 0 0 10px; color: var(--text-secondary)">{{ t('extEmptyP2') }}</p>
-
-            <!-- 0. Built-in Pacer Integrated Enterprise Governance Hub -->
-            <div
-              style="
-                padding: 10px 12px;
-                border: 1px solid var(--border);
-                border-radius: 10px;
-                background: var(--bg-elevated);
-                margin-bottom: 10px;
-              "
-            >
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px">
-                <strong>Pacer 一体化治理引擎</strong>
-                <span class="pill" :class="pacerSession?.connected ? 'pill-dev' : 'pill-neutral'">
-                  {{ pacerSession?.connected ? '已在线集成' : '未登录平台' }}
-                </span>
-              </div>
-              <div style="font-size: 11.5px; color: var(--text-secondary); margin-bottom: 8px">
-                <template v-if="pacerSession?.connected && pacerSession.user">
-                  当前账号：<strong>{{ pacerSession.user.realName || pacerSession.user.username }}</strong> ·
-                  已托管 <strong>{{ pacerSession.managedCount }}</strong> 个数据源 ·
-                  待审批 <strong>{{ pacerPendingCount }}</strong> 条
-                </template>
-                <template v-else>
-                  原生内置免编译启用：登录 Pacer 服务端即可零密码同步授权数据库、查询自动脱敏、写操作自动转审批工单并实时追踪流程进度。
-                </template>
-              </div>
-              <div style="display: flex; gap: 6px; flex-wrap: wrap">
-                <button
-                  v-if="pacerSession?.connected"
-                  class="btn btn-primary btn-sm"
-                  @click="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
-                >
-                  流程进度中心{{ pacerPendingCount > 0 ? ` (${pacerPendingCount})` : '' }}
-                </button>
-                <button
-                  class="btn btn-sm"
-                  :class="{ 'btn-primary': !pacerSession?.connected }"
-                  @click="openPacerServerModal()"
-                >
-                  {{ pacerSession?.connected ? '平台账号管理' : '立即登录 Pacer' }}
-                </button>
-                <button
-                  v-if="pacerSession?.connected"
-                  class="btn btn-sm"
-                  :disabled="pacerSyncing"
-                  @click="handlePacerSyncInstances"
-                >
-                  {{ pacerSyncing ? '同步中...' : '同步托管库' }}
-                </button>
-                <button
-                  v-if="pacerSession?.connected"
-                  class="btn btn-sm"
-                  @click="openPacerServerModal(null, null, 'drivers')"
-                >
-                  服务端驱动状态
-                </button>
-                <button
-                  class="btn btn-sm"
-                  @click="openPacerPluginHub('plugins')"
-                >
-                  插件与免审策略
-                </button>
-                <button
-                  class="btn btn-sm"
-                  @click="openLocalDriversModal(null)"
-                >
-                  本地驱动目录
-                </button>
-                <button
-                  class="btn btn-sm"
-                  @click="openMcpServerModal()"
-                >
-                  AI MCP 模式{{ mcpStatus?.running ? ' (运行中)' : '' }}
-                </button>
-              </div>
-            </div>
-
-            <!-- 1. Local Workspace JSON Plugin Pack -->
-            <div
-              style="
-                padding: 10px 12px;
-                border: 1px solid var(--border);
-                border-radius: 10px;
-                background: var(--bg-elevated);
-                margin-bottom: 10px;
-              "
-            >
-              <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px">
-                <strong>工作空间本地插件（热加载）</strong>
-                <span class="pill pill-dev">{{ localPlugins.length }} 个已加载</span>
-              </div>
-              <div
-                v-if="workspaceInfo"
-                style="
-                  font-family: var(--font-mono);
-                  font-size: 10.5px;
-                  color: var(--text-secondary);
-                  word-break: break-all;
-                  margin-bottom: 8px;
-                "
-              >
-                目录: {{ workspaceInfo.pluginsDir }}
-                <span class="pill pill-neutral" style="margin-left: 4px">
-                  {{
-                    workspaceInfo.isPortable
-                      ? IS_MAC
-                        ? '应用同级工作空间'
-                        : 'EXE 同级工作空间'
-                      : '系统数据目录'
-                  }}
-                </span>
-              </div>
-              <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px">
-                <button class="btn btn-primary btn-sm" @click="handleCreateSamplePlugin">
-                  生成示例插件包
-                </button>
-                <button
-                  v-if="workspaceInfo"
-                  class="btn btn-sm"
-                  @click="handleRevealInExplorer(workspaceInfo.pluginsDir)"
-                >
-                  打开插件目录
-                </button>
-                <button class="btn btn-sm" @click="refreshLocalPlugins">
-                  重新扫描
-                </button>
-              </div>
-              <div style="font-size: 11px; color: var(--text-secondary)">
-                扩展方法：在插件目录下新建 <code>&lt;插件名&gt;/pacer-plugin.json</code>，配置
-                <code>snippets</code>（自动加入「SQL 代码片段」）与 <code>sqlRules</code>（自动注入执行安全拦截规则），无需重新编译即可即时生效。
-              </div>
-
-              <div v-if="localPlugins.length > 0" style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px">
-                <div
-                  v-for="plg in localPlugins"
-                  :key="plg.id"
-                  style="
-                    padding: 8px 10px;
-                    border: 1px solid var(--border);
-                    border-radius: 8px;
-                    background: var(--bg-chrome);
-                  "
-                >
-                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
-                    <strong style="font-size: 12px; overflow: hidden; text-overflow: ellipsis">
-                      {{ plg.name }}
-                    </strong>
-                    <span class="pill pill-neutral">v{{ plg.version || '1.0' }}</span>
-                  </div>
-                  <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px">
-                    {{ plg.description }}
-                  </div>
-                  <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 4px; font-size: 10.5px; color: var(--text-muted)">
-                    <span>模板 {{ plg.snippets.length }} 条 · 审计规则 {{ plg.sqlRules.length }} 条</span>
-                    <button
-                      class="cell-inline-btn"
-                      @click="openLocalFileByPath(plg.manifestPath)"
-                    >
-                      编辑 JSON
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 2. Native Rust Trait Extension Hooks -->
-            <div
-              style="
-                padding: 10px 12px;
-                border: 1px solid var(--border);
-                border-radius: 10px;
-                background: var(--bg-elevated);
-                margin-bottom: 8px;
-              "
-            >
-              <div style="font-weight: 600; margin-bottom: 6px">内置核心扩展能力（默认启用）</div>
-              <div
-                style="
-                  font-family: var(--font-mono);
-                  font-size: 10.8px;
-                  color: var(--text-secondary);
-                  word-break: break-all;
-                  display: flex;
-                  flex-direction: column;
-                  gap: 4px;
-                "
-              >
-                <div>1. <code>pacer_core::extension::GovernanceExtension</code>（执行前审批拦截 &amp; 审计上报）</div>
-                <div>2. <code>pacer_core::extension::AiSqlExtension</code>（Text2SQL &amp; 查询优化）</div>
-                <div>3. 内置状态：<code>pacer-extension</code> 默认启用，开箱即用</div>
-              </div>
-            </div>
-
-            <div v-if="extensions.length > 0">
-              <div style="font-weight: 600; margin-bottom: 6px">已启用内核插件</div>
-              <div
-                v-for="ext in extensions"
-                :key="ext.id"
-                style="
-                  padding: 8px 10px;
-                  border: 1px solid var(--border);
-                  border-radius: 8px;
-                  margin-bottom: 6px;
-                "
-              >
-                <div style="display: flex; justify-content: space-between; align-items: center">
-                  <strong>{{ ext.name }}</strong>
-                  <span class="pill pill-neutral">{{ ext.kind }}</span>
-                </div>
-                <div style="font-size: 11px; color: var(--text-secondary); margin-top: 3px">
-                  {{ ext.description }}
-                </div>
-              </div>
-            </div>
-            <div v-else style="font-size: 11.5px; color: var(--text-muted)">
-              当前未启用编译期内核插件（纯原生独立运行模式）。
-            </div>
-          </div>
-        </template>
+        <!-- Structure Inspector & Extension Center (Extracted Static Component) -->
+        <RightInspectorPanel
+          v-else-if="rightTool === 'structure' || rightTool === 'extensions'"
+          :mode="rightTool"
+          :connections="connections"
+          :inspected-table="inspectedTable"
+          :inspected-columns="inspectedColumns"
+          :inspected-indexes="inspectedIndexes"
+          :inspected-foreign-keys="inspectedForeignKeys"
+          :inspected-is-view="inspectedIsView"
+          :pacer-session="pacerSession"
+          :pacer-pending-count="pacerPendingCount"
+          :pacer-syncing="pacerSyncing"
+          :mcp-status="mcpStatus"
+          :local-plugins="localPlugins"
+          :workspace-info="workspaceInfo"
+          :extensions="extensions"
+          @close="rightTool = null"
+          @import-table-data="handleOpenImportTableData"
+          @gen-entity-code="handleOpenGenEntityCode"
+          @gen-mock-data="handleGenMockData"
+          @view-ddl="handleViewDdl"
+          @refresh-local-plugins="refreshLocalPlugins"
+          @open-pacer-workflow="openPacerWorkflow"
+          @open-pacer-server="(sec) => openPacerServerModal(null, null, sec)"
+          @sync-pacer-instances="handlePacerSyncInstances"
+          @open-pacer-plugin-hub="openPacerPluginHub"
+          @open-local-drivers="openLocalDriversModal"
+          @open-mcp-server="openMcpServerModal"
+          @create-sample-plugin="handleCreateSamplePlugin"
+          @reveal-in-explorer="handleRevealInExplorer"
+          @open-local-file="openLocalFileByPath"
+        />
       </section>
 
       <!-- Right Vertical Tool Window Stripe (OpenIDEA Signature Rail) -->
@@ -14006,16 +9302,16 @@ onBeforeUnmount(() => {
       </div>
     </footer>
 
-    <!-- ==================== All Modals ==================== -->
-    <Modals
+    <!-- ==================== Core & Governance Modal Mount Registry (100% Static Imports) ==================== -->
+    <StudioModalMountRegistry
       :active-modal="activeModal"
       :projects="projects"
       :active-project-id="activeProjectId"
       :editing-project="editingProject"
       :editing-profile="editingProfile"
-      :editing-profile-databases="editingProfile ? (rawDatabasesByProfile[editingProfile.id] ?? []) : []"
+      :raw-databases-by-profile="rawDatabasesByProfile"
       :grid-sql-context="gridSqlContext"
-      :encoding-context="encodingModalContext"
+      :encoding-modal-context="encodingModalContext"
       :danger-context="dangerContext"
       :param-context="paramContext"
       :password-profile="passwordProfile"
@@ -14024,106 +9320,84 @@ onBeforeUnmount(() => {
       :exported-json="exportedJson"
       :shortcuts-initial-tab="shortcutsInitialTab"
       :max-rows-limit="maxRowsLimit"
-      :engine-key="activeEngineKey"
+      :active-engine-key="activeEngineKey"
       :connections="connections"
       :pacer-session="pacerSession"
       :local-drivers-version="localDriversVersion"
       :conn-health-by-profile="connHealthByProfile"
       :busy="busy"
-      @close="
-        pendingCloseTabId = null;
-        pendingParamExec = null;
-        unsavedContext = null;
-        activeModal = 'none';
-      "
-      @open-pacer-server="(sec) => openPacerServerModal(null, null, sec || 'overview')"
-      @open-local-drivers="(db) => openLocalDriversModal(db)"
-      @save-project="handleSaveProject"
-      @delete-project="handleDeleteProject"
-      @execute-grid-sql="handleExecuteGridSql"
-      @save-connection="handleSaveConnection"
-      @select-edit-profile="editingProfile = $event"
-      @new-edit-profile="editingProfile = null"
-      @duplicate-edit-profile="handleDuplicateProfileInModal"
-      @delete-edit-profile="handleDeleteProfileInModal"
-      @import-dbeaver-path="handleImportDbeaverPath"
-      @import-dbeaver-text="handleImportDbeaverText"
-      @export-dbeaver-json="handleExportDbeaverJson"
-      @export-dbeaver-dbp="handleExportDbeaverDbp"
-      @export-dbeaver-folder="handleExportDbeaverFolder"
-      @export-connections-xlsx="handleExportConnectionsXlsx"
-      @export-pacer-bundle="handleExportPacerBundle"
-      @import-pacer-bundle="handleImportPacerBundle"
-      @test-profile-result="handleModalTestResult"
-      @reload-encoding="handleReloadEncoding"
-      @convert-encoding="handleConvertEncoding"
-      @confirm-danger="confirmDangerExecution"
-      @confirm-params="handleConfirmParams"
-      @run-params-raw="handleRunParamsRaw"
-      @submit-password="handleSubmitPassword"
-      @select-search-item="handleSelectSearchItem"
-      @unsaved-save-close="confirmUnsavedSaveClose"
-      @unsaved-discard-close="confirmUnsavedDiscardClose"
-      @notify="setStatus($event)"
-    />
-
-    <TableToolsModals
       :active-tool-modal="activeToolModal"
-      :table-context="toolTableContext"
-      :db-context="toolDbContext"
-      :busy="busy"
-      @close="activeToolModal = 'none'"
-      @run-statements="handleRunToolStatements"
-      @send-sql-to-editor="handleSendToolSqlToEditor"
-      @notify="setStatus($event)"
-    />
-
-    <AdvancedToolsModals
-      :modal-kind="advancedModalKind"
-      :connections="connections"
+      :tool-table-context="toolTableContext"
+      :tool-db-context="toolDbContext"
+      :advanced-modal-kind="advancedModalKind"
       :databases-by-profile="databasesByProfile"
       :tables-by-key="tablesByKey"
       :columns-by-key="columnsByKey"
       :indexes-by-key="indexesByKey"
-      :initial-profile-id="advancedInitialProfileId"
-      :initial-db-name="advancedInitialDbName"
-      :initial-table-name="advancedInitialTableName"
-      :redis-init-data="redisEditorInit"
-      :busy="busy"
-      @close="advancedModalKind = 'none'"
-      @jump-query="handleJumpQueryFromTool"
-      @jump-structure="handleJumpStructureFromTool"
-      @send-sql-to-editor="handleSendAdvancedSqlToEditor"
-      @run-statements="handleRunAdvancedStatements"
-      @notify="setStatus($event)"
-    />
-
-    <ServerMonitorModal
-      :visible="serverMonitorVisible"
-      :profile="serverMonitorProfile"
-      :busy="busy"
-      @close="serverMonitorVisible = false"
-      @kill-session="handleKillServerSession"
-      @notify="setStatus($event)"
-    />
-
-    <ErDiagramModal
-      :visible="erDiagramVisible"
-      :profile="erDiagramProfile"
-      :db-name="erDiagramDbName"
-      :tables="erDiagramProfile && erDiagramDbName ? (tablesByKey[`${erDiagramProfile.id}:${erDiagramDbName}`] ?? []) : []"
-      :columns-by-key="columnsByKey"
       :foreign-keys-by-key="foreignKeysByKey"
-      @close="erDiagramVisible = false"
-      @query-table="
-        (prof, db, tbl) => {
-          erDiagramVisible = false;
-          handleQueryTop100(prof, db, tbl);
-        }
-      "
-      @send-sql-to-editor="(sql, pid, db) => { erDiagramVisible = false; handleSendToolSqlToEditor(sql, pid, db); }"
-      @run-statements="handleRunWholeDbOrErdStatements"
-      @notify="setStatus($event)"
+      :routines-by-key="routinesByKey"
+      :advanced-initial-profile-id="advancedInitialProfileId"
+      :advanced-initial-db-name="advancedInitialDbName"
+      :advanced-initial-table-name="advancedInitialTableName"
+      :redis-editor-init="redisEditorInit"
+      :server-monitor-visible="serverMonitorVisible"
+      :server-monitor-profile="serverMonitorProfile"
+      :er-diagram-visible="erDiagramVisible"
+      :er-diagram-profile="erDiagramProfile"
+      :er-diagram-db-name="erDiagramDbName"
+      :commercial-modal-kind="commercialModalKind"
+      :commercial-profile-id="commercialProfileId"
+      :commercial-db-name="commercialDbName"
+      :commercial-table-name="commercialTableName"
+      :sql-to-doc-visible="sqlToDocVisible"
+      :sql-to-doc-context="sqlToDocContext"
+      :open-doc-candidates="openDocCandidates"
+      :workspace-doc-candidates="workspaceDocCandidates"
+      :recent-archive-docs="recentArchiveDocs"
+      :sql-to-doc-saving="sqlToDocSaving"
+      :sql-to-doc-error="sqlToDocError"
+      :sql-to-doc-needs-reauth="sqlToDocNeedsReauth"
+      :redis-expire-modal="redisExpireModal"
+      :update-modal-open="updateModalOpen"
+      :checking-update="checkingUpdate"
+      :workspace-info="workspaceInfo"
+      :update-check-result="updateCheckResult"
+      :auto-check-update="autoCheckUpdate"
+      :update-server-url="updateServerUrl"
+      :pacer-server-modal-open="pacerServerModalOpen"
+      :pacer-pending-count="pacerPendingCount"
+      :pacer-server-modal-notice="pacerServerModalNotice"
+      :pacer-server-modal-section="pacerServerModalSection"
+      :pacer-server-preset="pacerServerPreset"
+      :pacer-client-prefs="pacerClientPrefs"
+      :pacer-non-prod-policy="pacerNonProdPolicy"
+      :local-drivers-modal-open="localDriversModalOpen"
+      :local-drivers-initial-db-type="localDriversInitialDbType"
+      :mcp-server-modal-open="mcpServerModalOpen"
+      :streaming-import-wizard-open="streamingImportWizardOpen"
+      :streaming-import-context="streamingImportContext"
+      :pacer-ticket-modal-open="pacerTicketModalOpen"
+      :pacer-ticket-draft="pacerTicketDraft"
+      :managed-connections="managedConnections"
+      :active-custom-governance-plugin="activeCustomGovernancePlugin"
+      :pacer-workflow-open="pacerWorkflowOpen"
+      :pacer-workflow-focus-ticket-id="pacerWorkflowFocusTicketId"
+      :pacer-workflow-initial-scope="pacerWorkflowInitialScope"
+      :pacer-plugin-hub-open="pacerPluginHubOpen"
+      :pacer-plugin-hub-tab="pacerPluginHubTab"
+      :local-plugins="localPlugins"
+      :ohos-privacy-modal-open="ohosPrivacyModalOpen"
+      :ohos-legal-tab="ohosLegalTab"
+      :is-ohos-env="isOhosEnv"
+      :ohos-platform-info="ohosPlatformInfo"
+      :locale="locale"
+      :cloud-tunnel-modal-open="cloudTunnelModalOpen"
+      :vector-graph-floating-visible="vectorGraphFloatingVisible"
+      :vector-graph-initial-profile-id="vectorGraphInitialProfileId"
+      :vector-graph-initial-db-name="vectorGraphInitialDbName"
+      :vector-graph-initial-sql="vectorGraphInitialSql"
+      :vector-graph-initial-tab="vectorGraphInitialTab"
+      :handlers="modalRegistryHandlers"
     />
 
     <!-- ==================== v0.10.22 Competitive Parity Modals & Drawers ==================== -->
@@ -14238,12 +9512,7 @@ onBeforeUnmount(() => {
       :initial-tab="backupRestoreInitialTab"
       :busy="busy"
       @close="backupRestoreVisible = false"
-      @restored="
-        (pid, db) => {
-          const prof = connections.find((c) => c.id === pid);
-          if (prof && db) void loadTablesForDb(prof, db);
-        }
-      "
+      @restored="handleBackupRestored"
       @notify="(msg, isErr) => setStatus(msg, Boolean(isErr))"
     />
 
@@ -14420,367 +9689,6 @@ onBeforeUnmount(() => {
       @apply-to-editor="handleApplySqlFormatterProfile"
       @notify="setStatus($event)"
     />
-
-    <CommercialToolsModals
-      :modal-kind="commercialModalKind"
-      :connections="connections"
-      :databases-by-profile="databasesByProfile"
-      :tables-by-key="tablesByKey"
-      :columns-by-key="columnsByKey"
-      :indexes-by-key="indexesByKey"
-      :foreign-keys-by-key="foreignKeysByKey"
-      :routines-by-key="routinesByKey"
-      :initial-profile-id="commercialProfileId"
-      :initial-db-name="commercialDbName"
-      :initial-table-name="commercialTableName"
-      :busy="busy"
-      @close="commercialModalKind = 'none'"
-      @send-sql-to-editor="handleSendCommercialSqlToEditor"
-      @run-statements="handleRunCommercialStatements"
-      @notify="setStatus($event)"
-    />
-
-    <SqlToDocModal
-      :visible="sqlToDocVisible"
-      :context="sqlToDocContext"
-      :open-doc-paths="openDocCandidates"
-      :workspace-doc-paths="workspaceDocCandidates"
-      :recent-doc-paths="recentArchiveDocs"
-      :saving="sqlToDocSaving"
-      :error-message="sqlToDocError"
-      :needs-reauthorize="sqlToDocNeedsReauth"
-      @close="sqlToDocVisible = false"
-      @confirm="handleConfirmArchiveSqlToDoc"
-      @clear-error="
-        sqlToDocError = null;
-        sqlToDocNeedsReauth = false;
-      "
-    />
-
-    <!-- Redis Prefix Batch TTL Modal -->
-    <div v-if="redisExpireModal.visible" class="modal-backdrop" @click.self="redisExpireModal.visible = false">
-      <div class="modal-card" style="width: 400px">
-        <div class="modal-header">
-          <span>批量设置前缀 TTL 过期时间</span>
-          <button class="icon-btn" @click="redisExpireModal.visible = false">✕</button>
-        </div>
-        <div class="modal-body">
-          <div style="font-size: 12px; margin-bottom: 8px">
-            目标前缀: <strong style="font-family: var(--font-mono)">{{ redisExpireModal.prefix || '*' }}*</strong>
-          </div>
-          <label class="form-label">过期时间 (TTL 秒)</label>
-          <input v-model.number="redisExpireModal.ttlSec" type="number" min="1" class="field" />
-        </div>
-        <div class="modal-footer">
-          <button class="btn" @click="redisExpireModal.visible = false">取消</button>
-          <button class="btn btn-primary" @click="confirmRedisPrefixExpire">应用 EXPIRE</button>
-        </div>
-      </div>
-    </div>
-
-    <UpdateModal
-      :visible="updateModalOpen"
-      :checking="checkingUpdate"
-      :current-version="workspaceInfo?.appVersion || '0.10.18'"
-      :result="updateCheckResult"
-      :auto-check-enabled="autoCheckUpdate"
-      :server-url="updateServerUrl"
-      @close="updateModalOpen = false"
-      @recheck="runAppUpdateCheck('manual', false)"
-      @open-download="handleOpenDownloadUrl"
-      @ignore-version="handleIgnoreUpdateVersion"
-      @update-settings="handleUpdateSettings"
-    />
-
-    <PacerServerModal
-      :visible="pacerServerModalOpen"
-      :session="pacerSession"
-      :pending-count="pacerPendingCount"
-      :initial-notice="pacerServerModalNotice"
-      :initial-section="pacerServerModalSection"
-      :preset-server="pacerServerPreset"
-      :saved-servers="pacerClientPrefs.savedServers"
-      :auto-cloud-backup="Boolean(pacerClientPrefs.autoCloudBackup)"
-      @close="pacerServerModalOpen = false"
-      @authenticated="handlePacerAuthenticated"
-      @synced="handlePacerSynced"
-      @logged-out="handlePacerLoggedOut"
-      @drivers-updated="handleServerDriversUpdated"
-      @cloud-restored="handleCloudBackupRestored"
-      @toggle-auto-cloud-backup="handleToggleAutoCloudBackup"
-      @open-workflow="openPacerWorkflow(pacerPendingCount > 0 ? 'PENDING_ME' : 'ALL')"
-      @open-plugin-hub="openPacerPluginHub('plugins')"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <LocalDriversModal
-      :visible="localDriversModalOpen"
-      :initial-db-type="localDriversInitialDbType"
-      @close="localDriversModalOpen = false"
-      @updated="handleLocalDriversUpdated"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <McpServerModal
-      :visible="mcpServerModalOpen"
-      :connections="connections"
-      @close="mcpServerModalOpen = false"
-      @status-changed="handleMcpStatusChanged"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <ImportWizard
-      :visible="streamingImportWizardOpen"
-      :connection-id="streamingImportContext.connectionId"
-      :connection-name="streamingImportContext.connectionName"
-      :database="streamingImportContext.database"
-      :table-name="streamingImportContext.tableName"
-      :table-columns="streamingImportContext.tableColumns"
-      @close="streamingImportWizardOpen = false"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <PermissionApprovalModal
-      :pacer-connected="Boolean(pacerSession?.connected)"
-      @ticket-forwarded="
-        (res) =>
-          showToast(
-            `已将生产变更转交审批工单：${res.businessKey || '#' + res.ticketId}`,
-            'info',
-          )
-      "
-    />
-
-    <PacerTicketSubmitModal
-      :visible="pacerTicketModalOpen"
-      :draft="pacerTicketDraft"
-      :managed-connections="managedConnections"
-      :databases-by-profile="databasesByProfile"
-      :client-prefs="pacerClientPrefs"
-      :non-prod-policy="pacerNonProdPolicy"
-      :active-custom-plugin="activeCustomGovernancePlugin"
-      @close="pacerTicketModalOpen = false"
-      @submitted="handlePacerTicketSubmitted"
-      @custom-submitted="handleCustomPluginTicketSubmitted"
-      @plugins-updated="(list) => (localPlugins = list)"
-      @open-plugin-hub="openPacerPluginHub('plugins')"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <PacerWorkflowCenter
-      :visible="pacerWorkflowOpen"
-      :session="pacerSession"
-      :managed-connections="managedConnections"
-      :active-custom-plugin="activeCustomGovernancePlugin"
-      :initial-ticket-id="pacerWorkflowFocusTicketId"
-      :initial-scope="pacerWorkflowInitialScope"
-      @close="pacerWorkflowOpen = false"
-      @open-new-ticket="(payload) => openPacerTicketSubmit(payload)"
-      @open-sql-in-editor="handleOpenTicketSqlInEditor"
-      @open-server-modal="openPacerServerModal()"
-      @open-plugin-hub="openPacerPluginHub(activeCustomGovernancePlugin ? 'plugins' : 'policy')"
-      @sync-instances="handlePacerSyncInstances"
-      @pending-count-updated="(cnt) => (pacerPendingCount = cnt)"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <PacerPluginHubModal
-      :visible="pacerPluginHubOpen"
-      :initial-tab="pacerPluginHubTab"
-      :session="pacerSession"
-      :client-prefs="pacerClientPrefs"
-      :non-prod-policy="pacerNonProdPolicy"
-      :local-plugins="localPlugins"
-      :connections="connections"
-      @close="pacerPluginHubOpen = false"
-      @prefs-updated="
-        (next) => {
-          pacerClientPrefs = next;
-          if (!next.pluginEnabled) stopPacerPoller();
-          else if (pacerSession?.connected) startPacerPoller();
-        }
-      "
-      @policy-updated="(next) => (pacerNonProdPolicy = next)"
-      @plugins-updated="(list) => { localPlugins = list; void refreshActiveCustomPluginSession(); }"
-      @custom-session-changed="refreshActiveCustomPluginSession"
-      @open-server-login="(preset) => openPacerServerModal(null, preset)"
-      @open-workflow="openPacerWorkflow('ALL')"
-      @open-plugin-file="(path) => { pacerPluginHubOpen = false; openLocalFileByPath(path); }"
-      @notify="(msg, lvl) => showToast(msg, lvl || 'info')"
-    />
-
-    <!-- In-App Privacy Policy, Terms & Compliance Modal (All Desktop OSes + HarmonyOS) -->
-    <div
-      v-if="ohosPrivacyModalOpen"
-      class="modal-backdrop"
-      @click.self="ohosPrivacyModalOpen = false"
-    >
-      <div class="modal-card" style="width: min(640px, 94vw); max-height: 86vh">
-        <div class="modal-header">
-          <span>{{ isOhosEnv ? '隐私政策、用户协议与鸿蒙合规声明' : '隐私政策与用户协议' }}</span>
-          <button class="icon-btn" @click="ohosPrivacyModalOpen = false">×</button>
-        </div>
-        <div class="modal-body" style="display: flex; flex-direction: column; gap: 10px">
-          <div style="display: flex; gap: 6px; flex-wrap: wrap">
-            <button
-              class="btn btn-sm"
-              :class="{ 'btn-primary': ohosLegalTab === 'summary' }"
-              @click="ohosLegalTab = 'summary'"
-            >
-              合规摘要
-            </button>
-            <button
-              class="btn btn-sm"
-              :class="{ 'btn-primary': ohosLegalTab === 'privacy' }"
-              @click="ohosLegalTab = 'privacy'"
-            >
-              《隐私政策》全文
-            </button>
-            <button
-              class="btn btn-sm"
-              :class="{ 'btn-primary': ohosLegalTab === 'terms' }"
-              @click="ohosLegalTab = 'terms'"
-            >
-              《用户协议》全文
-            </button>
-          </div>
-          <div
-            data-i18n-skip
-            style="
-              max-height: 360px;
-              overflow: auto;
-              padding: 12px;
-              border: 1px solid var(--border);
-              border-radius: 6px;
-              background: var(--bg-editor);
-              font-size: 12.5px;
-              line-height: 1.7;
-              white-space: pre-wrap;
-            "
-          >
-            <template v-if="locale === 'zh-CN'">
-              <template v-if="ohosLegalTab === 'summary'">
-                <strong>{{ isOhosEnv ? 'Pacer 鸿蒙原生数据库客户端（包名：cn.fwpt.pacer）' : '稳骥 Pacer 桌面数据库工作台（cn.fwpt.pacer）' }}</strong>
-                {{ '\n' }}运营主体：fwpt.cn（陕ICP备2026025219号-1）
-                <template v-if="isOhosEnv">{{ '\n' }}设备形态：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 本地直连数据库引擎</template>
-
-                {{ '\n\n' }}1. 纯本地直连与凭据加密：您的数据库连接配置、SQL 脚本、查询结果与本地凭据均仅保存在本机受保护数据目录中，直连目标数据库（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不经任何第三方中转服务器。
-                {{ '\n' }}2. 最小必要权限：仅在您主动连接数据库、打开/导出本地文件或检查版本更新时发起必要系统操作，不采集与数据库管理无关的个人隐私信息。
-                {{ '\n' }}3. 零广告、零追踪 SDK：未集成任何商业广告或用户行为追踪 SDK。<template v-if="isOhosEnv">您可随时点击下方「撤回隐私同意」清空本地缓存并返回首次启动授权页。</template>
-              </template>
-              <template v-else-if="ohosLegalTab === 'privacy'">
-                稳骥 Pacer 客户端隐私政策（生效日期：2026 年 12 月 10 日）
-
-                一、运营主体
-                本应用（包名：cn.fwpt.pacer）由 fwpt.cn（网站备案号：陕ICP备2026025219号-1）研发与运营。
-
-                二、本地数据处理与最小必要联网
-                1. 数据库连接与 SQL 数据：全部连接档案、查询历史与 SQL 脚本仅保存在您本机数据目录内；本地 SQLite 演示库与本地脚本编辑全程零联网；仅当您主动测试连接或执行远程数据库查询时，应用通过内置本地直连引擎直接与您指定的目标数据库通信。
-                2. 文件选择与导出：仅在您主动触发打开或导出 .sql / .md / .dbp / .xlsx / .csv / .json 文件时调用系统文件选择器，仅访问您单次明确授权的文件。
-                3. 版本检查（可选）：若您开启自动检查更新或手动点击检查更新，应用仅发送当前版本号、操作系统与架构信息以检测新版本，不上传任何数据库凭据、SQL 或业务表数据。
-
-                三、权限与第三方 SDK 声明
-                仅使用运行所需的网络通信与文件读写能力。不申请敏感个人权限，零第三方广告与追踪 SDK。
-
-                四、联系与权利保障
-                您可随时查看或导出本地工作空间数据，或删除本地连接配置与缓存。<template v-if="isOhosEnv">在鸿蒙设备上，您亦可随时点击下方「撤回隐私同意」清除本地缓存并退回首次启动授权页。</template>联系邮箱：admin@fwpt.cn。
-              </template>
-              <template v-else>
-                稳骥 Pacer 用户服务协议（更新日期：2026 年 12 月 10 日）
-
-                1. 授权范围：本软件采用 PolyForm Noncommercial License 1.0.0（个人非商业学习/自用免费）；商业与企业内部生产使用需向版权方（fwpt.cn / admin@fwpt.cn）获取商业授权。
-                2. 安全使用义务：用户应妥善保管数据库账号密码与私钥，仅对拥有合法授权的数据库实例进行查询和变更，在生产环境执行写操作前务必结合风险提示进行人工复核与数据备份。
-                3. 免责声明：因目标数据库故障、网络中断或用户误操作引发的业务影响，运营方在合理范围内提供技术协助但不承担间接损失责任。
-              </template>
-            </template>
-
-            <template v-else-if="locale === 'zh-TW'">
-              <template v-if="ohosLegalTab === 'summary'">
-                <strong>{{ isOhosEnv ? 'Pacer 鴻蒙原生資料庫用戶端（套件名稱：cn.fwpt.pacer）' : '穩驥 Pacer 桌面資料庫工作台（cn.fwpt.pacer）' }}</strong>
-                {{ '\n' }}營運主體：fwpt.cn（陝ICP備2026025219號-1）
-                <template v-if="isOhosEnv">{{ '\n' }}裝置形態：{{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · 本機直連資料庫引擎</template>
-
-                {{ '\n\n' }}1. 純本機直連與憑證加密：您的資料庫連線設定、SQL 指令碼、查詢結果與本機憑證均僅儲存於本機受保護資料目錄中，直連目標資料庫（SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse），不經任何第三方中轉伺服器。
-                {{ '\n' }}2. 最小必要權限：僅在您主動連線資料庫、開啟/匯出本機檔案或檢查版本更新時執行必要系統操作，不蒐集與資料庫管理無關的個人隱私資訊。
-                {{ '\n' }}3. 零廣告、零追蹤 SDK：未整合任何商業廣告或使用者行為追蹤 SDK。<template v-if="isOhosEnv">您可隨時點擊下方「撤回隱私權同意」清空本機快取並返回首次啟動授權頁。</template>
-              </template>
-              <template v-else-if="ohosLegalTab === 'privacy'">
-                穩驥 Pacer 用戶端隱私權政策（生效日期：2026 年 12 月 10 日）
-
-                一、營運主體
-                本應用（套件名稱：cn.fwpt.pacer）由 fwpt.cn（網站備案號：陝ICP備2026025219號-1）研發與營運。
-
-                二、本機資料處理與最小必要連網
-                1. 資料庫連線與 SQL 資料：全部連線檔案、查詢歷史與 SQL 指令碼僅儲存於您本機資料目錄內；本機 SQLite 示範庫與本機指令碼編輯全程零連網；僅當您主動測試連線或執行遠端資料庫查詢時，應用透過內建本機直連引擎直接與您指定的目標資料庫通訊。
-                2. 檔案選擇與匯出：僅在您主動觸發開啟或匯出 .sql / .md / .dbp / .xlsx / .csv / .json 檔案時呼叫系統檔案選擇器，僅存取您單次明確授權的檔案。
-                3. 版本檢查（可選）：若您開啟自動檢查更新或手動點擊檢查更新，應用僅傳送目前版本號、作業系統與架構資訊以檢測新版本，不上傳任何資料庫憑證、SQL 或業務資料表內容。
-
-                三、權限與第三方 SDK 聲明
-                僅使用執行所需的網路通訊與檔案讀寫能力。不申請敏感個人權限，零第三方廣告與追蹤 SDK。
-
-                四、聯絡與權利保障
-                您可隨時檢視或匯出本機工作空間資料，或刪除本機連線設定與快取。<template v-if="isOhosEnv">於鴻蒙裝置上，您亦可隨時點擊下方「撤回隱私權同意」清除本機快取並返回首次啟動授權頁。</template>聯絡信箱：admin@fwpt.cn。
-              </template>
-              <template v-else>
-                穩驥 Pacer 使用者服務條款（更新日期：2026 年 12 月 10 日）
-
-                1. 授權範圍：本軟體採用 PolyForm Noncommercial License 1.0.0（個人非商業學習/自用免費）；商業與企業內部生產使用須向版權方（fwpt.cn / admin@fwpt.cn）取得商業授權。
-                2. 安全使用義務：使用者應妥善保管資料庫帳號密碼與私鑰，僅對擁有合法授權的資料庫執行個體進行查詢和變更，在正式環境執行寫入操作前務必結合風險提示進行人工複核與資料備份。
-                3. 免責聲明：因目標資料庫故障、網路中斷或使用者誤操作引發的業務影響，營運方在合理範圍內提供技術協助但不承擔間接損失責任。
-              </template>
-            </template>
-
-            <template v-else>
-              <template v-if="ohosLegalTab === 'summary'">
-                <strong>{{ isOhosEnv ? 'Pacer HarmonyOS Database Client (cn.fwpt.pacer)' : 'Pacer Desktop Database Workbench (cn.fwpt.pacer)' }}</strong>
-                {{ '\n' }}Operator: fwpt.cn (ICP Filing: 陕ICP备2026025219号-1)
-                <template v-if="isOhosEnv">{{ '\n' }}Device: {{ ohosPlatformInfo?.deviceType || 'HarmonyOS' }} · Local Direct Database Engine</template>
-
-                {{ '\n\n' }}1. Local-First Direct Connections &amp; Credential Protection: All connection profiles, SQL scripts, query results, and local credentials are stored solely in your local protected application directory. Connections go directly to your target databases (SQLite / MySQL / TiDB / PostgreSQL / Redis / SQL Server / ClickHouse) with no third-party relay servers.
-                {{ '\n' }}2. Minimal Necessary Permissions: Network and file access are invoked strictly when you connect to a database, open/export files, or check for software updates. No unrelated personal data is collected.
-                {{ '\n' }}3. Zero Ads &amp; Zero Tracking SDKs: No advertising or behavioral tracking SDKs are bundled.<template v-if="isOhosEnv"> You may withdraw consent at any time using the button below to clear local cache and return to the initial consent screen.</template>
-              </template>
-              <template v-else-if="ohosLegalTab === 'privacy'">
-                Pacer Client Privacy Policy (Effective Date: December 10, 2026)
-
-                1. Operator
-                This application (identifier: cn.fwpt.pacer) is developed and operated by fwpt.cn (ICP Filing: 陕ICP备2026025219号-1).
-
-                2. Local Processing &amp; Minimal Network Activity
-                (1) Database Connections &amp; SQL Data: All connection profiles, query histories, and SQL scripts remain inside your local data directory. Local SQLite databases and script editing work 100% offline. Network traffic occurs only when you actively test or query a remote database you configured.
-                (2) File Selection &amp; Export: Opening or exporting .sql / .md / .dbp / .xlsx / .csv / .json files invokes the OS file picker and accesses only the specific files you explicitly choose.
-                (3) Optional Update Checks: When automatic or manual update checks run, only the app version, OS, and architecture are checked against fwpt.cn. No database credentials, SQL statements, or table data are ever uploaded.
-
-                3. Permissions &amp; Third-Party SDKs
-                Only standard network and user-authorized file I/O are used. No sensitive personal permissions, advertising SDKs, or behavioral trackers are included.
-
-                4. Your Rights &amp; Contact
-                You may inspect, export, or delete your local workspace data and connection settings at any time.<template v-if="isOhosEnv"> On HarmonyOS, you may also click "Withdraw Privacy Consent" below to clear local cache and return to the first-launch consent prompt.</template> Contact: admin@fwpt.cn.
-              </template>
-              <template v-else>
-                Pacer Terms of Service (Last Updated: December 10, 2026)
-
-                1. License Scope: This software is dual-licensed under the PolyForm Noncommercial License 1.0.0 (free for personal noncommercial study and evaluation). Commercial or internal business production use requires a commercial license from fwpt.cn (admin@fwpt.cn).
-                2. Safe Usage Obligations: You are responsible for protecting your database credentials and private keys, accessing only authorized database instances, and maintaining backups and human review before running write or schema changes in production.
-                3. Disclaimer: While reasonable technical assistance is provided, the operator is not liable for indirect business losses caused by target database failures, network outages, or user misconfiguration.
-              </template>
-            </template>
-          </div>
-        </div>
-        <div class="modal-footer" style="justify-content: space-between">
-          <button
-            v-if="isOhosEnv"
-            class="btn"
-            style="color: var(--stop-red); border-color: var(--stop-red)"
-            @click="handleOhosWithdrawPrivacy"
-          >
-            撤回隐私同意
-          </button>
-          <span v-else />
-          <button class="btn btn-primary" @click="ohosPrivacyModalOpen = false">我知道了</button>
-        </div>
-      </div>
-    </div>
 
     <!-- Editor Tab Right-Click Context Menu -->
     <div

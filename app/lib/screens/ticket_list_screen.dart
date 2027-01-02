@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import '../l10n/app_localizations.dart';
+import '../models/compliance_models.dart';
 import '../models/ticket_model.dart';
 import '../services/api_service.dart';
 import '../services/ticket_service.dart';
@@ -80,7 +82,14 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
   Widget build(BuildContext context) {
     final filtered = _getFilteredTickets();
     final currentGateway = ApiService().currentGateway;
-    final pendingCount = TicketService().pendingCount;
+    final ticketSvc = TicketService();
+    final pendingCount = ticketSvc.pendingCount;
+    final isViewingOffline = ticketSvc.isViewingOfflineSnapshot;
+    final hasOfflineSnapshot = ticketSvc.hasAvailableOfflineSnapshot;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final surfaceColor = Theme.of(context).colorScheme.surface;
+    final borderColor =
+        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
 
     return Scaffold(
       appBar: AppBar(
@@ -155,7 +164,7 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
         children: [
           // 搜索与风险快速筛选栏
           Container(
-            color: Colors.white,
+            color: surfaceColor,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Column(
               children: [
@@ -195,29 +204,122 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
               ],
             ),
           ),
-          const Divider(height: 1, color: Color(0xFFE2E8F0)),
+          Divider(height: 1, color: borderColor),
+
+          // 离线只读加密快照提示条（联网后可提交审批）
+          if (isViewingOffline)
+            Container(
+              key: const Key('offline_readonly_snapshot_banner'),
+              width: double.infinity,
+              color: PacerTheme.riskMedium.withValues(alpha: isDark ? 0.24 : 0.12),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.lock_clock_outlined,
+                    size: 18,
+                    color: PacerTheme.riskMedium,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          appTr('offlineReadOnlyBanner'),
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.bold,
+                            color: PacerTheme.riskMedium,
+                          ),
+                        ),
+                        if (ticketSvc.offlineSnapshotSavedAt != null)
+                          Text(
+                            '快照时间：${formatCompactTimestamp(ticketSvc.offlineSnapshotSavedAt)}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: isDark
+                                  ? const Color(0xFFFDE68A)
+                                  : const Color(0xFF92400E),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    key: const Key('offline_snapshot_reconnect_btn'),
+                    onPressed: () => TicketService().fetchTickets(forceRefresh: true),
+                    child: Text(appTr('refresh')),
+                  ),
+                ],
+              ),
+            ),
 
           // 工单列表区域
-          if (TicketService().errorMessage != null)
+          if (TicketService().errorMessage != null && !isViewingOffline)
             Container(
               key: const Key('ticket_list_error_banner'),
               width: double.infinity,
               color: PacerTheme.riskHigh.withValues(alpha: 0.1),
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Icon(Icons.error_outline, size: 18, color: PacerTheme.riskHigh),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      TicketService().errorMessage!,
-                      style: const TextStyle(fontSize: 12, color: PacerTheme.riskHigh),
+                  Row(
+                    children: [
+                      const Icon(Icons.error_outline, size: 18, color: PacerTheme.riskHigh),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          TicketService().errorMessage!,
+                          style: const TextStyle(fontSize: 12, color: PacerTheme.riskHigh),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => TicketService().fetchTickets(forceRefresh: true),
+                        child: const Text('重试'),
+                      ),
+                    ],
+                  ),
+                  if (hasOfflineSnapshot) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.offline_pin_outlined,
+                          size: 16,
+                          color: PacerTheme.primaryBlue,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            appTr('offlineReadOnlyBanner'),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: PacerTheme.primaryBlue,
+                            ),
+                          ),
+                        ),
+                        FilledButton.tonal(
+                          key: const Key('ticket_list_view_offline_cache_btn'),
+                          style: FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                          ),
+                          onPressed: () =>
+                              TicketService().loadOfflineCachedTickets(),
+                          child: Text(
+                            appTr('offlineViewCachedSnapshot'),
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  TextButton(
-                    onPressed: () => TicketService().fetchTickets(forceRefresh: true),
-                    child: const Text('重试'),
-                  ),
+                  ],
                 ],
               ),
             ),
@@ -300,7 +402,10 @@ class _TicketListScreenState extends State<TicketListScreen> with SingleTickerPr
         onTap: () {
           Navigator.of(context).push(
             MaterialPageRoute(
-              builder: (_) => TicketDetailScreen(ticket: ticket),
+              builder: (_) => TicketDetailScreen(
+                ticket: ticket,
+                initialOfflineReadOnly: TicketService().isViewingOfflineSnapshot,
+              ),
             ),
           );
         },

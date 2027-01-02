@@ -203,7 +203,20 @@
     "payloadAutoInspector": "ペイロード解析",
     "plStepDebugger": "PL ステップデバッガ",
     "parallelChunkedBackup": "並列チャンクバックアップ",
-    "trayDaemonCatchUp": "常駐トレイ・未実行リカバリ"
+    "trayDaemonCatchUp": "常駐トレイ・未実行リカバリ",
+    "dockedWorkspaceTitle": "ドック型スタジオワークスペース",
+    "tearOffSecondaryWindow": "独立サブウィンドウで開く",
+    "toggleDockFloatMode": "ドック／フローティング切替",
+    "bottomDockedToolStrip": "下部ドックツールバー",
+    "splitEditorRight": "左右分割エディタ",
+    "splitEditorDown": "上下分割エディタ",
+    "inlineAiRewriteTitle": "インライン AI SQL 差分リライト ({mod}+I)",
+    "vectorGraphStudioTitle": "ベクトル・グラフ・列指向運用・リネージスタジオ",
+    "columnLineageTitle": "カラムリネージと変更影響範囲",
+    "cloudTunnelManagerTitle": "K8s ポートフォワード・多段 SSH トンネル管理",
+    "plDebuggerSetValue": "デバッグ変数の値を編集 (Set Value)",
+    "streamingRollingBackupTitle": "定メモリ・ローリング分巻ストリーミングバックアップ",
+    "systemTrayResidencyTitle": "システムトレイ常駐設定"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 関数 / ストアドプロシージャ / トリガー",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "対話型 SQL ノートブック",
     "工作区 Git 工具窗": "ワークスペース Git ツール",
     "多表并行分块备份 (.pacer-bk)": "並列チャンクバックアップ",
-    "关联行钻取 F4": "関連行ドリルダウン (F4)"
+    "关联行钻取 F4": "関連行ドリルダウン (F4)",
+    "独立副屏窗口": "独立サブウィンドウで開く",
+    "向量·图库·列式运维与字段血缘工作台": "ベクトル・グラフ・列指向運用・リネージスタジオ",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s ポートフォワード・多段 SSH トンネル管理",
+    "行内 AI 改写": "インライン AI リライト",
+    "恒定内存滚动分卷流式备份": "定メモリ・ローリング分巻ストリーミングバックアップ",
+    "系统托盘常驻": "システムトレイ常駐設定"
   }
 }

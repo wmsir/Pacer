@@ -14,6 +14,7 @@ export type MppLakeStreamTab = 'mpp' | 'cloud' | 'es' | 'stream';
 
 const props = defineProps<{
   visible: boolean;
+  docked?: boolean;
   connections: ConnectionProfile[];
   databasesByProfile?: Record<string, DatabaseMeta[]>;
   initialProfileId?: string;
@@ -346,8 +347,17 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible" class="modal-backdrop mls-backdrop" @click.self="emit('close')">
-    <div class="modal-card mls-modal" role="dialog" aria-modal="true" aria-label="多引擎数仓与流式时序工作台">
+  <div
+    v-if="visible"
+    :class="docked ? 'studio-docked-shell' : 'modal-backdrop mls-backdrop'"
+    @click.self="!docked && emit('close')"
+  >
+    <div
+      :class="docked ? 'studio-docked-card mls-modal' : 'modal-card mls-modal'"
+      :role="docked ? 'region' : 'dialog'"
+      :aria-modal="docked ? undefined : 'true'"
+      aria-label="多引擎数仓与流式时序工作台"
+    >
       <!-- Header -->
       <div class="modal-header mls-header">
         <div class="mls-head-left">

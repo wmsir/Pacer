@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Giải mã tải trọng",
     "plStepDebugger": "Trình gỡ lỗi từng bước PL",
     "parallelChunkedBackup": "Sao lưu phân khối song song",
-    "trayDaemonCatchUp": "Chạy nền khay hệ thống & Chạy bù"
+    "trayDaemonCatchUp": "Chạy nền khay hệ thống & Chạy bù",
+    "dockedWorkspaceTitle": "Không gian làm việc Studio gắn liền",
+    "tearOffSecondaryWindow": "Mở trong cửa sổ phụ",
+    "toggleDockFloatMode": "Chuyển chế độ gắn / nổi",
+    "bottomDockedToolStrip": "Thanh công cụ đáy",
+    "splitEditorRight": "Chia trình soạn thảo trái-phải",
+    "splitEditorDown": "Chia trình soạn thảo trên-dưới",
+    "inlineAiRewriteTitle": "Viết lại SQL AI tại dòng ({mod}+I)",
+    "vectorGraphStudioTitle": "Studio Vector, Đồ thị, Cột & Dòng dữ liệu",
+    "columnLineageTitle": "Dòng dữ liệu cột & phạm vi tác động",
+    "cloudTunnelManagerTitle": "Trình quản lý K8s Port-Forward & SSH ProxyJump",
+    "plDebuggerSetValue": "Chỉnh sửa giá trị biến (Set Value)",
+    "streamingRollingBackupTitle": "Sao lưu luồng chia tập bộ nhớ cố định",
+    "systemTrayResidencyTitle": "Chạy nền trên khay hệ thống"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Hàm / Thủ tục / Trigger",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Sổ tay SQL tương tác",
     "工作区 Git 工具窗": "Cửa sổ Git không gian làm việc",
     "多表并行分块备份 (.pacer-bk)": "Sao lưu phân khối song song",
-    "关联行钻取 F4": "Truy vết hàng liên kết (F4)"
+    "关联行钻取 F4": "Truy vết hàng liên kết (F4)",
+    "独立副屏窗口": "Mở trong cửa sổ phụ",
+    "向量·图库·列式运维与字段血缘工作台": "Studio Vector, Đồ thị, Cột & Dòng dữ liệu",
+    "K8s 端口转发与多跳 SSH 隧道管理": "Trình quản lý K8s Port-Forward & SSH ProxyJump",
+    "行内 AI 改写": "Viết lại AI tại dòng",
+    "恒定内存滚动分卷流式备份": "Sao lưu luồng chia tập bộ nhớ cố định",
+    "系统托盘常驻": "Chạy nền trên khay hệ thống"
   }
 }

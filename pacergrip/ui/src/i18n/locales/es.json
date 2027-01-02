@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Decodificador de carga",
     "plStepDebugger": "Depurador paso a paso PL",
     "parallelChunkedBackup": "Copia paralela por bloques",
-    "trayDaemonCatchUp": "Bandeja residente y recuperación"
+    "trayDaemonCatchUp": "Bandeja residente y recuperación",
+    "dockedWorkspaceTitle": "Espacio de trabajo Studio acoplado",
+    "tearOffSecondaryWindow": "Abrir en ventana secundaria",
+    "toggleDockFloatMode": "Alternar modo acoplado / flotante",
+    "bottomDockedToolStrip": "Barra de herramientas inferior",
+    "splitEditorRight": "Dividir editor a la derecha",
+    "splitEditorDown": "Dividir editor abajo",
+    "inlineAiRewriteTitle": "Reescritura SQL IA en línea ({mod}+I)",
+    "vectorGraphStudioTitle": "Estudio Vectorial, Grafos, Columnar y Linaje",
+    "columnLineageTitle": "Linaje de columnas y radio de impacto",
+    "cloudTunnelManagerTitle": "Gestor de K8s Port-Forward y SSH ProxyJump",
+    "plDebuggerSetValue": "Editar valor de variable (Set Value)",
+    "streamingRollingBackupTitle": "Respaldo en streaming por volúmenes rotativos",
+    "systemTrayResidencyTitle": "Permanencia en la bandeja del sistema"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funciones / Procedimientos / Disparadores",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Cuaderno SQL interactivo",
     "工作区 Git 工具窗": "Ventana Git del espacio",
     "多表并行分块备份 (.pacer-bk)": "Copia paralela por bloques",
-    "关联行钻取 F4": "Filas relacionadas (F4)"
+    "关联行钻取 F4": "Filas relacionadas (F4)",
+    "独立副屏窗口": "Abrir en ventana secundaria",
+    "向量·图库·列式运维与字段血缘工作台": "Estudio Vectorial, Grafos, Columnar y Linaje",
+    "K8s 端口转发与多跳 SSH 隧道管理": "Gestor de K8s Port-Forward y SSH ProxyJump",
+    "行内 AI 改写": "Reescritura IA en línea",
+    "恒定内存滚动分卷流式备份": "Respaldo en streaming por volúmenes rotativos",
+    "系统托盘常驻": "Permanencia en la bandeja del sistema"
   }
 }

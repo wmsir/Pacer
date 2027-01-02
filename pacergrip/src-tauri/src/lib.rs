@@ -2,9 +2,11 @@ pub mod commands;
 pub use pacer_runtime::{files, updater};
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use tauri::{Emitter, Manager};
 
 use commands::AppState;
+use pacer_runtime::nextgen_parity::{KEEP_IN_TRAY, TRAY_INITIALIZED};
 
 /// Copies saved projects, connections, credentials, history, and demo assets into the active
 /// workspace directory on first run when migrating from %APPDATA% or legacy identifier folders.
@@ -288,10 +290,20 @@ fn default_fallback_app_data_dir() -> std::path::PathBuf {
 
 /// Runs headless MCP JSON-RPC 2.0 server over stdin/stdout (`--mcp-stdio`) without opening a GUI window.
 pub fn run_mcp_stdio_cli() -> Result<(), String> {
+    let (rt, state) = init_headless_runtime()?;
+    if std::env::args().any(|arg| arg == "--mcp-legacy") {
+        rt.block_on(pacer_runtime::mcp_server::run_mcp_stdio(state))
+    } else {
+        rt.block_on(pacer_mcp::run_stdio_transport(state))
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn init_headless_runtime() -> Result<(tokio::runtime::Runtime, std::sync::Arc<AppState>), String> {
     let fallback_app_data = default_fallback_app_data_dir();
     let (workspace_dir, is_portable) = resolve_workspace_dir(&fallback_app_data);
     migrate_legacy_storage(&workspace_dir, &fallback_app_data);
-    for sub in ["consoles", "plugins", "docs", "projects"] {
+    for sub in ["consoles", "plugins", "docs", "projects", "exports"] {
         let _ = std::fs::create_dir_all(workspace_dir.join(sub));
     }
 
@@ -300,11 +312,387 @@ pub fn run_mcp_stdio_cli() -> Result<(), String> {
         .build()
         .map_err(|e| format!("初始化异步运行环境失败: {e}"))?;
     let state = std::sync::Arc::new(AppState::new(workspace_dir, is_portable));
-    if std::env::args().any(|arg| arg == "--mcp-legacy") {
-        rt.block_on(pacer_runtime::mcp_server::run_mcp_stdio(state))
-    } else {
-        rt.block_on(pacer_mcp::run_stdio_transport(state))
-            .map_err(|e| e.to_string())
+    Ok((rt, state))
+}
+
+fn extract_cli_flag_value(args: &[String], flag: &str) -> Option<Result<String, String>> {
+    for (idx, arg) in args.iter().enumerate() {
+        if arg == flag {
+            return match args.get(idx + 1) {
+                Some(val) if !val.trim().is_empty() && !val.starts_with("--") => {
+                    Some(Ok(val.clone()))
+                }
+                _ => Some(Err(format!("参数 {flag} 缺少必需的文件路径"))),
+            };
+        }
+        if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+            if rest.trim().is_empty() {
+                return Some(Err(format!("参数 {flag} 缺少必需的文件路径")));
+            }
+            return Some(Ok(rest.to_string()));
+        }
+    }
+    None
+}
+
+fn emit_headless_json_ok(command: &str, result: serde_json::Value) -> i32 {
+    let payload = serde_json::json!({
+        "ok": true,
+        "command": command,
+        "result": result,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    );
+    0
+}
+
+fn emit_headless_json_err(command: &str, err: &str) -> i32 {
+    let payload = serde_json::json!({
+        "ok": false,
+        "command": command,
+        "error": err,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+    );
+    1
+}
+
+/// Executes headless CLI subcommands (`--headless-help`, `--run-notebook <path>`,
+/// `--schema-diff <plan.json>`, `--run-backup <plan.json>`), printing clean JSON to stdout
+/// and returning an OS exit code (`0` or `1`). Returns `None` for normal GUI launch.
+pub fn try_run_headless_cli(args: &[String]) -> Option<i32> {
+    if args.iter().any(|a| a == "--headless-help") {
+        let help = serde_json::json!({
+            "name": "Pacer Studio Headless CLI",
+            "version": env!("CARGO_PKG_VERSION"),
+            "commands": [
+                {
+                    "flag": "--headless-help",
+                    "description": "输出无界面命令行使用说明 (JSON)"
+                },
+                {
+                    "flag": "--mcp-stdio",
+                    "description": "启动标准输入输出 MCP 服务模式"
+                },
+                {
+                    "flag": "--run-notebook <path>",
+                    "description": "执行 SQL Notebook 流水线 JSON 计划并输出各单元结果"
+                },
+                {
+                    "flag": "--schema-diff <plan.json>",
+                    "description": "执行跨实例整库结构比对计划并输出差异与迁移脚本"
+                },
+                {
+                    "flag": "--run-backup <plan.json>",
+                    "description": "执行恒定内存流式分卷备份（或并行分片备份）计划并输出归档清单"
+                }
+            ]
+        });
+        return Some(emit_headless_json_ok("headless-help", help));
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--run-notebook") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("run-notebook", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "run-notebook",
+                    &format!("读取 Notebook 文件失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::ultimate_parity::NotebookPipelineRequestDto =
+            match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "run-notebook",
+                        &format!("解析 Notebook JSON 计划失败: {e}"),
+                    ))
+                }
+            };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("run-notebook", &e)),
+        };
+        return match rt.block_on(pacer_runtime::ultimate_parity::notebook_execute_pipeline(
+            &state, req,
+        )) {
+            Ok(res) => {
+                let any_err = res.results.iter().any(|c| c.error.is_some());
+                let val = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+                if any_err {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "command": "run-notebook",
+                        "error": "部分 Notebook 单元执行失败",
+                        "result": val,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    );
+                    Some(1)
+                } else {
+                    Some(emit_headless_json_ok("run-notebook", val))
+                }
+            }
+            Err(e) => Some(emit_headless_json_err("run-notebook", &e)),
+        };
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--schema-diff") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("schema-diff", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "schema-diff",
+                    &format!("读取结构对比计划失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let req: pacer_runtime::studio_power::WholeDbSchemaDiffRequest =
+            match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "schema-diff",
+                        &format!("解析结构对比 JSON 计划失败: {e}"),
+                    ))
+                }
+            };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("schema-diff", &e)),
+        };
+        return match rt.block_on(pacer_runtime::studio_power::whole_db_schema_diff(
+            &state, req,
+        )) {
+            Ok(res) => Some(emit_headless_json_ok(
+                "schema-diff",
+                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+            )),
+            Err(e) => Some(emit_headless_json_err("schema-diff", &e)),
+        };
+    }
+
+    if let Some(path_res) = extract_cli_flag_value(args, "--run-backup") {
+        let path = match path_res {
+            Ok(p) => p,
+            Err(e) => return Some(emit_headless_json_err("run-backup", &e)),
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "run-backup",
+                    &format!("读取备份计划失败 ({path}): {e}"),
+                ))
+            }
+        };
+        let plan_json: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(emit_headless_json_err(
+                    "run-backup",
+                    &format!("解析备份 JSON 计划失败: {e}"),
+                ))
+            }
+        };
+        let (rt, state) = match init_headless_runtime() {
+            Ok(v) => v,
+            Err(e) => return Some(emit_headless_json_err("run-backup", &e)),
+        };
+        // Authorize explicit CLI outputDir safely
+        if let Some(out_dir) = plan_json.get("outputDir").and_then(serde_json::Value::as_str) {
+            let trimmed = out_dir.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if pacer_core::files::reject_traversal_components(p).is_ok() {
+                    let _ = std::fs::create_dir_all(p);
+                    if let Ok(canon) = pacer_core::files::canonicalize_existing_path(p) {
+                        if let Ok(mut guard) = state.approved_dirs.write() {
+                            guard.insert(canon);
+                        }
+                    }
+                }
+            }
+        }
+        let use_legacy_parallel = (plan_json.get("chunkRows").is_some()
+            || plan_json.get("presignedUploadUrl").is_some()
+            || plan_json.get("compressGzip").is_some())
+            && plan_json.get("rowsPerVolume").is_none()
+            && plan_json.get("compressZip").is_none();
+
+        if use_legacy_parallel {
+            let req: pacer_runtime::ultimate_parity::ParallelBackupRequestDto =
+                match serde_json::from_value(plan_json) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return Some(emit_headless_json_err(
+                            "run-backup",
+                            &format!("解析并行备份计划字段失败: {e}"),
+                        ))
+                    }
+                };
+            return match rt.block_on(pacer_runtime::ultimate_parity::parallel_chunked_backup(
+                &state, req,
+            )) {
+                Ok(res) => Some(emit_headless_json_ok(
+                    "run-backup",
+                    serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+                )),
+                Err(e) => Some(emit_headless_json_err("run-backup", &e)),
+            };
+        }
+
+        let req: pacer_runtime::nextgen_parity::StreamingVolumeBackupRequestDto =
+            match serde_json::from_value(plan_json) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Some(emit_headless_json_err(
+                        "run-backup",
+                        &format!("解析流式分卷备份计划字段失败: {e}"),
+                    ))
+                }
+            };
+        return match rt.block_on(pacer_runtime::nextgen_parity::streaming_volume_backup(
+            &state, req,
+        )) {
+            Ok(res) => Some(emit_headless_json_ok(
+                "run-backup",
+                serde_json::to_value(res).unwrap_or(serde_json::Value::Null),
+            )),
+            Err(e) => Some(emit_headless_json_err("run-backup", &e)),
+        };
+    }
+
+    None
+}
+
+fn reveal_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+/// Immediately hides all visible windows, arms an independent hard-exit watchdog BEFORE
+/// acquiring any cleanup locks, flushes dirty state, tears down active cloud tunnels & debug
+/// sessions, and exits cleanly.
+pub fn request_graceful_app_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    for (_, win) in app.webview_windows() {
+        let _ = win.hide();
+    }
+    // Hard-exit watchdog MUST be armed strictly BEFORE any lock/cleanup work!
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::process::exit(0);
+    });
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(st) = app_handle.try_state::<AppState>() {
+            st.flush_dirty_history().await;
+        }
+        pacer_runtime::nextgen_parity::shutdown_all_cloud_tunnels().await;
+        pacer_runtime::nextgen_parity::shutdown_all_debug_sessions().await;
+        app_handle.exit(0);
+    });
+}
+
+fn setup_system_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> bool {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let Some(icon) = app.default_window_icon().cloned() else {
+        return false;
+    };
+
+    let Ok(item_open) = MenuItemBuilder::with_id("tray_open_studio", "打开工作台").build(app)
+    else {
+        return false;
+    };
+    let Ok(item_check_tasks) =
+        MenuItemBuilder::with_id("tray_check_tasks", "立即检查计划任务").build(app)
+    else {
+        return false;
+    };
+    let Ok(item_quit) = MenuItemBuilder::with_id("tray_quit_app", "退出软件").build(app) else {
+        return false;
+    };
+
+    let Ok(menu) = MenuBuilder::new(app)
+        .item(&item_open)
+        .item(&item_check_tasks)
+        .separator()
+        .item(&item_quit)
+        .build()
+    else {
+        return false;
+    };
+
+    let tray_result = TrayIconBuilder::with_id("pacer-main-tray")
+        .icon(icon)
+        .tooltip("Pacer Studio")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+            "tray_open_studio" => {
+                reveal_main_window(app_handle);
+            }
+            "tray_check_tasks" => {
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    let ran = pacer_runtime::studio_power::automation_tick_due_tasks(&st).await;
+                    let _ = handle.emit(
+                        "tray-tasks-checked",
+                        serde_json::json!({ "executedCount": ran }),
+                    );
+                });
+            }
+            "tray_quit_app" => {
+                request_graceful_app_exit(app_handle);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                reveal_main_window(tray.app_handle());
+            }
+            _ => {}
+        })
+        .build(app);
+
+    match tray_result {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("[pacer-tray] system tray initialization failed: {err}");
+            false
+        }
     }
 }
 
@@ -329,13 +717,17 @@ pub fn run() {
             for sub in ["consoles", "plugins", "docs"] {
                 let _ = std::fs::create_dir_all(workspace_dir.join(sub));
             }
-            let app_state = AppState::new(workspace_dir, is_portable);
+            let app_state = AppState::new(workspace_dir.clone(), is_portable);
             let event_handle = app.handle().clone();
             app_state.set_host_event_emitter(std::sync::Arc::new(move |event, payload| {
                 let _ = event_handle.emit(event, payload);
             }));
             let auto_start_mcp = app_state.mcp_server.current_config().enabled;
             app.manage(app_state);
+            let _ = pacer_runtime::nextgen_parity::load_persisted_tray_policy(&workspace_dir);
+            let tray_ok = setup_system_tray(app);
+            TRAY_INITIALIZED.store(tray_ok, Ordering::Release);
+            pacer_runtime::nextgen_parity::sync_tray_runtime_flags(tray_ok, true);
             if auto_start_mcp {
                 let mcp_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -376,6 +768,17 @@ pub fn run() {
                 }
             });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main"
+                    && TRAY_INITIALIZED.load(Ordering::Acquire)
+                    && KEEP_IN_TRAY.load(Ordering::Acquire)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::pick_dialog_path_cmd,
@@ -598,6 +1001,15 @@ pub fn run() {
             commands::selective_table_restore_cmd,
             commands::notebook_execute_pipeline_cmd,
             commands::automation_catch_up_missed_runs_cmd,
+            commands::vector_semantic_explore_cmd,
+            commands::cloud_tunnel_manage_cmd,
+            commands::routine_debug_session_action_cmd,
+            commands::streaming_volume_backup_cmd,
+            commands::streaming_volume_restore_cmd,
+            commands::graph_and_clickhouse_ops_cmd,
+            commands::analyze_column_lineage_local_cmd,
+            commands::set_tray_resident_policy_cmd,
+            commands::get_tray_resident_status_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pacer application");

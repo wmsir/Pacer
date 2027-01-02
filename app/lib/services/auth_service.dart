@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/user_model.dart';
 import 'api_service.dart';
 import 'cluster_service.dart';
+import 'encrypted_offline_cache_service.dart';
 import 'realtime_sse_service.dart';
 import 'ticket_service.dart';
 
@@ -29,6 +31,18 @@ class AuthService extends ChangeNotifier {
   bool get isLoading => _isLoading;
   String? get lastError => _lastError;
 
+  @visibleForTesting
+  void setCurrentUserForTest(UserProfile? user) {
+    _currentUser = user;
+    if (user == null || user.isDemo) {
+      ApiService().setAuthToken(null);
+    } else {
+      ApiService().exitSandboxDemoMode();
+      ApiService().setAuthToken(user.token);
+    }
+    notifyListeners();
+  }
+
   static const String _keyUser = 'pacer_user_profile';
 
   static bool _isForgedLocalToken(String token) {
@@ -51,8 +65,10 @@ class AuthService extends ChangeNotifier {
         final map = jsonDecode(userJson) as Map<String, dynamic>;
         final token = (map['token'] ?? '').toString();
         final isDemo = map['isDemo'] == true;
-        if (isDemo || _isForgedLocalToken(token)) {
+        final expired = EncryptedOfflineCacheService().isTokenExpired(token);
+        if (isDemo || _isForgedLocalToken(token) || expired) {
           await sp.remove(_keyUser);
+          await EncryptedOfflineCacheService().purgeAll();
           _currentUser = null;
           ApiService().setAuthToken(null);
           ApiService().exitSandboxDemoMode();
@@ -147,6 +163,7 @@ class AuthService extends ChangeNotifier {
     }
 
     RealtimeSseService().disconnect();
+    unawaited(EncryptedOfflineCacheService().purgeAll());
     ApiService().setAuthToken(null);
     TicketService().clear();
     ClusterService().clear();
@@ -175,6 +192,7 @@ class AuthService extends ChangeNotifier {
     }
     TicketService().clear();
     ClusterService().clear();
+    unawaited(EncryptedOfflineCacheService().purgeAll());
     RealtimeSseService().disconnect();
     notifyListeners();
   }
@@ -397,9 +415,10 @@ class AuthService extends ChangeNotifier {
     }
   }
 
-  /// 退出登录（同步清理生产令牌、沙箱模式、实时 SSE 流及内存缓存）
+  /// 退出登录（同步清理生产令牌、沙箱模式、实时 SSE 流、内存缓存及全部加密离线审批快照）
   Future<void> logout() async {
     _currentUser = null;
+    await EncryptedOfflineCacheService().purgeAll();
     ApiService().setAuthToken(null);
     ApiService().exitSandboxDemoMode();
     RealtimeSseService().disconnect();

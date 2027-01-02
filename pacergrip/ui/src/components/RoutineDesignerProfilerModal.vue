@@ -7,6 +7,7 @@ import {
   listDatabases,
   listRoutines,
   profileSqlExecution,
+  routineDebugSessionAction,
   routineDebugStepRun,
   type ConnectionProfile,
   type DatabaseMeta,
@@ -16,6 +17,7 @@ import {
   type QueryChunk,
   type RoutineDebugFrameDto,
   type RoutineDebugResultDto,
+  type RoutineDebugSessionStateDto,
   type RoutineMeta,
   type SqlProfileResultDto,
 } from '../api/ipc';
@@ -346,9 +348,14 @@ const debugBreakpoints = ref<number[]>([2]);
 const debugDryRunRollback = ref(true);
 const debugMaxSteps = ref(120);
 const debugRunning = ref(false);
+const debugSessionBusy = ref(false);
 const debugError = ref('');
 const debugResult = ref<RoutineDebugResultDto | null>(null);
 const debugCursorIndex = ref(0);
+const debugSession = ref<RoutineDebugSessionStateDto | null>(null);
+const debugPrevSessionVars = ref<Record<string, string>>({});
+const debugVarDrafts = reactive<Record<string, string>>({});
+const debugVarSavingName = ref<string | null>(null);
 
 const debugCodeLines = computed(() => {
   const lines = (routineDraft.body || '').replace(/\r\n/g, '\n').split('\n');
@@ -368,9 +375,49 @@ const debugPrevFrame = computed<RoutineDebugFrameDto | null>(() => {
   return frames[debugCursorIndex.value - 1] ?? null;
 });
 
+const debugSessionLiveActive = computed(() =>
+  Boolean(
+    debugSession.value &&
+      (debugSession.value.status === 'paused' || debugSession.value.status === 'running'),
+  ),
+);
+
+const debugCanStepControl = computed(
+  () => debugSessionLiveActive.value || Boolean(debugResult.value && debugResult.value.frames.length > 0),
+);
+
+const debugActiveLineNumber = computed<number | null>(() =>
+  debugSession.value ? debugSession.value.currentLineNumber : (debugCurrentFrame.value?.lineNumber ?? null),
+);
+
+const debugActiveStatement = computed<string>(() =>
+  debugSession.value ? debugSession.value.currentStatement : (debugCurrentFrame.value?.statement ?? ''),
+);
+
+const debugActiveCallStack = computed<string[]>(() =>
+  debugSession.value ? debugSession.value.callStack : (debugCurrentFrame.value?.callStack ?? []),
+);
+
+const debugHistoryFrames = computed<RoutineDebugFrameDto[]>(() =>
+  debugSession.value ? debugSession.value.historyFrames : (debugResult.value?.frames ?? []),
+);
+
+const debugSessionStatusClass = computed(() => {
+  const st = debugSession.value?.status;
+  if (st === 'paused') return 'rdp-pill-paused';
+  if (st === 'running') return 'rdp-pill-running';
+  if (st === 'completed') return 'rdp-pill-completed';
+  if (st === 'error') return 'rdp-pill-error';
+  return 'rdp-pill-stopped';
+});
+
 const debugWatchVariables = computed(() => {
-  const cur = debugCurrentFrame.value?.variables ?? debugResult.value?.finalVariables ?? {};
-  const prev = debugPrevFrame.value?.variables ?? {};
+  const cur = debugSession.value
+    ? debugSession.value.variables
+    : (debugCurrentFrame.value?.variables ?? debugResult.value?.finalVariables ?? {});
+  const prev = debugSession.value
+    ? debugPrevSessionVars.value
+    : (debugPrevFrame.value?.variables ?? {});
   return Object.entries(cur).map(([name, value]) => ({
     name,
     value,
@@ -378,11 +425,151 @@ const debugWatchVariables = computed(() => {
   }));
 });
 
+function buildDebugParamMap(): Record<string, string> {
+  const paramMap: Record<string, string> = {};
+  for (const p of routineParams.value) {
+    if (p.name.trim()) {
+      paramMap[p.name.trim()] = p.testValue.trim() || p.defaultValue.trim() || 'NULL';
+    }
+  }
+  return paramMap;
+}
+
+function applyDebugSessionState(
+  nextState: RoutineDebugSessionStateDto,
+  prevVars?: Record<string, string>,
+) {
+  debugPrevSessionVars.value = prevVars ?? { ...(debugSession.value?.variables ?? {}) };
+  debugSession.value = nextState;
+  for (const existingKey of Object.keys(debugVarDrafts)) {
+    if (!Object.prototype.hasOwnProperty.call(nextState.variables, existingKey)) {
+      delete debugVarDrafts[existingKey];
+    }
+  }
+  for (const [k, v] of Object.entries(nextState.variables)) {
+    debugVarDrafts[k] = v;
+  }
+}
+
 function toggleDebugBreakpoint(lineNo: number) {
   if (debugBreakpoints.value.includes(lineNo)) {
     debugBreakpoints.value = debugBreakpoints.value.filter((n) => n !== lineNo);
   } else {
     debugBreakpoints.value = [...debugBreakpoints.value, lineNo].sort((a, b) => a - b);
+  }
+}
+
+async function startInteractiveDebugSession() {
+  if (!selectedProfileId.value) {
+    debugError.value = '请先选择目标数据库连接';
+    return;
+  }
+  if (!routineDraft.body.trim()) {
+    debugError.value = '请先在过程体中编写待调试的 PL / SQL 代码';
+    return;
+  }
+  debugSessionBusy.value = true;
+  debugError.value = '';
+  try {
+    const res = await routineDebugSessionAction({
+      action: 'start',
+      profileId: selectedProfileId.value,
+      dbName: selectedDbName.value,
+      routineName: routineDraft.name.trim() || 'sp_debug_routine',
+      routineBody: routineDraft.body,
+      parameters: buildDebugParamMap(),
+      breakpoints: [...debugBreakpoints.value],
+      dryRunRollback: debugDryRunRollback.value,
+    });
+    debugResult.value = null;
+    applyDebugSessionState(res, {});
+    emit(
+      'notify',
+      `有状态调试会话已启动 (${res.sessionId})：模式 ${res.engineMode} · 当前停在 L${res.currentLineNumber}`,
+    );
+  } catch (err) {
+    debugError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    debugSessionBusy.value = false;
+  }
+}
+
+async function runInteractiveStepAction(action: 'step_over' | 'step_into' | 'continue') {
+  if (debugSession.value?.sessionId) {
+    if (!debugSessionLiveActive.value) return;
+    debugSessionBusy.value = true;
+    debugError.value = '';
+    try {
+      const prevVars = { ...debugSession.value.variables };
+      const res = await routineDebugSessionAction({
+        action,
+        sessionId: debugSession.value.sessionId,
+        breakpoints: [...debugBreakpoints.value],
+        dryRunRollback: debugDryRunRollback.value,
+      });
+      applyDebugSessionState(res, prevVars);
+      if (res.status === 'completed' || res.status === 'stopped') {
+        emit(
+          'notify',
+          `调试会话 ${res.status}（步骤 ${res.currentStepIndex}/${res.totalSteps}${res.dryRunRolledBack ? ' · Dry-Run 事务已回滚' : ''}）`,
+        );
+      }
+    } catch (err) {
+      debugError.value = err instanceof Error ? err.message : String(err);
+    } finally {
+      debugSessionBusy.value = false;
+    }
+    return;
+  }
+  if (action === 'step_over') debugStepOver();
+  else if (action === 'step_into') debugStepInto();
+  else debugContinueToBreakpoint();
+}
+
+async function stopInteractiveDebugSession() {
+  if (!debugSession.value?.sessionId) return;
+  debugSessionBusy.value = true;
+  debugError.value = '';
+  try {
+    const prevVars = { ...debugSession.value.variables };
+    const res = await routineDebugSessionAction({
+      action: 'stop',
+      sessionId: debugSession.value.sessionId,
+      dryRunRollback: debugDryRunRollback.value,
+    });
+    applyDebugSessionState(res, prevVars);
+    emit(
+      'notify',
+      res.dryRunRolledBack
+        ? `调试会话已终止 (${res.sessionId})：Dry-Run 事务已确认安全回滚`
+        : `调试会话已终止 (${res.sessionId})`,
+    );
+  } catch (err) {
+    debugError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    debugSessionBusy.value = false;
+  }
+}
+
+async function setDebugVariableValue(variableName: string) {
+  if (!debugSession.value?.sessionId || !debugSessionLiveActive.value) return;
+  const variableValue = debugVarDrafts[variableName] ?? '';
+  debugVarSavingName.value = variableName;
+  debugError.value = '';
+  try {
+    const prevVars = { ...debugSession.value.variables };
+    const res = await routineDebugSessionAction({
+      action: 'set_variable',
+      sessionId: debugSession.value.sessionId,
+      variableName,
+      variableValue,
+    });
+    applyDebugSessionState(res, prevVars);
+    emit('notify', `已在线改写变量 ${variableName} = ${variableValue}`);
+  } catch (err) {
+    debugError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    debugVarSavingName.value = null;
   }
 }
 
@@ -398,28 +585,23 @@ async function runPlDebugSession() {
   debugRunning.value = true;
   debugError.value = '';
   try {
-    const paramMap: Record<string, string> = {};
-    for (const p of routineParams.value) {
-      if (p.name.trim()) {
-        paramMap[p.name.trim()] = p.testValue.trim() || p.defaultValue.trim() || 'NULL';
-      }
-    }
     const res = await routineDebugStepRun({
       profileId: selectedProfileId.value,
       dbName: selectedDbName.value,
       routineName: routineDraft.name.trim() || 'sp_debug_routine',
       routineBody: routineDraft.body,
-      parameters: paramMap,
+      parameters: buildDebugParamMap(),
       breakpoints: [...debugBreakpoints.value],
       dryRunRollback: debugDryRunRollback.value,
       maxSteps: Math.max(10, Math.min(1000, Math.floor(debugMaxSteps.value || 120))),
     });
+    debugSession.value = null;
     debugResult.value = res;
     const firstBpIdx = res.frames.findIndex((f) => f.hitBreakpoint);
     debugCursorIndex.value = firstBpIdx >= 0 ? firstBpIdx : 0;
     emit(
       'notify',
-      `单步调试跟踪就绪：捕获 ${res.frames.length} 帧（模式 ${res.engineMode}${res.dryRunRolledBack ? ' · 已自动回滚' : ''}）`,
+      `批量调试跟踪就绪：捕获 ${res.frames.length} 帧（模式 ${res.engineMode}${res.dryRunRolledBack ? ' · 已自动回滚' : ''}）`,
     );
   } catch (err) {
     debugError.value = err instanceof Error ? err.message : String(err);
@@ -1232,14 +1414,33 @@ watch(activeTab, (tab) => {
           <div class="rdp-card">
             <div class="rdp-card-head">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-                <strong>PL 存储过程 / 函数断点单步调试器</strong>
+                <strong>PL 存储过程 / 函数交互式断点单步调试器</strong>
                 <span class="pill pill-neutral mono">{{ routineDraft.name }}</span>
-                <span v-if="debugResult" class="pill pill-dev">
-                  引擎: {{ debugResult.engineMode }} · {{ debugResult.frames.length }} 步 · {{ debugResult.durationMs }} ms
-                </span>
-                <span v-if="debugResult?.dryRunRolledBack" class="pill pill-accent">
-                  Dry-Run 事务已安全回滚
-                </span>
+                <template v-if="debugSession">
+                  <span class="pill mono" :class="debugSessionStatusClass">
+                    {{ debugSession.status }}
+                  </span>
+                  <span class="pill pill-neutral mono" :title="`调试会话 ID: ${debugSession.sessionId}`">
+                    Session: {{ debugSession.sessionId }}
+                  </span>
+                  <span class="pill pill-dev mono">
+                    步骤 {{ debugSession.currentStepIndex }} / {{ debugSession.totalSteps }}
+                  </span>
+                  <span class="pill pill-neutral mono">
+                    引擎: {{ debugSession.engineMode }}
+                  </span>
+                  <span v-if="debugSession.dryRunRolledBack" class="pill pill-accent">
+                    Dry-Run 事务已安全回滚
+                  </span>
+                </template>
+                <template v-else-if="debugResult">
+                  <span class="pill pill-dev">
+                    批量回放 · 引擎: {{ debugResult.engineMode }} · {{ debugResult.frames.length }} 步 · {{ debugResult.durationMs }} ms
+                  </span>
+                  <span v-if="debugResult.dryRunRolledBack" class="pill pill-accent">
+                    Dry-Run 事务已安全回滚
+                  </span>
+                </template>
               </div>
               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                 <label class="commercial-check" title="执行完毕后自动回滚所有测试 DML 写入，保护业务数据">
@@ -1249,42 +1450,61 @@ watch(activeTab, (tab) => {
                 <button
                   type="button"
                   class="btn btn-sm btn-primary"
-                  :disabled="debugRunning"
-                  @click="runPlDebugSession"
+                  :disabled="debugSessionBusy || debugRunning"
+                  @click="startInteractiveDebugSession"
                 >
-                  {{ debugRunning ? '捕获执行帧...' : '▶ 启动调试跟踪' }}
+                  {{ debugSessionBusy ? '调试中...' : '▶ 启动交互会话' }}
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm"
-                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  :disabled="debugSessionBusy || !debugCanStepControl"
                   title="单步跳过 (Step Over)"
-                  @click="debugStepOver"
+                  @click="runInteractiveStepAction('step_over')"
                 >
                   Step Over
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm"
-                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  :disabled="debugSessionBusy || !debugCanStepControl"
                   title="单步步入 (Step Into)"
-                  @click="debugStepInto"
+                  @click="runInteractiveStepAction('step_into')"
                 >
                   Step Into
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm"
-                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  :disabled="debugSessionBusy || !debugCanStepControl"
                   title="继续运行至下一个断点 (Continue)"
-                  @click="debugContinueToBreakpoint"
+                  @click="runInteractiveStepAction('continue')"
                 >
                   Continue
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm"
-                  :disabled="!debugResult || debugResult.frames.length === 0"
+                  :disabled="debugSessionBusy || !debugSession || !debugSessionLiveActive"
+                  title="终止调试会话并确认事务回滚状态"
+                  @click="stopInteractiveDebugSession"
+                >
+                  ■ 停止并回滚
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="debugRunning || debugSessionBusy"
+                  title="一次性捕获完整执行帧以供自由时间轴回放"
+                  @click="runPlDebugSession"
+                >
+                  {{ debugRunning ? '捕获帧中...' : '批量跟踪回放' }}
+                </button>
+                <button
+                  v-if="debugResult && !debugSession"
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="debugResult.frames.length === 0"
                   @click="debugResetCursor"
                 >
                   回到首步
@@ -1292,7 +1512,21 @@ watch(activeTab, (tab) => {
               </div>
             </div>
             <div v-if="debugError" class="status-banner-error">{{ debugError }}</div>
-            <div v-if="debugResult && debugResult.warnings.length > 0" class="rdp-muted" style="margin-top: 4px">
+            <div v-if="debugSession && debugSession.summary" class="rdp-muted" style="margin-top: 4px">
+              {{ debugSession.summary }}
+            </div>
+            <div
+              v-if="debugSession && debugSession.warnings.length > 0"
+              class="rdp-muted"
+              style="margin-top: 4px"
+            >
+              提示：{{ debugSession.warnings.join(' · ') }}
+            </div>
+            <div
+              v-else-if="debugResult && debugResult.warnings.length > 0"
+              class="rdp-muted"
+              style="margin-top: 4px"
+            >
               提示：{{ debugResult.warnings.join(' · ') }}
             </div>
           </div>
@@ -1310,7 +1544,7 @@ watch(activeTab, (tab) => {
                   :key="`dbgl-${ln.lineNumber}`"
                   class="rdp-dbg-line"
                   :class="{
-                    'is-active': debugCurrentFrame?.lineNumber === ln.lineNumber,
+                    'is-active': debugActiveLineNumber === ln.lineNumber,
                     'is-bp': debugBreakpoints.includes(ln.lineNumber),
                   }"
                   @click="toggleDebugBreakpoint(ln.lineNumber)"
@@ -1320,7 +1554,17 @@ watch(activeTab, (tab) => {
                   <span class="rdp-dbg-txt">{{ ln.text || ' ' }}</span>
                 </div>
               </div>
-              <div v-if="debugCurrentFrame" class="rdp-dbg-status-bar mono">
+              <div v-if="debugSession" class="rdp-dbg-status-bar mono">
+                <span>
+                  步骤 {{ debugSession.currentStepIndex }}/{{ debugSession.totalSteps }} ·
+                  行 L{{ debugSession.currentLineNumber }} · 状态 {{ debugSession.status }} ·
+                  {{ debugSession.engineMode }}
+                </span>
+                <span v-if="debugActiveStatement" class="rdp-dbg-stmt-preview">
+                  {{ debugActiveStatement }}
+                </span>
+              </div>
+              <div v-else-if="debugCurrentFrame" class="rdp-dbg-status-bar mono">
                 <span>
                   帧 #{{ debugCursorIndex + 1 }}/{{ debugResult?.frames.length ?? 0 }} ·
                   行 L{{ debugCurrentFrame.lineNumber }} · 状态 {{ debugCurrentFrame.status }} ·
@@ -1328,21 +1572,37 @@ watch(activeTab, (tab) => {
                 </span>
                 <span v-if="debugCurrentFrame.outputNote">{{ debugCurrentFrame.outputNote }}</span>
               </div>
+              <div v-if="debugHistoryFrames.length > 0" class="rdp-dbg-history-box">
+                <div class="rdp-dbg-history-title">
+                  已执行轨迹 ({{ debugHistoryFrames.length }} 帧)
+                </div>
+                <div class="rdp-dbg-history-list mono">
+                  <div
+                    v-for="hf in debugHistoryFrames.slice(-8)"
+                    :key="`hf-${hf.stepIndex}-${hf.lineNumber}`"
+                    class="rdp-dbg-history-item"
+                  >
+                    <span class="rdp-muted">#{{ hf.stepIndex }} L{{ hf.lineNumber }}</span>
+                    <span class="rdp-dbg-stmt-preview">{{ hf.statement }}</span>
+                    <span class="rdp-muted">{{ hf.status }}</span>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <!-- Right: Call Stack & Live Variable Watch Table -->
+            <!-- Right: Call Stack & Live Variable Watch Table with Inline Set Value -->
             <div class="rdp-routine-right">
               <div class="rdp-card">
                 <div class="rdp-card-head">
                   <strong>调用栈 (Call Stack)</strong>
-                  <span class="rdp-muted">{{ debugCurrentFrame?.callStack.length ?? 0 }} 帧</span>
+                  <span class="rdp-muted">{{ debugActiveCallStack.length }} 帧</span>
                 </div>
-                <div v-if="!debugCurrentFrame || debugCurrentFrame.callStack.length === 0" class="rdp-empty">
-                  点击上方「启动调试跟踪」开始逐步追踪过程调用栈
+                <div v-if="debugActiveCallStack.length === 0" class="rdp-empty">
+                  点击上方「启动交互会话」开始逐步追踪过程调用栈
                 </div>
                 <div v-else class="rdp-dbg-stack-list mono">
                   <div
-                    v-for="(sf, sIdx) in debugCurrentFrame.callStack"
+                    v-for="(sf, sIdx) in debugActiveCallStack"
                     :key="`sf-${sIdx}`"
                     class="rdp-dbg-stack-item"
                     :class="{ top: sIdx === 0 }"
@@ -1356,15 +1616,17 @@ watch(activeTab, (tab) => {
               <div class="rdp-card" style="flex: 1; display: flex; flex-direction: column">
                 <div class="rdp-card-head">
                   <strong>实时变量监视表 (Live Variable Watch)</strong>
-                  <span class="rdp-muted">{{ debugWatchVariables.length }} 个变量</span>
+                  <span class="rdp-muted">
+                    {{ debugWatchVariables.length }} 个变量{{ debugSessionLiveActive ? ' · 支持在线 Set Value' : '' }}
+                  </span>
                 </div>
                 <div class="rdp-scroll-table" style="flex: 1">
                   <table v-if="debugWatchVariables.length > 0" class="designer-table mono">
                     <thead>
                       <tr>
-                        <th style="width: 38%">变量 / 参数名</th>
-                        <th>当前值</th>
-                        <th style="width: 64px">状态</th>
+                        <th style="width: 28%">变量 / 参数名</th>
+                        <th>当前值 / 实时改写</th>
+                        <th style="width: 54px">状态</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1374,7 +1636,27 @@ watch(activeTab, (tab) => {
                         :class="{ 'rdp-var-changed': wv.changed }"
                       >
                         <td>{{ wv.name }}</td>
-                        <td>{{ wv.value }}</td>
+                        <td>
+                          <div class="rdp-var-edit-cell">
+                            <input
+                              v-model="debugVarDrafts[wv.name]"
+                              type="text"
+                              class="field rdp-xs mono rdp-var-input"
+                              :placeholder="wv.value"
+                              :disabled="!debugSessionLiveActive || debugVarSavingName === wv.name"
+                              @keydown.enter.prevent="setDebugVariableValue(wv.name)"
+                            />
+                            <button
+                              type="button"
+                              class="btn btn-sm rdp-set-val-btn"
+                              :disabled="!debugSessionLiveActive || debugVarSavingName === wv.name"
+                              title="在线修改当前会话中的变量值并立即刷新执行上下文"
+                              @click="setDebugVariableValue(wv.name)"
+                            >
+                              {{ debugVarSavingName === wv.name ? '写入中...' : 'Set Value' }}
+                            </button>
+                          </div>
+                        </td>
                         <td>{{ wv.changed ? '变更' : '稳定' }}</td>
                       </tr>
                     </tbody>
@@ -1854,5 +2136,91 @@ watch(activeTab, (tab) => {
 .rdp-var-changed td {
   background: rgba(245, 158, 11, 0.14);
   font-weight: 600;
+}
+
+.rdp-pill-paused {
+  background: rgba(245, 158, 11, 0.18);
+  color: #d97706;
+  font-weight: 700;
+}
+
+.rdp-pill-running {
+  background: rgba(37, 99, 235, 0.16);
+  color: #2563eb;
+  font-weight: 700;
+}
+
+.rdp-pill-completed {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+  font-weight: 700;
+}
+
+.rdp-pill-stopped {
+  background: var(--bg-control);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.rdp-pill-error {
+  background: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
+  font-weight: 700;
+}
+
+.rdp-dbg-stmt-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.rdp-dbg-history-box {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.rdp-dbg-history-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+.rdp-dbg-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 92px;
+  overflow-y: auto;
+  font-size: 11px;
+}
+
+.rdp-dbg-history-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--bg-editor);
+}
+
+.rdp-var-edit-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rdp-var-input {
+  flex: 1;
+  min-width: 90px;
+}
+
+.rdp-set-val-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  flex-shrink: 0;
 }
 </style>

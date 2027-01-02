@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import '../models/ticket_model.dart';
 import 'api_service.dart';
+import 'auth_service.dart';
+import 'encrypted_offline_cache_service.dart';
 import 'mock_data_service.dart';
 
 class TicketService extends ChangeNotifier {
@@ -12,10 +14,16 @@ class TicketService extends ChangeNotifier {
   List<SqlTicket> _tickets = [];
   bool _isLoading = false;
   String? _errorMessage;
+  bool _isViewingOfflineSnapshot = false;
+  bool _hasAvailableOfflineSnapshot = false;
+  DateTime? _offlineSnapshotSavedAt;
 
   List<SqlTicket> get tickets => _tickets;
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
+  bool get isViewingOfflineSnapshot => _isViewingOfflineSnapshot;
+  bool get hasAvailableOfflineSnapshot => _hasAvailableOfflineSnapshot;
+  DateTime? get offlineSnapshotSavedAt => _offlineSnapshotSavedAt;
 
   int get pendingCount => _tickets.where((t) => t.status == TicketStatus.pending).length;
   int get runningCount => _tickets.where((t) => t.status == TicketStatus.running).length;
@@ -36,14 +44,28 @@ class TicketService extends ChangeNotifier {
     _tickets = [];
     _isLoading = false;
     _errorMessage = null;
+    _isViewingOfflineSnapshot = false;
+    _hasAvailableOfflineSnapshot = false;
+    _offlineSnapshotSavedAt = null;
     _notifySafe();
+  }
+
+  /// 退出离线只读快照浏览态
+  void exitOfflineSnapshotMode() {
+    if (_isViewingOfflineSnapshot) {
+      _isViewingOfflineSnapshot = false;
+      _notifySafe();
+    }
   }
 
   /// 加载工单列表：
   /// - 仅在显式开启演示沙箱模式 (`ApiService().isSandboxDemoMode`) 时返回本地沙箱样本；
-  /// - 生产模式下网络失败或服务端异常直接暴露真实错误，绝不静默回退为演示工单。
+  /// - 生产模式下请求成功时将待审及近期工单写入会话加密离线缓存；
+  /// - 生产模式下网络失败时始终暴露真实错误，绝不静默伪造数据，若存在当前登录用户的有效加密快照则提示用户按需进入只读查看。
   Future<void> fetchTickets({bool forceRefresh = false}) async {
-    if (_tickets.isNotEmpty && !forceRefresh) return;
+    if (_tickets.isNotEmpty && !forceRefresh && !_isViewingOfflineSnapshot) {
+      return;
+    }
 
     _isLoading = true;
     _errorMessage = null;
@@ -51,6 +73,9 @@ class TicketService extends ChangeNotifier {
 
     if (ApiService().isSandboxDemoMode) {
       _tickets = MockDataService.getMockTickets();
+      _isViewingOfflineSnapshot = false;
+      _hasAvailableOfflineSnapshot = false;
+      _offlineSnapshotSavedAt = null;
       _isLoading = false;
       _notifySafe();
       return;
@@ -71,13 +96,118 @@ class TicketService extends ChangeNotifier {
       } else {
         _tickets = [];
       }
+      _isViewingOfflineSnapshot = false;
+      _hasAvailableOfflineSnapshot = false;
+      _offlineSnapshotSavedAt = null;
+
+      final user = AuthService().currentUser;
+      if (AuthService().hasLiveToken && user != null && _tickets.isNotEmpty) {
+        await EncryptedOfflineCacheService().saveTicketList(
+          username: user.username,
+          sessionToken: user.token,
+          tickets: _tickets,
+        );
+      }
     } catch (e) {
       _errorMessage = '获取生产工单列表失败：$e';
       debugPrint(_errorMessage);
+      await _probeOfflineTicketListSnapshot();
     } finally {
       _isLoading = false;
       _notifySafe();
     }
+  }
+
+  Future<void> _probeOfflineTicketListSnapshot() async {
+    final user = AuthService().currentUser;
+    if (!AuthService().hasLiveToken ||
+        user == null ||
+        ApiService().isSandboxDemoMode) {
+      _hasAvailableOfflineSnapshot = false;
+      _offlineSnapshotSavedAt = null;
+      return;
+    }
+    final snapshot = await EncryptedOfflineCacheService().loadTicketList(
+      username: user.username,
+      sessionToken: user.token,
+    );
+    if (snapshot != null && snapshot.tickets.isNotEmpty) {
+      _hasAvailableOfflineSnapshot = true;
+      _offlineSnapshotSavedAt = snapshot.savedAt;
+    } else {
+      _hasAvailableOfflineSnapshot = false;
+      _offlineSnapshotSavedAt = null;
+    }
+  }
+
+  /// 用户显式选择查看本地加密离线只读工单快照（绝不伪造演示数据，写操作保持禁用）
+  Future<bool> loadOfflineCachedTickets() async {
+    final user = AuthService().currentUser;
+    if (!AuthService().hasLiveToken ||
+        user == null ||
+        ApiService().isSandboxDemoMode) {
+      _hasAvailableOfflineSnapshot = false;
+      _isViewingOfflineSnapshot = false;
+      _notifySafe();
+      return false;
+    }
+    final snapshot = await EncryptedOfflineCacheService().loadTicketList(
+      username: user.username,
+      sessionToken: user.token,
+    );
+    if (snapshot == null || snapshot.tickets.isEmpty) {
+      _hasAvailableOfflineSnapshot = false;
+      _isViewingOfflineSnapshot = false;
+      _offlineSnapshotSavedAt = null;
+      _notifySafe();
+      return false;
+    }
+    _tickets = snapshot.tickets;
+    _isViewingOfflineSnapshot = true;
+    _hasAvailableOfflineSnapshot = true;
+    _offlineSnapshotSavedAt = snapshot.savedAt;
+    _notifySafe();
+    return true;
+  }
+
+  /// 读取单条工单的加密离线只读详情快照（含 SQL、行级批注、爆炸半径及质量断言）
+  Future<OfflineTicketDetailSnapshot?> loadOfflineTicketDetail(
+    int ticketId,
+  ) async {
+    final user = AuthService().currentUser;
+    if (!AuthService().hasLiveToken ||
+        user == null ||
+        ApiService().isSandboxDemoMode) {
+      return null;
+    }
+    return EncryptedOfflineCacheService().loadTicketDetail(
+      ticketId: ticketId,
+      username: user.username,
+      sessionToken: user.token,
+    );
+  }
+
+  /// 将工单详情及其关联评审批注、字段爆炸半径与质量断言写入会话加密离线缓存
+  Future<bool> cacheTicketDetailContext({
+    required SqlTicketDetail detail,
+    List<TicketReviewComment>? comments,
+    ColumnBlastRadiusResult? blastRadius,
+    List<SqlQualityAssertionItem>? qualityAssertions,
+  }) async {
+    final user = AuthService().currentUser;
+    if (!AuthService().hasLiveToken ||
+        user == null ||
+        ApiService().isSandboxDemoMode) {
+      return false;
+    }
+    return EncryptedOfflineCacheService().saveTicketDetail(
+      username: user.username,
+      sessionToken: user.token,
+      detail: detail,
+      comments: comments,
+      blastRadius: blastRadius,
+      qualityAssertions: qualityAssertions,
+    );
   }
 
   /// 获取指定工单详情：
@@ -125,7 +255,7 @@ class TicketService extends ChangeNotifier {
         );
       }).toList();
 
-      return SqlTicketDetail(
+      final detail = SqlTicketDetail(
         ticket: parsedTicket,
         fullSql: (detailMap['sqlText'] ?? mapResp['fullSql'] ?? parsedTicket.sqlPreview)
             .toString(),
@@ -149,6 +279,16 @@ class TicketService extends ChangeNotifier {
             : parsedTicket.expectedRows,
         timeline: steps,
       );
+
+      final user = AuthService().currentUser;
+      if (AuthService().hasLiveToken && user != null) {
+        await EncryptedOfflineCacheService().saveTicketDetail(
+          username: user.username,
+          sessionToken: user.token,
+          detail: detail,
+        );
+      }
+      return detail;
     }
 
     throw const ApiException(
@@ -168,6 +308,11 @@ class TicketService extends ChangeNotifier {
     String? stepUpToken,
   }) async {
     _errorMessage = null;
+    if (_isViewingOfflineSnapshot) {
+      _errorMessage = '离线缓存只读快照模式下禁止提交审批，请联网后重试';
+      notifyListeners();
+      return false;
+    }
 
     if (!ApiService().isSandboxDemoMode) {
       try {
@@ -232,6 +377,11 @@ class TicketService extends ChangeNotifier {
     String? stepUpToken,
   }) async {
     _errorMessage = null;
+    if (_isViewingOfflineSnapshot) {
+      _errorMessage = '离线缓存只读快照模式下禁止触发执行，请联网后重试';
+      notifyListeners();
+      return false;
+    }
 
     if (!ApiService().isSandboxDemoMode) {
       try {
@@ -286,6 +436,11 @@ class TicketService extends ChangeNotifier {
     required String reason,
   }) async {
     _errorMessage = null;
+    if (_isViewingOfflineSnapshot) {
+      _errorMessage = '离线缓存只读快照模式下禁止驳回工单，请联网后重试';
+      notifyListeners();
+      return false;
+    }
 
     if (!ApiService().isSandboxDemoMode) {
       try {
@@ -334,6 +489,11 @@ class TicketService extends ChangeNotifier {
   /// 催办工单
   Future<bool> urgeTicket(int ticketId, {String? urgeMessage}) async {
     _errorMessage = null;
+    if (_isViewingOfflineSnapshot) {
+      _errorMessage = '离线缓存只读快照模式下无法发送催办，请联网后重试';
+      notifyListeners();
+      return false;
+    }
     if (ApiService().isSandboxDemoMode) {
       return true;
     }

@@ -99,6 +99,49 @@ export function buildAppCommandPaletteActions(
 ): CommandPaletteAction[] {
   const { hasTab, hasProfile, getShortcut } = ctx;
   return [
+    {
+      id: 'vector-graph-studio',
+      label: '向量语义检索 / 图库拓扑 / ClickHouse 深度观测与字段血缘工作台',
+      group: '多引擎工作台',
+      badge: 'Vector/Graph',
+      keywords: ['vector', 'pgvector', 'milvus', 'qdrant', 'neo4j', 'clickhouse', 'lineage', 'xiangliang', 'xueyuan'],
+    },
+    {
+      id: 'column-lineage-studio',
+      label: 'SQL 字段级血缘与 DROP/MODIFY COLUMN 影响半径分析 DAG',
+      group: '重构与血缘',
+      badge: 'Lineage',
+      keywords: ['lineage', 'impact', 'blast', 'column', 'dag', 'xueyuan', 'yingxiang'],
+    },
+    {
+      id: 'cloud-tunnel-manager',
+      label: '云原生 Kubernetes 端口转发与多跳 SSH ProxyJump 私网隧道管理',
+      group: '数据源连接',
+      badge: 'K8s/SSH',
+      keywords: ['k8s', 'kubernetes', 'port-forward', 'ssh', 'proxyjump', 'tunnel', 'suidao'],
+    },
+    {
+      id: 'inline-ai-diff-rewrite',
+      label: '行内 AI SQL 改写与红绿差异对比 (Ctrl+I · Tab 接受 / Esc 取消)',
+      group: '智能辅助',
+      shortcut: 'Ctrl+I',
+      badge: 'Ctrl+I',
+      keywords: ['inline', 'ai', 'diff', 'rewrite', 'ctrl+i', 'gaixie'],
+    },
+    {
+      id: 'streaming-volume-backup',
+      label: '恒定内存滚动分卷流式备份与选择性恢复',
+      group: '运维与导入导出',
+      badge: '流式分卷',
+      keywords: ['streaming', 'volume', 'backup', 'restore', 'liushi', 'fenjuan'],
+    },
+    {
+      id: 'toggle-studio-dock-mode',
+      label: '切换工作台打开方式：中央内联停靠标签 / 居中悬浮窗口',
+      group: '视图布局',
+      badge: 'Dock/Float',
+      keywords: ['dock', 'float', 'tab', 'modal', 'tingkao', 'xuanfu'],
+    },
     ...ULTIMATE_PARITY_PALETTE_ACTIONS,
     { id: 'new-console', label: '新建 SQL 查询控制台', group: '编辑器', shortcut: getShortcut('newConsole'), keywords: ['console', 'sql', 'new', 'xinjian'] },
     { id: 'run-current', label: '执行当前 SQL / 选中语句', group: '编辑器', shortcut: getShortcut('runCurrent'), disabled: !hasTab || !hasProfile, keywords: ['run', 'exec', 'zhixing'] },
@@ -177,6 +220,9 @@ export function buildAppSearchEverywhereBaseActions(
 ): SearchEverywhereItem[] {
   const { t, getShortcut } = ctx;
   return [
+    { id: 'act-vector-graph-studio', category: 'action', label: '向量 / 图库 / ClickHouse 深度观测与字段血缘工作台', detail: 'pgvector/Milvus/Qdrant PCA 散点 · Neo4j 力导图 · ClickHouse MV · 字段血缘 DAG', badge: 'Vector/Graph' },
+    { id: 'act-cloud-tunnel', category: 'action', label: '云原生 K8s port-forward 与多跳 SSH ProxyJump 隧道管理', detail: '浏览 kubeconfig 上下文、启动端口转发与多跳堡垒机链并一键填入连接', badge: 'K8s/SSH' },
+    { id: 'act-inline-ai-diff', category: 'action', label: '行内 AI SQL 改写差异栏 (Ctrl+I)', detail: '对选中 SQL 生成红绿行级差异，按 Tab 接受或 Esc 取消', badge: 'Ctrl+I' },
     { id: 'act-sql-notebook', category: 'action', label: '交互式 SQL 笔记本 (多单元链式分析 / 图表 / HTML 报告)', detail: '支持 Markdown 说明与多库 $cell_1 链式关联查询', badge: 'Notebook' },
     { id: 'act-workspace-git', category: 'action', label: '工作区原生 Git 工具窗 (分支 / DAG / Blame / Diff)', detail: '对本地 SQL 脚本仓库执行暂存、提交、分支切换与行级追溯', badge: 'Git' },
     { id: 'act-mpp-workbench', category: 'action', label: 'MPP 数仓 / 云数仓 / ES / Kafka & 时序工作台', detail: 'Doris/StarRocks、Snowflake/Databricks/BigQuery/Trino、ES、Kafka、TDengine/InfluxDB', badge: '多引擎' },
@@ -267,6 +313,10 @@ export interface WorkspaceMenusContext {
     openSqlNotebook: () => void;
     openWorkspaceGit: () => void;
     openMppLakeStream: (tab: MppLakeStreamTab) => void;
+    openVectorGraphStudio?: (tab?: 'vector' | 'graph' | 'clickhouse' | 'lineage') => void;
+    openCloudTunnelModal?: () => void;
+    openInlineAiDiff?: () => void;
+    toggleStudioDockMode?: () => void;
     freezeInactiveTabsNow: () => void;
   };
 }
@@ -327,6 +377,10 @@ export function buildSubbarMoreMenuEntries(ctx: WorkspaceMenusContext): ActionMe
   const items: ActionMenuEntry[] = [
     { kind: 'header', label: '高阶工作台 (Notebook · Git · 数仓流式)' },
     { id: 'subbar-sql-notebook', label: '交互式 SQL 笔记本 (多库链式分析与图表)...', icon: 'file-md', run: () => cb.openSqlNotebook() },
+    { id: 'subbar-vector-graph', label: '向量 / 图库 / ClickHouse 与字段血缘工作台...', icon: 'sparkle', run: () => cb.openVectorGraphStudio?.('vector') },
+    { id: 'subbar-column-lineage', label: 'SQL 字段级血缘与变更影响半径 DAG...', icon: 'structure', run: () => cb.openVectorGraphStudio?.('lineage') },
+    { id: 'subbar-cloud-tunnel', label: '云原生 K8s 端口转发 / 多跳 SSH ProxyJump...', icon: 'external', run: () => cb.openCloudTunnelModal?.() },
+    { id: 'subbar-inline-ai-diff', label: '行内 AI SQL 改写差异对比 (Ctrl+I)...', icon: 'sparkle', run: () => cb.openInlineAiDiff?.() },
     { id: 'subbar-workspace-git', label: '工作区原生 Git 工具窗 (DAG / Blame / Diff)...', icon: 'history', run: () => cb.openWorkspaceGit() },
     { id: 'subbar-mpp-lake-stream', label: '数仓 / 云数仓 / ES / Kafka & 时序工作台...', icon: 'database', run: () => cb.openMppLakeStream('mpp') },
     { id: 'subbar-pl-debugger', label: '存储过程 / 函数断点单步调试器...', icon: 'play-outline', run: () => cb.openRoutineProfilerModal('debugger') },

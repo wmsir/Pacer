@@ -1,4 +1,4 @@
-name: Release Pacer (Windows, macOS & HarmonyOS)
+name: Release Pacer (Windows, macOS, Linux & HarmonyOS)
 
 on:
   workflow_dispatch:
@@ -299,14 +299,102 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  build-linux:
+    name: Build Pacer (Linux x64 .deb / .rpm / .AppImage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: pacergrip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            pkg-config \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm \
+            zip
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2 || true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: pacergrip/ui/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'pacergrip -> target'
+          shared-key: pacergrip-linux-x64
+
+      - name: Install UI dependencies
+        working-directory: pacergrip/ui
+        run: npm ci
+
+      - name: Build UI bundle
+        working-directory: pacergrip/ui
+        run: npm run build
+
+      - name: Build Linux packages (.deb, .rpm & optional .AppImage)
+        run: |
+          set -euo pipefail
+          PACER_VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
+          ./ui/node_modules/.bin/tauri build --bundles deb,rpm
+          APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true ./ui/node_modules/.bin/tauri build --bundles appimage || echo "AppImage optional step skipped"
+          mkdir -p dist-linux
+          DEB_PATH=$(find target/release/bundle/deb -type f -name "*.deb" | head -n 1)
+          if [ -z "$DEB_PATH" ]; then
+            echo "Expected .deb package not found under target/release/bundle/deb" >&2
+            exit 1
+          fi
+          cp -v "$DEB_PATH" "dist-linux/Pacer_${PACER_VERSION}_amd64.deb"
+
+          RPM_PATH=$(find target/release/bundle/rpm -type f -name "*.rpm" | head -n 1 || true)
+          if [ -n "$RPM_PATH" ]; then
+            cp -v "$RPM_PATH" "dist-linux/Pacer-${PACER_VERSION}-1.x86_64.rpm"
+          fi
+
+          APPIMG_PATH=$(find target/release/bundle/appimage -type f -name "*.AppImage" 2>/dev/null | head -n 1 || true)
+          if [ -n "$APPIMG_PATH" ]; then
+            cp -v "$APPIMG_PATH" "dist-linux/Pacer_${PACER_VERSION}_amd64.AppImage"
+          fi
+          ls -lh dist-linux/
+
+      - name: Upload Linux Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: pacergrip/dist-linux/*
+          retention-days: 30
+          if-no-files-found: error
+
   publish-release:
     name: Publish Unified Multi-Platform GitHub Release
-    needs: [build-windows, build-macos, build-harmonyos]
+    needs: [build-windows, build-macos, build-linux, build-harmonyos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download Windows, macOS & HarmonyOS Release artifacts
+      - name: Download Windows, macOS, Linux & HarmonyOS Release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -317,7 +405,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           shopt -s nullglob
-          ASSETS=(*.exe *.dmg *.hap *.zip)
+          ASSETS=(*.exe *.dmg *.hap *.zip *.deb *.rpm *.AppImage)
           if [ ${#ASSETS[@]} -eq 0 ]; then
             echo "No release assets found in release-assets!" >&2
             exit 1
@@ -329,23 +417,26 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "Pacer ${{ github.ref_name }} (Windows, macOS & HarmonyOS)"
+          name: "Pacer ${{ github.ref_name }} (Windows, macOS, Linux & HarmonyOS)"
           draft: false
           prerelease: false
           generate_release_notes: true
           body: |
-            ## Pacer `${{ github.ref_name }}` — 原生多平台数据库桌面与鸿蒙 IDE (Windows / macOS / HarmonyOS)
+            ## Pacer `${{ github.ref_name }}` — 原生多平台数据库桌面与鸿蒙 IDE (Windows / macOS / Linux / HarmonyOS)
 
             ### 下载说明 / Downloads
 
             | 平台 / Platform | 安装包 / Artifact | 说明 / Notes |
             | :--- | :--- | :--- |
-            | **HarmonyOS 鸿蒙（PC / 平板 / 手机）** | `Pacer-*-harmonyos-arm64-unsigned.hap` / `.app.zip` | 纯血鸿蒙 `arm64` 原生 Rust N-API 数据库引擎包（支持直连 SQLite/MySQL/PG/Redis/SQL Server/ClickHouse；`.app` 因 GitHub Release 扩展名限制以 `.app.zip` 归档提供，解压即得 `.app`；正式签名上架包通过华为 AGC 发布） |
+            | **HarmonyOS 鸿蒙（PC / 平板 / 手机）** | `Pacer-*-harmonyos-arm64-unsigned.hap` / `.app.zip` | 鸿蒙 `arm64` 原生数据库引擎包（支持直连 SQLite/MySQL/PG/Redis/SQL Server/ClickHouse；`.app` 因扩展名限制以 `.app.zip` 归档提供，解压即得 `.app`） |
             | **macOS Apple Silicon (M1–M4)** | `Pacer_*_aarch64.dmg` | 原生 ARM64 `.app` 镜像，拖入「应用程序 / Applications」即可 |
             | **macOS Intel (x86_64)** | `Pacer_*_x64.dmg` | Intel Mac 原生镜像，拖入「应用程序 / Applications」即可 |
-            | **Windows x64（安装版）** | `Pacer_*_x64-setup.exe` | NSIS 安装包（简中/英文向导，自动引导安装 WebView2） |
+            | **Linux x64（Debian / Ubuntu）** | `Pacer_*_amd64.deb` | Debian / Ubuntu 原生桌面安装包 |
+            | **Linux x64（RHEL / Fedora / CentOS）** | `Pacer-*-1.x86_64.rpm` | RPM 系 Linux 原生桌面安装包 |
+            | **Linux x64（通用便携包）** | `Pacer_*_amd64.AppImage` | 免安装便携镜像（可选生成） |
+            | **Windows x64（安装版）** | `Pacer_*_x64-setup.exe` | 安装向导包（简中/英文） |
             | **Windows x64（绿色便携版）** | `Pacer-windows-x64-portable.exe` | 免安装单文件版，双击即用 |
-            | **完整性校验 / Checksums** | `SHA256SUMS.txt` | Windows / macOS / HarmonyOS 全量资产 SHA-256 校验清单 |
+            | **完整性校验 / Checksums** | `SHA256SUMS.txt` | Windows / macOS / Linux / HarmonyOS 全量资产 SHA-256 校验清单 |
 
             > **macOS 首次启动提示（未经过 Apple 公证的开源构建）**：
             > 若 macOS 提示“无法验证开发者”或“已损坏，无法打开”，请在终端执行以下命令解除隔离属性后重新打开：

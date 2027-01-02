@@ -51,6 +51,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'run-sql', payload: { sql: string; isSelection: boolean }): void
+  (e: 'inline-ai', payload: { sql: string; isSelection: boolean }): void
+  (e: 'cursor-change', payload: { lineNumber: number; column: number }): void
 }>()
 
 const hostRef = ref<HTMLElement | null>(null)
@@ -240,13 +242,45 @@ const expandPostfixAtCursor = (): { expanded: boolean; label?: string } => {
   return { expanded: true, label: hit.template.label }
 }
 
+const getCursorPosition = (): { lineNumber: number; column: number } => {
+  const pos = editor?.getPosition()
+  return { lineNumber: pos?.lineNumber ?? 1, column: pos?.column ?? 1 }
+}
+
+const replaceSelectionOrAll = (nextSql: string, replaceSelectionOnly = false) => {
+  if (!editor || props.readOnly) return
+  const model = editor.getModel()
+  if (!model) return
+  const sel = editor.getSelection()
+  if (replaceSelectionOnly && sel && !sel.isEmpty()) {
+    editor.executeEdits('pacer-inline-ai', [
+      {
+        range: sel,
+        text: nextSql,
+        forceMoveMarkers: true
+      }
+    ])
+  } else {
+    editor.executeEdits('pacer-inline-ai', [
+      {
+        range: model.getFullModelRange(),
+        text: nextSql,
+        forceMoveMarkers: true
+      }
+    ])
+  }
+  editor.focus()
+}
+
 const focus = () => editor?.focus()
 const layout = () => editor?.layout()
 
 defineExpose({
   getSelectedOrCurrentStatement,
   getCursorOffset,
+  getCursorPosition,
   getSelectedText,
+  replaceSelectionOrAll,
   expandPostfixAtCursor,
   focus,
   layout
@@ -335,6 +369,11 @@ onMounted(() => {
       emit('run-sql', getSelectedOrCurrentStatement())
     })
 
+    // Ctrl/Cmd + I -> open inline AI rewrite diff bar
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyI, () => {
+      emit('inline-ai', getSelectedOrCurrentStatement())
+    })
+
     editor.onDidChangeModelContent(() => {
       if (syncingFromProp) return
       const val = editor?.getValue() || ''
@@ -345,6 +384,10 @@ onMounted(() => {
 
     editor.onDidChangeCursorSelection(() => {
       refreshInsertDecorations()
+      const pos = editor?.getPosition()
+      if (pos) {
+        emit('cursor-change', { lineNumber: pos.lineNumber, column: pos.column })
+      }
     })
 
     refreshInserts(props.modelValue || '')

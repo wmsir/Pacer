@@ -284,6 +284,10 @@ const emit = defineEmits<{
     e: 'open-ai-assistant',
     payload: { mode: 'text_to_sql' | 'fix_error' | 'optimize'; sql: string; selectedSql: string },
   ): void;
+  (
+    e: 'inline-ai-rewrite',
+    payload: { sql: string; selectedSql: string },
+  ): void;
   (e: 'open-local-history'): void;
   (e: 'open-split-compare'): void;
   (e: 'object-dropped', payload: { kind: string; text: string }): void;
@@ -3791,6 +3795,7 @@ onMounted(() => {
           { key: 'Tab', run: tryHandleEditorTab },
           { key: 'Shift-Tab', run: tryHandleEditorShiftTab },
           { key: 'Mod-d', run: selectNextOccurrence },
+          { key: 'Mod-i', run: () => triggerInlineAiRewrite() },
           { key: 'Alt-j', run: selectNextOccurrence },
           { key: 'Alt-Enter', run: () => openIntentionsMenu() },
           { key: 'Shift-F6', run: () => openRenameSymbol() },
@@ -4154,6 +4159,12 @@ function formatWithActiveProfile(overrideProfile?: SqlFormatterProfile): string 
 function triggerAiAssistant(mode: 'text_to_sql' | 'fix_error' | 'optimize' = 'text_to_sql') {
   const sql = view ? getDocString(view.state.doc) : props.modelValue;
   emit('open-ai-assistant', { mode, sql, selectedSql: getSelectedText() });
+}
+
+function triggerInlineAiRewrite(): boolean {
+  const sql = view ? getDocString(view.state.doc) : props.modelValue;
+  emit('inline-ai-rewrite', { sql, selectedSql: getSelectedText() });
+  return true;
 }
 
 defineExpose({

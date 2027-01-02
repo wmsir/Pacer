@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Decodificador de Carga",
     "plStepDebugger": "Depurador Passo a Passo PL",
     "parallelChunkedBackup": "Backup Paralelo em Blocos",
-    "trayDaemonCatchUp": "Bandeja Residente e Recuperação"
+    "trayDaemonCatchUp": "Bandeja Residente e Recuperação",
+    "dockedWorkspaceTitle": "Área de Trabalho Studio Acoplada",
+    "tearOffSecondaryWindow": "Abrir em Janela Secundária",
+    "toggleDockFloatMode": "Alternar Modo Acoplado / Flutuante",
+    "bottomDockedToolStrip": "Barra de Ferramentas Inferior",
+    "splitEditorRight": "Dividir Editor à Direita",
+    "splitEditorDown": "Dividir Editor Abaixo",
+    "inlineAiRewriteTitle": "Reescrita SQL IA em Linha ({mod}+I)",
+    "vectorGraphStudioTitle": "Estúdio Vetor, Grafo, Colunar e Linhagem",
+    "columnLineageTitle": "Linhagem de Colunas e Raio de Impacto",
+    "cloudTunnelManagerTitle": "Gerenciador K8s Port-Forward e SSH ProxyJump",
+    "plDebuggerSetValue": "Editar Valor da Variável (Set Value)",
+    "streamingRollingBackupTitle": "Backup em Streaming por Volumes Contínuos",
+    "systemTrayResidencyTitle": "Permanência na Bandeja do Sistema"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funções / Procedures / Triggers",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Caderno SQL Interativo",
     "工作区 Git 工具窗": "Janela Git do Espaço",
     "多表并行分块备份 (.pacer-bk)": "Backup Paralelo em Blocos",
-    "关联行钻取 F4": "Linhas Relacionadas (F4)"
+    "关联行钻取 F4": "Linhas Relacionadas (F4)",
+    "独立副屏窗口": "Abrir em Janela Secundária",
+    "向量·图库·列式运维与字段血缘工作台": "Estúdio Vetor, Grafo, Colunar e Linhagem",
+    "K8s 端口转发与多跳 SSH 隧道管理": "Gerenciador K8s Port-Forward e SSH ProxyJump",
+    "行内 AI 改写": "Reescrita IA em Linha",
+    "恒定内存滚动分卷流式备份": "Backup em Streaming por Volumes Contínuos",
+    "系统托盘常驻": "Permanência na Bandeja do Sistema"
   }
 }

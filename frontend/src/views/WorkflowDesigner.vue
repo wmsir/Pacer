@@ -311,128 +311,16 @@
           </div>
 
           <div class="bpmn-designer-body-layout">
-            <!-- 左侧：权限组与审批角色资产面板 (拖拽 插入 BPMN 节点) -->
-            <div class="bpmn-palette-panel">
-              <div class="palette-panel-header">
-                <div class="p-title-row">
-                  <el-icon><UserFilled /></el-icon>
-                  <span class="p-title">审批角色与引擎资产库</span>
-                </div>
-                <div class="p-sub-tip">拖拽 插入 BPMN 流程节点</div>
-              </div>
-
-              <!-- 搜索过滤 -->
-              <div class="palette-search-box">
-                <el-input
-                  v-model="paletteSearchKeyword"
-                  size="small"
-                  placeholder="搜索审批角色/人员/网关/节点..."
-                  clearable
-                  :prefix-icon="Search"
-                />
-              </div>
-
-              <div class="palette-scroll-content">
-                <!-- 1. 系统审批角色权限组 (支持展示成员与编辑) -->
-                <div class="palette-group">
-                  <div class="group-header">
-                    <el-icon><User /></el-icon>
-                    <span>系统审批角色权限组</span>
-                    <el-tag size="small" type="primary" effect="plain" class="count-tag">{{ filteredPaletteRoles.length }}</el-tag>
-                  </div>
-                  <div class="group-items-list">
-                    <div
-                      v-for="r in filteredPaletteRoles"
-                      :key="r.key"
-                      class="palette-card"
-                      :class="`palette-card-${r.key.toLowerCase()}`"
-                      draggable="true"
-                      @dragstart="handleDragStart($event, { type: 'ROLE', name: r.label, role: r.key })"
-                    >
-                      <div class="card-info">
-                        <div class="card-title-row" style="display: flex; align-items: center; justify-content: space-between;">
-                          <span class="card-name">{{ r.label }}</span>
-                        </div>
-                        <div class="card-members-summary" style="display: flex; align-items: center; gap: 6px; margin-top: 2px;">
-                          <el-tag size="small" type="info" effect="plain" style="font-size: 10px; height: 18px; padding: 0 4px;">
-                            {{ getRoleMembers(r.key).length }} 人
-                          </el-tag>
-                          <span class="member-names-preview" :title="getRoleMemberNames(r.key)" style="font-size: 11px; color: var(--c-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 130px;">
-                            {{ getRoleMemberNames(r.key) || '暂无成员' }}
-                          </span>
-                        </div>
-                      </div>
-                      <div class="card-actions-row" style="display: flex; gap: 2px; align-items: center;">
-                        <el-button
-                          size="small"
-                          type="success"
-                          link
-                          title="编辑该角色组成员"
-                          @click.stop="handleOpenRoleMemberEditor(r)"
-                        >
-                          <el-icon><Edit /></el-icon>
-                        </el-button>
-                        <el-button
-                          size="small"
-                          type="primary"
-                          link
-                          :icon="Plus"
-                          title="添加到画布流程"
-                          @click="addNodeToCanvas({ type: 'ROLE', name: r.label, role: r.key })"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 3. BPMN 常用网关与服务节点 -->
-                <div class="palette-group">
-                  <div class="group-header">
-                    <el-icon><Operation /></el-icon>
-                    <span>条件网关与服务引擎</span>
-                  </div>
-                  <div class="group-items-list">
-                    <div
-                      class="palette-card palette-card-gateway"
-                      draggable="true"
-                      @dragstart="handleDragStart($event, { type: 'GATEWAY', name: 'SpEL 排他智能网关', role: 'GATEWAY' })"
-                    >
-                      <div class="card-info">
-                        <span class="card-name">◇ SpEL 排他智能网关</span>
-                        <span class="card-sub">影响行数 / DDL 条件分流</span>
-                      </div>
-                      <el-button
-                        size="small"
-                        type="primary"
-                        link
-                        :icon="Plus"
-                        title="添加到画布流程"
-                        @click="addNodeToCanvas({ type: 'GATEWAY', name: 'SpEL 排他智能网关', role: 'GATEWAY' })"
-                      />
-                    </div>
-
-                    <div
-                      class="palette-card palette-card-service"
-                      draggable="true"
-                      @dragstart="handleDragStart($event, { type: 'SERVICE', name: 'JDBC 安全流式执行', role: 'SERVICE' })"
-                    >
-                      <div class="card-info">
-                        <span class="card-name">JDBC 安全流式执行</span>
-                        <span class="card-sub">自动化流式引擎事务执行</span>
-                      </div>
-                      <el-button
-                        size="small"
-                        type="primary"
-                        link
-                        :icon="Plus"
-                        title="添加到画布流程"
-                        @click="addNodeToCanvas({ type: 'SERVICE', name: 'JDBC 安全流式执行', role: 'SERVICE' })"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <!-- 左侧：权限组与审批角色资产面板（P8 模块化子组件） -->
+            <WorkflowBpmnPalette
+              v-model:search-keyword="paletteSearchKeyword"
+              :roles="filteredPaletteRoles"
+              :get-role-members="getRoleMembers"
+              :get-role-member-names="getRoleMemberNames"
+              @drag-start="handleDragStart"
+              @edit-role-members="handleOpenRoleMemberEditor"
+              @add-node="addNodeToCanvas"
+            />
 
             <!-- 右侧：BPMN 画布与属性编辑工作区 (全屏及普通模式均可无遮挡绘制) -->
             <div
@@ -832,317 +720,43 @@
       </template>
     </el-dialog>
 
-    <!-- 绑定当前 BPMN 审批流程生效范围（工单类型 + 业务资源组 + 全部/细化具体数据库） -->
-    <el-dialog
-      title="绑定当前 BPMN 审批流程生效范围"
-      v-model="quickBindDialogVisible"
-      width="680px"
-      destroy-on-close
-      append-to-body
-    >
-      <div style="margin-bottom: 12px; font-size: 13px; color: var(--c-text-2); background: var(--c-success-soft); border: 1px solid var(--c-success-border); border-radius: 6px; padding: 10px 14px;">
-        <div style="font-weight: 600; color: var(--c-success-strong); margin-bottom: 4px;">
-          当前流程：{{ getPresetTitle(selectedBpmnPreset) }}
-        </div>
-        <div style="font-size: 12px; color: var(--c-success); line-height: 1.5;">
-          <b>生效范围说明</b>：系统将根据此流程绑定的【工单类型】、【业务资源组】与【目标数据库】进行精确匹配，在创建工单时将直接展示对应的审批链路！
-        </div>
-      </div>
+    <!-- 绑定当前 BPMN 审批流程生效范围弹窗（P8 模块化子组件） -->
+    <WorkflowQuickBindDialog
+      v-model:visible="quickBindDialogVisible"
+      :loading="quickBindLoading"
+      :preset-title="getPresetTitle(selectedBpmnPreset)"
+      v-model:ticket-types="quickBindTicketTypes"
+      v-model:resource-groups="quickBindResourceGroups"
+      :available-resource-groups="availableResourceGroups"
+      v-model:db-scope-mode="quickBindDbScopeMode"
+      :current-group-databases="quickBindCurrentGroupDatabases"
+      v-model:selected-databases="quickBindSelectedDatabases"
+      :all-database-flat-options="allDatabaseFlatOptions"
+      @select-all-types="handleSelectAllQuickBindTicketTypes"
+      @select-all-rgs="handleSelectAllQuickBindResourceGroups"
+      @clear-rgs="handleClearAllQuickBindResourceGroups"
+      @select-all-dbs="handleSelectAllQuickBindDatabases"
+      @clear-dbs="handleClearAllQuickBindDatabases"
+      @scope-change="handleQuickBindDbScopeChange"
+      @submit="handleExecuteQuickBind"
+    />
 
-      <el-form label-width="120px" size="default">
-        <!-- 1. 生效工单类型 (全面对齐创建工单大类与细分类型) -->
-        <el-form-item label="生效工单类型">
-          <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; width: 100%;">
-            <el-button size="small" type="primary" plain :icon="Select" @click="handleSelectAllQuickBindTicketTypes">
-              一键全选所有类型 (全部通用)
-            </el-button>
-            <el-button size="small" type="info" plain @click="quickBindTicketTypes = ['SQL_AUDIT', 'DML_CHANGE', 'DDL_CHANGE']">
-              仅全量 SQL 变更
-            </el-button>
-            <el-button size="small" type="info" plain @click="quickBindTicketTypes = ['DML_CHANGE']">
-              细分：仅 DML 变更
-            </el-button>
-            <el-button size="small" type="info" plain @click="quickBindTicketTypes = ['DDL_CHANGE']">
-              细分：仅 DDL 变更
-            </el-button>
-            <el-button size="small" type="info" plain @click="quickBindTicketTypes = ['DATA_EXPORT']">
-              仅敏感数据导出
-            </el-button>
-            <el-button size="small" type="info" plain @click="quickBindTicketTypes = ['PERMISSION']">
-              仅权限申请
-            </el-button>
-            <el-button size="small" type="info" plain @click="quickBindTicketTypes = ['DATA_RECOVERY']">
-              仅应急数据修复
-            </el-button>
-            <el-button size="small" type="danger" plain :icon="CloseBold" @click="quickBindTicketTypes = []">
-              清空
-            </el-button>
-          </div>
-
-          <div style="width: 100%; border: 1px solid var(--c-border); border-radius: 8px; padding: 12px; background: var(--c-muted-bg);">
-            <!-- 大类 1：SQL 变更审核 (含全量与细化分支) -->
-            <div style="margin-bottom: 12px;">
-              <div style="font-size: 12px; font-weight: 700; color: var(--c-text); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <span>1. SQL 变更审核 (支持全量通用与 DML/DDL 细化定制)：</span>
-              </div>
-              <el-checkbox-group v-model="quickBindTicketTypes" style="display: flex; flex-wrap: wrap; gap: 10px; margin-left: 8px;">
-                <el-checkbox value="SQL_AUDIT">
-                  <el-tag size="small" type="primary" effect="dark">SQL_AUDIT：全量 SQL 变更通用 (DML与DDL均适用)</el-tag>
-                </el-checkbox>
-                <el-checkbox value="DML_CHANGE">
-                  <el-tag size="small" type="success" effect="dark">DML_CHANGE：细化纯数据变更 (INSERT/UPDATE/DELETE)</el-tag>
-                </el-checkbox>
-                <el-checkbox value="DDL_CHANGE">
-                  <el-tag size="small" type="danger" effect="dark">DDL_CHANGE：细化库表结构变更 (CREATE/ALTER/DROP)</el-tag>
-                </el-checkbox>
-              </el-checkbox-group>
-            </div>
-
-            <!-- 大类 2：敏感数据导出 -->
-            <div style="margin-bottom: 12px; border-top: 1px dashed var(--c-border); padding-top: 8px;">
-              <div style="font-size: 12px; font-weight: 700; color: var(--c-text); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <span>2. 敏感数据导出申请：</span>
-              </div>
-              <el-checkbox-group v-model="quickBindTicketTypes" style="display: flex; flex-wrap: wrap; gap: 10px; margin-left: 8px;">
-                <el-checkbox value="DATA_EXPORT">
-                  <el-tag size="small" type="warning" effect="dark">DATA_EXPORT：敏感数据导出与脱敏申请</el-tag>
-                </el-checkbox>
-              </el-checkbox-group>
-            </div>
-
-            <!-- 大类 3：权限与账号申请 -->
-            <div style="margin-bottom: 12px; border-top: 1px dashed var(--c-border); padding-top: 8px;">
-              <div style="font-size: 12px; font-weight: 700; color: var(--c-text); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <span>3. 权限与账号申请：</span>
-              </div>
-              <el-checkbox-group v-model="quickBindTicketTypes" style="display: flex; flex-wrap: wrap; gap: 10px; margin-left: 8px;">
-                <el-checkbox value="PERMISSION">
-                  <el-tag size="small" type="info" effect="dark">PERMISSION：数据库权限开通与临时查询提权</el-tag>
-                </el-checkbox>
-              </el-checkbox-group>
-            </div>
-
-            <!-- 大类 4：应急数据修复与恢复 -->
-            <div style="border-top: 1px dashed var(--c-border); padding-top: 8px;">
-              <div style="font-size: 12px; font-weight: 700; color: var(--c-text); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <span>4. 应急数据修复与恢复：</span>
-              </div>
-              <el-checkbox-group v-model="quickBindTicketTypes" style="display: flex; flex-wrap: wrap; gap: 10px; margin-left: 8px;">
-                <el-checkbox value="DATA_RECOVERY">
-                  <el-tag size="small" type="danger" effect="plain" style="color: var(--c-danger-strong); border-color: var(--c-danger); font-weight: 600;">DATA_RECOVERY：生产应急数据修复与故障恢复</el-tag>
-                </el-checkbox>
-              </el-checkbox-group>
-            </div>
-          </div>
-        </el-form-item>
-
-        <!-- 2. 生效业务资源组 -->
-        <el-form-item label="生效业务资源组">
-          <div style="display: flex; gap: 8px; margin-bottom: 8px; width: 100%;">
-            <el-button size="small" type="primary" plain :icon="Select" @click="handleSelectAllQuickBindResourceGroups">
-              一键全选所有资源组 ({{ availableResourceGroups.length }})
-            </el-button>
-            <el-button size="small" type="danger" plain :icon="CloseBold" @click="handleClearAllQuickBindResourceGroups">
-              全部取消 / 清空
-            </el-button>
-          </div>
-          <el-select
-            v-model="quickBindResourceGroups"
-            multiple
-            filterable
-            clearable
-            collapse-tags
-            collapse-tags-tooltip
-            placeholder="请选择需要应用此流程的业务资源组"
-            style="width: 100%;"
-          >
-            <el-option
-              v-for="rg in availableResourceGroups"
-              :key="rg"
-              :label="rg"
-              :value="rg"
-            />
-          </el-select>
-        </el-form-item>
-
-        <el-form-item label="生效数据库范围">
-          <el-radio-group v-model="quickBindDbScopeMode" @change="handleQuickBindDbScopeChange">
-            <el-radio value="ALL">整个资源组全部数据库通用 (默认)</el-radio>
-            <el-radio value="CUSTOM">细化定制指定具体数据库 (个性化生效)</el-radio>
-          </el-radio-group>
-
-          <!-- 模式一：整个资源组通用时，自动联动展示这些资源组所包含的全部数据库预览 -->
-          <div
-            v-if="quickBindDbScopeMode === 'ALL'"
-            style="margin-top: 10px; width: 100%; padding: 10px 12px; background: var(--c-muted-bg); border: 1px solid var(--c-border); border-radius: 6px;"
-          >
-            <div style="font-size: 12px; font-weight: 600; color: var(--c-text-2); margin-bottom: 6px; display: flex; align-items: center; justify-content: space-between;">
-              <span>所选资源组当前包含的全部数据库 (共 {{ quickBindCurrentGroupDatabases.length }} 个库)：</span>
-              <el-tag size="small" type="success" effect="plain">全部通用生效</el-tag>
-            </div>
-            <div v-if="quickBindCurrentGroupDatabases.length > 0" style="display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow-y: auto;">
-              <el-tag
-                v-for="db in quickBindCurrentGroupDatabases"
-                :key="db"
-                size="small"
-                type="info"
-                effect="light"
-              >
-                {{ db }}
-              </el-tag>
-            </div>
-            <div v-else style="font-size: 12px; color: var(--c-text-4);">
-              暂未勾选任何业务资源组，请先在上方选择资源组
-            </div>
-          </div>
-        </el-form-item>
-
-        <!-- 模式二：细化定制指定具体数据库 -->
-        <el-form-item v-if="quickBindDbScopeMode === 'CUSTOM'" label="选择生效数据库">
-          <div style="display: flex; gap: 8px; margin-bottom: 8px; width: 100%;">
-            <el-button size="small" type="success" plain :icon="Select" @click="handleSelectAllQuickBindDatabases">
-              一键全选当前资源组全部数据库 ({{ quickBindCurrentGroupDatabases.length }})
-            </el-button>
-            <el-button size="small" type="danger" plain :icon="CloseBold" @click="handleClearAllQuickBindDatabases">
-              清空所选数据库
-            </el-button>
-          </div>
-          <el-select
-            v-model="quickBindSelectedDatabases"
-            multiple
-            filterable
-            clearable
-            collapse-tags
-            collapse-tags-tooltip
-            placeholder="搜索并勾选需要个性化定制此审批流的数据库 (实例/库名)"
-            style="width: 100%;"
-          >
-            <el-option
-              v-for="db in allDatabaseFlatOptions"
-              :key="db.value"
-              :label="db.label"
-              :value="db.value"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span style="font-weight: 500;">{{ db.label }}</span>
-                <el-tag size="small" type="info" effect="plain">{{ db.type }}</el-tag>
-              </div>
-            </el-option>
-          </el-select>
-          <div style="font-size: 11px; color: var(--c-text-4); margin-top: 4px;">
-            已提供全系统已接入的数据库实例与业务库供个性化绑定（共 {{ allDatabaseFlatOptions.length }} 个可用库）
-          </div>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="quickBindDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="quickBindLoading" @click="handleExecuteQuickBind">
-          保存并立即生效绑定
-        </el-button>
-      </template>
-    </el-dialog>
-
-    <!-- SpEL 沙箱在线测试弹窗 -->
-    <el-dialog
-      title="SpEL 智能条件表达式沙箱测试"
-      v-model="sandboxVisible"
-      width="580px"
-      append-to-body
-    >
-      <el-form label-position="top" size="small">
-        <el-form-item label="待测 SpEL 条件表达式：">
-          <el-input v-model="sandboxForm.spelExpression" placeholder="#{affectRows > 2000 || hasDdl == true}" />
-        </el-form-item>
-        <div style="display: flex; gap: 16px; flex-wrap: wrap;">
-          <el-form-item label="预估影响行数 (affectRows)">
-            <el-input-number v-model="sandboxForm.affectRows" :min="0" :max="1000000" style="width: 160px;" />
-          </el-form-item>
-          <el-form-item label="包含 DDL 变更 (hasDdl)">
-            <el-switch v-model="sandboxForm.hasDdl" active-text="包含 DDL" inactive-text="纯 DML" />
-          </el-form-item>
-          <el-form-item label="部署环境 (environment)">
-            <el-select v-model="sandboxForm.environment" style="width: 140px;">
-              <el-option label="PROD (生产)" value="PROD" />
-              <el-option label="STAGE (预发)" value="STAGE" />
-              <el-option label="TEST (测试)" value="TEST" />
-            </el-select>
-          </el-form-item>
-        </div>
-
-        <div v-if="sandboxResult" style="margin-top: 14px; padding: 12px; border-radius: 6px; background: var(--c-muted-bg); border: 1px solid var(--c-border);">
-          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px;">
-            <span style="font-weight: 600;">求值结果：</span>
-            <el-tag :type="sandboxResult.matched ? 'danger' : 'success'" effect="dark">
-              {{ sandboxResult.matched ? '命中高危分支 (true)' : '命中常规低危分支 (false)' }}
-            </el-tag>
-            <el-tag v-if="sandboxResult.syntaxValid" type="success" size="small">语法合法</el-tag>
-            <el-tag v-else type="danger" size="small">语法错误</el-tag>
-          </div>
-          <div style="font-size: 13px; color: var(--c-text-2);">{{ sandboxResult.explanation }}</div>
-          <div v-if="sandboxResult.errorMessage" style="color: var(--c-danger); font-size: 12px; margin-top: 4px;">{{ sandboxResult.errorMessage }}</div>
-        </div>
-      </el-form>
-      <template #footer>
-        <el-button @click="sandboxVisible = false">关闭</el-button>
-        <el-button type="primary" :loading="sandboxLoading" @click="executeSpelSandbox">
-          立即执行沙箱求值
-        </el-button>
-      </template>
-    </el-dialog>
-
-    <!-- 角色权限组成员维护与编辑弹窗 -->
-    <el-dialog
-      :title="`维护【${currentEditingRole?.label}】角色权限组成员`"
-      v-model="roleMemberModalVisible"
-      width="640px"
-      destroy-on-close
-      append-to-body
-    >
-      <div style="margin-bottom: 12px; font-size: 13px; color: var(--c-text-3);">
-        勾选系统人员将其分配至 <b>{{ currentEditingRole?.label }}</b> 角色组（支持按姓名/账号/部门实时搜索）：
-      </div>
-      <el-input
-        v-model="memberSearchKeyword"
-        placeholder="搜索用户姓名 / 账号 / 部门..."
-        size="small"
-        clearable
-        :prefix-icon="Search"
-        style="margin-bottom: 10px;"
-      />
-      <div class="user-check-list-box" style="max-height: 340px; overflow-y: auto; border: 1px solid var(--c-border); border-radius: 6px; padding: 10px; background: var(--c-muted-bg);">
-        <el-checkbox-group v-model="selectedRoleUserIds">
-          <div
-            v-for="user in filteredAllUsers"
-            :key="user.id"
-            style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px dashed var(--c-border); background: var(--c-surface); margin-bottom: 4px; border-radius: 4px;"
-          >
-            <el-checkbox :value="user.id">
-              <span style="font-weight: 600; color: var(--c-text);">{{ user.realName || user.username }}</span>
-              <span style="color: var(--c-text-3); font-size: 12px; margin-left: 6px;">({{ user.department || '未分配部门' }})</span>
-            </el-checkbox>
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <span style="font-size: 11px; color: var(--c-text-4);">账号: {{ user.username }}</span>
-              <el-tag size="small" :type="user.role === currentEditingRole?.key ? 'success' : 'info'" effect="light">
-                {{ user.role === currentEditingRole?.key ? '本组成员' : `当前: ${user.role}` }}
-              </el-tag>
-            </div>
-          </div>
-        </el-checkbox-group>
-      </div>
-      <template #footer>
-        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
-          <el-button size="small" type="warning" plain @click="router.push('/roles')">
-            前往「系统角色与权限管理」大盘
-          </el-button>
-          <div>
-            <el-button @click="roleMemberModalVisible = false">取消</el-button>
-            <el-button type="primary" :loading="saveRoleMembersLoading" @click="handleSaveRoleMembers">
-              保存成员配置
-            </el-button>
-          </div>
-        </div>
-      </template>
-    </el-dialog>
+    <!-- SpEL 沙箱在线测试 & 角色组成员维护弹窗（P8 模块化子组件） -->
+    <WorkflowAuxiliaryModals
+      v-model:sandbox-visible="sandboxVisible"
+      :sandbox-loading="sandboxLoading"
+      :sandbox-form="sandboxForm"
+      :sandbox-result="sandboxResult"
+      v-model:role-member-modal-visible="roleMemberModalVisible"
+      :current-editing-role="currentEditingRole"
+      v-model:member-search-keyword="memberSearchKeyword"
+      v-model:selected-role-user-ids="selectedRoleUserIds"
+      :filtered-all-users="filteredAllUsers"
+      :save-role-members-loading="saveRoleMembersLoading"
+      @execute-sandbox="executeSpelSandbox"
+      @save-role-members="handleSaveRoleMembers"
+      @go-roles="router.push('/roles')"
+    />
   </div>
 </template>
 
@@ -1172,8 +786,6 @@ import {
   VideoPause,
   CircleCheckFilled,
   InfoFilled,
-  UserFilled,
-  User,
   Operation,
   Coin
 } from '@element-plus/icons-vue'
@@ -1185,6 +797,9 @@ import 'bpmn-js/dist/assets/bpmn-font/css/bpmn-embedded.css'
 import request from '../utils/request'
 import { isHarmonyRuntime, saveFileViaHarmony } from '../utils/harmony'
 import WorkflowLegendPanel from '../components/workflow/WorkflowLegendPanel.vue'
+import WorkflowBpmnPalette from '../components/workflow/WorkflowBpmnPalette.vue'
+import WorkflowQuickBindDialog from '../components/workflow/WorkflowQuickBindDialog.vue'
+import WorkflowAuxiliaryModals from '../components/workflow/WorkflowAuxiliaryModals.vue'
 
 const router = useRouter()
 
@@ -3211,168 +2826,6 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
-.bpmn-palette-panel {
-  width: 280px;
-  flex-shrink: 0;
-  background: var(--c-muted-bg);
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-  box-shadow: var(--shadow-sm);
-}
-
-.palette-panel-header {
-  padding: 12px 14px;
-  background: var(--c-surface);
-  border-bottom: 1px solid var(--c-border);
-  border-top-left-radius: 8px;
-  border-top-right-radius: 8px;
-}
-
-.p-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.p-title {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--c-text);
-}
-
-.p-sub-tip {
-  font-size: 11px;
-  color: var(--c-text-3);
-  margin-top: 2px;
-}
-
-.palette-search-box {
-  padding: 8px 12px;
-  background: var(--c-surface);
-  border-bottom: 1px solid var(--c-border);
-}
-
-.palette-scroll-content {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.palette-group {
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  border-radius: 6px;
-  padding: 8px;
-}
-
-.group-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--c-text-2);
-  margin-bottom: 8px;
-}
-
-.count-tag {
-  margin-left: auto;
-  font-size: 11px;
-}
-
-.group-items-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.palette-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 10px;
-  background: var(--c-muted-bg);
-  border: 1px solid var(--c-border-strong);
-  border-radius: 6px;
-  cursor: grab;
-  transition: all 0.2s ease;
-  user-select: none;
-}
-
-.palette-card:hover {
-  border-color: var(--c-accent);
-  background: var(--c-accent-soft);
-  transform: translateY(-1px);
-  box-shadow: var(--shadow-sm);
-}
-
-.palette-card:active {
-  cursor: grabbing;
-}
-
-.palette-card-rg {
-  border-left: 3px solid var(--c-warning);
-}
-
-.palette-card-dev_lead {
-  border-left: 3px solid var(--c-accent);
-}
-
-.palette-card-dba {
-  border-left: 3px solid var(--c-danger);
-}
-
-.palette-card-auditor {
-  border-left: 3px solid var(--c-accent);
-}
-
-.palette-card-admin {
-  border-left: 3px solid var(--c-warning);
-}
-
-.palette-card-ops {
-  border-left: 3px solid var(--c-success);
-}
-
-.palette-card-gateway {
-  border-left: 3px solid var(--c-warning);
-  background: var(--c-warning-soft);
-}
-
-.palette-card-service {
-  border-left: 3px solid var(--c-success);
-  background: var(--c-success-soft);
-}
-
-.card-info {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  margin-right: 6px;
-}
-
-.card-name {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--c-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.card-sub {
-  font-size: 10px;
-  color: var(--c-text-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .canvas-wrapper {
   flex: 1;
   height: 600px;
@@ -3387,83 +2840,5 @@ onBeforeUnmount(() => {
 .canvas {
   width: 100%;
   height: 100%;
-}
-
-/* 资源组卡片选中高亮 */
-.palette-card-rg.is-selected-rg {
-  background: var(--c-accent-soft) !important;
-  border-color: var(--c-accent-border) !important;
-  border-left-width: 4px !important;
-  box-shadow: var(--shadow-sm);
-}
-
-/* 浮动实时生效上下文仪表盘 (全屏及普通模式) */
-.floating-context-card {
-  position: absolute;
-  top: 14px;
-  right: 16px;
-  z-index: 20;
-  pointer-events: auto;
-}
-
-.context-pill {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  background: color-mix(in srgb, var(--c-surface) 96%, transparent);
-  backdrop-filter: blur(8px);
-  border: 1px solid var(--c-border);
-  padding: 8px 14px;
-  border-radius: 30px;
-  box-shadow: var(--shadow-sm);
-  transition: all 0.3s;
-}
-
-.context-pill.is-db-mode {
-  border-color: var(--c-success-border);
-  background: rgba(240, 253, 244, 0.96);
-}
-
-.context-icon {
-  font-size: 18px;
-}
-
-.context-content {
-  display: flex;
-  flex-direction: column;
-}
-
-.context-title {
-  font-size: 10px;
-  color: var(--c-text-3);
-  font-weight: 600;
-  text-transform: uppercase;
-}
-
-.context-val {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--c-text);
-}
-
-/* 数据库选择药丸标签样式 */
-.db-select-pill {
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-  font-size: 11px !important;
-  user-select: none;
-}
-
-.db-select-pill:hover {
-  transform: translateY(-1px);
-  box-shadow: var(--shadow-sm);
-}
-
-.db-select-pill.all-pill {
-  border-radius: 12px;
-}
-
-.db-select-pill.is-active-db {
-  font-weight: 600;
-  box-shadow: var(--shadow-sm);
 }
 </style>

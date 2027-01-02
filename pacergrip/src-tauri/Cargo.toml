@@ -29,7 +29,7 @@ pacer-mcp = { path = "../crates/pacer-mcp" }
 pacer-runtime = { path = "../crates/pacer-runtime" }
 pacer-security = { path = "../crates/pacer-security" }
 pacer-sql-ast = { path = "../crates/pacer-sql-ast" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 serde.workspace = true
 serde_json.workspace = true

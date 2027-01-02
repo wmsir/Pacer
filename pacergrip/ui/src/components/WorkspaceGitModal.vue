@@ -15,6 +15,7 @@ import {
 
 const props = defineProps<{
   visible: boolean;
+  docked?: boolean;
   workspacePath: string;
   activeFilePath?: string | null;
 }>();
@@ -339,8 +340,17 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible" class="modal-backdrop git-backdrop" @click.self="emit('close')">
-    <div class="modal-card git-modal" role="dialog" aria-modal="true" aria-label="工作区 Git 版本控制工具窗">
+  <div
+    v-if="visible"
+    :class="docked ? 'studio-docked-shell' : 'modal-backdrop git-backdrop'"
+    @click.self="!docked && emit('close')"
+  >
+    <div
+      :class="docked ? 'studio-docked-card git-modal' : 'modal-card git-modal'"
+      :role="docked ? 'region' : 'dialog'"
+      :aria-modal="docked ? undefined : 'true'"
+      aria-label="工作区 Git 版本控制工具窗"
+    >
       <!-- Top OpenIDEA-Styled Git Toolbar -->
       <div class="modal-header git-header">
         <div class="git-head-left">

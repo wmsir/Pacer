@@ -176,6 +176,15 @@
           >
             数据质量剖析
           </el-button>
+          <el-button
+            type="primary"
+            plain
+            :loading="quickLineageLoading"
+            :disabled="!currentTab?.sql || !currentTab.sql.trim()"
+            @click="openQuickLineagePreview"
+          >
+            SQL 字段血缘
+          </el-button>
           <el-tooltip
             :disabled="isQueryExportSupported"
             content="当前数据库实例未开启【支持数据导出】权限，严禁导出脱库"
@@ -299,6 +308,19 @@
           </el-tabs>
         </div>
 
+        <!-- P8: 多人实时协作排障条（队友光标徽标、共享 SQL、行内批注与共享结果快照） -->
+        <LiveCollabRoomBar
+          v-if="currentTab"
+          :instance-id="selectedInstanceId"
+          :db-name="selectedDbName"
+          :current-sql="currentTab.sql"
+          :cursor-line="editorCursorPos.lineNumber"
+          :cursor-column="editorCursorPos.column"
+          :current-username="userStore.userInfo?.username || userStore.realName || 'me'"
+          @apply-shared-sql="handleApplyPowerSql"
+          @apply-shared-result="handleApplyPowerResult"
+        />
+
         <!-- SQL 编辑器卡片 -->
         <div class="editor-box" v-if="currentTab">
           <div class="editor-tools">
@@ -341,6 +363,32 @@
               >
                 执行全部
               </el-button>
+              <el-button
+                size="small"
+                type="success"
+                plain
+                title="AI 内联改写选中或当前 SQL 并以绿/红差异预览 (Ctrl+I)"
+                :disabled="!currentTab.sql || !currentTab.sql.trim()"
+                @click="openInlineAiDiffToolbar"
+              >
+                AI 改写 (Ctrl+I)
+              </el-button>
+              <el-button-group size="small">
+                <el-button
+                  :type="splitEditorMode === 'horizontal' ? 'primary' : 'default'"
+                  title="左右分屏对照 DDL 或其他标签页"
+                  @click="toggleSplitMode('horizontal')"
+                >
+                  左右分屏
+                </el-button>
+                <el-button
+                  :type="splitEditorMode === 'vertical' ? 'primary' : 'default'"
+                  title="上下分屏对照 DDL 或其他标签页"
+                  @click="toggleSplitMode('vertical')"
+                >
+                  上下分屏
+                </el-button>
+              </el-button-group>
               <el-button
                 size="small"
                 :icon="MagicStick"
@@ -391,17 +439,48 @@
             </div>
           </div>
 
-          <MonacoSqlEditor
-            ref="sqlEditorRef"
-            v-model="currentTab.sql"
-            height="170px"
-            class="data-query-monaco"
+          <!-- P8: Ctrl+I 内联 AI 改写绿/红 Diff 栏（Tab 采纳 / Esc 放弃） -->
+          <InlineAiDiffWidget
+            v-model:visible="inlineAiVisible"
+            :selected-sql="inlineAiTargetSql"
+            :is-selection="inlineAiIsSelection"
+            :instance-id="selectedInstanceId"
+            :db-name="selectedDbName"
+            :tables="currentTab.queriedTables"
+            @accept="handleAcceptInlineAiRewrite"
+          />
+
+          <!-- P8: 可切换单屏 / 左右分屏 / 上下分屏 SQL 编辑器容器 -->
+          <SplitSqlEditorPane
+            v-model:split-mode="splitEditorMode"
+            v-model:ratio-pct="splitRatioPct"
+            :tabs="splitTabOptions"
+            :active-tab-id="activeTabId"
+            :active-table-name="currentActiveTable"
+            :table-columns="tableColumnsData"
             :instance-id="selectedInstanceId"
             :db-name="selectedDbName"
             :tables="completionTables"
-            placeholder="请输入只读 SQL 查询语句（如：SELECT * FROM 表名 LIMIT 50;），按 Ctrl+Enter 执行当前语句或选中片段..."
-            @run-sql="handleMonacoRunSql"
-          />
+            @update-tab-sql="handleUpdateSecondaryTabSql"
+            @run-secondary-sql="handleRunSecondarySplitSql"
+            @swap-with-primary="handleSwapSplitPrimary"
+          >
+            <template #primary>
+              <MonacoSqlEditor
+                ref="sqlEditorRef"
+                v-model="currentTab.sql"
+                height="170px"
+                class="data-query-monaco"
+                :instance-id="selectedInstanceId"
+                :db-name="selectedDbName"
+                :tables="completionTables"
+                placeholder="请输入只读 SQL 查询语句（如：SELECT * FROM 表名 LIMIT 50;），按 Ctrl+Enter 执行、Ctrl+I 唤起 AI 内联改写..."
+                @run-sql="handleMonacoRunSql"
+                @inline-ai="handleOpenInlineAiFromMonaco"
+                @cursor-change="handleMonacoCursorChange"
+              />
+            </template>
+          </SplitSqlEditorPane>
         </div>
 
         <!-- 结果展示 Tabs：数据结果集 vs 表结构定义 -->
@@ -808,6 +887,57 @@
       @rename-saved="renameSavedQuery"
       @delete-saved="deleteSavedQuery"
     />
+
+    <!-- P8: 当前 SQL 字段级血缘实时预览弹窗 -->
+    <el-dialog
+      v-model="quickLineageVisible"
+      title="当前 SQL 字段级数据血缘预览"
+      width="860px"
+      append-to-body
+    >
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+        <span style="font-size: 12.5px; color: var(--c-text-3);">
+          已提取 <b>{{ quickLineageEdges.length }}</b> 条字段级映射边（含敏感脱敏级别继承标记）
+        </span>
+        <el-button size="small" type="primary" plain @click="goToFullLineageHub">
+          前往完整血缘与爆炸半径中心 →
+        </el-button>
+      </div>
+      <div v-if="quickLineageSvg.edges.length > 0" style="overflow-x: auto; border: 1px solid var(--c-border); border-radius: 8px; padding: 8px; background: var(--c-muted-bg); margin-bottom: 10px;">
+        <svg :viewBox="`0 0 ${quickLineageSvg.width} ${quickLineageSvg.height}`" width="100%" :height="quickLineageSvg.height" role="img" aria-label="当前 SQL 字段血缘图">
+          <g v-for="edge in quickLineageSvg.edges" :key="edge.id">
+            <path :d="edge.pathD" fill="none" :stroke="edge.maskMeta.stroke" stroke-width="2" />
+          </g>
+          <g v-for="node in quickLineageSvg.sourceNodes" :key="node.id">
+            <rect :x="node.x" :y="node.y" :width="node.width" :height="node.height" rx="8" fill="var(--c-surface)" :stroke="node.maskMeta.stroke" stroke-width="1.5" />
+            <text :x="node.x + 12" :y="node.y + 21" font-size="11.5" font-weight="700" fill="var(--c-text)">{{ node.tableOrObject }}</text>
+            <text :x="node.x + 12" :y="node.y + 39" font-size="12" font-family="monospace" fill="var(--c-accent)">.{{ node.columnName }} ({{ node.maskMeta.level }})</text>
+          </g>
+          <g v-for="node in quickLineageSvg.targetNodes" :key="node.id">
+            <rect :x="node.x" :y="node.y" :width="node.width" :height="node.height" rx="8" fill="var(--c-surface)" :stroke="node.maskMeta.stroke" stroke-width="1.5" />
+            <text :x="node.x + 12" :y="node.y + 21" font-size="11.5" font-weight="700" fill="var(--c-text)">{{ node.tableOrObject }}</text>
+            <text :x="node.x + 12" :y="node.y + 39" font-size="12" font-family="monospace" fill="var(--c-success)">.{{ node.columnName }}</text>
+          </g>
+        </svg>
+      </div>
+      <el-table v-if="quickLineageEdges.length > 0" :data="quickLineageEdges" size="small" border stripe max-height="220">
+        <el-table-column label="源表字段" min-width="180">
+          <template #default="{ row }"><code>{{ row.sourceTable }}.{{ row.sourceColumn }}</code></template>
+        </el-table-column>
+        <el-table-column label="输出列" min-width="160">
+          <template #default="{ row }"><code>{{ row.targetName }}.{{ row.targetColumn }}</code></template>
+        </el-table-column>
+        <el-table-column prop="transformExpr" label="投影 / 转换表达式" min-width="190" show-overflow-tooltip />
+        <el-table-column label="继承敏感级别" width="110" align="center">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.inheritedMaskLevel === 'L4' ? 'danger' : (row.inheritedMaskLevel === 'L3' ? 'warning' : 'info')">
+              {{ row.inheritedMaskLevel || 'NONE' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-else description="未能从当前 SQL 中提取出表列投影血缘，请检查 SELECT 字段与 FROM 表名" :image-size="52" />
+    </el-dialog>
   </div>
 </template>
 
@@ -833,6 +963,15 @@ import RelatedRowsMasterDetailPane from '../components/query/RelatedRowsMasterDe
 import PinnedResultDiffDialog from '../components/query/PinnedResultDiffDialog.vue'
 import DataQueryQuickModals from '../components/query/DataQueryQuickModals.vue'
 import DataQueryHistoryDrawer from '../components/query/DataQueryHistoryDrawer.vue'
+import SplitSqlEditorPane from '../components/query/SplitSqlEditorPane.vue'
+import InlineAiDiffWidget from '../components/query/InlineAiDiffWidget.vue'
+import LiveCollabRoomBar from '../components/query/LiveCollabRoomBar.vue'
+import {
+  buildColumnLineageSvgLayout,
+  extractLocalColumnLineageFromSql,
+  type ColumnLineageEdgeItem,
+  type SplitEditorMode
+} from '../utils/nextGenGovernanceTools'
 import {
   freezeTabResultSnapshot,
   type PinnedResultSnapshot
@@ -867,6 +1006,135 @@ const activePowerDrawer = ref<PowerDrawerKind>('none')
 const activePermalinkCode = ref('')
 const scopePickerVisible = ref(false)
 const scopeCandidates = ref<WebExecutableRange[]>([])
+
+// P8: 分屏编辑器、Ctrl+I 内联 AI 改写、协作光标与快速 SQL 字段血缘预览
+const splitEditorMode = ref<SplitEditorMode>('none')
+const splitRatioPct = ref(50)
+const inlineAiVisible = ref(false)
+const inlineAiTargetSql = ref('')
+const inlineAiIsSelection = ref(false)
+const editorCursorPos = ref({ lineNumber: 1, column: 1 })
+const quickLineageVisible = ref(false)
+const quickLineageLoading = ref(false)
+const quickLineageEdges = ref<ColumnLineageEdgeItem[]>([])
+
+const quickLineageSvg = computed(() =>
+  buildColumnLineageSvgLayout(quickLineageEdges.value, { width: 800, nodeWidth: 230, nodeHeight: 50 })
+)
+
+const splitTabOptions = computed(() =>
+  queryTabs.value.map((t) => ({ id: t.id, name: t.name, sql: t.sql }))
+)
+
+const toggleSplitMode = (mode: 'horizontal' | 'vertical') => {
+  splitEditorMode.value = splitEditorMode.value === mode ? 'none' : mode
+  nextTick(() => sqlEditorRef.value?.layout())
+}
+
+const handleUpdateSecondaryTabSql = (payload: { tabId: string; sql: string }) => {
+  const target = queryTabs.value.find((t) => t.id === payload.tabId)
+  if (target) {
+    target.sql = payload.sql
+  }
+}
+
+const handleRunSecondarySplitSql = (sql: string) => {
+  if (sql && sql.trim()) {
+    handleExecuteQuery(sql)
+  }
+}
+
+const handleSwapSplitPrimary = (secondarySql: string) => {
+  if (!currentTab.value || !secondarySql) return
+  currentTab.value.sql = secondarySql
+  ElMessage.success('已将副窗 SQL 载入主编辑器')
+}
+
+const handleMonacoCursorChange = (pos: { lineNumber: number; column: number }) => {
+  editorCursorPos.value = pos
+}
+
+const handleOpenInlineAiFromMonaco = (payload: { sql: string; isSelection: boolean }) => {
+  const sql = (payload?.sql || currentTab.value?.sql || '').trim()
+  if (!sql) {
+    ElMessage.warning('请先输入或选中需要 AI 改写的 SQL')
+    return
+  }
+  inlineAiTargetSql.value = sql
+  inlineAiIsSelection.value = Boolean(payload?.isSelection)
+  inlineAiVisible.value = true
+}
+
+const openInlineAiDiffToolbar = () => {
+  const picked = sqlEditorRef.value?.getSelectedOrCurrentStatement()
+  handleOpenInlineAiFromMonaco({
+    sql: picked?.sql || currentTab.value?.sql || '',
+    isSelection: Boolean(picked?.isSelection)
+  })
+}
+
+const handleAcceptInlineAiRewrite = (payload: { rewrittenSql: string; isSelection: boolean }) => {
+  if (!currentTab.value || !payload?.rewrittenSql) return
+  if (sqlEditorRef.value?.replaceSelectionOrAll) {
+    sqlEditorRef.value.replaceSelectionOrAll(payload.rewrittenSql, payload.isSelection)
+  } else {
+    currentTab.value.sql = payload.rewrittenSql
+  }
+  ElMessage.success('已采纳 AI 改写后的 SQL')
+}
+
+const openQuickLineagePreview = async () => {
+  const sql = (sqlEditorRef.value?.getSelectedOrCurrentStatement()?.sql || currentTab.value?.sql || '').trim()
+  if (!sql) {
+    ElMessage.warning('请先输入一条 SQL 查询语句')
+    return
+  }
+  quickLineageLoading.value = true
+  try {
+    const res: any = await request.post(
+      '/v1/nextgen-gov/lineage/analyze-sql',
+      {
+        instanceId: selectedInstanceId.value || undefined,
+        dbName: selectedDbName.value || undefined,
+        targetType: 'SAVED_QUERY',
+        targetName: currentTab.value?.name || 'current_query',
+        sql
+      },
+      { silentError: true } as any
+    )
+    const d = res?.data
+    const list = Array.isArray(d) ? d : Array.isArray(d?.edges) ? d.edges : []
+    quickLineageEdges.value =
+      list.length > 0
+        ? list.map((it: any) => ({
+            sourceTable: it.sourceTable || it.source_table || '',
+            sourceColumn: it.sourceColumn || it.source_column || '',
+            targetType: it.targetType || it.target_type || 'QUERY',
+            targetName: it.targetName || it.target_name || 'current_query',
+            targetColumn: it.targetColumn || it.target_column || '',
+            transformExpr: it.transformExpr || it.transform_expr || '',
+            inheritedMaskLevel: it.inheritedMaskLevel || it.inherited_mask_level || 'NONE'
+          }))
+        : extractLocalColumnLineageFromSql(sql, currentTab.value?.name || 'current_query')
+  } catch {
+    quickLineageEdges.value = extractLocalColumnLineageFromSql(sql, currentTab.value?.name || 'current_query')
+  } finally {
+    quickLineageLoading.value = false
+    quickLineageVisible.value = true
+  }
+}
+
+const goToFullLineageHub = () => {
+  quickLineageVisible.value = false
+  router.push({
+    path: '/data-service-hub',
+    query: {
+      tab: 'lineage',
+      ...(selectedInstanceId.value ? { instanceId: String(selectedInstanceId.value) } : {}),
+      ...(selectedDbName.value ? { dbName: selectedDbName.value } : {})
+    }
+  })
+}
 
 // P7: 钉住结果快照 (shallowRef 降低大快照响应式追踪开销) 与左右并排比对弹窗
 const pinnedResultSnapshot = shallowRef<PinnedResultSnapshot | null>(null)
@@ -1046,6 +1314,7 @@ const activeGrantedTables = ref<Set<string>>(new Set())
 
 const ideShortcutList = [
   { keys: 'Ctrl / ⌘ + Enter', desc: '执行当前光标所在或选中的 SQL 语句' },
+  { keys: 'Ctrl / ⌘ + I', desc: '唤起 AI 内联改写绿/红差异预览（Tab 采纳 / Esc 放弃）' },
   { keys: 'Ctrl / ⌘ + Shift + F', desc: '一键规范格式化当前窗口 SQL' },
   { keys: 'Alt + 1 ~ 9', desc: '快速切换第 1 至第 9 个查询标签页' },
   { keys: 'Ctrl / ⌘ + K', desc: '打开全局命令面板（跨工单、实例、库表检索）' },
@@ -2720,6 +2989,12 @@ const handleFormatCurrentSql = () => {
 }
 
 const handleDataQueryKeyDown = (e: KeyboardEvent) => {
+  // Ctrl/Cmd + I：唤起 AI 内联改写差异预览
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'i') {
+    e.preventDefault()
+    openInlineAiDiffToolbar()
+    return
+  }
   // Ctrl/Cmd + Shift + F：格式化当前 SQL
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
     e.preventDefault()

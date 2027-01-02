@@ -149,6 +149,14 @@
                     >
                       ${{ up }}
                     </el-tag>
+                    <el-tag
+                      v-if="getCellRefs(cell.content).length > 0"
+                      size="small"
+                      :type="isCrossInstanceFederatedCell(cell, idx) ? 'success' : 'primary'"
+                      effect="light"
+                    >
+                      {{ isCrossInstanceFederatedCell(cell, idx) ? '跨实例 $cell_N 联邦引擎 · 上限 50,000 行' : '$cell_N 链式物化 · 上限 50,000 行' }}
+                    </el-tag>
                     <span v-if="getCellRefs(cell.content).length > 0" class="muted-sub" style="margin-left: auto;">
                       已引用：{{ getCellRefs(cell.content).map((r) => `$${r}`).join(', ') }}
                     </span>
@@ -175,6 +183,15 @@
                       <div class="cell-result-bar">
                         <span class="muted-sub">
                           返回 <b>{{ cell.result.rows.length }}</b> 行 · 耗时 <b>{{ cell.result.durationMs ?? 0 }}ms</b>
+                          <el-tag
+                            v-if="(cell.result as any).federatedEngine"
+                            size="small"
+                            type="success"
+                            effect="plain"
+                            style="margin-left: 6px;"
+                          >
+                            跨实例联邦物化（上限 {{ Number((cell.result as any).maxFederatedRows || 50000).toLocaleString() }} 行）
+                          </el-tag>
                         </span>
                         <div class="chart-controls">
                           <el-radio-group v-model="cell.chartType" size="small">
@@ -794,6 +811,19 @@ const getUpstreamAliases = (currentIdx: number): string[] =>
 
 const getCellRefs = (sql: string) => extractCellReferences(sql)
 
+const isCrossInstanceFederatedCell = (cell: NotebookCellData, currentIdx: number): boolean => {
+  const refs = extractCellReferences(cell.content || '')
+  if (refs.length === 0) return false
+  const curInst = String(cell.instanceId || '')
+  const upstreamCells = editorDoc.cells.slice(0, currentIdx).filter((c) => c.type === 'SQL' && refs.includes(c.alias))
+  if (upstreamCells.length > 1) {
+    const instSet = new Set(upstreamCells.map((u) => String(u.instanceId || '')))
+    if (curInst) instSet.add(curInst)
+    if (instSet.size > 1) return true
+  }
+  return upstreamCells.some((u) => u.instanceId && curInst && String(u.instanceId) !== curInst)
+}
+
 const insertCellRef = (cell: NotebookCellData, alias: string) => {
   cell.content = `${cell.content || ''}${cell.content && !cell.content.endsWith(' ') ? ' ' : ''}$${alias}`
 }
@@ -970,8 +1000,11 @@ const executeSingleCell = async (cell: NotebookCellData) => {
       rows,
       durationMs: Number(d.durationMs || 0),
       totalRows: rows.length,
-      errorMessage: d.errorMessage || undefined
-    }
+      errorMessage: d.errorMessage || undefined,
+      ...(d.federatedEngine || d.executionEngine === 'IN_MEMORY_FEDERATED'
+        ? { federatedEngine: true, maxFederatedRows: Number(d.maxFederatedRows || 50000) }
+        : {})
+    } as any
     if (!cell.chartLabelCol && cols.length > 0) cell.chartLabelCol = cols[0]
     if (!cell.chartValueCol && cols.length > 1) cell.chartValueCol = cols[1]
     ElMessage.success(`分析块 $${cell.alias} 执行完成（${rows.length} 行）`)

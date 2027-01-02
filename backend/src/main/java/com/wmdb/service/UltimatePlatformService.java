@@ -23,6 +23,8 @@ import com.wmdb.security.JdbcUrlSecurityValidator;
 import com.wmdb.security.OutboundUrlValidator;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
@@ -41,12 +43,16 @@ import java.security.MessageDigest;
 import java.sql.*;
 import java.text.SimpleDateFormat;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.*;
 import java.util.Date;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
@@ -74,23 +80,42 @@ public class UltimatePlatformService {
     public static final Pattern MIGRATION_FILE_PATTERN = Pattern.compile(
             "^V(\\d+)(?:[._](\\d+))?(?:[._](\\d+))?__([A-Za-z0-9_.\\-\\u4e00-\\u9fa5 ]{1,180})\\.sql$",
             Pattern.CASE_INSENSITIVE);
+    public static final Pattern REPEATABLE_MIGRATION_PATTERN = Pattern.compile(
+            "^R__([A-Za-z0-9_.\\-\\u4e00-\\u9fa5 ]{1,180})\\.sql$",
+            Pattern.CASE_INSENSITIVE);
+    public static final Pattern UNDO_MIGRATION_PATTERN = Pattern.compile(
+            "^U(\\d+)(?:[._](\\d+))?(?:[._](\\d+))?__([A-Za-z0-9_.\\-\\u4e00-\\u9fa5 ]{1,180})\\.sql$",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern NUMBER_LITERAL_PATTERN = Pattern.compile("^-?\\d+(?:\\.\\d+)?$");
     private static final Pattern ISO_DATE_PATTERN = Pattern.compile("^\\d{4}-\\d{2}-\\d{2}(?:[ T]\\d{2}:\\d{2}:\\d{2})?$");
     private static final Pattern CELL_REF_PATTERN = Pattern.compile("\\$cell_([1-9]\\d{0,3})\\b");
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("https?://[^\\s\"',}\\]>]+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern INLINE_FK_CLAUSE_PATTERN = Pattern.compile(
+            "(?im),?\\s*(?:CONSTRAINT\\s+[`\"]?([A-Za-z0-9_$]+)[`\"]?\\s+)?FOREIGN\\s+KEY\\s*\\([^)]+\\)\\s*REFERENCES\\s+[^,\\n)]+(?:\\s+ON\\s+(?:DELETE|UPDATE)\\s+(?:CASCADE|SET\\s+NULL|RESTRICT|NO\\s+ACTION))*");
+    private static final Pattern TEST_DECODING_DELETE_PATTERN = Pattern.compile(
+            "(?i)table\\s+(?:[A-Za-z0-9_$]+\\.)?([A-Za-z0-9_$]+):\\s*DELETE:\\s*([A-Za-z0-9_$]+)\\[[^\\]]+\\]:(.+)");
+    private static final Pattern MYSQL_BINLOG_DELETE_HDR = Pattern.compile(
+            "(?i)^###\\s+DELETE\\s+FROM\\s+(?:[`\"]?[A-Za-z0-9_$]+[`\"]?\\.)?[`\"]?([A-Za-z0-9_$]+)[`\"]?");
 
     public static final String BRANCH_SCHEMA_PREFIX = "pacer_branch_";
     public static final int MAX_RELATED_ROWS_LIMIT = 50;
     public static final int DEFAULT_RELATED_ROWS_LIMIT = 20;
-    private static final int MAX_REPLAY_QUERIES = 200;
-    private static final int MAX_CDC_TABLES_PER_RUN = 50;
-    private static final int MAX_CDC_ROWS_PER_TABLE_DEFAULT = 500;
+    public static final int MAX_REPLAY_QUERIES = 10_000;
+    public static final int CDC_CURSOR_BATCH_SIZE = 2000;
+    public static final int MAX_CDC_SNAPSHOT_ROWS_SAFETY_CAP = 5_000_000;
+    public static final int MAX_NOTEBOOK_FEDERATED_ROWS = 50_000;
+    public static final int MAX_BRANCH_TABLES = 10_000;
+    private static final int MAX_CDC_TABLES_PER_RUN = 200;
     private static final int MAX_CHECKSUM_SAMPLE_ROWS = 5000;
     private static final int MAX_ACTION_CARD_ROWS = 200;
     private static final int MAX_REPORT_ROWS = 500;
     private static final int MAX_NOTEBOOK_CELL_ROWS = 500;
     private static final int MAX_UPSTREAM_CTE_ROWS = 200;
     private static final int DEFAULT_TIMEOUT_SEC = 15;
+    private static final String CDC_DISTRIBUTED_LOCK_KEY = "pacer:lock:cdc:continuous_worker";
+    private static final DefaultRedisScript<Long> UNLOCK_REDIS_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+            Long.class);
 
     private final CdcReplicationPipelineMapper cdcMapper;
     private final SchemaMigrationLedgerMapper migrationMapper;
@@ -117,10 +142,33 @@ public class UltimatePlatformService {
 
     private Clock clock = Clock.systemDefaultZone();
     private WebhookPoster webhookPoster = UltimatePlatformService::defaultPostJson;
+    private ReplaySleeper replaySleeper = Thread::sleep;
+
+    @Autowired(required = false)
+    private StringRedisTemplate stringRedisTemplate;
+
+    private final String workerNodeId = "pacer-cdc-" + UUID.randomUUID().toString().substring(0, 8);
+    private final ConcurrentHashMap<String, String> localCdcLocks = new ConcurrentHashMap<>();
+    private final AtomicLong cdcDaemonRunCount = new AtomicLong(0);
+    private final AtomicLong cdcDaemonTotalRowsSynced = new AtomicLong(0);
+    private final AtomicLong cdcDaemonTotalDeletedRows = new AtomicLong(0);
+    private final AtomicReference<Date> cdcDaemonLastRunAt = new AtomicReference<>();
+
+    private final ExecutorService asyncReplayExecutor = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "pacer-async-replay");
+        t.setDaemon(true);
+        return t;
+    });
+    private final ConcurrentHashMap<Long, Map<String, Object>> asyncReplayProgress = new ConcurrentHashMap<>();
 
     @FunctionalInterface
     public interface WebhookPoster {
         int postJson(String targetUrl, String jsonPayload) throws IOException;
+    }
+
+    @FunctionalInterface
+    public interface ReplaySleeper {
+        void sleep(long millis) throws InterruptedException;
     }
 
     @Autowired
@@ -175,6 +223,14 @@ public class UltimatePlatformService {
 
     public void setWebhookPoster(WebhookPoster webhookPoster) {
         this.webhookPoster = webhookPoster != null ? webhookPoster : UltimatePlatformService::defaultPostJson;
+    }
+
+    public void setReplaySleeper(ReplaySleeper replaySleeper) {
+        this.replaySleeper = replaySleeper != null ? replaySleeper : Thread::sleep;
+    }
+
+    public void setStringRedisTemplate(StringRedisTemplate stringRedisTemplate) {
+        this.stringRedisTemplate = stringRedisTemplate;
     }
 
     // =========================================================================
@@ -296,14 +352,32 @@ public class UltimatePlatformService {
         String antiLoopTag = SAFE_ANTI_LOOP_TAG.matcher(nz(pipeline.getAntiLoopTag())).matches()
                 ? pipeline.getAntiLoopTag() : "pacer_cdc_v1";
 
-        int maxRowsPerTable = MAX_CDC_ROWS_PER_TABLE_DEFAULT;
+        int batchSize = CDC_CURSOR_BATCH_SIZE;
+        int maxRowsPerTable = MAX_CDC_SNAPSHOT_ROWS_SAFETY_CAP;
         boolean forceFull = false;
+        boolean propagateDeletes = true;
+        List<String> suppliedLogicalDeletes = Collections.emptyList();
         if (opts != null) {
+            Integer reqBatch = parseInt(opts.get("batchSize"));
+            if (reqBatch != null && reqBatch > 0) {
+                batchSize = Math.min(reqBatch, 10_000);
+            }
             Integer reqLimit = parseInt(opts.get("maxRowsPerTable"));
             if (reqLimit != null && reqLimit > 0) {
-                maxRowsPerTable = Math.min(reqLimit, 5000);
+                maxRowsPerTable = Math.min(reqLimit, MAX_CDC_SNAPSHOT_ROWS_SAFETY_CAP);
+                batchSize = Math.min(batchSize, maxRowsPerTable);
             }
             forceFull = Boolean.TRUE.equals(parseBool(opts.get("forceFullSnapshot")));
+            if (opts.containsKey("propagateDeletes") && Boolean.FALSE.equals(parseBool(opts.get("propagateDeletes")))) {
+                propagateDeletes = false;
+            }
+            if (opts.get("logicalDeleteEvents") instanceof List<?> rawEvs) {
+                List<String> evList = new ArrayList<>();
+                for (Object o : rawEvs) {
+                    if (o != null && !String.valueOf(o).isBlank()) evList.add(String.valueOf(o));
+                }
+                suppliedLogicalDeletes = evList;
+            }
         }
 
         long syncStartMs = clock.millis();
@@ -314,8 +388,18 @@ public class UltimatePlatformService {
                 && (previousCheckpoint == null || previousCheckpoint.isBlank()));
 
         long batchSyncedRows = 0L;
+        long batchDeletedRows = 0L;
         List<Map<String, Object>> tableDetails = new ArrayList<>();
         String newCheckpoint = previousCheckpoint;
+
+        Map<String, List<LogicalDeleteEvent>> parsedLogicalDeletesByTable = new HashMap<>();
+        if (!suppliedLogicalDeletes.isEmpty()) {
+            for (LogicalDeleteEvent ev : parseLogicalSlotDeletes(suppliedLogicalDeletes)) {
+                parsedLogicalDeletesByTable
+                        .computeIfAbsent(ev.tableName().toLowerCase(Locale.ROOT), k -> new ArrayList<>())
+                        .add(ev);
+            }
+        }
 
         try (Connection srcConn = openInstanceConnection(sourceInst, srcType, srcDb, DEFAULT_TIMEOUT_SEC);
              Connection tgtConn = openInstanceConnection(targetInst, tgtType, tgtDb, DEFAULT_TIMEOUT_SEC)) {
@@ -332,61 +416,156 @@ public class UltimatePlatformService {
                 }
                 List<String> pkCols = fetchPrimaryKeyColumns(srcConn, srcDb, table);
                 String watermarkCol = resolveWatermarkColumn(columns);
-                String orderCol = !pkCols.isEmpty() ? pkCols.get(0) : columns.get(0);
+                String pkCol = !pkCols.isEmpty() ? pkCols.get(0) : null;
+                String orderCol = pkCol != null ? pkCol : columns.get(0);
+                int pkColIdx = pkCol != null ? findColumnIndexIgnoreCase(columns, pkCol) : -1;
 
                 long tableRowsCopied = 0L;
+                long tableRowsDeleted = 0L;
+                int cursorBatches = 0;
                 String modeUsed;
-                String selectSql;
-                Object watermarkBind = null;
+                Set<String> sourcePkSeen = new HashSet<>();
+                boolean fullPkScanCompleted = false;
 
-                if (runSnapshot || watermarkCol == null || previousCheckpoint == null || !previousCheckpoint.startsWith("ts:")) {
-                    modeUsed = runSnapshot ? "FULL_SNAPSHOT" : "INCREMENTAL_CHECKPOINT";
-                    selectSql = buildSelectWithLimit(srcDialect, table, columns, null, orderCol, maxRowsPerTable);
-                } else {
-                    modeUsed = "INCREMENTAL_WATERMARK";
-                    long prevTs = parseTimestampWatermark(previousCheckpoint);
-                    watermarkBind = new Timestamp(prevTs);
-                    selectSql = buildSelectWithLimit(srcDialect, table, columns, watermarkCol, watermarkCol, maxRowsPerTable);
-                }
-
-                List<List<Object>> fetchedRows = new ArrayList<>();
-                try (PreparedStatement ps = srcConn.prepareStatement(selectSql)) {
-                    ps.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
-                    ps.setMaxRows(maxRowsPerTable);
-                    if (watermarkBind != null) {
-                        ps.setObject(1, watermarkBind);
-                    }
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            List<Object> vals = new ArrayList<>(columns.size());
-                            for (int i = 1; i <= columns.size(); i++) {
-                                vals.add(rs.getObject(i));
-                            }
-                            fetchedRows.add(vals);
-                        }
-                    }
-                }
-
-                if (!fetchedRows.isEmpty()) {
+                if (runSnapshot && pkCol != null && pkColIdx >= 0) {
+                    modeUsed = "FULL_PK_CURSOR_SNAPSHOT";
+                    Object lastPk = null;
                     String upsertSql = antiLoopMarker + buildUpsertSql(tgtDialect, table, columns, pkCols);
-                    try (PreparedStatement ups = tgtConn.prepareStatement(upsertSql)) {
-                        ups.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
-                        for (List<Object> rowVals : fetchedRows) {
-                            for (int i = 0; i < rowVals.size(); i++) {
-                                ups.setObject(i + 1, rowVals.get(i));
+
+                    while (tableRowsCopied < maxRowsPerTable) {
+                        int remaining = (int) Math.min(batchSize, maxRowsPerTable - tableRowsCopied);
+                        String selectSql = lastPk == null
+                                ? buildSelectWithLimit(srcDialect, table, columns, null, pkCol, remaining)
+                                : buildSelectWithLimit(srcDialect, table, columns, pkCol, pkCol, remaining);
+
+                        List<List<Object>> chunkRows = new ArrayList<>();
+                        try (PreparedStatement ps = srcConn.prepareStatement(selectSql)) {
+                            ps.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+                            ps.setMaxRows(remaining);
+                            if (lastPk != null) {
+                                ps.setObject(1, lastPk);
                             }
-                            ups.addBatch();
-                            tableRowsCopied++;
+                            try (ResultSet rs = ps.executeQuery()) {
+                                while (rs.next()) {
+                                    List<Object> vals = new ArrayList<>(columns.size());
+                                    for (int i = 1; i <= columns.size(); i++) {
+                                        vals.add(rs.getObject(i));
+                                    }
+                                    chunkRows.add(vals);
+                                }
+                            }
                         }
-                        ups.executeBatch();
+
+                        cursorBatches++;
+                        if (chunkRows.isEmpty()) {
+                            fullPkScanCompleted = true;
+                            break;
+                        }
+
+                        // 记录本批次主键用于物理 DELETE 对账
+                        for (List<Object> rowVals : chunkRows) {
+                            Object pkVal = rowVals.get(pkColIdx);
+                            if (pkVal != null && sourcePkSeen.size() < 500_000) {
+                                sourcePkSeen.add(String.valueOf(pkVal));
+                            }
+                        }
+
+                        try (PreparedStatement ups = tgtConn.prepareStatement(upsertSql)) {
+                            ups.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+                            for (List<Object> rowVals : chunkRows) {
+                                for (int i = 0; i < rowVals.size(); i++) {
+                                    ups.setObject(i + 1, rowVals.get(i));
+                                }
+                                ups.addBatch();
+                                tableRowsCopied++;
+                            }
+                            ups.executeBatch();
+                        }
+
+                        Object nextLastPk = chunkRows.get(chunkRows.size() - 1).get(pkColIdx);
+                        if (chunkRows.size() < remaining || nextLastPk == null || Objects.equals(nextLastPk, lastPk)) {
+                            fullPkScanCompleted = (chunkRows.size() < remaining);
+                            break;
+                        }
+                        lastPk = nextLastPk;
+                    }
+                } else {
+                    String selectSql;
+                    Object watermarkBind = null;
+                    int fetchCap = Math.min(batchSize, maxRowsPerTable);
+                    if (runSnapshot || watermarkCol == null || previousCheckpoint == null || !previousCheckpoint.startsWith("ts:")) {
+                        modeUsed = runSnapshot ? "FULL_SNAPSHOT" : "INCREMENTAL_CHECKPOINT";
+                        selectSql = buildSelectWithLimit(srcDialect, table, columns, null, orderCol, fetchCap);
+                    } else {
+                        modeUsed = "INCREMENTAL_WATERMARK";
+                        long prevTs = parseTimestampWatermark(previousCheckpoint);
+                        watermarkBind = new Timestamp(prevTs);
+                        selectSql = buildSelectWithLimit(srcDialect, table, columns, watermarkCol, watermarkCol, fetchCap);
+                    }
+
+                    List<List<Object>> fetchedRows = new ArrayList<>();
+                    try (PreparedStatement ps = srcConn.prepareStatement(selectSql)) {
+                        ps.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+                        ps.setMaxRows(fetchCap);
+                        if (watermarkBind != null) {
+                            ps.setObject(1, watermarkBind);
+                        }
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) {
+                                List<Object> vals = new ArrayList<>(columns.size());
+                                for (int i = 1; i <= columns.size(); i++) {
+                                    vals.add(rs.getObject(i));
+                                }
+                                fetchedRows.add(vals);
+                            }
+                        }
+                    }
+                    cursorBatches = 1;
+                    if (!fetchedRows.isEmpty()) {
+                        String upsertSql = antiLoopMarker + buildUpsertSql(tgtDialect, table, columns, pkCols);
+                        try (PreparedStatement ups = tgtConn.prepareStatement(upsertSql)) {
+                            ups.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+                            for (List<Object> rowVals : fetchedRows) {
+                                for (int i = 0; i < rowVals.size(); i++) {
+                                    ups.setObject(i + 1, rowVals.get(i));
+                                }
+                                ups.addBatch();
+                                tableRowsCopied++;
+                            }
+                            ups.executeBatch();
+                        }
+                    }
+                }
+
+                // 物理 DELETE 传播：1) 逻辑复制槽 DELETE 事件直推；2) 全量快照完成后基于 PK 集合差集清理孤儿行
+                if (propagateDeletes && pkCol != null) {
+                    List<Object> deleteKeys = new ArrayList<>();
+                    List<LogicalDeleteEvent> slotDeletes = parsedLogicalDeletesByTable.get(table.toLowerCase(Locale.ROOT));
+                    if (slotDeletes != null && !slotDeletes.isEmpty()) {
+                        for (LogicalDeleteEvent ev : slotDeletes) {
+                            if (ev.pkValue() != null) deleteKeys.add(ev.pkValue());
+                        }
+                    } else if (fullPkScanCompleted) {
+                        List<Object> targetPks = fetchTargetPkValuesSafe(tgtConn, tgtDialect, table, pkCol, 500_000);
+                        for (Object tpk : targetPks) {
+                            if (tpk != null && !sourcePkSeen.contains(String.valueOf(tpk))) {
+                                deleteKeys.add(tpk);
+                            }
+                        }
+                    }
+                    if (!deleteKeys.isEmpty()) {
+                        tableRowsDeleted = executeTargetPhysicalDeletes(tgtConn, tgtDialect, antiLoopMarker, table, pkCol, deleteKeys);
                     }
                 }
 
                 batchSyncedRows += tableRowsCopied;
+                batchDeletedRows += tableRowsDeleted;
                 Map<String, Object> td = new LinkedHashMap<>();
                 td.put("tableName", table);
                 td.put("mode", modeUsed);
+                td.put("cursorBatches", cursorBatches);
                 td.put("rowsCopied", tableRowsCopied);
+                td.put("deletedRowsSynced", tableRowsDeleted);
                 td.put("antiLoopTag", antiLoopTag);
                 tableDetails.add(td);
             }
@@ -402,7 +581,7 @@ public class UltimatePlatformService {
 
             recordAuditSafe(user, "CDC_SYNC",
                     "CDC pipeline #" + pipeline.getId() + " (" + pipeline.getPipelineName() + ") synced "
-                            + batchSyncedRows + " rows, checkpoint=" + newCheckpoint);
+                            + batchSyncedRows + " rows, deleted " + batchDeletedRows + " rows, checkpoint=" + newCheckpoint);
 
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("pipeline", toCdcPipelineView(pipeline));
@@ -411,9 +590,12 @@ public class UltimatePlatformService {
             out.put("antiLoopTag", antiLoopTag);
             out.put("rowsSynced", batchSyncedRows);
             out.put("batchRowsSynced", batchSyncedRows);
+            out.put("deletedRowsSynced", batchDeletedRows);
+            out.put("batchDeletedRowsSynced", batchDeletedRows);
             out.put("totalRowsSynced", pipeline.getRowsSynced());
             out.put("lagMs", elapsedMs);
-            out.put("summary", "同步完成：位点 " + newCheckpoint + "，本次同步 " + batchSyncedRows + " 行，延迟 " + elapsedMs + "ms");
+            out.put("summary", "同步完成：位点 " + newCheckpoint + "，本次同步 " + batchSyncedRows
+                    + " 行，物理删除同步 " + batchDeletedRows + " 行，延迟 " + elapsedMs + "ms");
             out.put("tables", tableDetails);
             return out;
         } catch (BusinessException be) {
@@ -426,6 +608,258 @@ public class UltimatePlatformService {
             cdcMapper.updateById(pipeline);
             throw new BusinessException("B0500", "CDC 复制管道执行失败：" + safeErr);
         }
+    }
+
+    public record LogicalDeleteEvent(String tableName, String pkColumn, Object pkValue, String format) {
+    }
+
+    /**
+     * 解析 PostgreSQL wal2json / test_decoding 及 MySQL ROW Binlog 中的物理 DELETE 事件
+     */
+    public static List<LogicalDeleteEvent> parseLogicalSlotDeletes(List<String> rawEvents) {
+        if (rawEvents == null || rawEvents.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<LogicalDeleteEvent> out = new ArrayList<>();
+        ObjectMapper om = new ObjectMapper();
+        String pendingMysqlTable = null;
+        boolean inWhere = false;
+
+        for (String raw : rawEvents) {
+            if (raw == null || raw.isBlank()) continue;
+            String trimmed = raw.trim();
+
+            // 1. wal2json v1/v2 JSON 格式
+            if (trimmed.startsWith("{")) {
+                try {
+                    Map<String, Object> obj = om.readValue(trimmed, new TypeReference<>() {});
+                    String action = str(obj.get("action"));
+                    if ("D".equalsIgnoreCase(action) || "delete".equalsIgnoreCase(str(obj.get("kind")))) {
+                        String tbl = str(obj.get("table"));
+                        if (!tbl.isEmpty() && obj.get("identity") instanceof List<?> idList && !idList.isEmpty()) {
+                            Object first = idList.get(0);
+                            if (first instanceof Map<?, ?> m) {
+                                out.add(new LogicalDeleteEvent(tbl, str(m.get("name")), m.get("value"), "WAL2JSON"));
+                            }
+                        } else if (!tbl.isEmpty() && obj.get("oldkeys") instanceof Map<?, ?> oldKeys) {
+                            Object keyNames = oldKeys.get("keynames");
+                            Object keyVals = oldKeys.get("keyvalues");
+                            if (keyNames instanceof List<?> kn && keyVals instanceof List<?> kv && !kn.isEmpty() && !kv.isEmpty()) {
+                                out.add(new LogicalDeleteEvent(tbl, str(kn.get(0)), kv.get(0), "WAL2JSON"));
+                            }
+                        }
+                    }
+                    continue;
+                } catch (Exception ignored) {
+                }
+            }
+
+            // 2. PostgreSQL test_decoding 格式: table public.orders: DELETE: id[bigint]:101
+            Matcher tdMatcher = TEST_DECODING_DELETE_PATTERN.matcher(trimmed);
+            if (tdMatcher.find()) {
+                String tbl = tdMatcher.group(1);
+                String pkCol = tdMatcher.group(2);
+                String rawVal = tdMatcher.group(3).trim().split("\\s+")[0];
+                if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length() >= 2) {
+                    rawVal = rawVal.substring(1, rawVal.length() - 1);
+                }
+                Object typed = NUMBER_LITERAL_PATTERN.matcher(rawVal).matches() && !rawVal.contains(".")
+                        ? Long.parseLong(rawVal) : rawVal;
+                out.add(new LogicalDeleteEvent(tbl, pkCol, typed, "TEST_DECODING"));
+                continue;
+            }
+
+            // 3. MySQL ROW Binlog DELETE 片段（支持单字符串多行或逐行传入）
+            for (String line : trimmed.split("\\r?\\n")) {
+                String l = line.trim();
+                Matcher hm = MYSQL_BINLOG_DELETE_HDR.matcher(l);
+                if (hm.find()) {
+                    pendingMysqlTable = hm.group(1);
+                    inWhere = false;
+                } else if ("### WHERE".equalsIgnoreCase(l)) {
+                    inWhere = true;
+                } else if (pendingMysqlTable != null && inWhere && l.matches("^###\\s+@1=.*")) {
+                    String valStr = l.replaceFirst("^###\\s+@1=", "").trim();
+                    int commentIdx = valStr.indexOf(" /*");
+                    if (commentIdx >= 0) valStr = valStr.substring(0, commentIdx).trim();
+                    if (valStr.startsWith("'") && valStr.endsWith("'") && valStr.length() >= 2) {
+                        valStr = valStr.substring(1, valStr.length() - 1);
+                    }
+                    Object typed = NUMBER_LITERAL_PATTERN.matcher(valStr).matches() && !valStr.contains(".")
+                            ? Long.parseLong(valStr) : valStr;
+                    out.add(new LogicalDeleteEvent(pendingMysqlTable, "id", typed, "MYSQL_ROW_BINLOG"));
+                    pendingMysqlTable = null;
+                    inWhere = false;
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 独立触发指定 CDC 管道的物理 DELETE 差集对账与清理
+     */
+    public Map<String, Object> reconcileCdcDeletes(SysUser user, Long id, Map<String, Object> opts) {
+        Map<String, Object> merged = new LinkedHashMap<>();
+        if (opts != null) merged.putAll(opts);
+        merged.put("forceFullSnapshot", true);
+        merged.put("propagateDeletes", true);
+        return runCdcSync(user, id, merged);
+    }
+
+    /**
+     * V16 后台持续运行 CDC 守护调度器（支持多副本 Redis 分布式锁 + 单机并发锁兜底，防多节点重复拉取）
+     */
+    @Scheduled(fixedDelayString = "${wmdb.cdc.continuous-interval-ms:30000}")
+    public Map<String, Object> runContinuousCdcWorkerTick() {
+        String lockToken = workerNodeId + ":" + clock.millis() + ":" + UUID.randomUUID();
+        String lockMode = acquireCdcDistributedLock(CDC_DISTRIBUTED_LOCK_KEY, lockToken, 55_000L);
+        if (lockMode == null) {
+            return Map.of(
+                    "acquiredLock", false,
+                    "nodeId", workerNodeId,
+                    "pipelinesProcessed", 0,
+                    "rowsSynced", 0L,
+                    "deletedRowsSynced", 0L,
+                    "message", "其他集群节点持有 CDC 持续同步租约，本节点本轮跳过"
+            );
+        }
+
+        int processed = 0;
+        long totalRows = 0L;
+        long totalDeleted = 0L;
+        try {
+            List<CdcReplicationPipeline> running = cdcMapper.selectList(
+                    new QueryWrapper<CdcReplicationPipeline>()
+                            .eq("status", "RUNNING")
+                            .orderByAsc("updated_at")
+                            .last("LIMIT 50"));
+            if (running != null) {
+                for (CdcReplicationPipeline p : running) {
+                    try {
+                        TenantContextHolder.setTenantId(normTenant(p.getTenantId()));
+                        SysUser daemonUser = SysUser.builder()
+                                .id(p.getCreatedBy() != null ? p.getCreatedBy() : 0L)
+                                .tenantId(normTenant(p.getTenantId()))
+                                .username("cdc_continuous_worker")
+                                .role("DBA")
+                                .status(1)
+                                .build();
+                        Map<String, Object> res = runCdcSync(daemonUser, p.getId(), Map.of("propagateDeletes", true));
+                        processed++;
+                        totalRows += parseLong(res.get("batchRowsSynced")) != null ? parseLong(res.get("batchRowsSynced")) : 0L;
+                        totalDeleted += parseLong(res.get("deletedRowsSynced")) != null ? parseLong(res.get("deletedRowsSynced")) : 0L;
+                    } catch (Exception ex) {
+                        log.warn("[CDC-Worker] 持续同步管道 #{} 异常: {}", p.getId(), ex.getMessage());
+                    } finally {
+                        TenantContextHolder.clear();
+                    }
+                }
+            }
+            cdcDaemonRunCount.incrementAndGet();
+            cdcDaemonTotalRowsSynced.addAndGet(totalRows);
+            cdcDaemonTotalDeletedRows.addAndGet(totalDeleted);
+            cdcDaemonLastRunAt.set(nowDate());
+
+            Map<String, Object> summary = new LinkedHashMap<>();
+            summary.put("acquiredLock", true);
+            summary.put("lockMode", lockMode);
+            summary.put("nodeId", workerNodeId);
+            summary.put("pipelinesProcessed", processed);
+            summary.put("rowsSynced", totalRows);
+            summary.put("deletedRowsSynced", totalDeleted);
+            summary.put("runCount", cdcDaemonRunCount.get());
+            summary.put("lastRunAt", cdcDaemonLastRunAt.get());
+            return summary;
+        } finally {
+            releaseCdcDistributedLock(CDC_DISTRIBUTED_LOCK_KEY, lockToken, lockMode);
+        }
+    }
+
+    public Map<String, Object> getCdcWorkerStatus(SysUser user) {
+        requireUser(user);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("nodeId", workerNodeId);
+        out.put("distributedLockMode", stringRedisTemplate != null ? "REDIS_CLUSTER_LOCK" : "LOCAL_JVM_FALLBACK");
+        out.put("cursorBatchSize", CDC_CURSOR_BATCH_SIZE);
+        out.put("daemonRunCount", cdcDaemonRunCount.get());
+        out.put("totalRowsSyncedByWorker", cdcDaemonTotalRowsSynced.get());
+        out.put("totalDeletedRowsSyncedByWorker", cdcDaemonTotalDeletedRows.get());
+        out.put("lastRunAt", cdcDaemonLastRunAt.get());
+        return out;
+    }
+
+    private String acquireCdcDistributedLock(String key, String token, long ttlMs) {
+        if (stringRedisTemplate != null) {
+            try {
+                Boolean ok = stringRedisTemplate.opsForValue().setIfAbsent(key, token, Duration.ofMillis(ttlMs));
+                return Boolean.TRUE.equals(ok) ? "REDIS" : null;
+            } catch (Exception ex) {
+                log.debug("[CDC-Worker] Redis 分布式锁暂不可用，自动降级为本机互斥锁: {}", ex.getMessage());
+            }
+        }
+        return localCdcLocks.putIfAbsent(key, token) == null ? "LOCAL" : null;
+    }
+
+    private void releaseCdcDistributedLock(String key, String token, String lockMode) {
+        if ("REDIS".equals(lockMode) && stringRedisTemplate != null) {
+            try {
+                stringRedisTemplate.execute(UNLOCK_REDIS_SCRIPT, List.of(key), token);
+            } catch (Exception ignored) {
+            }
+        } else {
+            localCdcLocks.remove(key, token);
+        }
+    }
+
+    private List<Object> fetchTargetPkValuesSafe(Connection tgtConn, SqlDialect dialect, String table, String pkCol, int maxKeys) {
+        List<Object> pks = new ArrayList<>();
+        try (Statement st = tgtConn.createStatement()) {
+            if (st == null) return pks;
+            st.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+            st.setMaxRows(maxKeys);
+            String sql = "SELECT " + dialect.quoteIdentifier(pkCol) + " FROM " + dialect.quoteIdentifier(table);
+            try (ResultSet rs = st.executeQuery(sql)) {
+                while (rs != null && rs.next() && pks.size() < maxKeys) {
+                    pks.add(rs.getObject(1));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return pks;
+    }
+
+    private long executeTargetPhysicalDeletes(Connection tgtConn, SqlDialect dialect, String antiLoopMarker,
+                                              String table, String pkCol, List<Object> pkValues) throws SQLException {
+        if (pkValues.isEmpty()) return 0L;
+        String delSql = antiLoopMarker + "DELETE FROM " + dialect.quoteIdentifier(table)
+                + " WHERE " + dialect.quoteIdentifier(pkCol) + " = ?";
+        long deleted = 0L;
+        try (PreparedStatement ps = tgtConn.prepareStatement(delSql)) {
+            ps.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
+            int batchPending = 0;
+            for (Object pk : pkValues) {
+                ps.setObject(1, pk);
+                ps.addBatch();
+                batchPending++;
+                deleted++;
+                if (batchPending >= 500) {
+                    ps.executeBatch();
+                    batchPending = 0;
+                }
+            }
+            if (batchPending > 0) {
+                ps.executeBatch();
+            }
+        }
+        return deleted;
+    }
+
+    private static int findColumnIndexIgnoreCase(List<String> cols, String target) {
+        for (int i = 0; i < cols.size(); i++) {
+            if (cols.get(i) != null && cols.get(i).equalsIgnoreCase(target)) return i;
+        }
+        return -1;
     }
 
     public Map<String, Object> pauseCdcPipeline(SysUser user, Long id) {
@@ -622,7 +1056,19 @@ public class UltimatePlatformService {
     // 2. 版本化 Schema 迁移台账
     // =========================================================================
 
-    public record ParsedMigrationFile(String versionTag, int major, int minor, int patch, String description) {
+    public record ParsedMigrationFile(
+            String versionTag, int major, int minor, int patch, String description, String migrationType) {
+        public ParsedMigrationFile(String versionTag, int major, int minor, int patch, String description) {
+            this(versionTag, major, minor, patch, description, "VERSIONED");
+        }
+
+        public boolean isRepeatable() {
+            return "REPEATABLE".equals(migrationType);
+        }
+
+        public boolean isUndo() {
+            return "UNDO".equals(migrationType);
+        }
     }
 
     public static ParsedMigrationFile parseMigrationFilename(String scriptName) {
@@ -634,25 +1080,64 @@ public class UltimatePlatformService {
         int slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
         String baseName = slash >= 0 ? trimmed.substring(slash + 1) : trimmed;
 
+        // 1. 版本化前向迁移脚本 V<ver>__<desc>.sql
         Matcher m = MIGRATION_FILE_PATTERN.matcher(baseName);
-        if (!m.matches()) {
-            throw new BusinessException("A0400",
-                    "迁移脚本文件名 [" + baseName + "] 不符合版本规范 V<major>.<minor>[.<patch>]__<description>.sql");
+        if (m.matches()) {
+            int major = Integer.parseInt(m.group(1));
+            int minor = m.group(2) != null ? Integer.parseInt(m.group(2)) : 0;
+            int patch = m.group(3) != null ? Integer.parseInt(m.group(3)) : 0;
+            String versionTag = formatVersionTag(major, m.group(2), m.group(3));
+            String description = m.group(4).trim().replace('_', ' ');
+            return new ParsedMigrationFile(versionTag, major, minor, patch, description, "VERSIONED");
         }
-        int major = Integer.parseInt(m.group(1));
-        int minor = m.group(2) != null ? Integer.parseInt(m.group(2)) : 0;
-        int patch = m.group(3) != null ? Integer.parseInt(m.group(3)) : 0;
 
-        String versionTag;
-        if (m.group(3) != null) {
-            versionTag = major + "." + minor + "." + patch;
-        } else if (m.group(2) != null) {
-            versionTag = major + "." + minor;
-        } else {
-            versionTag = String.valueOf(major);
+        // 2. 可重复应用迁移脚本 R__<desc>.sql（每次 CRC32 变更自动重新排队应用）
+        Matcher rm = REPEATABLE_MIGRATION_PATTERN.matcher(baseName);
+        if (rm.matches()) {
+            String rawDesc = rm.group(1).trim();
+            String slug = rawDesc.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\u4e00-\\u9fa5]+", "_")
+                    .replaceAll("^_+|_+$", "");
+            if (slug.isEmpty()) slug = "repeatable";
+            String versionTag = "R__" + (slug.length() > 56 ? slug.substring(0, 56) : slug);
+            return new ParsedMigrationFile(versionTag, 0, 0, 0, rawDesc.replace('_', ' '), "REPEATABLE");
         }
-        String description = m.group(4).trim().replace('_', ' ');
-        return new ParsedMigrationFile(versionTag, major, minor, patch, description);
+
+        // 3. 成对降级回滚迁移脚本 U<ver>__<desc>.sql
+        Matcher um = UNDO_MIGRATION_PATTERN.matcher(baseName);
+        if (um.matches()) {
+            int major = Integer.parseInt(um.group(1));
+            int minor = um.group(2) != null ? Integer.parseInt(um.group(2)) : 0;
+            int patch = um.group(3) != null ? Integer.parseInt(um.group(3)) : 0;
+            String versionTag = "U" + formatVersionTag(major, um.group(2), um.group(3));
+            String description = um.group(4).trim().replace('_', ' ');
+            return new ParsedMigrationFile(versionTag, major, minor, patch, description, "UNDO");
+        }
+
+        throw new BusinessException("A0400",
+                "迁移脚本文件名 [" + baseName + "] 不符合版本规范 V<ver>__<desc>.sql、R__<desc>.sql 或 U<ver>__<desc>.sql");
+    }
+
+    private static String formatVersionTag(int major, String minorGrp, String patchGrp) {
+        if (patchGrp != null) {
+            return major + "." + Integer.parseInt(minorGrp) + "." + Integer.parseInt(patchGrp);
+        }
+        if (minorGrp != null) {
+            return major + "." + Integer.parseInt(minorGrp);
+        }
+        return String.valueOf(major);
+    }
+
+    public static String inferMigrationType(String versionTag, String scriptName) {
+        if (versionTag != null) {
+            if (versionTag.startsWith("R__") || versionTag.startsWith("r__")) return "REPEATABLE";
+            if (versionTag.startsWith("U") || versionTag.startsWith("u")) return "UNDO";
+        }
+        if (scriptName != null) {
+            String base = scriptName.contains("/") ? scriptName.substring(scriptName.lastIndexOf('/') + 1) : scriptName;
+            if (REPEATABLE_MIGRATION_PATTERN.matcher(base).matches()) return "REPEATABLE";
+            if (UNDO_MIGRATION_PATTERN.matcher(base).matches()) return "UNDO";
+        }
+        return "VERSIONED";
     }
 
     public static String computeCrc32Hex(String sql) {
@@ -663,6 +1148,12 @@ public class UltimatePlatformService {
     }
 
     public static int compareSemanticVersion(String v1, String v2) {
+        boolean r1 = v1 != null && (v1.startsWith("R__") || v1.startsWith("r__"));
+        boolean r2 = v2 != null && (v2.startsWith("R__") || v2.startsWith("r__"));
+        if (r1 && r2) return v1.compareToIgnoreCase(v2);
+        if (r1) return 1;
+        if (r2) return -1;
+
         int[] a = parseVersionParts(v1);
         int[] b = parseVersionParts(v2);
         int len = Math.max(a.length, b.length);
@@ -673,7 +1164,9 @@ public class UltimatePlatformService {
                 return Integer.compare(av, bv);
             }
         }
-        return 0;
+        boolean u1 = v1 != null && (v1.startsWith("U") || v1.startsWith("u"));
+        boolean u2 = v2 != null && (v2.startsWith("U") || v2.startsWith("u"));
+        return Boolean.compare(u1, u2);
     }
 
     private static int[] parseVersionParts(String versionTag) {
@@ -681,7 +1174,7 @@ public class UltimatePlatformService {
             return new int[]{0, 0, 0};
         }
         String clean = versionTag.trim();
-        if (clean.startsWith("V") || clean.startsWith("v")) {
+        if (clean.startsWith("V") || clean.startsWith("v") || clean.startsWith("U") || clean.startsWith("u")) {
             clean = clean.substring(1);
         }
         String[] parts = clean.split("[._]");
@@ -771,7 +1264,7 @@ public class UltimatePlatformService {
             if (e.getVersionRank() != null && e.getVersionRank() > maxRank) {
                 maxRank = e.getVersionRank();
             }
-            if (isExecutedMigrationState(e.getState())) {
+            if (isExecutedMigrationState(e.getState()) && "VERSIONED".equals(inferMigrationType(e.getVersionTag(), e.getScriptName()))) {
                 if (highestAppliedVersion == null || compareSemanticVersion(e.getVersionTag(), highestAppliedVersion) > 0) {
                     highestAppliedVersion = e.getVersionTag();
                 }
@@ -796,6 +1289,7 @@ public class UltimatePlatformService {
         List<Map<String, Object>> imported = new ArrayList<>();
         List<Map<String, Object>> driftWarnings = new ArrayList<>();
         List<Map<String, Object>> outOfOrderWarnings = new ArrayList<>();
+        List<Map<String, Object>> repeatableUpdated = new ArrayList<>();
         int skipped = 0;
         Date now = nowDate();
 
@@ -803,6 +1297,23 @@ public class UltimatePlatformService {
             String ver = c.parsed().versionTag();
             SchemaMigrationLedger dup = byVersion.get(ver);
             if (dup != null) {
+                if (c.parsed().isRepeatable()) {
+                    if (!c.crc32().equalsIgnoreCase(nz(dup.getChecksumCrc32()))) {
+                        dup.setScriptName(truncate(c.scriptName(), 255));
+                        dup.setScriptSql(c.scriptSql());
+                        dup.setChecksumCrc32(c.crc32());
+                        dup.setState("PENDING_REAPPLY");
+                        dup.setInstalledBy(user.getUsername());
+                        dup.setInstalledAt(now);
+                        migrationMapper.updateById(dup);
+                        Map<String, Object> view = toMigrationView(dup);
+                        repeatableUpdated.add(view);
+                        imported.add(view);
+                    } else {
+                        skipped++;
+                    }
+                    continue;
+                }
                 if (!c.crc32().equalsIgnoreCase(nz(dup.getChecksumCrc32()))) {
                     Map<String, Object> warn = new LinkedHashMap<>();
                     warn.put("versionTag", ver);
@@ -817,16 +1328,22 @@ public class UltimatePlatformService {
                 continue;
             }
 
-            boolean outOfOrder = highestAppliedVersion != null
+            boolean outOfOrder = !c.parsed().isRepeatable() && !c.parsed().isUndo()
+                    && highestAppliedVersion != null
                     && compareSemanticVersion(ver, highestAppliedVersion) < 0;
-            String state = outOfOrder ? "OUT_OF_ORDER" : "PENDING";
-            if (outOfOrder) {
+            String state;
+            if (c.parsed().isUndo()) {
+                state = "UNDO_READY";
+            } else if (outOfOrder) {
+                state = "OUT_OF_ORDER";
                 Map<String, Object> oo = new LinkedHashMap<>();
                 oo.put("versionTag", ver);
                 oo.put("scriptName", c.scriptName());
                 oo.put("highestAppliedVersion", highestAppliedVersion);
                 oo.put("message", "检测到乱序版本：V" + ver + " 低于已应用最高版本 V" + highestAppliedVersion);
                 outOfOrderWarnings.add(oo);
+            } else {
+                state = "PENDING";
             }
 
             maxRank++;
@@ -854,6 +1371,8 @@ public class UltimatePlatformService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("importedCount", imported.size());
         out.put("skippedCount", skipped);
+        out.put("repeatableUpdatedCount", repeatableUpdated.size());
+        out.put("repeatableUpdated", repeatableUpdated);
         out.put("driftWarnings", driftWarnings);
         out.put("outOfOrderWarnings", outOfOrderWarnings);
         out.put("records", imported);
@@ -964,12 +1483,14 @@ public class UltimatePlatformService {
 
         List<Map<String, Object>> drifts = new ArrayList<>();
         List<Map<String, Object>> outOfOrder = new ArrayList<>();
+        List<Map<String, Object>> repeatableChanges = new ArrayList<>();
         String highestApplied = null;
         Map<String, SchemaMigrationLedger> byVersion = new LinkedHashMap<>();
 
         for (SchemaMigrationLedger e : entries) {
             byVersion.put(e.getVersionTag(), e);
-            if (isExecutedMigrationState(e.getState())) {
+            String mType = inferMigrationType(e.getVersionTag(), e.getScriptName());
+            if (isExecutedMigrationState(e.getState()) && "VERSIONED".equals(mType)) {
                 if (highestApplied == null || compareSemanticVersion(e.getVersionTag(), highestApplied) > 0) {
                     highestApplied = e.getVersionTag();
                 }
@@ -988,9 +1509,12 @@ public class UltimatePlatformService {
             }
         }
 
-        // 2. 乱序检查：任意未应用版本若低于已应用最高版本，则判定乱序
+        // 2. 乱序检查：仅对版本化 V__ 脚本检查是否低于已应用最高版本（R__ 与 U__ 不受乱序约束）
         if (highestApplied != null) {
             for (SchemaMigrationLedger e : entries) {
+                if (!"VERSIONED".equals(inferMigrationType(e.getVersionTag(), e.getScriptName()))) {
+                    continue;
+                }
                 if (!isExecutedMigrationState(e.getState())
                         && compareSemanticVersion(e.getVersionTag(), highestApplied) < 0) {
                     Map<String, Object> oo = new LinkedHashMap<>();
@@ -1017,14 +1541,25 @@ public class UltimatePlatformService {
                     if (stored != null) {
                         String liveCrc = computeCrc32Hex(sSql);
                         if (!liveCrc.equalsIgnoreCase(nz(stored.getChecksumCrc32()))) {
-                            Map<String, Object> d = new LinkedHashMap<>();
-                            d.put("id", stored.getId());
-                            d.put("versionTag", stored.getVersionTag());
-                            d.put("scriptName", sName);
-                            d.put("expectedChecksum", stored.getChecksumCrc32());
-                            d.put("actualChecksum", liveCrc);
-                            d.put("reason", "外部仓库脚本内容相对历史登记版本已发生变化（CRC32 漂移）");
-                            drifts.add(d);
+                            if (parsed.isRepeatable()) {
+                                Map<String, Object> rc = new LinkedHashMap<>();
+                                rc.put("id", stored.getId());
+                                rc.put("versionTag", stored.getVersionTag());
+                                rc.put("scriptName", sName);
+                                rc.put("previousChecksum", stored.getChecksumCrc32());
+                                rc.put("newChecksum", liveCrc);
+                                rc.put("reason", "可重复迁移脚本 R__ 内容已更新，需重新排队应用");
+                                repeatableChanges.add(rc);
+                            } else {
+                                Map<String, Object> d = new LinkedHashMap<>();
+                                d.put("id", stored.getId());
+                                d.put("versionTag", stored.getVersionTag());
+                                d.put("scriptName", sName);
+                                d.put("expectedChecksum", stored.getChecksumCrc32());
+                                d.put("actualChecksum", liveCrc);
+                                d.put("reason", "外部仓库脚本内容相对历史登记版本已发生变化（CRC32 漂移）");
+                                drifts.add(d);
+                            }
                         }
                     }
                 }
@@ -1037,11 +1572,14 @@ public class UltimatePlatformService {
         out.put("totalChecked", entries.size());
         out.put("driftCount", drifts.size());
         out.put("outOfOrderCount", outOfOrder.size());
+        out.put("repeatableChangeCount", repeatableChanges.size());
         out.put("drifts", drifts);
         out.put("outOfOrder", outOfOrder);
+        out.put("repeatableChanges", repeatableChanges);
         out.put("highestAppliedVersion", highestApplied);
         out.put("summary", passed
-                ? "版本迁移台账一致性校验通过（共核验 " + entries.size() + " 个版本，零漂移、零乱序）"
+                ? "版本迁移台账一致性校验通过（共核验 " + entries.size() + " 个版本，零漂移、零乱序"
+                + (!repeatableChanges.isEmpty() ? ("，检测到 " + repeatableChanges.size() + " 项 R__ 脚本待重放") : "") + "）"
                 : "校验发现异常：" + drifts.size() + " 项校验和漂移、" + outOfOrder.size() + " 项乱序版本");
         return out;
     }
@@ -1106,6 +1644,195 @@ public class UltimatePlatformService {
         return out;
     }
 
+    /**
+     * 为已登记的 U__ 降级脚本（或 V__ 对应的成对 U__ 脚本）生成受控降级审批工单
+     */
+    public Map<String, Object> createUndoMigrationTicket(SysUser user, Long id, Map<String, Object> req) {
+        requireUser(user);
+        SchemaMigrationLedger entry = requireMigrationEntry(user, id);
+        dbInstanceService.requireInstanceAccess(entry.getInstanceId(), user);
+
+        String mType = inferMigrationType(entry.getVersionTag(), entry.getScriptName());
+        SchemaMigrationLedger undoEntry;
+        SchemaMigrationLedger versionedEntry = null;
+        if ("UNDO".equals(mType)) {
+            undoEntry = entry;
+        } else if ("VERSIONED".equals(mType)) {
+            versionedEntry = entry;
+            String expectedUndoTag = "U" + entry.getVersionTag();
+            undoEntry = migrationMapper.selectOne(new QueryWrapper<SchemaMigrationLedger>()
+                    .eq("tenant_id", currentTenant(user))
+                    .eq("instance_id", entry.getInstanceId())
+                    .eq("db_name", entry.getDbName())
+                    .eq("version_tag", expectedUndoTag)
+                    .last("LIMIT 1"));
+            if (undoEntry == null) {
+                throw new BusinessException("A0404", "未找到与 V" + entry.getVersionTag()
+                        + " 成对登记的降级脚本 [" + expectedUndoTag + "__*.sql]，请先导入对应的 U__ 脚本");
+            }
+        } else {
+            throw new BusinessException("A0400", "可重复迁移脚本 R__ 不支持成对 U__ 降级，请通过修改 R__ 脚本正文重新应用");
+        }
+
+        String liveCrc = computeCrc32Hex(undoEntry.getScriptSql());
+        if (!liveCrc.equalsIgnoreCase(nz(undoEntry.getChecksumCrc32()))) {
+            throw new BusinessException("A0403", "安全拦截：降级脚本 " + undoEntry.getVersionTag() + " 校验和漂移，拒绝下发降级工单");
+        }
+        if (ticketService == null) {
+            throw new BusinessException("B0500", "工单审批服务暂不可用");
+        }
+
+        String reason = "[Schema 降级回滚 " + undoEntry.getVersionTag() + "] " + undoEntry.getDescription()
+                + " (" + undoEntry.getScriptName() + ", CRC32=" + undoEntry.getChecksumCrc32() + ")";
+        long startMs = clock.millis();
+        SqlTicket ticket;
+        try {
+            ticket = ticketService.submitTicket(
+                    user.getUsername(),
+                    undoEntry.getInstanceId(),
+                    undoEntry.getDbName(),
+                    "DDL_CHANGE",
+                    reason,
+                    undoEntry.getScriptSql(),
+                    null,
+                    null,
+                    versionedEntry != null ? versionedEntry.getScriptSql() : null,
+                    null);
+        } catch (BusinessException be) {
+            throw be;
+        } catch (Exception ex) {
+            throw new BusinessException("B0500", "提交降级回滚工单失败：" + ex.getMessage());
+        }
+
+        undoEntry.setTicketId(ticket.getId());
+        undoEntry.setState("EXECUTED".equalsIgnoreCase(ticket.getStatus()) ? "UNDONE" : "UNDO_TICKET_SUBMITTED");
+        undoEntry.setInstalledBy(user.getUsername());
+        undoEntry.setExecutionMs(Math.max(1L, clock.millis() - startMs));
+        undoEntry.setInstalledAt(nowDate());
+        migrationMapper.updateById(undoEntry);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("undoLedger", toMigrationView(undoEntry));
+        out.put("versionedLedger", versionedEntry != null ? toMigrationView(versionedEntry) : null);
+        out.put("ticketId", ticket.getId());
+        out.put("ticketStatus", ticket.getStatus());
+        out.put("message", "已为降级脚本 " + undoEntry.getVersionTag() + " 创建受控回滚审批工单 #" + ticket.getId());
+        return out;
+    }
+
+    /**
+     * Git Push Webhook 自动同步 migrations/*.sql 脚本至迁移台账（支持 V__ / R__ / U__）
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> ingestGitPushMigrationsWebhook(SysUser user, Map<String, Object> payload) {
+        requireUser(user);
+        Long instanceId = parseLong(payload.get("instanceId"));
+        String dbName = requireSafeDbName(str(payload.get("dbName")), "目标数据库");
+        if (instanceId == null) {
+            throw new BusinessException("A0400", "Git Push Webhook 同步必须指定目标数据库实例 ID");
+        }
+        dbInstanceService.requireInstanceAccess(instanceId, user);
+
+        String branch = str(payload.get("ref")).isEmpty() ? str(payload.get("branch")) : str(payload.get("ref"));
+        String commitSha = str(payload.get("after")).isEmpty() ? str(payload.get("commitSha")) : str(payload.get("after"));
+        boolean autoCreateTickets = Boolean.TRUE.equals(parseBool(payload.get("autoCreateTickets")));
+
+        List<Map<String, Object>> candidateFiles = new ArrayList<>();
+        if (payload.get("files") instanceof List<?> rawFiles) {
+            for (Object f : rawFiles) {
+                if (f instanceof Map<?, ?> fm) {
+                    Map<String, Object> copy = new LinkedHashMap<>();
+                    fm.forEach((k, v) -> copy.put(String.valueOf(k), v));
+                    candidateFiles.add(copy);
+                }
+            }
+        }
+        if (payload.get("commits") instanceof List<?> commits) {
+            for (Object c : commits) {
+                if (c instanceof Map<?, ?> cm && cm.get("files") instanceof List<?> cFiles) {
+                    for (Object f : cFiles) {
+                        if (f instanceof Map<?, ?> fm) {
+                            Map<String, Object> copy = new LinkedHashMap<>();
+                            fm.forEach((k, v) -> copy.put(String.valueOf(k), v));
+                            candidateFiles.add(copy);
+                        }
+                    }
+                }
+            }
+        }
+        if (candidateFiles.isEmpty()) {
+            throw new BusinessException("A0400", "Webhook 载荷未包含任何迁移文件变更记录（files）");
+        }
+
+        List<Map<String, Object>> matchedScripts = new ArrayList<>();
+        int ignoredCount = 0;
+        for (Map<String, Object> f : candidateFiles) {
+            String path = str(f.get("path")).isEmpty() ? str(f.get("scriptName")) : str(f.get("path"));
+            String content = f.get("content") != null ? String.valueOf(f.get("content"))
+                    : (f.get("scriptSql") != null ? String.valueOf(f.get("scriptSql")) : "");
+            if (path.isEmpty() || content.isBlank()) {
+                ignoredCount++;
+                continue;
+            }
+            String normPath = path.replace('\\', '/');
+            if (normPath.contains("..") || normPath.startsWith("/")) {
+                throw new BusinessException("A0403", "安全拦截：Git Webhook 文件路径包含非法路径穿越片段：" + path);
+            }
+            boolean inMigrationsDir = normPath.toLowerCase(Locale.ROOT).contains("migrations/")
+                    || normPath.toLowerCase(Locale.ROOT).contains("db/migration/");
+            if (!inMigrationsDir || !normPath.toLowerCase(Locale.ROOT).endsWith(".sql")) {
+                ignoredCount++;
+                continue;
+            }
+            // 仅接纳符合 V__ / R__ / U__ 命名的合法脚本
+            try {
+                parseMigrationFilename(normPath);
+                matchedScripts.add(Map.of("scriptName", normPath, "scriptSql", content));
+            } catch (BusinessException ignored) {
+                ignoredCount++;
+            }
+        }
+
+        if (matchedScripts.isEmpty()) {
+            return Map.of(
+                    "commitSha", commitSha,
+                    "branch", branch,
+                    "matchedFilesCount", 0,
+                    "ignoredFilesCount", ignoredCount,
+                    "message", "本次 Git Push 变更中无符合 migrations/*.sql 命名规范的迁移脚本"
+            );
+        }
+
+        Map<String, Object> importResult = importMigrations(user, Map.of(
+                "instanceId", instanceId,
+                "dbName", dbName,
+                "scripts", matchedScripts
+        ));
+
+        List<Map<String, Object>> autoTickets = new ArrayList<>();
+        if (autoCreateTickets && ticketService != null && importResult.get("records") instanceof List<?> records) {
+            for (Object recObj : records) {
+                if (recObj instanceof Map<?, ?> rec) {
+                    Long recId = parseLong(rec.get("id"));
+                    String st = str(rec.get("state"));
+                    if (recId != null && ("PENDING".equals(st) || "PENDING_REAPPLY".equals(st))) {
+                        autoTickets.add(applyMigrationTicket(user, recId, Collections.emptyMap()));
+                    }
+                }
+            }
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("commitSha", commitSha);
+        out.put("branch", branch);
+        out.put("matchedFilesCount", matchedScripts.size());
+        out.put("ignoredFilesCount", ignoredCount);
+        out.put("importResult", importResult);
+        out.put("autoTickets", autoTickets);
+        out.put("summary", "Git Push 自动同步完成：纳管 " + matchedScripts.size() + " 个迁移脚本，忽略 " + ignoredCount + " 个非迁移文件");
+        return out;
+    }
+
     private static boolean isExecutedMigrationState(String state) {
         if (state == null) return false;
         String s = state.trim().toUpperCase(Locale.ROOT);
@@ -1167,6 +1894,7 @@ public class UltimatePlatformService {
         int skippedNonReadOnly = 0;
 
         if (req.get("queries") instanceof List<?> supplied && !supplied.isEmpty()) {
+            long prevTs = -1L;
             for (Object item : supplied) {
                 String sql = item instanceof Map<?, ?> m ? str(m.get("sql")) : str(item);
                 if (sql.isEmpty()) continue;
@@ -1174,8 +1902,21 @@ public class UltimatePlatformService {
                 SqlQueryService.validateReadOnlySql(sql, false, srcDbType);
                 Map<String, Object> q = new LinkedHashMap<>();
                 q.put("sql", sql);
-                if (item instanceof Map<?, ?> m && parseLong(m.get("sourceCostMs")) != null) {
-                    q.put("sourceCostMs", parseLong(m.get("sourceCostMs")));
+                if (item instanceof Map<?, ?> m) {
+                    if (parseLong(m.get("sourceCostMs")) != null) {
+                        q.put("sourceCostMs", parseLong(m.get("sourceCostMs")));
+                    }
+                    Long ts = parseLong(m.get("timestampMs"));
+                    if (ts == null) ts = parseLong(m.get("capturedAtMs"));
+                    Long explicitGap = parseLong(m.get("interArrivalMs"));
+                    if (ts != null) {
+                        q.put("timestampMs", ts);
+                        long gap = prevTs >= 0 ? Math.max(0L, ts - prevTs) : 0L;
+                        q.put("interArrivalMs", explicitGap != null ? Math.max(0L, explicitGap) : gap);
+                        prevTs = ts;
+                    } else if (explicitGap != null) {
+                        q.put("interArrivalMs", Math.max(0L, explicitGap));
+                    }
                 }
                 captured.add(q);
                 if (captured.size() >= MAX_REPLAY_QUERIES) break;
@@ -1197,7 +1938,11 @@ public class UltimatePlatformService {
             }
             List<QueryAuditLog> logs = queryAuditLogMapper.selectList(qw);
             if (logs != null) {
-                for (QueryAuditLog logRow : logs) {
+                // 按真实采集时间升序排列以便按真实请求到达间隔做时间戳配速回放
+                List<QueryAuditLog> ordered = new ArrayList<>(logs);
+                ordered.sort(Comparator.comparingLong(l -> l != null && l.getCreateTime() != null ? l.getCreateTime().getTime() : 0L));
+                long prevTs = -1L;
+                for (QueryAuditLog logRow : ordered) {
                     if (logRow == null || logRow.getSqlText() == null || logRow.getSqlText().isBlank()) continue;
                     try {
                         SqlQueryService.validateReadOnlySql(logRow.getSqlText(), false, srcDbType);
@@ -1205,6 +1950,12 @@ public class UltimatePlatformService {
                         q.put("sql", logRow.getSqlText().trim());
                         q.put("sourceCostMs", logRow.getCostMs() != null ? logRow.getCostMs() : 0L);
                         q.put("auditLogId", logRow.getId());
+                        if (logRow.getCreateTime() != null) {
+                            long ts = logRow.getCreateTime().getTime();
+                            q.put("timestampMs", ts);
+                            q.put("interArrivalMs", prevTs >= 0 ? Math.max(0L, ts - prevTs) : 0L);
+                            prevTs = ts;
+                        }
                         captured.add(q);
                     } catch (BusinessException ignored) {
                         skippedNonReadOnly++;
@@ -1267,26 +2018,116 @@ public class UltimatePlatformService {
         int timeoutSec = opts != null && parseInt(opts.get("timeoutSec")) != null
                 ? Math.min(Math.max(2, parseInt(opts.get("timeoutSec"))), 30) : 10;
         boolean compareLiveSource = opts == null || !Boolean.FALSE.equals(parseBool(opts.get("compareLiveSource")));
+        boolean asyncMode = opts != null && Boolean.TRUE.equals(parseBool(opts.get("async")));
+        boolean paceByTimestamp = opts != null && Boolean.TRUE.equals(parseBool(opts.get("paceByTimestamp")));
+        long maxSingleGapMs = (opts != null && parseLong(opts.get("maxSingleGapMs")) != null)
+                ? Math.max(0L, Math.min(parseLong(opts.get("maxSingleGapMs")), 10_000L)) : 2_000L;
+        boolean compareExplain = opts != null && Boolean.TRUE.equals(parseBool(opts.get("compareExplain")));
+        int explainSampleLimit = (opts != null && parseInt(opts.get("explainSampleLimit")) != null)
+                ? Math.max(1, Math.min(parseInt(opts.get("explainSampleLimit")), 200)) : 50;
 
         job.setSpeedMultiplier(speed);
         job.setStatus("RUNNING");
         replayJobMapper.updateById(job);
 
+        if (asyncMode) {
+            String tenantSnap = currentTenant(user);
+            Map<String, Object> initialProgress = new LinkedHashMap<>();
+            initialProgress.put("jobId", job.getId());
+            initialProgress.put("status", "RUNNING");
+            initialProgress.put("totalQueries", capturedQueries.size());
+            initialProgress.put("completedQueries", 0);
+            initialProgress.put("percent", 0);
+            initialProgress.put("startedAt", clock.millis());
+            asyncReplayProgress.put(job.getId(), initialProgress);
+
+            asyncReplayExecutor.submit(() -> {
+                TenantContextHolder.setTenantId(tenantSnap);
+                try {
+                    runReplayJobInternal(user, job, srcInst, tgtInst, srcType, tgtType, dbName,
+                            capturedQueries, speed, timeoutSec, compareLiveSource,
+                            paceByTimestamp, maxSingleGapMs, compareExplain, explainSampleLimit);
+                } catch (Exception ex) {
+                    log.warn("[AsyncReplay] 后台回放任务 #{} 失败: {}", job.getId(), ex.getMessage());
+                } finally {
+                    TenantContextHolder.clear();
+                }
+            });
+
+            Map<String, Object> asyncOut = toReplayJobView(job);
+            asyncOut.put("async", true);
+            asyncOut.put("progress", initialProgress);
+            asyncOut.put("message", "已提交异步影子回放任务（共 " + capturedQueries.size() + " 条 SQL），可通过状态接口轮询进度");
+            return asyncOut;
+        }
+
+        return runReplayJobInternal(user, job, srcInst, tgtInst, srcType, tgtType, dbName,
+                capturedQueries, speed, timeoutSec, compareLiveSource,
+                paceByTimestamp, maxSingleGapMs, compareExplain, explainSampleLimit);
+    }
+
+    public Map<String, Object> getReplayJobStatus(SysUser user, Long id) {
+        requireUser(user);
+        WorkloadReplayJob job = requireReplayJob(user, id);
+        Map<String, Object> view = toReplayJobView(job);
+        Map<String, Object> progress = asyncReplayProgress.get(job.getId());
+        if (progress != null) {
+            view.put("progress", progress);
+        }
+        return view;
+    }
+
+    private Map<String, Object> runReplayJobInternal(
+            SysUser user,
+            WorkloadReplayJob job,
+            DbInstance srcInst,
+            DbInstance tgtInst,
+            String srcType,
+            String tgtType,
+            String dbName,
+            List<Map<String, Object>> capturedQueries,
+            int speed,
+            int timeoutSec,
+            boolean compareLiveSource,
+            boolean paceByTimestamp,
+            long maxSingleGapMs,
+            boolean compareExplain,
+            int explainSampleLimit) {
         int concurrency = switch (speed) {
-            case 5 -> Math.min(8, capturedQueries.size());
-            case 2 -> Math.min(4, capturedQueries.size());
-            default -> Math.min(2, capturedQueries.size());
+            case 5 -> Math.min(16, capturedQueries.size());
+            case 2 -> Math.min(8, capturedQueries.size());
+            default -> Math.min(4, capturedQueries.size());
         };
         concurrency = Math.max(1, concurrency);
 
         String tenantSnapshot = currentTenant(user);
         ExecutorService pool = Executors.newFixedThreadPool(concurrency);
         List<Future<ReplayItemOutcome>> futures = new ArrayList<>(capturedQueries.size());
+        AtomicInteger completedCounter = new AtomicInteger(0);
+        AtomicLong totalPacedWaitMs = new AtomicLong(0L);
+        Set<String> explainedTemplates = ConcurrentHashMap.newKeySet();
+
         try {
             for (int i = 0; i < capturedQueries.size(); i++) {
                 final int idx = i;
-                final String sql = str(capturedQueries.get(i).get("sql"));
-                final Long recordedSourceMs = parseLong(capturedQueries.get(i).get("sourceCostMs"));
+                final Map<String, Object> qMap = capturedQueries.get(i);
+                final String sql = str(qMap.get("sql"));
+                final Long recordedSourceMs = parseLong(qMap.get("sourceCostMs"));
+                final long interArrivalMs = parseLong(qMap.get("interArrivalMs")) != null
+                        ? Math.max(0L, parseLong(qMap.get("interArrivalMs"))) : 0L;
+
+                if (paceByTimestamp && i > 0 && interArrivalMs > 0L) {
+                    long pacedDelay = computePacedDelayMs(interArrivalMs, speed, maxSingleGapMs);
+                    if (pacedDelay > 0L) {
+                        replaySleeper.sleep(pacedDelay);
+                        totalPacedWaitMs.addAndGet(pacedDelay);
+                    }
+                }
+
+                final boolean runExplainForItem = compareExplain && compareLiveSource
+                        && explainedTemplates.size() < explainSampleLimit
+                        && explainedTemplates.add(sql.replaceAll("\\s+", " ").trim());
+
                 futures.add(pool.submit(() -> {
                     TenantContextHolder.setTenantId(tenantSnapshot);
                     try {
@@ -1311,8 +2152,26 @@ public class UltimatePlatformService {
                         if (srcExec != null && srcExec.success() && tgtExec.success()) {
                             hasDiff = (srcRows != tgtRows) || !Objects.equals(srcHash, tgtHash);
                         }
+
+                        String srcExplainType = null;
+                        String tgtExplainType = null;
+                        boolean fullScanRegression = false;
+                        if (runExplainForItem && tgtExec.success()) {
+                            srcExplainType = probeExplainAccessTypeSafe(srcInst, srcType, dbName, sql, timeoutSec);
+                            tgtExplainType = probeExplainAccessTypeSafe(tgtInst, tgtType, dbName, sql, timeoutSec);
+                            fullScanRegression = isFullScanRegression(srcExplainType, tgtExplainType);
+                        }
+
+                        int done = completedCounter.incrementAndGet();
+                        Map<String, Object> prog = asyncReplayProgress.get(job.getId());
+                        if (prog != null) {
+                            prog.put("completedQueries", done);
+                            prog.put("percent", Math.min(100, (int) ((done * 100L) / Math.max(1, capturedQueries.size()))));
+                        }
+
                         return new ReplayItemOutcome(idx, sql, srcMs, tgtMs, srcRows, tgtRows,
-                                srcHash, tgtHash, hasDiff, hasError, tgtExec.errorMessage());
+                                srcHash, tgtHash, hasDiff, hasError, tgtExec.errorMessage(),
+                                srcExplainType, tgtExplainType, fullScanRegression);
                     } finally {
                         TenantContextHolder.clear();
                     }
@@ -1325,6 +2184,7 @@ public class UltimatePlatformService {
             List<Map<String, Object>> errors = new ArrayList<>();
             List<Map<String, Object>> diffs = new ArrayList<>();
             List<Map<String, Object>> regressions = new ArrayList<>();
+            List<Map<String, Object>> explainRegressions = new ArrayList<>();
             int errorCount = 0;
             int diffCount = 0;
 
@@ -1334,44 +2194,66 @@ public class UltimatePlatformService {
                 targetLatencies.add(item.targetMs());
                 double ratio = item.sourceMs() > 0 ? round2((double) item.targetMs() / (double) item.sourceMs())
                         : (item.targetMs() > 0 ? round2((double) item.targetMs()) : 1.0d);
-                Map<String, Object> rowItem = new LinkedHashMap<>();
-                rowItem.put("index", item.index());
-                rowItem.put("sql", truncate(item.sql(), 300));
-                rowItem.put("sourceMs", item.sourceMs());
-                rowItem.put("targetMs", item.targetMs());
-                rowItem.put("regressionRatio", ratio);
-                rowItem.put("sourceRows", item.sourceRows());
-                rowItem.put("targetRows", item.targetRows());
-                rowItem.put("resultMatched", !item.error() && !item.diff());
-                rowItem.put("error", item.errorMessage());
-                items.add(rowItem);
+                if (items.size() < 500) {
+                    Map<String, Object> rowItem = new LinkedHashMap<>();
+                    rowItem.put("index", item.index());
+                    rowItem.put("sql", truncate(item.sql(), 300));
+                    rowItem.put("sourceMs", item.sourceMs());
+                    rowItem.put("targetMs", item.targetMs());
+                    rowItem.put("regressionRatio", ratio);
+                    rowItem.put("sourceRows", item.sourceRows());
+                    rowItem.put("targetRows", item.targetRows());
+                    rowItem.put("resultMatched", !item.error() && !item.diff());
+                    rowItem.put("error", item.errorMessage());
+                    if (item.sourceExplainType() != null || item.targetExplainType() != null) {
+                        rowItem.put("sourceExplainType", item.sourceExplainType());
+                        rowItem.put("targetExplainType", item.targetExplainType());
+                        rowItem.put("fullScanRegression", item.fullScanRegression());
+                    }
+                    items.add(rowItem);
+                }
                 if (item.error()) {
                     errorCount++;
-                    Map<String, Object> err = new LinkedHashMap<>();
-                    err.put("index", item.index());
-                    err.put("sql", truncate(item.sql(), 300));
-                    err.put("error", item.errorMessage());
-                    errors.add(err);
+                    if (errors.size() < 200) {
+                        Map<String, Object> err = new LinkedHashMap<>();
+                        err.put("index", item.index());
+                        err.put("sql", truncate(item.sql(), 300));
+                        err.put("error", item.errorMessage());
+                        errors.add(err);
+                    }
                 }
                 if (item.diff()) {
                     diffCount++;
-                    Map<String, Object> df = new LinkedHashMap<>();
-                    df.put("index", item.index());
-                    df.put("sql", truncate(item.sql(), 300));
-                    df.put("sourceRows", item.sourceRows());
-                    df.put("targetRows", item.targetRows());
-                    df.put("sourceChecksum", item.sourceHash());
-                    df.put("targetChecksum", item.targetHash());
-                    diffs.add(df);
+                    if (diffs.size() < 200) {
+                        Map<String, Object> df = new LinkedHashMap<>();
+                        df.put("index", item.index());
+                        df.put("sql", truncate(item.sql(), 300));
+                        df.put("sourceRows", item.sourceRows());
+                        df.put("targetRows", item.targetRows());
+                        df.put("sourceChecksum", item.sourceHash());
+                        df.put("targetChecksum", item.targetHash());
+                        diffs.add(df);
+                    }
                 }
                 if (!item.error() && item.targetMs() > Math.max(5L, (long) (item.sourceMs() * 1.5d))) {
-                    Map<String, Object> reg = new LinkedHashMap<>();
-                    reg.put("index", item.index());
-                    reg.put("sql", truncate(item.sql(), 300));
-                    reg.put("sourceMs", item.sourceMs());
-                    reg.put("targetMs", item.targetMs());
-                    reg.put("deltaMs", item.targetMs() - item.sourceMs());
-                    regressions.add(reg);
+                    if (regressions.size() < 200) {
+                        Map<String, Object> reg = new LinkedHashMap<>();
+                        reg.put("index", item.index());
+                        reg.put("sql", truncate(item.sql(), 300));
+                        reg.put("sourceMs", item.sourceMs());
+                        reg.put("targetMs", item.targetMs());
+                        reg.put("deltaMs", item.targetMs() - item.sourceMs());
+                        regressions.add(reg);
+                    }
+                }
+                if (item.fullScanRegression()) {
+                    Map<String, Object> exReg = new LinkedHashMap<>();
+                    exReg.put("index", item.index());
+                    exReg.put("sql", truncate(item.sql(), 300));
+                    exReg.put("sourceAccessType", item.sourceExplainType());
+                    exReg.put("targetAccessType", item.targetExplainType());
+                    exReg.put("warning", "执行计划发生全表扫描退化：" + item.sourceExplainType() + " -> " + item.targetExplainType());
+                    explainRegressions.add(exReg);
                 }
             }
 
@@ -1402,10 +2284,13 @@ public class UltimatePlatformService {
             Map<String, Object> report = new LinkedHashMap<>();
             report.put("speedMultiplier", speed);
             report.put("concurrency", concurrency);
+            report.put("pacedByTimestamp", paceByTimestamp);
+            report.put("totalPacedWaitMs", totalPacedWaitMs.get());
             report.put("totalQueries", capturedQueries.size());
             report.put("errorCount", errorCount);
             report.put("resultDiffCount", diffCount);
             report.put("regressionCount", regressions.size());
+            report.put("explainRegressionCount", explainRegressions.size());
             report.put("p50SourceMs", p50Src);
             report.put("p50TargetMs", p50Tgt);
             report.put("p95SourceMs", p95Src);
@@ -1417,6 +2302,7 @@ public class UltimatePlatformService {
             report.put("errors", errors);
             report.put("diffs", diffs);
             report.put("regressions", regressions);
+            report.put("explainRegressions", explainRegressions);
 
             job.setErrorCount(errorCount);
             job.setResultDiffCount(diffCount);
@@ -1427,21 +2313,124 @@ public class UltimatePlatformService {
             job.setFinishedAt(nowDate());
             replayJobMapper.updateById(job);
 
+            Map<String, Object> prog = asyncReplayProgress.get(job.getId());
+            if (prog != null) {
+                prog.put("status", "COMPLETED");
+                prog.put("completedQueries", capturedQueries.size());
+                prog.put("percent", 100);
+                prog.put("finishedAt", clock.millis());
+            }
+
             Map<String, Object> out = toReplayJobView(job);
             out.put("report", report);
+            out.put("explainRegressionCount", explainRegressions.size());
+            out.put("totalPacedWaitMs", totalPacedWaitMs.get());
             return out;
         } catch (BusinessException be) {
             job.setStatus("FAILED");
             job.setFinishedAt(nowDate());
             replayJobMapper.updateById(job);
+            Map<String, Object> prog = asyncReplayProgress.get(job.getId());
+            if (prog != null) prog.put("status", "FAILED");
             throw be;
         } catch (Exception ex) {
             job.setStatus("FAILED");
             job.setFinishedAt(nowDate());
             replayJobMapper.updateById(job);
+            Map<String, Object> prog = asyncReplayProgress.get(job.getId());
+            if (prog != null) prog.put("status", "FAILED");
             throw new BusinessException("B0500", "影子流量回放执行失败：" + SqlQueryService.sanitizeDbError(ex));
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    public static long computePacedDelayMs(long interArrivalMs, int speedMultiplier, long maxSingleGapMs) {
+        if (interArrivalMs <= 0L) return 0L;
+        int mult = Math.max(1, speedMultiplier);
+        long scaled = interArrivalMs / mult;
+        return maxSingleGapMs > 0L ? Math.min(scaled, maxSingleGapMs) : scaled;
+    }
+
+    public static String extractExplainAccessType(String dbType, List<Map<String, Object>> explainRows) {
+        if (explainRows == null || explainRows.isEmpty()) return "UNKNOWN";
+        String type = dbType != null ? dbType.toLowerCase(Locale.ROOT) : "mysql";
+        boolean sawFullScan = false;
+        String bestObserved = "UNKNOWN";
+
+        for (Map<String, Object> row : explainRows) {
+            if (row == null) continue;
+            if ("postgresql".equals(type) || "postgres".equals(type) || "opengauss".equals(type) || "kingbase".equals(type)) {
+                for (Object val : row.values()) {
+                    if (val == null) continue;
+                    String line = String.valueOf(val);
+                    if (line.contains("Seq Scan")) {
+                        sawFullScan = true;
+                        bestObserved = "Seq Scan";
+                    } else if (!sawFullScan && (line.contains("Index Only Scan") || line.contains("Index Scan") || line.contains("Bitmap Index Scan"))) {
+                        bestObserved = line.contains("Index Only Scan") ? "Index Only Scan"
+                                : (line.contains("Bitmap Index Scan") ? "Bitmap Index Scan" : "Index Scan");
+                    }
+                }
+            } else {
+                Object accessObj = getRowValueIgnoreCase(row, "type");
+                if (accessObj != null) {
+                    String acc = String.valueOf(accessObj).trim();
+                    if ("ALL".equalsIgnoreCase(acc)) {
+                        sawFullScan = true;
+                        bestObserved = "ALL";
+                    } else if (!sawFullScan && !acc.isEmpty()) {
+                        bestObserved = acc;
+                    }
+                }
+                for (Object val : row.values()) {
+                    if (val != null && String.valueOf(val).toUpperCase(Locale.ROOT).contains("TABLE ACCESS FULL")) {
+                        sawFullScan = true;
+                        bestObserved = "TABLE ACCESS FULL";
+                    }
+                }
+            }
+        }
+        return bestObserved;
+    }
+
+    public static boolean isFullScanRegression(String sourceAccessType, String targetAccessType) {
+        if (sourceAccessType == null || targetAccessType == null) return false;
+        if ("UNKNOWN".equalsIgnoreCase(sourceAccessType) || "UNKNOWN".equalsIgnoreCase(targetAccessType)) return false;
+        boolean srcFull = isFullTableScanAccess(sourceAccessType);
+        boolean tgtFull = isFullTableScanAccess(targetAccessType);
+        return !srcFull && tgtFull;
+    }
+
+    private static boolean isFullTableScanAccess(String accessType) {
+        String up = accessType.trim().toUpperCase(Locale.ROOT);
+        return "ALL".equals(up) || up.contains("SEQ SCAN") || up.contains("TABLE ACCESS FULL") || up.contains("FULL_SCAN");
+    }
+
+    private String probeExplainAccessTypeSafe(DbInstance inst, String dbType, String dbName, String sql, int timeoutSec) {
+        String clean = SqlQueryService.stripLeadingComments(sql.trim());
+        if (clean.toUpperCase(Locale.ROOT).startsWith("EXPLAIN")) return "UNKNOWN";
+        try (Connection conn = openReadPreferredConnection(inst, dbType, dbName, Math.min(timeoutSec, 5));
+             Statement st = conn.createStatement()) {
+            st.setQueryTimeout(Math.min(timeoutSec, 5));
+            st.setMaxRows(50);
+            try (ResultSet rs = st.executeQuery("EXPLAIN " + clean)) {
+                ResultSetMetaData md = rs.getMetaData();
+                int cc = md.getColumnCount();
+                List<Map<String, Object>> rows = new ArrayList<>();
+                while (rs.next()) {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    for (int i = 1; i <= cc; i++) {
+                        String lbl = md.getColumnLabel(i);
+                        if (lbl == null || lbl.isBlank()) lbl = md.getColumnName(i);
+                        row.put(lbl != null ? lbl : ("c" + i), rs.getObject(i));
+                    }
+                    rows.add(row);
+                }
+                return extractExplainAccessType(dbType, rows);
+            }
+        } catch (Exception ignored) {
+            return "UNKNOWN";
         }
     }
 
@@ -1458,7 +2447,8 @@ public class UltimatePlatformService {
     private record ReplayItemOutcome(
             int index, String sql, long sourceMs, long targetMs,
             int sourceRows, int targetRows, String sourceHash, String targetHash,
-            boolean diff, boolean error, String errorMessage) {
+            boolean diff, boolean error, String errorMessage,
+            String sourceExplainType, String targetExplainType, boolean fullScanRegression) {
     }
 
     // =========================================================================
@@ -1531,15 +2521,56 @@ public class UltimatePlatformService {
         int tablesCloned = 0;
         int seedRowsInserted = 0;
         int maskedColumnsCount = 0;
+        int maxTables = parseInt(req.get("maxTables")) != null
+                ? Math.max(1, Math.min(parseInt(req.get("maxTables")), MAX_BRANCH_TABLES))
+                : MAX_BRANCH_TABLES;
+        List<String> topologicalOrder = new ArrayList<>();
+        List<Map<String, Object>> deferredCyclicFkViews = new ArrayList<>();
+        int fkEdgeCount = 0;
 
         List<DataMaskingRule> activeRules = dataMaskingRuleService != null
                 ? dataMaskingRuleService.listActiveRulesForInstance(parentInstanceId)
                 : Collections.emptyList();
 
         try (Connection parentConn = openInstanceConnection(parentInst, dbType, parentDbName, 30)) {
-            List<SchemaModel.Table> parentTables = SchemaLoader.load(parentConn, dbType, parentDbName, 200);
-            SchemaDiff allTablesAsNew = SchemaDiffer.compare(parentTables, Collections.emptyList());
+            List<SchemaModel.Table> parentTables = SchemaLoader.load(parentConn, dbType, parentDbName, maxTables);
+
+            // 发现物理外键并执行 Kahn 拓扑排序（父表优先于子表，循环外键延迟至建表后 ALTER TABLE 添加）
+            List<NextGenGovernanceService.FkEdge> fkEdges = discoverBranchForeignKeys(parentConn, dialect, parentDbName, parentTables);
+            fkEdgeCount = fkEdges.size();
+            List<String> tableNames = parentTables.stream().map(SchemaModel.Table::name).toList();
+            NextGenGovernanceService.TopologicalSortResult topo =
+                    NextGenGovernanceService.kahnTopologicalSortTables(tableNames, fkEdges);
+            topologicalOrder.addAll(topo.order());
+
+            Map<String, SchemaModel.Table> tableByLower = new LinkedHashMap<>();
+            for (SchemaModel.Table t : parentTables) {
+                tableByLower.put(t.name().toLowerCase(Locale.ROOT), t);
+            }
+            List<SchemaModel.Table> orderedTables = new ArrayList<>(parentTables.size());
+            for (String tName : topo.order()) {
+                SchemaModel.Table found = tableByLower.get(tName.toLowerCase(Locale.ROOT));
+                if (found != null) orderedTables.add(found);
+            }
+
+            Set<String> cyclicChildTables = new HashSet<>();
+            for (NextGenGovernanceService.FkEdge cyc : topo.deferredCyclicFks()) {
+                cyclicChildTables.add(cyc.childTable().toLowerCase(Locale.ROOT));
+                deferredCyclicFkViews.add(Map.of(
+                        "childTable", cyc.childTable(),
+                        "childColumn", cyc.childColumn(),
+                        "parentTable", cyc.parentTable(),
+                        "parentColumn", cyc.parentColumn(),
+                        "fkName", cyc.fkName()
+                ));
+            }
+
+            SchemaDiff allTablesAsNew = SchemaDiffer.compare(orderedTables, Collections.emptyList());
             List<SyncDdlGenerator.TableDdl> createDdls = SyncDdlGenerator.generate(allTablesAsNew, dialect, false);
+            Map<String, SyncDdlGenerator.TableDdl> ddlByLower = new LinkedHashMap<>();
+            for (SyncDdlGenerator.TableDdl td : createDdls) {
+                ddlByLower.put(td.table().toLowerCase(Locale.ROOT), td);
+            }
 
             // 1. 创建隔离分支 Schema / Database
             try (Statement st = parentConn.createStatement()) {
@@ -1551,7 +2582,7 @@ public class UltimatePlatformService {
                 }
             }
 
-            // 2. 在新分支 Schema 内重放主干建表 DDL
+            // 2. 按外键拓扑序在分支 Schema 内重建主干表结构（循环 FK 延迟至全表创建后通过 ALTER TABLE 追加）
             try (Connection branchConn = openInstanceConnection(parentInst, dbType, branchSchemaName, 30)) {
                 try (Statement st = branchConn.createStatement()) {
                     st.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
@@ -1561,47 +2592,131 @@ public class UltimatePlatformService {
                         } catch (Exception ignored) {
                         }
                     }
-                    for (SyncDdlGenerator.TableDdl tddl : createDdls) {
+                    for (SchemaModel.Table tbl : orderedTables) {
+                        SyncDdlGenerator.TableDdl tddl = ddlByLower.get(tbl.name().toLowerCase(Locale.ROOT));
+                        if (tddl == null) continue;
+                        boolean stripCyclicFk = cyclicChildTables.contains(tbl.name().toLowerCase(Locale.ROOT));
                         for (String ddlStmt : tddl.statements()) {
                             String trimmedDdl = ddlStmt.trim();
                             if (!trimmedDdl.isEmpty() && !trimmedDdl.startsWith("--")) {
+                                if (stripCyclicFk) {
+                                    trimmedDdl = stripInlineForeignKeysFromCreateDdl(trimmedDdl);
+                                }
                                 st.execute(trimmedDdl);
                             }
                         }
                         tablesCloned++;
                     }
+                    // 对循环外键在全部表创建完成后通过 ALTER TABLE 补建约束
+                    for (NextGenGovernanceService.FkEdge cyc : topo.deferredCyclicFks()) {
+                        String alterFk = "ALTER TABLE " + dialect.quoteIdentifier(cyc.childTable())
+                                + " ADD CONSTRAINT " + dialect.quoteIdentifier(cyc.fkName())
+                                + " FOREIGN KEY (" + dialect.quoteIdentifier(cyc.childColumn()) + ")"
+                                + " REFERENCES " + dialect.quoteIdentifier(cyc.parentTable())
+                                + " (" + dialect.quoteIdentifier(cyc.parentColumn()) + ")";
+                        try {
+                            st.execute(alterFk);
+                        } catch (Exception ex) {
+                            log.debug("[SandboxBranch] 延迟添加循环外键 {} 跳过: {}", cyc.fkName(), ex.getMessage());
+                        }
+                    }
                 }
 
-                // 3. 可选脱敏样本种子数据拷贝（强制脱敏，绝不向分支拷贝原始高敏 PII）
+                // 3. 拓扑序脱敏样本种子数据拷贝（保持父子表参照完整性，FK 敏感列使用确定性 HMAC 一致脱敏）
                 if ("MASKED_SAMPLE".equals(seedMode)) {
-                    for (SchemaModel.Table tbl : parentTables) {
+                    Map<String, List<NextGenGovernanceService.FkEdge>> incomingFksByChild = new HashMap<>();
+                    Set<String> fkParticipatingTableCols = new HashSet<>();
+                    for (NextGenGovernanceService.FkEdge fk : fkEdges) {
+                        incomingFksByChild.computeIfAbsent(fk.childTable().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(fk);
+                        fkParticipatingTableCols.add((fk.parentTable() + "." + fk.parentColumn()).toLowerCase(Locale.ROOT));
+                        fkParticipatingTableCols.add((fk.childTable() + "." + fk.childColumn()).toLowerCase(Locale.ROOT));
+                    }
+                    Map<String, Map<String, Set<Object>>> copiedKeysByTableCol = new HashMap<>();
+                    String branchHmacSecret = "pacer_branch:" + currentTenant(user) + ":" + parentInstanceId + ":" + branchSchemaName;
+
+                    for (SchemaModel.Table tbl : orderedTables) {
                         if (tbl.columns().isEmpty()) continue;
                         List<String> colNames = tbl.columns().stream().map(SchemaModel.Column::name).toList();
                         Map<String, DataMaskingRule> ruleByCol = indexMaskRulesForTable(activeRules, parentDbName, tbl.name());
 
-                        String selectSeed = buildSelectWithLimit(dialect, tbl.name(), colNames, null, colNames.get(0), sampleRowsLimit);
+                        // 若为子表且父表已有采样主键，按父表已采样键集合过滤拉取以保证外键参照完整
+                        List<NextGenGovernanceService.FkEdge> childFks = incomingFksByChild.getOrDefault(
+                                tbl.name().toLowerCase(Locale.ROOT), Collections.emptyList());
+                        List<Object> filterBindValues = null;
+                        String filterCol = null;
+                        for (NextGenGovernanceService.FkEdge fk : childFks) {
+                            Set<Object> parentVals = copiedKeysByTableCol
+                                    .getOrDefault(fk.parentTable().toLowerCase(Locale.ROOT), Collections.emptyMap())
+                                    .get(fk.parentColumn().toLowerCase(Locale.ROOT));
+                            if (parentVals != null && !parentVals.isEmpty()) {
+                                filterCol = fk.childColumn();
+                                filterBindValues = new ArrayList<>(parentVals);
+                                if (filterBindValues.size() > 200) {
+                                    filterBindValues = filterBindValues.subList(0, 200);
+                                }
+                                break;
+                            }
+                        }
+
+                        String selectSeed;
+                        if (filterCol != null && filterBindValues != null && !filterBindValues.isEmpty()) {
+                            String placeholders = String.join(", ", Collections.nCopies(filterBindValues.size(), "?"));
+                            StringBuilder sb = new StringBuilder("SELECT ");
+                            for (int i = 0; i < colNames.size(); i++) {
+                                if (i > 0) sb.append(", ");
+                                sb.append(dialect.quoteIdentifier(colNames.get(i)));
+                            }
+                            sb.append(" FROM ").append(dialect.quoteIdentifier(tbl.name()))
+                                    .append(" WHERE ").append(dialect.quoteIdentifier(filterCol))
+                                    .append(" IN (").append(placeholders).append(")");
+                            if (dialect == SqlDialect.ORACLE) {
+                                sb.append(" FETCH FIRST ").append(sampleRowsLimit).append(" ROWS ONLY");
+                            } else {
+                                sb.append(" LIMIT ").append(sampleRowsLimit);
+                            }
+                            selectSeed = sb.toString();
+                        } else {
+                            selectSeed = buildSelectWithLimit(dialect, tbl.name(), colNames, null, colNames.get(0), sampleRowsLimit);
+                        }
+
                         List<List<Object>> maskedRows = new ArrayList<>();
                         Set<String> tableMaskedCols = new HashSet<>();
+                        Map<String, Set<Object>> currentTableKeyTracker = copiedKeysByTableCol
+                                .computeIfAbsent(tbl.name().toLowerCase(Locale.ROOT), k -> new HashMap<>());
 
                         try (PreparedStatement ps = parentConn.prepareStatement(selectSeed)) {
                             ps.setQueryTimeout(DEFAULT_TIMEOUT_SEC);
                             ps.setMaxRows(sampleRowsLimit);
+                            if (filterBindValues != null) {
+                                for (int i = 0; i < filterBindValues.size(); i++) {
+                                    ps.setObject(i + 1, filterBindValues.get(i));
+                                }
+                            }
                             try (ResultSet rs = ps.executeQuery()) {
                                 while (rs.next()) {
                                     List<Object> rowVals = new ArrayList<>(colNames.size());
                                     for (int i = 0; i < colNames.size(); i++) {
                                         String col = colNames.get(i);
                                         Object val = rs.getObject(i + 1);
+                                        String tcLower = (tbl.name() + "." + col).toLowerCase(Locale.ROOT);
+                                        if (val != null && fkParticipatingTableCols.contains(tcLower)) {
+                                            currentTableKeyTracker.computeIfAbsent(col.toLowerCase(Locale.ROOT), k -> new LinkedHashSet<>()).add(val);
+                                        }
                                         if (val != null) {
                                             DataMaskingRule rule = ruleByCol.get(col.toLowerCase(Locale.ROOT));
+                                            boolean isFkCol = fkParticipatingTableCols.contains(tcLower);
                                             if (rule != null) {
-                                                val = maskingEngine.mask(String.valueOf(val), rule.getRuleType(),
+                                                val = isFkCol
+                                                        ? NextGenGovernanceService.deterministicHmacMask(val, rule.getRuleType(), branchHmacSecret, "branch_fk")
+                                                        : maskingEngine.mask(String.valueOf(val), rule.getRuleType(),
                                                         rule.getCustomRegex(), rule.getCustomReplacement());
                                                 tableMaskedCols.add(col);
                                             } else {
                                                 String heuristic = inferHeuristicMaskRule(col);
                                                 if (heuristic != null) {
-                                                    val = maskingEngine.mask(String.valueOf(val), heuristic, null, null);
+                                                    val = isFkCol
+                                                            ? NextGenGovernanceService.deterministicHmacMask(val, heuristic, branchHmacSecret, "branch_fk")
+                                                            : maskingEngine.mask(String.valueOf(val), heuristic, null, null);
                                                     tableMaskedCols.add(col);
                                                 }
                                             }
@@ -1659,7 +2774,50 @@ public class UltimatePlatformService {
         out.put("tablesCloned", tablesCloned);
         out.put("seedRowsInserted", seedRowsInserted);
         out.put("maskedColumnsCount", maskedColumnsCount);
+        out.put("topologicalOrder", topologicalOrder);
+        out.put("fkEdgeCount", fkEdgeCount);
+        out.put("deferredCyclicFks", deferredCyclicFkViews);
         return out;
+    }
+
+    private List<NextGenGovernanceService.FkEdge> discoverBranchForeignKeys(
+            Connection parentConn, SqlDialect dialect, String parentDbName, List<SchemaModel.Table> tables) {
+        List<NextGenGovernanceService.FkEdge> edges = new ArrayList<>();
+        try {
+            DatabaseMetaData md = parentConn.getMetaData();
+            if (md == null) return edges;
+            String catalog = (dialect == SqlDialect.MYSQL) ? parentDbName : parentConn.getCatalog();
+            String schema = (dialect == SqlDialect.MYSQL) ? null : parentDbName;
+            Set<String> seen = new HashSet<>();
+            for (SchemaModel.Table tbl : tables) {
+                try (ResultSet rs = md.getImportedKeys(catalog, schema, tbl.name())) {
+                    while (rs != null && rs.next()) {
+                        String pkTbl = rs.getString("PKTABLE_NAME");
+                        String pkCol = rs.getString("PKCOLUMN_NAME");
+                        String fkCol = rs.getString("FKCOLUMN_NAME");
+                        String fkName = nz(rs.getString("FK_NAME"));
+                        if (isValidIdentifier(pkTbl) && isValidIdentifier(pkCol) && isValidIdentifier(fkCol)) {
+                            String key = (pkTbl + "." + pkCol + "->" + tbl.name() + "." + fkCol).toLowerCase(Locale.ROOT);
+                            if (seen.add(key)) {
+                                edges.add(new NextGenGovernanceService.FkEdge(
+                                        pkTbl, pkCol, tbl.name(), fkCol,
+                                        fkName.isEmpty() ? ("fk_" + tbl.name() + "_" + fkCol) : fkName));
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return edges;
+    }
+
+    public static String stripInlineForeignKeysFromCreateDdl(String createDdl) {
+        if (createDdl == null || createDdl.isBlank()) return "";
+        String cleaned = INLINE_FK_CLAUSE_PATTERN.matcher(createDdl).replaceAll("");
+        cleaned = cleaned.replaceAll(",\\s*\\)", "\n)");
+        return cleaned;
     }
 
     public Map<String, Object> diffAndCreateMergeTicket(SysUser user, Long id, Map<String, Object> opts) {
@@ -2783,27 +3941,25 @@ public class UltimatePlatformService {
         if (dbName.isEmpty() && targetCell != null) {
             dbName = str(targetCell.get("dbName"));
         }
-        if (instanceId == null) {
-            throw new BusinessException("A0400", "请为该 SQL 单元格指定目标数据库实例");
-        }
-        dbName = requireSafeDbName(dbName, "目标数据库");
 
-        DbInstance inst = dbInstanceService.requireInstanceAccess(instanceId, user);
-        String dbType = JdbcUrlSecurityValidator.validateDbType(inst.getDbType());
-        SqlDialect dialect = SqlDialect.of(dbType);
-
-        // 收集上游单元格快照（兼容 snapshot 与 result 字段，以及显式 alias 与 cell_N 序号）
+        // 收集上游单元格快照与来源实例元数据（兼容 snapshot 与 result 字段，以及显式 alias 与 cell_N 序号）
         Map<String, Map<String, Object>> upstreamMap = new LinkedHashMap<>();
+        Map<String, Long> upstreamInstanceMap = new LinkedHashMap<>();
         for (int i = 0; i < cells.size(); i++) {
             Map<String, Object> c = cells.get(i);
             Object snap = c.get("snapshot") != null ? c.get("snapshot") : c.get("result");
+            Long cellInstId = parseLong(c.get("instanceId"));
             if (snap instanceof Map<?, ?> sm) {
                 Map<String, Object> copy = new LinkedHashMap<>();
                 sm.forEach((k, v) -> copy.put(String.valueOf(k), v));
-                upstreamMap.put("cell_" + (i + 1), copy);
+                if (cellInstId == null) cellInstId = parseLong(copy.get("instanceId"));
+                String key = "cell_" + (i + 1);
+                upstreamMap.put(key, copy);
+                if (cellInstId != null) upstreamInstanceMap.put(key, cellInstId);
                 String alias = str(c.get("alias"));
                 if (!alias.isEmpty()) {
                     upstreamMap.put(alias, copy);
+                    if (cellInstId != null) upstreamInstanceMap.put(alias, cellInstId);
                 }
             }
         }
@@ -2812,10 +3968,184 @@ public class UltimatePlatformService {
                 if (v instanceof Map<?, ?> vm) {
                     Map<String, Object> copy = new LinkedHashMap<>();
                     vm.forEach((mk, mv) -> copy.put(String.valueOf(mk), mv));
-                    upstreamMap.put(String.valueOf(k), copy);
+                    String key = String.valueOf(k);
+                    upstreamMap.put(key, copy);
+                    Long uInst = parseLong(copy.get("instanceId"));
+                    if (uInst != null) upstreamInstanceMap.put(key, uInst);
                 }
             });
         }
+
+        // 探测 SQL 引用的上游 $cell_N，判断是否需要触发跨实例 / 大数据集（最高 50,000 行）内存联邦执行引擎
+        LinkedHashSet<String> referencedCells = new LinkedHashSet<>();
+        Matcher cellMatcher = CELL_REF_PATTERN.matcher(rawSql);
+        while (cellMatcher.find()) {
+            referencedCells.add("cell_" + cellMatcher.group(1));
+        }
+
+        boolean crossInstance = false;
+        boolean exceedsInlineCteCap = false;
+        int totalUpstreamRows = 0;
+        for (String refKey : referencedCells) {
+            Map<String, Object> up = upstreamMap.get(refKey);
+            if (up != null) {
+                Long upInst = upstreamInstanceMap.get(refKey);
+                if (upInst != null && instanceId != null && !upInst.equals(instanceId)) {
+                    crossInstance = true;
+                }
+                if (up.get("rows") instanceof List<?> rList) {
+                    totalUpstreamRows += Math.min(rList.size(), MAX_NOTEBOOK_FEDERATED_ROWS);
+                    if (rList.size() > MAX_UPSTREAM_CTE_ROWS) {
+                        exceedsInlineCteCap = true;
+                    }
+                }
+            }
+        }
+        boolean forceFederated = "FEDERATED".equalsIgnoreCase(str(req.get("executionMode")))
+                || Boolean.TRUE.equals(parseBool(req.get("useFederatedEngine")))
+                || (instanceId == null && !referencedCells.isEmpty());
+
+        if (!referencedCells.isEmpty() && (crossInstance || exceedsInlineCteCap || forceFederated)) {
+            long fedStartMs = clock.millis();
+            DbInstance targetInst = null;
+            String targetDbType = "mysql";
+            if (instanceId != null) {
+                targetInst = dbInstanceService.requireInstanceAccess(instanceId, user);
+                targetDbType = JdbcUrlSecurityValidator.validateDbType(targetInst.getDbType());
+                if (!dbName.isEmpty()) dbName = requireSafeDbName(dbName, "目标数据库");
+            }
+
+            Map<String, EnterprisePowerOpsService.InMemoryTable> memTables = new LinkedHashMap<>();
+            Map<String, String> mergedMaskedCols = new LinkedHashMap<>();
+            String rewrittenFedSql = rawSql.trim();
+            int materializedRows = 0;
+
+            for (String refKey : referencedCells) {
+                Map<String, Object> up = upstreamMap.get(refKey);
+                if (up == null) {
+                    throw new BusinessException("A0400", "上游单元格 $" + refKey + " 尚未运行，请先执行上游单元格后再运行当前块");
+                }
+                List<String> cols = extractStringList(up.get("columns"));
+                List<Map<String, Object>> matRows = new ArrayList<>();
+                if (up.get("rows") instanceof List<?> rawRows) {
+                    int cap = Math.min(rawRows.size(), MAX_NOTEBOOK_FEDERATED_ROWS);
+                    for (int i = 0; i < cap; i++) {
+                        Object item = rawRows.get(i);
+                        if (item instanceof Map<?, ?> m) {
+                            Map<String, Object> copy = new LinkedHashMap<>();
+                            m.forEach((k, v) -> copy.put(String.valueOf(k), coerceNotebookCellValue(v)));
+                            matRows.add(copy);
+                        }
+                    }
+                }
+                if (cols.isEmpty() && !matRows.isEmpty()) {
+                    cols = new ArrayList<>(matRows.get(0).keySet());
+                }
+                if (cols.isEmpty()) {
+                    throw new BusinessException("A0400", "上游单元格 $" + refKey + " 缺少可用列结构");
+                }
+                if (up.get("maskedColumns") instanceof Map<?, ?> mc) {
+                    mc.forEach((mk, mv) -> mergedMaskedCols.put(refKey + "." + mk, String.valueOf(mv)));
+                }
+                String tableAlias = "_pacer_" + refKey;
+                memTables.put(tableAlias, new EnterprisePowerOpsService.InMemoryTable(tableAlias, cols, matRows));
+                materializedRows += matRows.size();
+                rewrittenFedSql = rewrittenFedSql.replaceAll("\\$" + Pattern.quote(refKey) + "\\b", tableAlias);
+            }
+
+            // 若当前 SQL 同时 JOIN 了目标实例的真实物理表，自动安全拉取脱敏后的物理表至内存参与联邦计算
+            if (targetInst != null && !dbName.isEmpty()) {
+                Set<String> refTables = DataAssetService.extractReferencedTablesFromSql(rewrittenFedSql, targetDbType);
+                SqlDialect targetDialect = SqlDialect.of(targetDbType);
+                for (String physTable : refTables) {
+                    String lower = physTable.toLowerCase(Locale.ROOT);
+                    if (lower.startsWith("_pacer_cell_") || memTables.containsKey(lower)) continue;
+                    validateSafeIdentifier(physTable, "联邦关联物理表");
+                    String pullSql = "SELECT * FROM " + targetDialect.quoteIdentifier(physTable);
+                    MaskedQueryExecution pulled = executeMaskedReadOnlySafe(
+                            targetInst, targetDbType, dbName, pullSql, DEFAULT_TIMEOUT_SEC,
+                            MAX_NOTEBOOK_FEDERATED_ROWS, user, true);
+                    if (pulled.success()) {
+                        List<Map<String, Object>> coerced = new ArrayList<>(pulled.rows().size());
+                        for (Map<String, Object> r : pulled.rows()) {
+                            Map<String, Object> nr = new LinkedHashMap<>(r.size() * 2);
+                            r.forEach((k, v) -> nr.put(k, coerceNotebookCellValue(v)));
+                            coerced.add(nr);
+                        }
+                        memTables.put(lower, new EnterprisePowerOpsService.InMemoryTable(lower, pulled.columns(), coerced));
+                        materializedRows += coerced.size();
+                        pulled.maskedColumns().forEach((mk, mv) -> mergedMaskedCols.put(physTable + "." + mk, mv));
+                    }
+                }
+            }
+
+            int resultLimit = parseInt(req.get("limit")) != null
+                    ? Math.min(Math.max(1, parseInt(req.get("limit"))), EnterprisePowerOpsService.MAX_FEDERATED_SOURCE_ROWS)
+                    : 500;
+            Map<String, Object> fedRes = EnterprisePowerOpsService.executeInMemoryFederatedSql(memTables, rewrittenFedSql, resultLimit);
+            List<String> outCols = extractStringList(fedRes.get("columns"));
+            List<Map<String, Object>> outRows = new ArrayList<>();
+            if (fedRes.get("rows") instanceof List<?> rr) {
+                for (Object o : rr) {
+                    if (o instanceof Map<?, ?> rm) {
+                        Map<String, Object> copy = new LinkedHashMap<>();
+                        rm.forEach((k, v) -> copy.put(String.valueOf(k), v));
+                        outRows.add(copy);
+                    }
+                }
+            }
+
+            long durationMs = Math.max(1L, clock.millis() - fedStartMs);
+            String chartType = targetCell != null && !str(targetCell.get("chartType")).isEmpty()
+                    ? normalizeChartType(str(targetCell.get("chartType")))
+                    : normalizeChartType(str(req.get("chartType")));
+            Map<String, Object> chartSeries = buildChartSeries(outCols, outRows, chartType);
+
+            boolean saveSnapshot = !Boolean.FALSE.equals(parseBool(req.get("saveSnapshot")));
+            if (saveSnapshot && targetCell != null) {
+                Map<String, Object> snapshot = new LinkedHashMap<>();
+                snapshot.put("instanceId", instanceId);
+                snapshot.put("executionMode", "FEDERATED_IN_MEMORY");
+                snapshot.put("columns", outCols);
+                snapshot.put("rows", outRows.size() > 100 ? outRows.subList(0, 100) : outRows);
+                snapshot.put("maskedColumns", mergedMaskedCols);
+                snapshot.put("totalRows", outRows.size());
+                snapshot.put("federatedInputRows", materializedRows);
+                snapshot.put("durationMs", durationMs);
+                snapshot.put("executedAt", nowDate().getTime());
+                targetCell.put("snapshot", snapshot);
+                targetCell.put("result", snapshot);
+                doc.setCellsJson(toJson(cells));
+                doc.setUpdatedAt(nowDate());
+                notebookMapper.updateById(doc);
+            }
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("notebookId", doc.getId());
+            out.put("cellId", cellId);
+            out.put("executionMode", "FEDERATED_IN_MEMORY");
+            out.put("crossInstance", crossInstance);
+            out.put("federatedInputRows", materializedRows);
+            out.put("maxFederatedRowsCap", MAX_NOTEBOOK_FEDERATED_ROWS);
+            out.put("resolvedSql", rewrittenFedSql);
+            out.put("referencedCells", new ArrayList<>(referencedCells));
+            out.put("columns", outCols);
+            out.put("rows", outRows);
+            out.put("maskedColumns", mergedMaskedCols);
+            out.put("totalRows", outRows.size());
+            out.put("durationMs", durationMs);
+            out.put("chartSeries", chartSeries);
+            return out;
+        }
+
+        if (instanceId == null) {
+            throw new BusinessException("A0400", "请为该 SQL 单元格指定目标数据库实例");
+        }
+        dbName = requireSafeDbName(dbName, "目标数据库");
+
+        DbInstance inst = dbInstanceService.requireInstanceAccess(instanceId, user);
+        String dbType = JdbcUrlSecurityValidator.validateDbType(inst.getDbType());
+        SqlDialect dialect = SqlDialect.of(dbType);
 
         ResolvedNotebookSql resolved = resolveNotebookUpstreamRefs(rawSql, upstreamMap, dialect);
         SqlQueryService.validateReadOnlySql(resolved.rewrittenSql(), false, dbType);
@@ -2838,6 +4168,8 @@ public class UltimatePlatformService {
         boolean saveSnapshot = !Boolean.FALSE.equals(parseBool(req.get("saveSnapshot")));
         if (saveSnapshot && targetCell != null) {
             Map<String, Object> snapshot = new LinkedHashMap<>();
+            snapshot.put("instanceId", instanceId);
+            snapshot.put("executionMode", "INLINE_CTE");
             snapshot.put("columns", exec.columns());
             snapshot.put("rows", exec.rows().size() > 100 ? exec.rows().subList(0, 100) : exec.rows());
             snapshot.put("maskedColumns", exec.maskedColumns());
@@ -2854,6 +4186,8 @@ public class UltimatePlatformService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("notebookId", doc.getId());
         out.put("cellId", cellId);
+        out.put("executionMode", "INLINE_CTE");
+        out.put("crossInstance", false);
         out.put("resolvedSql", resolved.rewrittenSql());
         out.put("referencedCells", resolved.referencedCells());
         out.put("columns", exec.columns());
@@ -2863,6 +4197,20 @@ public class UltimatePlatformService {
         out.put("durationMs", exec.durationMs());
         out.put("chartSeries", chartSeries);
         return out;
+    }
+
+    private static Object coerceNotebookCellValue(Object v) {
+        if (v == null || "NULL".equals(v)) return null;
+        if (v instanceof Number || v instanceof Boolean) return v;
+        String s = String.valueOf(v).trim();
+        if (NUMBER_LITERAL_PATTERN.matcher(s).matches() && s.length() <= 18) {
+            try {
+                if (s.contains(".")) return new BigDecimal(s);
+                return Long.parseLong(s);
+            } catch (Exception ignored) {
+            }
+        }
+        return v;
     }
 
     public String exportNotebookHtml(SysUser user, Long id) {
@@ -4091,6 +5439,7 @@ public class UltimatePlatformService {
         m.put("dbName", e.getDbName());
         m.put("versionRank", e.getVersionRank());
         m.put("versionTag", e.getVersionTag());
+        m.put("migrationType", inferMigrationType(e.getVersionTag(), e.getScriptName()));
         m.put("description", e.getDescription());
         m.put("scriptName", e.getScriptName());
         m.put("scriptSql", e.getScriptSql());

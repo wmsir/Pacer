@@ -140,6 +140,26 @@
                 </el-form-item>
               </el-col>
             </el-row>
+            <el-row :gutter="16">
+              <el-col :xs="24" :md="12">
+                <el-form-item label="ROW 二进制协议">
+                  <el-switch
+                    v-model="flashbackForm.useBinaryDumpProtocol"
+                    active-text="启用直连 ROW 二进制流协议解包（COM_BINLOG_DUMP）"
+                    inactive-text="标准事件采集"
+                  />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :md="12">
+                <el-form-item label="离线二进制 Base64">
+                  <el-input
+                    v-model="flashbackForm.rawBinaryBase64"
+                    placeholder="选填：粘贴原始 .bin 日志 Base64 字节流直接按 ROW 协议解码"
+                    clearable
+                  />
+                </el-form-item>
+              </el-col>
+            </el-row>
           </template>
 
           <el-form-item>
@@ -1045,7 +1065,9 @@ const flashbackForm = reactive({
   liveDialect: 'AUTO',
   binlogFile: '',
   startPosition: 4,
-  maxEvents: 200
+  maxEvents: 200,
+  useBinaryDumpProtocol: true,
+  rawBinaryBase64: ''
 })
 const flashbackLoading = ref(false)
 const flashbackTicketLoading = ref(false)
@@ -1107,6 +1129,18 @@ const runFlashbackPreview = async () => {
   flashbackLoading.value = true
   try {
     if (flashbackForm.mode === 'LIVE_EXTRACT') {
+      if (flashbackForm.rawBinaryBase64.trim()) {
+        const decRes: any = await request.post('/v1/power-ops/flashback/decode-row-binlog', {
+          instanceId: selectedInstanceId.value,
+          dbName: selectedDbName.value,
+          tableName: flashbackForm.tableName.trim() || undefined,
+          binlogBase64: flashbackForm.rawBinaryBase64.trim(),
+          maxEvents: flashbackForm.maxEvents
+        })
+        flashbackResult.value = decRes?.data || null
+        ElMessage.success('ROW 二进制流帧解码与逆向 Undo SQL 生成完成')
+        return
+      }
       const res: any = await request.post('/v1/power-ops/flashback/extract-live', {
         instanceId: selectedInstanceId.value,
         dbName: selectedDbName.value,
@@ -1118,10 +1152,15 @@ const runFlashbackPreview = async () => {
         startTime: flashbackForm.startTime || undefined,
         endTime: flashbackForm.endTime || undefined,
         targetTimestamp: flashbackForm.startTime || undefined,
+        useBinaryDumpProtocol: flashbackForm.useBinaryDumpProtocol,
         limit: flashbackForm.maxEvents
       })
       flashbackResult.value = res?.data || null
-      ElMessage.success('在线直连闪回事件拉取与逆向 Undo SQL 生成完成')
+      ElMessage.success(
+        flashbackForm.useBinaryDumpProtocol
+          ? '已通过 ROW 二进制协议直连解包并生成逆向 Undo SQL'
+          : '在线直连闪回事件拉取与逆向 Undo SQL 生成完成'
+      )
       return
     }
     const res: any = await request.post('/v1/power-ops/flashback/preview', {

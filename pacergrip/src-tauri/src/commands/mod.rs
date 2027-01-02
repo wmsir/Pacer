@@ -2268,3 +2268,77 @@ pub async fn automation_catch_up_missed_runs_cmd(
 ) -> Result<pacer_runtime::ultimate_parity::AutomationCatchUpResultDto, String> {
     pacer_runtime::ultimate_parity::automation_catch_up_missed_runs(&state, request).await
 }
+
+// ============================================================================
+// v0.10.27 Next-Gen Competitor Parity Commands (ALL async fn per desktop gate)
+// ============================================================================
+
+#[tauri::command]
+pub async fn vector_semantic_explore_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::nextgen_parity::VectorSemanticExploreRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::VectorSemanticExploreResultDto, String> {
+    pacer_runtime::nextgen_parity::vector_semantic_explore(&state, request).await
+}
+
+#[tauri::command]
+pub async fn cloud_tunnel_manage_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::nextgen_parity::CloudTunnelRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::CloudTunnelResultDto, String> {
+    pacer_runtime::nextgen_parity::cloud_tunnel_manage(&state, request).await
+}
+
+#[tauri::command]
+pub async fn routine_debug_session_action_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::nextgen_parity::RoutineDebugSessionActionRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::RoutineDebugSessionStateDto, String> {
+    pacer_runtime::nextgen_parity::routine_debug_session_action(&state, request).await
+}
+
+#[tauri::command]
+pub async fn streaming_volume_backup_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::nextgen_parity::StreamingVolumeBackupRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::StreamingVolumeBackupResultDto, String> {
+    pacer_runtime::nextgen_parity::streaming_volume_backup(&state, request).await
+}
+
+#[tauri::command]
+pub async fn streaming_volume_restore_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::nextgen_parity::StreamingVolumeRestoreRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::StreamingVolumeRestoreResultDto, String> {
+    pacer_runtime::nextgen_parity::streaming_volume_restore(&state, request).await
+}
+
+#[tauri::command]
+pub async fn graph_and_clickhouse_ops_cmd(
+    state: State<'_, AppState>,
+    request: pacer_runtime::nextgen_parity::GraphAndClickhouseRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::GraphAndClickhouseResultDto, String> {
+    pacer_runtime::nextgen_parity::graph_and_clickhouse_ops(&state, request).await
+}
+
+#[tauri::command]
+pub async fn analyze_column_lineage_local_cmd(
+    request: pacer_runtime::nextgen_parity::LocalColumnLineageRequestDto,
+) -> Result<pacer_runtime::nextgen_parity::LocalColumnLineageResultDto, String> {
+    pacer_runtime::nextgen_parity::analyze_column_lineage_local(request)
+}
+
+#[tauri::command]
+pub async fn set_tray_resident_policy_cmd(
+    state: State<'_, AppState>,
+    keep_in_tray: bool,
+) -> Result<pacer_runtime::nextgen_parity::TrayResidentStatusDto, String> {
+    pacer_runtime::nextgen_parity::set_tray_resident_policy(&state, keep_in_tray).await
+}
+
+#[tauri::command]
+pub async fn get_tray_resident_status_cmd(
+    state: State<'_, AppState>,
+) -> Result<pacer_runtime::nextgen_parity::TrayResidentStatusDto, String> {
+    pacer_runtime::nextgen_parity::get_tray_resident_status(&state).await
+}

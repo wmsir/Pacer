@@ -30,6 +30,14 @@
         <span class="kpi-lbl">累计同步行数</span>
         <strong class="kpi-num">{{ totalRowsSynced.toLocaleString() }}</strong>
       </div>
+      <div class="kpi-box is-warning">
+        <span class="kpi-lbl">物理 DELETE 同步计数</span>
+        <strong class="kpi-num">{{ totalDeletedRowsSynced.toLocaleString() }}</strong>
+      </div>
+      <div class="kpi-box is-success">
+        <span class="kpi-lbl">持续后台守护 Worker</span>
+        <strong class="kpi-num">{{ daemonActiveCount }} 路活跃</strong>
+      </div>
     </div>
 
     <el-table :data="pipelines" v-loading="loading" border stripe size="small">
@@ -60,7 +68,7 @@
           <code class="mono-inline">{{ row.checkpointPos || '尚未采集位点' }}</code>
         </template>
       </el-table-column>
-      <el-table-column label="延迟 / 同步行数" width="145">
+      <el-table-column label="延迟 / 同步与 DELETE 计数" width="175">
         <template #default="{ row }">
           <div>
             延迟：
@@ -68,7 +76,17 @@
               {{ row.lagMs ?? 0 }} ms
             </el-tag>
           </div>
-          <div class="muted-sub">已同步 {{ Number(row.rowsSynced || 0).toLocaleString() }} 行</div>
+          <div class="muted-sub">
+            写入 {{ Number(row.rowsSynced || 0).toLocaleString() }} 行 · 物理删 {{ Number(row.deletedRowsSynced || 0).toLocaleString() }} 行
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="守护 Worker" width="120" align="center">
+        <template #default="{ row }">
+          <el-tag size="small" :type="isContinuousDaemonRunning(row) ? 'success' : 'info'" effect="plain">
+            {{ isContinuousDaemonRunning(row) ? '持续守护中' : '按需触发' }}
+          </el-tag>
+          <div v-if="row.pkCursorMode !== false" class="muted-sub">PK 游标无上限</div>
         </template>
       </el-table-column>
       <el-table-column label="对账状态" width="105" align="center">
@@ -193,6 +211,13 @@
         <el-form-item label="防回环标识">
           <el-input v-model="form.antiLoopTag" placeholder="pacer_cdc_v1" />
         </el-form-item>
+        <el-form-item label="持续后台守护">
+          <el-switch
+            v-model="form.continuousDaemon"
+            active-text="开启持续后台增量追平 + 物理 DELETE 对账传播"
+            inactive-text="手工触发同步"
+          />
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="createDialogVisible = false">取消</el-button>
@@ -229,17 +254,28 @@ const form = reactive({
   targetDbName: '',
   syncMode: 'FULL_AND_INCREMENTAL',
   tableFilter: '',
-  antiLoopTag: 'pacer_cdc_v1'
+  antiLoopTag: 'pacer_cdc_v1',
+  continuousDaemon: true
 })
+
+const isContinuousDaemonRunning = (p: any) =>
+  Boolean(p?.daemonRunning || p?.continuousMode) ||
+  ['RUNNING', 'SYNCING', 'ACTIVE'].includes(String(p?.status || '').toUpperCase())
 
 const runningCount = computed(() =>
   pipelines.value.filter((p) => ['RUNNING', 'SYNCING', 'ACTIVE'].includes(String(p.status || '').toUpperCase())).length
+)
+const daemonActiveCount = computed(() =>
+  pipelines.value.filter((p) => isContinuousDaemonRunning(p)).length
 )
 const maxLagMs = computed(() =>
   pipelines.value.reduce((mx, p) => Math.max(mx, Number(p.lagMs || 0)), 0)
 )
 const totalRowsSynced = computed(() =>
   pipelines.value.reduce((acc, p) => acc + Number(p.rowsSynced || 0), 0)
+)
+const totalDeletedRowsSynced = computed(() =>
+  pipelines.value.reduce((acc, p) => acc + Number(p.deletedRowsSynced ?? p.deleteRowsSynced ?? 0), 0)
 )
 
 const getInstanceName = (id: number | string | null | undefined) => {
@@ -339,7 +375,9 @@ const submitCreatePipeline = async () => {
       targetDbName: form.targetDbName.trim(),
       syncMode: form.syncMode,
       tableFilter: form.tableFilter.trim() || undefined,
-      antiLoopTag: form.antiLoopTag.trim() || 'pacer_cdc_v1'
+      antiLoopTag: form.antiLoopTag.trim() || 'pacer_cdc_v1',
+      continuousMode: form.continuousDaemon,
+      propagateDeletes: true
     })
     ElMessage.success('CDC 复制管道创建成功')
     createDialogVisible.value = false
@@ -360,7 +398,9 @@ const runPipelineSync = async (row: any) => {
     lastReport.value = {
       title: `CDC 同步执行报告 · ${row.pipelineName}`,
       ok: true,
-      summary: d.summary || `同步完成：位点 ${d.checkpointPos || '-'}，本次同步 ${d.rowsSynced ?? 0} 行，延迟 ${d.lagMs ?? 0}ms`,
+      summary:
+        d.summary ||
+        `同步完成：位点 ${d.checkpointPos || '-'}，本次写入 ${d.rowsSynced ?? 0} 行，物理 DELETE 同步 ${d.deletedRowsSynced ?? 0} 行，延迟 ${d.lagMs ?? 0}ms`,
       tables: Array.isArray(d.tables) ? d.tables : []
     }
     ElMessage.success('CDC 管道同步已触发完成')

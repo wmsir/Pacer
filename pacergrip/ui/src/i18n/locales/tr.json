@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Yük Çözücü",
     "plStepDebugger": "PL Adım Hata Ayıklayıcı",
     "parallelChunkedBackup": "Paralel Parçalı Yedekleme",
-    "trayDaemonCatchUp": "Sistem Tepsisi ve Telafi"
+    "trayDaemonCatchUp": "Sistem Tepsisi ve Telafi",
+    "dockedWorkspaceTitle": "Yerleşik Stüdyo Çalışma Alanı",
+    "tearOffSecondaryWindow": "İkincil Pencerede Aç",
+    "toggleDockFloatMode": "Yerleşik / Yüzer Modu Değiştir",
+    "bottomDockedToolStrip": "Alt Araç Şeridi",
+    "splitEditorRight": "Düzenleyiciyi Sağa Böl",
+    "splitEditorDown": "Düzenleyiciyi Aşağı Böl",
+    "inlineAiRewriteTitle": "Satır İçi YZ SQL Fark Yazımı ({mod}+I)",
+    "vectorGraphStudioTitle": "Vektör, Graf, Sütunsal ve Soy Stüdyosu",
+    "columnLineageTitle": "Sütun Soyu ve Etki Yarıçapı",
+    "cloudTunnelManagerTitle": "K8s Port Yönlendirme ve SSH ProxyJump Yöneticisi",
+    "plDebuggerSetValue": "Değişken Değerini Düzenle (Set Value)",
+    "streamingRollingBackupTitle": "Sabit Bellekli Parçalı Akış Yedeklemesi",
+    "systemTrayResidencyTitle": "Sistem Tepsisi Arka Plan Modu"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## İşlevler / Yordamlar / Tetikleyiciler",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Etkileşimli SQL Defteri",
     "工作区 Git 工具窗": "Çalışma Alanı Git Penceresi",
     "多表并行分块备份 (.pacer-bk)": "Paralel Parçalı Yedekleme",
-    "关联行钻取 F4": "İlişkili Satırlar (F4)"
+    "关联行钻取 F4": "İlişkili Satırlar (F4)",
+    "独立副屏窗口": "İkincil Pencerede Aç",
+    "向量·图库·列式运维与字段血缘工作台": "Vektör, Graf, Sütunsal ve Soy Stüdyosu",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port Yönlendirme ve SSH ProxyJump Yöneticisi",
+    "行内 AI 改写": "Satır İçi YZ Yazımı",
+    "恒定内存滚动分卷流式备份": "Sabit Bellekli Parçalı Akış Yedeklemesi",
+    "系统托盘常驻": "Sistem Tepsisi Arka Plan Modu"
   }
 }

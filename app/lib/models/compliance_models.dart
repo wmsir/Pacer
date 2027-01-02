@@ -158,6 +158,24 @@ class TicketReviewComment {
       updatedAt: parseFlexibleDateTime(json['updatedAt']),
     );
   }
+
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'ticketId': ticketId,
+      if (revisionNo != null) 'revisionNo': revisionNo,
+      'lineNumber': lineNumber,
+      if (endLineNumber != null) 'endLineNumber': endLineNumber,
+      'authorUsername': authorUsername,
+      'authorName': authorName,
+      'content': content,
+      'status': status,
+      if (resolvedBy != null) 'resolvedBy': resolvedBy,
+      if (resolvedAt != null) 'resolvedAt': resolvedAt!.toIso8601String(),
+      if (createdAt != null) 'createdAt': createdAt!.toIso8601String(),
+      if (updatedAt != null) 'updatedAt': updatedAt!.toIso8601String(),
+    };
+  }
 }
 
 /// 当前用户的二次身份核验策略状态

@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Payload Decoder",
     "plStepDebugger": "PL Step Debugger",
     "parallelChunkedBackup": "Parallel Chunked Backup",
-    "trayDaemonCatchUp": "Tray Daemon & Catch-Up"
+    "trayDaemonCatchUp": "Tray Daemon & Catch-Up",
+    "dockedWorkspaceTitle": "Docked Studio Workspace",
+    "tearOffSecondaryWindow": "Open in Secondary Window",
+    "toggleDockFloatMode": "Switch Dock / Float Mode",
+    "bottomDockedToolStrip": "Bottom Tool Strip",
+    "splitEditorRight": "Split Editor Right",
+    "splitEditorDown": "Split Editor Down",
+    "inlineAiRewriteTitle": "Inline AI SQL Diff Rewrite ({mod}+I)",
+    "vectorGraphStudioTitle": "Vector, Graph, Columnar & Lineage Studio",
+    "columnLineageTitle": "Column Lineage & Impact Radius",
+    "cloudTunnelManagerTitle": "K8s Port-Forward & SSH ProxyJump Manager",
+    "plDebuggerSetValue": "Edit Variable Value (Set Value)",
+    "streamingRollingBackupTitle": "Constant-Memory Rolling-Volume Streaming Backup",
+    "systemTrayResidencyTitle": "OS System Tray Residency"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functions / Procedures / Triggers",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Interactive SQL Notebook",
     "工作区 Git 工具窗": "Workspace Git Tool Window",
     "多表并行分块备份 (.pacer-bk)": "Parallel Chunked Backup",
-    "关联行钻取 F4": "Related Rows Drill-Down (F4)"
+    "关联行钻取 F4": "Related Rows Drill-Down (F4)",
+    "独立副屏窗口": "Open in Secondary Window",
+    "向量·图库·列式运维与字段血缘工作台": "Vector, Graph, Columnar & Lineage Studio",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port-Forward & SSH ProxyJump Manager",
+    "行内 AI 改写": "Inline AI Rewrite",
+    "恒定内存滚动分卷流式备份": "Constant-Memory Rolling-Volume Streaming Backup",
+    "系统托盘常驻": "OS System Tray Residency"
   }
 }

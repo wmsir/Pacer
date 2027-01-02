@@ -6885,3 +6885,68 @@ th:hover .col-pin-btn,
     transition: none !important;
   }
 }
+
+/* ==================== v0.10.27 Docked Multi-Tab Studio Shell ==================== */
+.studio-docked-shell {
+  position: relative;
+  inset: auto;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-block-size: 0;
+  min-inline-size: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  padding: 0;
+  background: transparent;
+}
+
+.studio-docked-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  inline-size: 100% !important;
+  max-inline-size: 100% !important;
+  block-size: 100% !important;
+  max-block-size: 100% !important;
+  min-block-size: 0;
+  min-inline-size: 0;
+  border-radius: 0 !important;
+  border: none !important;
+  box-shadow: none !important;
+  background: var(--bg-island, var(--bg-editor));
+  overflow: auto;
+  padding: 10px 12px;
+}
+
+.editor-tab.is-studio-tab {
+  gap: 5px;
+  border-inline-start: 1px solid var(--border-subtle, transparent);
+}
+
+.editor-tab-studio-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.editor-tab-tearoff-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 3px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.editor-tab-tearoff-btn:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}

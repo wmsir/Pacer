@@ -6,6 +6,7 @@ import '../config/app_config.dart';
 import '../models/compliance_models.dart';
 import '../models/governance_mobile_models.dart';
 import '../models/oncall_ops_models.dart';
+import 'encrypted_offline_cache_service.dart';
 import 'fwpt_telemetry_service.dart';
 
 export '../models/compliance_models.dart'
@@ -21,7 +22,13 @@ export '../models/governance_mobile_models.dart'
         AiRcaEvidenceItem,
         AiRcaIndexSuggestion,
         AiRcaSummary,
+        ColumnBlastRadiusResult,
+        ColumnImpactObject,
         DataExportApprovalItem,
+        DbParamBaselineSnapshotItem,
+        DbParamCompareResult,
+        DbParamDiffEntry,
+        DbParamViolationItem,
         EmergencyLookupResult,
         EmergencyLookupSqlGuard,
         InspectionFindingItem,
@@ -29,9 +36,13 @@ export '../models/governance_mobile_models.dart'
         MobileDriftAlertItem,
         MobileInspectionReportItem,
         MobileOpsActionCard,
+        MobilePushSubscriptionItem,
+        MobilePushTestResult,
         OpsActionExecutionResult,
         OpsActionFieldSpec,
-        QueryAccessApprovalItem;
+        QueryAccessApprovalItem,
+        SqlQualityAssertionItem,
+        SqlQualitySuiteRunResult;
 
 class GatewayLatency {
   final GatewayNode node;
@@ -87,7 +98,16 @@ class ApiService {
   }
 
   void setAuthToken(String? token) {
+    final previous = _authToken;
     _authToken = token;
+    final clean = token?.trim() ?? '';
+    if (clean.isEmpty) {
+      if (previous != null && previous.trim().isNotEmpty) {
+        unawaited(EncryptedOfflineCacheService().purgeAll());
+      }
+    } else if (EncryptedOfflineCacheService().isTokenExpired(clean)) {
+      unawaited(EncryptedOfflineCacheService().purgeAll());
+    }
   }
 
   void switchGateway(GatewayNode node) {
@@ -191,6 +211,10 @@ class ApiService {
         }
       }
       return decoded;
+    }
+
+    if (response.statusCode == 401) {
+      unawaited(EncryptedOfflineCacheService().purgeAll());
     }
 
     // 4xx 结构化业务异常（如 A0428 二次身份核验拦截、A0403 越权拦截、A0400 校验错误）直接抛出
@@ -1045,6 +1069,198 @@ class ApiService {
       return AiRcaSummary.fromJson(Map<String, dynamic>.from(resp));
     }
     throw const ApiException(code: 'A0500', message: 'AI 排障诊断返回格式异常');
+  }
+
+  // =========================================================================
+  // P8 Next-Gen 移动治理增强：字段爆炸半径、SQL 质量断言、内核参数漂移与离线推送网关
+  // =========================================================================
+
+  /// 评估变更 SQL 的字段级下游血缘爆炸半径 (/api/v1/nextgen-gov/lineage/impact-radius)
+  Future<ColumnBlastRadiusResult> analyzeColumnBlastRadius({
+    required int instanceId,
+    required String dbName,
+    required String sql,
+    String? tableName,
+  }) async {
+    final payload = <String, dynamic>{
+      'instanceId': instanceId,
+      'dbName': dbName.trim(),
+      'ddlSql': sql,
+      'sql': sql,
+      'sqlText': sql,
+      if (tableName != null && tableName.trim().isNotEmpty)
+        'tableName': tableName.trim(),
+    };
+    final resp = await post('/api/v1/nextgen-gov/lineage/impact-radius', payload);
+    if (resp is Map) {
+      return ColumnBlastRadiusResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '字段级爆炸半径评估返回格式异常');
+  }
+
+  /// 查询已配置的 SQL 业务质量断言规则列表 (/api/v1/nextgen-gov/quality-assertions)
+  Future<List<SqlQualityAssertionItem>> fetchSqlQualityAssertions({
+    int? instanceId,
+    String? dbName,
+    String? suiteName,
+    bool? bindToTicketExecution,
+  }) async {
+    final params = <String>[];
+    if (instanceId != null) params.add('instanceId=$instanceId');
+    if (dbName != null && dbName.trim().isNotEmpty) {
+      params.add('dbName=${Uri.encodeQueryComponent(dbName.trim())}');
+    }
+    if (suiteName != null && suiteName.trim().isNotEmpty) {
+      params.add('suiteName=${Uri.encodeQueryComponent(suiteName.trim())}');
+    }
+    if (bindToTicketExecution != null) {
+      params.add('onlyTicketBound=$bindToTicketExecution');
+      params.add('bindToTicketExecution=$bindToTicketExecution');
+    }
+    final qs = params.isEmpty ? '' : '?${params.join('&')}';
+    final resp = await get('/api/v1/nextgen-gov/quality-assertions$qs');
+    return _extractList(resp)
+        .map((item) => SqlQualityAssertionItem.fromJson(item))
+        .toList();
+  }
+
+  /// 执行 SQL 业务质量断言套件并返回校验结果 (/api/v1/nextgen-gov/quality-assertions/run-suite)
+  Future<SqlQualitySuiteRunResult> runSqlQualityAssertionSuite({
+    required int instanceId,
+    String? dbName,
+    String? suiteName,
+    List<int>? assertionIds,
+    int? ticketId,
+  }) async {
+    final payload = <String, dynamic>{
+      'instanceId': instanceId,
+      if (dbName != null && dbName.trim().isNotEmpty) 'dbName': dbName.trim(),
+      if (suiteName != null && suiteName.trim().isNotEmpty)
+        'suiteName': suiteName.trim(),
+      if (assertionIds != null && assertionIds.isNotEmpty)
+        'assertionIds': assertionIds,
+      if (ticketId != null) 'ticketId': ticketId,
+    };
+    final resp = await post(
+      '/api/v1/nextgen-gov/quality-assertions/run-suite',
+      payload,
+    );
+    if (resp is Map) {
+      return SqlQualitySuiteRunResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: 'SQL 质量断言套件执行返回格式异常');
+  }
+
+  /// 查询数据库内核参数基线快照列表 (/api/v1/nextgen-gov/db-params/snapshots)
+  Future<List<DbParamBaselineSnapshotItem>> fetchDbParamSnapshots({
+    int? instanceId,
+    int limit = 20,
+  }) async {
+    final params = <String>['limit=$limit'];
+    if (instanceId != null) params.add('instanceId=$instanceId');
+    final resp =
+        await get('/api/v1/nextgen-gov/db-params/snapshots?${params.join('&')}');
+    return _extractList(resp)
+        .map((item) => DbParamBaselineSnapshotItem.fromJson(item))
+        .toList();
+  }
+
+  /// 采集目标数据库实例内核参数并评估安全基线 (/api/v1/nextgen-gov/db-params/capture)
+  Future<DbParamBaselineSnapshotItem> captureDbParamSnapshot({
+    required int instanceId,
+    String? snapshotLabel,
+  }) async {
+    final resp = await post('/api/v1/nextgen-gov/db-params/capture', {
+      'instanceId': instanceId,
+      if (snapshotLabel != null && snapshotLabel.trim().isNotEmpty)
+        'snapshotLabel': snapshotLabel.trim(),
+    });
+    if (resp is Map) {
+      return DbParamBaselineSnapshotItem.fromJson(
+        Map<String, dynamic>.from(resp),
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '采集数据库内核参数快照返回格式异常');
+  }
+
+  /// 并排对比两个内核参数基线快照或实例的参数漂移 (/api/v1/nextgen-gov/db-params/compare)
+  Future<DbParamCompareResult> compareDbParamSnapshots({
+    int? leftSnapshotId,
+    int? rightSnapshotId,
+    int? leftInstanceId,
+    int? rightInstanceId,
+  }) async {
+    final payload = <String, dynamic>{
+      if (leftSnapshotId != null) 'leftSnapshotId': leftSnapshotId,
+      if (rightSnapshotId != null) 'rightSnapshotId': rightSnapshotId,
+      if (leftInstanceId != null) 'leftInstanceId': leftInstanceId,
+      if (rightInstanceId != null) 'rightInstanceId': rightInstanceId,
+    };
+    final resp = await post('/api/v1/nextgen-gov/db-params/compare', payload);
+    if (resp is Map) {
+      return DbParamCompareResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '对比数据库内核参数返回格式异常');
+  }
+
+  /// 注册或更新移动端锁屏离线推送订阅 (/api/v1/nextgen-gov/mobile-push/register)
+  Future<MobilePushSubscriptionItem> registerMobilePushSubscription({
+    required String deviceId,
+    required String platform,
+    required String pushChannel,
+    required String endpointUrl,
+    String? authSecret,
+    required List<String> eventTypes,
+    bool enabled = true,
+  }) async {
+    final payload = <String, dynamic>{
+      'deviceId': deviceId.trim(),
+      'platform': platform.trim().toUpperCase(),
+      'pushChannel': pushChannel.trim().toUpperCase(),
+      'endpointUrl': endpointUrl.trim(),
+      if (authSecret != null && authSecret.trim().isNotEmpty)
+        'authSecret': authSecret.trim(),
+      'eventTypes': eventTypes.join(','),
+      'eventTypeList': eventTypes,
+      'enabled': enabled ? 1 : 0,
+    };
+    final resp = await post('/api/v1/nextgen-gov/mobile-push/register', payload);
+    if (resp is Map) {
+      return MobilePushSubscriptionItem.fromJson(
+        Map<String, dynamic>.from(resp),
+      );
+    }
+    throw const ApiException(code: 'A0500', message: '注册离线推送订阅返回格式异常');
+  }
+
+  /// 查询当前用户的移动端锁屏离线推送订阅列表 (/api/v1/nextgen-gov/mobile-push/list)
+  Future<List<MobilePushSubscriptionItem>> fetchMobilePushSubscriptions() async {
+    final resp = await get('/api/v1/nextgen-gov/mobile-push/list');
+    return _extractList(resp)
+        .map((item) => MobilePushSubscriptionItem.fromJson(item))
+        .toList();
+  }
+
+  /// 向已注册设备发送锁屏离线推送唤醒测试 (/api/v1/nextgen-gov/mobile-push/test)
+  Future<MobilePushTestResult> sendMobilePushTestWake({
+    String? deviceId,
+    int? subscriptionId,
+    String? title,
+    String? deepLink,
+  }) async {
+    final payload = <String, dynamic>{
+      if (deviceId != null && deviceId.trim().isNotEmpty)
+        'deviceId': deviceId.trim(),
+      if (subscriptionId != null) 'subscriptionId': subscriptionId,
+      if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+      if (deepLink != null && deepLink.trim().isNotEmpty)
+        'deepLink': deepLink.trim(),
+    };
+    final resp = await post('/api/v1/nextgen-gov/mobile-push/test', payload);
+    if (resp is Map) {
+      return MobilePushTestResult.fromJson(Map<String, dynamic>.from(resp));
+    }
+    throw const ApiException(code: 'A0500', message: '发送离线推送测试唤醒返回格式异常');
   }
 
   List<Map<String, dynamic>> _extractList(dynamic resp) {

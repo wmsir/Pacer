@@ -77,7 +77,7 @@
           </el-sub-menu>
 
           <!-- 3. 数据操作与安全 -->
-          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/audit-dashboard'])">
+          <el-sub-menu index="/data" v-if="hasAnyPermission(['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/data-service-hub', '/audit-dashboard'])">
             <template #title>
               <el-icon class="menu-icon"><Search /></el-icon>
               <span>{{ $t('menu.dataSecurity') }}</span>
@@ -109,6 +109,10 @@
             <el-menu-item index="/enterprise-ops" v-if="userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/schema-compare') || userStore.hasPermission('/data-masking')">
               <el-icon><Operation /></el-icon>
               <template #title><span>企业运维与安全总控</span></template>
+            </el-menu-item>
+            <el-menu-item index="/data-service-hub" v-if="userStore.hasPermission('/data-service-hub') || userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking')">
+              <el-icon><Share /></el-icon>
+              <template #title><span>数据服务与血缘中心</span></template>
             </el-menu-item>
             <el-menu-item index="/audit-dashboard" v-if="userStore.hasPermission('/audit-dashboard')">
               <el-icon><DataAnalysis /></el-icon>
@@ -932,6 +936,7 @@ const routeTitleMap: Record<string, { module: string; page: string }> = {
   '/data-archiving': { module: '数据操作与安全', page: '冷热数据归档' },
   '/data-masking': { module: '数据操作与安全', page: '动态脱敏配置' },
   '/enterprise-ops': { module: '数据操作与安全', page: '企业运维与安全总控' },
+  '/data-service-hub': { module: '数据操作与安全', page: '数据服务与血缘中心' },
   '/audit-dashboard': { module: '数据操作与安全', page: 'SQL 审计大盘' },
   '/instance-list': { module: '实例与资源管理', page: '实例列表' },
   '/resource-group-list': { module: '实例与资源管理', page: '业务资源组' },
@@ -980,6 +985,7 @@ const quickNavItems = [
   { name: '冷热数据归档治理', desc: '按主键分批限流归档、活跃锁熔断保护、SHA-256 校验与冷数据安全清理', path: '/data-archiving', icon: '🧊', category: '数据与安全' },
   { name: '动态脱敏配置', desc: '手机号、身份证、银行卡等脱敏规则策略', path: '/data-masking', icon: '🛡️', category: '数据与安全' },
   { name: '企业运维与安全总控', desc: '时间点闪回回滚、全库敏感探测、分区生命周期、健康巡检主从拓扑血缘与异构迁移评估', path: '/enterprise-ops', icon: '🧭', category: '数据与安全' },
+  { name: '数据服务与血缘中心', desc: '字段级数据血缘与爆炸半径、低代码脱敏 Data API、内核参数基线对比、SQL 质量断言与外键闭包子集导出', path: '/data-service-hub', icon: '🔗', category: '数据与安全' },
   { name: 'SQL 审计大盘', desc: '操作流水日志、合规看板与风险拦截', path: '/audit-dashboard', icon: '📈', category: '数据与安全' },
   { name: '实例列表', desc: '数据库实例注册、连通性探测', path: '/instance-list', icon: '🗄️', category: '实例与资源' },
   { name: '业务资源组', desc: '业务线与实例绑定划分、多组归属', path: '/resource-group-list', icon: '💼', category: '实例与资源' },
@@ -1008,7 +1014,8 @@ const userAccessibleQuickNavItems = computed(() => {
     userStore.hasPermission(item.path) ||
     (item.path === '/data-archiving' && userStore.hasPermission('/data-export')) ||
     (item.path === '/sql-notebook' && userStore.hasPermission('/data-query')) ||
-    (item.path === '/enterprise-ops' && (userStore.hasPermission('/schema-compare') || userStore.hasPermission('/data-masking')))
+    (item.path === '/enterprise-ops' && (userStore.hasPermission('/schema-compare') || userStore.hasPermission('/data-masking'))) ||
+    (item.path === '/data-service-hub' && (userStore.hasPermission('/enterprise-ops') || userStore.hasPermission('/data-masking') || userStore.hasPermission('/schema-compare')))
   )
 })
 
@@ -1074,7 +1081,7 @@ const shortcutLabel = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.us
 // 侧栏只展开当前页面所在的分组，菜单不再一眼望不到头
 const menuGroups: Record<string, string[]> = {
   '/tickets': ['/ticket-list', '/ticket-create', '/ai-sql-review', '/ticket/'],
-  '/data': ['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/audit-dashboard'],
+  '/data': ['/data-query', '/sql-notebook', '/query-access', '/data-export', '/data-archiving', '/data-masking', '/enterprise-ops', '/data-service-hub', '/audit-dashboard'],
   '/instances': ['/instance-list', '/resource-group-list', '/instance-databases', '/instance-accounts', '/instance-sessions', '/instance-params', '/instance-config', '/schema-compare', '/instance/'],
   '/perms': ['/user-list', '/role-list'],
   '/system': ['/workflow-designer', '/time-windows', '/compliance-center', '/ai-config', '/notification-config', '/license', '/settings']

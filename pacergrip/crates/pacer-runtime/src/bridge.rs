@@ -2734,6 +2734,81 @@ async fn dispatch_command(
                 crate::ultimate_parity::automation_catch_up_missed_runs(state, a.request).await?,
             )
         }
+        "vector_semantic_explore_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::VectorSemanticExploreRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::vector_semantic_explore(state, a.request).await?)
+        }
+        "cloud_tunnel_manage_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::CloudTunnelRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::cloud_tunnel_manage(state, a.request).await?)
+        }
+        "routine_debug_session_action_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::RoutineDebugSessionActionRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::routine_debug_session_action(state, a.request).await?)
+        }
+        "streaming_volume_backup_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::StreamingVolumeBackupRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::streaming_volume_backup(state, a.request).await?)
+        }
+        "streaming_volume_restore_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::StreamingVolumeRestoreRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::streaming_volume_restore(state, a.request).await?)
+        }
+        "graph_and_clickhouse_ops_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::GraphAndClickhouseRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::graph_and_clickhouse_ops(state, a.request).await?)
+        }
+        "analyze_column_lineage_local_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                request: crate::nextgen_parity::LocalColumnLineageRequestDto,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::analyze_column_lineage_local(a.request)?)
+        }
+        "set_tray_resident_policy_cmd" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                keep_in_tray: bool,
+            }
+            let a: A = parse_args(payload_json)?;
+            to_value(crate::nextgen_parity::set_tray_resident_policy(state, a.keep_in_tray).await?)
+        }
+        "get_tray_resident_status_cmd" => {
+            to_value(crate::nextgen_parity::get_tray_resident_status(state).await?)
+        }
         other => Err(format!("未知原生命令: {other}")),
     }
 }

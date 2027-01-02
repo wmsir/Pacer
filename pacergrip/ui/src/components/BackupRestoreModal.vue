@@ -12,6 +12,8 @@ import {
   pickSaveSqlDumpPath,
   pickSqlScriptFile,
   selectiveTableRestore,
+  streamingVolumeBackup,
+  streamingVolumeRestore,
   type ConnectionProfile,
   type DatabaseMeta,
   type EnhancedSqlDumpResultDto,
@@ -19,6 +21,8 @@ import {
   type ParallelBackupResultDto,
   type RoutineMeta,
   type SelectiveRestoreResultDto,
+  type StreamingVolumeBackupResultDto,
+  type StreamingVolumeRestoreResultDto,
   type TableMeta,
 } from '../api/ipc';
 import {
@@ -26,6 +30,14 @@ import {
   isConnectionProfileReadOnly,
   isRedisEngineKey,
 } from '../utils/sqlTools';
+
+type BackupRestoreTab =
+  | 'backup'
+  | 'restore'
+  | 'parallel_backup'
+  | 'selective_restore'
+  | 'streaming_backup'
+  | 'streaming_restore';
 
 const props = defineProps<{
   visible: boolean;
@@ -35,7 +47,7 @@ const props = defineProps<{
   routinesByKey?: Record<string, RoutineMeta[]>;
   initialProfileId?: string;
   initialDbName?: string;
-  initialTab?: 'backup' | 'restore' | 'parallel_backup' | 'selective_restore';
+  initialTab?: BackupRestoreTab;
   busy?: boolean;
 }>();
 
@@ -45,7 +57,7 @@ const emit = defineEmits<{
   (e: 'restored', profileId: string, dbName: string): void;
 }>();
 
-const activeTab = ref<'backup' | 'restore' | 'parallel_backup' | 'selective_restore'>('backup');
+const activeTab = ref<BackupRestoreTab>('backup');
 
 const localDbs = reactive<Record<string, DatabaseMeta[]>>({});
 const localTables = reactive<Record<string, TableMeta[]>>({});
@@ -99,6 +111,24 @@ const srDryRun = ref(true);
 const srRunning = ref(false);
 const srError = ref('');
 const srResult = ref<SelectiveRestoreResultDto | null>(null);
+
+// Streaming Rolling-Volume Backup state
+const svOutputDir = ref('');
+const svRowsPerVolume = ref(50000);
+const svConcurrency = ref(4);
+const svCompressZip = ref(true);
+const svRunning = ref(false);
+const svError = ref('');
+const svResult = ref<StreamingVolumeBackupResultDto | null>(null);
+
+// Streaming Rolling-Volume Selective Restore state
+const svrManifestPath = ref('');
+const svrTablesText = ref('');
+const svrDryRun = ref(true);
+const svrTruncateBefore = ref(false);
+const svrRunning = ref(false);
+const svrError = ref('');
+const svrResult = ref<StreamingVolumeRestoreResultDto | null>(null);
 
 function engineKeyOfProfile(prof: ConnectionProfile | undefined | null): string {
   if (!prof) return 'mysql';
@@ -519,6 +549,123 @@ async function executeSelectiveRestore() {
   }
 }
 
+async function browseStreamingBackupDir() {
+  if (!isNativeRuntime()) {
+    emit('notify', '请在桌面端选择流式分卷备份输出目录');
+    return;
+  }
+  try {
+    const picked = await pickDirectoryToMount(svOutputDir.value || undefined);
+    if (picked) svOutputDir.value = picked;
+  } catch (err) {
+    svError.value = String(err);
+  }
+}
+
+async function executeStreamingVolumeBackup() {
+  if (!bkProfileId.value || !bkDbName.value) {
+    svError.value = '请选择需要流式分卷备份的连接与数据库';
+    return;
+  }
+  if (bkSelectedObjects.value.length === 0) {
+    svError.value = '请至少勾选 1 张需要流式分卷备份的数据表';
+    return;
+  }
+  if (!svOutputDir.value.trim()) {
+    svError.value = '请选择或填写滚动分卷备份输出目录';
+    return;
+  }
+  svRunning.value = true;
+  svError.value = '';
+  svResult.value = null;
+  try {
+    const res = await streamingVolumeBackup({
+      profileId: bkProfileId.value,
+      dbName: bkDbName.value,
+      tables: [...bkSelectedObjects.value],
+      outputDir: svOutputDir.value.trim(),
+      rowsPerVolume: Math.max(1000, Math.min(2000000, Math.floor(svRowsPerVolume.value || 50000))),
+      concurrency: Math.max(1, Math.min(16, Math.floor(svConcurrency.value || 4))),
+      compressZip: svCompressZip.value,
+    });
+    svResult.value = res;
+    svrManifestPath.value = res.manifestPath;
+    const uniqueTables = Array.from(new Set(res.volumes.map((v) => v.tableName)));
+    svrTablesText.value = uniqueTables.join(', ');
+    emit(
+      'notify',
+      `滚动分卷流式备份完成：${res.totalVolumes} 卷 / ${res.totalRows.toLocaleString()} 行（峰值内存约 ${res.estimatedPeakMemMb.toFixed(1)} MB）`,
+    );
+  } catch (err) {
+    svError.value = `流式分卷备份失败：${String(err)}`;
+  } finally {
+    svRunning.value = false;
+  }
+}
+
+function jumpToStreamingRestoreWithManifest() {
+  if (svResult.value) {
+    svrManifestPath.value = svResult.value.manifestPath;
+    const uniqueTables = Array.from(new Set(svResult.value.volumes.map((v) => v.tableName)));
+    svrTablesText.value = uniqueTables.join(', ');
+  }
+  activeTab.value = 'streaming_restore';
+}
+
+async function executeStreamingVolumeRestore() {
+  if (!rsProfileId.value || !rsDbName.value) {
+    svrError.value = '请选择还原目标连接与数据库';
+    return;
+  }
+  if (!svrManifestPath.value.trim()) {
+    svrError.value = '请填写流式分卷备份清单路径 (manifest.json)';
+    return;
+  }
+  const tables = svrTablesText.value
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tables.length === 0) {
+    svrError.value = '请指定至少 1 张需要恢复的目标表名';
+    return;
+  }
+  if (!svrDryRun.value && rsIsReadOnly.value) {
+    svrError.value = '目标连接为只读模式，仅允许 SHA-256 校验预检';
+    return;
+  }
+  if (!svrDryRun.value && rsIsProd.value && !rsProdConfirmed.value) {
+    svrError.value = '目标连接为 PROD 生产环境，请先勾选下方生产环境确认';
+    return;
+  }
+  svrRunning.value = true;
+  svrError.value = '';
+  svrResult.value = null;
+  try {
+    const res = await streamingVolumeRestore({
+      profileId: rsProfileId.value,
+      dbName: rsDbName.value,
+      manifestPath: svrManifestPath.value.trim(),
+      tables,
+      truncateBeforeRestore: svrTruncateBefore.value,
+      dryRun: svrDryRun.value,
+    });
+    svrResult.value = res;
+    emit(
+      'notify',
+      res.dryRun
+        ? `流式分卷校验预检完成：处理 ${res.volumesProcessed} 卷（SHA-256 ${res.verifiedChecksums ? '全部通过' : '发现异常'}）`
+        : `流式分卷恢复完成：处理 ${res.volumesProcessed} 卷 / 恢复 ${res.totalRowsRestored.toLocaleString()} 行（${res.durationMs} ms）`,
+    );
+    if (!res.dryRun) {
+      emit('restored', rsProfileId.value, rsDbName.value);
+    }
+  } catch (err) {
+    svrError.value = `流式分卷恢复失败：${String(err)}`;
+  } finally {
+    svrRunning.value = false;
+  }
+}
+
 watch(
   () => props.visible,
   async (vis) => {
@@ -533,6 +680,8 @@ watch(
     rsResult.value = null;
     bkError.value = '';
     rsError.value = '';
+    svError.value = '';
+    svrError.value = '';
     await Promise.all([onBackupTargetChange('profile'), onRestoreProfileChange()]);
   },
   { immediate: true },
@@ -577,6 +726,22 @@ watch(
               @click="activeTab = 'selective_restore'"
             >
               单表秒级选择性恢复
+            </button>
+            <button
+              type="button"
+              class="br-tab-btn"
+              :class="{ active: activeTab === 'streaming_backup' }"
+              @click="activeTab = 'streaming_backup'"
+            >
+              恒定内存滚动分卷流式备份
+            </button>
+            <button
+              type="button"
+              class="br-tab-btn"
+              :class="{ active: activeTab === 'streaming_restore' }"
+              @click="activeTab = 'streaming_restore'"
+            >
+              流式分卷选择性恢复
             </button>
           </div>
         </div>
@@ -1030,7 +1195,7 @@ watch(
       </div>
 
       <!-- TAB 4: SELECTIVE TABLE RESTORE -->
-      <div v-else class="br-body">
+      <div v-else-if="activeTab === 'selective_restore'" class="br-body">
         <div class="br-grid-2">
           <div class="form-field">
             <label>目标数据库连接</label>
@@ -1111,6 +1276,286 @@ watch(
               @click="executeSelectiveRestore"
             >
               {{ srRunning ? '恢复执行中...' : srDryRun ? '运行 SHA-256 预检' : '立即单表秒级恢复' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 5: STREAMING ROLLING-VOLUME BACKUP -->
+      <div v-else-if="activeTab === 'streaming_backup'" class="br-body">
+        <div class="br-grid-2">
+          <div class="form-field">
+            <label>源数据库连接</label>
+            <select v-model="bkProfileId" class="field" @change="onBackupTargetChange('profile')">
+              <option v-for="c in sqlConnections" :key="c.id" :value="c.id">
+                {{ c.name }} ({{ getEngineDisplayName(engineKeyOfProfile(c)) }})
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>源数据库 / Schema</label>
+            <select v-model="bkDbName" class="field" @change="onBackupTargetChange('db')">
+              <option v-for="d in bkDbs" :key="d.name" :value="d.name">{{ d.name }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="br-toolbar">
+          <div class="br-toolbar-left">
+            <input
+              v-model="bkObjectFilter"
+              class="field"
+              style="width: 210px"
+              placeholder="筛选待分卷备份的数据表..."
+            />
+            <button type="button" class="btn btn-sm" @click="selectAllBkObjects(true)">全选</button>
+            <button type="button" class="btn btn-sm" @click="selectAllBkObjects(false)">清空</button>
+            <span class="br-muted">
+              已选 {{ bkSelectedObjects.length }} 张表进行恒定内存滚动分卷流式导出
+            </span>
+          </div>
+        </div>
+
+        <div class="commercial-checklist-box" style="max-height: 120px">
+          <label v-for="t in filteredBkTables" :key="`sv-${t.name}`" class="commercial-check-item">
+            <input
+              type="checkbox"
+              :checked="bkSelectedObjects.includes(t.name)"
+              @change="toggleBkObject(t.name)"
+            />
+            <span class="br-ellipsis">{{ t.name }}</span>
+          </label>
+          <span v-if="filteredBkTables.length === 0" class="br-muted">无匹配数据表</span>
+        </div>
+
+        <div class="br-options-card">
+          <div class="br-options-row">
+            <span class="br-opt-label">分卷策略</span>
+            <span class="br-inline-num">
+              <span>每卷行数</span>
+              <input
+                v-model.number="svRowsPerVolume"
+                type="number"
+                min="1000"
+                max="2000000"
+                class="field"
+                style="width: 96px; padding: 3px 6px"
+              />
+            </span>
+            <span class="br-inline-num">
+              <span>并发线程</span>
+              <input
+                v-model.number="svConcurrency"
+                type="number"
+                min="1"
+                max="16"
+                class="field"
+                style="width: 68px; padding: 3px 6px"
+              />
+            </span>
+            <label class="commercial-check">
+              <input v-model="svCompressZip" type="checkbox" />
+              <span>启用 ZIP 滚动分卷压缩与逐卷 SHA-256 摘要</span>
+            </label>
+          </div>
+
+          <div class="br-path-row">
+            <span class="br-opt-label">输出目录</span>
+            <input
+              v-model="svOutputDir"
+              type="text"
+              class="field mono"
+              style="flex: 1"
+              placeholder="选择恒定内存滚动分卷归档输出目录..."
+            />
+            <button type="button" class="btn btn-sm" @click="browseStreamingBackupDir">
+              选择目录...
+            </button>
+          </div>
+        </div>
+
+        <div v-if="svError" class="status-banner-error">{{ svError }}</div>
+
+        <div v-if="svResult" class="br-success-card">
+          <div class="br-streaming-head">
+            <span class="br-peak-mem-badge">
+              峰值内存预估：{{ svResult.estimatedPeakMemMb.toFixed(1) }} MB
+            </span>
+            <span class="br-muted">{{ svResult.summary }}</span>
+          </div>
+          <div class="br-result-kpis">
+            <div><span>总分卷数</span><strong>{{ svResult.totalVolumes }}</strong></div>
+            <div><span>导出总行数</span><strong>{{ svResult.totalRows.toLocaleString() }}</strong></div>
+            <div><span>归档总体积</span><strong>{{ formatBytes(svResult.totalBytes) }}</strong></div>
+            <div><span>涵盖表数</span><strong>{{ svResult.totalTables }}</strong></div>
+            <div><span>耗时</span><strong>{{ svResult.durationMs }} ms</strong></div>
+          </div>
+          <div class="br-path-echo">清单路径：{{ svResult.manifestPath }}</div>
+
+          <div
+            v-if="svResult.volumes.length > 0"
+            class="br-err-scroll"
+            style="margin-top: 8px; max-height: 165px"
+          >
+            <table class="designer-table mono">
+              <thead>
+                <tr>
+                  <th>表名</th>
+                  <th style="width: 66px">卷号</th>
+                  <th>分卷文件名</th>
+                  <th>行数</th>
+                  <th>体积</th>
+                  <th>SHA-256 摘要</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="vol in svResult.volumes"
+                  :key="`${vol.tableName}-${vol.partIndex}-${vol.fileName}`"
+                >
+                  <td>{{ vol.tableName }}</td>
+                  <td>#{{ vol.partIndex }}</td>
+                  <td>{{ vol.fileName }}</td>
+                  <td>{{ vol.rowCount.toLocaleString() }}</td>
+                  <td>{{ formatBytes(vol.bytesWritten) }}</td>
+                  <td :title="vol.sha256">{{ vol.sha256.slice(0, 18) }}…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 8px">
+          <button
+            v-if="svResult"
+            type="button"
+            class="btn btn-sm"
+            @click="jumpToStreamingRestoreWithManifest"
+          >
+            前往流式分卷恢复 →
+          </button>
+          <span v-else class="br-muted">
+            采用游标流式切片与定长内存池，亿级大表导出亦保持低内存平稳占用
+          </span>
+          <div style="display: flex; gap: 8px">
+            <button type="button" class="btn btn-sm" :disabled="svRunning" @click="emit('close')">
+              关闭
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="svRunning || !bkProfileId || !bkDbName || !svOutputDir.trim()"
+              @click="executeStreamingVolumeBackup"
+            >
+              {{ svRunning ? '滚动分卷备份中...' : '开始流式分卷备份' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 6: STREAMING ROLLING-VOLUME RESTORE -->
+      <div v-else class="br-body">
+        <div class="br-grid-2">
+          <div class="form-field">
+            <label>目标数据库连接</label>
+            <select v-model="rsProfileId" class="field" @change="onRestoreProfileChange">
+              <option v-for="c in sqlConnections" :key="c.id" :value="c.id">
+                {{ c.name }} ({{ getEngineDisplayName(engineKeyOfProfile(c)) }} · {{ c.env }})
+              </option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label>目标数据库 / Schema</label>
+            <select v-model="rsDbName" class="field">
+              <option v-for="d in rsDbs" :key="d.name" :value="d.name">{{ d.name }}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="br-options-card">
+          <div class="br-path-row">
+            <span class="br-opt-label">分卷清单</span>
+            <input
+              v-model="svrManifestPath"
+              type="text"
+              class="field mono"
+              style="flex: 1"
+              placeholder="输入滚动分卷备份清单路径 (manifest.json)"
+            />
+          </div>
+          <div class="form-field">
+            <label>目标恢复表清单（逗号或换行分隔，支持仅恢复部分大表）</label>
+            <textarea
+              v-model="svrTablesText"
+              class="field mono"
+              rows="2"
+              placeholder="例如：orders, order_items"
+            />
+          </div>
+          <div class="br-options-row">
+            <label class="commercial-check">
+              <input v-model="svrDryRun" type="checkbox" />
+              <span>SHA-256 校验预检模式 (Dry-Run，逐卷校验摘要且不写入目标表)</span>
+            </label>
+            <label class="commercial-check">
+              <input v-model="svrTruncateBefore" type="checkbox" />
+              <span>恢复前先 TRUNCATE 目标表</span>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="rsIsProd && !svrDryRun" class="commercial-prod-guard">
+          <label class="commercial-check" style="color: var(--prod); font-weight: 600">
+            <input v-model="rsProdConfirmed" type="checkbox" />
+            <span>
+              目标连接「{{ rsProfile?.name }}」为 PROD 生产环境，我已确认执行流式分卷选择性恢复
+            </span>
+          </label>
+        </div>
+
+        <div v-if="svrError" class="status-banner-error">{{ svrError }}</div>
+
+        <div v-if="svrResult" class="br-restore-report">
+          <div class="br-result-kpis">
+            <div><span>已处理分卷</span><strong>{{ svrResult.volumesProcessed }}</strong></div>
+            <div><span>恢复总行数</span><strong>{{ svrResult.totalRowsRestored.toLocaleString() }}</strong></div>
+            <div>
+              <span>SHA-256 校验</span>
+              <strong :style="{ color: svrResult.verifiedChecksums ? 'var(--dev)' : 'var(--prod)' }">
+                {{ svrResult.verifiedChecksums ? '全部通过' : '存在异常' }}
+              </strong>
+            </div>
+            <div><span>恢复表数</span><strong>{{ svrResult.restoredTables.length }}</strong></div>
+            <div><span>耗时</span><strong>{{ svrResult.durationMs }} ms</strong></div>
+          </div>
+          <div class="br-path-echo">{{ svrResult.summary }}</div>
+          <div v-if="svrResult.warnings.length > 0" class="br-warn-box">
+            <strong>注意事项 ({{ svrResult.warnings.length }})：</strong>
+            <ul>
+              <li v-for="(w, idx) in svrResult.warnings" :key="`svrw-${idx}`">{{ w }}</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="modal-footer" style="margin-top: 8px">
+          <span class="br-muted">逐卷流式解压校验并按表选择性回放，支持先 Dry-Run 验证 SHA-256</span>
+          <div style="display: flex; gap: 8px">
+            <button type="button" class="btn btn-sm" :disabled="svrRunning" @click="emit('close')">
+              关闭
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="
+                svrRunning ||
+                !rsProfileId ||
+                !rsDbName ||
+                !svrManifestPath.trim() ||
+                (!svrDryRun && (rsIsReadOnly || (rsIsProd && !rsProdConfirmed)))
+              "
+              @click="executeStreamingVolumeRestore"
+            >
+              {{ svrRunning ? '分卷恢复中...' : svrDryRun ? '执行 SHA-256 校验预检' : '开始流式分卷恢复' }}
             </button>
           </div>
         </div>
@@ -1336,5 +1781,39 @@ watch(
 .mono {
   font-family: var(--font-mono);
   font-size: 11.5px;
+}
+
+.br-streaming-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.br-peak-mem-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--dev-bg, rgba(16, 185, 129, 0.14));
+  color: var(--dev, #059669);
+}
+
+.br-warn-box {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+  font-size: 11.5px;
+}
+
+.br-warn-box ul {
+  margin: 4px 0 0 16px;
+  padding: 0;
 }
 </style>

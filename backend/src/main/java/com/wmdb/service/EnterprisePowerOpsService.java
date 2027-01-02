@@ -46,11 +46,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
-import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -106,6 +106,8 @@ public class EnterprisePowerOpsService {
     private final MaskingEngine maskingEngine;
     private final SensitiveRowBudgetService sensitiveRowBudgetService;
     private final TicketService ticketService;
+    private StorageBloatAdvisorService storageBloatAdvisorService;
+    private HaClusterCoordinatorService haClusterCoordinatorService;
 
     @Autowired
     public EnterprisePowerOpsService(
@@ -129,6 +131,28 @@ public class EnterprisePowerOpsService {
         this.maskingEngine = maskingEngine != null ? maskingEngine : new MaskingEngine();
         this.sensitiveRowBudgetService = sensitiveRowBudgetService;
         this.ticketService = ticketService;
+    }
+
+    @Autowired(required = false)
+    public void setStorageBloatAdvisorService(StorageBloatAdvisorService storageBloatAdvisorService) {
+        this.storageBloatAdvisorService = storageBloatAdvisorService;
+    }
+
+    @Autowired(required = false)
+    public void setHaClusterCoordinatorService(HaClusterCoordinatorService haClusterCoordinatorService) {
+        this.haClusterCoordinatorService = haClusterCoordinatorService;
+    }
+
+    private StorageBloatAdvisorService resolveStorageBloatAdvisor() {
+        return storageBloatAdvisorService != null
+                ? storageBloatAdvisorService
+                : new StorageBloatAdvisorService(dbInstanceService, targetDataSourceManager, ticketService);
+    }
+
+    public Map<String, Object> getHaClusterStatus() {
+        return haClusterCoordinatorService != null
+                ? haClusterCoordinatorService.getClusterStatus()
+                : new HaClusterCoordinatorService(null).getClusterStatus();
     }
 
     // =========================================================================
@@ -249,6 +273,34 @@ public class EnterprisePowerOpsService {
         private Boolean createTicket;
         private Boolean autoSubmitTicket;
         private String ticketReason;
+        /** 强制通过原生二进制 COM_BINLOG_DUMP 协议实时解码 ROW 行镜像 */
+        private Boolean useBinaryDumpProtocol;
+        /** 可选离线二进制 Binlog Base64 字节块（直接协议帧解码） */
+        private String binaryBinlogBase64;
+        /** 二进制流拉取超时毫秒上限（默认 6000ms） */
+        private Integer binaryDumpTimeoutMs;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class RowBinlogDecodeRequest {
+        private Long instanceId;
+        private String dbName;
+        private String tableName;
+        private String dialect;
+        /** 离线二进制 .bin 或原始事件帧 Base64 编码 */
+        private String binlogBase64;
+        /** 启用直连 COM_BINLOG_DUMP 协议流式解码 */
+        private Boolean useBinaryDumpProtocol;
+        private String binlogFile;
+        private Long startPosition;
+        private Long endPosition;
+        private Integer maxEvents;
+        private Integer timeoutMs;
+        private List<String> columnNames;
+        private List<String> primaryKeyColumns;
     }
 
     public record LiveBinlogEventRow(String logName, long pos, String eventType, long serverId, long endLogPos, String info) {
@@ -322,148 +374,69 @@ public class EnterprisePowerOpsService {
     }
 
     /**
-     * 纯函数解析 MySQL ROW 格式 Binlog 文本并生成逆向补偿 Undo SQL（自动倒序 LIFO、严格转义防注入）
+     * 纯函数解析 MySQL ROW 格式 Binlog 文本并生成逆向补偿 Undo SQL（委托 {@link MysqlBinaryLogPacketDecoder}）
      */
     public static Map<String, Object> parseRowBinlogToUndo(String binlogText,
                                                            String defaultDb,
                                                            String defaultTable,
                                                            List<String> overrideColumnNames,
                                                            String dialectName) {
-        if (binlogText == null || binlogText.isBlank()) {
-            throw new BusinessException("A0400", "Binlog 日志文本不能为空");
-        }
-        SqlDialect dialect = toSqlDialect(dialectName);
-        List<String> safeOverrideCols = new ArrayList<>();
-        if (overrideColumnNames != null) {
-            for (String c : overrideColumnNames) {
-                if (c != null && !c.isBlank()) {
-                    safeOverrideCols.add(validateIdentifier(c, "列名"));
-                }
-            }
-        }
+        return MysqlBinaryLogPacketDecoder.parseRowBinlogToUndo(
+                binlogText, defaultDb, defaultTable, overrideColumnNames, dialectName);
+    }
 
-        Pattern headerPattern = Pattern.compile(
-                "^###\\s+(DELETE\\s+FROM|INSERT\\s+INTO|UPDATE)\\s+(?:`?([A-Za-z0-9_$]{1,64})`?\\.)?`?([A-Za-z0-9_$]{1,64})`?\\s*$",
-                Pattern.CASE_INSENSITIVE);
-        Pattern colValPattern = Pattern.compile("^###\\s+@(\\d+)=(.*)$");
-
-        List<RawBinlogEvent> events = new ArrayList<>();
-        RawBinlogEvent current = null;
-        String section = "";
-
-        String[] lines = binlogText.split("\\r?\\n");
-        for (String rawLine : lines) {
-            String line = rawLine.trim();
-            if (!line.startsWith("###")) {
-                continue;
-            }
-            Matcher hm = headerPattern.matcher(line);
-            if (hm.matches()) {
-                if (current != null) {
-                    events.add(current);
-                }
-                String opRaw = hm.group(1).toUpperCase(Locale.ROOT);
-                String op = opRaw.startsWith("DELETE") ? "DELETE" : (opRaw.startsWith("INSERT") ? "INSERT" : "UPDATE");
-                String db = hm.group(2) != null && !hm.group(2).isBlank() ? validateIdentifier(hm.group(2), "库名") : defaultDb;
-                String tbl = validateIdentifier(hm.group(3), "表名");
-                current = new RawBinlogEvent(op, db != null ? db : "", tbl);
-                section = "";
-                continue;
-            }
-            if (current == null) {
-                continue;
-            }
-            if (line.equalsIgnoreCase("### WHERE")) {
-                section = "WHERE";
-                continue;
-            }
-            if (line.equalsIgnoreCase("### SET")) {
-                section = "SET";
-                continue;
-            }
-            Matcher cm = colValPattern.matcher(line);
-            if (cm.matches()) {
-                int colIdx = Integer.parseInt(cm.group(1));
-                String rawValExpr = cm.group(2).trim();
-                ParsedBinlogValue parsed = parseBinlogColumnValue(rawValExpr, colIdx, safeOverrideCols);
-                if ("WHERE".equals(section)) {
-                    current.beforeCols.put(parsed.colName, parsed.value);
-                } else if ("SET".equals(section)) {
-                    current.afterCols.put(parsed.colName, parsed.value);
-                }
-            }
+    /**
+     * 解码二进制 MySQL ROW 格式 Binlog（支持离线 Base64 二进制块或直连 COM_BINLOG_DUMP 协议）并生成 LIFO 逆向 Undo SQL。
+     */
+    public Map<String, Object> decodeRowBinlog(SysUser user, RowBinlogDecodeRequest req) {
+        if (req == null) {
+            throw new BusinessException("A0400", "二进制 ROW Binlog 解码请求参数不能为空");
         }
-        if (current != null) {
-            events.add(current);
+        DbInstance instance = req.getInstanceId() != null
+                ? dbInstanceService.requireInstanceAccess(req.getInstanceId(), user)
+                : null;
+        String dialect = (req.getDialect() != null && !req.getDialect().isBlank())
+                ? req.getDialect().trim().toLowerCase(Locale.ROOT)
+                : (instance != null ? JdbcUrlSecurityValidator.validateDbType(instance.getDbType()) : "mysql");
+        String dbName = validateOptionalIdentifier(req.getDbName(), "数据库名");
+        if (dbName.isEmpty() && instance != null && instance.getDatabaseName() != null) {
+            dbName = validateOptionalIdentifier(instance.getDatabaseName(), "数据库名");
+        }
+        String tableName = validateOptionalIdentifier(req.getTableName(), "表名");
+        List<String> colNames = req.getColumnNames();
+        if ((colNames == null || colNames.isEmpty()) && instance != null && !dbName.isEmpty() && !tableName.isEmpty()) {
+            colNames = tryFetchTableColumnNames(instance, dbName, tableName);
         }
 
-        if (events.isEmpty()) {
-            throw new BusinessException("A0400", "未在输入文本中识别到有效的 ROW 格式 Binlog 行变更事件（需包含 ### INSERT/UPDATE/DELETE 及 ### WHERE/SET 段）");
-        }
-
-        // 逆序生成补偿 SQL（保证同一主键多次连续变更按 LIFO 顺序无冲突回滚）
-        Collections.reverse(events);
-        List<Map<String, Object>> diffs = new ArrayList<>(events.size());
-        StringBuilder script = new StringBuilder();
-        script.append("-- Pacer 时间点闪回逆向补偿脚本（按事件逆序生成，请审阅后通过工单执行）\n");
-
-        int insertUndoCount = 0;
-        int updateUndoCount = 0;
-        int deleteUndoCount = 0;
-        Set<String> affectedTables = new LinkedHashSet<>();
-
-        int seq = 1;
-        for (RawBinlogEvent ev : events) {
-            String qualified = qualifyTable(ev.db, ev.table, dialect);
-            affectedTables.add(ev.db.isEmpty() ? ev.table : (ev.db + "." + ev.table));
-            String undoSql;
-            List<String> changedCols = new ArrayList<>();
-
-            if ("DELETE".equals(ev.op)) {
-                undoSql = buildUndoInsertSql(qualified, ev.beforeCols, dialect);
-                insertUndoCount++;
-                changedCols.addAll(ev.beforeCols.keySet());
-            } else if ("INSERT".equals(ev.op)) {
-                undoSql = buildUndoDeleteSql(qualified, ev.afterCols, null, dialect);
-                deleteUndoCount++;
-                changedCols.addAll(ev.afterCols.keySet());
-            } else {
-                for (Map.Entry<String, Object> e : ev.beforeCols.entrySet()) {
-                    Object afterV = ev.afterCols.get(e.getKey());
-                    if (!Objects.equals(e.getValue(), afterV)) {
-                        changedCols.add(e.getKey());
-                    }
-                }
-                undoSql = buildUndoUpdateSql(qualified, ev.beforeCols, ev.afterCols, null, dialect);
-                updateUndoCount++;
+        MysqlBinaryLogPacketDecoder.BinlogDecodeResult decoded;
+        String mode;
+        if (req.getBinlogBase64() != null && !req.getBinlogBase64().isBlank()) {
+            decoded = MysqlBinaryLogPacketDecoder.decodeBinlogBase64(req.getBinlogBase64(), dbName, tableName, colNames);
+            mode = "BINARY_ROW_BASE64";
+        } else if (Boolean.TRUE.equals(req.getUseBinaryDumpProtocol()) && instance != null) {
+            String targetFile = req.getBinlogFile() != null ? req.getBinlogFile().trim() : "";
+            if (targetFile.isEmpty() || !SAFE_BINLOG_FILE.matcher(targetFile).matches()) {
+                throw new BusinessException("A0400", "直连 COM_BINLOG_DUMP 模式必须提供合法的 Binlog 文件名");
             }
-
-            Map<String, Object> diff = new LinkedHashMap<>();
-            diff.put("eventIndex", seq++);
-            diff.put("operationType", ev.op);
-            diff.put("dbName", ev.db);
-            diff.put("tableName", ev.table);
-            diff.put("beforeRow", ev.beforeCols);
-            diff.put("afterRow", ev.afterCols);
-            diff.put("changedColumns", changedCols);
-            diff.put("undoSql", undoSql);
-            diffs.add(diff);
-            script.append(undoSql).append("\n");
+            MysqlBinaryLogPacketDecoder.HostPort hp = MysqlBinaryLogPacketDecoder.resolveMysqlHostPort(
+                    instance.getHost(), instance.getPort(), instance.getJdbcUrl());
+            String password = dbInstanceService.resolvePassword(instance);
+            long startPos = req.getStartPosition() != null && req.getStartPosition() >= 4L ? req.getStartPosition() : 4L;
+            int maxEvents = req.getMaxEvents() != null ? req.getMaxEvents() : 300;
+            int timeoutMs = req.getTimeoutMs() != null ? req.getTimeoutMs() : 6000;
+            decoded = MysqlBinaryLogPacketDecoder.streamBinlogDumpPackets(
+                    hp.host(), hp.port(), instance.getUsername(), password,
+                    targetFile, startPos, req.getEndPosition(), maxEvents, timeoutMs, dbName, tableName, colNames);
+            mode = "LIVE_COM_BINLOG_DUMP";
+        } else {
+            throw new BusinessException("A0400", "请提供二进制 Binlog Base64 数据块，或指定实例并启用 useBinaryDumpProtocol=true");
         }
 
-        Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("totalEvents", diffs.size());
-        summary.put("insertUndoCount", insertUndoCount);
-        summary.put("updateUndoCount", updateUndoCount);
-        summary.put("deleteUndoCount", deleteUndoCount);
-        summary.put("affectedTables", new ArrayList<>(affectedTables));
-
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("dialect", dialect.name().toLowerCase(Locale.ROOT));
-        result.put("diffs", diffs);
-        result.put("undoScript", script.toString());
-        result.put("summary", summary);
-        result.put("probeStatus", "PARSED");
+        Map<String, Object> result = MysqlBinaryLogPacketDecoder.buildUndoFromDecodedRows(
+                decoded, dbName, tableName, colNames, req.getPrimaryKeyColumns(), dialect);
+        result.put("mode", mode);
+        result.put("instanceId", instance != null ? instance.getId() : null);
+        result.put("binaryProtocolUsed", true);
         return result;
     }
 
@@ -771,145 +744,12 @@ public class EnterprisePowerOpsService {
                                                        LiveFlashbackExtractRequest req,
                                                        int limit) {
         String password = dbInstanceService.resolvePassword(instance);
-        String jdbcUrl = JdbcUrlSecurityValidator.withDatabase(dialect, instance.getJdbcUrl(), dbName);
-        Map<String, Object> masterStatus = new LinkedHashMap<>();
-        List<Map<String, Object>> binlogFiles = new ArrayList<>();
-        List<LiveBinlogEventRow> rawEvents = new ArrayList<>();
-        List<String> boundColumns = new ArrayList<>();
-        List<String> pkColumns = req.getPrimaryKeyColumns() != null
-                ? req.getPrimaryKeyColumns().stream().filter(s -> s != null && !s.isBlank()).map(c -> validateIdentifier(c, "主键列")).toList()
-                : new ArrayList<>();
-        String probeStatus = "LIVE_EXTRACTED";
-        String probeMessage = "已通过网络实时拉取 Binlog 事件并绑定表结构元数据";
-
-        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
-            try { conn.setReadOnly(true); } catch (Exception ignored) {}
-
-            // 1. SHOW MASTER STATUS (兼容 MySQL 8.4+ SHOW BINARY LOG STATUS)
-            boolean masterQueried = false;
-            for (String statusSql : List.of("SHOW MASTER STATUS", "SHOW BINARY LOG STATUS")) {
-                try (Statement st = conn.createStatement()) {
-                    st.setQueryTimeout(8);
-                    try (ResultSet rs = st.executeQuery(statusSql)) {
-                        if (rs.next()) {
-                            masterStatus.put("file", safeString(rs.getString(1)));
-                            masterStatus.put("position", rs.getLong(2));
-                            ResultSetMetaData md = rs.getMetaData();
-                            if (md.getColumnCount() >= 5) {
-                                masterStatus.put("executedGtidSet", safeString(rs.getString(5)));
-                            }
-                            masterQueried = true;
-                            break;
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-
-            // 2. SHOW BINARY LOGS
-            try (Statement st = conn.createStatement()) {
-                st.setQueryTimeout(8);
-                try (ResultSet rs = st.executeQuery("SHOW BINARY LOGS")) {
-                    while (rs.next()) {
-                        Map<String, Object> f = new LinkedHashMap<>();
-                        f.put("logName", safeString(rs.getString(1)));
-                        f.put("fileSize", rs.getLong(2));
-                        binlogFiles.add(f);
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-
-            // 3. 确定目标 Binlog 文件与起始位点
-            String targetFile = req.getBinlogFile() != null ? req.getBinlogFile().trim() : "";
-            if (targetFile.isEmpty() && masterStatus.get("file") != null) {
-                targetFile = String.valueOf(masterStatus.get("file"));
-            }
-            if (targetFile.isEmpty() && !binlogFiles.isEmpty()) {
-                targetFile = String.valueOf(binlogFiles.get(binlogFiles.size() - 1).get("logName"));
-            }
-            if (!targetFile.isEmpty() && !SAFE_BINLOG_FILE.matcher(targetFile).matches()) {
-                throw new BusinessException("A0400", "非法的 Binlog 文件名：" + targetFile);
-            }
-
-            long startPos = req.getStartPosition() != null && req.getStartPosition() >= 4L ? req.getStartPosition() : 4L;
-            Long endPos = req.getEndPosition();
-
-            // 4. SHOW BINLOG EVENTS IN '<file>' FROM <pos> LIMIT <limit>
-            if (!targetFile.isEmpty()) {
-                String eventsSql = "SHOW BINLOG EVENTS IN '" + targetFile + "' FROM " + startPos + " LIMIT " + limit;
-                try (Statement st = conn.createStatement()) {
-                    st.setQueryTimeout(PROBE_TIMEOUT_SEC);
-                    try (ResultSet rs = st.executeQuery(eventsSql)) {
-                        while (rs.next()) {
-                            long pos = rs.getLong("Pos");
-                            long endLogPos = rs.getLong("End_log_pos");
-                            if (endPos != null && endPos > 0 && pos > endPos) {
-                                break;
-                            }
-                            rawEvents.add(new LiveBinlogEventRow(
-                                    safeString(rs.getString("Log_name")),
-                                    pos,
-                                    safeString(rs.getString("Event_type")),
-                                    rs.getLong("Server_id"),
-                                    endLogPos,
-                                    safeString(rs.getString("Info"))));
-                        }
-                    }
-                }
-            } else if (!masterQueried) {
-                probeStatus = "BINLOG_DISABLED_OR_NO_PRIVILEGE";
-                probeMessage = "目标实例未开启 Binlog 或账号缺少 REPLICATION CLIENT / SHOW BINARY LOGS 权限";
-            }
-
-            // 5. information_schema.COLUMNS 列序与主键元数据绑定
-            if (!dbName.isEmpty() && !tableName.isEmpty()) {
-                try (PreparedStatement ps = conn.prepareStatement(
-                        "SELECT COLUMN_NAME, COLUMN_KEY FROM information_schema.COLUMNS "
-                                + "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
-                    ps.setQueryTimeout(8);
-                    ps.setString(1, dbName);
-                    ps.setString(2, tableName);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        List<String> probedPks = new ArrayList<>();
-                        while (rs.next()) {
-                            String col = rs.getString(1);
-                            String key = rs.getString(2);
-                            if (col != null && SAFE_IDENTIFIER.matcher(col).matches()) {
-                                boundColumns.add(col);
-                                if ("PRI".equalsIgnoreCase(key)) {
-                                    probedPks.add(col);
-                                }
-                            }
-                        }
-                        if (pkColumns.isEmpty() && !probedPks.isEmpty()) {
-                            pkColumns = probedPks;
-                        }
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        } catch (BusinessException be) {
-            throw be;
-        } catch (Exception ex) {
-            log.warn("实时拉取 MySQL Binlog 事件失败 ({}): {}", instance.getName(), ex.getMessage());
-            probeStatus = "DEGRADED";
-            probeMessage = "实时拉取 Binlog 事件降级：" + SqlQueryService.sanitizeDbError(ex);
-        }
-
-        Map<String, Object> parsed = parseLiveMysqlBinlogEvents(rawEvents, dbName, tableName, boundColumns, pkColumns, dialect);
-        parsed.put("mode", "LIVE_MYSQL_BINLOG");
-        parsed.put("masterStatus", masterStatus);
-        parsed.put("binlogFiles", binlogFiles);
-        parsed.put("tableColumns", boundColumns);
-        parsed.put("primaryKeyColumns", pkColumns);
-        parsed.put("probeStatus", probeStatus);
-        parsed.put("probeMessage", probeMessage);
-        return parsed;
+        return MysqlBinaryLogPacketDecoder.extractMysqlLiveBinlog(
+                targetDataSourceManager, instance, password, dialect, dbName, tableName, req, limit);
     }
 
     /**
-     * 纯函数解析 SHOW BINLOG EVENTS 实时事件流，识别 Table_map、Write/Update/Delete_rows、Query/Xid/Gtid 事务边界并生成 Undo 预览。
+     * 纯函数解析 SHOW BINLOG EVENTS 实时事件流（委托 {@link MysqlBinaryLogPacketDecoder}）。
      */
     public static Map<String, Object> parseLiveMysqlBinlogEvents(List<LiveBinlogEventRow> events,
                                                                  String filterDb,
@@ -917,167 +757,8 @@ public class EnterprisePowerOpsService {
                                                                  List<String> boundColumns,
                                                                  List<String> pkCols,
                                                                  String dialectName) {
-        SqlDialect dialect = toSqlDialect(dialectName);
-        List<LiveBinlogEventRow> safeEvents = events != null ? events : Collections.emptyList();
-        List<Map<String, Object>> structuredEvents = new ArrayList<>();
-        List<Map<String, Object>> diffs = new ArrayList<>();
-        StringBuilder undoScript = new StringBuilder();
-        undoScript.append("-- Pacer 实时网络 Binlog 闪回分析与逆向补偿脚本\n");
-
-        String currentGtid = "";
-        String activeTableDb = filterDb != null ? filterDb : "";
-        String activeTableName = filterTable != null ? filterTable : "";
-        int rowEventCount = 0;
-        int statementDmlCount = 0;
-        int insertUndo = 0, updateUndo = 0, deleteUndo = 0;
-
-        Pattern tableMapPattern = Pattern.compile("table_id:\\s*\\d+\\s+\\(([^.\\s)]+)\\.([^\\s)]+)\\)", Pattern.CASE_INSENSITIVE);
-        StringBuilder embeddedRowBlocks = new StringBuilder();
-
-        for (LiveBinlogEventRow ev : safeEvents) {
-            if (ev == null) continue;
-            String type = ev.eventType() != null ? ev.eventType().trim() : "";
-            String info = ev.info() != null ? ev.info().trim() : "";
-
-            if ("Gtid".equalsIgnoreCase(type) || "Anonymous_Gtid".equalsIgnoreCase(type)) {
-                currentGtid = info;
-            }
-            if ("Table_map".equalsIgnoreCase(type)) {
-                Matcher tm = tableMapPattern.matcher(info);
-                if (tm.find()) {
-                    activeTableDb = tm.group(1).replace("`", "").trim();
-                    activeTableName = tm.group(2).replace("`", "").trim();
-                }
-            }
-
-            boolean matchesTarget = true;
-            if (filterDb != null && !filterDb.isBlank() && !activeTableDb.isBlank()
-                    && !filterDb.equalsIgnoreCase(activeTableDb)) {
-                matchesTarget = false;
-            }
-            if (filterTable != null && !filterTable.isBlank() && !activeTableName.isBlank()
-                    && !filterTable.equalsIgnoreCase(activeTableName)) {
-                matchesTarget = false;
-            }
-
-            boolean isRowEvent = type.startsWith("Write_rows") || type.startsWith("Update_rows") || type.startsWith("Delete_rows");
-            boolean isQueryEvent = "Query".equalsIgnoreCase(type);
-            if (isRowEvent && matchesTarget) {
-                rowEventCount++;
-                if (info.contains("### ")) {
-                    embeddedRowBlocks.append(info).append('\n');
-                }
-            }
-
-            // 若为 STATEMENT/MIXED 格式 DML Query 事件（如 INSERT INTO ... / UPDATE ... / DELETE ...）
-            if (isQueryEvent && !info.isEmpty()) {
-                String cleanInfo = info;
-                int semi = info.indexOf(';');
-                if (semi > 0 && info.substring(0, semi).trim().toLowerCase(Locale.ROOT).startsWith("use ")) {
-                    String useDb = info.substring(4, semi).replace("`", "").trim();
-                    if (SAFE_IDENTIFIER.matcher(useDb).matches()) {
-                        activeTableDb = useDb;
-                    }
-                    cleanInfo = info.substring(semi + 1).trim();
-                }
-                String upper = cleanInfo.toUpperCase(Locale.ROOT);
-                if ((upper.startsWith("INSERT ") || upper.startsWith("UPDATE ") || upper.startsWith("DELETE "))
-                        && (filterTable == null || filterTable.isBlank()
-                        || cleanInfo.toLowerCase(Locale.ROOT).contains(filterTable.toLowerCase(Locale.ROOT)))) {
-                    statementDmlCount++;
-                    String op = upper.startsWith("INSERT ") ? "INSERT" : (upper.startsWith("UPDATE ") ? "UPDATE" : "DELETE");
-                    String noteSql = "-- [pos=" + ev.pos() + ".." + ev.endLogPos() + "] 原语句 (" + op + "): " + cleanInfo;
-                    Map<String, Object> diff = buildDiffItem(
-                            diffs.size() + 1, op, activeTableDb,
-                            activeTableName.isEmpty() ? filterTable : activeTableName,
-                            Collections.emptyMap(), Collections.emptyMap(),
-                            boundColumns != null ? boundColumns : Collections.emptyList(),
-                            noteSql);
-                    diff.put("logName", ev.logName());
-                    diff.put("pos", ev.pos());
-                    diff.put("endLogPos", ev.endLogPos());
-                    diff.put("gtid", currentGtid);
-                    diffs.add(diff);
-                    undoScript.append(noteSql).append('\n');
-                }
-            }
-
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("logName", ev.logName());
-            item.put("pos", ev.pos());
-            item.put("endLogPos", ev.endLogPos());
-            item.put("eventType", type);
-            item.put("serverId", ev.serverId());
-            item.put("gtid", currentGtid);
-            item.put("dbName", activeTableDb);
-            item.put("tableName", activeTableName);
-            item.put("info", info);
-            item.put("matchesTarget", matchesTarget);
-            structuredEvents.add(item);
-        }
-
-        // 若实时事件中包含已解码的 ROW 行片段，直接调用行级逆向解析器生成完整 LIFO Undo SQL
-        if (!embeddedRowBlocks.isEmpty()) {
-            Map<String, Object> rowParsed = parseRowBinlogToUndo(
-                    embeddedRowBlocks.toString(),
-                    filterDb != null ? filterDb : activeTableDb,
-                    filterTable != null ? filterTable : activeTableName,
-                    boundColumns,
-                    dialect.name());
-            @SuppressWarnings("unchecked")
-            List<Map<String, Object>> rowDiffs = (List<Map<String, Object>>) rowParsed.get("diffs");
-            @SuppressWarnings("unchecked")
-            Map<String, Object> rowSummary = (Map<String, Object>) rowParsed.get("summary");
-            if (rowDiffs != null) {
-                diffs = rowDiffs;
-            }
-            undoScript = new StringBuilder(String.valueOf(rowParsed.get("undoScript")));
-            if (rowSummary != null) {
-                insertUndo = ((Number) rowSummary.getOrDefault("insertUndoCount", 0)).intValue();
-                updateUndo = ((Number) rowSummary.getOrDefault("updateUndoCount", 0)).intValue();
-                deleteUndo = ((Number) rowSummary.getOrDefault("deleteUndoCount", 0)).intValue();
-            }
-        } else if (rowEventCount > 0 && diffs.isEmpty()) {
-            undoScript.append("-- 检测到 ").append(rowEventCount)
-                    .append(" 条 ROW 格式二进制行事件（已绑定字段：")
-                    .append(boundColumns != null && !boundColumns.isEmpty() ? String.join(", ", boundColumns) : "待查询表结构")
-                    .append("）。\n");
-            for (Map<String, Object> evItem : structuredEvents) {
-                String t = String.valueOf(evItem.get("eventType"));
-                if (Boolean.TRUE.equals(evItem.get("matchesTarget"))
-                        && (t.startsWith("Write_rows") || t.startsWith("Update_rows") || t.startsWith("Delete_rows"))) {
-                    String op = t.startsWith("Write_rows") ? "INSERT" : (t.startsWith("Update_rows") ? "UPDATE" : "DELETE");
-                    Map<String, Object> d = buildDiffItem(
-                            diffs.size() + 1, op,
-                            String.valueOf(evItem.get("dbName")),
-                            String.valueOf(evItem.get("tableName")),
-                            Collections.emptyMap(), Collections.emptyMap(),
-                            boundColumns != null ? boundColumns : Collections.emptyList(),
-                            "-- ROW 事件位点 " + evItem.get("logName") + ":" + evItem.get("pos") + ".." + evItem.get("endLogPos") + " (" + t + ")");
-                    d.put("logName", evItem.get("logName"));
-                    d.put("pos", evItem.get("pos"));
-                    d.put("endLogPos", evItem.get("endLogPos"));
-                    d.put("gtid", evItem.get("gtid"));
-                    diffs.add(d);
-                }
-            }
-        }
-
-        Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("totalBinlogEvents", structuredEvents.size());
-        summary.put("matchedRowEvents", rowEventCount);
-        summary.put("statementDmlEvents", statementDmlCount);
-        summary.put("totalEvents", diffs.size());
-        summary.put("insertUndoCount", insertUndo);
-        summary.put("updateUndoCount", updateUndo);
-        summary.put("deleteUndoCount", deleteUndo);
-
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("events", structuredEvents);
-        res.put("diffs", diffs);
-        res.put("undoScript", undoScript.toString());
-        res.put("summary", summary);
-        return res;
+        return MysqlBinaryLogPacketDecoder.parseLiveMysqlBinlogEvents(
+                events, filterDb, filterTable, boundColumns, pkCols, dialectName);
     }
 
     private Map<String, Object> extractOracleDamengLiveFlashback(DbInstance instance,
@@ -1760,119 +1441,8 @@ public class EnterprisePowerOpsService {
         }
     }
 
-    private static final class RawBinlogEvent {
-        final String op;
-        final String db;
-        final String table;
-        final LinkedHashMap<String, Object> beforeCols = new LinkedHashMap<>();
-        final LinkedHashMap<String, Object> afterCols = new LinkedHashMap<>();
-
-        RawBinlogEvent(String op, String db, String table) {
-            this.op = op;
-            this.db = db;
-            this.table = table;
-        }
-    }
-
-    private record ParsedBinlogValue(String colName, Object value) {
-    }
-
-    private static ParsedBinlogValue parseBinlogColumnValue(String rawExpr, int oneBasedIdx, List<String> overrideCols) {
-        String expr = rawExpr;
-        String hintCol = null;
-        // 提取尾部注释（如 /* INT meta=0 ... */ 或 /* col=mobile */）
-        int commentIdx = findOutsideQuotesComment(expr);
-        if (commentIdx >= 0) {
-            String comment = expr.substring(commentIdx);
-            Matcher hintM = Pattern.compile("col=([A-Za-z0-9_$]{1,64})").matcher(comment);
-            if (hintM.find()) {
-                hintCol = hintM.group(1);
-            }
-            expr = expr.substring(0, commentIdx).trim();
-        }
-        String colName;
-        if (overrideCols != null && oneBasedIdx >= 1 && oneBasedIdx <= overrideCols.size()) {
-            colName = overrideCols.get(oneBasedIdx - 1);
-        } else if (hintCol != null && SAFE_IDENTIFIER.matcher(hintCol).matches()) {
-            colName = hintCol;
-        } else {
-            colName = "col_" + oneBasedIdx;
-        }
-
-        Object value;
-        if ("NULL".equalsIgnoreCase(expr)) {
-            value = null;
-        } else if (expr.length() >= 2 && expr.startsWith("'") && expr.endsWith("'")) {
-            String inner = expr.substring(1, expr.length() - 1);
-            value = unescapeBinlogString(inner);
-        } else if (expr.matches("^-?\\d+$")) {
-            try {
-                value = Long.parseLong(expr);
-            } catch (NumberFormatException e) {
-                value = new BigDecimal(expr);
-            }
-        } else if (expr.matches("^-?\\d+\\.\\d+$")) {
-            value = new BigDecimal(expr);
-        } else {
-            value = expr;
-        }
-        return new ParsedBinlogValue(colName, value);
-    }
-
-    private static int findOutsideQuotesComment(String s) {
-        boolean inQuote = false;
-        for (int i = 0; i < s.length() - 1; i++) {
-            char c = s.charAt(i);
-            if (c == '\\' && inQuote) {
-                i++;
-                continue;
-            }
-            if (c == '\'') {
-                if (inQuote && i + 1 < s.length() && s.charAt(i + 1) == '\'') {
-                    i++;
-                    continue;
-                }
-                inQuote = !inQuote;
-            } else if (!inQuote && c == '/' && s.charAt(i + 1) == '*') {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private static String unescapeBinlogString(String inner) {
-        StringBuilder sb = new StringBuilder(inner.length());
-        for (int i = 0; i < inner.length(); i++) {
-            char c = inner.charAt(i);
-            if (c == '\\' && i + 1 < inner.length()) {
-                char next = inner.charAt(++i);
-                switch (next) {
-                    case 'n' -> sb.append('\n');
-                    case 'r' -> sb.append('\r');
-                    case 't' -> sb.append('\t');
-                    case '\\' -> sb.append('\\');
-                    case '\'' -> sb.append('\'');
-                    case '"' -> sb.append('"');
-                    default -> sb.append(next);
-                }
-            } else if (c == '\'' && i + 1 < inner.length() && inner.charAt(i + 1) == '\'') {
-                sb.append('\'');
-                i++;
-            } else {
-                sb.append(c);
-            }
-        }
-        return sb.toString();
-    }
-
     private static String buildUndoInsertSql(String qualifiedTable, Map<String, Object> beforeCols, SqlDialect dialect) {
-        List<String> cols = new ArrayList<>();
-        List<String> vals = new ArrayList<>();
-        for (Map.Entry<String, Object> e : beforeCols.entrySet()) {
-            cols.add(quoteIdent(e.getKey(), dialect));
-            vals.add(SqlLiteral.of(e.getValue(), dialect));
-        }
-        return "INSERT INTO " + qualifiedTable + " (" + String.join(", ", cols) + ") VALUES (" + String.join(", ", vals) + ");";
+        return MysqlBinaryLogPacketDecoder.buildUndoInsertSql(qualifiedTable, beforeCols, dialect);
     }
 
     private static String buildUndoUpdateSql(String qualifiedTable,
@@ -1880,86 +1450,24 @@ public class EnterprisePowerOpsService {
                                              Map<String, Object> afterCols,
                                              List<String> pkCols,
                                              SqlDialect dialect) {
-        List<String> sets = new ArrayList<>();
-        for (Map.Entry<String, Object> e : beforeCols.entrySet()) {
-            if (!Objects.equals(e.getValue(), afterCols.get(e.getKey()))) {
-                sets.add(quoteIdent(e.getKey(), dialect) + " = " + SqlLiteral.of(e.getValue(), dialect));
-            }
-        }
-        if (sets.isEmpty()) {
-            for (Map.Entry<String, Object> e : beforeCols.entrySet()) {
-                sets.add(quoteIdent(e.getKey(), dialect) + " = " + SqlLiteral.of(e.getValue(), dialect));
-            }
-        }
-        String where = buildWhereClause(afterCols.isEmpty() ? beforeCols : afterCols, pkCols, dialect);
-        String limitSuffix = dialect == SqlDialect.MYSQL ? " LIMIT 1" : "";
-        return "UPDATE " + qualifiedTable + " SET " + String.join(", ", sets) + " WHERE " + where + limitSuffix + ";";
+        return MysqlBinaryLogPacketDecoder.buildUndoUpdateSql(qualifiedTable, beforeCols, afterCols, pkCols, dialect);
     }
 
     private static String buildUndoDeleteSql(String qualifiedTable,
                                              Map<String, Object> afterCols,
                                              List<String> pkCols,
                                              SqlDialect dialect) {
-        String where = buildWhereClause(afterCols, pkCols, dialect);
-        String limitSuffix = dialect == SqlDialect.MYSQL ? " LIMIT 1" : "";
-        return "DELETE FROM " + qualifiedTable + " WHERE " + where + limitSuffix + ";";
-    }
-
-    private static String buildWhereClause(Map<String, Object> row, List<String> pkCols, SqlDialect dialect) {
-        List<String> conds = new ArrayList<>();
-        if (pkCols != null && !pkCols.isEmpty()) {
-            boolean allPkPresent = true;
-            for (String pk : pkCols) {
-                if (!row.containsKey(pk)) {
-                    allPkPresent = false;
-                    break;
-                }
-            }
-            if (allPkPresent) {
-                for (String pk : pkCols) {
-                    conds.add(buildEqPredicate(pk, row.get(pk), dialect));
-                }
-                return String.join(" AND ", conds);
-            }
-        }
-        for (Map.Entry<String, Object> e : row.entrySet()) {
-            conds.add(buildEqPredicate(e.getKey(), e.getValue(), dialect));
-        }
-        return String.join(" AND ", conds);
-    }
-
-    private static String buildEqPredicate(String col, Object val, SqlDialect dialect) {
-        String qCol = quoteIdent(col, dialect);
-        if (val == null) {
-            return qCol + " IS NULL";
-        }
-        return qCol + " = " + SqlLiteral.of(val, dialect);
+        return MysqlBinaryLogPacketDecoder.buildUndoDeleteSql(qualifiedTable, afterCols, pkCols, dialect);
     }
 
     private static LinkedHashMap<String, Object> sanitizeRowKeys(Map<String, Object> row) {
-        LinkedHashMap<String, Object> clean = new LinkedHashMap<>();
-        if (row != null) {
-            for (Map.Entry<String, Object> e : row.entrySet()) {
-                String safeCol = validateIdentifier(e.getKey(), "列名");
-                clean.put(safeCol, e.getValue());
-            }
-        }
-        return clean;
+        return MysqlBinaryLogPacketDecoder.sanitizeRowKeys(row);
     }
 
     private static Map<String, Object> buildDiffItem(int idx, String op, String db, String tbl,
                                                      Map<String, Object> before, Map<String, Object> after,
                                                      List<String> changed, String undoSql) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("eventIndex", idx);
-        m.put("operationType", op);
-        m.put("dbName", db != null ? db : "");
-        m.put("tableName", tbl);
-        m.put("beforeRow", before);
-        m.put("afterRow", after);
-        m.put("changedColumns", changed);
-        m.put("undoSql", undoSql);
-        return m;
+        return MysqlBinaryLogPacketDecoder.buildDiffItem(idx, op, db, tbl, before, after, changed, undoSql);
     }
 
     private static String buildPkKey(Map<String, Object> row, List<String> pkCols) {
@@ -4662,10 +4170,24 @@ public class EnterprisePowerOpsService {
     }
 
     /**
-     * 每日凌晨 02:15 自动巡检并执行已启用的分区表预建与过期清理策略
+     * 每日凌晨 02:15 自动巡检并执行已启用的分区表预建与过期清理策略（多副本 HA 分布式互斥锁保护）
      */
     @Scheduled(cron = "0 15 2 * * ?")
     public void scheduledPartitionLifecycleMaintenance() {
+        if (haClusterCoordinatorService != null) {
+            boolean ran = haClusterCoordinatorService.tryRunWithClusterLock(
+                    "scheduled:partition-lifecycle-maintenance",
+                    Duration.ofMinutes(20),
+                    this::runScheduledPartitionLifecycleMaintenanceInternal);
+            if (!ran) {
+                log.debug("[EnterprisePowerOps] 其他副本正在执行分区生命周期定时巡检，本节点跳过本次触发");
+            }
+            return;
+        }
+        runScheduledPartitionLifecycleMaintenanceInternal();
+    }
+
+    private void runScheduledPartitionLifecycleMaintenanceInternal() {
         List<PartitionLifecyclePolicy> policies;
         try {
             policies = partitionPolicyMapper.selectList(new QueryWrapper<PartitionLifecyclePolicy>().eq("enabled", 1));
@@ -6048,672 +5570,27 @@ public class EnterprisePowerOpsService {
     }
 
     /**
-     * 实时探测目标实例库表存储空间 Treemap、碎片膨胀率、90 天容量增长预测、零命中索引与左前缀冗余索引清单。
+     * 实时探测目标实例库表存储空间 Treemap、碎片膨胀率、90 天容量增长预测、零命中索引与左前缀冗余索引清单（委托 {@link StorageBloatAdvisorService}）。
      */
     public Map<String, Object> analyzeStorageBloat(SysUser user, Long instanceId, String dbName) {
-        if (instanceId == null) {
-            throw new BusinessException("A0400", "目标实例 ID 不能为空");
-        }
-        DbInstance instance = dbInstanceService.requireInstanceAccess(instanceId, user);
-        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
-        String filterDb = validateOptionalIdentifier(dbName, "数据库名");
-        String password = dbInstanceService.resolvePassword(instance);
-        String jdbcUrl = filterDb.isEmpty()
-                ? instance.getJdbcUrl()
-                : JdbcUrlSecurityValidator.withDatabase(dbType, instance.getJdbcUrl(), filterDb);
-
-        List<TableStorageMetric> tableMetrics = new ArrayList<>();
-        List<IndexUsageMetric> indexUsages = new ArrayList<>();
-        List<IndexDefinitionMeta> indexDefs = new ArrayList<>();
-        String probeStatus = "LIVE_PROBED";
-        String probeMessage = "已实时采集目标实例表空间、膨胀碎片率及索引使用统计";
-
-        try (Connection conn = targetDataSourceManager.getConnection(instance, jdbcUrl, instance.getUsername(), password, PROBE_TIMEOUT_SEC)) {
-            try { conn.setReadOnly(true); } catch (Exception ignored) {}
-            if ("mysql".equals(dbType) || "mariadb".equals(dbType) || "tidb".equals(dbType) || "oceanbase".equals(dbType)) {
-                collectMysqlStorageAndIndexMetrics(conn, filterDb, tableMetrics, indexUsages, indexDefs);
-            } else if ("postgresql".equals(dbType) || "postgres".equals(dbType) || "opengauss".equals(dbType) || "kingbase".equals(dbType)) {
-                collectPostgresStorageAndIndexMetrics(conn, filterDb, tableMetrics, indexUsages, indexDefs);
-            } else {
-                probeStatus = "UNSUPPORTED_ENGINE";
-                probeMessage = "当前数据库引擎暂不支持自动存储膨胀与零命中索引采集";
-            }
-        } catch (Exception ex) {
-            log.warn("实时采集实例 {} 存储空间与索引统计降级: {}", instance.getName(), ex.getMessage());
-            probeStatus = "DEGRADED";
-            probeMessage = "目标实例不可达或缺少元数据统计视图权限，已优雅返回空分析报告";
-        }
-
-        Map<String, Object> report = analyzeStorageBloatAndIndexes(dbType, tableMetrics, indexUsages, indexDefs);
-        report.put("instanceId", instance.getId());
-        report.put("instanceName", instance.getName());
-        report.put("dbName", filterDb);
-        report.put("probeStatus", probeStatus);
-        report.put("probeMessage", probeMessage);
-        report.put("probedAt", Instant.now().toString());
-        return report;
+        return resolveStorageBloatAdvisor().analyzeStorageBloat(user, instanceId, dbName);
     }
 
     /**
-     * 纯函数计算存储空间 Treemap 层级、碎片/死元组膨胀排行、90 天增长预测、零命中索引与左前缀冗余索引清单。
+     * 纯函数计算存储空间 Treemap 层级、碎片/死元组膨胀排行、90 天增长预测、零命中索引与左前缀冗余索引清单（委托 {@link StorageBloatAdvisorService}）。
      */
     public static Map<String, Object> analyzeStorageBloatAndIndexes(String dbType,
                                                                     List<TableStorageMetric> tables,
                                                                     List<IndexUsageMetric> indexUsages,
                                                                     List<IndexDefinitionMeta> indexDefs) {
-        SqlDialect dialect = toSqlDialect(dbType);
-        boolean isPg = dialect == SqlDialect.POSTGRES;
-        List<TableStorageMetric> safeTables = tables != null ? tables : Collections.emptyList();
-        List<IndexUsageMetric> safeUsages = indexUsages != null ? indexUsages : Collections.emptyList();
-        List<IndexDefinitionMeta> safeDefs = indexDefs != null ? indexDefs : Collections.emptyList();
-
-        long totalDataBytes = 0L;
-        long totalIndexBytes = 0L;
-        long totalReclaimableBytes = 0L;
-        long oldestCreateMs = Long.MAX_VALUE;
-
-        Map<String, List<Map<String, Object>>> dbTableNodes = new LinkedHashMap<>();
-        Map<String, double[]> dbTotals = new LinkedHashMap<>(); // [dataMb, indexMb, reclaimableMb, totalMb]
-        List<Map<String, Object>> bloatedTables = new ArrayList<>();
-
-        for (TableStorageMetric tm : safeTables) {
-            if (tm == null || tm.tableName() == null || tm.tableName().isBlank()) continue;
-            String db = tm.dbName() != null && !tm.dbName().isBlank() ? tm.dbName().trim() : (isPg ? "public" : "default");
-            String tbl = tm.tableName().trim();
-            long dataB = Math.max(0L, tm.dataBytes());
-            long idxB = Math.max(0L, tm.indexBytes());
-            long totalB = dataB + idxB + (isPg ? 0L : Math.max(0L, tm.freeBytes()));
-
-            double bloatPct;
-            long reclaimB;
-            if (isPg) {
-                long totalTup = Math.max(0L, tm.liveTuples()) + Math.max(0L, tm.deadTuples());
-                bloatPct = totalTup > 0 ? round2((tm.deadTuples() * 100.0d) / totalTup) : 0.0d;
-                reclaimB = Math.round(totalB * (bloatPct / 100.0d));
-            } else {
-                long freeB = Math.max(0L, tm.freeBytes());
-                bloatPct = totalB > 0 ? round2((freeB * 100.0d) / totalB) : 0.0d;
-                reclaimB = freeB;
-            }
-
-            totalDataBytes += dataB;
-            totalIndexBytes += idxB;
-            totalReclaimableBytes += reclaimB;
-            if (tm.createTime() != null && tm.createTime().getTime() > 0) {
-                oldestCreateMs = Math.min(oldestCreateMs, tm.createTime().getTime());
-            }
-
-            double dataMb = bytesToMb(dataB);
-            double indexMb = bytesToMb(idxB);
-            double reclaimMb = bytesToMb(reclaimB);
-            double totalMb = bytesToMb(totalB);
-            String healthStatus = bloatPct >= 30.0d ? "CRITICAL" : (bloatPct >= 15.0d ? "WARNING" : "HEALTHY");
-
-            Map<String, Object> leaf = new LinkedHashMap<>();
-            leaf.put("name", tbl);
-            leaf.put("dbName", db);
-            leaf.put("engine", safeString(tm.engine()));
-            leaf.put("tableRows", tm.tableRows());
-            leaf.put("dataMb", dataMb);
-            leaf.put("indexMb", indexMb);
-            leaf.put("reclaimableMb", reclaimMb);
-            leaf.put("totalMb", totalMb);
-            leaf.put("bloatPct", bloatPct);
-            leaf.put("liveTuples", tm.liveTuples());
-            leaf.put("deadTuples", tm.deadTuples());
-            leaf.put("status", healthStatus);
-
-            dbTableNodes.computeIfAbsent(db, k -> new ArrayList<>()).add(leaf);
-            double[] acc = dbTotals.computeIfAbsent(db, k -> new double[4]);
-            acc[0] += dataMb;
-            acc[1] += indexMb;
-            acc[2] += reclaimMb;
-            acc[3] += totalMb;
-
-            if (bloatPct >= 15.0d || reclaimMb >= 16.0d) {
-                String recommendedAction = isPg ? "PG_REPACK" : "OPTIMIZE_TABLE";
-                String ddl = SAFE_IDENTIFIER.matcher(tbl).matches() && SAFE_IDENTIFIER.matcher(db).matches()
-                        ? (isPg
-                        ? "VACUUM (ANALYZE) " + qualifyTable(db, tbl, dialect) + "; -- 推荐生产大表使用 pg_repack 在线重整"
-                        : "OPTIMIZE TABLE " + qualifyTable(db, tbl, dialect) + ";")
-                        : "";
-                Map<String, Object> bt = new LinkedHashMap<>(leaf);
-                bt.put("recommendedAction", recommendedAction);
-                bt.put("recommendedDdl", ddl);
-                bt.put("reason", isPg
-                        ? String.format(Locale.ROOT, "死元组占比 %.2f%%（%d 死元组），预计可回收 %.2f MB", bloatPct, tm.deadTuples(), reclaimMb)
-                        : String.format(Locale.ROOT, "表空间碎片率 %.2f%%（DATA_FREE=%.2f MB），建议低峰期重整回收空间", bloatPct, reclaimMb));
-                bloatedTables.add(bt);
-            }
-        }
-
-        bloatedTables.sort((a, b) -> Double.compare(
-                ((Number) b.getOrDefault("reclaimableMb", 0.0d)).doubleValue(),
-                ((Number) a.getOrDefault("reclaimableMb", 0.0d)).doubleValue()));
-
-        // 构建 Treemap 层级（按库聚合 -> 按表降序）
-        List<Map<String, Object>> dbChildren = new ArrayList<>();
-        for (Map.Entry<String, List<Map<String, Object>>> e : dbTableNodes.entrySet()) {
-            List<Map<String, Object>> leaves = e.getValue();
-            leaves.sort((a, b) -> Double.compare(
-                    ((Number) b.getOrDefault("totalMb", 0.0d)).doubleValue(),
-                    ((Number) a.getOrDefault("totalMb", 0.0d)).doubleValue()));
-            double[] acc = dbTotals.get(e.getKey());
-            double dbTotalMb = round2(acc[3]);
-            double dbReclaimMb = round2(acc[2]);
-            Map<String, Object> dbNode = new LinkedHashMap<>();
-            dbNode.put("name", e.getKey());
-            dbNode.put("tableCount", leaves.size());
-            dbNode.put("dataMb", round2(acc[0]));
-            dbNode.put("indexMb", round2(acc[1]));
-            dbNode.put("reclaimableMb", dbReclaimMb);
-            dbNode.put("totalMb", dbTotalMb);
-            dbNode.put("bloatPct", dbTotalMb > 0 ? round2((dbReclaimMb * 100.0d) / dbTotalMb) : 0.0d);
-            dbNode.put("children", leaves);
-            dbChildren.add(dbNode);
-        }
-        dbChildren.sort((a, b) -> Double.compare(
-                ((Number) b.getOrDefault("totalMb", 0.0d)).doubleValue(),
-                ((Number) a.getOrDefault("totalMb", 0.0d)).doubleValue()));
-
-        double totalDataMb = bytesToMb(totalDataBytes);
-        double totalIndexMb = bytesToMb(totalIndexBytes);
-        double totalReclaimMb = bytesToMb(totalReclaimableBytes);
-        double totalSizeMb = round2(totalDataMb + totalIndexMb + (isPg ? 0.0d : totalReclaimMb));
-
-        Map<String, Object> treemap = new LinkedHashMap<>();
-        treemap.put("name", "instance");
-        treemap.put("totalMb", totalSizeMb);
-        treemap.put("dataMb", totalDataMb);
-        treemap.put("indexMb", totalIndexMb);
-        treemap.put("reclaimableMb", totalReclaimMb);
-        treemap.put("children", dbChildren);
-
-        // 零命中索引（0-Hit Unused Indexes）
-        List<Map<String, Object>> unusedIndexes = new ArrayList<>();
-        for (IndexUsageMetric um : safeUsages) {
-            if (um == null || um.primaryOrUnique() || um.indexName() == null) continue;
-            if ("PRIMARY".equalsIgnoreCase(um.indexName().trim())) continue;
-            if (um.scanCount() == 0L && um.readCount() == 0L) {
-                String db = um.dbName() != null ? um.dbName().trim() : (isPg ? "public" : "default");
-                String tbl = um.tableName() != null ? um.tableName().trim() : "";
-                String idx = um.indexName().trim();
-                String dropDdl = buildDropIndexDdlSafe(db, tbl, idx, dialect);
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("dbName", db);
-                item.put("tableName", tbl);
-                item.put("indexName", idx);
-                item.put("scanCount", um.scanCount());
-                item.put("writeCount", um.writeCount());
-                item.put("indexSizeMb", bytesToMb(um.indexSizeBytes()));
-                item.put("dropDdl", dropDdl);
-                item.put("reason", "统计窗口内读取/扫描命中次数为 0，持续消耗写入维护开销与磁盘空间");
-                unusedIndexes.add(item);
-            }
-        }
-        unusedIndexes.sort((a, b) -> Double.compare(
-                ((Number) b.getOrDefault("indexSizeMb", 0.0d)).doubleValue(),
-                ((Number) a.getOrDefault("indexSizeMb", 0.0d)).doubleValue()));
-
-        // 左前缀冗余与完全重复索引检测
-        List<Map<String, Object>> redundantIndexes = detectRedundantLeftPrefixIndexes(safeDefs, dialect);
-
-        // 90 天容量增长预测模型
-        double dailyGrowthMb;
-        String modelNote;
-        if (totalSizeMb <= 0.0d) {
-            dailyGrowthMb = 0.0d;
-            modelNote = "当前无有效表空间采样数据";
-        } else if (oldestCreateMs != Long.MAX_VALUE) {
-            long ageDays = Math.max(7L, ChronoUnit.DAYS.between(
-                    Instant.ofEpochMilli(oldestCreateMs).atZone(java.time.ZoneOffset.UTC).toLocalDate(),
-                    LocalDate.now()));
-            dailyGrowthMb = round2(Math.max(0.05d, totalSizeMb / (double) ageDays));
-            modelNote = String.format(Locale.ROOT, "基于现存库表 %d 天平均历史增速线性外推（约 %.2f MB/天）", ageDays, dailyGrowthMb);
-        } else {
-            dailyGrowthMb = round2(Math.max(0.10d, totalSizeMb * 0.005d));
-            modelNote = String.format(Locale.ROOT, "未采集到建表时间，按日均 0.5%% 基线增速测算（约 %.2f MB/天）", dailyGrowthMb);
-        }
-
-        double projected30d = round2(totalSizeMb + dailyGrowthMb * 30.0d);
-        double projected60d = round2(totalSizeMb + dailyGrowthMb * 60.0d);
-        double projected90d = round2(totalSizeMb + dailyGrowthMb * 90.0d);
-
-        List<Map<String, Object>> milestones = new ArrayList<>();
-        LocalDate today = LocalDate.now();
-        for (int day : new int[]{0, 15, 30, 45, 60, 75, 90}) {
-            Map<String, Object> pt = new LinkedHashMap<>();
-            pt.put("day", day);
-            pt.put("date", today.plusDays(day).format(FMT_ISO_DATE));
-            pt.put("projectedMb", round2(totalSizeMb + dailyGrowthMb * day));
-            milestones.add(pt);
-        }
-
-        Map<String, Object> growth90d = new LinkedHashMap<>();
-        growth90d.put("currentSizeMb", totalSizeMb);
-        growth90d.put("estimatedDailyGrowthMb", dailyGrowthMb);
-        growth90d.put("projected30dMb", projected30d);
-        growth90d.put("projected60dMb", projected60d);
-        growth90d.put("projected90dMb", projected90d);
-        growth90d.put("milestones", milestones);
-        growth90d.put("modelNote", modelNote);
-
-        Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("totalSizeMb", totalSizeMb);
-        summary.put("totalDataMb", totalDataMb);
-        summary.put("totalIndexMb", totalIndexMb);
-        summary.put("reclaimableMb", totalReclaimMb);
-        summary.put("tableCount", safeTables.size());
-        summary.put("bloatedTableCount", bloatedTables.size());
-        summary.put("unusedIndexCount", unusedIndexes.size());
-        summary.put("redundantIndexCount", redundantIndexes.size());
-        summary.put("estimatedDailyGrowthMb", dailyGrowthMb);
-        summary.put("projected90DaySizeMb", projected90d);
-
-        Map<String, Object> report = new LinkedHashMap<>();
-        report.put("dbType", dbType);
-        report.put("summary", summary);
-        report.put("treemap", treemap);
-        report.put("bloatedTables", bloatedTables);
-        report.put("unusedIndexes", unusedIndexes);
-        report.put("redundantIndexes", redundantIndexes);
-        report.put("growthProjection90d", growth90d);
-        return report;
-    }
-
-    private static List<Map<String, Object>> detectRedundantLeftPrefixIndexes(List<IndexDefinitionMeta> defs, SqlDialect dialect) {
-        Map<String, List<IndexDefinitionMeta>> byTable = new LinkedHashMap<>();
-        for (IndexDefinitionMeta d : defs) {
-            if (d == null || d.columns() == null || d.columns().isEmpty()) continue;
-            String key = (safeString(d.dbName()) + "." + safeString(d.tableName())).toLowerCase(Locale.ROOT);
-            byTable.computeIfAbsent(key, k -> new ArrayList<>()).add(d);
-        }
-
-        List<Map<String, Object>> redundant = new ArrayList<>();
-        for (List<IndexDefinitionMeta> tableIndexes : byTable.values()) {
-            Set<String> alreadyFlagged = new HashSet<>();
-            for (int i = 0; i < tableIndexes.size(); i++) {
-                IndexDefinitionMeta a = tableIndexes.get(i);
-                if (a.primary() || "PRIMARY".equalsIgnoreCase(a.indexName())) continue;
-                String aKey = a.indexName().toLowerCase(Locale.ROOT);
-                if (alreadyFlagged.contains(aKey)) continue;
-
-                for (int j = 0; j < tableIndexes.size(); j++) {
-                    if (i == j) continue;
-                    IndexDefinitionMeta b = tableIndexes.get(j);
-                    if (b.columns().size() < a.columns().size()) continue;
-                    // 若 A 是唯一索引但 B 非唯一或列数更长，不可将 A 判为冗余（唯一约束语义不可替代）
-                    if (a.unique() && (!b.unique() || b.columns().size() > a.columns().size())) {
-                        continue;
-                    }
-                    // 完全同列重名去重规则：保留主键/唯一索引或字典序较小的索引，仅标记后者为冗余
-                    if (a.columns().size() == b.columns().size()) {
-                        if (b.primary() || (b.unique() && !a.unique())) {
-                            // B 更强，A 冗余
-                        } else if (a.indexName().compareToIgnoreCase(b.indexName()) <= 0) {
-                            continue;
-                        }
-                    }
-                    if (isLeftPrefixOf(a.columns(), b.columns())) {
-                        alreadyFlagged.add(aKey);
-                        Map<String, Object> item = new LinkedHashMap<>();
-                        item.put("dbName", a.dbName());
-                        item.put("tableName", a.tableName());
-                        item.put("indexName", a.indexName());
-                        item.put("columns", a.columns());
-                        item.put("coveredByIndex", b.indexName());
-                        item.put("coveredByColumns", b.columns());
-                        item.put("dropDdl", buildDropIndexDdlSafe(a.dbName(), a.tableName(), a.indexName(), dialect));
-                        item.put("reason", "索引 (" + String.join(", ", a.columns()) + ") 已被联合索引 "
-                                + b.indexName() + " (" + String.join(", ", b.columns()) + ") 的最左前缀完全覆盖");
-                        redundant.add(item);
-                        break;
-                    }
-                }
-            }
-        }
-        return redundant;
-    }
-
-    private static boolean isLeftPrefixOf(List<String> prefix, List<String> wider) {
-        if (prefix.isEmpty() || wider.size() < prefix.size()) return false;
-        for (int i = 0; i < prefix.size(); i++) {
-            if (!prefix.get(i).equalsIgnoreCase(wider.get(i))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static String buildDropIndexDdlSafe(String dbName, String tableName, String indexName, SqlDialect dialect) {
-        if (tableName == null || indexName == null
-                || !SAFE_IDENTIFIER.matcher(tableName).matches()
-                || !SAFE_IDENTIFIER.matcher(indexName).matches()) {
-            return "";
-        }
-        String safeDb = (dbName != null && SAFE_IDENTIFIER.matcher(dbName).matches()) ? dbName : "";
-        if (dialect == SqlDialect.POSTGRES) {
-            String qualifiedIdx = safeDb.isEmpty() ? quoteIdent(indexName, dialect) : (quoteIdent(safeDb, dialect) + "." + quoteIdent(indexName, dialect));
-            return "DROP INDEX CONCURRENTLY IF EXISTS " + qualifiedIdx + ";";
-        }
-        return "ALTER TABLE " + qualifyTable(safeDb, tableName, dialect) + " DROP INDEX "
-                + quoteIdent(indexName, dialect) + ", ALGORITHM=INPLACE, LOCK=NONE;";
+        return StorageBloatAdvisorService.analyzeStorageBloatAndIndexes(dbType, tables, indexUsages, indexDefs);
     }
 
     /**
-     * 一键将零命中/冗余索引清理、OPTIMIZE TABLE 或 pg_repack 瘦身方案生成标准审批工单（或预填载荷）。
+     * 一键将零命中/冗余索引清理、OPTIMIZE TABLE 或 pg_repack 瘦身方案生成标准审批工单（委托 {@link StorageBloatAdvisorService}）。
      */
     public Map<String, Object> createStorageSlimTicket(SysUser user, StorageSlimTicketRequest req) {
-        if (req == null || req.getInstanceId() == null) {
-            throw new BusinessException("A0400", "目标实例 ID 不能为空");
-        }
-        if (req.getTargets() == null || req.getTargets().isEmpty()) {
-            throw new BusinessException("A0400", "请至少选择 1 项待清理的索引或待收缩的表对象");
-        }
-        DbInstance instance = dbInstanceService.requireInstanceAccess(req.getInstanceId(), user);
-        String dbType = JdbcUrlSecurityValidator.validateDbType(instance.getDbType());
-        SqlDialect dialect = toSqlDialect(dbType);
-        boolean isPg = dialect == SqlDialect.POSTGRES;
-        String defaultDb = validateOptionalIdentifier(req.getDbName(), "数据库名");
-        if (defaultDb.isEmpty() && instance.getDatabaseName() != null) {
-            defaultDb = validateOptionalIdentifier(instance.getDatabaseName(), "数据库名");
-        }
-
-        String defaultAction = (req.getActionType() != null && !req.getActionType().isBlank())
-                ? req.getActionType().trim().toUpperCase(Locale.ROOT)
-                : "DROP_INDEX";
-
-        List<String> ddlLines = new ArrayList<>();
-        List<List<String>> pgRepackCommands = new ArrayList<>();
-        OnlineDdlExecutorService repackHelper = new OnlineDdlExecutorService();
-
-        for (StorageSlimTarget target : req.getTargets()) {
-            if (target == null) continue;
-            String tDb = (target.getDbName() != null && !target.getDbName().isBlank())
-                    ? validateIdentifier(target.getDbName(), "数据库名")
-                    : defaultDb;
-            String tTable = validateIdentifier(target.getTableName(), "表名");
-            String action = (target.getAction() != null && !target.getAction().isBlank())
-                    ? target.getAction().trim().toUpperCase(Locale.ROOT)
-                    : defaultAction;
-
-            if ("DROP_INDEX".equals(action)) {
-                String idx = validateIdentifier(target.getIndexName(), "索引名");
-                if ("PRIMARY".equalsIgnoreCase(idx)) {
-                    throw new BusinessException("A0403", "安全拦截：严禁通过瘦身顾问删除 PRIMARY 主键索引");
-                }
-                ddlLines.add(buildDropIndexDdlSafe(tDb, tTable, idx, dialect));
-            } else if ("OPTIMIZE_TABLE".equals(action)) {
-                if (isPg) {
-                    ddlLines.add("VACUUM (ANALYZE) " + qualifyTable(tDb, tTable, dialect) + ";");
-                } else {
-                    ddlLines.add("OPTIMIZE TABLE " + qualifyTable(tDb, tTable, dialect) + ";");
-                }
-            } else if ("PG_REPACK".equals(action)) {
-                ddlLines.add("VACUUM (ANALYZE) " + qualifyTable(tDb, tTable, dialect) + ";");
-                String schema = tDb.isEmpty() ? "public" : tDb;
-                String pgDb = instance.getDatabaseName() != null && !instance.getDatabaseName().isBlank()
-                        ? instance.getDatabaseName().trim() : "postgres";
-                pgRepackCommands.add(repackHelper.buildPgRepackCommand(instance, pgDb, schema, tTable, false, false, 60));
-            } else {
-                throw new BusinessException("A0400", "不支持的存储瘦身动作类型：" + action);
-            }
-        }
-
-        if (ddlLines.isEmpty()) {
-            throw new BusinessException("A0400", "未能生成有效的存储瘦身 DDL 语句");
-        }
-
-        String combinedSql = String.join("\n", ddlLines);
-        String reason = (req.getReason() != null && !req.getReason().isBlank())
-                ? req.getReason().trim()
-                : "存储膨胀与冗余/零命中索引一键瘦身治理（共 " + ddlLines.size() + " 项）";
-
-        Map<String, Object> prefill = new LinkedHashMap<>();
-        prefill.put("instanceId", instance.getId());
-        prefill.put("instanceName", instance.getName());
-        prefill.put("dbName", defaultDb);
-        prefill.put("type", "DDL_CHANGE");
-        prefill.put("reason", reason);
-        prefill.put("sqlText", combinedSql);
-        prefill.put("statementCount", ddlLines.size());
-        if (!pgRepackCommands.isEmpty()) {
-            prefill.put("pgRepackCommands", pgRepackCommands);
-        }
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("sqlScript", combinedSql);
-        out.put("statementCount", ddlLines.size());
-        out.put("pgRepackCommands", pgRepackCommands);
-        out.put("prefillPayload", prefill);
-
-        boolean autoSubmit = !Boolean.FALSE.equals(req.getAutoSubmit());
-        if (autoSubmit && ticketService != null && user != null && user.getUsername() != null) {
-            try {
-                SqlTicket ticket = ticketService.submitTicket(
-                        user.getUsername(), instance.getId(), defaultDb,
-                        "DDL_CHANGE", reason, combinedSql, null, ddlLines.size(), null, null);
-                out.put("created", true);
-                out.put("ticketId", ticket != null && ticket.getId() != null ? String.valueOf(ticket.getId()) : null);
-                out.put("businessKey", ticket != null ? ticket.getBusinessKey() : null);
-                out.put("status", ticket != null ? ticket.getStatus() : "AUDITING");
-                out.put("message", "已成功创建存储瘦身变更审批工单，请等待 DBA 审批后低峰期执行");
-                return out;
-            } catch (Exception ex) {
-                log.warn("存储瘦身自动建单降级返回预填载荷: {}", ex.getMessage());
-                out.put("created", false);
-                out.put("fallbackReason", ex.getMessage());
-                out.put("message", "已生成存储瘦身标准工单预填数据，请在工单页核对后提交");
-                return out;
-            }
-        }
-        out.put("created", false);
-        out.put("message", "已生成存储瘦身标准工单预填载荷与执行命令");
-        return out;
-    }
-
-    private void collectMysqlStorageAndIndexMetrics(Connection conn,
-                                                    String filterDb,
-                                                    List<TableStorageMetric> tableMetrics,
-                                                    List<IndexUsageMetric> indexUsages,
-                                                    List<IndexDefinitionMeta> indexDefs) throws Exception {
-        // 1. information_schema.TABLES
-        String tblSql = "SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, COALESCE(TABLE_ROWS, 0), "
-                + "COALESCE(DATA_LENGTH, 0), COALESCE(INDEX_LENGTH, 0), COALESCE(DATA_FREE, 0), CREATE_TIME "
-                + "FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE' "
-                + (filterDb.isEmpty()
-                ? "AND TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') "
-                : "AND TABLE_SCHEMA = ? ")
-                + "ORDER BY (COALESCE(DATA_LENGTH,0) + COALESCE(INDEX_LENGTH,0) + COALESCE(DATA_FREE,0)) DESC LIMIT 300";
-        try (PreparedStatement ps = conn.prepareStatement(tblSql)) {
-            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
-            if (!filterDb.isEmpty()) ps.setString(1, filterDb);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    tableMetrics.add(new TableStorageMetric(
-                            safeString(rs.getString(1)),
-                            safeString(rs.getString(2)),
-                            safeString(rs.getString(3)),
-                            rs.getLong(4),
-                            rs.getLong(5),
-                            rs.getLong(6),
-                            rs.getLong(7),
-                            rs.getLong(4),
-                            0L,
-                            rs.getTimestamp(8)));
-                }
-            }
-        }
-
-        // 2. information_schema.STATISTICS -> 索引结构与唯一性
-        String statSql = "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME "
-                + "FROM information_schema.STATISTICS WHERE "
-                + (filterDb.isEmpty()
-                ? "TABLE_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') "
-                : "TABLE_SCHEMA = ? ")
-                + "ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX";
-        Map<String, List<String>> idxColsMap = new LinkedHashMap<>();
-        Map<String, boolean[]> idxFlagsMap = new LinkedHashMap<>(); // [unique, primary]
-        Map<String, String[]> idxHeaderMap = new LinkedHashMap<>(); // [db, table, index]
-        Set<String> uniqueOrPrimaryKeys = new HashSet<>();
-
-        try (PreparedStatement ps = conn.prepareStatement(statSql)) {
-            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
-            if (!filterDb.isEmpty()) ps.setString(1, filterDb);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    String db = safeString(rs.getString(1));
-                    String tbl = safeString(rs.getString(2));
-                    String idx = safeString(rs.getString(3));
-                    boolean unique = rs.getInt(4) == 0;
-                    boolean primary = "PRIMARY".equalsIgnoreCase(idx);
-                    String col = safeString(rs.getString(5));
-                    String key = (db + "." + tbl + "." + idx).toLowerCase(Locale.ROOT);
-                    idxColsMap.computeIfAbsent(key, k -> new ArrayList<>()).add(col);
-                    idxFlagsMap.putIfAbsent(key, new boolean[]{unique, primary});
-                    idxHeaderMap.putIfAbsent(key, new String[]{db, tbl, idx});
-                    if (unique || primary) {
-                        uniqueOrPrimaryKeys.add(key);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log.debug("采集 MySQL STATISTICS 跳过: {}", e.getMessage());
-        }
-        for (Map.Entry<String, List<String>> e : idxColsMap.entrySet()) {
-            String[] hdr = idxHeaderMap.get(e.getKey());
-            boolean[] flags = idxFlagsMap.get(e.getKey());
-            indexDefs.add(new IndexDefinitionMeta(hdr[0], hdr[1], hdr[2], flags[0], flags[1], e.getValue()));
-        }
-
-        // 3. performance_schema.table_io_waits_summary_by_index_usage -> 0-hit 未使用索引
-        String usageSql = "SELECT OBJECT_SCHEMA, OBJECT_NAME, INDEX_NAME, COUNT_STAR, COUNT_READ, COUNT_WRITE "
-                + "FROM performance_schema.table_io_waits_summary_by_index_usage "
-                + "WHERE INDEX_NAME IS NOT NULL AND INDEX_NAME <> 'PRIMARY' "
-                + (filterDb.isEmpty()
-                ? "AND OBJECT_SCHEMA NOT IN ('mysql','information_schema','performance_schema','sys') "
-                : "AND OBJECT_SCHEMA = ? ")
-                + "LIMIT 500";
-        try (PreparedStatement ps = conn.prepareStatement(usageSql)) {
-            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
-            if (!filterDb.isEmpty()) ps.setString(1, filterDb);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    String db = safeString(rs.getString(1));
-                    String tbl = safeString(rs.getString(2));
-                    String idx = safeString(rs.getString(3));
-                    String key = (db + "." + tbl + "." + idx).toLowerCase(Locale.ROOT);
-                    indexUsages.add(new IndexUsageMetric(
-                            db, tbl, idx,
-                            rs.getLong(4),
-                            rs.getLong(5),
-                            rs.getLong(6),
-                            0L,
-                            uniqueOrPrimaryKeys.contains(key)));
-                }
-            }
-        } catch (Exception e) {
-            log.debug("采集 MySQL performance_schema 索引命中统计跳过: {}", e.getMessage());
-        }
-    }
-
-    private void collectPostgresStorageAndIndexMetrics(Connection conn,
-                                                       String filterSchema,
-                                                       List<TableStorageMetric> tableMetrics,
-                                                       List<IndexUsageMetric> indexUsages,
-                                                       List<IndexDefinitionMeta> indexDefs) throws Exception {
-        // 1. pg_stat_user_tables + pg_relation_size / pg_indexes_size
-        String tblSql = "SELECT s.schemaname, s.relname, COALESCE(s.n_live_tup, 0), COALESCE(s.n_dead_tup, 0), "
-                + "COALESCE(pg_relation_size(s.relid), 0), COALESCE(pg_indexes_size(s.relid), 0) "
-                + "FROM pg_stat_user_tables s "
-                + (filterSchema.isEmpty() ? "" : "WHERE s.schemaname = ? ")
-                + "ORDER BY pg_total_relation_size(s.relid) DESC LIMIT 300";
-        try (PreparedStatement ps = conn.prepareStatement(tblSql)) {
-            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
-            if (!filterSchema.isEmpty()) ps.setString(1, filterSchema);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    long live = rs.getLong(3);
-                    long dead = rs.getLong(4);
-                    tableMetrics.add(new TableStorageMetric(
-                            safeString(rs.getString(1)),
-                            safeString(rs.getString(2)),
-                            "heap",
-                            live,
-                            rs.getLong(5),
-                            rs.getLong(6),
-                            0L,
-                            live,
-                            dead,
-                            null));
-                }
-            }
-        }
-
-        // 2. pg_stat_user_indexes -> idx_scan = 0 零命中索引
-        String idxUsageSql = "SELECT s.schemaname, s.relname, s.indexrelname, COALESCE(s.idx_scan, 0), "
-                + "COALESCE(s.idx_tup_read, 0), COALESCE(pg_relation_size(s.indexrelid), 0), "
-                + "COALESCE(i.indisprimary, false), COALESCE(i.indisunique, false) "
-                + "FROM pg_stat_user_indexes s JOIN pg_index i ON s.indexrelid = i.indexrelid "
-                + (filterSchema.isEmpty() ? "" : "WHERE s.schemaname = ? ")
-                + "ORDER BY pg_relation_size(s.indexrelid) DESC LIMIT 500";
-        try (PreparedStatement ps = conn.prepareStatement(idxUsageSql)) {
-            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
-            if (!filterSchema.isEmpty()) ps.setString(1, filterSchema);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    boolean isPriOrUniq = rs.getBoolean(7) || rs.getBoolean(8);
-                    indexUsages.add(new IndexUsageMetric(
-                            safeString(rs.getString(1)),
-                            safeString(rs.getString(2)),
-                            safeString(rs.getString(3)),
-                            rs.getLong(4),
-                            rs.getLong(5),
-                            0L,
-                            rs.getLong(6),
-                            isPriOrUniq));
-                }
-            }
-        } catch (Exception e) {
-            log.debug("采集 PostgreSQL pg_stat_user_indexes 跳过: {}", e.getMessage());
-        }
-
-        // 3. pg_index + pg_attribute 索引列定义（用于左前缀冗余检测）
-        String defSql = "SELECT ns.nspname, t.relname, idx.relname, i.indisunique, i.indisprimary, "
-                + "array_to_string(array_agg(a.attname ORDER BY ord.n), ',') AS cols "
-                + "FROM pg_index i "
-                + "JOIN pg_class t ON t.oid = i.indrelid "
-                + "JOIN pg_class idx ON idx.oid = i.indexrelid "
-                + "JOIN pg_namespace ns ON ns.oid = t.relnamespace "
-                + "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS ord(attnum, n) ON TRUE "
-                + "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ord.attnum "
-                + "WHERE ns.nspname NOT IN ('pg_catalog', 'information_schema') "
-                + (filterSchema.isEmpty() ? "" : "AND ns.nspname = ? ")
-                + "GROUP BY ns.nspname, t.relname, idx.relname, i.indisunique, i.indisprimary LIMIT 500";
-        try (PreparedStatement ps = conn.prepareStatement(defSql)) {
-            ps.setQueryTimeout(PROBE_TIMEOUT_SEC);
-            if (!filterSchema.isEmpty()) ps.setString(1, filterSchema);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    String colsCsv = safeString(rs.getString(6));
-                    List<String> cols = colsCsv.isEmpty() ? Collections.emptyList()
-                            : Arrays.stream(colsCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
-                    indexDefs.add(new IndexDefinitionMeta(
-                            safeString(rs.getString(1)),
-                            safeString(rs.getString(2)),
-                            safeString(rs.getString(3)),
-                            rs.getBoolean(4),
-                            rs.getBoolean(5),
-                            cols));
-                }
-            }
-        } catch (Exception e) {
-            log.debug("采集 PostgreSQL 索引列清单跳过: {}", e.getMessage());
-        }
-    }
-
-    private static double bytesToMb(long bytes) {
-        return round2(Math.max(0L, bytes) / (1024.0d * 1024.0d));
+        return resolveStorageBloatAdvisor().createStorageSlimTicket(user, req);
     }
 
     // =========================================================================

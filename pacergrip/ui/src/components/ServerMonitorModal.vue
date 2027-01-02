@@ -23,6 +23,7 @@ const MAX_TREND_SAMPLES = 60;
 
 const props = defineProps<{
   visible: boolean;
+  docked?: boolean;
   profile: ConnectionProfile | null;
   busy: boolean;
 }>();
@@ -602,8 +603,12 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible && profile" class="modal-backdrop" @click.self="emit('close')">
-    <div class="modal-card sm-modal-card">
+  <div
+    v-if="visible && profile"
+    :class="docked ? 'studio-docked-shell' : 'modal-backdrop'"
+    @click.self="!docked && emit('close')"
+  >
+    <div :class="docked ? 'studio-docked-card sm-modal-card' : 'modal-card sm-modal-card'">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap">
           <span>实例性能监控与诊断大盘</span>

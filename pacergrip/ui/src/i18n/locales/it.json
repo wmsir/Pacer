@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Decodificatore payload",
     "plStepDebugger": "Debugger passo-passo PL",
     "parallelChunkedBackup": "Backup parallelo a blocchi",
-    "trayDaemonCatchUp": "Daemon in tray e recupero"
+    "trayDaemonCatchUp": "Daemon in tray e recupero",
+    "dockedWorkspaceTitle": "Spazio di lavoro Studio ancorato",
+    "tearOffSecondaryWindow": "Apri in finestra secondaria",
+    "toggleDockFloatMode": "Cambia modalità ancorata / flottante",
+    "bottomDockedToolStrip": "Barra strumenti inferiore",
+    "splitEditorRight": "Dividi editor a destra",
+    "splitEditorDown": "Dividi editor in basso",
+    "inlineAiRewriteTitle": "Riscrittura SQL IA in linea ({mod}+I)",
+    "vectorGraphStudioTitle": "Studio Vettori, Grafi, Colonnare e Lineage",
+    "columnLineageTitle": "Lineage colonne e raggio d'impatto",
+    "cloudTunnelManagerTitle": "Gestore K8s Port-Forward e SSH ProxyJump",
+    "plDebuggerSetValue": "Modifica variabile (Set Value)",
+    "streamingRollingBackupTitle": "Backup in streaming a volumi progressivi",
+    "systemTrayResidencyTitle": "Permanenza nell'area di notifica"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funzioni / Procedure / Trigger",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Notebook SQL interattivo",
     "工作区 Git 工具窗": "Finestra Git workspace",
     "多表并行分块备份 (.pacer-bk)": "Backup parallelo a blocchi",
-    "关联行钻取 F4": "Righe correlate (F4)"
+    "关联行钻取 F4": "Righe correlate (F4)",
+    "独立副屏窗口": "Apri in finestra secondaria",
+    "向量·图库·列式运维与字段血缘工作台": "Studio Vettori, Grafi, Colonnare e Lineage",
+    "K8s 端口转发与多跳 SSH 隧道管理": "Gestore K8s Port-Forward e SSH ProxyJump",
+    "行内 AI 改写": "Riscrittura IA in linea",
+    "恒定内存滚动分卷流式备份": "Backup in streaming a volumi progressivi",
+    "系统托盘常驻": "Permanenza nell'area di notifica"
   }
 }

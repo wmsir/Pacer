@@ -7,6 +7,7 @@ import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router
 // 登录页与框架页直接打包；其余页面按需加载，避免登录页就下载 Monaco、BPMN、ECharts 等大依赖
 import Login from '../views/Login.vue'
 import Layout from '../views/Layout.vue'
+import DataServiceAndLineageHub from '../views/DataServiceAndLineageHub.vue'
 
 import { useUserStore } from '../store/user'
 import { isHarmonyBuildMode } from '../utils/harmony'
@@ -117,6 +118,11 @@ const routes = [
         path: 'enterprise-ops',
         name: 'EnterpriseOpsHub',
         component: () => import('../views/EnterpriseOpsHub.vue')
+      },
+      {
+        path: 'data-service-hub',
+        name: 'DataServiceAndLineageHub',
+        component: DataServiceAndLineageHub
       },
       {
         path: 'audit-dashboard',
@@ -355,7 +361,12 @@ router.beforeEach(async (to, _from, next) => {
               userStore.hasPermission('/schema-compare') ||
               userStore.hasPermission('/data-masking') ||
               userStore.hasPermission('/audit-dashboard')
-            : userStore.hasPermission(requiredPermissionPath)
+            : requiredPermissionPath === '/data-service-hub'
+              ? userStore.hasPermission('/data-service-hub') ||
+                userStore.hasPermission('/enterprise-ops') ||
+                userStore.hasPermission('/data-masking') ||
+                userStore.hasPermission('/schema-compare')
+              : userStore.hasPermission(requiredPermissionPath)
 
     if (!hasRoutePermission) {
       ElMessage.warning({

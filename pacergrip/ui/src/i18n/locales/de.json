@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Payload-Decoder",
     "plStepDebugger": "PL-Schritt-Debugger",
     "parallelChunkedBackup": "Paralleles Chunk-Backup",
-    "trayDaemonCatchUp": "Tray-Dienst & Nachhol-Prüfung"
+    "trayDaemonCatchUp": "Tray-Dienst & Nachhol-Prüfung",
+    "dockedWorkspaceTitle": "Angedockter Studio-Arbeitsbereich",
+    "tearOffSecondaryWindow": "In Zweitfenster öffnen",
+    "toggleDockFloatMode": "Andock-/Fenstermodus wechseln",
+    "bottomDockedToolStrip": "Untere Werkzeugleiste",
+    "splitEditorRight": "Editor rechts teilen",
+    "splitEditorDown": "Editor unten teilen",
+    "inlineAiRewriteTitle": "Inline-KI-SQL-Diff-Umschreibung ({mod}+I)",
+    "vectorGraphStudioTitle": "Vektor-, Graph-, Spalten- & Lineage-Studio",
+    "columnLineageTitle": "Spalten-Lineage & Auswirkungsradius",
+    "cloudTunnelManagerTitle": "K8s Port-Forward & SSH-ProxyJump-Manager",
+    "plDebuggerSetValue": "Variablenwert bearbeiten (Set Value)",
+    "streamingRollingBackupTitle": "Speicherkonstante Rollvolumen-Streaming-Sicherung",
+    "systemTrayResidencyTitle": "System-Tray-Hintergrundmodus"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Funktionen / Prozeduren / Trigger",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Interaktives SQL-Notebook",
     "工作区 Git 工具窗": "Workspace-Git-Werkzeugfenster",
     "多表并行分块备份 (.pacer-bk)": "Paralleles Chunk-Backup",
-    "关联行钻取 F4": "Verknüpfte Zeilen (F4)"
+    "关联行钻取 F4": "Verknüpfte Zeilen (F4)",
+    "独立副屏窗口": "In Zweitfenster öffnen",
+    "向量·图库·列式运维与字段血缘工作台": "Vektor-, Graph-, Spalten- & Lineage-Studio",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port-Forward & SSH-ProxyJump-Manager",
+    "行内 AI 改写": "Inline-KI-Umschreibung",
+    "恒定内存滚动分卷流式备份": "Speicherkonstante Rollvolumen-Streaming-Sicherung",
+    "系统托盘常驻": "System-Tray-Hintergrundmodus"
   }
 }

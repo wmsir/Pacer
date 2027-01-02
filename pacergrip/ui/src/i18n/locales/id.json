@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Dekoder Payload",
     "plStepDebugger": "Debugger Langkah PL",
     "parallelChunkedBackup": "Cadangan Paralel Bertahap",
-    "trayDaemonCatchUp": "Daemon Baki & Pengejaran Jadwal"
+    "trayDaemonCatchUp": "Daemon Baki & Pengejaran Jadwal",
+    "dockedWorkspaceTitle": "Ruang Kerja Studio Tersemat",
+    "tearOffSecondaryWindow": "Buka di Jendela Sekunder",
+    "toggleDockFloatMode": "Ganti Mode Tersemat / Mengambang",
+    "bottomDockedToolStrip": "Bilah Alat Bawah",
+    "splitEditorRight": "Bagi Editor Kanan-Kiri",
+    "splitEditorDown": "Bagi Editor Atas-Bawah",
+    "inlineAiRewriteTitle": "Penulisan Ulang Diff SQL AI Sebaris ({mod}+I)",
+    "vectorGraphStudioTitle": "Studio Vektor, Graf, Kolom & Silsilah",
+    "columnLineageTitle": "Silsilah Kolom & Radius Dampak",
+    "cloudTunnelManagerTitle": "Pengelola K8s Port-Forward & SSH ProxyJump",
+    "plDebuggerSetValue": "Ubah Nilai Variabel (Set Value)",
+    "streamingRollingBackupTitle": "Pencadangan Streaming Volume Bergulir Hemat Memori",
+    "systemTrayResidencyTitle": "Mode Latar Belakang Baki Sistem"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Fungsi / Prosedur / Pemicu",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Buku Catatan SQL Interaktif",
     "工作区 Git 工具窗": "Jendela Git Ruang Kerja",
     "多表并行分块备份 (.pacer-bk)": "Cadangan Paralel Bertahap",
-    "关联行钻取 F4": "Telusuri Baris Terkait (F4)"
+    "关联行钻取 F4": "Telusuri Baris Terkait (F4)",
+    "独立副屏窗口": "Buka di Jendela Sekunder",
+    "向量·图库·列式运维与字段血缘工作台": "Studio Vektor, Graf, Kolom & Silsilah",
+    "K8s 端口转发与多跳 SSH 隧道管理": "Pengelola K8s Port-Forward & SSH ProxyJump",
+    "行内 AI 改写": "Tulis Ulang AI Sebaris",
+    "恒定内存滚动分卷流式备份": "Pencadangan Streaming Volume Bergulir Hemat Memori",
+    "系统托盘常驻": "Mode Latar Belakang Baki Sistem"
   }
 }

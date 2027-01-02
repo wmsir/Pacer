@@ -1,17 +1,56 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../l10n/app_localizations.dart';
+import '../models/compliance_models.dart';
 import '../models/ticket_model.dart';
+import '../services/api_service.dart';
 import '../services/auth_service.dart';
+import '../services/encrypted_offline_cache_service.dart';
 import '../services/ticket_service.dart';
 import '../theme/pacer_theme.dart';
 import '../widgets/step_up_mfa_dialog.dart';
 import '../widgets/ticket_pr_comments_card.dart';
 
+typedef TicketDetailLoader = Future<SqlTicketDetail> Function(int ticketId);
+typedef TicketBlastRadiusAnalyzer = Future<ColumnBlastRadiusResult> Function({
+  required int instanceId,
+  required String dbName,
+  required String sql,
+});
+typedef TicketQualityAssertionsLoader = Future<List<SqlQualityAssertionItem>>
+    Function({
+  int? instanceId,
+  String? dbName,
+});
+typedef TicketQualitySuiteRunner = Future<SqlQualitySuiteRunResult> Function({
+  required int instanceId,
+  String? dbName,
+  int? ticketId,
+});
+
 class TicketDetailScreen extends StatefulWidget {
   final SqlTicket ticket;
+  final bool initialOfflineReadOnly;
+  final OfflineTicketDetailSnapshot? initialOfflineSnapshot;
+  final TicketDetailLoader? detailLoader;
+  final TicketBlastRadiusAnalyzer? blastRadiusAnalyzer;
+  final TicketQualityAssertionsLoader? qualityAssertionsLoader;
+  final TicketQualitySuiteRunner? qualitySuiteRunner;
+  final ReviewCommentsLoader? commentsLoader;
 
-  const TicketDetailScreen({super.key, required this.ticket});
+  const TicketDetailScreen({
+    super.key,
+    required this.ticket,
+    this.initialOfflineReadOnly = false,
+    this.initialOfflineSnapshot,
+    this.detailLoader,
+    this.blastRadiusAnalyzer,
+    this.qualityAssertionsLoader,
+    this.qualitySuiteRunner,
+    this.commentsLoader,
+  });
 
   @override
   State<TicketDetailScreen> createState() => _TicketDetailScreenState();
@@ -26,34 +65,242 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
   bool _executingNow = false;
   String? _detailError;
 
+  // 离线只读加密快照状态
+  bool _isOfflineReadOnly = false;
+  DateTime? _offlineSavedAt;
+  OfflineTicketDetailSnapshot? _availableOfflineSnapshot;
+  List<TicketReviewComment> _cachedComments = const [];
+
+  // 字段级变更爆炸半径 & SQL 质量断言核验状态
+  ColumnBlastRadiusResult? _blastRadius;
+  bool _loadingBlastRadius = false;
+  String? _blastRadiusError;
+  List<SqlQualityAssertionItem> _qualityAssertions = const [];
+  SqlQualitySuiteRunResult? _lastSuiteRun;
+  bool _loadingQualityAssertions = false;
+  bool _runningQualitySuite = false;
+  String? _qualityAssertionsError;
+
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
-    _loadDetail();
+    if (widget.initialOfflineSnapshot != null) {
+      _applyOfflineSnapshot(widget.initialOfflineSnapshot!);
+    } else if (widget.initialOfflineReadOnly) {
+      _loadOfflineSnapshotDirectly();
+    } else {
+      _loadDetail();
+    }
+  }
+
+  void _applyOfflineSnapshot(OfflineTicketDetailSnapshot snapshot) {
+    _detail = snapshot.detail;
+    _cachedComments = snapshot.comments;
+    _blastRadius = snapshot.blastRadius;
+    _qualityAssertions = snapshot.qualityAssertions;
+    _offlineSavedAt = snapshot.savedAt;
+    _availableOfflineSnapshot = snapshot;
+    _isOfflineReadOnly = true;
+    _detailError = null;
+    _isLoading = false;
+  }
+
+  Future<void> _loadOfflineSnapshotDirectly() async {
+    setState(() {
+      _isLoading = true;
+      _detailError = null;
+    });
+    final cached = await TicketService().loadOfflineTicketDetail(widget.ticket.id);
+    if (!mounted) return;
+    if (cached != null) {
+      setState(() => _applyOfflineSnapshot(cached));
+      return;
+    }
+    setState(() {
+      _isOfflineReadOnly = false;
+      _isLoading = false;
+      _detailError = '当前处于离线状态且未找到该工单的本地加密缓存快照，请联网后重新拉取。';
+    });
   }
 
   Future<void> _loadDetail() async {
     setState(() {
       _isLoading = true;
       _detailError = null;
+      _availableOfflineSnapshot = null;
     });
     try {
-      final detail = await TicketService().getTicketDetail(widget.ticket.id);
-      if (mounted) {
-        setState(() {
-          _detail = detail;
-          _isLoading = false;
-        });
-      }
+      final loader = widget.detailLoader ?? TicketService().getTicketDetail;
+      final detail = await loader(widget.ticket.id);
+      if (!mounted) return;
+      setState(() {
+        _detail = detail;
+        _isOfflineReadOnly = false;
+        _offlineSavedAt = null;
+        _isLoading = false;
+      });
+      unawaited(_loadGovernanceVerification(detail));
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _detailError = '加载生产工单详情失败：$e';
-          _isLoading = false;
-        });
-      }
+      final cached =
+          await TicketService().loadOfflineTicketDetail(widget.ticket.id);
+      if (!mounted) return;
+      setState(() {
+        _detailError = '加载生产工单详情失败：$e';
+        _availableOfflineSnapshot = cached;
+        _isLoading = false;
+      });
     }
+  }
+
+  int _resolveInstanceId([SqlTicketDetail? detail]) {
+    return detail?.ticket.instanceId ?? widget.ticket.instanceId ?? 1;
+  }
+
+  Future<void> _loadGovernanceVerification(SqlTicketDetail detail) async {
+    if (_isOfflineReadOnly) return;
+    if (ApiService().isSandboxDemoMode &&
+        widget.blastRadiusAnalyzer == null &&
+        widget.qualityAssertionsLoader == null) {
+      return;
+    }
+    await Future.wait([
+      _refreshBlastRadius(detail),
+      _refreshQualityAssertions(detail),
+    ]);
+  }
+
+  Future<void> _refreshBlastRadius([SqlTicketDetail? explicitDetail]) async {
+    final detail = explicitDetail ?? _detail;
+    if (detail == null || _isOfflineReadOnly) return;
+    setState(() {
+      _loadingBlastRadius = true;
+      _blastRadiusError = null;
+    });
+    try {
+      final analyzer = widget.blastRadiusAnalyzer ??
+          ({
+            required int instanceId,
+            required String dbName,
+            required String sql,
+          }) =>
+              ApiService().analyzeColumnBlastRadius(
+                instanceId: instanceId,
+                dbName: dbName,
+                sql: sql,
+              );
+      final result = await analyzer(
+        instanceId: _resolveInstanceId(detail),
+        dbName: detail.ticket.dbName,
+        sql: detail.fullSql,
+      );
+      if (!mounted) return;
+      setState(() {
+        _blastRadius = result;
+        _loadingBlastRadius = false;
+      });
+      unawaited(_persistOfflineDetailContext());
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingBlastRadius = false;
+        _blastRadiusError = '暂未获取到字段级爆炸半径数据（$e）';
+      });
+    }
+  }
+
+  Future<void> _refreshQualityAssertions([SqlTicketDetail? explicitDetail]) async {
+    final detail = explicitDetail ?? _detail;
+    if (detail == null || _isOfflineReadOnly) return;
+    setState(() {
+      _loadingQualityAssertions = true;
+      _qualityAssertionsError = null;
+    });
+    try {
+      final loader = widget.qualityAssertionsLoader ??
+          ({int? instanceId, String? dbName}) =>
+              ApiService().fetchSqlQualityAssertions(
+                instanceId: instanceId,
+                dbName: dbName,
+              );
+      final list = await loader(
+        instanceId: _resolveInstanceId(detail),
+        dbName: detail.ticket.dbName,
+      );
+      if (!mounted) return;
+      setState(() {
+        _qualityAssertions = list;
+        _loadingQualityAssertions = false;
+      });
+      unawaited(_persistOfflineDetailContext());
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingQualityAssertions = false;
+        _qualityAssertionsError = '暂未加载到业务质量断言规则（$e）';
+      });
+    }
+  }
+
+  Future<void> _runQualityAssertionSuite() async {
+    final detail = _detail;
+    if (detail == null || _isOfflineReadOnly || _runningQualitySuite) return;
+    setState(() {
+      _runningQualitySuite = true;
+      _qualityAssertionsError = null;
+    });
+    try {
+      final runner = widget.qualitySuiteRunner ??
+          ({required int instanceId, String? dbName, int? ticketId}) =>
+              ApiService().runSqlQualityAssertionSuite(
+                instanceId: instanceId,
+                dbName: dbName,
+                ticketId: ticketId,
+              );
+      final runResult = await runner(
+        instanceId: _resolveInstanceId(detail),
+        dbName: detail.ticket.dbName,
+        ticketId: detail.ticket.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _lastSuiteRun = runResult;
+        if (runResult.results.isNotEmpty) {
+          _qualityAssertions = runResult.results;
+        }
+        _runningQualitySuite = false;
+      });
+      unawaited(_persistOfflineDetailContext());
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            runResult.blocked
+                ? 'SQL 质量断言存在 ${runResult.blockerFailedCount} 项阻断级失败，请审慎核查'
+                : 'SQL 质量断言执行完成：通过 ${runResult.passedCount}/${runResult.totalCount}',
+          ),
+          backgroundColor:
+              runResult.blocked ? PacerTheme.riskHigh : PacerTheme.riskLow,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _runningQualitySuite = false;
+        _qualityAssertionsError = '运行 SQL 质量断言套件失败：$e';
+      });
+    }
+  }
+
+  Future<void> _persistOfflineDetailContext() async {
+    final detail = _detail;
+    if (detail == null || _isOfflineReadOnly) return;
+    await TicketService().cacheTicketDetailContext(
+      detail: detail,
+      comments: _cachedComments.isNotEmpty ? _cachedComments : null,
+      blastRadius: _blastRadius,
+      qualityAssertions:
+          _qualityAssertions.isNotEmpty ? _qualityAssertions : null,
+    );
   }
 
   @override
@@ -771,7 +1018,15 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
 
   @override
   Widget build(BuildContext context) {
-    final ticket = widget.ticket;
+    final ticket = _detail?.ticket ?? widget.ticket;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final surfaceColor = cs.surface;
+    final borderColor =
+        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
+    final subtleText =
+        isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
 
     return Scaffold(
       appBar: AppBar(
@@ -817,15 +1072,85 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                           icon: const Icon(Icons.refresh, size: 18),
                           label: const Text('重新拉取真实工单详情'),
                         ),
+                        if (_availableOfflineSnapshot != null) ...[
+                          const SizedBox(height: 12),
+                          OutlinedButton.icon(
+                            key: const Key('ticket_detail_view_offline_cache_btn'),
+                            onPressed: () {
+                              setState(() {
+                                _applyOfflineSnapshot(_availableOfflineSnapshot!);
+                              });
+                            },
+                            icon: const Icon(Icons.offline_pin_outlined, size: 18),
+                            label: Text(appTr('offlineViewCachedSnapshot')),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            appTr('offlineReadOnlyBanner'),
+                            style: TextStyle(fontSize: 11.5, color: subtleText),
+                          ),
+                        ],
                       ],
                     ),
                   ),
                 )
               : Column(
                   children: [
+                    if (_isOfflineReadOnly)
+                      Container(
+                        key: const Key('ticket_detail_offline_banner'),
+                        width: double.infinity,
+                        color: PacerTheme.riskMedium
+                            .withValues(alpha: isDark ? 0.24 : 0.12),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 9,
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.lock_clock_outlined,
+                              size: 18,
+                              color: PacerTheme.riskMedium,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    appTr('offlineReadOnlyBanner'),
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: PacerTheme.riskMedium,
+                                    ),
+                                  ),
+                                  if (_offlineSavedAt != null)
+                                    Text(
+                                      '本地加密快照时间：${formatCompactTimestamp(_offlineSavedAt)}',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: isDark
+                                            ? const Color(0xFFFDE68A)
+                                            : const Color(0xFF92400E),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            TextButton(
+                              key: const Key('ticket_detail_offline_retry_btn'),
+                              onPressed: _loadDetail,
+                              child: Text(appTr('refresh')),
+                            ),
+                          ],
+                        ),
+                      ),
+
                     // 1. 顶部基础信息与 AST 风控得分面板
                     Container(
-                      color: Colors.white,
+                      color: surfaceColor,
                       padding: const EdgeInsets.all(16),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -851,10 +1176,10 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                           Expanded(
                             child: Text(
                               ticket.title,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 16,
                                 fontWeight: FontWeight.bold,
-                                color: Color(0xFF0F172A),
+                                color: cs.onSurface,
                               ),
                             ),
                           ),
@@ -865,11 +1190,15 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                       // 目标数据库
                       Row(
                         children: [
-                          const Icon(Icons.dns, size: 14, color: Color(0xFF64748B)),
+                          Icon(Icons.dns, size: 14, color: subtleText),
                           const SizedBox(width: 6),
                           Text(
                             '${ticket.instanceName} / ${ticket.dbName}',
-                            style: const TextStyle(fontSize: 13, color: Color(0xFF334155), fontWeight: FontWeight.w500),
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: cs.onSurface.withValues(alpha: 0.85),
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ],
                       ),
@@ -922,7 +1251,7 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                                   const SizedBox(height: 2),
                                   Text(
                                     'Dry-Run 推演: 影响预估 ${ticket.expectedRows} 行 | 语法合规通过',
-                                    style: const TextStyle(fontSize: 11, color: Color(0xFF475569)),
+                                    style: TextStyle(fontSize: 11, color: subtleText),
                                   ),
                                 ],
                               ),
@@ -936,12 +1265,12 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
 
                 // 2. Tab 切换
                 Container(
-                  color: Colors.white,
+                  color: surfaceColor,
                   child: TabBar(
                     controller: _tabController,
-                    labelColor: PacerTheme.primaryBlue,
-                    unselectedLabelColor: const Color(0xFF64748B),
-                    indicatorColor: PacerTheme.primaryBlue,
+                    labelColor: cs.primary,
+                    unselectedLabelColor: subtleText,
+                    indicatorColor: cs.primary,
                     tabs: const [
                       Tab(text: 'SQL 变更脚本'),
                       Tab(text: '逆向回滚脚本'),
@@ -949,14 +1278,14 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                     ],
                   ),
                 ),
-                const Divider(height: 1, color: Color(0xFFE2E8F0)),
+                Divider(height: 1, color: borderColor),
 
                 // 3. Tab 内容
                 Expanded(
                   child: TabBarView(
                     controller: _tabController,
                     children: [
-                      // SQL 变更脚本 + PR 行级评审批注
+                      // SQL 变更脚本 + 字段爆炸半径 & SQL 质量断言核验 + PR 行级评审批注
                       _buildSqlAndCommentsTab(
                         _detail?.fullSql ?? ticket.sqlPreview,
                         'SQL 变更',
@@ -974,12 +1303,13 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                   ),
                 ),
 
-                // 4. 底部审批 / 立即执行操作栏
+                // 4. 底部审批 / 立即执行操作栏（离线只读快照状态下全部写按钮强制禁用）
                 if (ticket.status == TicketStatus.pending)
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                     decoration: BoxDecoration(
-                      color: Colors.white,
+                      color: surfaceColor,
+                      border: Border(top: BorderSide(color: borderColor)),
                       boxShadow: [
                         BoxShadow(
                           color: Colors.black.withValues(alpha: 0.06),
@@ -989,32 +1319,88 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                       ],
                     ),
                     child: SafeArea(
-                      child: Row(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          OutlinedButton(
-                            onPressed: _showUrgeDialog,
-                            style: OutlinedButton.styleFrom(
-                              side: const BorderSide(color: Color(0xFFCBD5E1)),
-                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                          if (_isOfflineReadOnly)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.info_outline,
+                                    size: 14,
+                                    color: PacerTheme.riskMedium,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      appTr('offlineApprovalDisabled'),
+                                      style: const TextStyle(
+                                        fontSize: 11.5,
+                                        color: PacerTheme.riskMedium,
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                            child: const Text('催办', style: TextStyle(color: Color(0xFF475569))),
-                          ),
-                          const SizedBox(width: 8),
-                          OutlinedButton(
-                            onPressed: _showRejectDialog,
-                            style: OutlinedButton.styleFrom(
-                              side: const BorderSide(color: Color(0xFFFCA5A5)),
-                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            ),
-                            child: const Text('驳回', style: TextStyle(color: Color(0xFFEF4444))),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: ElevatedButton.icon(
-                              onPressed: _showApprovalSheet,
-                              icon: const Icon(Icons.check_circle_outline, size: 18),
-                              label: const Text('审批通过 / 配置步态'),
-                            ),
+                          Row(
+                            children: [
+                              OutlinedButton(
+                                key: const Key('ticket_detail_urge_btn'),
+                                onPressed:
+                                    _isOfflineReadOnly ? null : _showUrgeDialog,
+                                style: OutlinedButton.styleFrom(
+                                  side: BorderSide(color: borderColor),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 12,
+                                  ),
+                                ),
+                                child: const Text('催办'),
+                              ),
+                              const SizedBox(width: 8),
+                              OutlinedButton(
+                                key: const Key('ticket_detail_reject_btn'),
+                                onPressed:
+                                    _isOfflineReadOnly ? null : _showRejectDialog,
+                                style: OutlinedButton.styleFrom(
+                                  side: BorderSide(
+                                    color: _isOfflineReadOnly
+                                        ? borderColor
+                                        : const Color(0xFFFCA5A5),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 12,
+                                  ),
+                                ),
+                                child: Text(
+                                  '驳回',
+                                  style: TextStyle(
+                                    color: _isOfflineReadOnly
+                                        ? subtleText
+                                        : PacerTheme.riskHigh,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  key: const Key('ticket_detail_approve_btn'),
+                                  onPressed: _isOfflineReadOnly
+                                      ? null
+                                      : _showApprovalSheet,
+                                  icon: const Icon(
+                                    Icons.check_circle_outline,
+                                    size: 18,
+                                  ),
+                                  label: const Text('审批通过 / 配置步态'),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -1024,7 +1410,8 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                     decoration: BoxDecoration(
-                      color: Colors.white,
+                      color: surfaceColor,
+                      border: Border(top: BorderSide(color: borderColor)),
                       boxShadow: [
                         BoxShadow(
                           color: Colors.black.withValues(alpha: 0.06),
@@ -1037,7 +1424,8 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
                       child: SizedBox(
                         width: double.infinity,
                         child: ElevatedButton.icon(
-                          onPressed: _executingNow
+                          key: const Key('ticket_detail_execute_now_btn'),
+                          onPressed: (_executingNow || _isOfflineReadOnly)
                               ? null
                               : () => _executeNowWithStepUpRetry(),
                           icon: _executingNow
@@ -1156,12 +1544,435 @@ class _TicketDetailScreenState extends State<TicketDetailScreen> with SingleTick
             ],
           ),
         ),
+        _buildColumnBlastRadiusCard(),
+        _buildSqlQualityAssertionsCard(),
         TicketPrCommentsCard(
           key: _commentsCardKey,
           ticketId: '${widget.ticket.id}',
           sqlText: sqlText,
+          readOnly: _isOfflineReadOnly,
+          offlineComments: _cachedComments,
+          loader: widget.commentsLoader,
+          onCommentsLoaded: (list) {
+            _cachedComments = list;
+            unawaited(_persistOfflineDetailContext());
+          },
         ),
       ],
+    );
+  }
+
+  Widget _buildColumnBlastRadiusCard() {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final borderColor =
+        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
+    final subtleText =
+        isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    final blast = _blastRadius;
+    final accentColor = blast == null
+        ? PacerTheme.primaryBlue
+        : (blast.isHighRisk
+            ? PacerTheme.riskHigh
+            : (blast.isMediumRisk ? PacerTheme.riskMedium : PacerTheme.riskLow));
+
+    return Container(
+      key: const Key('ticket_blast_radius_card'),
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: blast != null && blast.isHighRisk
+              ? PacerTheme.riskHigh.withValues(alpha: 0.55)
+              : borderColor,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.hub_outlined, size: 18, color: accentColor),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  appTr('blastRadiusTitle'),
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              if (blast != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: accentColor.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    blast.riskGradeLabel,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: accentColor,
+                    ),
+                  ),
+                ),
+              const SizedBox(width: 6),
+              TextButton.icon(
+                key: const Key('ticket_blast_radius_refresh_btn'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                ),
+                onPressed: (_isOfflineReadOnly || _loadingBlastRadius)
+                    ? null
+                    : () => _refreshBlastRadius(),
+                icon: _loadingBlastRadius
+                    ? const SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.radar_outlined, size: 15),
+                label: Text(
+                  appTr('blastRadiusRunAction'),
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_loadingBlastRadius)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            )
+          else if (blast != null) ...[
+            Text(
+              blast.hasImpacts
+                  ? appTr(
+                      'blastRadiusImpactedCount',
+                      {'count': blast.effectiveImpactedCount},
+                    )
+                  : appTr('blastRadiusNoImpact'),
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: blast.hasImpacts ? accentColor : PacerTheme.riskLow,
+              ),
+            ),
+            if (blast.summary.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                blast.summary,
+                style: TextStyle(fontSize: 12, color: subtleText, height: 1.35),
+              ),
+            ],
+            if (blast.droppedColumns.isNotEmpty ||
+                blast.modifiedColumns.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  ...blast.droppedColumns.map(
+                    (col) => _buildMiniChip('DROP $col', PacerTheme.riskHigh),
+                  ),
+                  ...blast.modifiedColumns.map(
+                    (col) =>
+                        _buildMiniChip('MODIFY $col', PacerTheme.riskMedium),
+                  ),
+                ],
+              ),
+            ],
+            if (blast.impactedObjects.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              ...blast.impactedObjects.take(6).map((obj) {
+                final objColor =
+                    obj.isHighRisk ? PacerTheme.riskHigh : PacerTheme.accentCyan;
+                return Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.all(9),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF0F172A)
+                        : const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          _buildMiniChip(obj.targetTypeLabel, objColor),
+                          Text(
+                            obj.targetName,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.bold,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          if (obj.inheritedMaskLevel != null)
+                            _buildMiniChip(
+                              '脱敏 ${obj.inheritedMaskLevel}',
+                              PacerTheme.riskMedium,
+                            ),
+                        ],
+                      ),
+                      if (obj.sourceColumn.isNotEmpty ||
+                          obj.targetColumn.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          '${obj.sourceTable.isNotEmpty ? '${obj.sourceTable}.' : ''}${obj.sourceColumn} → ${obj.targetColumn}',
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                            color: subtleText,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              }),
+            ],
+          ] else if (_blastRadiusError != null)
+            Text(
+              _blastRadiusError!,
+              style: TextStyle(fontSize: 12, color: subtleText),
+            )
+          else
+            Text(
+              appTr('blastRadiusNoImpact'),
+              style: TextStyle(fontSize: 12, color: subtleText),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSqlQualityAssertionsCard() {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    final borderColor =
+        isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
+    final subtleText =
+        isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+    final blockerFailedCount = _lastSuiteRun?.blockerFailedCount ??
+        _qualityAssertions.where((a) => a.isBlockerFailed).length;
+    final passedCount = _lastSuiteRun?.passedCount ??
+        _qualityAssertions.where((a) => a.isPassed).length;
+
+    return Container(
+      key: const Key('ticket_quality_assertions_card'),
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: blockerFailedCount > 0
+              ? PacerTheme.riskHigh.withValues(alpha: 0.6)
+              : borderColor,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.rule_folder_outlined,
+                size: 18,
+                color: blockerFailedCount > 0
+                    ? PacerTheme.riskHigh
+                    : PacerTheme.riskLow,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  appTr('qualityAssertionsTitle'),
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              FilledButton.tonalIcon(
+                key: const Key('ticket_quality_run_suite_btn'),
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                ),
+                onPressed: (_isOfflineReadOnly || _runningQualitySuite)
+                    ? null
+                    : _runQualityAssertionSuite,
+                icon: _runningQualitySuite
+                    ? const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.playlist_play_rounded, size: 16),
+                label: Text(
+                  appTr('qualityAssertionsRunAction'),
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_qualityAssertions.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _buildMiniChip(
+                    '通过 $passedCount/${_qualityAssertions.length}',
+                    PacerTheme.riskLow,
+                  ),
+                  if (blockerFailedCount > 0)
+                    _buildMiniChip(
+                      '${appTr('qualityAssertionsBlockerBadge')} ($blockerFailedCount)',
+                      PacerTheme.riskHigh,
+                    ),
+                ],
+              ),
+            ),
+          if (_loadingQualityAssertions)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            )
+          else if (_qualityAssertions.isEmpty)
+            Text(
+              _qualityAssertionsError ?? appTr('qualityAssertionsEmpty'),
+              style: TextStyle(fontSize: 12, color: subtleText),
+            )
+          else
+            ..._qualityAssertions.take(6).map((item) {
+              final statusColor = item.isPassed
+                  ? PacerTheme.riskLow
+                  : (item.isFailed ? PacerTheme.riskHigh : PacerTheme.riskMedium);
+              return Container(
+                key: Key('ticket_quality_assertion_${item.id}'),
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.all(9),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xFF0F172A)
+                      : const Color(0xFFF8FAFC),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: item.isBlockerFailed
+                        ? PacerTheme.riskHigh.withValues(alpha: 0.5)
+                        : borderColor,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.suiteName,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.bold,
+                              color: cs.onSurface,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        _buildMiniChip(item.statusLabel, statusColor),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        _buildMiniChip(
+                          item.assertionType,
+                          PacerTheme.primaryBlue,
+                        ),
+                        _buildMiniChip(
+                          item.severity,
+                          item.isBlocker
+                              ? PacerTheme.riskHigh
+                              : PacerTheme.riskMedium,
+                        ),
+                        if (item.targetTable.isNotEmpty)
+                          _buildMiniChip(item.targetTable, subtleText),
+                      ],
+                    ),
+                    if (item.lastDetail.trim().isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        item.lastDetail.trim(),
+                        style: TextStyle(fontSize: 11.5, color: subtleText),
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMiniChip(String text, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.13),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: color,
+        ),
+      ),
     );
   }
 

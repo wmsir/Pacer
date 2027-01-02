@@ -22,6 +22,9 @@ typedef ReviewCommentResolver = Future<TicketReviewComment> Function(
 class TicketPrCommentsCard extends StatefulWidget {
   final String ticketId;
   final String sqlText;
+  final bool readOnly;
+  final List<TicketReviewComment>? offlineComments;
+  final ValueChanged<List<TicketReviewComment>>? onCommentsLoaded;
   final ReviewCommentsLoader? loader;
   final ReviewCommentAdder? adder;
   final ReviewCommentResolver? resolver;
@@ -30,6 +33,9 @@ class TicketPrCommentsCard extends StatefulWidget {
     super.key,
     required this.ticketId,
     required this.sqlText,
+    this.readOnly = false,
+    this.offlineComments,
+    this.onCommentsLoaded,
     this.loader,
     this.adder,
     this.resolver,
@@ -60,12 +66,24 @@ class TicketPrCommentsCardState extends State<TicketPrCommentsCard> {
   @override
   void didUpdateWidget(covariant TicketPrCommentsCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.ticketId != widget.ticketId) {
+    if (oldWidget.ticketId != widget.ticketId ||
+        oldWidget.readOnly != widget.readOnly ||
+        oldWidget.offlineComments != widget.offlineComments) {
       loadComments();
     }
   }
 
   Future<void> loadComments() async {
+    if (widget.readOnly) {
+      setState(() {
+        _comments = List<TicketReviewComment>.from(
+          widget.offlineComments ?? const [],
+        );
+        _loading = false;
+        _error = null;
+      });
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -78,8 +96,17 @@ class TicketPrCommentsCardState extends State<TicketPrCommentsCard> {
         _comments = list;
         _loading = false;
       });
+      widget.onCommentsLoaded?.call(list);
     } catch (e) {
       if (!mounted) return;
+      if (widget.offlineComments != null && widget.offlineComments!.isNotEmpty) {
+        setState(() {
+          _comments = List<TicketReviewComment>.from(widget.offlineComments!);
+          _loading = false;
+          _error = null;
+        });
+        return;
+      }
       setState(() {
         _loading = false;
         _error = '暂未加载到行级批注（$e）';
@@ -89,6 +116,7 @@ class TicketPrCommentsCardState extends State<TicketPrCommentsCard> {
 
   /// 允许父组件在点击 SQL 行号时直接唤起“添加行级批注”弹窗
   Future<void> openAddCommentDialog({int? initialLine}) async {
+    if (widget.readOnly) return;
     final totalLines = _sqlLines.isEmpty ? 1 : _sqlLines.length;
     final safeInitial =
         (initialLine != null && initialLine >= 1) ? initialLine : 1;
@@ -115,7 +143,7 @@ class TicketPrCommentsCardState extends State<TicketPrCommentsCard> {
   }
 
   Future<void> _toggleResolve(TicketReviewComment comment) async {
-    if (_resolvingIds.contains(comment.id)) return;
+    if (widget.readOnly || _resolvingIds.contains(comment.id)) return;
     setState(() => _resolvingIds.add(comment.id));
     final targetResolved = !comment.isResolved;
     try {
@@ -218,11 +246,11 @@ class TicketPrCommentsCardState extends State<TicketPrCommentsCard> {
                       const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   visualDensity: VisualDensity.compact,
                 ),
-                onPressed: () => openAddCommentDialog(),
+                onPressed: widget.readOnly ? null : () => openAddCommentDialog(),
                 icon: const Icon(Icons.add_comment_outlined, size: 15),
-                label: const Text(
-                  '添加行级批注',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                label: Text(
+                  widget.readOnly ? '离线只读' : '添加行级批注',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                 ),
               ),
             ],
@@ -476,7 +504,8 @@ class TicketPrCommentsCardState extends State<TicketPrCommentsCard> {
                       ? PacerTheme.riskMedium
                       : PacerTheme.riskLow,
                 ),
-                onPressed: isBusy ? null : () => _toggleResolve(comment),
+                onPressed:
+                    (isBusy || widget.readOnly) ? null : () => _toggleResolve(comment),
                 icon: isBusy
                     ? const SizedBox(
                         width: 13,

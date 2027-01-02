@@ -5,6 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../config/app_config.dart';
 import '../l10n/app_localizations.dart';
 import '../services/auth_service.dart';
+import '../services/encrypted_offline_cache_service.dart';
+import '../services/offline_push_gateway_service.dart';
 import '../theme/pacer_theme.dart';
 import 'break_glass_screen.dart';
 import 'login_screen.dart';
@@ -21,12 +23,289 @@ class ProfileScreen extends StatefulWidget {
 class _ProfileScreenState extends State<ProfileScreen> {
   bool _biometricEnabled = true;
   bool _pushNotifications = true;
+  OfflineCacheStats _cacheStats = const OfflineCacheStats();
+  String _pushDeviceId = '';
 
   @override
   void initState() {
     super.initState();
     _loadPrefs();
+    _loadCacheAndPushStats();
     LocaleController.instance.addListener(_onLocaleChange);
+  }
+
+  Future<void> _loadCacheAndPushStats() async {
+    final stats = await EncryptedOfflineCacheService().getStats();
+    final deviceId = await OfflinePushGatewayService().ensureDeviceId();
+    if (!mounted) return;
+    setState(() {
+      _cacheStats = stats;
+      _pushDeviceId = deviceId;
+    });
+  }
+
+  Future<void> _clearEncryptedOfflineCache() async {
+    final removed = await EncryptedOfflineCacheService().purgeAll();
+    await _loadCacheAndPushStats();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          removed > 0
+              ? '${appTr('offlineCacheClearedToast')}（已销毁 $removed 份快照）'
+              : appTr('offlineCacheClearedToast'),
+        ),
+        backgroundColor: PacerTheme.riskLow,
+      ),
+    );
+  }
+
+  Future<void> _showOfflinePushSettingsSheet() async {
+    final pushService = OfflinePushGatewayService();
+    await pushService.ensureDeviceId();
+    if (!mounted) return;
+
+    final endpointCtrl = TextEditingController(text: pushService.endpointUrl);
+    final secretCtrl = TextEditingController();
+    var selectedChannel = pushService.pushChannel;
+    final selectedEvents = Set<String>.from(pushService.enabledEvents);
+    var busy = false;
+    String? feedbackMsg;
+    var isError = false;
+
+    const eventLabels = <String, String>{
+      'ticket.approval': '工单审批提醒',
+      'breakglass.activated': '应急破窗激活',
+      'cdc.alert': 'CDC 延迟告警',
+      'schema.drift': '结构漂移告警',
+    };
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final isDark = Theme.of(ctx).brightness == Brightness.dark;
+          final borderColor =
+              isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0);
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                16,
+                16,
+                16,
+                MediaQuery.of(ctx).viewInsets.bottom + 16,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.notifications_active_outlined,
+                          color: PacerTheme.accentCyan,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            appTr('offlinePushTitle'),
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 20),
+                          onPressed: () => Navigator.of(sheetCtx).pop(),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      '${appTr('offlinePushDeviceId')}: ${pushService.deviceId}',
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      value: selectedChannel,
+                      decoration: InputDecoration(
+                        labelText: appTr('offlinePushChannelLabel'),
+                        isDense: true,
+                      ),
+                      items: OfflinePushGatewayService.supportedChannels
+                          .map((ch) => DropdownMenuItem(value: ch, child: Text(ch)))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setSheetState(() => selectedChannel = v);
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('profile_push_endpoint_field'),
+                      controller: endpointCtrl,
+                      decoration: InputDecoration(
+                        labelText: appTr('offlinePushEndpointLabel'),
+                        hintText: 'https://push.internal.example/v1/notify',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: secretCtrl,
+                      obscureText: true,
+                      decoration: InputDecoration(
+                        labelText: appTr('offlinePushSecretLabel'),
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Material(
+                      color: Theme.of(ctx).colorScheme.surface,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        side: BorderSide(color: borderColor),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        children: OfflinePushGatewayService.supportedEventTypes
+                            .map((ev) {
+                          return SwitchListTile(
+                            dense: true,
+                            title: Text(
+                              eventLabels[ev] ?? ev,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                            subtitle: Text(
+                              ev,
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 11,
+                              ),
+                            ),
+                            value: selectedEvents.contains(ev),
+                            onChanged: (on) {
+                              setSheetState(() {
+                                if (on) {
+                                  selectedEvents.add(ev);
+                                } else {
+                                  selectedEvents.remove(ev);
+                                }
+                              });
+                              pushService.setEventEnabled(ev, on);
+                            },
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    if (feedbackMsg != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        feedbackMsg!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: isError
+                              ? PacerTheme.riskHigh
+                              : PacerTheme.riskLow,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: busy
+                                ? null
+                                : () async {
+                                    setSheetState(() {
+                                      busy = true;
+                                      feedbackMsg = null;
+                                    });
+                                    try {
+                                      final res =
+                                          await pushService.sendTestWakePing();
+                                      setSheetState(() {
+                                        busy = false;
+                                        feedbackMsg = res.message;
+                                        isError = !res.success;
+                                      });
+                                    } catch (e) {
+                                      setSheetState(() {
+                                        busy = false;
+                                        feedbackMsg = '测试唤醒失败：$e';
+                                        isError = true;
+                                      });
+                                    }
+                                  },
+                            icon: const Icon(Icons.bolt_outlined, size: 16),
+                            label: Text(appTr('offlinePushTestAction')),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            onPressed: busy
+                                ? null
+                                : () async {
+                                    setSheetState(() {
+                                      busy = true;
+                                      feedbackMsg = null;
+                                    });
+                                    try {
+                                      await pushService.registerSubscription(
+                                        endpointUrl: endpointCtrl.text,
+                                        pushChannel: selectedChannel,
+                                        authSecret: secretCtrl.text.trim().isNotEmpty
+                                            ? secretCtrl.text.trim()
+                                            : null,
+                                        eventTypes: selectedEvents.toList(),
+                                      );
+                                      setSheetState(() {
+                                        busy = false;
+                                        feedbackMsg =
+                                            appTr('offlinePushRegisteredToast');
+                                        isError = false;
+                                      });
+                                    } catch (e) {
+                                      setSheetState(() {
+                                        busy = false;
+                                        feedbackMsg = '注册失败：$e';
+                                        isError = true;
+                                      });
+                                    }
+                                  },
+                            icon: const Icon(Icons.save_outlined, size: 16),
+                            label: Text(appTr('offlinePushRegisterAction')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    ).whenComplete(() {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        endpointCtrl.dispose();
+        secretCtrl.dispose();
+      });
+    });
+    if (mounted) {
+      await _loadCacheAndPushStats();
+    }
   }
 
   void _onLocaleChange() {
@@ -348,14 +627,55 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             const Divider(height: 1, indent: 16),
             ListTile(
-              leading: const Icon(Icons.cleaning_services_outlined, color: Color(0xFF64748B), size: 20),
-              title: const Text('清理本地 AST 语法树离线缓存', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
-              trailing: const Icon(Icons.chevron_right, size: 20, color: Color(0xFF94A3B8)),
-              onTap: () {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已清除本地推演日志缓存 (已释放 12.8MB)')),
-                );
-              },
+              key: const Key('profile_offline_push_tile'),
+              leading: const Icon(
+                Icons.notifications_active_outlined,
+                color: PacerTheme.accentCyan,
+                size: 20,
+              ),
+              title: Text(
+                appTr('offlinePushTitle'),
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              ),
+              subtitle: Text(
+                _pushDeviceId.isNotEmpty
+                    ? '${appTr('offlinePushDeviceId')}: $_pushDeviceId'
+                    : appTr('offlinePushSubtitle'),
+                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: const Icon(
+                Icons.chevron_right,
+                size: 20,
+                color: Color(0xFF94A3B8),
+              ),
+              onTap: _showOfflinePushSettingsSheet,
+            ),
+            const Divider(height: 1, indent: 16),
+            ListTile(
+              key: const Key('profile_clear_encrypted_cache_tile'),
+              leading: const Icon(
+                Icons.cleaning_services_outlined,
+                color: Color(0xFF64748B),
+                size: 20,
+              ),
+              title: Text(
+                appTr('offlineCacheClearTitle'),
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              ),
+              subtitle: Text(
+                appTr(
+                  'offlineCacheClearSubtitle',
+                  {'count': _cacheStats.entryCount},
+                ),
+                style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+              ),
+              trailing: const Icon(
+                Icons.chevron_right,
+                size: 20,
+                color: Color(0xFF94A3B8),
+              ),
+              onTap: _clearEncryptedOfflineCache,
             ),
             const Divider(height: 1, indent: 16),
             ListTile(
@@ -433,11 +753,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Widget _buildSettingsGroup(List<Widget> children) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Material(
-      color: Colors.white,
+      color: Theme.of(context).colorScheme.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        side: const BorderSide(color: Color(0xFFE2E8F0)),
+        side: BorderSide(
+          color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E8F0),
+        ),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(children: children),

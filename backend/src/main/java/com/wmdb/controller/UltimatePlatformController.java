@@ -78,6 +78,22 @@ public class UltimatePlatformController {
         return Result.success(service.verifyCdcChecksum(user, id, body != null ? body : Collections.emptyMap()));
     }
 
+    @Operation(summary = "触发 CDC 物理 DELETE 差集对账与同步清理")
+    @PostMapping("/cdc/pipelines/{id:\\d+}/reconcile-deletes")
+    public Result<Map<String, Object>> reconcileCdcDeletes(
+            @PathVariable("id") Long id,
+            @RequestBody(required = false) Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAdminOrDba();
+        return Result.success(service.reconcileCdcDeletes(user, id, body != null ? body : Collections.emptyMap()));
+    }
+
+    @Operation(summary = "查询后台持续 CDC 守护调度器运行状态")
+    @GetMapping("/cdc/worker-status")
+    public Result<Map<String, Object>> getCdcWorkerStatus() {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(service.getCdcWorkerStatus(user));
+    }
+
     // ==================== 2. 版本化 Schema 迁移台账 ====================
 
     @Operation(summary = "查询版本化 Schema 迁移台账列表")
@@ -120,6 +136,22 @@ public class UltimatePlatformController {
         return Result.success(service.applyMigrationTicket(user, id, body != null ? body : Collections.emptyMap()));
     }
 
+    @Operation(summary = "为指定版本生成成对 U__ 降级回滚受控审批工单")
+    @PostMapping("/migrations/{id:\\d+}/undo-ticket")
+    public Result<Map<String, Object>> createUndoMigrationTicket(
+            @PathVariable("id") Long id,
+            @RequestBody(required = false) Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(service.createUndoMigrationTicket(user, id, body != null ? body : Collections.emptyMap()));
+    }
+
+    @Operation(summary = "接收 Git Push Webhook 自动同步 migrations/*.sql 迁移脚本（支持 V__/R__/U__）")
+    @PostMapping("/migrations/git-webhook")
+    public Result<Map<String, Object>> ingestGitMigrationWebhook(@RequestBody Map<String, Object> body) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(service.ingestGitPushMigrationsWebhook(user, body != null ? body : Collections.emptyMap()));
+    }
+
     // ==================== 3. 生产 SQL 流量回放与影子压测 ====================
 
     @Operation(summary = "查询 SQL 流量影子回放任务列表")
@@ -140,13 +172,20 @@ public class UltimatePlatformController {
         return Result.success(service.captureWorkload(user, body != null ? body : Collections.emptyMap()));
     }
 
-    @Operation(summary = "执行影子实例并发流量回放并生成 P50/P95/P99 退化矩阵报告")
+    @Operation(summary = "执行影子实例并发流量回放并生成 P50/P95/P99 退化矩阵与 EXPLAIN 全表扫描退化报告")
     @PostMapping("/replay/jobs/{id:\\d+}/execute")
     public Result<Map<String, Object>> executeReplayJob(
             @PathVariable("id") Long id,
             @RequestBody(required = false) Map<String, Object> body) {
         SysUser user = privilegeGuard.requireAuthenticatedUser();
         return Result.success(service.executeReplayJob(user, id, body != null ? body : Collections.emptyMap()));
+    }
+
+    @Operation(summary = "查询异步影子流量回放任务实时进度与报告")
+    @GetMapping("/replay/jobs/{id:\\d+}/status")
+    public Result<Map<String, Object>> getReplayJobStatus(@PathVariable("id") Long id) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        return Result.success(service.getReplayJobStatus(user, id));
     }
 
     // ==================== 4. 数据库分支沙箱 ====================

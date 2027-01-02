@@ -54,4 +54,16 @@ public class DataAssetController {
         empty.put("probeMessage", "请选择目标数据库实例与库名以加载表级血缘图谱");
         return Result.success(empty);
     }
+
+    @GetMapping("/column-lineage-summary")
+    public Result<Map<String, Object>> getColumnLineageSummary(
+            @RequestParam(value = "instanceId", required = false) Long instanceId,
+            @RequestParam(value = "dbName", required = false) String dbName,
+            @RequestParam(value = "tableName", required = false) String tableName) {
+        SysUser user = privilegeGuard.requireAuthenticatedUser();
+        if (instanceId != null) {
+            dbInstanceService.requireInstanceAccess(instanceId, user);
+        }
+        return Result.success(dataAssetService.getColumnLineageSummary(user, instanceId, dbName, tableName));
+    }
 }

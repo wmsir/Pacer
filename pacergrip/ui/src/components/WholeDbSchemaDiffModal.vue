@@ -26,6 +26,7 @@ import {
 
 const props = defineProps<{
   visible: boolean;
+  docked?: boolean;
   connections: ConnectionProfile[];
   databasesByProfile: Record<string, DatabaseMeta[]>;
   tablesByKey?: Record<string, TableMeta[]>;
@@ -511,8 +512,12 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible" class="modal-backdrop" @click.self="emit('close')">
-    <div class="modal-card wdiff-modal">
+  <div
+    v-if="visible"
+    :class="docked ? 'studio-docked-shell' : 'modal-backdrop'"
+    @click.self="!docked && emit('close')"
+  >
+    <div :class="docked ? 'studio-docked-card wdiff-modal' : 'modal-card wdiff-modal'">
       <div class="modal-header">
         <span style="display: inline-flex; align-items: center; gap: 8px">
           <span>整库多表结构对比与一键同步向导</span>

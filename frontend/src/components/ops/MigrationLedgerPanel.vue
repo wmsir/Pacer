@@ -2,15 +2,18 @@
   <div class="ops-subpanel">
     <div class="panel-header-row">
       <div>
-        <strong>版本化 Schema 迁移台账 (Versioned Migrations)</strong>
+        <strong>版本化 Schema 迁移台账 (V__ / R__ / U__ &amp; Git Webhook)</strong>
         <div class="panel-sub">
-          按 <code>V&lt;主版本&gt;.&lt;次版本&gt;__&lt;说明&gt;.sql</code> 规范纳管数据库结构演进版本，自动计算 CRC32 校验和、检测脚本漂移与乱序版本，并支持基线打标及一键转变更审批工单。
+          全面支持 <code>V&lt;版本&gt;__*.sql</code> 版本迁移、<code>R__*.sql</code> 可重复视图/函数脚本（CRC 变化自动重应用）与 <code>U&lt;版本&gt;__*.sql</code> 配对撤回回滚脚本，并支持 Git Push Webhook 自动同步入库。
         </div>
       </div>
       <div class="panel-btn-group">
         <el-button size="small" :loading="loading" @click="loadLedger">刷新台账</el-button>
         <el-button size="small" type="warning" plain :loading="verifying" @click="verifyMigrations">
           CRC 漂移与乱序检测
+        </el-button>
+        <el-button size="small" type="success" plain @click="gitWebhookDialogVisible = true">
+          Git Webhook 自动同步
         </el-button>
         <el-button size="small" plain @click="openBaselineDialog">打基线标签</el-button>
         <el-button size="small" type="primary" @click="openImportDialog">+ 导入迁移脚本</el-button>
@@ -47,9 +50,15 @@
 
     <el-table :data="ledgerRows" v-loading="loading" border stripe size="small">
       <el-table-column prop="versionRank" label="#" width="56" align="center" />
-      <el-table-column label="版本号" width="120">
+      <el-table-column label="版本号 / 类型" width="150">
         <template #default="{ row }">
-          <el-tag size="small" type="primary" effect="dark">{{ row.versionTag }}</el-tag>
+          <el-tag size="small" :type="scriptKindTagType(row)" effect="dark">{{ row.versionTag }}</el-tag>
+          <el-tag v-if="resolveScriptKind(row) === 'REPEATABLE'" size="small" type="success" effect="plain" style="margin-left: 4px;">
+            R__ 可重复
+          </el-tag>
+          <el-tag v-else-if="resolveScriptKind(row) === 'UNDO'" size="small" type="warning" effect="plain" style="margin-left: 4px;">
+            U__ 撤回
+          </el-tag>
           <el-tag v-if="Number(row.baselineFlag) === 1 || row.baselineFlag === true" size="small" type="info" effect="plain" style="margin-left: 4px;">
             基线
           </el-tag>
@@ -90,13 +99,13 @@
         <template #default="{ row }">
           <el-button link type="info" @click="previewScript(row)">查看 SQL</el-button>
           <el-button
-            v-if="String(row.state || '').toUpperCase() === 'PENDING'"
+            v-if="String(row.state || '').toUpperCase() === 'PENDING' || resolveScriptKind(row) === 'REPEATABLE' || resolveScriptKind(row) === 'UNDO'"
             link
-            type="primary"
+            :type="resolveScriptKind(row) === 'UNDO' ? 'warning' : 'primary'"
             :loading="applyingId === row.id"
             @click="applyViaTicket(row)"
           >
-            受控提单应用
+            {{ resolveScriptKind(row) === 'UNDO' ? '生成回滚降级工单' : (resolveScriptKind(row) === 'REPEATABLE' ? '重应用提单' : '受控提单应用') }}
           </el-button>
         </template>
       </el-table-column>
@@ -106,9 +115,9 @@
     <el-dialog v-model="importDialogVisible" title="导入版本化迁移脚本" width="660px" append-to-body destroy-on-close>
       <el-form :model="importForm" label-width="115px">
         <el-form-item label="脚本文件名" required>
-          <el-input v-model="importForm.scriptName" placeholder="例如：V1.2.0__add_order_trace_index.sql" />
+          <el-input v-model="importForm.scriptName" placeholder="支持 V1.2.0__add_idx.sql / R__refresh_views.sql / U1.2.0__drop_idx.sql" />
           <div class="muted-sub" v-if="parsedVersionHint">
-            已识别版本：<b>{{ parsedVersionHint.versionTag }}</b> · 说明：{{ parsedVersionHint.description }}
+            已识别类型：<b>{{ parsedVersionHint.label }}</b> · 标识：<b>{{ parsedVersionHint.versionTag }}</b> · 说明：{{ parsedVersionHint.description }}
           </div>
         </el-form-item>
         <el-form-item label="迁移 SQL 脚本" required>
@@ -146,6 +155,55 @@
     <el-dialog v-model="sqlPreviewVisible" :title="`迁移脚本详情 · ${previewRow?.scriptName || ''}`" width="660px" append-to-body>
       <pre class="code-panel">{{ previewRow?.scriptSql || '' }}</pre>
     </el-dialog>
+
+    <!-- Git Push Webhook 自动同步配置与在线触发测试弹窗 -->
+    <el-dialog v-model="gitWebhookDialogVisible" title="Git Push Webhook 自动同步迁移台账" width="660px" append-to-body destroy-on-close>
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px;"
+        title="将下方 Webhook 地址配置到内部 Git 仓库（如 GitLab / Gitea / 自建 Git 服务）的 Push 事件中，每次提交 migrations/*.sql（V__/R__/U__）将自动同步进台账并校验 CRC32。"
+      />
+      <el-form :model="webhookForm" label-width="115px" size="small">
+        <el-form-item label="Webhook 地址">
+          <el-input :model-value="webhookEndpointUrl" readonly>
+            <template #append>
+              <el-button @click="copyWebhookUrl">复制地址</el-button>
+            </template>
+          </el-input>
+        </el-form-item>
+        <el-row :gutter="10">
+          <el-col :span="12">
+            <el-form-item label="监听分支">
+              <el-input v-model="webhookForm.branch" placeholder="main" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="目录前缀">
+              <el-input v-model="webhookForm.migrationsDir" placeholder="migrations/" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="模拟同步脚本名">
+          <el-input v-model="webhookForm.testFileName" placeholder="migrations/R__sync_order_summary_view.sql" />
+        </el-form-item>
+        <el-form-item label="模拟同步 SQL">
+          <el-input
+            v-model="webhookForm.testSql"
+            type="textarea"
+            :rows="4"
+            placeholder="CREATE OR REPLACE VIEW v_order_summary AS SELECT id, status, amount FROM orders;"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="gitWebhookDialogVisible = false">关闭</el-button>
+        <el-button type="primary" :loading="webhookSyncing" @click="triggerGitWebhookSync">
+          模拟 Push 事件同步入库
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -154,6 +212,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import request from '../../utils/request'
+import { parseMigrationScriptMeta } from '../../utils/nextGenGovernanceTools'
 
 const props = defineProps<{
   instanceId?: number | string | ''
@@ -172,7 +231,59 @@ const verifyReport = ref<{ passed: boolean; summary: string } | null>(null)
 const importDialogVisible = ref(false)
 const baselineDialogVisible = ref(false)
 const sqlPreviewVisible = ref(false)
+const gitWebhookDialogVisible = ref(false)
+const webhookSyncing = ref(false)
 const previewRow = ref<any>(null)
+
+const webhookForm = reactive({
+  branch: 'main',
+  migrationsDir: 'migrations/',
+  testFileName: 'migrations/R__refresh_order_view.sql',
+  testSql: 'CREATE OR REPLACE VIEW v_order_summary AS SELECT id, status, amount FROM orders;'
+})
+
+const webhookEndpointUrl = computed(
+  () => `${typeof window !== 'undefined' ? window.location.origin : ''}/pacer/api/v1/platform-parity/migrations/git-webhook`
+)
+
+const copyWebhookUrl = async () => {
+  try {
+    await navigator.clipboard.writeText(webhookEndpointUrl.value)
+    ElMessage.success('已复制 Git Webhook 同步地址')
+  } catch {
+    ElMessage.warning('复制失败，请手动复制')
+  }
+}
+
+const triggerGitWebhookSync = async () => {
+  if (!props.instanceId || !props.dbName) {
+    ElMessage.warning('请先在顶部选择目标实例与数据库')
+    return
+  }
+  webhookSyncing.value = true
+  try {
+    const res: any = await request.post('/v1/platform-parity/migrations/git-webhook', {
+      instanceId: props.instanceId,
+      dbName: props.dbName,
+      branch: webhookForm.branch.trim() || 'main',
+      ref: `refs/heads/${webhookForm.branch.trim() || 'main'}`,
+      files: [
+        {
+          path: webhookForm.testFileName.trim(),
+          content: webhookForm.testSql
+        }
+      ]
+    })
+    const cnt = res?.data?.importedCount ?? res?.data?.syncedCount ?? 1
+    ElMessage.success(`Git Push Webhook 自动同步成功（处理 ${cnt} 个迁移脚本）`)
+    gitWebhookDialogVisible.value = false
+    await loadLedger()
+  } catch (e: any) {
+    if (!e?.__toastShown) ElMessage.error(e?.message || 'Git Webhook 自动同步失败')
+  } finally {
+    webhookSyncing.value = false
+  }
+}
 
 const importForm = reactive({
   scriptName: '',
@@ -184,11 +295,26 @@ const baselineForm = reactive({
   description: '存量生产库结构基线'
 })
 
-const parsedVersionHint = computed(() => {
-  const m = /^V(\d+(?:\.\d+){0,2})__([A-Za-z0-9_\-\u4e00-\u9fa5]+)\.sql$/i.exec(importForm.scriptName.trim())
-  if (!m) return null
-  return { versionTag: `V${m[1]}`, description: m[2].replace(/_/g, ' ') }
-})
+const parsedVersionHint = computed(() => parseMigrationScriptMeta(importForm.scriptName))
+
+const resolveScriptKind = (row: any): 'VERSIONED' | 'REPEATABLE' | 'UNDO' | 'UNKNOWN' => {
+  const raw = String(row?.scriptType || row?.migrationType || '').toUpperCase()
+  if (raw === 'REPEATABLE' || raw === 'R') return 'REPEATABLE'
+  if (raw === 'UNDO' || raw === 'U') return 'UNDO'
+  const meta = parseMigrationScriptMeta(String(row?.scriptName || ''))
+  if (meta) return meta.scriptKind
+  const tag = String(row?.versionTag || '').toUpperCase()
+  if (tag.startsWith('R__')) return 'REPEATABLE'
+  if (tag.startsWith('U')) return 'UNDO'
+  return 'VERSIONED'
+}
+
+const scriptKindTagType = (row: any): 'primary' | 'success' | 'warning' => {
+  const k = resolveScriptKind(row)
+  if (k === 'REPEATABLE') return 'success'
+  if (k === 'UNDO') return 'warning'
+  return 'primary'
+}
 
 const appliedCount = computed(() =>
   ledgerRows.value.filter((r) => ['APPLIED', 'BASELINE', 'SUCCESS'].includes(String(r.state || '').toUpperCase())).length
@@ -329,18 +455,26 @@ const verifyMigrations = async () => {
 
 const applyViaTicket = async (row: any) => {
   applyingId.value = row.id
+  const isUndo = resolveScriptKind(row) === 'UNDO'
+  const endpoint = isUndo
+    ? `/v1/platform-parity/migrations/${encodeURIComponent(String(row.id))}/undo-ticket`
+    : `/v1/platform-parity/migrations/${encodeURIComponent(String(row.id))}/apply-ticket`
   try {
-    const res: any = await request.post(`/v1/platform-parity/migrations/${encodeURIComponent(String(row.id))}/apply-ticket`, {})
+    const res: any = await request.post(endpoint, {})
     const tid = res?.data?.ticketId || res?.data?.id
     if (tid) {
-      ElMessage.success(`已为版本 ${row.versionTag} 创建受控变更审批工单 #${tid}`)
+      ElMessage.success(
+        isUndo
+          ? `已为版本 ${row.versionTag} 创建 U__ 回滚降级审批工单 #${tid}`
+          : `已为版本 ${row.versionTag} 创建受控变更审批工单 #${tid}`
+      )
       router.push(`/ticket/${tid}`)
     } else {
-      ElMessage.success('已生成受控变更工单')
+      ElMessage.success(isUndo ? '已生成回滚降级工单' : '已生成受控变更工单')
       await loadLedger()
     }
   } catch (e: any) {
-    if (!e?.__toastShown) ElMessage.error(e?.message || '创建应用工单失败')
+    if (!e?.__toastShown) ElMessage.error(e?.message || '创建迁移工单失败')
   } finally {
     applyingId.value = null
   }

@@ -11,10 +11,12 @@ import com.alibaba.druid.stat.TableStat;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.wmdb.config.TenantContextHolder;
 import com.wmdb.exception.BusinessException;
+import com.wmdb.mapper.ColumnLineageEdgeMapper;
 import com.wmdb.mapper.DataMaskingRuleMapper;
 import com.wmdb.mapper.DbInstanceMapper;
 import com.wmdb.mapper.QueryAuditLogMapper;
 import com.wmdb.mapper.SqlAuditLogMapper;
+import com.wmdb.model.ColumnLineageEdge;
 import com.wmdb.model.DataMaskingRule;
 import com.wmdb.model.DbInstance;
 import com.wmdb.model.QueryAuditLog;
@@ -54,13 +56,27 @@ public class DataAssetService {
     private final TargetDataSourceManager targetDataSourceManager;
     private final QueryAuditLogMapper queryAuditLogMapper;
     private final SqlAuditLogMapper sqlAuditLogMapper;
+    private final ColumnLineageEdgeMapper columnLineageEdgeMapper;
 
     /**
      * 兼容既有 2 参构造（供离线单元测试直接实例化）
      */
     public DataAssetService(DbInstanceMapper dbInstanceMapper,
                             DataMaskingRuleMapper dataMaskingRuleMapper) {
-        this(dbInstanceMapper, dataMaskingRuleMapper, null, null, null, null);
+        this(dbInstanceMapper, dataMaskingRuleMapper, null, null, null, null, null);
+    }
+
+    /**
+     * 兼容既有 6 参构造
+     */
+    public DataAssetService(DbInstanceMapper dbInstanceMapper,
+                            DataMaskingRuleMapper dataMaskingRuleMapper,
+                            DbInstanceService dbInstanceService,
+                            TargetDataSourceManager targetDataSourceManager,
+                            QueryAuditLogMapper queryAuditLogMapper,
+                            SqlAuditLogMapper sqlAuditLogMapper) {
+        this(dbInstanceMapper, dataMaskingRuleMapper, dbInstanceService,
+                targetDataSourceManager, queryAuditLogMapper, sqlAuditLogMapper, null);
     }
 
     @Autowired
@@ -69,13 +85,15 @@ public class DataAssetService {
                             @Autowired(required = false) DbInstanceService dbInstanceService,
                             @Autowired(required = false) TargetDataSourceManager targetDataSourceManager,
                             @Autowired(required = false) QueryAuditLogMapper queryAuditLogMapper,
-                            @Autowired(required = false) SqlAuditLogMapper sqlAuditLogMapper) {
+                            @Autowired(required = false) SqlAuditLogMapper sqlAuditLogMapper,
+                            @Autowired(required = false) ColumnLineageEdgeMapper columnLineageEdgeMapper) {
         this.dbInstanceMapper = dbInstanceMapper;
         this.dataMaskingRuleMapper = dataMaskingRuleMapper;
         this.dbInstanceService = dbInstanceService;
         this.targetDataSourceManager = targetDataSourceManager;
         this.queryAuditLogMapper = queryAuditLogMapper;
         this.sqlAuditLogMapper = sqlAuditLogMapper;
+        this.columnLineageEdgeMapper = columnLineageEdgeMapper;
     }
 
     /**
@@ -235,10 +253,93 @@ public class DataAssetService {
         // 4. 标记脱敏敏感表
         Set<String> sensitiveTables = loadSensitiveTables(tenantId, instanceId, targetDb);
 
-        return buildLineageGraph(
+        Map<String, Object> graph = buildLineageGraph(
                 instance, targetDb, focus, discoveredTableNames, viewNodeNames,
                 sensitiveTables, fkEdges, viewEdges, auditEdges, probeStatus, probeMessage
         );
+        Map<String, Object> colSummary = buildColumnLineageSummaryInternal(tenantId, instanceId, targetDb, focus);
+        graph.put("columnLineageSummary", colSummary);
+        graph.put("columnLineageEdges", colSummary.get("edges"));
+        return graph;
+    }
+
+    /**
+     * 查询当前实例/库/表关联的字段级血缘统计摘要（与 V16 column_lineage_edge 台账联动）
+     */
+    public Map<String, Object> getColumnLineageSummary(SysUser user, Long instanceId, String dbName, String tableName) {
+        if (instanceId != null && user != null && dbInstanceService != null) {
+            dbInstanceService.requireInstanceAccess(instanceId, user);
+        }
+        String targetDb = dbName != null ? dbName.trim() : "";
+        if (!targetDb.isEmpty() && !SAFE_IDENTIFIER.matcher(targetDb).matches()) {
+            throw new BusinessException("A0400", "非法数据库名称标识符：" + targetDb);
+        }
+        String targetTable = tableName != null ? tableName.trim().toLowerCase(Locale.ROOT) : "";
+        if (!targetTable.isEmpty() && !SAFE_IDENTIFIER.matcher(targetTable).matches()) {
+            throw new BusinessException("A0400", "非法表名标识符：" + tableName);
+        }
+        return buildColumnLineageSummaryInternal(resolveTenantId(user), instanceId, targetDb, targetTable);
+    }
+
+    private Map<String, Object> buildColumnLineageSummaryInternal(String tenantId, Long instanceId,
+                                                                  String targetDb, String targetTable) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("instanceId", instanceId);
+        summary.put("dbName", targetDb);
+        summary.put("tableName", targetTable);
+        if (columnLineageEdgeMapper == null) {
+            summary.put("totalColumnEdges", 0);
+            summary.put("sensitiveColumnEdges", 0);
+            summary.put("downstreamTargetTypes", Collections.emptyMap());
+            summary.put("edges", Collections.emptyList());
+            return summary;
+        }
+        try {
+            QueryWrapper<ColumnLineageEdge> qw = new QueryWrapper<ColumnLineageEdge>()
+                    .eq("tenant_id", tenantId)
+                    .orderByDesc("updated_at")
+                    .orderByDesc("id")
+                    .last("LIMIT 200");
+            if (instanceId != null) qw.eq("source_instance_id", instanceId);
+            if (targetDb != null && !targetDb.isBlank()) qw.eq("source_db", targetDb);
+            if (targetTable != null && !targetTable.isBlank()) qw.eq("source_table", targetTable);
+
+            List<ColumnLineageEdge> rows = columnLineageEdgeMapper.selectList(qw);
+            if (rows == null) rows = Collections.emptyList();
+
+            int sensitiveCount = 0;
+            Map<String, Integer> byTargetType = new LinkedHashMap<>();
+            List<Map<String, Object>> edgeMaps = new ArrayList<>(rows.size());
+            for (ColumnLineageEdge e : rows) {
+                if (e.getInheritedMaskLevel() != null && !e.getInheritedMaskLevel().isBlank()) {
+                    sensitiveCount++;
+                }
+                String tType = e.getTargetType() != null && !e.getTargetType().isBlank() ? e.getTargetType() : "SQL_QUERY";
+                byTargetType.merge(tType, 1, Integer::sum);
+
+                Map<String, Object> em = new LinkedHashMap<>();
+                em.put("id", e.getId());
+                em.put("sourceTable", e.getSourceTable());
+                em.put("sourceColumn", e.getSourceColumn());
+                em.put("targetType", tType);
+                em.put("targetName", e.getTargetName());
+                em.put("targetColumn", e.getTargetColumn());
+                em.put("transformExpr", e.getTransformExpr());
+                em.put("inheritedMaskLevel", e.getInheritedMaskLevel());
+                edgeMaps.add(em);
+            }
+            summary.put("totalColumnEdges", edgeMaps.size());
+            summary.put("sensitiveColumnEdges", sensitiveCount);
+            summary.put("downstreamTargetTypes", byTargetType);
+            summary.put("edges", edgeMaps);
+        } catch (Exception ex) {
+            log.debug("汇总字段级血缘摘要失败: {}", ex.getMessage());
+            summary.put("totalColumnEdges", 0);
+            summary.put("sensitiveColumnEdges", 0);
+            summary.put("downstreamTargetTypes", Collections.emptyMap());
+            summary.put("edges", Collections.emptyList());
+        }
+        return summary;
     }
 
     private void harvestMysqlMetadataLineage(Connection conn,

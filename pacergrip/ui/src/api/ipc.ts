@@ -5688,3 +5688,403 @@ export async function automationCatchUpMissedRuns(
   }
   return invoke('automation_catch_up_missed_runs_cmd', { request });
 }
+
+// ============================================================================
+// v0.10.27 Next-Gen Competitor Parity APIs
+// ============================================================================
+
+export interface VectorSemanticExploreRequestDto {
+  mode: 'inspect_stats' | 'knn_search' | 'build_index_ddl' | 'pca_projection' | 'external_rest_search';
+  profileId?: string | null;
+  dbName?: string | null;
+  tableName?: string | null;
+  vectorColumn?: string | null;
+  idColumn?: string | null;
+  labelColumn?: string | null;
+  metric?: 'cosine' | 'l2' | 'ip';
+  indexType?: 'hnsw' | 'ivfflat';
+  hnswM?: number;
+  hnswEfConstruction?: number;
+  ivfLists?: number;
+  queryVector?: number[];
+  sampleVectors?: { id: string; label?: string; values: number[] }[];
+  topK?: number;
+  endpointUrl?: string | null;
+  authHeader?: string | null;
+  collectionName?: string | null;
+  vendor?: 'pgvector' | 'oceanbase' | 'tidb' | 'milvus' | 'qdrant';
+}
+
+export interface VectorPointProjectionDto {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  norm: number;
+  dimension: number;
+  distance?: number | null;
+}
+
+export interface VectorSemanticExploreResultDto {
+  mode: string;
+  vendor: string;
+  dimension: number;
+  avgNorm: number;
+  sparsityRatio: number;
+  generatedDdl: string;
+  executedSql: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  projections: VectorPointProjectionDto[];
+  summary: string;
+  durationMs: number;
+}
+
+export interface SshJumpHopSpecDto {
+  host: string;
+  port: number;
+  username: string;
+  authKind: 'password' | 'private_key';
+  secret?: string | null;
+  privateKeyPath?: string | null;
+  passphrase?: string | null;
+}
+
+export interface CloudTunnelRequestDto {
+  action:
+    | 'list_kube_contexts'
+    | 'start_k8s_forward'
+    | 'start_ssh_jump_chain'
+    | 'list_active_tunnels'
+    | 'stop_tunnel';
+  kubeconfigPath?: string | null;
+  kubeContext?: string | null;
+  namespace?: string | null;
+  resourceTarget?: string | null;
+  remotePort?: number | null;
+  localPort?: number | null;
+  hops?: SshJumpHopSpecDto[];
+  targetHost?: string | null;
+  targetPort?: number | null;
+  tunnelId?: string | null;
+}
+
+export interface KubeContextInfoDto {
+  name: string;
+  cluster: string;
+  namespace: string;
+  server: string;
+  isCurrent: boolean;
+}
+
+export interface ActiveCloudTunnelDto {
+  tunnelId: string;
+  kind: 'k8s_port_forward' | 'ssh_proxy_jump';
+  label: string;
+  localHost: string;
+  localPort: number;
+  remoteTarget: string;
+  hopCount: number;
+  status: 'running' | 'stopped' | 'error';
+  createdAtMs: number;
+}
+
+export interface CloudTunnelResultDto {
+  action: string;
+  kubeContexts: KubeContextInfoDto[];
+  activeTunnels: ActiveCloudTunnelDto[];
+  tunnel?: ActiveCloudTunnelDto | null;
+  summary: string;
+}
+
+export interface RoutineDebugSessionActionRequestDto {
+  action: 'start' | 'step_over' | 'step_into' | 'continue' | 'set_variable' | 'stop';
+  sessionId?: string | null;
+  profileId?: string | null;
+  dbName?: string | null;
+  routineName?: string | null;
+  routineBody?: string | null;
+  parameters?: Record<string, string>;
+  breakpoints?: number[];
+  dryRunRollback?: boolean;
+  variableName?: string | null;
+  variableValue?: string | null;
+}
+
+export interface RoutineDebugSessionStateDto {
+  sessionId: string;
+  routineName: string;
+  dialect: string;
+  engineMode: 'pldbgapi_live' | 'live_tx_step' | 'static_step';
+  status: 'paused' | 'running' | 'completed' | 'stopped' | 'error';
+  currentStepIndex: number;
+  totalSteps: number;
+  currentLineNumber: number;
+  currentStatement: string;
+  dryRunRolledBack: boolean;
+  callStack: string[];
+  variables: Record<string, string>;
+  historyFrames: RoutineDebugFrameDto[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface StreamingVolumeBackupRequestDto {
+  profileId: string;
+  dbName: string;
+  tables: string[];
+  outputDir: string;
+  rowsPerVolume?: number;
+  concurrency?: number;
+  compressZip?: boolean;
+}
+
+export interface StreamingVolumePartDto {
+  tableName: string;
+  partIndex: number;
+  fileName: string;
+  rowCount: number;
+  bytesWritten: number;
+  sha256: string;
+}
+
+export interface StreamingVolumeBackupResultDto {
+  manifestVersion: number;
+  archiveDir: string;
+  manifestPath: string;
+  totalTables: number;
+  totalVolumes: number;
+  totalRows: number;
+  totalBytes: number;
+  estimatedPeakMemMb: number;
+  volumes: StreamingVolumePartDto[];
+  durationMs: number;
+  summary: string;
+}
+
+export interface StreamingVolumeRestoreRequestDto {
+  profileId: string;
+  dbName: string;
+  manifestPath: string;
+  tables: string[];
+  truncateBeforeRestore?: boolean;
+  dryRun?: boolean;
+}
+
+export interface StreamingVolumeRestoreResultDto {
+  restoredTables: string[];
+  volumesProcessed: number;
+  totalRowsRestored: number;
+  verifiedChecksums: boolean;
+  dryRun: boolean;
+  warnings: string[];
+  durationMs: number;
+  summary: string;
+}
+
+export interface GraphAndClickhouseRequestDto {
+  mode: 'neo4j_cypher' | 'nebulagraph_ngql' | 'clickhouse_deep_ops';
+  profileId?: string | null;
+  dbName?: string | null;
+  endpointUrl?: string | null;
+  username?: string | null;
+  password?: string | null;
+  queryText?: string | null;
+  limit?: number | null;
+}
+
+export interface GraphVisualNodeDto {
+  id: string;
+  labels: string[];
+  displayLabel: string;
+  properties: Record<string, unknown>;
+}
+
+export interface GraphVisualEdgeDto {
+  id: string;
+  source: string;
+  target: string;
+  relationType: string;
+  properties: Record<string, unknown>;
+}
+
+export interface GraphAndClickhouseResultDto {
+  mode: string;
+  nodes: GraphVisualNodeDto[];
+  edges: GraphVisualEdgeDto[];
+  partsStats: Record<string, unknown>[];
+  replicationQueue: Record<string, unknown>[];
+  mvPipelineEdges: { sourceTable: string; viewName: string; targetTable: string; engine: string }[];
+  columns: string[];
+  rows: Record<string, unknown>[];
+  summary: string;
+  durationMs: number;
+}
+
+export interface LocalColumnLineageEdgeDto {
+  sourceTable: string;
+  sourceColumn: string;
+  targetName: string;
+  targetColumn: string;
+  transformExpr: string;
+  relationKind: 'direct' | 'expression' | 'aggregate' | 'cte';
+}
+
+export interface LocalColumnLineageRequestDto {
+  sql: string;
+  dialect?: string;
+  targetObjectName?: string | null;
+  droppedOrAlteredColumn?: string | null;
+}
+
+export interface LocalColumnLineageResultDto {
+  edges: LocalColumnLineageEdgeDto[];
+  impactedOutputs: string[];
+  referencedTables: string[];
+  warnings: string[];
+  summary: string;
+}
+
+export interface TrayResidentStatusDto {
+  trayInitialized: boolean;
+  keepInTrayEnabled: boolean;
+  platformSupported: boolean;
+  summary: string;
+}
+
+export async function vectorSemanticExplore(
+  request: VectorSemanticExploreRequestDto,
+): Promise<VectorSemanticExploreResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      mode: request.mode,
+      vendor: request.vendor ?? 'pgvector',
+      dimension: 0,
+      avgNorm: 0,
+      sparsityRatio: 0,
+      generatedDdl: '',
+      executedSql: '',
+      columns: [],
+      rows: [],
+      projections: [],
+      summary: '仅桌面运行态支持向量引擎检索',
+      durationMs: 0,
+    };
+  }
+  return invoke('vector_semantic_explore_cmd', { request });
+}
+
+export async function cloudTunnelManage(
+  request: CloudTunnelRequestDto,
+): Promise<CloudTunnelResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      action: request.action,
+      kubeContexts: [],
+      activeTunnels: [],
+      tunnel: null,
+      summary: '仅桌面运行态支持云原生私网隧道托管',
+    };
+  }
+  return invoke('cloud_tunnel_manage_cmd', { request });
+}
+
+export async function routineDebugSessionAction(
+  request: RoutineDebugSessionActionRequestDto,
+): Promise<RoutineDebugSessionStateDto> {
+  if (!isNativeRuntime()) {
+    return {
+      sessionId: request.sessionId ?? 'browser-preview',
+      routineName: request.routineName ?? 'routine',
+      dialect: 'sql',
+      engineMode: 'static_step',
+      status: 'completed',
+      currentStepIndex: 0,
+      totalSteps: 0,
+      currentLineNumber: 1,
+      currentStatement: '',
+      dryRunRolledBack: request.dryRunRollback ?? true,
+      callStack: [],
+      variables: { ...(request.parameters ?? {}) },
+      historyFrames: [],
+      warnings: ['当前为非桌面运行态'],
+      summary: '非桌面运行态未启动交互调试会话',
+    };
+  }
+  return invoke('routine_debug_session_action_cmd', { request });
+}
+
+export async function streamingVolumeBackup(
+  request: StreamingVolumeBackupRequestDto,
+): Promise<StreamingVolumeBackupResultDto> {
+  assertTauri();
+  return invoke('streaming_volume_backup_cmd', { request });
+}
+
+export async function streamingVolumeRestore(
+  request: StreamingVolumeRestoreRequestDto,
+): Promise<StreamingVolumeRestoreResultDto> {
+  assertTauri();
+  return invoke('streaming_volume_restore_cmd', { request });
+}
+
+export async function graphAndClickhouseOps(
+  request: GraphAndClickhouseRequestDto,
+): Promise<GraphAndClickhouseResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      mode: request.mode,
+      nodes: [],
+      edges: [],
+      partsStats: [],
+      replicationQueue: [],
+      mvPipelineEdges: [],
+      columns: [],
+      rows: [],
+      summary: '仅桌面运行态支持图库与列式引擎深度观测',
+      durationMs: 0,
+    };
+  }
+  return invoke('graph_and_clickhouse_ops_cmd', { request });
+}
+
+export async function analyzeColumnLineageLocal(
+  request: LocalColumnLineageRequestDto,
+): Promise<LocalColumnLineageResultDto> {
+  if (!isNativeRuntime()) {
+    return {
+      edges: [],
+      impactedOutputs: [],
+      referencedTables: [],
+      warnings: [],
+      summary: '仅桌面运行态执行本地字段血缘分析',
+    };
+  }
+  return invoke('analyze_column_lineage_local_cmd', { request });
+}
+
+export async function setTrayResidentPolicy(
+  keepInTray: boolean,
+): Promise<TrayResidentStatusDto> {
+  if (!isNativeRuntime()) {
+    return {
+      trayInitialized: false,
+      keepInTrayEnabled: keepInTray,
+      platformSupported: false,
+      summary: '非桌面运行态不支持系统托盘常驻',
+    };
+  }
+  return invoke('set_tray_resident_policy_cmd', { keepInTray });
+}
+
+export async function getTrayResidentStatus(): Promise<TrayResidentStatusDto> {
+  if (!isNativeRuntime()) {
+    return {
+      trayInitialized: false,
+      keepInTrayEnabled: false,
+      platformSupported: false,
+      summary: '非桌面运行态',
+    };
+  }
+  return invoke('get_tray_resident_status_cmd');
+}

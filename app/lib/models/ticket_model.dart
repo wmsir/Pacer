@@ -17,6 +17,7 @@ enum RiskLevel {
 
 class SqlTicket {
   final int id;
+  final int? instanceId;
   final String ticketNo;
   final String title;
   final String instanceName;
@@ -35,6 +36,7 @@ class SqlTicket {
 
   const SqlTicket({
     required this.id,
+    this.instanceId,
     required this.ticketNo,
     required this.title,
     required this.instanceName,
@@ -51,6 +53,44 @@ class SqlTicket {
     this.actualRows = 0,
     this.rejectReason,
   });
+
+  Map<String, dynamic> toJson() {
+    String statusWire() {
+      switch (status) {
+        case TicketStatus.pending:
+          return 'PENDING_APPROVAL';
+        case TicketStatus.waitingExecution:
+          return 'WAITING_EXECUTION';
+        case TicketStatus.running:
+          return 'RUNNING';
+        case TicketStatus.executed:
+          return 'EXECUTED';
+        case TicketStatus.rejected:
+          return 'REJECTED';
+        case TicketStatus.failed:
+          return 'FAILED';
+      }
+    }
+
+    return {
+      'id': id,
+      if (instanceId != null) 'instanceId': instanceId,
+      'ticketNo': ticketNo,
+      'title': title,
+      'instanceName': instanceName,
+      'dbName': dbName,
+      'type': changeType,
+      'status': statusWire(),
+      'riskScore': riskScore,
+      'submitter': submitter,
+      'createTime': submitTime,
+      if (scheduledTime != null) 'scheduledTime': scheduledTime,
+      'sqlText': sqlPreview,
+      'expectedRows': expectedRows,
+      'affectRows': actualRows,
+      if (rejectReason != null) 'rejectReason': rejectReason,
+    };
+  }
 
   factory SqlTicket.fromJson(Map<String, dynamic> json) {
     TicketStatus parseStatus(String? s) {
@@ -107,8 +147,13 @@ class SqlTicket {
       }
     }
 
+    final int? parsedInstanceId = json['instanceId'] is int
+        ? json['instanceId'] as int
+        : int.tryParse(json['instanceId']?.toString() ?? '');
+
     return SqlTicket(
       id: json['id'] is int ? json['id'] : int.tryParse(json['id']?.toString() ?? '0') ?? 0,
+      instanceId: parsedInstanceId,
       ticketNo: (json['ticketNo'] ?? 'TK-2026-${(json['id'] ?? 1000).toString().padLeft(4, '0')}').toString(),
       title: (json['reason'] ?? json['title'] ?? '数据库变更工单 #${json['id']}').toString(),
       instanceName: (json['instanceName'] ?? json['dbInstance'] ?? 'MySQL-PROD-集群01').toString(),
@@ -206,6 +251,45 @@ class SqlTicketDetail {
     this.dryRunAffectedRows = 0,
     required this.timeline,
   });
+
+  Map<String, dynamic> toJson() {
+    return {
+      'ticket': ticket.toJson(),
+      'fullSql': fullSql,
+      if (rollbackSql != null) 'rollbackSql': rollbackSql,
+      'astRiskRules': astRiskRules,
+      'dbaSuggestions': dbaSuggestions,
+      'dryRunPassed': dryRunPassed,
+      'dryRunAffectedRows': dryRunAffectedRows,
+      'timeline': timeline.map((e) => e.toJson()).toList(),
+    };
+  }
+
+  factory SqlTicketDetail.fromJson(Map<String, dynamic> json) {
+    final rawTicket = json['ticket'] is Map
+        ? Map<String, dynamic>.from(json['ticket'] as Map)
+        : <String, dynamic>{};
+    final rawTimeline = json['timeline'] is List ? json['timeline'] as List : const [];
+    return SqlTicketDetail(
+      ticket: SqlTicket.fromJson(rawTicket),
+      fullSql: (json['fullSql'] ?? '').toString(),
+      rollbackSql: json['rollbackSql']?.toString(),
+      astRiskRules: json['astRiskRules'] is List
+          ? (json['astRiskRules'] as List).map((e) => e.toString()).toList()
+          : const [],
+      dbaSuggestions: json['dbaSuggestions'] is List
+          ? (json['dbaSuggestions'] as List).map((e) => e.toString()).toList()
+          : const [],
+      dryRunPassed: json['dryRunPassed'] != false,
+      dryRunAffectedRows: json['dryRunAffectedRows'] is int
+          ? json['dryRunAffectedRows'] as int
+          : int.tryParse(json['dryRunAffectedRows']?.toString() ?? '0') ?? 0,
+      timeline: rawTimeline
+          .whereType<Map>()
+          .map((e) => ApprovalStep.fromJson(Map<String, dynamic>.from(e)))
+          .toList(),
+    );
+  }
 }
 
 class ApprovalStep {
@@ -222,4 +306,24 @@ class ApprovalStep {
     required this.status,
     this.comment,
   });
+
+  Map<String, dynamic> toJson() {
+    return {
+      'nodeName': nodeName,
+      'operator': operator,
+      'time': time,
+      'status': status,
+      if (comment != null) 'comment': comment,
+    };
+  }
+
+  factory ApprovalStep.fromJson(Map<String, dynamic> json) {
+    return ApprovalStep(
+      nodeName: (json['nodeName'] ?? '审批节点').toString(),
+      operator: (json['operator'] ?? '系统责任人').toString(),
+      time: (json['time'] ?? '').toString(),
+      status: (json['status'] ?? 'PENDING').toString(),
+      comment: json['comment']?.toString(),
+    );
+  }
 }

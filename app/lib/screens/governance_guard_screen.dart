@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../l10n/app_localizations.dart';
@@ -5,6 +6,7 @@ import '../models/compliance_models.dart';
 import '../models/db_instance_model.dart';
 import '../services/api_service.dart';
 import '../services/cluster_service.dart';
+import '../services/offline_push_gateway_service.dart';
 import '../theme/pacer_theme.dart';
 
 export '../models/governance_mobile_models.dart';
@@ -61,6 +63,16 @@ typedef GovAiRcaDiagnoser = Future<AiRcaSummary> Function({
   String? sql,
   String? question,
 });
+typedef GovDbParamSnapshotsLoader = Future<List<DbParamBaselineSnapshotItem>>
+    Function({int? instanceId});
+typedef GovDbParamSnapshotCapturer = Future<DbParamBaselineSnapshotItem>
+    Function({required int instanceId, String? snapshotLabel});
+typedef GovDbParamComparer = Future<DbParamCompareResult> Function({
+  int? leftSnapshotId,
+  int? rightSnapshotId,
+  int? leftInstanceId,
+  int? rightInstanceId,
+});
 
 /// 4 合 1 移动端治理与应急台：
 /// - Tab 1: 授权与导出审批（临时库表查询权限 + 异步数据导出工单）
@@ -87,6 +99,10 @@ class GovernanceGuardScreen extends StatefulWidget {
   final GovOpsActionCardsLoader? opsActionCardsLoader;
   final GovOpsActionCardExecutor? opsActionCardExecutor;
   final GovAiRcaDiagnoser? aiRcaDiagnoser;
+  final GovDbParamSnapshotsLoader? dbParamSnapshotsLoader;
+  final GovDbParamSnapshotCapturer? dbParamSnapshotCapturer;
+  final GovDbParamComparer? dbParamComparer;
+  final OfflinePushGatewayService? pushGatewayService;
 
   const GovernanceGuardScreen({
     super.key,
@@ -109,6 +125,10 @@ class GovernanceGuardScreen extends StatefulWidget {
     this.opsActionCardsLoader,
     this.opsActionCardExecutor,
     this.aiRcaDiagnoser,
+    this.dbParamSnapshotsLoader,
+    this.dbParamSnapshotCapturer,
+    this.dbParamComparer,
+    this.pushGatewayService,
   });
 
   @override
@@ -146,15 +166,21 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   String? _lookupError;
   EmergencyLookupResult? _lookupResult;
 
-  // Tab 3: 巡检与漂移告警
+  // Tab 3: 巡检与漂移告警 + 数据库内核参数漂移基线
   List<MobileInspectionReportItem> _inspectionReports = [];
   List<MobileDriftAlertItem> _driftRecords = [];
   bool _loadingHealthAndDrift = false;
   bool _generatingInspection = false;
   String? _healthError;
   bool _onlyUnauthorizedDrift = false;
+  List<DbParamBaselineSnapshotItem> _dbParamSnapshots = [];
+  DbParamCompareResult? _dbParamCompareResult;
+  bool _loadingDbParams = false;
+  bool _capturingDbParam = false;
+  bool _comparingDbParams = false;
+  String? _dbParamError;
 
-  // Tab 4: CDC 延迟告警 · 运营零 SQL 快捷卡片 · AI 排障根因摘要
+  // Tab 4: CDC 延迟告警 · 运营零 SQL 快捷卡片 · AI 排障根因摘要 · 锁屏离线推送网关
   List<MobileCdcPipelineItem> _cdcPipelines = [];
   List<MobileOpsActionCard> _opsActionCards = [];
   bool _loadingOpsAndCdc = false;
@@ -168,9 +194,21 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
   OpsActionExecutionResult? _lastOpsCardResult;
   String? _lastOpsCardTitle;
 
+  late final OfflinePushGatewayService _pushService;
+  final TextEditingController _pushEndpointCtrl = TextEditingController();
+  final TextEditingController _pushSecretCtrl = TextEditingController();
+  String _pushChannel = 'WEBHOOK';
+  Set<String> _pushSelectedEvents =
+      Set<String>.from(OfflinePushGatewayService.supportedEventTypes);
+  bool _pushRegistering = false;
+  bool _pushTesting = false;
+  String? _pushStatusMessage;
+  bool _pushStatusIsError = false;
+
   @override
   void initState() {
     super.initState();
+    _pushService = widget.pushGatewayService ?? OfflinePushGatewayService();
     _tabController = TabController(
       length: 4,
       vsync: this,
@@ -202,18 +240,23 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
     _keyValCtrl.dispose();
     _rawSqlCtrl.dispose();
     _aiRcaInputCtrl.dispose();
+    _pushEndpointCtrl.dispose();
+    _pushSecretCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _bootstrap() async {
+    unawaited(_initPushGatewaySection());
     final tasks = <Future<void>>[
       _loadInstances(),
       _loadApprovals(),
       _loadInspectionAndDrift(),
+      _loadDbParamSnapshots(),
     ];
     if (widget.initialTabIndex == 3 ||
         widget.cdcPipelinesLoader != null ||
-        widget.opsActionCardsLoader != null) {
+        widget.opsActionCardsLoader != null ||
+        widget.pushGatewayService != null) {
       tasks.add(_loadOpsAndCdc());
     }
     await Future.wait(tasks);
@@ -349,6 +392,222 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
       setState(() {
         _loadingHealthAndDrift = false;
         _healthError = '拉取巡检报告与结构漂移告警失败：$e';
+      });
+    }
+  }
+
+  Future<void> _loadDbParamSnapshots() async {
+    if (widget.dbParamSnapshotsLoader == null &&
+        (ApiService().isSandboxDemoMode || widget.inspectionReportsLoader != null)) {
+      return;
+    }
+    setState(() {
+      _loadingDbParams = true;
+      _dbParamError = null;
+    });
+    try {
+      final loader = widget.dbParamSnapshotsLoader ??
+          ({int? instanceId}) =>
+              ApiService().fetchDbParamSnapshots(instanceId: instanceId);
+      final list = await loader(instanceId: _selectedInstanceId);
+      if (!mounted) return;
+      setState(() {
+        _dbParamSnapshots = list;
+        _loadingDbParams = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingDbParams = false;
+        _dbParamError = '暂未加载到内核参数基线快照（$e）';
+      });
+    }
+  }
+
+  Future<void> _handleCaptureDbParamSnapshot() async {
+    final instanceId = _selectedInstanceId;
+    if (instanceId == null || _capturingDbParam) return;
+    setState(() {
+      _capturingDbParam = true;
+      _dbParamError = null;
+    });
+    try {
+      final capturer = widget.dbParamSnapshotCapturer ??
+          ({required int instanceId, String? snapshotLabel}) =>
+              ApiService().captureDbParamSnapshot(
+                instanceId: instanceId,
+                snapshotLabel: snapshotLabel,
+              );
+      final created = await capturer(instanceId: instanceId);
+      if (!mounted) return;
+      setState(() {
+        _dbParamSnapshots = [
+          created,
+          ..._dbParamSnapshots.where((s) => s.id != created.id),
+        ];
+        _capturingDbParam = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已采集参数快照「${created.snapshotLabel}」，检出 ${created.violationCount} 项安全基线偏离',
+          ),
+          backgroundColor:
+              created.isCompliant ? PacerTheme.riskLow : PacerTheme.riskMedium,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _capturingDbParam = false;
+        _dbParamError = '采集内核参数快照失败：$e';
+      });
+    }
+  }
+
+  Future<void> _handleCompareDbParamSnapshots() async {
+    if (_comparingDbParams) return;
+    final hasTwoSnapshots = _dbParamSnapshots.length >= 2;
+    if (!hasTwoSnapshots && _selectedInstanceId == null) return;
+    setState(() {
+      _comparingDbParams = true;
+      _dbParamError = null;
+    });
+    try {
+      final comparer = widget.dbParamComparer ??
+          ({
+            int? leftSnapshotId,
+            int? rightSnapshotId,
+            int? leftInstanceId,
+            int? rightInstanceId,
+          }) =>
+              ApiService().compareDbParamSnapshots(
+                leftSnapshotId: leftSnapshotId,
+                rightSnapshotId: rightSnapshotId,
+                leftInstanceId: leftInstanceId,
+                rightInstanceId: rightInstanceId,
+              );
+      final res = await comparer(
+        leftSnapshotId: hasTwoSnapshots ? _dbParamSnapshots[1].id : null,
+        rightSnapshotId: hasTwoSnapshots ? _dbParamSnapshots[0].id : null,
+        leftInstanceId: hasTwoSnapshots ? null : _selectedInstanceId,
+        rightInstanceId: hasTwoSnapshots ? null : _selectedInstanceId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _dbParamCompareResult = res;
+        _comparingDbParams = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _comparingDbParams = false;
+        _dbParamError = '对比内核参数差异失败：$e';
+      });
+    }
+  }
+
+  Future<void> _initPushGatewaySection() async {
+    await _pushService.ensureDeviceId();
+    if (!mounted) return;
+    setState(() {
+      if (_pushEndpointCtrl.text.trim().isEmpty &&
+          _pushService.endpointUrl.isNotEmpty) {
+        _pushEndpointCtrl.text = _pushService.endpointUrl;
+      }
+      _pushChannel = _pushService.pushChannel;
+      _pushSelectedEvents = Set<String>.from(_pushService.enabledEvents);
+    });
+    if (widget.pushGatewayService != null) {
+      try {
+        await _pushService.listSubscriptions();
+        if (mounted) {
+          setState(() {
+            if (_pushService.endpointUrl.isNotEmpty) {
+              _pushEndpointCtrl.text = _pushService.endpointUrl;
+            }
+            _pushChannel = _pushService.pushChannel;
+            _pushSelectedEvents = Set<String>.from(_pushService.enabledEvents);
+          });
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _handleRegisterOfflinePush() async {
+    if (_pushRegistering) return;
+    setState(() {
+      _pushRegistering = true;
+      _pushStatusMessage = null;
+      _pushStatusIsError = false;
+    });
+    try {
+      final sub = await _pushService.registerSubscription(
+        endpointUrl: _pushEndpointCtrl.text,
+        pushChannel: _pushChannel,
+        authSecret: _pushSecretCtrl.text.trim().isNotEmpty
+            ? _pushSecretCtrl.text.trim()
+            : null,
+        eventTypes: _pushSelectedEvents.toList(),
+        enabled: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _pushRegistering = false;
+        _pushStatusMessage =
+            '${appTr('offlinePushRegisteredToast')}（${sub.pushChannel} · ${sub.eventTypes.length} 类事件）';
+        _pushStatusIsError = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(appTr('offlinePushRegisteredToast')),
+          backgroundColor: PacerTheme.riskLow,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _pushRegistering = false;
+        _pushStatusMessage = '注册推送订阅失败：$e';
+        _pushStatusIsError = true;
+      });
+    }
+  }
+
+  Future<void> _handleSendPushTestWake() async {
+    if (_pushTesting) return;
+    setState(() {
+      _pushTesting = true;
+      _pushStatusMessage = null;
+      _pushStatusIsError = false;
+    });
+    try {
+      final res = await _pushService.sendTestWakePing();
+      if (!mounted) return;
+      setState(() {
+        _pushTesting = false;
+        _pushStatusMessage = res.message.isNotEmpty
+            ? res.message
+            : appTr('offlinePushTestSuccess');
+        _pushStatusIsError = !res.success;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            res.message.isNotEmpty
+                ? res.message
+                : appTr('offlinePushTestSuccess'),
+          ),
+          backgroundColor:
+              res.success ? PacerTheme.riskLow : PacerTheme.riskHigh,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _pushTesting = false;
+        _pushStatusMessage = '发送锁屏唤醒测试失败：$e';
+        _pushStatusIsError = true;
       });
     }
   }
@@ -2124,9 +2383,273 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
                   borderColor,
                 ),
               ),
+            const SizedBox(height: 16),
+
+            // Section C: 数据库内核参数漂移与 CIS/高并发安全基线摘要
+            _buildDbParamDriftSection(
+              context,
+              isDark,
+              subtleText,
+              borderColor,
+            ),
           ],
         ],
       ),
+    );
+  }
+
+  Widget _buildDbParamDriftSection(
+    BuildContext context,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final totalViolations = _dbParamSnapshots.fold<int>(
+      0,
+      (sum, item) => sum + item.violationCount,
+    );
+
+    return Column(
+      key: const Key('gov_param_drift_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSectionHeader(
+          icon: Icons.tune_outlined,
+          title: appTr('paramDriftSectionTitle'),
+          count: _dbParamSnapshots.length,
+          color: totalViolations > 0
+              ? PacerTheme.riskMedium
+              : PacerTheme.primaryBlue,
+        ),
+        const SizedBox(height: 8),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: borderColor),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ElevatedButton.icon(
+                      key: const Key('gov_param_capture_btn'),
+                      onPressed:
+                          (_selectedInstanceId == null || _capturingDbParam)
+                              ? null
+                              : _handleCaptureDbParamSnapshot,
+                      icon: _capturingDbParam
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.camera_alt_outlined, size: 16),
+                      label: Text(
+                        appTr('paramDriftCaptureAction'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      key: const Key('gov_param_compare_btn'),
+                      onPressed: (_comparingDbParams ||
+                              (_dbParamSnapshots.length < 2 &&
+                                  _selectedInstanceId == null))
+                          ? null
+                          : _handleCompareDbParamSnapshots,
+                      icon: _comparingDbParams
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.compare_arrows_outlined, size: 16),
+                      label: Text(
+                        appTr('paramDriftCompareAction'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_dbParamError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _dbParamError!,
+                    style: TextStyle(fontSize: 12, color: subtleText),
+                  ),
+                ],
+                if (_loadingDbParams)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Center(
+                      child: SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
+                  )
+                else if (_dbParamSnapshots.isEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    appTr('paramDriftEmpty'),
+                    style: TextStyle(fontSize: 12, color: subtleText),
+                  ),
+                ] else ...[
+                  const SizedBox(height: 10),
+                  ..._dbParamSnapshots.take(4).map((snap) {
+                    final badgeColor = snap.isCompliant
+                        ? PacerTheme.riskLow
+                        : (snap.highSeverityViolationCount > 0
+                            ? PacerTheme.riskHigh
+                            : PacerTheme.riskMedium);
+                    return Container(
+                      key: Key('gov_param_snapshot_${snap.id}'),
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? const Color(0xFF0F172A)
+                            : const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: snap.highSeverityViolationCount > 0
+                              ? PacerTheme.riskHigh.withValues(alpha: 0.45)
+                              : borderColor,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  snap.snapshotLabel,
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.bold,
+                                    color: cs.onSurface,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              _buildTagChip(
+                                snap.isCompliant
+                                    ? appTr('paramDriftCompliantBadge')
+                                    : appTr(
+                                        'paramDriftViolationsBadge',
+                                        {'count': snap.violationCount},
+                                      ),
+                                badgeColor,
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              _buildTagChip(snap.dbType, PacerTheme.primaryBlue),
+                              _buildTagChip(
+                                '${snap.variableCount} 项内核参数',
+                                subtleText,
+                              ),
+                              if (snap.createdAt != null)
+                                _buildTagChip(
+                                  formatCompactTimestamp(snap.createdAt),
+                                  subtleText,
+                                ),
+                            ],
+                          ),
+                          if (snap.violations.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            ...snap.violations.take(3).map(
+                              (v) => Padding(
+                                padding: const EdgeInsets.only(top: 3),
+                                child: Text(
+                                  '• ${v.paramName}: ${v.currentValue} (建议 ${v.recommendedValue})',
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 11,
+                                    color: v.isHighRisk
+                                        ? PacerTheme.riskHigh
+                                        : PacerTheme.riskMedium,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+                if (_dbParamCompareResult != null) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    key: const Key('gov_param_compare_result_card'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: PacerTheme.primaryBlue
+                          .withValues(alpha: isDark ? 0.16 : 0.06),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: PacerTheme.primaryBlue.withValues(alpha: 0.35),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '参数漂移比对：${_dbParamCompareResult!.leftLabel} ↔ ${_dbParamCompareResult!.rightLabel}',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.bold,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '共检出 ${_dbParamCompareResult!.diffCount} 项参数差异（高危/安全敏感 ${_dbParamCompareResult!.highRiskDiffCount} 项）',
+                          style: TextStyle(fontSize: 11.5, color: subtleText),
+                        ),
+                        ..._dbParamCompareResult!.diffs.take(5).map(
+                          (d) => Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text(
+                              '${d.paramName}: ${d.leftValue} → ${d.rightValue}',
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 11,
+                                color: d.isHighRisk
+                                    ? PacerTheme.riskHigh
+                                    : cs.onSurface,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -2706,8 +3229,209 @@ class _GovernanceGuardScreenState extends State<GovernanceGuardScreen>
               borderColor,
             ),
           ],
+          const SizedBox(height: 16),
+
+          // Section 4: 锁屏离线推送网关配置
+          _buildOfflinePushGatewaySection(
+            context,
+            isDark,
+            subtleText,
+            borderColor,
+          ),
         ],
       ),
+    );
+  }
+
+  Widget _buildOfflinePushGatewaySection(
+    BuildContext context,
+    bool isDark,
+    Color subtleText,
+    Color borderColor,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final eventLabels = const <String, String>{
+      'ticket.approval': '工单审批提醒',
+      'breakglass.activated': '应急破窗激活',
+      'cdc.alert': 'CDC 延迟告警',
+      'schema.drift': '结构漂移告警',
+    };
+
+    return Column(
+      key: const Key('gov_offline_push_section'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSectionHeader(
+          icon: Icons.notifications_active_outlined,
+          title: appTr('offlinePushTitle'),
+          count: _pushService.subscriptions.length,
+          color: PacerTheme.accentCyan,
+        ),
+        const SizedBox(height: 8),
+        Card(
+          elevation: 0,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: borderColor),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  appTr('offlinePushSubtitle'),
+                  style: TextStyle(fontSize: 12, color: subtleText),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _buildTagChip(
+                      '${appTr('offlinePushDeviceId')}: ${_pushService.deviceId.isNotEmpty ? _pushService.deviceId : '待初始化'}',
+                      PacerTheme.primaryBlue,
+                      monospace: true,
+                    ),
+                    _buildTagChip(_pushService.platform, subtleText),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  key: const Key('gov_push_channel_dropdown'),
+                  value: _pushChannel,
+                  decoration: InputDecoration(
+                    labelText: appTr('offlinePushChannelLabel'),
+                    isDense: true,
+                  ),
+                  items: OfflinePushGatewayService.supportedChannels
+                      .map(
+                        (ch) => DropdownMenuItem<String>(
+                          value: ch,
+                          child: Text(ch),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (val) {
+                    if (val != null) setState(() => _pushChannel = val);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('gov_push_endpoint_field'),
+                  controller: _pushEndpointCtrl,
+                  decoration: InputDecoration(
+                    labelText: appTr('offlinePushEndpointLabel'),
+                    hintText: 'https://push.internal.example/v1/notify',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  key: const Key('gov_push_secret_field'),
+                  controller: _pushSecretCtrl,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: appTr('offlinePushSecretLabel'),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  appTr('offlinePushEventsLabel'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: OfflinePushGatewayService.supportedEventTypes
+                      .map((ev) {
+                    final selected = _pushSelectedEvents.contains(ev);
+                    return FilterChip(
+                      key: Key('gov_push_event_$ev'),
+                      label: Text(
+                        eventLabels[ev] ?? ev,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      selected: selected,
+                      onSelected: (on) {
+                        setState(() {
+                          if (on) {
+                            _pushSelectedEvents.add(ev);
+                          } else {
+                            _pushSelectedEvents.remove(ev);
+                          }
+                        });
+                        _pushService.setEventEnabled(ev, on);
+                      },
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ElevatedButton.icon(
+                      key: const Key('gov_push_register_btn'),
+                      onPressed:
+                          _pushRegistering ? null : _handleRegisterOfflinePush,
+                      icon: _pushRegistering
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.save_outlined, size: 16),
+                      label: Text(
+                        appTr('offlinePushRegisterAction'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      key: const Key('gov_push_test_btn'),
+                      onPressed: _pushTesting ? null : _handleSendPushTestWake,
+                      icon: _pushTesting
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.bolt_outlined, size: 16),
+                      label: Text(
+                        appTr('offlinePushTestAction'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_pushStatusMessage != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    _pushStatusMessage!,
+                    key: const Key('gov_push_status_text'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _pushStatusIsError
+                          ? PacerTheme.riskHigh
+                          : PacerTheme.riskLow,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 

@@ -203,7 +203,20 @@
     "payloadAutoInspector": "Payload-decoder",
     "plStepDebugger": "PL-stappendebugger",
     "parallelChunkedBackup": "Parallelle blokback-up",
-    "trayDaemonCatchUp": "Systeemvak en inhaalcontrole"
+    "trayDaemonCatchUp": "Systeemvak en inhaalcontrole",
+    "dockedWorkspaceTitle": "Gekoppelde Studio-werkruimte",
+    "tearOffSecondaryWindow": "Openen in tweede venster",
+    "toggleDockFloatMode": "Wissel gekoppeld / zwevend",
+    "bottomDockedToolStrip": "Onderste werkbalk",
+    "splitEditorRight": "Editor rechts splitsen",
+    "splitEditorDown": "Editor omlaag splitsen",
+    "inlineAiRewriteTitle": "Inline AI SQL-diff herschrijven ({mod}+I)",
+    "vectorGraphStudioTitle": "Vector-, Grafiek-, Kolom- & Lineage-studio",
+    "columnLineageTitle": "Kolom-lineage & impactradius",
+    "cloudTunnelManagerTitle": "K8s Port-Forward & SSH ProxyJump-beheer",
+    "plDebuggerSetValue": "Variabelewaarde bewerken (Set Value)",
+    "streamingRollingBackupTitle": "Streaming-back-up met roterende volumes",
+    "systemTrayResidencyTitle": "Systeemvak-achtergrondmodus"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## Functies / Procedures / Triggers",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "Interactief SQL-notebook",
     "工作区 Git 工具窗": "Werkruimte Git-venster",
     "多表并行分块备份 (.pacer-bk)": "Parallelle blokback-up",
-    "关联行钻取 F4": "Gerelateerde rijen (F4)"
+    "关联行钻取 F4": "Gerelateerde rijen (F4)",
+    "独立副屏窗口": "Openen in tweede venster",
+    "向量·图库·列式运维与字段血缘工作台": "Vector-, Grafiek-, Kolom- & Lineage-studio",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s Port-Forward & SSH ProxyJump-beheer",
+    "行内 AI 改写": "Inline AI herschrijven",
+    "恒定内存滚动分卷流式备份": "Streaming-back-up met roterende volumes",
+    "系统托盘常驻": "Systeemvak-achtergrondmodus"
   }
 }

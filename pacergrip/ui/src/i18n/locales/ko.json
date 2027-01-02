@@ -203,7 +203,20 @@
     "payloadAutoInspector": "페이로드 디코더",
     "plStepDebugger": "PL 단계 디버거",
     "parallelChunkedBackup": "병렬 청크 백업",
-    "trayDaemonCatchUp": "트레이 상주 및 누락 보충 실행"
+    "trayDaemonCatchUp": "트레이 상주 및 누락 보충 실행",
+    "dockedWorkspaceTitle": "도킹 스튜디오 작업 공간",
+    "tearOffSecondaryWindow": "보조 창으로 분리",
+    "toggleDockFloatMode": "도킹 / 플로팅 모드 전환",
+    "bottomDockedToolStrip": "하단 도킹 도구 모음",
+    "splitEditorRight": "편집기 좌우 분할",
+    "splitEditorDown": "편집기 상하 분할",
+    "inlineAiRewriteTitle": "인라인 AI SQL 차이 재작성 ({mod}+I)",
+    "vectorGraphStudioTitle": "벡터·그래프·컬럼형 운영 및 계보 스튜디오",
+    "columnLineageTitle": "컬럼 계보 및 변경 영향 반경",
+    "cloudTunnelManagerTitle": "K8s 포트 포워딩 및 다중 홉 SSH 터널 관리",
+    "plDebuggerSetValue": "변수 값 실시간 수정 (Set Value)",
+    "streamingRollingBackupTitle": "일정 메모리 롤링 볼륨 스트리밍 백업",
+    "systemTrayResidencyTitle": "시스템 트레이 백그라운드 상주"
   },
   "phrases": {
     "## 函数 / 存储过程 / 触发器": "## 함수 / 저장 프로시저 / 트리거",
@@ -2022,6 +2035,12 @@
     "交互式 SQL 笔记本": "대화형 SQL 노트북",
     "工作区 Git 工具窗": "작업 공간 Git 도구 창",
     "多表并行分块备份 (.pacer-bk)": "병렬 청크 백업",
-    "关联行钻取 F4": "연관 행 드릴다운 (F4)"
+    "关联行钻取 F4": "연관 행 드릴다운 (F4)",
+    "独立副屏窗口": "보조 창으로 분리",
+    "向量·图库·列式运维与字段血缘工作台": "벡터·그래프·컬럼형 운영 및 계보 스튜디오",
+    "K8s 端口转发与多跳 SSH 隧道管理": "K8s 포트 포워딩 및 다중 홉 SSH 터널 관리",
+    "行内 AI 改写": "인라인 AI 재작성",
+    "恒定内存滚动分卷流式备份": "일정 메모리 롤링 볼륨 스트리밍 백업",
+    "系统托盘常驻": "시스템 트레이 백그라운드 상주"
   }
 }
